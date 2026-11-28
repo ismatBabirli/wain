@@ -14,7 +14,7 @@ Several fixes say **restart the server**. On a Mac that means Quit → **Quit co
 The agent picker in the composer puts a red dot on an agent Wain can't find. Pick it and the composer says "`<Agent>` isn't installed, so this session can't start." with **Copy command** and **Install guide**. Nothing is created until you send, so your prompt stays in the composer.
 
 1. Copy the install command and run it in Terminal, or follow the install guide.
-2. **Go back to Wain.** Wain looks again when its window comes back or you open the agent menu, so the red dot clears within a few seconds. No restart needed.
+2. **Go back to Wain.** Wain looks again for the agent you picked when its window comes back, and for every agent when you open the agent menu, so the notice clears within a few seconds. No restart needed.
 3. Send again.
 
 Wain finds an agent on your `PATH`, in the usual install folders (`~/.local/bin`, Homebrew, nvm and others), or by asking your login shell. If it still can't, make sure `command -v <agent>` works in a new Terminal window.

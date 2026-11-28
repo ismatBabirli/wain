@@ -13,10 +13,10 @@ vi.mock("@/lib/transport", () => ({
   LOCAL: "local",
   listen: () => Promise.resolve(() => {}),
   invoke: (cmd: string, args: { harness?: string }) => {
-    fake.calls.push(args?.harness ? `${cmd} ${args.harness}` : cmd);
+    if (cmd === "recheck_agent") fake.calls.push(args.harness!);
     if (cmd !== "agent_availability") return Promise.resolve(false);
     const row = (harness: string, available: boolean) => ({ harness, available }) as AgentAvailability;
-    return Promise.resolve([row("claude_code", true), row("grok", false)]);
+    return Promise.resolve([row("claude_code", true), row("codex", false), row("grok", false)]);
   },
 }));
 
@@ -27,46 +27,64 @@ vi.mock("@/lib/focus", () => ({
   },
 }));
 
-import { recheckMissingAgents, rereadAgentAvailability } from "./useAgentAvailability";
+import { recheckMissingAgents, rereadAgentAvailability, wantAgent } from "./useAgentAvailability";
 
 const settled = () => new Promise((resolve) => setImmediate(resolve));
-const rechecks = () => fake.calls.filter((c) => c === "recheck_agent grok").length;
 const at = (ms: number) => vi.setSystemTime(new Date(1_000_000 + ms));
 
-describe("recheckMissingAgents", () => {
-  beforeEach(() => {
+/// Leaves the window at `from` and comes back at `to`, then lets the recheck land.
+async function away(from: number, to: number) {
+  at(from);
+  fake.focus(false);
+  at(to);
+  fake.focus(true);
+  await settled();
+}
+
+describe("rechecking agents that read missing", () => {
+  beforeEach(async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     at(0);
+    fake.calls = [];
+    rereadAgentAvailability("local");
+    await settled();
   });
   afterEach(() => vi.useRealTimers());
 
-  // The reader opens the agent menu, sees the red dot, installs in Terminal
-  // and comes back inside the gap that menu open started.
-  it("rechecks a window coming back from long enough to install, gap or not", async () => {
-    rereadAgentAvailability("local");
-    await settled();
+  // Most readers never install some agents, so a return must not spend a
+  // login shell on each of them.
+  it("rechecks nothing on a return while no composer wants a missing agent", async () => {
+    await away(1_000, 60_000);
+    expect(fake.calls).toEqual([]);
+  });
 
+  // The reader picks grok, is told it isn't installed, installs it in
+  // Terminal and comes back. A quick flick between windows is not that.
+  it("rechecks the wanted agent alone on a return long enough to install", async () => {
+    const release = wantAgent("local", "grok");
+
+    await away(61_000, 62_000);
+    expect(fake.calls).toEqual([]);
+
+    await away(63_000, 70_000);
+    expect(fake.calls).toEqual(["grok"]);
+
+    release();
+    await away(71_000, 90_000);
+    expect(fake.calls).toEqual(["grok"]);
+  });
+
+  // The menu's red dots cover every agent, and opening it twice in a row
+  // asks once.
+  it("rechecks every missing agent on a menu open, once per gap", async () => {
+    at(100_000);
     recheckMissingAgents("local");
     await settled();
-    expect(rechecks()).toBe(1);
+    expect(fake.calls).toEqual(["codex", "grok"]);
 
-    at(1_000);
-    fake.focus(false);
-    at(2_000);
-    fake.focus(true);
-    await settled();
-    expect(rechecks()).toBe(1);
-
-    at(3_000);
-    fake.focus(false);
-    at(10_000);
-    fake.focus(true);
-    await settled();
-    expect(rechecks()).toBe(2);
-
-    at(11_000);
+    at(110_000);
     recheckMissingAgents("local");
     await settled();
-    expect(rechecks()).toBe(2);
+    expect(fake.calls).toEqual(["codex", "grok"]);
   });
 });
