@@ -64,6 +64,19 @@ reads and drives it over the same WebSocket the desktop and iOS use
   reads with a call's body read whole on demand (`get_session_calls`);
   pictures inline and full screen (pager, pinch, double-tap, drag down);
   browser recordings play in place (Media3, token in `/file`'s query).
+  A chat's first read since launch draws "Checking new messages…" at its
+  foot; later opens read quietly (`serverRead`). That first read runs in the
+  store's scope, one per chat, so a screen leaving or restarting its effect
+  cancels only its wait, and a canceled read is never drawn as an error.
+- **A socket reading connected is not trusted** (#58). One the server dropped
+  while the phone slept stays open here and silent, and the app is frozen in
+  the background, so no ping runs to find it. Coming back to the front (and
+  Retry) probes it and reconnects where nothing answers in 5s; every 25s a
+  probe reconnects past 15s with neither its answer nor any frame. The probe
+  is a `live_state` call, not a WebSocket ping: OkHttp sends none on demand,
+  and a relay answers pings itself for the machine behind it. The reconnect
+  re-reads the index and every open transcript. `ConnectionTest` drives it
+  against a real socket.
 - **Composer** (`Composer.kt`), in every chat: the field with the mic at its
   end, which turns to Send once there are words; Stop beside it mid-turn, the
   field then queueing. Tap the mic for hands-free dictation, hold it to talk
