@@ -6,7 +6,9 @@ import com.wainhq.wain.wire.wireJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -32,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @OptIn(ExperimentalCoroutinesApi::class)
 class ConnectionTest {
     private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + main)
     private val server = MockWebServer()
     private val opened = AtomicInteger()
     private val states = CopyOnWriteArrayList<ConnState>()
@@ -41,8 +44,12 @@ class ConnectionTest {
 
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
+        scope.cancel()
         server.shutdown()
+        // OkHttp delivers a stopped socket's close on its own thread, which hops through
+        // Dispatchers.Main; resetting Main while that hop reads it throws.
+        Thread.sleep(500)
+        Dispatchers.resetMain()
         main.close()
     }
 
@@ -67,7 +74,7 @@ class ConnectionTest {
     }
 
     private fun connect(): Connection = runBlocking {
-        val c = Connection("test", "http://127.0.0.1:${server.port}", "t", CoroutineScope(main)) { true }
+        val c = Connection("test", "http://127.0.0.1:${server.port}", "t", scope) { true }
         c.onState = { states += it }
         withContext(main) { c.resume() }
         waitFor(5_000) { states.lastOrNull() == ConnState.Connected }
