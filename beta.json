@@ -1,23 +1,23 @@
 {
-  "version": "0.37.1-beta.22",
+  "version": "0.37.1-beta.25",
   "notes": "",
-  "pub_date": "2026-11-28T23:11:37.349Z",
+  "pub_date": "2026-11-28T23:45:46.791Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkxtazJETzlqNlh5Qy9FNW0rNGhUSE15RFBKRWhaWkhFRzFBTWRhU29kaXZaa0xYWWoyVjJ6R0JJUHFNZ3V4UjU1SjhoYzdLNkQ5QmRUc04wbnZxUEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA3NDkyCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjIKc0NCcXloQzhXSC9rbVhYd3hTbVJoSEdCaHRmQUxKcTBXODNkOU5qWnZiUlBuWHFrbUxYSlFqejNCSVJkZmpkeTQ0dzJsQXZXVU9mbCsvSlRrNWpwQnc9PQo=",
-      "url": "https://downloads.wainhq.com/v0.37.1-beta.22/Wain_universal.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkJwMGtzRU1SZ2xLUXFDcEE5L3NtWk1ZcEtPbzhtaHZGTCtaOTE1ZGVoQmIybS9MaDlBcGcwRWU4MTNibFFIZHFkMUNMclZwclNJdW4zVjNBSVhCVEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA5NTQzCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjUKeEFib2taK3NLdXBpaWVCQWg4ZUJueHllVzFacGU3eW5qZmZNQnBPeHFYQ0xad2ZRLzNZWVVSWXFIQnBQdUVaN25RTHhvR1BRSzJnQUZVQlBJQmtRQmc9PQo=",
+      "url": "https://downloads.wainhq.com/v0.37.1-beta.25/Wain_universal.app.tar.gz"
     },
     "darwin-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkxtazJETzlqNlh5Qy9FNW0rNGhUSE15RFBKRWhaWkhFRzFBTWRhU29kaXZaa0xYWWoyVjJ6R0JJUHFNZ3V4UjU1SjhoYzdLNkQ5QmRUc04wbnZxUEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA3NDkyCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjIKc0NCcXloQzhXSC9rbVhYd3hTbVJoSEdCaHRmQUxKcTBXODNkOU5qWnZiUlBuWHFrbUxYSlFqejNCSVJkZmpkeTQ0dzJsQXZXVU9mbCsvSlRrNWpwQnc9PQo=",
-      "url": "https://downloads.wainhq.com/v0.37.1-beta.22/Wain_universal.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkJwMGtzRU1SZ2xLUXFDcEE5L3NtWk1ZcEtPbzhtaHZGTCtaOTE1ZGVoQmIybS9MaDlBcGcwRWU4MTNibFFIZHFkMUNMclZwclNJdW4zVjNBSVhCVEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA5NTQzCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjUKeEFib2taK3NLdXBpaWVCQWg4ZUJueHllVzFacGU3eW5qZmZNQnBPeHFYQ0xad2ZRLzNZWVVSWXFIQnBQdUVaN25RTHhvR1BRSzJnQUZVQlBJQmtRQmc9PQo=",
+      "url": "https://downloads.wainhq.com/v0.37.1-beta.25/Wain_universal.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkxtazJETzlqNlh5Qy9FNW0rNGhUSE15RFBKRWhaWkhFRzFBTWRhU29kaXZaa0xYWWoyVjJ6R0JJUHFNZ3V4UjU1SjhoYzdLNkQ5QmRUc04wbnZxUEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA3NDkyCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjIKc0NCcXloQzhXSC9rbVhYd3hTbVJoSEdCaHRmQUxKcTBXODNkOU5qWnZiUlBuWHFrbUxYSlFqejNCSVJkZmpkeTQ0dzJsQXZXVU9mbCsvSlRrNWpwQnc9PQo=",
-      "url": "https://downloads.wainhq.com/v0.37.1-beta.22/Wain_universal.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkJwMGtzRU1SZ2xLUXFDcEE5L3NtWk1ZcEtPbzhtaHZGTCtaOTE1ZGVoQmIybS9MaDlBcGcwRWU4MTNibFFIZHFkMUNMclZwclNJdW4zVjNBSVhCVEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA5NTQzCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjUKeEFib2taK3NLdXBpaWVCQWg4ZUJueHllVzFacGU3eW5qZmZNQnBPeHFYQ0xad2ZRLzNZWVVSWXFIQnBQdUVaN25RTHhvR1BRSzJnQUZVQlBJQmtRQmc9PQo=",
+      "url": "https://downloads.wainhq.com/v0.37.1-beta.25/Wain_universal.app.tar.gz"
     },
     "darwin-x86_64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkxtazJETzlqNlh5Qy9FNW0rNGhUSE15RFBKRWhaWkhFRzFBTWRhU29kaXZaa0xYWWoyVjJ6R0JJUHFNZ3V4UjU1SjhoYzdLNkQ5QmRUc04wbnZxUEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA3NDkyCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjIKc0NCcXloQzhXSC9rbVhYd3hTbVJoSEdCaHRmQUxKcTBXODNkOU5qWnZiUlBuWHFrbUxYSlFqejNCSVJkZmpkeTQ0dzJsQXZXVU9mbCsvSlRrNWpwQnc9PQo=",
-      "url": "https://downloads.wainhq.com/v0.37.1-beta.22/Wain_universal.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSHJmQWVnK2VxQkJwMGtzRU1SZ2xLUXFDcEE5L3NtWk1ZcEtPbzhtaHZGTCtaOTE1ZGVoQmIybS9MaDlBcGcwRWU4MTNibFFIZHFkMUNMclZwclNJdW4zVjNBSVhCVEFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTA5NTQzCWZpbGU6V2Fpbi5hcHAudGFyLmd6CXZlcnNpb246MC4zNy4xLWJldGEuMjUKeEFib2taK3NLdXBpaWVCQWg4ZUJueHllVzFacGU3eW5qZmZNQnBPeHFYQ0xad2ZRLzNZWVVSWXFIQnBQdUVaN25RTHhvR1BRSzJnQUZVQlBJQmtRQmc9PQo=",
+      "url": "https://downloads.wainhq.com/v0.37.1-beta.25/Wain_universal.app.tar.gz"
     }
   }
 }
