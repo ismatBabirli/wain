@@ -864,8 +864,7 @@ struct HostOffer {
     browser: bool,
 }
 
-/// The app connected to its own server, and the calls waiting on it. One at a
-/// time: a second app on one home replaces the first.
+/// The app connected to its own server, and the calls waiting on it.
 struct Host {
     connection: u64,
     browser: bool,
@@ -873,24 +872,66 @@ struct Host {
     waiting: HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, Value>>>,
 }
 
-static HOST: Mutex<Option<Host>> = Mutex::new(None);
+/// Every connection that offered to host, oldest first; the newest answers.
+///
+/// A list, not one slot, because connections close out of order: an app
+/// relaunching, or a stalled connect finishing after its retry. With one slot
+/// the last to close emptied it while an app was still connected, so for the
+/// rest of that app's run `wain machine` edits landed in `servers.json` with
+/// their reload sent to nobody (#51).
+#[derive(Default)]
+struct Hosts(Vec<Host>);
+
+impl Hosts {
+    fn current(&mut self) -> Option<&mut Host> {
+        self.0.last_mut()
+    }
+
+    fn offer(&mut self, host: Host) {
+        self.0.push(host);
+    }
+
+    /// Drops `connection`'s offer; dropping its waiters answers every call on it.
+    fn leave(&mut self, connection: u64) -> Left {
+        let Some(at) = self.0.iter().position(|h| h.connection == connection) else { return Left::Unseen };
+        let was_current = at + 1 == self.0.len();
+        self.0.remove(at);
+        match (was_current, self.0.is_empty()) {
+            (false, _) => Left::Unseen,
+            (true, false) => Left::HandedOn,
+            (true, true) => Left::NoHost,
+        }
+    }
+}
+
+/// What a connection closing did to who hosts.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// Nothing anyone sees: it was not answering.
+    Unseen,
+    /// An earlier connection, still open, answers now.
+    HandedOn,
+    NoHost,
+}
+
+static HOSTS: Mutex<Hosts> = Mutex::new(Hosts(Vec::new()));
 static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn host() -> std::sync::MutexGuard<'static, Option<Host>> {
-    HOST.lock().unwrap_or_else(|e| e.into_inner())
+fn host_list() -> std::sync::MutexGuard<'static, Hosts> {
+    HOSTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the connected app runs browser steps itself.
 pub fn host_browser() -> bool {
-    host().as_ref().is_some_and(|h| h.browser)
+    host_list().current().is_some_and(|h| h.browser)
 }
 
 /// Asks the app connected as host. `None` where no app is connected; an app
 /// that leaves mid-call answers an error, since the step may have half run.
 pub async fn host_call(cmd: &str, args: Value) -> Option<Result<Value, Value>> {
     let answer = {
-        let mut host = host();
-        let host = host.as_mut()?;
+        let mut hosts = host_list();
+        let host = hosts.current()?;
         let call = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         host.waiting.insert(call, tx);
@@ -1726,7 +1767,7 @@ async fn connection(
     let island = hello.as_ref().is_some_and(|h| h.client.as_deref() == Some("island"));
     let offer = hello.and_then(|h| h.host);
     if let Some(offer) = offer {
-        *host() = Some(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
+        host_list().offer(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
         let _ = sink.emit("host_changed", Value::Null);
         // This server writes the machine list itself while no app is
         // connected, so the copy the app read at launch may be stale (#760).
@@ -1799,20 +1840,21 @@ async fn connection(
         task.abort();
     }
 
-    // Dropping its waiters answers every call still out on it.
-    let mut host = host();
-    let left = host.as_ref().is_some_and(|h| h.connection == connection);
-    if left {
-        *host = None;
-    }
-    drop(host);
-    if left {
+    let left = host_list().leave(connection);
+    if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.
         let _ = sink.emit("host_changed", Value::Null);
+    }
+    match left {
+        Left::Unseen => {}
+        // Edits made while the one leaving answered went to it, not this one.
+        Left::HandedOn => drop(tokio::spawn(host_call("reload_servers", Value::Null))),
         // Only the app reads boat timers, so its warnings go with it rather than
         // counting down on the island past a stop nobody is watching for.
-        #[cfg(feature = "desktop")]
-        let _ = sink.emit("boat_alerts", json!({ "alerts": [] }));
+        Left::NoHost => {
+            #[cfg(feature = "desktop")]
+            let _ = sink.emit("boat_alerts", json!({ "alerts": [] }));
+        }
     }
     drop(replies);
     writer.abort();
@@ -1875,7 +1917,7 @@ fn answered(connection: u64, frame: Value) {
         None => Ok(frame.get("ok").cloned().unwrap_or(Value::Null)),
     };
     let waiter = frame["reply"].as_u64().and_then(|call| {
-        host().as_mut().filter(|h| h.connection == connection).and_then(|h| h.waiting.remove(&call))
+        host_list().0.iter_mut().find(|h| h.connection == connection).and_then(|h| h.waiting.remove(&call))
     });
     if let Some(waiter) = waiter {
         let _ = waiter.send(reply);
@@ -2280,6 +2322,90 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
 
 #[cfg(test)]
 mod tests {
+    fn host(connection: u64) -> super::Host {
+        let (frames, _) = tokio::sync::mpsc::unbounded_channel();
+        super::Host { connection, browser: false, frames, waiting: Default::default() }
+    }
+
+    /// An older host connection closing last hands host back to the app still
+    /// connected, never leaves no host behind it.
+    #[test]
+    fn a_host_leaving_hands_on_to_the_one_still_open() {
+        use super::{Hosts, Left};
+        let mut hosts = Hosts::default();
+        hosts.offer(host(1));
+        hosts.offer(host(2));
+        assert_eq!(hosts.current().map(|h| h.connection), Some(2), "the newest answers");
+        assert_eq!(hosts.leave(2), Left::HandedOn);
+        assert_eq!(hosts.current().map(|h| h.connection), Some(1));
+
+        hosts.offer(host(3));
+        assert_eq!(hosts.leave(1), Left::Unseen, "an older one leaving changes nothing seen");
+        assert_eq!(hosts.current().map(|h| h.connection), Some(3));
+        assert_eq!(hosts.leave(9), Left::Unseen, "a connection that never hosted");
+        assert_eq!(hosts.leave(3), Left::NoHost);
+        assert!(hosts.current().is_none());
+    }
+
+    /// The same over the wire: two app connections offer to host, the newer
+    /// closes, and a call still reaches the one left open, which is first told
+    /// to reload. With one slot that call answered `None`.
+    #[tokio::test]
+    async fn a_call_reaches_the_app_left_open_after_a_newer_host_closes() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (changed, mut host_changed) = tokio::sync::mpsc::unbounded_channel();
+        let sink = crate::sink::Sink::new(move |event, _| {
+            if event == "host_changed" {
+                let _ = changed.send(());
+            }
+        });
+        let file = std::env::temp_dir().join("wain-no-tunnel-url");
+        tokio::spawn(super::listen(listener, Default::default(), sink, "t".into(), file.into(), true));
+        let hello = json!({ "v": super::PROTOCOL, "token": "t", "host": { "browser": false } });
+        let wait = std::time::Duration::from_secs(10);
+
+        let (mut older, _) = crate::machines::admit_with(&url, hello.clone()).await.unwrap();
+        tokio::time::timeout(wait, host_changed.recv()).await.unwrap();
+        let (newer, _) = crate::machines::admit_with(&url, hello).await.unwrap();
+        tokio::time::timeout(wait, host_changed.recv()).await.unwrap();
+        drop(newer);
+        tokio::time::timeout(wait, host_changed.recv()).await.expect("the newer host's leaving is heard");
+
+        let asked = tokio::spawn(super::host_call("handoff_check", json!({})));
+        // Answers every call the older app is sent, noting each command, until
+        // the test's own arrives.
+        let mut heard = Vec::new();
+        tokio::time::timeout(wait, async {
+            while let Some(message) = older.next().await {
+                let Some(text) = super::frame_in(message.unwrap()) else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+                let Some(call) = frame.get("call").and_then(Value::as_u64) else { continue };
+                let cmd = frame["cmd"].as_str().unwrap_or_default().to_string();
+                older.send(Message::text(json!({ "reply": call, "ok": cmd }).to_string())).await.unwrap();
+                heard.push(cmd.clone());
+                if cmd == "handoff_check" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the call reaches the older app");
+
+        let answer = tokio::time::timeout(wait, asked).await.unwrap().unwrap();
+        assert_eq!(answer, Some(Ok(json!("handoff_check"))), "the older app answers");
+        assert!(
+            heard.iter().filter(|cmd| *cmd == "reload_servers").count() >= 2,
+            "a reload on connecting and another on taking over: {heard:?}"
+        );
+        drop(older);
+        tokio::time::timeout(wait, host_changed.recv()).await.expect("the last host's leaving is heard");
+    }
+
     #[test]
     fn a_range_is_read_as_http_writes_it() {
         use super::{byte_span, ByteSpan::*};
