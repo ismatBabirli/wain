@@ -93,9 +93,9 @@ enum Analytics {
 
     /// A MetricKit crash as an `$exception`: its type from the Mach exception and signal, or the
     /// Objective-C exception's name, and the crashed thread's frames in this app's own binary,
-    /// outermost first. Frames are offsets into the binary, as MetricKit gives them; the build's
-    /// dSYM turns them into names. The termination reason and exception message are free text,
-    /// so neither is read.
+    /// outermost first. Frames are offsets into the binary, as MetricKit gives them; the dSYM with
+    /// the same `binary_uuid` turns them into names. The termination reason and exception message
+    /// are free text, so neither is read.
     static func crash(exception: Int?, signal: Int?, objcName: String?, stack: Data, binary: String,
                       version: String?, build: String?) -> [String: Any] {
         let tree = (try? JSONSerialization.jsonObject(with: stack)) as? [String: Any]
@@ -103,9 +103,11 @@ enum Analytics {
         let thread = threads.first { $0["threadAttributed"] as? Bool == true } ?? threads.first
         // Each frame's caller is its first sub-frame, from the crash outwards.
         var ours: [[String: Any]] = []
+        var uuid: String?
         var next = (thread?["callStackRootFrames"] as? [[String: Any]])?.first
         while let f = next {
             if ours.count < 20, f["binaryName"] as? String == binary, let offset = (f["offsetIntoBinaryTextSegment"] as? NSNumber)?.uint64Value {
+                if uuid == nil { uuid = f["binaryUUID"] as? String }
                 ours.append(["platform": "custom", "lang": "swift", "function": String(format: "0x%llx", offset),
                              "filename": binary, "lineno": NSNull(), "colno": NSNull(), "resolved": true, "in_app": true])
             }
@@ -125,6 +127,8 @@ enum Analytics {
         // The build that crashed, which an update since may have replaced.
         if let version { props["app_version"] = version }
         if let build { props["build"] = build }
+        // App Store Connect renumbers builds and the version stays put across uploads, so this is what names the dSYM.
+        if let uuid { props["binary_uuid"] = uuid }
         return props
     }
 

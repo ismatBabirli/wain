@@ -10,7 +10,7 @@ final class AnalyticsTests: XCTestCase {
         {"binaryName": "Wain", "offsetIntoBinaryTextSegment": 36864, "address": 1, "sampleCount": 1}]},
       {"threadAttributed": true, "callStackRootFrames": [
         {"binaryName": "libswiftCore.dylib", "offsetIntoBinaryTextSegment": 165304, "address": 2, "sampleCount": 1, "subFrames": [
-          {"binaryName": "Wain", "offsetIntoBinaryTextSegment": 4096, "address": 3, "sampleCount": 1, "subFrames": [
+          {"binaryName": "Wain", "binaryUUID": "5D3A0C1E-0000-4000-8000-00000000A1B2", "offsetIntoBinaryTextSegment": 4096, "address": 3, "sampleCount": 1, "subFrames": [
             {"binaryName": "Wain", "offsetIntoBinaryTextSegment": 8192, "address": 4, "sampleCount": 1, "subFrames": [
               {"binaryName": "UIKitCore", "offsetIntoBinaryTextSegment": 12, "address": 5, "sampleCount": 1}]}]}]}]}
     ]}
@@ -30,6 +30,7 @@ final class AnalyticsTests: XCTestCase {
         XCTAssertEqual(frames.first?["platform"] as? String, "custom")
         XCTAssertEqual(props["build"] as? String, "41")
         XCTAssertEqual(props["kind"] as? String, "crash")
+        XCTAssertEqual(props["binary_uuid"] as? String, "5D3A0C1E-0000-4000-8000-00000000A1B2")
     }
 
     func testAnObjectiveCExceptionIsNamedOnlyByAnIdentifier() throws {

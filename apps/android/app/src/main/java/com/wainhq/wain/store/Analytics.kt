@@ -137,6 +137,9 @@ object Analytics {
         return toJson(mapOf(
             "timestamp" to at,
             "kind" to "crash",
+            // The build that crashed: Play may update the app before the next launch sends this.
+            "app_version" to BuildConfig.VERSION_NAME,
+            "build" to BuildConfig.VERSION_CODE.toString(),
             "\$exception_list" to listOf(mapOf(
                 "type" to e.javaClass.name,
                 "value" to where,

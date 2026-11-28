@@ -29,6 +29,8 @@ class AnalyticsTest {
         val frames = ex["stacktrace"]["frames"].arr
         assertEquals(listOf("com.wainhq.wain.ui.AppKt.App", "com.wainhq.wain.ui.SettingsKt.Privacy"), frames.map { it["function"].str })
         assertEquals(42, frames.last()["lineno"].int)
+        // Stamped at the crash, so an update before the next launch can't file it under the new build.
+        assertEquals(BuildConfig.VERSION_CODE.toString(), props["build"].str)
         // The message is free text and may name a path: it never leaves the phone.
         assertFalse(props.toString().contains("secret"))
     }
