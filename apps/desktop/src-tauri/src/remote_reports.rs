@@ -55,6 +55,10 @@ struct Outbox {
     pending: Vec<Report>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     acts: Vec<KeptAct>,
+    /// Owed tasks whose bot's server has said it collects secret asks, so an
+    /// ask goes there rather than to a card nobody would draw.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    collects_secrets: Vec<String>,
 }
 
 /// What a collect answers: the reports for the tasks asked about, and which of
@@ -105,6 +109,13 @@ pub async fn owe(child: &str) -> anyhow::Result<()> {
 /// Whether `child` reports to a bot on another machine.
 pub async fn owed(child: &str) -> bool {
     owed_tasks().await.iter().any(|c| c == child)
+}
+
+/// Whether `child`'s bot's server collects its secret asks.
+pub async fn collects_secrets(child: &str) -> bool {
+    let Ok(path) = outbox_path().await else { return false };
+    let outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
+    outbox.collects_secrets.iter().any(|c| c == child)
 }
 
 /// Every task here that reports to a bot on another machine.
@@ -179,8 +190,9 @@ pub async fn drop_act(id: &str) -> anyhow::Result<()> {
 
 /// The serve command `parent_reports`: drops the reports `ack` names and the
 /// tasks `forget` names, whose bot chat was settled, then answers the reports
-/// waiting for `children`.
-pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>) -> Result<Taken, String> {
+/// waiting for `children`. `secrets` is the asking server saying it collects
+/// secret asks, which a server from before them never says.
+pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>, secrets: bool) -> Result<Taken, String> {
     let _guard = OUTBOX.lock().await;
     let path = outbox_path().await.map_err(|e| format!("{e:#}"))?;
     let mut outbox: Outbox = store::read_json(&path).await.map_err(|e| format!("{e:#}"))?;
@@ -190,9 +202,10 @@ pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>) 
             live.push(child.clone());
         }
     }
-    let before = (outbox.owed.len(), outbox.pending.len(), outbox.acts.len());
+    let before = (outbox.owed.len(), outbox.pending.len(), outbox.acts.len(), outbox.collects_secrets.len());
     let mut taken = outbox.take(&children, &ack, &forget, &live);
-    if (outbox.owed.len(), outbox.pending.len(), outbox.acts.len()) != before {
+    outbox.note_collectors(&live, secrets);
+    if (outbox.owed.len(), outbox.pending.len(), outbox.acts.len(), outbox.collects_secrets.len()) != before {
         save_outbox(&outbox).await.map_err(|e| format!("{e:#}"))?;
     }
     drop(_guard);
@@ -226,9 +239,24 @@ impl Outbox {
         Taken { reports, gone, facts: None, acts, secrets: Vec::new() }
     }
 
+    /// Records which of `live` an asking server that collects secret asks
+    /// (`on`) tracks, and forgets any task no longer owed.
+    fn note_collectors(&mut self, live: &[String], on: bool) {
+        if on {
+            for child in live {
+                if self.owed.contains(child) && !self.collects_secrets.contains(child) {
+                    self.collects_secrets.push(child.clone());
+                }
+            }
+        }
+        let owed = &self.owed;
+        self.collects_secrets.retain(|c| owed.contains(c));
+    }
+
     /// Answers whether anything went.
     fn disown(&mut self, child: &str) -> bool {
         let before = (self.owed.len(), self.pending.len(), self.acts.len());
+        self.collects_secrets.retain(|c| c != child);
         self.owed.retain(|c| c != child);
         self.pending.retain(|r| r.child != child);
         self.acts.retain(|a| a.child != child);
@@ -483,6 +511,7 @@ mod collect {
                 crate::secrets::relay(saved, ask.clone(), to, app).await;
             }
         }
+        crate::secrets::close_vanished(saved, &taken.secrets, app).await;
         untrack(&closed).await;
         // Only this machine's own tasks: an answer naming another
         // machine's is not its to close.
@@ -523,7 +552,8 @@ mod collect {
     }
 
     async fn ask(saved: &machines::Saved, children: &[String], ack: &[String], forget: &[String]) -> Result<Taken, String> {
-        let args = json!({ "children": children, "ack": ack, "forget": forget });
+        // `secrets`: this server reads `Taken::secrets`, so asks may come here.
+        let args = json!({ "children": children, "ack": ack, "forget": forget, "secrets": true });
         let answer = tokio::time::timeout(machines::SWEEP, machines::call(saved, "parent_reports", args))
             .await
             .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)))?;
@@ -666,6 +696,20 @@ mod tests {
         taken.reports.iter().map(|r| r.id.as_str()).collect()
     }
 
+    /// An older bot's server never says it collects secret asks, so its
+    /// tasks keep theirs as a card of their own rather than one nobody draws.
+    #[test]
+    fn only_a_collector_that_says_so_takes_secret_asks() {
+        let mut outbox = Outbox { owed: vec!["a".into(), "b".into()], ..Default::default() };
+        outbox.note_collectors(&["a".into(), "b".into()], false);
+        assert!(outbox.collects_secrets.is_empty());
+        outbox.note_collectors(&["a".into()], true);
+        assert_eq!(outbox.collects_secrets, ["a"]);
+        outbox.take(&["a".into()], &[], &["a".into()], &["a".into()]);
+        outbox.note_collectors(&[], false);
+        assert!(outbox.collects_secrets.is_empty(), "a forgotten task is no longer a collector's");
+    }
+
     #[test]
     fn a_report_stays_until_acked_and_goes_only_to_who_asks() {
         let mut outbox = Outbox {
@@ -702,7 +746,7 @@ mod tests {
     #[test]
     fn a_detached_task_is_gone_with_its_reports_and_acts() {
         let act = KeptAct { id: "3".into(), child: "a".into(), task: "a".into(), title: "Task".into(), text: "settled".into(), merged: None };
-        let mut outbox = Outbox { owed: vec!["a".into(), "b".into()], pending: vec![report("1", "a"), report("2", "b")], acts: vec![act] };
+        let mut outbox = Outbox { owed: vec!["a".into(), "b".into()], pending: vec![report("1", "a"), report("2", "b")], acts: vec![act], ..Default::default() };
         assert!(outbox.disown("a"));
         assert!(!outbox.disown("a"));
         let taken = outbox.take(&["a".into(), "b".into()], &[], &[], &["a".into(), "b".into()]);

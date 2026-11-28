@@ -49,6 +49,11 @@ static OPEN: Mutex<Vec<AgentEvent>> = Mutex::new(Vec::new());
 /// Every value saved here this run or found on disk at start, for [`mask`].
 static MASKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Relayed asks this server has delivered, as (machine id, the task's request
+/// id), so a collect read before the delivery cannot card one again. Pruned
+/// by [`close_vanished`] once the task stops reporting it.
+static SENT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 /// An env-var-like name: it becomes a file name and the agent's variable.
 pub fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -396,8 +401,12 @@ pub async fn request(ask: RequestSecret, app: &Sink) -> Result<Response> {
         .await?
         .with_context(|| format!("no session {}", ask.session_id))?;
     let label = tidy(ask.label);
-    if bot_root(&chat).await.is_some() {
-        return ask_bot(chat, name, label, reason, url, app).await;
+    // Only where the bot's server has said it collects asks: an older one
+    // would never draw the card, and the agent would wait on nothing.
+    if let Some(root) = bot_root(&chat).await {
+        if crate::remote_reports::collects_secrets(&root).await {
+            return ask_bot(chat, name, label, reason, url, app).await;
+        }
     }
 
     let _held = LOCK.lock().await;
@@ -734,15 +743,16 @@ pub async fn asks_for(children: &[String]) -> Vec<BotAsk> {
 
 /// The bot's server answering a task's ask here: `value` becomes a one-time
 /// file on this machine and the task is told its path, or with `None` that
-/// the user declined. An ask already closed answers Ok, so a retry is safe.
-pub async fn deliver(session_id: String, request_id: String, value: Option<String>, sink: Sink) -> Result<(), Fail> {
+/// the user declined. Answers false, changing nothing, for an ask no longer
+/// open here: replaced, or its task settled.
+pub async fn deliver(session_id: String, request_id: String, value: Option<String>, sink: Sink) -> Result<bool, Fail> {
     let _held = LOCK.lock().await;
     let mut open = read_pending().await?;
     let Some(at) = open
         .iter()
         .position(|e| e.session_id == session_id && asks_bot(e) && card_of(e).is_some_and(|(id, _)| id == request_id))
     else {
-        return Ok(());
+        return Ok(false);
     };
     let name = card_of(&open[at]).map(|(_, n)| n.to_string()).unwrap_or_default();
     let item = store::get_session_index_item(&session_id).await?.context("no such session")?;
@@ -767,7 +777,7 @@ pub async fn deliver(session_id: String, request_id: String, value: Option<Strin
     manager().log_event(&session_id, item.harness, payload, &sink).await?;
     open.remove(at);
     write_pending(open).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// What a bot's task is told of a secret sent from its bot's machine.
@@ -811,7 +821,8 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
         matches!(&e.payload, AgentEventPayload::SecretRequested { task: Some(t), .. }
             if t.request_id == ask.request_id && t.machine_id == saved.id)
     };
-    if open.iter().any(carded) {
+    let delivered = SENT.lock().unwrap().iter().any(|(m, r)| *m == saved.id && *r == ask.request_id);
+    if delivered || open.iter().any(carded) {
         return Ok(());
     }
     let task = crate::events::SecretTask {
@@ -839,21 +850,24 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
         let value = tokio::fs::read_to_string(path).await?;
         // A delivery that fails here would leave the task waiting on a card
         // nobody sees, so the reader gets the card and its error instead.
-        if let Err(e) = send_to_task(&task, Some(value)).await {
-            eprintln!("[secrets] auto-use to {} failed, drawing the card: {e}", saved.name);
-        } else {
-            let payload = AgentEventPayload::SecretAnswered {
-                request_id: uuid::Uuid::new_v4().to_string(),
-                from: resolved.clone().filter(|r| *r != ask.name),
-                name: ask.name,
-                outcome: SecretOutcome::Used,
-                kept: true,
-                always: true,
-                auto: true,
-                task: Some(task),
-            };
-            manager().log_event(&chat_item.session_id, chat_item.harness, payload, app).await?;
-            return Ok(());
+        match send_to_task(&task, Some(value)).await {
+            Err(e) => eprintln!("[secrets] auto-use to {} failed, drawing the card: {e}", saved.name),
+            // The task stopped waiting meanwhile: nothing went, and nothing to card.
+            Ok(false) => return Ok(()),
+            Ok(true) => {
+                let payload = AgentEventPayload::SecretAnswered {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    from: resolved.clone().filter(|r| *r != ask.name),
+                    name: ask.name,
+                    outcome: SecretOutcome::Used,
+                    kept: true,
+                    always: true,
+                    auto: true,
+                    task: Some(task),
+                };
+                manager().log_event(&chat_item.session_id, chat_item.harness, payload, app).await?;
+                return Ok(());
+            }
         }
     }
     let payload = AgentEventPayload::SecretRequested {
@@ -875,15 +889,72 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
 }
 
 /// Sends a relayed card's answer to the task's machine, encrypted in transit.
+/// Answers whether the task still held the ask and took it.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-async fn send_to_task(task: &crate::events::SecretTask, value: Option<String>) -> Result<(), String> {
+async fn send_to_task(task: &crate::events::SecretTask, value: Option<String>) -> Result<bool, String> {
     let machines = crate::machines::load().await;
     let saved = machines
         .iter()
         .find(|m| m.id == task.machine_id)
         .ok_or_else(|| format!("{} is no longer one of this machine's machines", task.machine))?;
     let args = serde_json::json!({ "sessionId": task.session_id, "requestId": task.request_id, "value": value });
-    crate::machines::call_private(saved, "secret_deliver", args).await.map(drop)
+    let took = crate::machines::call_private(saved, "secret_deliver", args).await?.as_bool() == Some(true);
+    if took {
+        SENT.lock().unwrap().push((task.machine_id.clone(), task.request_id.clone()));
+    }
+    Ok(took)
+}
+
+/// After a collect from `saved`: closes this server's cards for that machine's
+/// asks it no longer reports, replaced there or with their task settled, so
+/// none is left whose answer would go nowhere.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[BotAsk], app: &Sink) {
+    let reported = |id: &str| asks.iter().any(|a| a.request_id == id);
+    SENT.lock().unwrap().retain(|(m, r)| *m != saved.id || reported(r));
+    let _held = LOCK.lock().await;
+    let Ok(mut open) = read_pending().await else { return };
+    let before = open.len();
+    let mut kept = Vec::with_capacity(open.len());
+    for event in open.drain(..) {
+        let vanished = match &event.payload {
+            AgentEventPayload::SecretRequested { task: Some(t), .. } => t.machine_id == saved.id && !reported(&t.request_id),
+            _ => false,
+        };
+        if vanished && close_silently(&event, app).await {
+            continue;
+        }
+        kept.push(event);
+    }
+    if kept.len() != before {
+        if let Err(e) = write_pending(kept).await {
+            eprintln!("[secrets] could not drop vanished cards from {}: {e:#}", saved.name);
+        }
+    }
+}
+
+/// Logs a relayed card closed with no row: its ask is gone on the task's side.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn close_silently(card: &AgentEvent, app: &Sink) -> bool {
+    let AgentEventPayload::SecretRequested { request_id, name, task, .. } = &card.payload else { return false };
+    let Ok(Some(item)) = store::get_session_index_item(&card.session_id).await else { return true };
+    let payload = AgentEventPayload::SecretAnswered {
+        request_id: request_id.clone(),
+        name: name.clone(),
+        outcome: SecretOutcome::Replaced,
+        kept: false,
+        always: false,
+        auto: false,
+        task: task.clone(),
+        from: None,
+    };
+    match manager().log_event(&card.session_id, item.harness, payload, app).await {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[secrets] could not close a vanished card: {e:#}");
+            false
+        }
+    }
 }
 
 /// The reader answered a card relayed from a task on another machine: the
@@ -914,8 +985,11 @@ async fn answer_relayed(
         None => (None, SecretOutcome::Declined),
     };
     // Sent before anything is kept or logged, so a machine that does not
-    // answer leaves the card open to retry.
-    send_to_task(&task, value.clone()).await.map_err(anyhow::Error::msg)?;
+    // answer leaves the card open to retry. One whose task stopped waiting
+    // took nothing: the card stays to say so, and the next collect closes it.
+    if !send_to_task(&task, value.clone()).await.map_err(anyhow::Error::msg)? {
+        return Err(anyhow::anyhow!("{} is no longer waiting on this, so nothing was sent", task.title).into());
+    }
     let kept = match (&value, outcome) {
         (Some(v), SecretOutcome::Saved) if keep => {
             write_private(dir(Some("saved")).await?.join(name), v.clone()).await?;

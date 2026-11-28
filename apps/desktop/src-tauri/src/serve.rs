@@ -2174,8 +2174,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::orchestration::Forward { line, origin, caller, sender, ask }, sink,
         ).await);
         // A bot's server collecting what its tasks here said (#958).
-        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>) =>
-            crate::remote_reports::take(children, ack, forget.unwrap_or_default()).await;
+        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>, secrets: Option<bool>) =>
+            crate::remote_reports::take(children, ack, forget.unwrap_or_default(), secrets.unwrap_or(false)).await;
         // A bot's server answering its task's ask for a secret: the value
         // rides this call alone and goes straight to a one-time file.
         secret_deliver(session_id: String, request_id: String, value: Option<String>) =>
