@@ -20,16 +20,27 @@ const inFlight = new Set<ServerId>();
 const recheckedAt = new Map<ServerId, number>();
 const changed = channel<void>();
 
-/// Each recheck of a miss costs the server a login shell per missing agent,
-/// so focus flicking between windows asks at most this often.
+/// Each recheck of a miss costs the server a login shell, so menu opens and
+/// focus flicking between windows ask at most this often.
 const RECHECK_GAP = 15_000;
+
+/// A window left this long is time enough to have run an installer, so its
+/// return rechecks whatever the gap says. Timed from leaving, not from the
+/// last check: the menu open that showed the red dot is usually that check.
+const AWAY_LONG = 3_000;
 
 let started = false;
 function start() {
   if (started) return;
   started = true;
+  let leftAt = 0;
   onFocusChange((focused) => {
-    if (focused) for (const server of answers.keys()) recheckMissingAgents(server);
+    if (!focused) {
+      leftAt = Date.now();
+      return;
+    }
+    const force = Date.now() - leftAt >= AWAY_LONG;
+    for (const server of answers.keys()) recheckMissingAgents(server, force);
   });
   void listen("live_state", ({ server }) => {
     if (answers.has(server)) rereadAgentAvailability(server);
@@ -37,6 +48,7 @@ function start() {
 }
 
 function settle(server: ServerId, ask: Promise<AgentAvailability[]>) {
+  start();
   inFlight.add(server);
   ask
     .then((next) => {
@@ -63,11 +75,12 @@ export function rereadAgentAvailability(server: ServerId = LOCAL) {
 
 /// Has `server` look again for every agent it reads as missing, then asks
 /// again. `recheck_agent` rather than waiting out the server's own hold on a
-/// miss, which an older server never lets go of.
-export function recheckMissingAgents(server: ServerId = LOCAL) {
+/// miss, which an older server never lets go of. `force` skips
+/// [`RECHECK_GAP`], for a window coming back after [`AWAY_LONG`].
+export function recheckMissingAgents(server: ServerId = LOCAL, force = false) {
   const missing = answers.get(server)?.filter((a) => !a.available) ?? [];
   if (!missing.length || inFlight.has(server)) return;
-  if (Date.now() - (recheckedAt.get(server) ?? 0) < RECHECK_GAP) return;
+  if (!force && Date.now() - (recheckedAt.get(server) ?? 0) < RECHECK_GAP) return;
   recheckedAt.set(server, Date.now());
   settle(
     server,
@@ -85,7 +98,6 @@ export function recheckMissingAgents(server: ServerId = LOCAL) {
 export function useAgentAvailability(server: ServerId = LOCAL): AgentAvailability[] | null {
   const subscribe = useCallback(
     (listener: () => void) => {
-      start();
       read(server);
       return changed.subscribe(listener);
     },
