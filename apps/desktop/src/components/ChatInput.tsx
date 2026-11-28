@@ -1178,7 +1178,9 @@ export default function ChatInput({
                         setActiveIndex((active - 1 + rowCount) % rowCount);
                         return;
                       }
-                      if ((e.key === "Enter" && plainEnter) || e.key === "Tab") {
+                      // Plain Tab only: ⇧Tab is `model.next`, which would fire
+                      // as well, so it must not also pick a row.
+                      if ((e.key === "Enter" && plainEnter) || (e.key === "Tab" && !e.shiftKey)) {
                         e.preventDefault();
                         pickRow(active);
                         return;
