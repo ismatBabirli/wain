@@ -191,7 +191,7 @@ import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { onCloud, setCloudFailure, useCloud, useCloudFailure, usePlacing } from "@/lib/cloud";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
-import { cloudServer, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
+import { pickable, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
 import { notePrMerged, prMergedNoted } from "@/lib/signInNudge";
 import { canTagFrom } from "@/lib/sessionTag";
 import { useReachableSessions } from "@/hooks/useReachableSessions";
@@ -1864,8 +1864,8 @@ function App() {
     initial: (real: Project[], clones: Project[]) => string,
   ): PrMachines => {
     const name = repo.split("/").pop() ?? repo;
-    const real = projects.filter((p) => !cloudServer(serverOfPath(p.path)) && (p.remote === repo || also(p)));
-    const servers = [LOCAL, ...allServers.map((s) => s.id).filter((id) => id !== LOCAL && serverConnected(id) && !cloudServer(id))];
+    const real = projects.filter((p) => pickable(serverOfPath(p.path)) && (p.remote === repo || also(p)));
+    const servers = [LOCAL, ...allServers.map((s) => s.id).filter((id) => id !== LOCAL && serverConnected(id) && pickable(id))];
     const clones = servers
       .filter((server) => !real.some((p) => serverOfPath(p.path) === server))
       .map((server): Project => ({ path: qualify(`/~/wain/${name}`, server), name, space: null, remote: repo, lastSelected: "" }));

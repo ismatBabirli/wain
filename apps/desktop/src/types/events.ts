@@ -1449,7 +1449,13 @@ ask?: boolean,
 /**
  * The answer to an `--ask`, passed back by Wain. Needs no answer itself.
  */
-reply?: boolean, };
+reply?: boolean, 
+/**
+ * The id of the report from a task on another machine that this message
+ * delivers (#53). Logged, so the bot's server finds it here before it acks
+ * the report, which is what makes delivery exactly once.
+ */
+report?: string, };
 
 export type Model = { 
 /**
@@ -2131,7 +2137,12 @@ boat: BoatStatus | null,
  * A Wain Cloud machine (#857): drawn as no row of its own, and read as
  * "Cloud" wherever a machine is named.
  */
-cloud: boolean, };
+cloud: boolean, 
+/**
+ * The server this machine is reached through (#53), which lists it: no
+ * row in Settings, since it is that server's to add and remove.
+ */
+via: string | null, };
 
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 
