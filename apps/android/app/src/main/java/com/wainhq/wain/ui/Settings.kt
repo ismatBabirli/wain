@@ -45,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.AlertDialog
@@ -113,6 +114,7 @@ private sealed interface Page {
     data object Servers : Page
     data class Server(val id: String) : Page
     data object Licences : Page
+    data object Secrets : Page
     data class Licence(val component: com.wainhq.wain.model.Licences.Component) : Page
 }
 
@@ -134,6 +136,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
                 SettingsRow("Notifications", icon = { Icon(Icons.Outlined.Notifications, null, Modifier.size(20.dp), tint = Wain.secondary) },
                     value = if (com.wainhq.wain.push.Push.enabled && com.wainhq.wain.push.Push.available) "On" else "Off", onClick = notifications)
                 OpenBotRow()
+                SettingsRow("Vault", icon = { Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Secrets) }
             }
             About { pages.add(Page.Licences) }
         }
@@ -141,6 +144,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
             ServerCards(null, open = { pages.add(Page.Server(it)) }, all = {}, add = add)
         }
         is Page.Server -> ServerDetail(page.id, ::pop)
+        Page.Secrets -> SecretsSettings(::pop)
         Page.Licences -> SettingsPage("Open source licences", ::pop) { LicenceList { pages.add(Page.Licence(it)) } }
         is Page.Licence -> SettingsPage(page.component.name, ::pop) { LicenceText(page.component) }
     }
@@ -185,7 +189,7 @@ private fun OpenBotRow() {
 
 /** A page: its bar, then its groups on the card fill, 28dp apart. */
 @Composable
-private fun SettingsPage(title: String, back: () -> Unit, fill: Color = Wain.card, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsPage(title: String, back: () -> Unit, fill: Color = Wain.card, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxSize().background(fill).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
@@ -358,7 +362,7 @@ fun GroupLabel(text: String) = Text(text, Modifier.padding(horizontal = 12.dp), 
 
 /** One 52dp row: an icon, a label, its value on the same line, and where it goes. */
 @Composable
-private fun SettingsRow(
+internal fun SettingsRow(
     label: String, icon: (@Composable () -> Unit)? = null, value: String? = null, trailing: Boolean = true,
     external: Boolean = false, onClick: (() -> Unit)? = null,
 ) {

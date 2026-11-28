@@ -664,6 +664,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::usage::load().await;
 
     crate::remote_asks::forget_unanswered().await;
+    crate::secrets::start().await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
@@ -1120,13 +1121,21 @@ impl Live {
         // Kept by `usage`, not noted here: it outlives the process, so it is
         // loaded from disk, which `note` never sees.
         let usage = crate::usage::readings();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage })
+        // Logged cards, so apart from `asks`, which a client merges into the
+        // transcript: these are already there, and only mark who is waiting.
+        let secrets = crate::secrets::open_cards();
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets })
     }
 
     fn flags(&self) -> LiveFlags {
         let ids = |m: &HashMap<String, Value>| m.keys().cloned().collect();
         LiveFlags {
-            asking: self.asks.iter().filter_map(|a| a["sessionId"].as_str().map(String::from)).collect(),
+            asking: self
+                .asks
+                .iter()
+                .filter_map(|a| a["sessionId"].as_str().map(String::from))
+                .chain(crate::secrets::asking())
+                .collect(),
             tasks: ids(&self.tasks),
             serving: ids(&self.serving),
         }
@@ -2181,6 +2190,15 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         push_unregister(handle: String) => crate::push::push_unregister(handle).await;
         react_to_message(session_id: String, message_id: String, emoji: String) =>
             crate::bots::react::react_to_message(session_id, message_id, emoji, sink).await;
+        // The value rides this call alone and goes straight to a file.
+        answer_secret_request(
+            session_id: String, request_id: String, value: Option<String>, keep: bool,
+            use_saved: Option<bool>, always: Option<bool>, from: Option<String>,
+        ) => crate::secrets::answer_secret_request(session_id, request_id, value, keep, use_saved, always, from, sink).await;
+        set_secret_always(name: String, on: bool) => crate::secrets::set_secret_always(name, on, sink).await;
+        list_secrets() => crate::secrets::list_secrets().await;
+        save_secret(name: String, value: String) => crate::secrets::save_secret(name, value, sink).await;
+        delete_secret(name: String) => crate::secrets::delete_secret(name, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
             crate::issues::card::approve_issue(session_id, card_id, number, sink).await;
         send_issue_to_bot(bot_id: String, issue: crate::issues::IssueRef, note: Option<String>) =>
@@ -2222,8 +2240,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::orchestration::Forward { line, origin, caller, sender, ask }, sink,
         ).await);
         // A bot's server collecting what its tasks here said (#958).
-        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>) =>
-            crate::remote_reports::take(children, ack, forget.unwrap_or_default()).await;
+        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>, secrets: Option<bool>) =>
+            crate::remote_reports::take(children, ack, forget.unwrap_or_default(), secrets.unwrap_or(false)).await;
+        // A bot's server answering its task's ask for a secret: the value
+        // rides this call alone and goes straight to a one-time file.
+        secret_deliver(session_id: String, request_id: String, value: Option<String>) =>
+            crate::secrets::deliver(session_id, request_id, value, sink).await;
         // An asking server collecting its questions' answers here (#1463).
         bot_answers(asks: Vec<String>, ack: Vec<String>, undelivered: Vec<String>) =>
             crate::remote_asks::take(asks, ack, undelivered, &sink).await;

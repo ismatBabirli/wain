@@ -435,10 +435,14 @@ async fn admit(url: &str, token: &str) -> Result<(Socket, Welcome), String> {
 /// An admitted socket to `saved`. A kept login the server refuses — its token
 /// moved, its forward died with a dropped link or a restart there — is dropped
 /// and logged into afresh at once: failing the call instead made every machine
-/// read as holding nothing to a bare id's sweep after a laptop woke.
-async fn connect(saved: &Saved) -> Result<Socket, String> {
+/// read as holding nothing to a bare id's sweep after a laptop woke. With
+/// `private`, an address that would carry the call in the clear is refused.
+async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
     let was_kept = saved.ssh.is_some() && kept(&saved.id).is_some();
     let (url, token) = reach(saved).await?;
+    // Checked on each address about to be used, not one read earlier: a login
+    // that fails between the two falls back to another.
+    refuse_plain(private, &url)?;
     match admit(&url, &token).await {
         Ok((ws, _)) => Ok(ws),
         Err(e) => {
@@ -447,9 +451,17 @@ async fn connect(saved: &Saved) -> Result<Socket, String> {
                 return Err(e);
             }
             let (url, token) = reach(saved).await?;
+            refuse_plain(private, &url)?;
             admit(&url, &token).await.map(|(ws, _)| ws).inspect_err(|_| drop_login(&saved.id, &url))
         }
     }
+}
+
+fn refuse_plain(private: bool, url: &str) -> Result<(), String> {
+    if private && !private_url(url) {
+        return Err(format!("it is reached over unencrypted {url}, so no secret goes there. Reach it over SSH or a wss:// address."));
+    }
+    Ok(())
 }
 
 /// Drops `id`'s kept login if it is the one at `url` — only the login that
@@ -463,7 +475,28 @@ fn drop_login(id: &str, url: &str) {
 
 /// Runs serve command `cmd` on `saved`: connect, ask, close.
 pub async fn call(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
-    let mut ws = connect(saved).await.map_err(|e| format!("{}: {e}", saved.name))?;
+    call_on(saved, cmd, args, false).await
+}
+
+/// [`call`], refused where the link would carry `args` in the clear: a
+/// `ws://` address off this host. Loopback covers an SSH login's forward.
+pub async fn call_private(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
+    call_on(saved, cmd, args, true).await
+}
+
+/// `wss://`, or `ws://` to this host alone.
+pub(crate) fn private_url(url: &str) -> bool {
+    if url.starts_with("wss://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("ws://") else { return false };
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result<Value, String> {
+    let mut ws = connect(saved, private).await.map_err(|e| format!("{}: {e}", saved.name))?;
     ws.send(Message::text(json!({ "id": 1, "cmd": cmd, "args": args }).to_string()))
         .await
         .map_err(|e| e.to_string())?;
@@ -530,7 +563,7 @@ async fn probe(saved: Saved) -> Row {
     if saved.off {
         return Row { saved, status: "off", error: None };
     }
-    match connect(&saved).await {
+    match connect(&saved, false).await {
         Ok(mut ws) => {
             ws.close(None).await.ok();
             Row { saved, status: "connected", error: None }
@@ -781,7 +814,7 @@ mod tests {
         };
         tunnels().insert(saved.id.clone(), ssh::Tunnel::standing_in(dead_port));
 
-        let ws = connect(&saved).await;
+        let ws = connect(&saved, false).await;
         assert!(ws.is_ok(), "{:?}", ws.err());
         assert!(kept(&saved.id).is_none(), "the stale login is gone");
     }

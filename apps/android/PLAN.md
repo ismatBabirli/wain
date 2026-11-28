@@ -132,6 +132,13 @@ reads and drives it over the same WebSocket the desktop and iOS use
   `send_msg` with its tag, link and body and `issueIds`, or
   `send_issue_to_bot`, so nothing goes through New task. Share is the
   system share sheet with the title and link; neither page opens a browser.
+- **Secrets** (#69, the desktop's [secrets.md](../desktop/docs/secrets.md)):
+  `wain secret request`'s card (`SecretCard.kt`) in the chat, a bot's chat and
+  under the row, answered through `answer_secret_request`; its closed lines in
+  both chats; Settings › Vault (`SecretsSettings.kt`), one machine at a time.
+  A value lives in plain `remember`, never saved state, and is cleared once
+  sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
+  answered card's prompt carries the file's path.
 
 Left for the tasks building on this: creating, editing or running a routine
 from the phone (the wire has list, pause and delete), the rest of Settings,
