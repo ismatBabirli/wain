@@ -44,8 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wainhq.wain.model.RoutinePlaces
 import com.wainhq.wain.model.nextRunLabel
-import com.wainhq.wain.model.routineOrder
 import com.wainhq.wain.model.scheduleLabel
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
@@ -64,9 +64,10 @@ import java.util.Date
 private data class Owned(val server: String, val bot: Bot, val routine: Routine)
 
 /**
- * Every routine of every bot on the shown machines, soonest first and paused last. The switch
- * pauses one, a long press deletes it, a tap opens its bot's chat. Making or changing one is the
- * bot's to do, since the wire has list, pause and delete only.
+ * Every routine of every bot on the shown machines, active above paused and soonest first, ranked
+ * once so a row stays put while the tab is open. The switch pauses one, a long press deletes it,
+ * a tap opens its bot's chat. Making or changing one is the bot's to do, since the wire has list,
+ * pause and delete only.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -77,6 +78,7 @@ fun RoutinesTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButt
     val haptics = LocalHapticFeedback.current
     // Per bot, so a bot whose read fails keeps what it last said.
     val read = remember { mutableStateMapOf<String, List<Routine>>() }
+    val places = remember { RoutinePlaces() }
     var error by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<Owned?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -88,14 +90,14 @@ fun RoutinesTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButt
         while (true) {
             for ((server, bot) in up) {
                 runCatching { decodeList<Routine>(store.call(server, "list_routines", jsonOf("botId" to bot.id))) }
-                    .onSuccess { read["$server/${bot.id}"] = it }
+                    .onSuccess { places.read(server, it); read["$server/${bot.id}"] = it }
             }
             now = System.currentTimeMillis()
             delay(60_000)
         }
     }
 
-    val rows = routineOrder(bots.flatMap { (s, b) -> read["$s/${b.id}"].orEmpty().map { Owned(s, b, it) } }) { it.routine }
+    val rows = places.order(bots.flatMap { (s, b) -> read["$s/${b.id}"].orEmpty().map { Owned(s, b, it) } }, { it.server }) { it.routine }
     val asked = bots.firstOrNull { it.second.name.equals("Wain", ignoreCase = true) } ?: bots.firstOrNull()
     val time = { ms: Long -> DateFormat.getTimeFormat(context).format(Date(ms)) }
     val day = { ms: Long -> DateFormat.format("MMM d", ms).toString() }
