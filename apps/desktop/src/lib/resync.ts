@@ -1,5 +1,5 @@
 import type { AgentEvent, QueueChangedEvent, SessionServingEvent } from "@/types/events";
-import { retireOldestProvisional } from "@/lib/provisional";
+import { isReaderPrompt, retireOldestProvisional } from "@/lib/provisional";
 
 /// What a `wain-serve` sends on every connect: what lives in its memory and in
 /// no log. A request is only ever answerable by the child that asked, so this
@@ -52,8 +52,8 @@ export function mergeMissed(current: AgentEvent[], held: AgentEvent[], fresh: Ag
   const arrived = current.filter((e, i) => i > lastHeld && !freshIds.has(e.id));
   for (const e of fresh) {
     // One that arrived live already retired its own provisional prompt.
-    const retire = e.payload.type === "user_message" && !have.has(e.id);
-    events = [...(retire ? retireOldestProvisional(events) : events), e];
+    const retire = isReaderPrompt(e) && !have.has(e.id);
+    events = [...(retire ? retireOldestProvisional(events, e) : events), e];
   }
   return [...events, ...arrived];
 }
@@ -70,5 +70,5 @@ export function appendLive(events: AgentEvent[], event: AgentEvent): AgentEvent[
   if (event.payload.type === "api_retry" && events.at(-1)?.payload.type === "api_retry") {
     return [...events.slice(0, -1), event];
   }
-  return [...(event.payload.type === "user_message" ? retireOldestProvisional(events) : events), event];
+  return [...(isReaderPrompt(event) ? retireOldestProvisional(events, event) : events), event];
 }
