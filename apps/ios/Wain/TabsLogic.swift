@@ -64,14 +64,19 @@ struct BotFact {
     var unread = false
     var working = false
     var active: Date?
+    /// Its place from the desktop's drag; nil while unplaced.
+    var order: Int? = nil
 }
 
-/// The roster's order: waiting on the reader, unread, working, the rest; newest activity first within each.
+/// The roster's order: waiting on the reader, unread, working, the rest; within each, the
+/// desktop's order, then newest activity first for bots never placed.
 func botOrder(_ bots: [BotFact]) -> [String] {
     func rank(_ b: BotFact) -> Int { b.waiting ? 0 : b.unread ? 1 : b.working ? 2 : 3 }
     return bots.enumerated().sorted { a, b in
         let (ra, rb) = (rank(a.element), rank(b.element))
         if ra != rb { return ra < rb }
+        let (oa, ob) = (a.element.order ?? .max, b.element.order ?? .max)
+        if oa != ob { return oa < ob }
         let (ta, tb) = (a.element.active ?? .distantPast, b.element.active ?? .distantPast)
         return ta != tb ? ta > tb : a.offset < b.offset
     }.map(\.element.id)
