@@ -15,12 +15,14 @@ import com.wainhq.wain.wire.WainError
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.PrMark
 import com.wainhq.wain.wire.Queued
+import com.wainhq.wain.wire.Routine
 import com.wainhq.wain.wire.SessionItem
 import com.wainhq.wain.wire.Snapshot
 import com.wainhq.wain.wire.StallRow
 import com.wainhq.wain.wire.StatusEvent
 import com.wainhq.wain.wire.arr
 import com.wainhq.wain.wire.bool
+import com.wainhq.wain.wire.decodeList
 import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.get
 import com.wainhq.wain.wire.int
@@ -48,6 +50,31 @@ class BotState {
     val unsent = mutableStateMapOf<SessionKey, AgentPick>()
     /** The session an agent switch goes to, minted once and kept until it lands. */
     internal val switches = mutableMapOf<SessionKey, SessionKey>()
+}
+
+/** A bot's routines; null where the read failed, which keeps what is on screen. */
+suspend fun Store.routines(server: String, botId: String): List<Routine>? =
+    runCatching { decodeList<Routine>(call(server, "list_routines", jsonOf("botId" to botId))) }.getOrNull()
+
+/** Turns a routine off or on. Throws why it could not. */
+suspend fun Store.setRoutinePaused(server: String, id: String, paused: Boolean) {
+    call(server, "set_routine_paused", jsonOf("id" to id, "paused" to paused))
+}
+
+/** Deletes a routine. Throws why it could not. */
+suspend fun Store.deleteRoutine(server: String, id: String) {
+    call(server, "delete_routine", jsonOf("id" to id))
+}
+
+/**
+ * Renames a routine and rewrites its instructions, keeping its id, schedule and paused state. The
+ * server trims both and refuses an empty one or a name the bot already uses; one from before
+ * `update_routine` answers `unknown command`. Throws why, else answers the routine as saved.
+ */
+suspend fun Store.updateRoutine(server: String, id: String, name: String, prompt: String): Routine? = try {
+    decodeOrNull<Routine>(call(server, "update_routine", jsonOf("id" to id, "name" to name, "prompt" to prompt)))
+} catch (e: Exception) {
+    throw if (e.message.orEmpty().contains("unknown command")) WainError("Update ${name(server)} to edit routines.") else e
 }
 
 /** A bot's task that waits on the reader: a PR ready to merge, or a task gone quiet. */
