@@ -1,6 +1,5 @@
 package com.wainhq.wain.ui
 
-import android.text.format.DateFormat
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -17,12 +16,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -45,7 +39,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.RoutinePlaces
-import com.wainhq.wain.model.nextRunLabel
 import com.wainhq.wain.model.scheduleLabel
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
@@ -58,7 +51,6 @@ import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.jsonOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.Date
 
 /** A routine with the bot it belongs to. */
 private data class Owned(val server: String, val bot: Bot, val routine: Routine)
@@ -66,14 +58,13 @@ private data class Owned(val server: String, val bot: Bot, val routine: Routine)
 /**
  * Every routine of every bot on the shown machines, active above paused and soonest first, ranked
  * once so a row stays put while the tab is open. The switch pauses one, a long press deletes it,
- * a tap opens its bot's chat. Making or changing one is the bot's to do, since the wire has list,
- * pause and delete only.
+ * a tap opens its bot's chat. Its name and instructions are edited from that bot's Tasks sheet;
+ * making one or changing when it runs is the bot's to do.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun RoutinesTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: Boolean) {
     val store = LocalStore.current
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     // Per bot, so a bot whose read fails keeps what it last said.
@@ -99,8 +90,6 @@ fun RoutinesTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButt
 
     val rows = places.order(bots.flatMap { (s, b) -> read["$s/${b.id}"].orEmpty().map { Owned(s, b, it) } }, { it.server }) { it.routine }
     val asked = bots.firstOrNull { it.second.name.equals("Wain", ignoreCase = true) } ?: bots.firstOrNull()
-    val time = { ms: Long -> DateFormat.getTimeFormat(context).format(Date(ms)) }
-    val day = { ms: Long -> DateFormat.format("MMM d", ms).toString() }
 
     fun act(server: String, cmd: String, args: Map<String, Any?>, fail: String, undo: () -> Unit = {}) = scope.launch {
         runCatching { store.call(server, cmd, jsonOf(*args.toList().toTypedArray())) }
@@ -145,16 +134,10 @@ fun RoutinesTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButt
                     Column(Modifier.weight(1f)) {
                         Text(r.name, style = Wain.Font.body.copy(lineHeight = 24.sp, color = if (r.paused) Wain.secondary else Wain.text),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${scheduleLabel(r)} · ${nextRunLabel(r, now, time, day)}", style = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight = 20.sp,
+                        Text("${scheduleLabel(r)} · ${nextRunText(r, now)}", style = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight = 20.sp,
                             color = Wain.secondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    Switch(
-                        !r.paused, { on -> haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); setPaused(o, !on) },
-                        enabled = store.serverState[o.server] == ConnState.Connected,
-                        colors = SwitchDefaults.colors(checkedTrackColor = Wain.add, checkedThumbColor = Wain.onColor, checkedBorderColor = Wain.add,
-                            uncheckedTrackColor = Wain.page, uncheckedThumbColor = Wain.tertiary, uncheckedBorderColor = Wain.tertiary),
-                        modifier = Modifier.semantics { contentDescription = if (r.paused) "Turn on ${r.name}" else "Turn off ${r.name}" },
-                    )
+                    RoutineSwitch(r, store.serverState[o.server] == ConnState.Connected) { setPaused(o, it) }
                 }
             }
             item("foot") {
@@ -171,21 +154,12 @@ fun RoutinesTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButt
         }
     }
     deleting?.let { o ->
-        AlertDialog(
-            onDismissRequest = { deleting = null },
-            containerColor = Wain.card,
-            title = { Text("Delete ${o.routine.name}?", style = Wain.Font.headline) },
-            text = { Text("${o.bot.name} stops running it. Ask the bot to set it up again.", style = Wain.Font.subhead.copy(color = Wain.secondary)) },
-            confirmButton = {
-                TextButton({
-                    deleting = null
-                    val key = "${o.server}/${o.bot.id}"
-                    read[key] = read[key].orEmpty().filter { it.id != o.routine.id }
-                    act(o.server, "delete_routine", mapOf("id" to o.routine.id), "Couldn't delete it")
-                }) { Text("Delete", color = Wain.destructive) }
-            },
-            dismissButton = { TextButton({ deleting = null }) { Text("Cancel", color = Wain.secondary) } },
-        )
+        DeleteRoutineDialog(o.routine.name, o.bot.name, dismiss = { deleting = null }) {
+            deleting = null
+            val key = "${o.server}/${o.bot.id}"
+            read[key] = read[key].orEmpty().filter { it.id != o.routine.id }
+            act(o.server, "delete_routine", mapOf("id" to o.routine.id), "Couldn't delete it")
+        }
     }
 }
 

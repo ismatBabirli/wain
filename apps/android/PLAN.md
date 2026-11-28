@@ -23,7 +23,9 @@ reads and drives it over the same WebSocket the desktop and iOS use
   most urgent place; Bots is the roster, waiting first, and a bot's chat says
   "<machine> · N tasks" under its name and labels a reply to a routine run's
   report with the routine; Tasks is the list below; Routines is every bot's routines
-  (`list_routines`, pause, delete), soonest first. Home's yellow badge counts
+  (`list_routines`, pause, delete), soonest first. A bot's Tasks sheet lists
+  that bot's routines under its tasks, and a tap opens one to edit its name and
+  instructions (`update_routine`, `ui/BotRoutines.kt`). Home's yellow badge counts
   what waits; Bots' red one counts bots with unread replies.
 - **Machines**, where the gear was: the button leading every top bar, its dot
   the worst of the shown machines, opening a sheet that shows every machine or

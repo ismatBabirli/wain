@@ -152,7 +152,7 @@ private struct WaitingRow: View {
             case .ask:
                 Button { nav.open(.session(key)) } label: { head(title, item, dot: true) }.buttonStyle(RowButtonStyle())
                 // Every card the session holds, in the one row it has.
-                ForEach(store.asks[key] ?? []) { AskCard(key: key, event: $0, bare: true) }
+                ForEach(store.cards(key)) { AskCard(key: key, event: $0, bare: true) }
             case .merge:
                 mergeRow(key, item, title)
             default:

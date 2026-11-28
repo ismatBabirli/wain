@@ -111,6 +111,8 @@ data class Routine(
     val id: String,
     val botId: String = "",
     val name: String = "",
+    /** What a run is told to do: the instructions the details view edits. */
+    val prompt: String = "",
     val schedule: RoutineSchedule = RoutineSchedule(),
     val paused: Boolean = false,
     /** RFC3339; none while paused. */

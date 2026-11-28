@@ -3,19 +3,20 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// Where Settings can go: a server's page, every server, Dictation, Notifications, Privacy, the licences.
+/// Where Settings can go: a server's page, every server, Dictation, Notifications, Privacy, Vault, the licences.
 enum SettingsPage: Hashable {
     case server(UUID)
     case servers
     case dictation
     case notifications
     case privacy
+    case vault
     case licences
     case licence(Licences.Component)
 }
 
-/// The one Settings screen: a card per server, then Add server, Dictation, Notifications
-/// and about. Opened on one server's page when a banner's Fix asks.
+/// The one Settings screen: a card per server, then Add server, Dictation, Notifications,
+/// Privacy, Vault and about. Opened on one server's page when a banner's Fix asks.
 struct SettingsView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -43,6 +44,10 @@ struct SettingsView: View {
                         }
                         RowDivider(inset: 48)
                         NavigationLink(value: SettingsPage.privacy) { SettingsRow("Privacy", icon: "hand.raised") }
+                        RowDivider(inset: 48)
+                        NavigationLink(value: SettingsPage.vault) {
+                            SettingsRow("Vault", icon: "lock")
+                        }
                         if !store.allBots.isEmpty || !launchBot.isEmpty {
                             RowDivider(inset: 48)
                             launchBotRow
@@ -85,6 +90,7 @@ struct SettingsView: View {
                 case .dictation: DictationSettings()
                 case .notifications: NotificationSettings()
                 case .privacy: PrivacySettings()
+                case .vault: SecretsSettings()
                 case .licences: LicencesView()
                 case .licence(let c): LicenceView(component: c)
                 }
@@ -979,7 +985,7 @@ enum LaunchBot {
     }
 }
 
-private func switchRow(_ label: String, _ on: Binding<Bool>) -> some View {
+func switchRow(_ label: String, _ on: Binding<Bool>) -> some View {
     Toggle(label, isOn: on)
         .toggleStyle(SwitchStyle())
         .font(Theme.Font.body)

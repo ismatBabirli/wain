@@ -226,6 +226,8 @@ struct Bot: Codable, Hashable {
     /// That greeting as the server words it now: the welcome, then the
     /// question for the user's name while no bot knows it. Absent from an older server.
     var greeting: [String]? = nil
+    /// Its place in the list, set by dragging it in the desktop sidebar; absent while unplaced.
+    var order: Int? = nil
 }
 
 /// `bot_previews`' answer per chat: its row's line, worded by the server ("You: …", "Reacted 👍 to …", or the newest reply), and how many replies came since the reader last wrote.
@@ -287,6 +289,9 @@ struct LiveState: Decodable {
     let stalls: [Lenient<BotStalls>]?
     /// Each agent's newest usage reading on this server; absent from an older one.
     let usage: [Lenient<UsageReading>]?
+    /// Open secret cards, apart from `asks`: logged, so no turn ending strands them.
+    /// Absent from a server that predates them.
+    let secrets: [AgentEvent]?
 }
 
 /// `usage_changed`: the server's whole list again, whenever one reading moves.
@@ -532,6 +537,47 @@ struct QuestionsRequest: Decodable, Hashable {
     let questions: [Question]
 }
 
+/// `wain secret request`'s card. Logged, unlike a permission card, and
+/// closed only by a `secret_answered` naming its `requestId`.
+struct SecretRequest: Decodable, Hashable {
+    let requestId: String
+    let name: String
+    let label: String?
+    let reason: String
+    let url: String?
+    /// Every secret saved on the machine that answers.
+    let savedNames: [String]?
+    /// The saved one offered first; absent where none comes close.
+    let closest: String?
+    /// The task's own record of asking its bot on another machine: a line here, never a card.
+    let bot: Bool?
+    /// Set in a bot's chat: the task on another machine the card answers.
+    let task: SecretTask?
+}
+
+/// The task on another machine a bot's secret card answers.
+struct SecretTask: Decodable, Hashable {
+    let sessionId: String
+    let title: String
+    /// The machine's name, for the card.
+    let machine: String
+    /// Its id in the bot's server's list, which a machine shared through that server is keyed by.
+    let machineId: String?
+}
+
+/// How a secret card closed: `saved`, `declined`, `replaced` or `used`. Never the value.
+struct SecretAnswer: Decodable, Hashable {
+    let requestId: String
+    let name: String
+    let outcome: String
+    let kept: Bool?
+    let auto: Bool?
+    let task: SecretTask?
+
+    /// A card a newer one replaced closes silently: the newer card is the row.
+    var draws: Bool { ["saved", "declined", "used"].contains(outcome) }
+}
+
 /// A picture on a prompt or a tool result. `path` is the archived copy under
 /// `~/.wain/attachments`, read through the server's `/file`.
 struct ImageRef: Decodable, Hashable {
@@ -599,6 +645,8 @@ enum Payload: Decodable {
     case reaction(messageId: String, emoji: String, byUser: Bool = false)
     /// The task moved to another agent (#1414). Draws nothing: the reader picked it.
     case agentSwitched(to: String)
+    case secretRequested(SecretRequest)
+    case secretAnswered(SecretAnswer)
     case error(String)
     case other(String)
 
@@ -682,6 +730,10 @@ enum Payload: Decodable {
                                  byUser: (try? c.decode(Bool.self, forKey: "byUser")) ?? false)
             case "agent_switched":
                 self = .agentSwitched(to: try c.decode(String.self, forKey: "to"))
+            case "secret_requested":
+                self = .secretRequested(try SecretRequest(from: decoder))
+            case "secret_answered":
+                self = .secretAnswered(try SecretAnswer(from: decoder))
             default:
                 self = .other(type)
             }

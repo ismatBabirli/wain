@@ -62,6 +62,18 @@ final class TabsLogicTests: XCTestCase {
         XCTAssertEqual(order, ["waiting", "unread", "working", "rest-new", "rest-old", "never"])
     }
 
+    /// The desktop's order beats recency within a tier, never across one (#89).
+    func testBotOrderPlacedWithinTier() {
+        let order = botOrder([
+            BotFact(id: "idle-new", active: at(90)),
+            BotFact(id: "second", active: at(5), order: 1),
+            BotFact(id: "first", active: at(2), order: 0),
+            BotFact(id: "waiting", waiting: true, active: at(1), order: 2),
+            BotFact(id: "idle-old", active: at(3)),
+        ])
+        XCTAssertEqual(order, ["waiting", "first", "second", "idle-new", "idle-old"])
+    }
+
     // MARK: Routines
 
     func testRoutineOrder() {

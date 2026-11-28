@@ -375,6 +375,8 @@ private struct BotRowView: View {
                         .strikethrough(undone).lineLimit(1)
                 }
                 .font(Theme.Font.subhead)
+            case .secret(let e):
+                SecretLine(key: key, event: e)
             }
         }
     }
@@ -386,11 +388,16 @@ private struct BotRowView: View {
         }
     }
 
-    /// The task by its index entry, or by a prefix of its id as `wain session send` takes one.
+    /// The task by its index entry, or by a prefix of its id as `wain session send` takes one: on the
+    /// bot's server first, then on any server, since a task on another machine (`--machine`) lives on
+    /// that machine's server, reached as a shared one or a paired one. A server the list hides as a
+    /// copy is left out, or one machine held twice finds the task twice and names neither.
     private func task(_ id: String) -> SessionKey? {
         let exact = SessionKey(server: key.server, id: id)
         if store.items[exact] != nil { return exact }
-        let hits = store.items.keys.filter { $0.server == key.server && $0.id.hasPrefix(id.lowercased()) }
+        let hits = store.items.keys.filter { !store.covered.contains($0.server) && $0.id.hasPrefix(id.lowercased()) }
+        let own = hits.filter { $0.server == key.server }
+        if own.count == 1 { return own[0] }
         return hits.count == 1 ? hits[0] : nil
     }
 
