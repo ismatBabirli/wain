@@ -5,6 +5,7 @@ import com.wainhq.wain.model.HomeEntry
 import com.wainhq.wain.model.HomeKind
 import com.wainhq.wain.model.HomeSection
 import com.wainhq.wain.model.MachineDot
+import com.wainhq.wain.model.RoutinePlaces
 import com.wainhq.wain.model.botOrder
 import com.wainhq.wain.model.chipSpoken
 import com.wainhq.wain.model.homeSections
@@ -96,6 +97,23 @@ class TabsTest {
             r("soon", next = "2026-11-13T12:30:00Z"), r("unscheduled"),
         )
         assertEquals(listOf("soon", "later", "unscheduled", "paused"), routineOrder(list) { it }.map { it.name })
+    }
+
+    @Test fun aRoutineKeepsThePlaceItWasFirstReadIn() {
+        val places = RoutinePlaces()
+        places.read("mac", listOf(r("paused", paused = true), r("later", next = "2026-11-13T18:00:00Z"), r("soon", next = "2026-11-13T12:30:00Z")))
+        // soon paused and paused resumed, both staying put; later ran, its next run now past new's.
+        val now = listOf(
+            "mac" to r("paused"), "mac" to r("later", next = "2026-11-14T18:00:00Z"), "mac" to r("soon", paused = true),
+            "mac" to r("new", next = "2026-11-13T20:00:00Z"), "mac" to r("quiet", paused = true),
+        )
+        places.read("mac", now.map { it.second })
+        val order = { list: List<Pair<String, Routine>> -> places.order(list, { it.first }) { it.second }.map { "${it.first} ${it.second.name}" } }
+        assertEquals(listOf("mac soon", "mac later", "mac new", "mac paused", "mac quiet"), order(now))
+        // The same id on another machine is its own routine, placed by its own first read.
+        val box = "box" to r("soon", next = "2026-11-13T12:10:00Z")
+        places.read("box", listOf(box.second))
+        assertEquals("box soon", order(now + box).first())
     }
 
     private fun reading(h: String, five: Double?, limited: Boolean = false, weekly: Double? = null) = UsageReading(
