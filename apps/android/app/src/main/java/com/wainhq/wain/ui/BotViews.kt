@@ -288,7 +288,7 @@ fun BotUserBubble(text: String, images: List<ImageRef> = emptyList(), reaction: 
     Column(Modifier.fillMaxWidth().padding(start = 48.dp), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // A message of pictures alone has no bubble, so the badge sits on the first one's corner.
         if (images.isNotEmpty()) BoxWithConstraints {
-            Thumbnails(images, end = true)
+            Thumbnails(images, end = true, sent = true)
             val wide = minOf(maxWidth, 72.dp * images.size + 4.dp * (images.size - 1))
             if (text.isEmpty()) reaction?.let { Box(Modifier.align(Alignment.TopEnd).hung(x = -wide - 32.dp)) { ReactionBadge(it) } }
         }
@@ -310,12 +310,17 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
     val store = LocalStore.current
     var expanded by remember { mutableStateOf(false) }
 
-    /** The task by its index entry, or by a prefix of its id as `wain session send` takes one. */
+    /**
+     * The task by its index entry, or by a prefix of its id as `wain session send` takes one: on the
+     * bot's server first, then on any server, since a task on another machine (`--machine`) is that
+     * machine's, reached as a shared server or a paired one.
+     */
     fun task(id: String): SessionKey? {
         val exact = SessionKey(key.server, id)
         if (store.items[exact] != null) return exact
-        val hits = store.items.keys.filter { it.server == key.server && it.id.startsWith(id.lowercase()) }
-        return hits.singleOrNull()
+        val prefix = id.lowercase()
+        val hits = store.items.keys.filter { it.id.startsWith(prefix) }
+        return hits.filter { it.server == key.server }.singleOrNull() ?: hits.singleOrNull()
     }
 
     @Composable
@@ -392,6 +397,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
                     ),
                 )
             }
+            is BotItem.Secret -> SecretAnswerLine(item.answer, key.server)
             is BotItem.Sent -> {}
         }
     }
@@ -399,7 +405,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
 
 /** A face and a name, inline in a line of the chat; a tap opens it where there is something to open. */
 @Composable
-private fun Chip(seed: String, bot: Bot?, title: String, open: (() -> Unit)?, size: androidx.compose.ui.unit.Dp = 18.dp) {
+internal fun Chip(seed: String, bot: Bot?, title: String, open: (() -> Unit)?, size: androidx.compose.ui.unit.Dp = 18.dp) {
     Row(
         Modifier.clip(RoundedCornerShape(6.dp)).clickable(enabled = open != null) { open?.invoke() },
         verticalAlignment = Alignment.CenterVertically,

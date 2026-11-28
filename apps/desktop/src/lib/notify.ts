@@ -19,6 +19,9 @@ import { playNotification } from "@/lib/sound";
 /// On Linux the banner is posted silent and the window plays the app's own
 /// clip: a server's sound is whatever that desktop chose, often nothing, and
 /// the Mac's banner sound has no Linux twin to name.
+///
+/// A caller asks `viewedElsewhere` first: a chat the reader's phone shows is
+/// read there, and the desk should not chime about it.
 export function notifyOS(sessionId: string, kind: NoticeKind, title: string, body: string) {
   if (IS_LINUX) playNotification();
   void invoke("notify_session", { sessionId, kind, title, body }).catch(() => {});

@@ -172,8 +172,24 @@ pub async fn run(port: u16) -> Result<()> {
     if let Ok(exe) = std::env::current_exe() {
         let _ = STARTED_FROM.set((exe.clone(), stamp_of(&exe)));
     }
+    // Taken off the environment so no agent inherits it.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(wain_proto::SELF_RESTART_ENV).is_some() {
+        std::env::remove_var(wain_proto::SELF_RESTART_ENV);
+        RESTARTS_ITSELF.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let sink = Sink::new(|event, payload| HUB.publish(event, &payload));
     let home = start_core(sink.clone()).await?;
+    // `wain server stop` with no systemd signals this pid alone, and no cgroup
+    // takes the agents down beside it, so the server ends its own tree.
+    #[cfg(target_os = "linux")]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            term.recv().await;
+            shut_down(0).await;
+        }
+    });
     // A login shell, which a heavy profile makes slow, so not before the bind.
     // The heartbeat is the only reader.
     let beat_home = home.clone();
@@ -502,6 +518,10 @@ async fn shut_down(code: i32) -> ! {
     if code == RESTART_CODE {
         respawn();
     }
+    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+    if code == RESTART_CODE && RESTARTS_ITSELF.load(std::sync::atomic::Ordering::Relaxed) {
+        respawn();
+    }
     // `_exit`, not `process::exit`: once a phone's dictation has loaded a
     // model, ggml-metal's atexit handler aborts (lib.rs's `RunEvent::Exit`
     // says how), which would end every stop and restart as 134, not `code`.
@@ -510,31 +530,49 @@ async fn shut_down(code: i32) -> ! {
 
 /// Named to the server [`respawn`] starts: the pid it waits out before taking
 /// `serve.lock`, which the old one holds until it is gone.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const RESTART_AFTER: &str = "WAIN_RESTART_AFTER";
 
-/// Windows has no systemd to bring back a server that exits [`RESTART_CODE`],
-/// so it starts its own successor, with the arguments it was given — a login
-/// `Run` command's `--log` and `--env` among them — and no window. Started
-/// after the tree is killed, or it would be killed with it.
-#[cfg(all(windows, not(feature = "desktop")))]
+/// A server [`wain_proto::SELF_RESTART_ENV`] marked: Linux with no systemd.
+#[cfg(target_os = "linux")]
+static RESTARTS_ITSELF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where nothing brings back a server that exits [`RESTART_CODE`] — Windows,
+/// and Linux with no systemd — it starts its own successor, with the arguments
+/// it was given (a login `Run` command's `--log` and `--env` among them), its
+/// output where this one's went, and no window. Started after the tree is
+/// killed, or it would be killed with it.
+#[cfg(all(any(windows, target_os = "linux"), not(feature = "desktop")))]
 fn respawn() {
-    use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
     let Ok(exe) = std::env::current_exe() else { return };
-    let started = std::process::Command::new(exe)
+    // The path taken at start: once an update renamed a new binary over it,
+    // Linux's `current_exe` names the deleted old one.
+    #[cfg(target_os = "linux")]
+    let Some(exe) = STARTED_FROM.get().map(|(exe, _)| exe.clone()) else { return };
+    let mut command = std::process::Command::new(exe);
+    command
         .args(std::env::args_os().skip(1))
         .env(RESTART_AFTER, std::process::id().to_string())
-        .stdin(std::process::Stdio::null())
-        .creation_flags(crate::platform::CREATE_NO_WINDOW | 0x0000_0200) // CREATE_NEW_PROCESS_GROUP
-        .spawn();
-    if let Err(e) = started {
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::platform::CREATE_NO_WINDOW | 0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        command.env(wain_proto::SELF_RESTART_ENV, "1").process_group(0);
+    }
+    if let Err(e) = command.spawn() {
         eprintln!("[serve] could not start the next server: {e}");
     }
 }
 
 /// Waits for the server this one replaces to exit, up to 30s, then forgets
 /// its pid so no agent inherits the variable.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 async fn wait_for_predecessor() {
     let Some(pid) = std::env::var(RESTART_AFTER).ok().and_then(|p| p.parse::<u32>().ok()) else { return };
     std::env::remove_var(RESTART_AFTER);
@@ -578,7 +616,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     // each other's socket and rewrite one index whole, each over the other.
     // A socket that answers is a Wain already living here.
     let home = store::get_home_app_dir().await?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     wait_for_predecessor().await;
     // Held for the life of the process. The socket check below alone lets
     // two servers starting at once both pass it, since neither has bound yet.
@@ -626,11 +664,13 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::usage::load().await;
 
     crate::remote_asks::forget_unanswered().await;
+    crate::secrets::start().await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
+    tokio::spawn(crate::harness::opencode::service::run());
     // Agents this server spawns reach it through `wain`, so it serves the
     // socket the desktop app does — under `WAIN_HOME` where that is set.
     tokio::spawn(async move {
@@ -825,7 +865,7 @@ fn same_token(given: &str, token: &str) -> bool {
 /// directly and reaching it through a Mac that shares it (#1404) holds the
 /// token itself, so hashing that matches the two. One-way, so the welcome
 /// that carries it through a relay gives the token to no one.
-fn server_id(token: &str) -> String {
+pub fn server_id(token: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(format!("wain-server\0{token}"))[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -864,8 +904,7 @@ struct HostOffer {
     browser: bool,
 }
 
-/// The app connected to its own server, and the calls waiting on it. One at a
-/// time: a second app on one home replaces the first.
+/// The app connected to its own server, and the calls waiting on it.
 struct Host {
     connection: u64,
     browser: bool,
@@ -873,24 +912,66 @@ struct Host {
     waiting: HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, Value>>>,
 }
 
-static HOST: Mutex<Option<Host>> = Mutex::new(None);
+/// Every connection that offered to host, oldest first; the newest answers.
+///
+/// A list, not one slot, because connections close out of order: an app
+/// relaunching, or a stalled connect finishing after its retry. With one slot
+/// the last to close emptied it while an app was still connected, so for the
+/// rest of that app's run `wain machine` edits landed in `servers.json` with
+/// their reload sent to nobody (#51).
+#[derive(Default)]
+struct Hosts(Vec<Host>);
+
+impl Hosts {
+    fn current(&mut self) -> Option<&mut Host> {
+        self.0.last_mut()
+    }
+
+    fn offer(&mut self, host: Host) {
+        self.0.push(host);
+    }
+
+    /// Drops `connection`'s offer; dropping its waiters answers every call on it.
+    fn leave(&mut self, connection: u64) -> Left {
+        let Some(at) = self.0.iter().position(|h| h.connection == connection) else { return Left::Unseen };
+        let was_current = at + 1 == self.0.len();
+        self.0.remove(at);
+        match (was_current, self.0.is_empty()) {
+            (false, _) => Left::Unseen,
+            (true, false) => Left::HandedOn,
+            (true, true) => Left::NoHost,
+        }
+    }
+}
+
+/// What a connection closing did to who hosts.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// Nothing anyone sees: it was not answering.
+    Unseen,
+    /// An earlier connection, still open, answers now.
+    HandedOn,
+    NoHost,
+}
+
+static HOSTS: Mutex<Hosts> = Mutex::new(Hosts(Vec::new()));
 static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn host() -> std::sync::MutexGuard<'static, Option<Host>> {
-    HOST.lock().unwrap_or_else(|e| e.into_inner())
+fn host_list() -> std::sync::MutexGuard<'static, Hosts> {
+    HOSTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the connected app runs browser steps itself.
 pub fn host_browser() -> bool {
-    host().as_ref().is_some_and(|h| h.browser)
+    host_list().current().is_some_and(|h| h.browser)
 }
 
 /// Asks the app connected as host. `None` where no app is connected; an app
 /// that leaves mid-call answers an error, since the step may have half run.
 pub async fn host_call(cmd: &str, args: Value) -> Option<Result<Value, Value>> {
     let answer = {
-        let mut host = host();
-        let host = host.as_mut()?;
+        let mut hosts = host_list();
+        let host = hosts.current()?;
         let call = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         host.waiting.insert(call, tx);
@@ -1040,13 +1121,21 @@ impl Live {
         // Kept by `usage`, not noted here: it outlives the process, so it is
         // loaded from disk, which `note` never sees.
         let usage = crate::usage::readings();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage })
+        // Logged cards, so apart from `asks`, which a client merges into the
+        // transcript: these are already there, and only mark who is waiting.
+        let secrets = crate::secrets::open_cards();
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets })
     }
 
     fn flags(&self) -> LiveFlags {
         let ids = |m: &HashMap<String, Value>| m.keys().cloned().collect();
         LiveFlags {
-            asking: self.asks.iter().filter_map(|a| a["sessionId"].as_str().map(String::from)).collect(),
+            asking: self
+                .asks
+                .iter()
+                .filter_map(|a| a["sessionId"].as_str().map(String::from))
+                .chain(crate::secrets::asking())
+                .collect(),
             tasks: ids(&self.tasks),
             serving: ids(&self.serving),
         }
@@ -1726,7 +1815,7 @@ async fn connection(
     let island = hello.as_ref().is_some_and(|h| h.client.as_deref() == Some("island"));
     let offer = hello.and_then(|h| h.host);
     if let Some(offer) = offer {
-        *host() = Some(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
+        host_list().offer(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
         let _ = sink.emit("host_changed", Value::Null);
         // This server writes the machine list itself while no app is
         // connected, so the copy the app read at launch may be stale (#760).
@@ -1766,6 +1855,12 @@ async fn connection(
                 continue;
             }
         };
+        // In the loop rather than spawned, so two in a row land in the order
+        // sent: a reader looking away must never be overtaken by the look.
+        if call.cmd == "set_viewing" {
+            let _ = replies.send(reply(&call.id, set_viewing(connection, call.args)));
+            continue;
+        }
         // Concurrently, as Tauri runs async commands: a send that spawns a
         // child must not hold a permission reply behind it.
         let (sink, replies) = (sink.clone(), replies.clone());
@@ -1778,6 +1873,7 @@ async fn connection(
             let args = tag_dictation(&call.cmd, call.args, island);
             let answer = match call.cmd.as_str() {
                 "island_links" => island_links(island).await.into_reply(),
+                "viewed_elsewhere" => viewed_elsewhere(connection, args).await,
                 _ => dispatch(&call.cmd, args, sink).await,
             };
             if island && answer.is_ok() {
@@ -1799,20 +1895,22 @@ async fn connection(
         task.abort();
     }
 
-    // Dropping its waiters answers every call still out on it.
-    let mut host = host();
-    let left = host.as_ref().is_some_and(|h| h.connection == connection);
-    if left {
-        *host = None;
-    }
-    drop(host);
-    if left {
+    crate::push::connection_closed(connection);
+    let left = host_list().leave(connection);
+    if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.
         let _ = sink.emit("host_changed", Value::Null);
+    }
+    match left {
+        Left::Unseen => {}
+        // Edits made while the one leaving answered went to it, not this one.
+        Left::HandedOn => drop(tokio::spawn(host_call("reload_servers", Value::Null))),
         // Only the app reads boat timers, so its warnings go with it rather than
         // counting down on the island past a stop nobody is watching for.
-        #[cfg(feature = "desktop")]
-        let _ = sink.emit("boat_alerts", json!({ "alerts": [] }));
+        Left::NoHost => {
+            #[cfg(feature = "desktop")]
+            let _ = sink.emit("boat_alerts", json!({ "alerts": [] }));
+        }
     }
     drop(replies);
     writer.abort();
@@ -1875,7 +1973,7 @@ fn answered(connection: u64, frame: Value) {
         None => Ok(frame.get("ok").cloned().unwrap_or(Value::Null)),
     };
     let waiter = frame["reply"].as_u64().and_then(|call| {
-        host().as_mut().filter(|h| h.connection == connection).and_then(|h| h.waiting.remove(&call))
+        host_list().0.iter_mut().find(|h| h.connection == connection).and_then(|h| h.waiting.remove(&call))
     });
     if let Some(waiter) = waiter {
         let _ = waiter.send(reply);
@@ -1971,6 +2069,25 @@ macro_rules! table {
             _ => Err(Json::text(format!("unknown command {}", $cmd))),
         }
     };
+}
+
+/// `set_viewing {sessions}`: the chats this client's reader is looking at,
+/// which hold back alerts for them on every other client (#60). Decided off
+/// the connection, since the word is this client's own. Any client may say
+/// it; a relayed one reaches this machine on a connection of its own.
+fn set_viewing(connection: u64, args: Value) -> Answer {
+    table! { "set_viewing", args;
+        set_viewing(sessions: Vec<String>) => ok(crate::push::set_viewing(connection, sessions));
+    }
+}
+
+/// `viewed_elsewhere {sessionId}`: whether a reader on some other client is
+/// looking at that chat now, so this one holds its own banner and sound.
+/// Decided off the connection, so the asker's own `set_viewing` never counts.
+async fn viewed_elsewhere(connection: u64, args: Value) -> Answer {
+    table! { "viewed_elsewhere", args;
+        viewed_elsewhere(session_id: String) => ok(crate::push::viewed_elsewhere(&session_id, connection).await);
+    }
 }
 
 /// What the Mac's server answers beyond the core: the restart an update asks
@@ -2073,6 +2190,15 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         push_unregister(handle: String) => crate::push::push_unregister(handle).await;
         react_to_message(session_id: String, message_id: String, emoji: String) =>
             crate::bots::react::react_to_message(session_id, message_id, emoji, sink).await;
+        // The value rides this call alone and goes straight to a file.
+        answer_secret_request(
+            session_id: String, request_id: String, value: Option<String>, keep: bool,
+            use_saved: Option<bool>, always: Option<bool>, from: Option<String>,
+        ) => crate::secrets::answer_secret_request(session_id, request_id, value, keep, use_saved, always, from, sink).await;
+        set_secret_always(name: String, on: bool) => crate::secrets::set_secret_always(name, on, sink).await;
+        list_secrets() => crate::secrets::list_secrets().await;
+        save_secret(name: String, value: String) => crate::secrets::save_secret(name, value, sink).await;
+        delete_secret(name: String) => crate::secrets::delete_secret(name, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
             crate::issues::card::approve_issue(session_id, card_id, number, sink).await;
         send_issue_to_bot(bot_id: String, issue: crate::issues::IssueRef, note: Option<String>) =>
@@ -2114,8 +2240,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::orchestration::Forward { line, origin, caller, sender, ask }, sink,
         ).await);
         // A bot's server collecting what its tasks here said (#958).
-        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>) =>
-            crate::remote_reports::take(children, ack, forget.unwrap_or_default()).await;
+        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>, secrets: Option<bool>) =>
+            crate::remote_reports::take(children, ack, forget.unwrap_or_default(), secrets.unwrap_or(false)).await;
+        // A bot's server answering its task's ask for a secret: the value
+        // rides this call alone and goes straight to a one-time file.
+        secret_deliver(session_id: String, request_id: String, value: Option<String>) =>
+            crate::secrets::deliver(session_id, request_id, value, sink).await;
         // An asking server collecting its questions' answers here (#1463).
         bot_answers(asks: Vec<String>, ack: Vec<String>, undelivered: Vec<String>) =>
             crate::remote_asks::take(asks, ack, undelivered, &sink).await;
@@ -2220,6 +2350,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::bots::start_bot(id, harness, model, effort, permission_mode, fast, sink).await;
         delete_bot(id: String) => crate::bots::delete_bot(id, sink).await;
         edit_bot(id: String, name: String, avatar: crate::bots::BotAvatar) => crate::bots::edit_bot(id, name, avatar, sink).await;
+        set_bot_order(places: std::collections::HashMap<String, i64>) => crate::bots::set_bot_order(places, sink).await;
         bot_learned_diff(session_id: String, commit: String, path: String) => crate::bots::bot_learned_diff(session_id, commit, path).await;
         bot_undo_learned(session_id: String, commit: String, path: String) => crate::bots::bot_undo_learned(session_id, commit, path, sink).await;
         list_routines(bot_id: String) => crate::routines::list_routines(bot_id).await;
@@ -2283,6 +2414,90 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
 
 #[cfg(test)]
 mod tests {
+    fn host(connection: u64) -> super::Host {
+        let (frames, _) = tokio::sync::mpsc::unbounded_channel();
+        super::Host { connection, browser: false, frames, waiting: Default::default() }
+    }
+
+    /// An older host connection closing last hands host back to the app still
+    /// connected, never leaves no host behind it.
+    #[test]
+    fn a_host_leaving_hands_on_to_the_one_still_open() {
+        use super::{Hosts, Left};
+        let mut hosts = Hosts::default();
+        hosts.offer(host(1));
+        hosts.offer(host(2));
+        assert_eq!(hosts.current().map(|h| h.connection), Some(2), "the newest answers");
+        assert_eq!(hosts.leave(2), Left::HandedOn);
+        assert_eq!(hosts.current().map(|h| h.connection), Some(1));
+
+        hosts.offer(host(3));
+        assert_eq!(hosts.leave(1), Left::Unseen, "an older one leaving changes nothing seen");
+        assert_eq!(hosts.current().map(|h| h.connection), Some(3));
+        assert_eq!(hosts.leave(9), Left::Unseen, "a connection that never hosted");
+        assert_eq!(hosts.leave(3), Left::NoHost);
+        assert!(hosts.current().is_none());
+    }
+
+    /// The same over the wire: two app connections offer to host, the newer
+    /// closes, and a call still reaches the one left open, which is first told
+    /// to reload. With one slot that call answered `None`.
+    #[tokio::test]
+    async fn a_call_reaches_the_app_left_open_after_a_newer_host_closes() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (changed, mut host_changed) = tokio::sync::mpsc::unbounded_channel();
+        let sink = crate::sink::Sink::new(move |event, _| {
+            if event == "host_changed" {
+                let _ = changed.send(());
+            }
+        });
+        let file = std::env::temp_dir().join("wain-no-tunnel-url");
+        tokio::spawn(super::listen(listener, Default::default(), sink, "t".into(), file.into(), true));
+        let hello = json!({ "v": super::PROTOCOL, "token": "t", "host": { "browser": false } });
+        let wait = std::time::Duration::from_secs(10);
+
+        let (mut older, _) = crate::machines::admit_with(&url, hello.clone()).await.unwrap();
+        tokio::time::timeout(wait, host_changed.recv()).await.unwrap();
+        let (newer, _) = crate::machines::admit_with(&url, hello).await.unwrap();
+        tokio::time::timeout(wait, host_changed.recv()).await.unwrap();
+        drop(newer);
+        tokio::time::timeout(wait, host_changed.recv()).await.expect("the newer host's leaving is heard");
+
+        let asked = tokio::spawn(super::host_call("handoff_check", json!({})));
+        // Answers every call the older app is sent, noting each command, until
+        // the test's own arrives.
+        let mut heard = Vec::new();
+        tokio::time::timeout(wait, async {
+            while let Some(message) = older.next().await {
+                let Some(text) = super::frame_in(message.unwrap()) else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+                let Some(call) = frame.get("call").and_then(Value::as_u64) else { continue };
+                let cmd = frame["cmd"].as_str().unwrap_or_default().to_string();
+                older.send(Message::text(json!({ "reply": call, "ok": cmd }).to_string())).await.unwrap();
+                heard.push(cmd.clone());
+                if cmd == "handoff_check" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the call reaches the older app");
+
+        let answer = tokio::time::timeout(wait, asked).await.unwrap().unwrap();
+        assert_eq!(answer, Some(Ok(json!("handoff_check"))), "the older app answers");
+        assert!(
+            heard.iter().filter(|cmd| *cmd == "reload_servers").count() >= 2,
+            "a reload on connecting and another on taking over: {heard:?}"
+        );
+        drop(older);
+        tokio::time::timeout(wait, host_changed.recv()).await.expect("the last host's leaving is heard");
+    }
+
     #[test]
     fn a_range_is_read_as_http_writes_it() {
         use super::{byte_span, ByteSpan::*};

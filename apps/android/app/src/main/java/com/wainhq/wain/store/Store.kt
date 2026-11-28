@@ -45,8 +45,11 @@ import com.wainhq.wain.wire.get
 import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.wire.sentFrom
 import com.wainhq.wain.wire.wireJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -138,6 +141,9 @@ class Store(private val context: Context) {
     val loadErrors = mutableStateMapOf<String, String>()
     /** A transcript that could not be read with nothing of it held yet. */
     val transcriptErrors = mutableStateMapOf<SessionKey, String>()
+    /** Transcripts a server read has landed for since launch. */
+    var serverRead by mutableStateOf(setOf<SessionKey>())
+        private set
     /** An older page that could not be read; the newer turns stay on screen. */
     val olderErrors = mutableStateMapOf<SessionKey, String>()
     var olderLoading by mutableStateOf(setOf<SessionKey>())
@@ -195,8 +201,8 @@ class Store(private val context: Context) {
     val pulls by lazy { PullsModel(this, cache) }
     val issues by lazy { IssuesModel(this, cache) }
 
-    /** A server came up: push hands it this phone's handle. */
-    var onConnected: (String) -> Unit = {}
+    /** A server came up: push hands it this phone's handle, and presence says again what is on screen. */
+    val onConnected = mutableListOf<(String) -> Unit>()
     /** A server is about to be removed, while its token can still be read. */
     var onRemoving: (Server) -> Unit = {}
 
@@ -404,7 +410,10 @@ class Store(private val context: Context) {
         shared.remove(id)
     }
 
-    /** Coming back to the front reconnects; `now` also asks servers that stopped, as a Retry does. */
+    /**
+     * Coming back to the front reconnects, and probes a socket still reading connected, which may be
+     * dead without knowing it. `now` also asks servers that stopped, as a Retry does.
+     */
     fun resume(now: Boolean = false) {
         for ((id, state) in serverState.toMap()) {
             if (state == ConnState.Connected || state is ConnState.Failed) continue
@@ -519,7 +528,7 @@ class Store(private val context: Context) {
         forget(s.id)
         standIns[s.id] = twin
         standIns.remove(twin)
-        if (wasUp && serverState[twin] == ConnState.Connected) onConnected(twin)
+        if (wasUp && serverState[twin] == ConnState.Connected) onConnected.forEach { it(twin) }
     }
 
     private suspend fun loadShared(server: String) {
@@ -595,7 +604,7 @@ class Store(private val context: Context) {
         if (servers.none { it.id == server }) return
         scope.launch { loadBots(server) }
         scope.launch { loadShared(server) }
-        onConnected(server)
+        onConnected.forEach { it(server) }
         // Heard on the old socket, so older than the read below; a read never moves `modified`, so a stale `completed` would win.
         statuses.keys.removeAll { it.server == server }
         loadIndex(server)
@@ -717,6 +726,8 @@ class Store(private val context: Context) {
     /** Why the last settled read failed on a server, so the settled view offers Retry rather than "Nothing settled." */
     /** Moves when any client saves a draft or this one drops one: the drafts view reads again. */
     var draftsRevision by mutableIntStateOf(0)
+    /** Per server, moves on each `secrets_changed`: Settings › Vault reads again. */
+    val secretsRevision = mutableStateMapOf<String, Int>()
 
     var settledError by mutableStateOf<String?>(null)
         private set
@@ -785,10 +796,20 @@ class Store(private val context: Context) {
             waiting += key
             return
         }
-        reload(key)
+        // In the store's scope, one per chat: a screen that leaves cancels only its wait, never the
+        // read, which a later open would skip since the held copy already stands in for it.
+        val read = firstReads[key] ?: scope.launch(start = CoroutineStart.LAZY) {
+            try { reload(key) } finally { firstReads.remove(key) }
+        }.also { firstReads[key] = it; it.start() }
+        read.join()
     }
 
+    private val firstReads = mutableMapOf<SessionKey, Job>()
+
     fun isLoading(key: SessionKey) = transcripts[key] == null && transcriptErrors[key] == null
+
+    /** A chat's first read since launch is out: said once per chat, later opens read quietly. */
+    fun checking(key: SessionKey) = key !in serverRead && transcriptErrors[key] == null && serverState[key.server] == ConnState.Connected
 
     fun retryLoad(key: SessionKey) {
         if (serverState[key.server] == ConnState.Connected) scope.launch { reload(key) } else connections[key.server]?.retryNow()
@@ -824,6 +845,11 @@ class Store(private val context: Context) {
             val olderBefore = if (i >= 0) transcripts[key]?.olderBefore else snap.olderBefore
             transcripts[key] = Transcript.of(older + snap.events.map { heldById[it.id] ?: it } + live, olderBefore)
             transcriptErrors.remove(key)
+            serverRead = serverRead + key
+        } catch (e: CancellationException) {
+            // The screen that asked left or restarted its effect (an unread chat's open marks it read,
+            // which restarts the status-keyed one): nothing failed, and the next read answers.
+            throw e
         } catch (e: Exception) {
             transcriptErrors[key] = e.message ?: "Couldn't load"
         }
@@ -1007,6 +1033,23 @@ class Store(private val context: Context) {
         false
     }
 
+    /**
+     * Answers `wain secret request`: a pasted `value`, the saved one named `from`, or neither to
+     * decline. The value goes to the session's own server and nowhere else on the phone.
+     */
+    suspend fun answerSecret(
+        key: SessionKey, requestId: String, value: String?, keep: Boolean, useSaved: Boolean, always: Boolean, from: String?,
+    ) {
+        call(
+            key.server, "answer_secret_request",
+            jsonOf(
+                "sessionId" to key.id, "requestId" to requestId, "value" to value, "keep" to keep,
+                "useSaved" to useSaved, "always" to always, "from" to from,
+            ),
+        )
+        retire(key, requestId)
+    }
+
     private fun retire(key: SessionKey, requestId: String) {
         asks[key]?.let { list -> asks[key] = list.filter { it.payload.askId != requestId } }
     }
@@ -1031,9 +1074,10 @@ class Store(private val context: Context) {
                 // Replaces what is held: a card answered while the socket was down goes.
                 asks.keys.filter { it.server == server }.forEach { asks.remove(it) }
                 tasks.keys.filter { it.server == server }.forEach { tasks.remove(it) }
-                for (a in AgentEvent.list(live["asks"])) {
+                // Open secret cards ride apart from `asks`, logged and outliving the turn; absent from an older server.
+                for (a in AgentEvent.list(live["asks"]) + AgentEvent.list(live["secrets"])) {
                     val k = SessionKey(server, a.sessionId)
-                    asks[k] = asks[k].orEmpty() + a
+                    if (asks[k].orEmpty().none { it.payload.askId == a.payload.askId }) asks[k] = asks[k].orEmpty() + a
                 }
                 for (t in AgentEvent.list(live["tasks"])) {
                     (t.payload as? Payload.BackgroundTasks)?.let { tasks[SessionKey(server, t.sessionId)] = it.tasks }
@@ -1079,6 +1123,8 @@ class Store(private val context: Context) {
             "usage_changed" -> usage[server] = UsageReading.list(payload["usage"])
             // Any client saved or dropped a draft, the CLI included: the drafts view reads again.
             "drafts_changed" -> draftsRevision++
+            // Saved secrets moved on that server, from any client or a card.
+            "secrets_changed" -> secretsRevision[server] = (secretsRevision[server] ?: 0) + 1
             "clone_progress" -> decodeOrNull<com.wainhq.wain.model.CloneProgress>(payload)?.let { p ->
                 cloneProgress[server] = cloneProgress[server].orEmpty() + (p.slug to p.line)
             }
@@ -1111,6 +1157,10 @@ class Store(private val context: Context) {
             is Payload.PermissionRequested, is Payload.QuestionsAsked ->
                 if (asks[key].orEmpty().none { it.payload.askId == p.askId }) asks[key] = asks[key].orEmpty() + e
             is Payload.PermissionDecided -> retire(key, p.requestId)
+            // A task's ask of its bot on another machine is that chat's card, never this one's.
+            is Payload.SecretRequested ->
+                if (!p.request.bot && asks[key].orEmpty().none { it.payload.askId == p.askId }) asks[key] = asks[key].orEmpty() + e
+            is Payload.SecretAnswered -> retire(key, p.answer.requestId)
             is Payload.BackgroundTasks -> {
                 tasks[key] = p.tasks
                 serving.remove(key)
@@ -1138,7 +1188,10 @@ class Store(private val context: Context) {
 
     /** Drops a session's cards once nothing could answer them: no turn running and no task left — the server's own rule. */
     private fun strand(key: SessionKey) {
-        if (items[key]?.busy != true && tasks[key].isNullOrEmpty()) asks.remove(key)
+        if (items[key]?.busy == true || !tasks[key].isNullOrEmpty()) return
+        // A secret card stays: its answer goes to a file and a fresh prompt, not the child.
+        val kept = asks[key].orEmpty().filter { it.payload is Payload.SecretRequested }
+        if (kept.isEmpty()) asks.remove(key) else asks[key] = kept
     }
 
     /** `/file`'s URL for a path on a server, without the token: images send it as a header. */

@@ -7,36 +7,46 @@
 //! `Command::new("claude")` resolves under `pnpm tauri dev` and fails from the
 //! bundle, which is the same binary behaving differently by how it was started.
 //!
-//! Resolved once and reused: the login-shell probe below costs real time (a
-//! shell reading the user's whole rc chain). Only Wain's own installs and the
-//! `gh` recheck throw an answer away.
+//! A found path is reused for the life of the process: the login-shell probe
+//! below costs real time (a shell reading the user's whole rc chain). A miss is
+//! looked for again after a few seconds, since an agent installed while Wain
+//! runs is exactly the one the reader is about to pick.
 
 use crate::harness::Harness;
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-/// One agent's resolved path. Not a `OnceCell`, so [`forget_agent`] can empty it
-/// once Wain has installed that agent itself. The answer sits behind a std lock
-/// that never waits on a resolve, so [`resolved_bin_dirs`] always sees it; the
-/// async mutex only keeps two resolves of one agent from running at once.
+/// One agent's resolved path. Not a `OnceCell`, so a miss can be looked for
+/// again: an agent installed while the server runs is the one the reader is
+/// about to pick (#54). The answer sits behind a std lock that never waits on
+/// a resolve, so [`resolved_bin_dirs`] always sees it; the async mutex only
+/// keeps two resolves of one agent from running at once.
 struct Slot {
-    path: RwLock<Option<PathBuf>>,
+    path: RwLock<Option<(PathBuf, Instant)>>,
     resolving: Mutex<()>,
 }
+
+/// How long a miss stands before the next ask looks again. A found path is
+/// kept for good; a miss ends in a login shell, so it is not redone per call.
+const MISS_RECHECK: Duration = Duration::from_secs(10);
 
 impl Slot {
     const fn new() -> Self {
         Slot { path: RwLock::new(None), resolving: Mutex::const_new(()) }
     }
 
+    /// The held answer, unless it is a miss old enough to look for again.
     fn get(&self) -> Option<PathBuf> {
-        self.path.read().unwrap().clone()
+        let held = self.path.read().unwrap();
+        let (path, at) = held.as_ref()?;
+        (path.is_absolute() || at.elapsed() < MISS_RECHECK).then(|| path.clone())
     }
 }
 
@@ -68,7 +78,8 @@ pub async fn claude() -> PathBuf {
     cached(&CLAUDE_PATH, or_bare("claude")).await
 }
 
-/// The slot's answer, or `resolve`'s, kept for the life of the process.
+/// The slot's answer, or `resolve`'s: a found path for the life of the
+/// process, a miss for [`MISS_RECHECK`].
 ///
 /// A caller arriving mid-resolve waits on it rather than starting its own:
 /// launch asks for every agent from several places at once, and a miss ends in
@@ -81,14 +92,20 @@ async fn cached(slot: &'static Slot, resolve: impl Future<Output = PathBuf>) -> 
     if let Some(hit) = slot.get() {
         return hit;
     }
+    // A miss looked for again: the install may have put its directory on
+    // `PATH` from an rc file, which only a fresh login shell reads.
+    let missed_at = slot.path.read().unwrap().as_ref().map(|(_, at)| *at);
+    if let Some(at) = missed_at {
+        login_path_stale_before(at);
+    }
     let found = resolve.await;
-    *slot.path.write().unwrap() = Some(found.clone());
+    *slot.path.write().unwrap() = Some((found.clone(), Instant::now()));
     found
 }
 
 /// Forgets where `harness` is, so the next ask resolves it again. Called after
-/// Wain installed it, or the miss cached before the install would stand until
-/// the server restarts.
+/// Wain installed or rechecked it, which should read as found at once rather
+/// than after [`MISS_RECHECK`].
 pub async fn forget_agent(harness: Harness) {
     let slot = match harness {
         Harness::ClaudeCode => &CLAUDE_PATH,
@@ -102,7 +119,7 @@ pub async fn forget_agent(harness: Harness) {
     // Waits out a resolve already running, or its pre-install miss lands after this.
     let _resolving = slot.resolving.lock().await;
     *slot.path.write().unwrap() = None;
-    LOGIN_PATH_STALE.store(true, Ordering::Release);
+    login_path_stale_before(Instant::now());
 }
 
 /// Resolves `name`, or the bare name for [`claude`]'s reason.
@@ -161,7 +178,7 @@ pub fn forget_gh() {
     let mut slot = GH_PATH.write().unwrap();
     *slot = None;
     GH_GENERATION.fetch_add(1, Ordering::Release);
-    LOGIN_PATH_STALE.store(true, Ordering::Release);
+    login_path_stale_before(Instant::now());
 }
 
 /// The absolute path to `boat`, or `None` where it isn't here. Asked again each
@@ -256,10 +273,122 @@ pub async fn grok() -> PathBuf {
 
 static OPENCODE_PATH: Slot = Slot::new();
 
+/// The major version of the `opencode` [`opencode`] chose, `0` where unread.
+static OPENCODE_MAJOR: AtomicU64 = AtomicU64::new(0);
+
 /// Where `opencode` is, or the bare name as a last resort — [`claude`]'s shape.
-/// Its installer puts it in `~/.opencode/bin`, one of the known dirs.
+/// Its installers put it in `~/.opencode/bin`, one of the known dirs.
 pub async fn opencode() -> PathBuf {
-    cached(&OPENCODE_PATH, or_bare("opencode")).await
+    cached(&OPENCODE_PATH, resolve_opencode()).await
+}
+
+/// Whether the `opencode` Wain runs is OpenCode 2, whose CLI, credential store
+/// and config reading differ from 1's.
+pub async fn opencode_v2() -> bool {
+    opencode().await;
+    OPENCODE_MAJOR.load(Ordering::Acquire) >= 2
+}
+
+/// The newest `opencode` here, not the first.
+///
+/// OpenCode 2 installs beside 1 rather than over it — brew's `opencode-v2`
+/// next to curl's `~/.opencode/bin` — and the old one usually comes first on
+/// `PATH`. Run, it shares 2's data dir with 2's background server: `opencode
+/// models` failed on "database is locked", and the two copies of each OAuth
+/// login refreshed over each other until the provider refused both. So every
+/// copy found — on `PATH`, in the known dirs, under each version manager — is
+/// asked its version, once, and the newest wins; a tie keeps the search order.
+async fn resolve_opencode() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for candidate in std::env::split_paths(&path)
+        .chain(known_dirs())
+        .flat_map(|dir| spellings(dir.join("opencode")))
+        .filter(|candidate| is_executable(candidate))
+        .chain(versioned_hits("opencode"))
+    {
+        let real = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if !found.iter().any(|seen| std::fs::canonicalize(seen).unwrap_or_else(|_| seen.clone()) == real) {
+            found.push(candidate);
+        }
+    }
+    if found.is_empty() {
+        found.extend(login_shell_which("opencode").await);
+    }
+
+    let Some((bin, version)) = newest(found).await else {
+        OPENCODE_MAJOR.store(0, Ordering::Release);
+        return PathBuf::from("opencode");
+    };
+    OPENCODE_MAJOR.store(version.0, Ordering::Release);
+    bin
+}
+
+/// The copy whose `--version` reads highest, the first of a tie. A copy that
+/// cannot say reads as 0.0.0, so it wins only where nothing else answers.
+async fn newest(found: Vec<PathBuf>) -> Option<(PathBuf, (u64, u64, u64))> {
+    let mut best: Option<(PathBuf, (u64, u64, u64))> = None;
+    for candidate in found {
+        let version = opencode_version(&candidate).await.unwrap_or_default();
+        if best.as_ref().is_none_or(|(_, held)| version > *held) {
+            best = Some((candidate, version));
+        }
+    }
+    best
+}
+
+async fn opencode_version(bin: &Path) -> Option<(u64, u64, u64)> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        // The agent's `PATH`, as every other spawn: an npm install is a `node`
+        // script, and launchd's `PATH` has no `node`, so it read as 0.0.0.
+        command(bin)
+            .arg("--version")
+            .env("PATH", crate::harness::agent_path(bin))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    crate::agent_updates::parse(&crate::agent_updates::version_in(&text)?)
+}
+
+#[cfg(all(test, unix))]
+mod opencode_resolution_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A fake `opencode` in a folder of its own that prints `says` for
+    /// `--version`.
+    fn fake(root: &Path, dir: &str, says: &str) -> PathBuf {
+        let bin = root.join(dir).join("opencode");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// OpenCode 1 first on `PATH` and 2 after it: 2 is run. A tie keeps the
+    /// one found first, and a copy that cannot say its version loses to one
+    /// that can.
+    #[tokio::test]
+    async fn the_newest_opencode_wins_over_the_first() {
+        let root = std::env::temp_dir().join(format!("wain-opencode-{}", uuid::Uuid::new_v4().simple()));
+        let one = fake(&root, "npm", "1.18.25");
+        let two = fake(&root, "brew", "2.4.2");
+        let also_two = fake(&root, "curl", "opencode 2.4.2");
+        let mute = fake(&root, "broken", "no version here");
+
+        let picked = newest(vec![mute.clone(), one.clone(), two.clone(), also_two]).await;
+        assert_eq!(picked, Some((two, (2, 4, 2))));
+        assert_eq!(newest(vec![mute.clone(), one.clone()]).await, Some((one, (1, 18, 25))));
+        assert_eq!(newest(vec![mute.clone()]).await, Some((mute, (0, 0, 0))));
+        assert_eq!(newest(Vec::new()).await, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]
@@ -281,8 +410,8 @@ mod pi_resolution_tests {
 /// Whether the agent's CLI is installed and usable.
 ///
 /// Read off the resolver's own answer rather than probing again: each caches
-/// in its slot, absence included, so this costs nothing after the first
-/// call — which matters, since a failed resolution is the expensive one (it
+/// in its slot, so this costs nothing after the first call. A miss is held for
+/// [`MISS_RECHECK`] alone, since a failed resolution is the expensive one (it
 /// ends in a login shell reading the whole rc chain).
 ///
 /// **The test is `is_absolute`.** A successful resolution is always an absolute
@@ -292,8 +421,8 @@ mod pi_resolution_tests {
 /// falls through to the bare name exactly like an absent one — and "installed
 /// but cannot be driven" is the same answer to the reader as "not installed".
 ///
-/// A CLI the reader installs by hand while the app runs still reads as missing
-/// until restart; one Wain installs is forgotten by [`forget_agent`].
+/// A CLI the reader installs by hand is found on the first ask past
+/// [`MISS_RECHECK`]; one Wain installs is forgotten by [`forget_agent`] at once.
 pub async fn agent_available(harness: Harness) -> bool {
     harness.names_a_cli() && agent_installed(harness).await
 }
@@ -612,47 +741,49 @@ fn with_dirs(inherited: &std::ffi::OsStr, extra: Vec<PathBuf>) -> String {
 /// common bundle launch never pays for a shell spawn. Not exhaustive by design
 /// — [`login_shell_which`] is the general answer, this is the fast path.
 fn search_known_dirs(bin: &str) -> Option<PathBuf> {
-    let home = std::env::home_dir()?;
-    let candidates = known_dirs();
-
-    if let Some(found) = candidates
+    known_dirs()
         .iter()
         .flat_map(|dir| spellings(dir.join(bin)))
         .find(|candidate| is_executable(candidate))
-    {
-        return Some(found);
-    }
+        .or_else(|| versioned_hits(bin).next())
+}
 
+/// `bin` under each version manager, the newest version's copy of each.
+/// Lazy, so a caller after the first hit globs no further than it.
+fn versioned_hits(bin: &str) -> impl Iterator<Item = PathBuf> + '_ {
     // Version managers keep one directory per installed version, so the path
     // depends on which is current — glob the versions rather than guess one.
     // Each row: the root, how many directory levels sit between it and a
     // version, and where the binary lives relative to that version.
-    let versioned: [(PathBuf, usize, &[&str]); 7] = [
-        (home.join(".nvm/versions/node"), 1, &["bin"]),
-        (home.join(".nodenv/versions"), 1, &["bin"]),
-        (
-            home.join("Library/Application Support/fnm/node-versions"),
-            1,
-            &["installation/bin"],
-        ),
-        (home.join(".local/share/fnm/node-versions"), 1, &["installation/bin"]),
-        // installs/<tool>/<version>/bin — `<tool>` is `nodejs` for an `npm -g`
-        // under an asdf node, or the plugin's own name.
-        (home.join(".asdf/installs"), 2, &["bin"]),
-        // tools/<tool>/<version>/bin; an `npm -g` under a proto node lands in
-        // tools/node/globals/bin, which the same walk reaches.
-        (home.join(".proto/tools"), 2, &["bin"]),
-        // Same shape, but mise unpacks a release as it ships, so the binary
-        // sits wherever the archive put it: `bin`, the version root, or one
-        // level in under the tool's name (`installs/pi/latest/pi/pi`). Globbed
-        // across every tool rather than `installs/<bin>`, since a CLI lands
-        // under `node` (npm -g), its registry name (`claude`, `claude-code`,
-        // `codex`) or `npm-<package>` depending on how it was asked for.
-        (home.join(".local/share/mise/installs"), 2, &["bin", "", bin]),
-    ];
+    let versioned: Vec<(PathBuf, usize, Vec<&str>)> = match std::env::home_dir() {
+        None => Vec::new(),
+        Some(home) => vec![
+            (home.join(".nvm/versions/node"), 1, vec!["bin"]),
+            (home.join(".nodenv/versions"), 1, vec!["bin"]),
+            (
+                home.join("Library/Application Support/fnm/node-versions"),
+                1,
+                vec!["installation/bin"],
+            ),
+            (home.join(".local/share/fnm/node-versions"), 1, vec!["installation/bin"]),
+            // installs/<tool>/<version>/bin — `<tool>` is `nodejs` for an `npm -g`
+            // under an asdf node, or the plugin's own name.
+            (home.join(".asdf/installs"), 2, vec!["bin"]),
+            // tools/<tool>/<version>/bin; an `npm -g` under a proto node lands in
+            // tools/node/globals/bin, which the same walk reaches.
+            (home.join(".proto/tools"), 2, vec!["bin"]),
+            // Same shape, but mise unpacks a release as it ships, so the binary
+            // sits wherever the archive put it: `bin`, the version root, or one
+            // level in under the tool's name (`installs/pi/latest/pi/pi`). Globbed
+            // across every tool rather than `installs/<bin>`, since a CLI lands
+            // under `node` (npm -g), its registry name (`claude`, `claude-code`,
+            // `codex`) or `npm-<package>` depending on how it was asked for.
+            (home.join(".local/share/mise/installs"), 2, vec!["bin", "", bin]),
+        ],
+    };
     versioned
-        .iter()
-        .find_map(|(root, depth, layouts)| find_versioned(root, *depth, layouts, bin))
+        .into_iter()
+        .filter_map(move |(root, depth, layouts)| find_versioned(&root, depth, &layouts, bin))
 }
 
 /// Looks for `bin` under every directory `depth` levels below `root`, trying
@@ -687,25 +818,34 @@ fn find_versioned(root: &Path, depth: usize, layouts: &[&str], bin: &str) -> Opt
 async fn login_shell_which(bin: &str) -> Option<PathBuf> {
     // Held across the shell, so callers arriving mid-read wait for it.
     let mut slot = LOGIN_PATH.lock().await;
-    if LOGIN_PATH_STALE.swap(false, Ordering::AcqRel) {
-        *slot = None;
+    let stale_before = *LOGIN_PATH_STALE_BEFORE.lock().unwrap();
+    let fresh = slot.as_ref().is_some_and(|(_, read)| stale_before.is_none_or(|t| *read > t));
+    if !fresh {
+        let started = Instant::now();
+        *slot = Some((login_shell_path().await, started));
     }
-    if slot.is_none() {
-        *slot = Some(login_shell_path().await);
-    }
-    let path = slot.as_ref()?.as_ref()?;
+    let path = slot.as_ref()?.0.as_ref()?;
     std::env::split_paths(path)
         .flat_map(|dir| spellings(dir.join(bin)))
         .find(|candidate| is_executable(candidate))
 }
 
-/// The login shell's `PATH`, read once for every binary. A shell per binary
-/// was several of them from a Dock launch, each reading the whole rc chain.
-static LOGIN_PATH: tokio::sync::Mutex<Option<Option<OsString>>> =
+/// The login shell's `PATH` and when its read started, read once for every
+/// binary. A shell per binary was several of them from a Dock launch, each
+/// reading the whole rc chain.
+static LOGIN_PATH: tokio::sync::Mutex<Option<(Option<OsString>, Instant)>> =
     tokio::sync::Mutex::const_new(None);
-/// Set by [`forget_gh`]: an install that also added its directory to the
-/// reader's rc files is only found by reading the `PATH` again.
-static LOGIN_PATH_STALE: AtomicBool = AtomicBool::new(false);
+/// A `PATH` read before this is reread: an install that also added its
+/// directory to the reader's rc files is only found by reading it again.
+static LOGIN_PATH_STALE_BEFORE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Has the next login-shell lookup reread `PATH` unless it was read after `at`.
+/// A time rather than a flag, so several misses looked for at once share one
+/// fresh read instead of each spending a login shell of its own.
+fn login_path_stale_before(at: Instant) {
+    let mut held = LOGIN_PATH_STALE_BEFORE.lock().unwrap();
+    *held = Some(held.map_or(at, |t| t.max(at)));
+}
 
 /// Windows keeps no `PATH` in rc files: the machine's and the user's live in
 /// the registry, and an installer that ran after Explorer started is only
@@ -858,6 +998,25 @@ mod tests {
     #[tokio::test]
     async fn a_missing_binary_resolves_to_none() {
         assert!(resolve("wain-definitely-not-a-real-binary").await.is_none());
+    }
+
+    /// A miss is looked for again once [`MISS_RECHECK`] has passed, and a found
+    /// path is never looked for again (#54).
+    #[tokio::test]
+    async fn a_miss_is_looked_for_again_and_a_hit_is_kept() {
+        static SLOT: Slot = Slot::new();
+        let age = || SLOT.path.write().unwrap().as_mut().unwrap().1 = Instant::now() - MISS_RECHECK;
+        let answer = |path: PathBuf| async move { path };
+        let (bare, found) = (PathBuf::from("pi"), std::env::temp_dir().join("pi"));
+
+        assert_eq!(cached(&SLOT, answer(bare.clone())).await, bare);
+        assert_eq!(cached(&SLOT, answer(found.clone())).await, bare, "a fresh miss stands");
+
+        age();
+        assert_eq!(cached(&SLOT, answer(found.clone())).await, found);
+
+        age();
+        assert_eq!(cached(&SLOT, answer(bare.clone())).await, found, "a hit is kept");
     }
 
     /// The marker is what separates the `PATH` from anything an rc file

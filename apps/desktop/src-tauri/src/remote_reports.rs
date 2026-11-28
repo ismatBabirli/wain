@@ -55,6 +55,10 @@ struct Outbox {
     pending: Vec<Report>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     acts: Vec<KeptAct>,
+    /// Owed tasks whose bot's server has said it collects secret asks, so an
+    /// ask goes there rather than to a card nobody would draw.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    collects_secrets: Vec<String>,
 }
 
 /// What a collect answers: the reports for the tasks asked about, and which of
@@ -73,6 +77,10 @@ pub struct Taken {
     /// too, which is `gone`: a settle is one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acts: Vec<KeptAct>,
+    /// Those tasks' open asks for a secret, which the bot's machine answers.
+    /// Never a value: what was asked, and by which task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<crate::secrets::BotAsk>,
 }
 
 /// Both files are rewritten whole by more than one task.
@@ -101,6 +109,13 @@ pub async fn owe(child: &str) -> anyhow::Result<()> {
 /// Whether `child` reports to a bot on another machine.
 pub async fn owed(child: &str) -> bool {
     owed_tasks().await.iter().any(|c| c == child)
+}
+
+/// Whether `child`'s bot's server collects its secret asks.
+pub async fn collects_secrets(child: &str) -> bool {
+    let Ok(path) = outbox_path().await else { return false };
+    let outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
+    outbox.collects_secrets.iter().any(|c| c == child)
 }
 
 /// Every task here that reports to a bot on another machine.
@@ -175,8 +190,9 @@ pub async fn drop_act(id: &str) -> anyhow::Result<()> {
 
 /// The serve command `parent_reports`: drops the reports `ack` names and the
 /// tasks `forget` names, whose bot chat was settled, then answers the reports
-/// waiting for `children`.
-pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>) -> Result<Taken, String> {
+/// waiting for `children`. `secrets` is the asking server saying it collects
+/// secret asks, which a server from before them never says.
+pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>, secrets: bool) -> Result<Taken, String> {
     let _guard = OUTBOX.lock().await;
     let path = outbox_path().await.map_err(|e| format!("{e:#}"))?;
     let mut outbox: Outbox = store::read_json(&path).await.map_err(|e| format!("{e:#}"))?;
@@ -186,12 +202,14 @@ pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>) 
             live.push(child.clone());
         }
     }
-    let before = (outbox.owed.len(), outbox.pending.len(), outbox.acts.len());
+    let before = (outbox.owed.len(), outbox.pending.len(), outbox.acts.len(), outbox.collects_secrets.len());
     let mut taken = outbox.take(&children, &ack, &forget, &live);
-    if (outbox.owed.len(), outbox.pending.len(), outbox.acts.len()) != before {
+    outbox.note_collectors(&live, secrets);
+    if (outbox.owed.len(), outbox.pending.len(), outbox.acts.len(), outbox.collects_secrets.len()) != before {
         save_outbox(&outbox).await.map_err(|e| format!("{e:#}"))?;
     }
     drop(_guard);
+    taken.secrets = crate::secrets::asks_for(&children).await;
     #[cfg(any(feature = "serve", feature = "desktop"))]
     if !children.is_empty() {
         let owed: Vec<String> = live.into_iter().filter(|c| !taken.gone.contains(c)).collect();
@@ -218,12 +236,27 @@ impl Outbox {
         self.owed.retain(|c| !gone.contains(c));
         self.pending.retain(|r| !gone.contains(&r.child));
         let reports = self.pending.iter().filter(|r| children.contains(&r.child)).cloned().collect();
-        Taken { reports, gone, facts: None, acts }
+        Taken { reports, gone, facts: None, acts, secrets: Vec::new() }
+    }
+
+    /// Records which of `live` an asking server that collects secret asks
+    /// (`on`) tracks, and forgets any task no longer owed.
+    fn note_collectors(&mut self, live: &[String], on: bool) {
+        if on {
+            for child in live {
+                if self.owed.contains(child) && !self.collects_secrets.contains(child) {
+                    self.collects_secrets.push(child.clone());
+                }
+            }
+        }
+        let owed = &self.owed;
+        self.collects_secrets.retain(|c| owed.contains(c));
     }
 
     /// Answers whether anything went.
     fn disown(&mut self, child: &str) -> bool {
         let before = (self.owed.len(), self.pending.len(), self.acts.len());
+        self.collects_secrets.retain(|c| c != child);
         self.owed.retain(|c| c != child);
         self.pending.retain(|r| r.child != child);
         self.acts.retain(|a| a.child != child);
@@ -239,6 +272,30 @@ impl Outbox {
         self.pending.retain(|r| fresh(&r.id));
         self.acts.retain(|a| fresh(&a.id));
     }
+}
+
+/// What a bot chat's log holds once report `id` is in it: the delivering
+/// message's `MessageSender::report`, as serde writes it.
+fn report_mark(id: &str) -> String {
+    format!("\"report\":\"{id}\"")
+}
+
+/// Reports this process handed to a bot chat that its log does not hold yet,
+/// with the chat and how long its log was before: queued behind the bot's
+/// turn, a prompt lives in memory alone, so it is never handed twice here and
+/// acked only once logged. A restart empties this and that queue alike, so a
+/// report in neither is handed again.
+static HANDED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn handed() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (String, u64)>> {
+    HANDED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes `report` back off the handed list: its queued message died with the
+/// bot's child, unsent, so the next poll hands it again.
+pub fn unhand(report: &str) {
+    handed().remove(report);
 }
 
 /// The videos and screenshots a report names: what the chat draws inline
@@ -282,9 +339,11 @@ mod collect {
     /// How often each machine with a task here is asked. A report is the bot's
     /// next move, so this is the wait the reader sees on top of the turn.
     const POLL: Duration = Duration::from_secs(10);
-    /// The longest a machine that fails to answer — a stopped sandbox — waits
-    /// between asks, so a dead one costs a login every few minutes, not every poll.
-    const BACKOFF_CAP: Duration = Duration::from_secs(300);
+    /// The longest a machine that fails to answer — a stopped sandbox, a tunnel
+    /// down — waits between asks. Also the longest a report finished during
+    /// the outage waits once the link is back: at five minutes, a four-minute
+    /// outage left the bot a further three behind.
+    const BACKOFF_CAP: Duration = Duration::from_secs(30);
     /// A proof video is short; a copy taking longer is holding up the report.
     const VIDEO_FETCH: Duration = Duration::from_secs(120);
     const MAX_FILES: usize = 3;
@@ -315,8 +374,14 @@ mod collect {
     pub async fn track(machine: &str, child: &str, parent: &str) -> anyhow::Result<()> {
         let _guard = TRACKED.lock().await;
         let mut list = load().await;
+        let first = !list.iter().any(|r| r.machine == machine);
         list.push(Remote { machine: machine.into(), child: child.into(), parent: parent.into() });
-        store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await
+        store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await?;
+        // A machine holding a bot's task is relayed to clients (#53).
+        if first {
+            tokio::spawn(machines::announce_sharing());
+        }
+        Ok(())
     }
 
     /// Moves the tasks tracked under `from`, a bot's task about to be deleted,
@@ -369,10 +434,14 @@ mod collect {
         }
         let _guard = TRACKED.lock().await;
         let mut list = load().await;
+        let before: std::collections::HashSet<String> = list.iter().map(|r| r.machine.clone()).collect();
         list.retain(|r| !children.contains(&r.child));
         let Ok(path) = tracked_path().await else { return };
         if let Err(e) = store::write_atomic(&path, serde_json::to_string_pretty(&list).unwrap_or_default()).await {
             eprintln!("[remote reports err] {e:#}");
+        }
+        if list.iter().map(|r| &r.machine).collect::<std::collections::HashSet<_>>().len() != before.len() {
+            tokio::spawn(machines::announce_sharing());
         }
     }
 
@@ -472,6 +541,13 @@ mod collect {
             }
         }
         crate::stalls::remote_answered(&saved.id, &saved.name, taken.facts.clone()).await;
+        // Into the chat this server tracked the task under, as reports are.
+        for ask in &taken.secrets {
+            if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.child) {
+                crate::secrets::relay(saved, ask.clone(), to, app).await;
+            }
+        }
+        crate::secrets::close_vanished(saved, &taken.secrets, app).await;
         untrack(&closed).await;
         // Only this machine's own tasks: an answer naming another
         // machine's is not its to close.
@@ -488,12 +564,33 @@ mod collect {
             Some(async move {
                 let mut acked = Vec::new();
                 for report in reports {
+                    let held = handed().get(&report.id).cloned();
+                    let found = match &held {
+                        Some((chat, from)) => logged(chat, &report.id, *from).await,
+                        // Delivered before a restart, or before an ack lost on
+                        // the way: the log says so, whichever chat took it.
+                        None => logged(to, &report.id, 0).await || logged(&chat_of(to).await, &report.id, 0).await,
+                    };
+                    if found {
+                        handed().remove(&report.id);
+                        acked.push(report.id);
+                        continue;
+                    }
+                    if held.is_some() {
+                        continue;
+                    }
                     // Into the chat this server tracked the task under, never
                     // one the answer names: that machine holds no token here,
                     // so it must not pick which chat runs a turn.
                     let text = fetch_proof(saved, to, &report.text).await;
+                    let chat = chat_of(to).await;
+                    let from = log_len(&chat).await;
                     if deliver(&report, text, to, &saved.name, app).await {
-                        acked.push(report.id);
+                        if logged(&chat, &report.id, from).await {
+                            acked.push(report.id);
+                        } else {
+                            handed().insert(report.id, (chat, from));
+                        }
                     }
                 }
                 acked
@@ -502,8 +599,7 @@ mod collect {
         let mut acked: Vec<String> = futures_util::future::join_all(runs).await.into_iter().flatten().collect();
         acked.extend(acked_acts);
         if !acked.is_empty() {
-            // Lost, the reports come again next poll: a bot reading
-            // one twice beats a bot never reading it.
+            // Lost, the reports come again next poll, and are found logged.
             if let Err(e) = ask(saved, &[], &acked, &[]).await {
                 eprintln!("[remote reports ack err] {}: {e}", saved.name);
             }
@@ -512,17 +608,61 @@ mod collect {
     }
 
     async fn ask(saved: &machines::Saved, children: &[String], ack: &[String], forget: &[String]) -> Result<Taken, String> {
-        let args = json!({ "children": children, "ack": ack, "forget": forget });
+        // `secrets`: this server reads `Taken::secrets`, so asks may come here.
+        let args = json!({ "children": children, "ack": ack, "forget": forget, "secrets": true });
         let answer = tokio::time::timeout(machines::SWEEP, machines::call(saved, "parent_reports", args))
             .await
             .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)))?;
         serde_json::from_value(answer).map_err(|e| e.to_string())
     }
 
+    /// The chat a send to `parent` lands in, which a bot's Start fresh moves on.
+    async fn chat_of(parent: &str) -> String {
+        match store::get_session_index_item(parent).await.ok().flatten() {
+            Some(item) => crate::bots::current_chat(item).await.session_id,
+            None => parent.to_string(),
+        }
+    }
+
+    async fn log_path(session: &str) -> Option<PathBuf> {
+        Some(store::get_sessions_dir().await.ok()?.join(format!("{session}.jsonl")))
+    }
+
+    async fn log_len(session: &str) -> u64 {
+        let Some(path) = log_path(session).await else { return 0 };
+        tokio::fs::metadata(path).await.map_or(0, |m| m.len())
+    }
+
+    /// Whether `session`'s log, from byte `from` on, holds the message that
+    /// delivered report `id` (`MessageSender::report`).
+    async fn logged(session: &str, id: &str, from: u64) -> bool {
+        let Some(path) = log_path(session).await else { return false };
+        let needle = report_mark(id);
+        let read = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = match std::fs::File::open(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                file => file?,
+            };
+            file.seek(SeekFrom::Start(from))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(memchr::memmem::find(&bytes, needle.as_bytes()).is_some())
+        });
+        match read.await {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => {
+                eprintln!("[remote reports log err] {session}: {e}");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Into the bot's chat `parent`, the way a local task's report goes, named
     /// as the task on `machine` so the bot can message it back with
-    /// `wain session send`. False where the send failed, so the report is not
-    /// acked and comes again next poll.
+    /// `wain session send`. False where the send failed, so the report comes
+    /// again next poll.
     async fn deliver(report: &Report, text: String, parent: &str, machine: &str, app: &Sink) -> bool {
         let from = MessageSender {
             session_id: report.child.clone(),
@@ -530,6 +670,7 @@ mod collect {
             machine: Some(machine.to_string()),
             bot_id: None,
             routine: None,
+            report: Some(report.id.clone()),
             ..Default::default()
         };
         let sent = crate::orchestration::deliver_report(parent.to_string(), text, from, app.clone());
@@ -655,6 +796,20 @@ mod tests {
         taken.reports.iter().map(|r| r.id.as_str()).collect()
     }
 
+    /// An older bot's server never says it collects secret asks, so its
+    /// tasks keep theirs as a card of their own rather than one nobody draws.
+    #[test]
+    fn only_a_collector_that_says_so_takes_secret_asks() {
+        let mut outbox = Outbox { owed: vec!["a".into(), "b".into()], ..Default::default() };
+        outbox.note_collectors(&["a".into(), "b".into()], false);
+        assert!(outbox.collects_secrets.is_empty());
+        outbox.note_collectors(&["a".into()], true);
+        assert_eq!(outbox.collects_secrets, ["a"]);
+        outbox.take(&["a".into()], &[], &["a".into()], &["a".into()]);
+        outbox.note_collectors(&[], false);
+        assert!(outbox.collects_secrets.is_empty(), "a forgotten task is no longer a collector's");
+    }
+
     #[test]
     fn a_report_stays_until_acked_and_goes_only_to_who_asks() {
         let mut outbox = Outbox {
@@ -691,7 +846,7 @@ mod tests {
     #[test]
     fn a_detached_task_is_gone_with_its_reports_and_acts() {
         let act = KeptAct { id: "3".into(), child: "a".into(), task: "a".into(), title: "Task".into(), text: "settled".into(), merged: None };
-        let mut outbox = Outbox { owed: vec!["a".into(), "b".into()], pending: vec![report("1", "a"), report("2", "b")], acts: vec![act] };
+        let mut outbox = Outbox { owed: vec!["a".into(), "b".into()], pending: vec![report("1", "a"), report("2", "b")], acts: vec![act], ..Default::default() };
         assert!(outbox.disown("a"));
         assert!(!outbox.disown("a"));
         let taken = outbox.take(&["a".into(), "b".into()], &[], &[], &["a".into(), "b".into()]);
@@ -739,6 +894,17 @@ mod tests {
         // A settled bot chat takes no more.
         outbox.take(&[], &[], &["b".into()], &[]);
         assert!(outbox.acts.is_empty());
+    }
+
+    /// The collector finds a delivered report by this mark in the log line, so
+    /// a rename or a change of casing would deliver every report again.
+    #[test]
+    fn a_delivered_report_is_marked_in_its_log_line() {
+        let from = crate::events::MessageSender { session_id: "a".into(), report: Some("r1".into()), ..Default::default() };
+        let line = serde_json::to_string(&from).unwrap();
+        assert!(line.contains(&report_mark("r1")), "{line}");
+        let plain = serde_json::to_string(&crate::events::MessageSender::default()).unwrap();
+        assert!(!plain.contains("report"), "{plain}");
     }
 
     #[test]

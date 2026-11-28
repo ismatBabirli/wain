@@ -1,3 +1,4 @@
+import { rowId } from "@/lib/provisional";
 import { subagentBrief, toolSummary } from "@/lib/tools";
 import type { AgentEvent, FileEdit, ImageRef, ToolResult, Usage } from "@/types/events";
 
@@ -87,11 +88,17 @@ type QuestionsAskedPayload = Extract<
   { type: "questions_asked" }
 >;
 
-/// Something the agent is blocked on until the user answers. Two shapes, one
-/// list: they arrive on the same channel, share a `requestId` space, and are
-/// retired by the same `permission_decided`, so splitting them would mean two
-/// pending sets that have to stay ordered against each other.
-export type PendingAsk = PermissionRequestPayload | QuestionsAskedPayload;
+export type SecretRequestedPayload = Extract<
+  AgentEvent["payload"],
+  { type: "secret_requested" }
+>;
+
+/// Something the agent is blocked on until the user answers. The first two
+/// arrive on the same channel, share a `requestId` space, and are retired by
+/// the same `permission_decided`, so splitting them would mean two pending
+/// sets that have to stay ordered against each other. A secret card is
+/// logged and retired by its own `secret_answered`, so it outlives its turn.
+export type PendingAsk = PermissionRequestPayload | QuestionsAskedPayload | SecretRequestedPayload;
 
 export function isToolGroup(item: WorkItem): item is ToolGroup {
   return "kind" in item && item.kind === "tool_group";
@@ -350,7 +357,20 @@ const RENDERS = new Set([
   "rate_limited",
   "permission_denied",
   "notice",
+  "secret_answered",
 ]);
+
+/// A card a newer one replaced closes silently: the newer card is the row.
+export function drawsSecretAnswer(outcome: string): boolean {
+  return outcome === "saved" || outcome === "declined" || outcome === "used";
+}
+
+/// A secret's line: a closed card, or a task's ask its bot's chat on another
+/// machine answers. Never folded behind tool calls.
+function drawsSecretLine(payload: AgentEvent["payload"]): boolean {
+  if (payload.type === "secret_answered") return drawsSecretAnswer(payload.outcome);
+  return payload.type === "secret_requested" && !!payload.bot;
+}
 
 /// Whether an item draws a row. A group always does — it is built from tool
 /// calls, which always draw.
@@ -365,6 +385,7 @@ export function rendersRow(item: WorkItem): boolean {
   // encrypted or empty block — which Claude Code and Codex both send — so by
   // content it is no row: it must not split a tool run or take a live slot.
   if (payload.type === "reasoning") return !payload.encrypted && payload.text.trim() !== "";
+  if (payload.type === "secret_answered" || payload.type === "secret_requested") return drawsSecretLine(payload);
   return RENDERS.has(payload.type);
 }
 
@@ -662,7 +683,7 @@ function groupTurns(events: AgentEvent[], subagentIds: Set<string>): Turn[] {
 
     if (event.payload.type === "user_message" && !inlineQueued) {
       if (current) close(current);
-      current = open(event, event.id);
+      current = open(event, rowId(event));
       continue;
     }
     // Draws nothing: the reader just picked the agent (#1414). Kept out of
@@ -681,7 +702,8 @@ function groupTurns(events: AgentEvent[], subagentIds: Set<string>): Turn[] {
       continue;
     }
 
-    if (event.payload.type === "merge_card" || event.payload.type === "issue_card") {
+    // Where a secret went is always in view, never folded behind tool calls.
+    if (event.payload.type === "merge_card" || event.payload.type === "issue_card" || drawsSecretLine(event.payload)) {
       current.cards.push(event);
       continue;
     }
@@ -867,9 +889,11 @@ function build(
     ) {
       asks.set(event.payload.requestId, event.payload);
     }
-    if (event.payload.type === "permission_decided") {
+    if (event.payload.type === "permission_decided" || event.payload.type === "secret_answered") {
       asks.delete(event.payload.requestId);
     }
+    // A task's ask of its bot on another machine is that chat's card, not this one's.
+    if (event.payload.type === "secret_requested" && !event.payload.bot) asks.set(event.payload.requestId, event.payload);
   }
 
   const pendingAsks = [...asks.values()];

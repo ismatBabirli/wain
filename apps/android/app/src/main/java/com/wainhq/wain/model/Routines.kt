@@ -51,3 +51,19 @@ private fun daysBetween(a: Long, b: Long): Int {
 /** Soonest next run first, paused ones last, each group's ties by name. */
 fun <T> routineOrder(list: List<T>, routine: (T) -> Routine): List<T> =
     list.sortedWith(compareBy<T>({ routine(it).paused }, { parseDate(routine(it).nextRun) ?: Long.MAX_VALUE }, { routine(it).name.lowercase() }))
+
+/**
+ * Each routine's place in a list on screen, ranked once, on the read that first brought it:
+ * re-ranking on every read moved a row out from under the finger that flipped its switch, and
+ * moved rows each minute as next runs changed.
+ */
+class RoutinePlaces {
+    private val first = HashMap<String, Routine>()
+
+    /** Notes what [server] answered; a routine read before keeps its first place. */
+    fun read(server: String, list: List<Routine>) = list.forEach { first.putIfAbsent("$server/${it.id}", it) }
+
+    /** [list] in [routineOrder], each routine as it was first read; one never read goes as it is now. */
+    fun <T> order(list: List<T>, server: (T) -> String, routine: (T) -> Routine): List<T> =
+        routineOrder(list) { routine(it).let { r -> first["${server(it)}/${r.id}"] ?: r } }
+}

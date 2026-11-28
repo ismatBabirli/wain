@@ -143,14 +143,14 @@ These are the commands Wain offers, and the ones first launch runs:
 | pi | `curl -fsSL https://pi.dev/install.sh \| sh` |
 | fx | `curl -fsSL https://fx.sh/setup.sh \| bash` |
 | Grok Build | `curl -fsSL https://x.ai/cli/install.sh \| bash` |
-| OpenCode | `curl -fsSL https://opencode.ai/install \| bash` |
+| OpenCode | `curl -fsSL https://opencode.ai/v2/install \| bash` |
 
 On Windows, Wain offers each vendor's PowerShell installer instead, such as `irm https://claude.ai/install.ps1 | iex` for Claude Code. fx and OpenCode publish none, so there Wain only links their install page.
 
 Then sign in to the agent. [Agents](/using-wain/agents#signing-in) says how, and Settings → [Agents](/settings/accounts) shows who each agent runs as.
 
 :::note
-Wain looks for each agent once and remembers the answer. If you install an agent while Wain is running, it still reads as missing. Quit with **Quit completely** (see below) and open Wain again, so the background process looks again.
+You can install an agent while Wain is running. Wain looks again when you open the agent menu, or when you come back to its window with that agent picked, so there is no need to restart it.
 :::
 
 ## Wain keeps running after you quit

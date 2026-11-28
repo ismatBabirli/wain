@@ -3,7 +3,9 @@
 // unread reply, then works again with the count still on its face, so the
 // typing dots and the glimpse that replaces them both get seen. Wain Bot has
 // no chat yet, as on a fresh install, so its row shows its welcome. Tauri's
-// IPC is mocked as in the new-task demo.
+// IPC is mocked as in the new-task demo. Hold a row and drag it to reorder;
+// **Run drag check** does that with synthetic pointer events, for an agent
+// with no drag verb, and puts its verdict in the title.
 
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
@@ -73,16 +75,33 @@ const previews: Record<string, BotPreview> = {
   [WRITER.sessionId]: { text: "## Draft ready\nThe changelog post for 0.30 is in `posts/0-30.md` — want a shorter intro?", replies: 2 },
 };
 
+const orderWrites: Record<string, number>[] = [];
+
 function answer(cmd: string, args: Record<string, unknown>): unknown {
   switch (cmd) {
     case "list_projects":
       return PROJECTS;
     case "list_bots":
       return BOTS;
+    case "set_bot_order": {
+      // What the server does: write each place onto its bot, then say so.
+      const places = args.places as Record<string, number>;
+      orderWrites.push(places);
+      for (const bot of BOTS) if (bot.id in places) bot.order = places[bot.id];
+      setTimeout(() => void emit("bots_changed", null), 0);
+      return null;
+    }
     case "bot_previews":
       return Object.fromEntries((args.sessionIds as string[]).flatMap((id) => (previews[id] ? [[id, previews[id]]] : [])));
     case "list_session_index_items":
       return ITEMS;
+    case "get_session_by_id": {
+      // A chat opens on nothing: what is looked at here is the sidebar.
+      const found = ITEMS.find((i) => i.sessionId === args.sessionId);
+      return found ? { ...found, events: [], olderBefore: null, lite: false } : null;
+    }
+    case "get_session_since":
+      return [];
     case "list_models":
     case "list_servers":
     case "list_drafts":
@@ -127,11 +146,91 @@ setInterval(() => {
   turn++;
 }, 4000);
 
+/// A row's bot name: its first truncated line, since an unread count leads its text.
+const nameOf = (row: Element) => row.querySelector(".truncate")?.textContent ?? "";
+
+/// The bot rows in the sidebar, top to bottom.
+function botRows(): HTMLElement[] {
+  const first = [...document.querySelectorAll<HTMLElement>("aside button")].find((b) => nameOf(b) === BOTS[0].name);
+  return first ? ([...first.parentElement!.children] as HTMLElement[]) : [];
+}
+
+const names = () => botRows().map(nameOf).join(", ");
+
+/// A flick on the last row, which must stay a click, then a held drag of it
+/// to the top, which must move it and write the order once.
+async function dragCheck(): Promise<string> {
+  const frame = () => new Promise((r) => requestAnimationFrame(r));
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const base = { pointerId: 1, pointerType: "mouse", isPrimary: true, bubbles: true, button: 0 };
+  const press = (row: HTMLElement, type: string, y: number, buttons: number) => {
+    const r = row.getBoundingClientRect();
+    row.dispatchEvent(new PointerEvent(type, { ...base, buttons, clientX: r.left + 40, clientY: y }));
+  };
+  const out: string[] = [];
+  const before = names();
+  const writes = orderWrites.length;
+
+  let rows = botRows();
+  let row = rows.at(-1)!;
+  let y0 = row.getBoundingClientRect().top + 20;
+  press(row, "pointerdown", y0, 1);
+  for (let i = 1; i <= 6; i++) {
+    press(row, "pointermove", y0 - i * 10, 1);
+    await frame();
+  }
+  press(row, "pointerup", y0 - 60, 0);
+  await wait(300);
+  const flick = names();
+  const still = flick === before && orderWrites.length === writes;
+  out.push(still ? "flick: stayed a click" : `flick: moved to ${flick}`);
+
+  rows = botRows();
+  row = rows.at(-1)!;
+  const moving = names().split(", ").at(-1)!;
+  y0 = row.getBoundingClientRect().top + 20;
+  const y1 = rows[0].getBoundingClientRect().top + 4;
+  press(row, "pointerdown", y0, 1);
+  await wait(400);
+  const lifted = row.className.includes("z-10");
+  out.push(lifted ? "hold: lifted" : "hold: not lifted");
+  for (let i = 1; i <= 40; i++) {
+    press(row, "pointermove", y0 + ((y1 - y0) * i) / 40, 1);
+    await frame();
+  }
+  await wait(600);
+  press(row, "pointerup", y1, 0);
+  await wait(500);
+  const after = names();
+  const top = BOTS.find((b) => b.order === 0)?.name;
+  out.push(`drag: ${before} -> ${after}; ${orderWrites.length - writes} write, ${top} at 0`);
+  const pass = still && lifted && after.startsWith(moving) && top === moving && orderWrites.length === writes + 1;
+  document.title = `drag check: ${pass ? "pass" : "FAIL"} | ${out.join(" | ")}`;
+  return out.join("\n");
+}
+
+function DragCheck() {
+  const [result, setResult] = React.useState("");
+  return (
+    <div className="fixed right-4 bottom-4 z-50 flex max-w-sm flex-col items-end gap-2 rounded-xl border border-border bg-popover p-3 text-ui shadow-card">
+      <button
+        type="button"
+        className="rounded-md bg-primary px-3 py-1 text-primary-foreground"
+        onClick={() => void dragCheck().then(setResult)}
+      >
+        Run drag check
+      </button>
+      {result && <pre className="text-xs whitespace-pre-wrap">{result}</pre>}
+    </div>
+  );
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <App />
     <TooltipProvider>
       <DemoThemeBar />
+      <DragCheck />
     </TooltipProvider>
   </React.StrictMode>,
 );

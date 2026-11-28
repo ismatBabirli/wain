@@ -11,7 +11,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { basename } from "@/lib/format";
 import { checkoutsOf, nextCheckout, soleServer } from "@/lib/projectGroups";
-import { cloudServer, serverConnected, serverName, useServers } from "@/lib/servers";
+import { pickable, serverConnected, serverName, useServers } from "@/lib/servers";
 import { displayPath, LOCAL, serverOfPath } from "@/lib/transport";
 import type { Project } from "@/types/events";
 
@@ -34,8 +34,9 @@ export default function MachineSelector({
   const all = value ? checkoutsOf(projects, value) : [];
   const current = all.find((p) => p.path === value);
   if (!current) return null;
-  const checkouts = all.filter((p) => !cloudServer(serverOfPath(p.path)));
-  // A draft or a session's project can still point at a cloud task's checkout.
+  const checkouts = all.filter((p) => pickable(serverOfPath(p.path)));
+  // A draft or a session's project can still point at a cloud task's checkout,
+  // or one on a relayed machine.
   // It is named but not listed, so the reader can move off it and never onto one.
   const stranded = !checkouts.includes(current);
   if (stranded && !checkouts.length) return null;

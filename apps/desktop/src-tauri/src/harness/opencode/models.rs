@@ -1,10 +1,13 @@
 //! Which models OpenCode can run here, asked of OpenCode.
 //!
 //! Multi-provider, like pi: the list is whatever the reader's providers serve,
-//! so it comes from `opencode models --verbose` rather than a table. That
-//! prints each model as its `provider/model` id on a line of its own followed
-//! by a pretty-printed JSON object, which carries the name, the context limit,
-//! whether it takes images, and its `variants` — OpenCode's effort ladder.
+//! so it is asked rather than tabled. OpenCode 1 answers `opencode models
+//! --verbose`: each model as its `provider/model` id on a line of its own
+//! followed by a pretty-printed JSON object, which carries the name, the
+//! context limit, whether it takes images, and its `variants` — OpenCode's
+//! effort ladder. OpenCode 2 refuses `--verbose` and answers the same
+//! facts as JSON from its background server, `opencode api GET /api/model`,
+//! checked against the ids plain `opencode models` prints.
 
 use crate::harness::ProbeCache;
 use crate::models::{Effort, Model, ModelId};
@@ -51,11 +54,75 @@ pub fn forget() {
 }
 
 async fn probe() -> Result<Vec<Model>> {
+    if crate::binpath::opencode_v2().await {
+        return probe_v2().await;
+    }
+    Ok(parse_verbose(&opencode(&["models", "--verbose"]).await?))
+}
+
+/// OpenCode 2's list: every id `opencode models` prints, each with the facts
+/// `api GET /api/model` holds for it.
+///
+/// The server fills `/api/model` a provider at a time while it loads, so a
+/// cold one answers `[]`, then one provider's rows, then the rest. Taking the
+/// first non-empty answer kept whichever provider loaded first and dropped the
+/// others — Go's whole set on a reader's machine — until the picker read again.
+/// `opencode models` waits for the load before it lists, so its ids are the
+/// set to fill; an id the API never names is still drawn, bare.
+async fn probe_v2() -> Result<Vec<Model>> {
+    let ids = opencode(&["models"])
+        .await
+        .map(|out| parse_ids(&out))
+        .unwrap_or_else(|err| {
+            eprintln!("[opencode models] {err:#}");
+            Vec::new()
+        });
+    let mut rows = Vec::new();
+    for _ in 0..10 {
+        match opencode(&["api", "GET", "/api/model"]).await {
+            Ok(out) => rows = parse_api(&out),
+            Err(err) if !ids.is_empty() => {
+                eprintln!("[opencode models] {err:#}");
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+        if !rows.is_empty() && ids.iter().all(|id| rows.iter().any(|m| &m.id == id)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    Ok(merge(rows, &ids))
+}
+
+/// `opencode models`: one `provider/model` id a line.
+fn parse_ids(out: &str) -> Vec<ModelId> {
+    out.lines()
+        .map(str::trim)
+        .filter(|line| line.contains('/'))
+        .map(ModelId::new)
+        .collect()
+}
+
+/// The API's rows, then every listed id they miss.
+fn merge(mut rows: Vec<Model>, ids: &[ModelId]) -> Vec<Model> {
+    let missing: Vec<Model> = ids
+        .iter()
+        .filter(|id| !rows.iter().any(|m| &m.id == *id))
+        .map(unlisted)
+        .collect();
+    rows.extend(missing);
+    rows
+}
+
+/// One `opencode` run's stdout, or why it failed.
+async fn opencode(args: &[&str]) -> Result<String> {
+    super::service::touch();
     let bin = crate::binpath::opencode().await;
     let output = tokio::time::timeout(
         PROBE_TIMEOUT,
-        tokio::process::Command::new(&bin)
-            .args(["models", "--verbose"])
+        crate::binpath::command(&bin)
+            .args(args)
             .env("PATH", crate::harness::agent_path(&bin))
             // Null, never a pipe: an OpenCode command with an open stdin and
             // no TTY can wait on it for good.
@@ -69,10 +136,52 @@ async fn probe() -> Result<Vec<Model>> {
 
     anyhow::ensure!(
         output.status.success(),
-        "opencode models failed: {}",
+        "opencode {} failed: {}",
+        args.join(" "),
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(parse_verbose(&String::from_utf8_lossy(&output.stdout)))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Reads `opencode api GET /api/model`: `{"data": [row, …]}`, each row naming
+/// its `providerID` and `id`, `capabilities.input` as a list of kinds and
+/// `variants` as a list of `{id}`.
+fn parse_api(out: &str) -> Vec<Model> {
+    let Ok(body) = serde_json::from_str::<Value>(out) else {
+        return Vec::new();
+    };
+    let Some(rows) = body.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|row| row.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter_map(|row| {
+            let provider = row.get("providerID").and_then(Value::as_str)?;
+            let model = row.get("id").and_then(Value::as_str)?;
+            let id = format!("{provider}/{model}");
+            let variants: Vec<&str> = row
+                .get("variants")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.get("id").and_then(Value::as_str))
+                .collect();
+            Some(Model {
+                id: ModelId::new(id.clone()),
+                label: row.get("name").and_then(Value::as_str).unwrap_or(model).to_string(),
+                efforts: ladder(|level| variants.contains(&level)),
+                default_effort: None,
+                arg: id,
+                provider: provider.to_string(),
+                accepts_images: row
+                    .pointer("/capabilities/input")
+                    .and_then(Value::as_array)
+                    .is_none_or(|kinds| kinds.iter().any(|k| k == "image")),
+                secondary: false,
+                supports_fast: false,
+            })
+        })
+        .collect()
 }
 
 /// Reads `opencode models --verbose`: an id line, then one JSON object, over
@@ -130,14 +239,16 @@ fn row_to_model(header: &str, row: &Value) -> Option<Model> {
 /// alone has (`none`, `minimal`); those are dropped rather than added to
 /// [`Effort`], which an older build must still be able to read.
 fn efforts(variants: Option<&Value>) -> Vec<Effort> {
-    const LADDER: [Effort; 6] = [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max, Effort::Ultra];
     let Some(variants) = variants.and_then(Value::as_object) else {
         return Vec::new();
     };
-    LADDER
-        .into_iter()
-        .filter(|level| variants.contains_key(level.as_arg()))
-        .collect()
+    ladder(|level| variants.contains_key(level))
+}
+
+/// Wain's levels that `has` names, in Wain's order.
+fn ladder(has: impl Fn(&str) -> bool) -> Vec<Effort> {
+    const LADDER: [Effort; 6] = [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max, Effort::Ultra];
+    LADDER.into_iter().filter(|level| has(level.as_arg())).collect()
 }
 
 /// A model nothing listed, carried as its own argument.
@@ -187,6 +298,87 @@ mod tests {
         assert_eq!(models[2].id.as_str(), "orcarouter/obsidian/Qwen3.8-27B");
         assert_eq!(models[2].provider, "orcarouter");
         assert!(models[2].efforts.is_empty());
+    }
+
+    #[test]
+    fn opencode_2s_listing_reads_into_rows() {
+        let models = parse_api(include_str!("fixtures/models_api.json"));
+        assert_eq!(models.len(), 3);
+
+        let sonnet = &models[0];
+        assert_eq!(sonnet.id.as_str(), "anthropic/claude-sonnet-5-5");
+        assert_eq!(sonnet.arg, "anthropic/claude-sonnet-5-5");
+        assert_eq!(sonnet.label, "Claude Sonnet 5.5");
+        assert_eq!(sonnet.provider, "anthropic");
+        assert!(sonnet.accepts_images);
+        assert_eq!(
+            sonnet.efforts,
+            [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max]
+        );
+
+        // `minimal` and `none` are OpenCode's alone.
+        assert!(!models[1].accepts_images);
+        assert_eq!(models[1].efforts.first(), Some(&Effort::Low));
+
+        // A model id holding a slash of its own stays whole after the provider.
+        assert_eq!(models[2].id.as_str(), "openrouter/upstage/solar-mini-4-5");
+        assert_eq!(models[2].provider, "openrouter");
+    }
+
+    /// The reader's bug: a server mid-load had served one provider's rows, and
+    /// the list stopped there. Every id `opencode models` prints is kept,
+    /// under its own provider.
+    #[test]
+    fn a_half_loaded_list_is_filled_from_opencode_models() {
+        let ids = parse_ids(include_str!("fixtures/models_v2.txt"));
+        let models = merge(parse_api(include_str!("fixtures/models_api_loading.json")), &ids);
+        let got: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        for id in &ids {
+            assert!(got.contains(&id.as_str()), "{id} missing from {got:?}");
+        }
+        assert_eq!(models.len(), ids.len());
+
+        // The API's rows keep its facts.
+        let qwen = models.iter().find(|m| m.id.as_str() == "opencode-go/qwen4-max").unwrap();
+        assert_eq!(qwen.label, "Qwen4 Max");
+        assert_eq!(qwen.provider, "opencode-go");
+        assert_eq!(qwen.efforts, [Effort::Low, Effort::High, Effort::Xhigh]);
+
+        // The provider that had not loaded yet is still drawn, bare.
+        let pickle = models.iter().find(|m| m.id.as_str() == "opencode/big-pickle").unwrap();
+        assert_eq!(pickle.provider, "opencode");
+        assert_eq!(pickle.label, "big-pickle");
+    }
+
+    #[test]
+    fn go_models_the_api_never_named_are_still_listed() {
+        let ids = parse_ids(include_str!("fixtures/models_v2.txt"));
+        let models = merge(Vec::new(), &ids);
+        let go: Vec<&str> = models
+            .iter()
+            .filter(|m| m.provider == "opencode-go")
+            .map(|m| m.arg.as_str())
+            .collect();
+        assert_eq!(go, ["opencode-go/hungerg-free", "opencode-go/hy4-flash-free", "opencode-go/qwen4-max"]);
+    }
+
+    /// Prints how many models each provider got from the `opencode` on this
+    /// machine. Run it straight after `opencode service restart` to read a cold
+    /// server. Ignored: the answer depends on whoever runs it.
+    #[tokio::test]
+    #[ignore]
+    async fn what_this_machine_lists() {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for model in list().await {
+            *counts.entry(model.provider).or_default() += 1;
+        }
+        println!("opencode models by provider: {counts:?}");
+    }
+
+    #[test]
+    fn a_server_still_loading_answers_no_rows() {
+        assert!(parse_api(r#"{"location":{"directory":"/tmp"},"data":[]}"#).is_empty());
+        assert!(parse_api("HTTP 503").is_empty());
     }
 
     #[test]

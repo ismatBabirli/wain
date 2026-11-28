@@ -10,6 +10,7 @@ import {
   Square3Stack3DIcon,
   PaintBrushIcon,
   KeyIcon,
+  LockClosedIcon,
   NewspaperIcon,
   ServerStackIcon,
   ShieldCheckIcon,
@@ -63,6 +64,7 @@ import AppShell from "@/components/layout/AppShell";
 import WindowControls from "@/components/layout/WindowControls";
 import { SettingsHeaderSlot } from "@/components/settings/headerAction";
 import ServersSettings from "@/components/settings/ServersSettings";
+import SecretsSettings from "@/components/settings/SecretsSettings";
 import HandoffSettings from "@/components/settings/HandoffSettings";
 import SettingRow from "@/components/settings/SettingRow";
 import PrivacySettings from "@/components/settings/PrivacySettings";
@@ -228,6 +230,7 @@ export default function SettingsPage({
         ),
         servers: <ServersSettings />,
         accounts: <AccountsSettings cwd={cwd} />,
+        secrets: <SecretsSettings />,
         transcription: (
           <TranscriptionSettings
             status={transcription.status}
@@ -1438,6 +1441,7 @@ const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaintBrushIco
   spaces: { label: "Spaces", Icon: Square3Stack3DIcon },
   servers: { label: "Servers", Icon: ServerStackIcon },
   accounts: { label: "Agents", Icon: KeyIcon },
+  secrets: { label: "Vault", Icon: LockClosedIcon },
   transcription: { label: "Transcription", Icon: MicrophoneIcon },
   integrations: { label: "Integrations", Icon: PuzzlePieceIcon },
   shortcuts: { label: "Shortcuts", Icon: BoltIcon },
@@ -1458,6 +1462,7 @@ const SETTINGS_TABS = SETTINGS_TAB_IDS.map((id) => ({ id, ...TAB_LOOKS[id] }));
 /// which nothing on the page itself would show.
 const TAB_SUBTITLES: Partial<Record<SettingsTab, string>> = {
   accounts: "Manage each harness's sign-in. Switch one off to hide it from the model picker.",
+  secrets: "Saved on each machine. Values can't be read back.",
   composer:
     "The buttons that rise out of the composer's top edge on hover. Each sends its prompt as if you had typed it.",
   // Agents add machines with `wain machine add`, which nothing here would say.

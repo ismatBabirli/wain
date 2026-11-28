@@ -10,6 +10,7 @@ import ApiRetryIndicator from "@/components/chat/ApiRetryIndicator";
 import PermissionRequest from "@/components/chat/PermissionRequest";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
+import SecretRequest from "@/components/chat/SecretRequest";
 import { ReactionsContext, type Reactions } from "@/components/chat/Reactions";
 import Reasoning from "@/components/chat/Reasoning";
 import WorkingIndicator, { OrbLine } from "@/components/chat/WorkingIndicator";
@@ -32,7 +33,7 @@ import { toolArgument } from "@/lib/tools";
 import { buildTranscript, type PendingAsk } from "@/lib/transcript";
 import { drawnSegments, earlierTurns, lastTurns } from "@/lib/botTranscript";
 import { readerMessagesAfter } from "@/lib/mergeCard";
-import { isProvisional } from "@/lib/provisional";
+import { isProvisional, rowId } from "@/lib/provisional";
 import { dropOlder, loadOlder } from "@/lib/olderPages";
 import { readerReactions } from "@/lib/reactions";
 import { issueStarts, startsKey } from "@/lib/issueCard";
@@ -346,7 +347,13 @@ export default function Chat({
   );
 
   const sessionId = session?.sessionId ?? null;
-  const cards = useLingeringCards(sessionId, pendingAsks);
+  // Settling drops a chat's secret cards on its server: nobody waits on them.
+  const archived = !!session?.archived;
+  const asks = useMemo(
+    () => (archived ? pendingAsks.filter((a) => a.type !== "secret_requested") : pendingAsks),
+    [archived, pendingAsks],
+  );
+  const cards = useLingeringCards(sessionId, asks);
 
   // The plan is copied out of the ask because the ask is the only place it
   // exists: a permission request is never persisted, and the `exit_plan_mode`
@@ -484,10 +491,10 @@ export default function Chat({
   }, [session?.sessionId, events.length, streamingKind, sent]);
 
   // The turns from the window's first event on. A cut is always a prompt, and
-  // a prompt always opens a turn keyed on its own id.
+  // a prompt always opens a turn keyed on its row id.
   const shownTurns = useMemo(() => {
     if (drawFrom === 0 || !session) return turns;
-    const first = session.events[drawFrom].id;
+    const first = rowId(session.events[drawFrom]);
     return turns.slice(Math.max(0, turns.findIndex((turn) => turn.key === first)));
   }, [turns, drawFrom, session?.events]);
 
@@ -847,7 +854,21 @@ export default function Chat({
             ))}
 
             {cards.map((ask) =>
-              ask.type === "questions_asked" ? (
+              ask.type === "secret_requested" ? (
+                <SecretRequest
+                  key={ask.requestId}
+                  sessionId={session.sessionId}
+                  requestId={ask.requestId}
+                  name={ask.name}
+                  label={ask.label}
+                  reason={ask.reason}
+                  url={ask.url}
+                  savedNames={ask.savedNames}
+                  closest={ask.closest}
+                  task={ask.task}
+                  autoFocus={active}
+                />
+              ) : ask.type === "questions_asked" ? (
                 <QuestionRequest
                   key={ask.requestId}
                   requestId={ask.requestId}

@@ -567,20 +567,27 @@ async fn route_to(request: Request, app: &Sink) -> Result<Response> {
     if let Some(id) = session_named(&request) {
         if store::get_session_index_item(id).await?.is_none() {
             // Where this server already knows the machine — a bot's task
-            // started there, or a flag held for it — asked straight, since a
-            // sweep cannot find one whose machine is down and set-aside holds
-            // it then (#1050).
-            if let Request::SetAside(aside) = &request {
-                let known = match crate::held_flags::machine_of(id).await {
-                    Some(machine) => Some(machine),
-                    None => crate::remote_reports::machine_of(id).await,
+            // started there, or a flag held for it — asked straight, with a
+            // call's whole budget as `--machine` gets: a sweep cannot find one
+            // whose machine is down or slow, and set-aside holds it then (#1050).
+            let known = match crate::held_flags::machine_of(id).await {
+                Some(machine) => Some(machine),
+                None => crate::remote_reports::machine_of(id).await,
+            };
+            if let Some(machine) = known {
+                return match request {
+                    Request::SetAside(aside) => elsewhere::set_aside(&machine, aside, app).await,
+                    request => on_machine(&machine, request, app).await,
                 };
-                if let Some(machine) = known {
-                    return elsewhere::set_aside(&machine, aside.clone(), app).await;
-                }
             }
-            if let Some(machine) = elsewhere::locate(id).await {
-                return on_machine(&machine, request, app).await;
+            match elsewhere::locate(id).await {
+                elsewhere::Located::On(machine) => return on_machine(&machine, request, app).await,
+                // Not asked is not absent, so "no session" says which went unasked.
+                elsewhere::Located::Missing(unasked) if !unasked.is_empty() => {
+                    let note = elsewhere::unasked_note(&unasked);
+                    return dispatch(request, app).await.map_err(|e| anyhow::anyhow!("{e:#}{note}"));
+                }
+                elsewhere::Located::Missing(_) => {}
             }
         }
     }
@@ -604,6 +611,7 @@ fn session_named(request: &Request) -> Option<&str> {
         Request::Browser(r) => Some(&r.session_id),
         Request::MergeCard(r) => Some(&r.session_id),
         Request::IssueCard(r) => Some(&r.session_id),
+        Request::RequestSecret(r) => Some(&r.session_id),
         Request::SetNeed(r) => Some(&r.session_id),
         Request::React(r) => Some(&r.session_id),
         Request::SetModel(r) => Some(&r.session_id),
@@ -632,6 +640,9 @@ fn this_machine_only(request: &Request) -> bool {
             | Request::Login
             | Request::LinkStatus
             | Request::Logout
+            // A path is this machine's, and another may not learn its secrets.
+            | Request::SecretPath(_)
+            | Request::ListSecrets
     )
 }
 
@@ -808,15 +819,17 @@ pub async fn answer_forward(forward: Forward, app: Sink) -> Response {
                 let pushed = crate::git::pushed_branch(project, base).await?;
                 *base = crate::git::resolve_commit(project, &pushed).await.unwrap_or(pushed);
             }
-            // A named tag or commit this checkout has yet to fetch; a branch is
-            // fetched by its own rules once it starts.
+            // A named tag or commit this checkout has yet to fetch; a branch,
+            // or a remote's copy of one, is fetched by its own rules once it
+            // starts.
             Request::CreateSession(CreateSession {
                 base: Some(base), project_path: Some(project), base_as_branch: true, ..
             })
             | Request::CreateDraft(CreateDraft {
                 base: Some(base), project_path: Some(project), base_as_branch: true, ..
             }) if store::get_session_index_item(base).await?.is_none()
-                && !crate::git::is_branch(project, base).await =>
+                && !crate::git::is_branch(project, base).await
+                && crate::git::split_remote_branch(project, base).await.is_none() =>
             {
                 *base = crate::git::pushed_branch(project, base).await?;
             }
@@ -923,17 +936,57 @@ pub(crate) mod elsewhere {
         let _ = crate::serve::host_call("drop_cloud_machine", json!({ "id": id })).await;
     }
 
+    /// Where a sweep for one session id landed.
+    #[derive(Debug, PartialEq)]
+    pub enum Located {
+        /// The id of the machine holding it.
+        On(String),
+        /// On no machine that answered. Each that did not, by name, with why.
+        Missing(Vec<(String, String)>),
+    }
+
     /// The machine holding session `id`, where one does. Every machine is
     /// asked at once, each given [`machines::SWEEP`].
-    pub async fn locate(id: &str) -> Option<String> {
+    pub async fn locate(id: &str) -> Located {
         let list: Vec<_> = machines::load().await.into_iter().filter(|m| !m.off).collect();
         let asks = list.iter().map(|m| async move {
             let row =
                 tokio::time::timeout(machines::SWEEP, machines::call(m, "session_index_item", json!({ "sessionId": id })))
-                    .await;
-            matches!(row, Ok(Ok(ref row)) if !row.is_null()).then(|| m.id.clone())
+                    .await
+                    .unwrap_or_else(|_| Err(format!("{} did not answer in time", m.name)));
+            (m.id.clone(), m.name.clone(), row)
         });
-        futures_util::future::join_all(asks).await.into_iter().flatten().next()
+        located(futures_util::future::join_all(asks).await)
+    }
+
+    /// Sorts a sweep's answers: a row is the session, `null` a machine
+    /// without it, and an error a machine that may still hold it.
+    pub(crate) fn located(answers: Vec<(String, String, Result<serde_json::Value, String>)>) -> Located {
+        let mut unasked = Vec::new();
+        for (id, name, row) in answers {
+            match row {
+                Ok(row) if !row.is_null() => return Located::On(id),
+                Ok(_) => {}
+                Err(why) => unasked.push((name, why)),
+            }
+        }
+        Located::Missing(unasked)
+    }
+
+    /// What "no session" adds for the machines a sweep could not ask.
+    pub(crate) fn unasked_note(unasked: &[(String, String)]) -> String {
+        let named: Vec<String> = unasked
+            .iter()
+            .map(|(name, why)| {
+                // `machines::call` prefixes the machine's name; it is said once here.
+                let why = why.strip_prefix(&format!("{name}: ")).unwrap_or(why);
+                format!("{name} ({why})")
+            })
+            .collect();
+        format!(
+            " here or on any machine that answered — {} could not be asked, so try again, or name its machine with --machine",
+            named.join(", ")
+        )
     }
 
     /// Session `id`'s row on the machine holding it, with that machine's id and
@@ -994,7 +1047,7 @@ pub(crate) mod elsewhere {
             Response::Created { session, .. } | Response::Session { session } | Response::Model { session, .. } => {
                 vec![session]
             }
-            Response::Listed { sessions } => sessions.iter_mut().collect(),
+            Response::Listed { sessions, .. } => sessions.iter_mut().collect(),
             _ => vec![],
         };
         for row in rows {
@@ -1144,19 +1197,22 @@ pub(crate) mod elsewhere {
     /// connected one's, every row naming where it runs.
     pub async fn list_everywhere(list: ListSessions) -> Result<Response> {
         let forward = prepare(Request::ListSessions(list.clone())).await?;
-        let Response::Listed { mut sessions } = list_sessions(list).await? else {
+        let Response::Listed { mut sessions, .. } = list_sessions(list).await? else {
             bail!("listing this machine's sessions answered something else");
         };
         let list: Vec<_> = machines::load().await.into_iter().filter(|m| !m.off).collect();
         let asks = list.iter().map(|m| tokio::time::timeout(machines::SWEEP, self::forward(&m.id, &forward)));
-        // ponytail: a machine that fails to answer is skipped unsaid; give
-        // `Listed` a warnings field if agents start missing rows.
-        for answer in futures_util::future::join_all(asks).await {
-            if let Ok(Ok(Response::Listed { sessions: theirs })) = answer {
-                sessions.extend(theirs);
+        let mut unanswered = Vec::new();
+        for (machine, answer) in list.iter().zip(futures_util::future::join_all(asks).await) {
+            match answer {
+                Ok(Ok(Response::Listed { sessions: theirs, .. })) => sessions.extend(theirs),
+                Ok(Ok(Response::Error { message })) => unanswered.push(format!("{}: {message}", machine.name)),
+                Ok(Ok(_)) => unanswered.push(format!("{}: answered something else", machine.name)),
+                Ok(Err(e)) => unanswered.push(format!("{}: {e:#}", machine.name)),
+                Err(_) => unanswered.push(format!("{}: did not answer in time", machine.name)),
             }
         }
-        Ok(Response::Listed { sessions })
+        Ok(Response::Listed { sessions, unanswered })
     }
 }
 
@@ -1213,6 +1269,9 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::AddImage(image) => add_video(image, true).await,
         Request::MergeCard(card) => post_merge_card(card, app).await,
         Request::IssueCard(card) => crate::issues::card::post(card, app).await,
+        Request::RequestSecret(ask) => crate::secrets::request(ask, app).await,
+        Request::SecretPath(secret) => crate::secrets::path_of(&secret.name).await,
+        Request::ListSecrets => crate::secrets::list().await,
         Request::React(react) => {
             let chat = store::get_session_index_item(&react.session_id)
                 .await?
@@ -2615,7 +2674,8 @@ async fn start_session(
 ///
 /// A branch — here, or only on the remote — is worked on by its own name, by
 /// the same rules as the new-task composer's branch picker
-/// ([`crate::git::create_worktree_from_branch`]). Any other ref is forked.
+/// ([`crate::git::create_worktree_from_branch`]). Any other ref is forked,
+/// `origin/<branch>` fetched first so one this clone never fetched still starts.
 ///
 /// The session's branch comes from [`store::session_branch`], the one reading
 /// of that question, so this cannot start a reviewer on one branch while the
@@ -2663,6 +2723,9 @@ pub(crate) async fn resolve_base(from: &str, project_path: &str) -> Result<Base>
     if crate::git::is_branch(project_path, from).await {
         return Ok(Base::Branch(from.to_string()));
     }
+    if crate::git::fetch_remote_branch(project_path, from).await {
+        return Ok(Base::Fork(from.to_string()));
+    }
     if crate::git::resolve_commit(project_path, from).await.is_some() {
         return Ok(Base::Fork(from.to_string()));
     }
@@ -2689,7 +2752,7 @@ async fn list_sessions(list: ListSessions) -> Result<Response> {
         .map(summarize)
         .collect();
 
-    Ok(Response::Listed { sessions })
+    Ok(Response::Listed { sessions, unanswered: Vec::new() })
 }
 
 /// Refuses a create from a caller already [`MAX_DEPTH`] deep.
@@ -3620,6 +3683,37 @@ fn summarize(item: SessionIndexItem) -> SessionSummary {
 mod tests {
     use super::*;
     use crate::models::Effort;
+
+    /// A machine that failed to answer may hold the session, so a sweep never
+    /// reads it as one without, and "no session" names it.
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn a_sweep_tells_a_machine_without_the_session_from_one_not_asked() {
+        use elsewhere::{located, unasked_note, Located};
+        let answer = |id: &str, row: Result<serde_json::Value, String>| (id.to_string(), format!("{id}-name"), row);
+
+        let found = located(vec![
+            answer("a", Err("a-name: a-name did not answer in time".into())),
+            answer("b", Ok(serde_json::json!({ "sessionId": "s" }))),
+        ]);
+        assert_eq!(found, Located::On("b".into()));
+
+        assert_eq!(located(vec![answer("a", Ok(serde_json::Value::Null))]), Located::Missing(vec![]));
+
+        let Located::Missing(unasked) = located(vec![
+            answer("a", Ok(serde_json::Value::Null)),
+            answer("b", Err("b-name: could not reach ws://127.0.0.1:9: refused".into())),
+            answer("c", Err("c-name did not answer in time".into())),
+        ]) else {
+            panic!("found where nothing held it");
+        };
+        let note = unasked_note(&unasked);
+        assert!(
+            note.contains("b-name (could not reach ws://127.0.0.1:9: refused), c-name (c-name did not answer in time)"),
+            "{note}"
+        );
+        assert!(!note.contains("a-name"), "{note}");
+    }
 
     /// A forwarded `'~'` is the home of the machine that runs the task.
     #[test]

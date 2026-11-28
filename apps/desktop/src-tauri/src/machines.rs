@@ -122,6 +122,10 @@ pub async fn save(list: &[Saved]) -> Result<(), String> {
     write(list).await
 }
 
+/// What every client hears after this server rewrites `servers.json` itself.
+/// The Mac app reloads its list on it from its own server.
+pub const SERVERS_WRITTEN: &str = "servers_written";
+
 /// The server's own write, made only while no app is connected to it. One
 /// that connected meanwhile read its list before this landed, so it is told
 /// to read again; [`crate::serve`] tells every app that connects the same.
@@ -130,19 +134,38 @@ async fn write(list: &[Saved]) -> Result<(), String> {
     let body = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
     store::write_atomic(&path, body).await.map_err(|e| format!("{e:#}"))?;
     tokio::spawn(crate::serve::host_call("reload_servers", Value::Null));
+    // Broadcast too: an app connected but not answering as host — its turn
+    // taken by a connection now gone — hears this alone.
+    crate::serve::HUB.publish(SERVERS_WRITTEN, &Value::Null);
     tokio::spawn(announce_sharing());
     Ok(())
 }
 
 /// What `share_machines` answers and `machines_shared` carries: whether this
-/// server shares its machines (#847), and which, by id and name. None while off.
+/// server shares its machines (#847), and which a client holding its token
+/// reaches through it, by id and name. Off, those are the machines holding a
+/// task of one of this server's bots (#53): the bot reaches them already, so
+/// its reader gains no reach, and a client following this list is how the
+/// bot's Tasks tab finds a task one hop further away.
 pub async fn sharing() -> Value {
     let on = crate::settings::read().await.share_machines;
-    let machines: Vec<Value> = match on {
-        true => load().await.iter().filter(|s| !s.off).map(|s| json!({ "id": s.id, "name": s.name })).collect(),
-        false => Vec::new(),
-    };
+    let machines: Vec<Value> = relayed(on).await.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect();
     json!({ "on": on, "machines": machines })
+}
+
+/// The machines a client reaches through this server, with sharing `on` or off.
+async fn relayed(on: bool) -> Vec<Saved> {
+    let tasks = match on {
+        true => Default::default(),
+        false => crate::remote_reports::tracked_machines().await,
+    };
+    relayable(load().await, on, &tasks)
+}
+
+/// [`relayed`]'s rule on a list in hand: every machine on with sharing on,
+/// else the ones in `tasks`, and never one turned off.
+fn relayable(list: Vec<Saved>, on: bool, tasks: &std::collections::HashSet<String>) -> Vec<Saved> {
+    list.into_iter().filter(|s| !s.off && (on || tasks.contains(&s.id))).collect()
 }
 
 /// The switch on Settings → Servers and `wain machine share`.
@@ -152,9 +175,10 @@ pub async fn set_sharing(on: bool) -> Result<Value, String> {
     Ok(sharing().await)
 }
 
-/// Tells every client what is shared now. The Mac app's own list writes have
-/// no hub to tell, so a phone catches those up on its next connect.
-async fn announce_sharing() {
+/// Tells every client what is shared now: after the switch, a list write, or a
+/// bot's task landing on a machine or leaving its last one. The Mac app's own
+/// list writes have no hub to tell, so a phone catches those up on its next connect.
+pub async fn announce_sharing() {
     crate::serve::HUB.publish("machines_shared", &sharing().await);
     SHARING_MOVED.notify_waiters();
 }
@@ -162,17 +186,18 @@ async fn announce_sharing() {
 /// Woken on every change to what is shared, so a live relay can stop at once.
 pub static SHARING_MOVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Whether `id` is shared still: sharing on, and the machine listed and on.
+/// Whether `id` is shared still: [`sharing`] lists it.
 pub async fn still_shared(id: &str) -> bool {
     shared(id).await.is_ok()
 }
 
-/// A shared machine by id, refusing everything while sharing is off.
+/// A machine [`sharing`] lists, by id.
 async fn shared(id: &str) -> Result<Saved, String> {
-    if !crate::settings::read().await.share_machines {
-        return Err("this server does not share its machines".into());
-    }
-    load().await.into_iter().find(|s| s.id == id && !s.off).ok_or_else(|| "this server shares no such machine".into())
+    let on = crate::settings::read().await.share_machines;
+    relayed(on).await.into_iter().find(|s| s.id == id).ok_or_else(|| match on {
+        true => "this server shares no such machine".into(),
+        false => "this server does not share its machines".into(),
+    })
 }
 
 /// A socket to shared machine `id` that has said `hello` under that machine's
@@ -263,6 +288,10 @@ pub struct Welcome {
     pub dictation: bool,
     #[serde(default)]
     pub dev: bool,
+    /// [`crate::serve::server_id`] of the token that admitted it, the same
+    /// through a relay as reached directly.
+    #[serde(default)]
+    pub identity: Option<String>,
 }
 
 impl Welcome {
@@ -404,16 +433,35 @@ async fn admit(url: &str, token: &str) -> Result<(Socket, Welcome), String> {
 }
 
 /// An admitted socket to `saved`. A kept login the server refuses — its token
-/// moved, its forward died — is dropped, so the next call logs in afresh.
-async fn connect(saved: &Saved) -> Result<Socket, String> {
+/// moved, its forward died with a dropped link or a restart there — is dropped
+/// and logged into afresh at once: failing the call instead made every machine
+/// read as holding nothing to a bare id's sweep after a laptop woke. With
+/// `private`, an address that would carry the call in the clear is refused.
+async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
+    let was_kept = saved.ssh.is_some() && kept(&saved.id).is_some();
     let (url, token) = reach(saved).await?;
+    // Checked on each address about to be used, not one read earlier: a login
+    // that fails between the two falls back to another.
+    refuse_plain(private, &url)?;
     match admit(&url, &token).await {
         Ok((ws, _)) => Ok(ws),
         Err(e) => {
             drop_login(&saved.id, &url);
-            Err(e)
+            if !was_kept {
+                return Err(e);
+            }
+            let (url, token) = reach(saved).await?;
+            refuse_plain(private, &url)?;
+            admit(&url, &token).await.map(|(ws, _)| ws).inspect_err(|_| drop_login(&saved.id, &url))
         }
     }
+}
+
+fn refuse_plain(private: bool, url: &str) -> Result<(), String> {
+    if private && !private_url(url) {
+        return Err(format!("it is reached over unencrypted {url}, so no secret goes there. Reach it over SSH or a wss:// address."));
+    }
+    Ok(())
 }
 
 /// Drops `id`'s kept login if it is the one at `url` — only the login that
@@ -427,7 +475,28 @@ fn drop_login(id: &str, url: &str) {
 
 /// Runs serve command `cmd` on `saved`: connect, ask, close.
 pub async fn call(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
-    let mut ws = connect(saved).await.map_err(|e| format!("{}: {e}", saved.name))?;
+    call_on(saved, cmd, args, false).await
+}
+
+/// [`call`], refused where the link would carry `args` in the clear: a
+/// `ws://` address off this host. Loopback covers an SSH login's forward.
+pub async fn call_private(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
+    call_on(saved, cmd, args, true).await
+}
+
+/// `wss://`, or `ws://` to this host alone.
+pub(crate) fn private_url(url: &str) -> bool {
+    if url.starts_with("wss://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("ws://") else { return false };
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result<Value, String> {
+    let mut ws = connect(saved, private).await.map_err(|e| format!("{}: {e}", saved.name))?;
     ws.send(Message::text(json!({ "id": 1, "cmd": cmd, "args": args }).to_string()))
         .await
         .map_err(|e| e.to_string())?;
@@ -494,7 +563,7 @@ async fn probe(saved: Saved) -> Row {
     if saved.off {
         return Row { saved, status: "off", error: None };
     }
-    match connect(&saved).await {
+    match connect(&saved, false).await {
         Ok(mut ws) => {
             ws.close(None).await.ok();
             Row { saved, status: "connected", error: None }
@@ -711,6 +780,67 @@ pub async fn set_on(name: &str, on: bool) -> Result<Row, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept login whose forward went dead — a dropped link, a restart there —
+    /// heals inside the call that finds it, rather than failing that call and
+    /// so reading to a bare id's sweep as a machine holding nothing.
+    #[tokio::test]
+    async fn a_kept_login_gone_stale_logs_in_again_within_the_call() {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", live.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = live.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await;
+            ws.send(Message::text(json!({ "v": crate::serve::PROTOCOL }).to_string())).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+        // The fresh login fails at once (nothing on port 1), and so falls back
+        // to the Remote access address its last login read: the live server.
+        let saved = Saved {
+            id: format!("stale-{}", uuid::Uuid::new_v4().simple()),
+            name: "vps".into(),
+            url,
+            ssh: Some(ssh::Target { dest: "nobody@127.0.0.1".into(), port: Some(1) }),
+            off: false,
+            beta: false,
+            ignored: None,
+            boat: None,
+            cloud: None,
+            unknown: Default::default(),
+        };
+        tunnels().insert(saved.id.clone(), ssh::Tunnel::standing_in(dead_port));
+
+        let ws = connect(&saved, false).await;
+        assert!(ws.is_ok(), "{:?}", ws.err());
+        assert!(kept(&saved.id).is_none(), "the stale login is gone");
+    }
+
+    /// Sharing off still relays a machine holding a bot's task (#53), or that
+    /// bot's Tasks tab reads empty on every client one hop away.
+    #[test]
+    fn sharing_off_relays_the_machines_holding_a_bots_task_alone() {
+        let saved = |id: &str, off: bool| Saved {
+            id: id.into(),
+            name: id.into(),
+            url: String::new(),
+            ssh: None,
+            off,
+            beta: false,
+            ignored: None,
+            boat: None,
+            cloud: None,
+            unknown: Default::default(),
+        };
+        let list = || vec![saved("task", false), saved("idle", false), saved("off-task", true)];
+        let tasks = ["task".to_string(), "off-task".to_string()].into_iter().collect();
+        let ids = |l: Vec<Saved>| l.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(relayable(list(), false, &tasks)), ["task"]);
+        assert_eq!(ids(relayable(list(), true, &Default::default())), ["task", "idle"]);
+    }
 
     /// A stopped machine's tasks can't be settled, so unsettled alone says
     /// nothing; only running, waiting or an open PR counts.

@@ -58,7 +58,8 @@ export async function startSurveys(): Promise<void> {
       loaded: (ph) => {
         // Rust has said yes, so an opt-out the SDK saved in an earlier run, when
         // the switch was off, is stale. Without this it drops every capture.
-        if (ph.has_opted_out_capturing()) ph.opt_in_capturing({ captureEventName: false });
+        // Called on `posthog`, the same instance: `ph`'s narrower type takes no options.
+        if (posthog.has_opted_out_capturing()) posthog.opt_in_capturing({ captureEventName: false });
         ph.setPersonProperties(identity.personProperties);
       },
     });
