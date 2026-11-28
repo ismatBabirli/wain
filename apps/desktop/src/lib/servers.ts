@@ -100,6 +100,11 @@ export function serverConnected(id: ServerId): boolean {
 /// added, so it never reads as stopped or offline: a send wakes it.
 export const cloudServer = (id: ServerId): boolean => servers.some((s) => s.id === id && s.cloud);
 
+/// Where the reader may start something by hand. Not a Wain Cloud machine,
+/// which placement picks, nor one another server relays (#53): that leaves the
+/// list with its server's last bot task there, taking whatever was started on it.
+export const pickable = (id: ServerId): boolean => !servers.some((s) => s.id === id && (s.cloud || s.via));
+
 /// Whether `id` should read as unreachable: not connected, and no cloud machine.
 export const shownOffline = (id: ServerId): boolean => !serverConnected(id) && !cloudServer(id);
 

@@ -570,11 +570,6 @@ pub async fn reload() {
             }
         }
         dropped.extend(prune(&mut list));
-        // A server removed since may have been what a twin stood aside for.
-        for conn in list.iter_mut().filter(|c| c.twin) {
-            conn.twin = false;
-            conn.restart();
-        }
     }
     for id in dropped {
         forget_cache(&id).await;
@@ -582,10 +577,29 @@ pub async fn reload() {
     announce();
 }
 
-/// Drops the relayed machines whose parent left the list or was turned off,
-/// answering their ids.
+/// Brings the relayed machines in line after the direct list changed: drops
+/// those whose parent left it or was turned off, answering their ids, and has
+/// a twin judged again where the server it stood aside for is gone or off.
 fn prune(list: &mut Vec<Conn>) -> Vec<String> {
     let parents: Vec<String> = list.iter().filter(|c| c.via.is_none() && !c.saved.off).map(|c| c.saved.id.clone()).collect();
+    // This Mac's welcome is never kept, so its live token says who it is.
+    let direct: Vec<String> = list
+        .iter()
+        .filter(|c| c.via.is_none() && !c.saved.off)
+        .flat_map(|c| {
+            let met = c.met.as_ref().and_then(|w| w.identity.clone());
+            met.into_iter().chain(c.live.as_ref().map(|(_, token)| crate::serve::server_id(token)))
+        })
+        .collect();
+    for conn in list.iter_mut().filter(|c| c.twin) {
+        let identity = conn.met.as_ref().and_then(|w| w.identity.as_ref());
+        if identity.is_none_or(|i| !direct.contains(i)) {
+            // Unshown until its next welcome, which `run_relayed` judges afresh.
+            conn.twin = false;
+            conn.met = None;
+            conn.restart();
+        }
+    }
     let mut dropped = Vec::new();
     list.retain_mut(|conn| {
         let kept = conn.via.as_ref().is_none_or(|v| parents.contains(&v.parent));
@@ -946,9 +960,10 @@ async fn run_relayed(id: String, via: Via) {
 /// Mac included — told by the hash of the token each was admitted with.
 async fn is_twin(welcome: &Welcome) -> bool {
     let Some(identity) = welcome.identity.as_deref() else { return false };
+    // One turned off stands aside itself, so its relayed copy shows.
     let direct: Vec<(String, Option<String>, Option<String>)> = conns()
         .iter()
-        .filter(|c| c.via.is_none())
+        .filter(|c| c.via.is_none() && !c.saved.off)
         .map(|c| {
             let met = c.met.as_ref().and_then(|w| w.identity.clone());
             (c.saved.id.clone(), met, c.live.as_ref().map(|(_, token)| token.clone()))
@@ -1564,7 +1579,7 @@ async fn apply_listing(listing: cloud::Listing) {
             rekeyed.push(id.clone());
         }
     }
-    let (gone, saved) = {
+    let (gone, saved, relayed) = {
         let mut list = conns();
         let mut gone = Vec::new();
         let mut saved = false;
@@ -1578,6 +1593,7 @@ async fn apply_listing(listing: cloud::Listing) {
             }
             listed
         });
+        let relayed = prune(&mut list);
         for (machine, url, id) in machines {
             match list.iter_mut().find(|c| c.saved.id == id) {
                 Some(conn) => {
@@ -1623,12 +1639,15 @@ async fn apply_listing(listing: cloud::Listing) {
             }
         }
         let saved = saved || !gone.is_empty();
-        (gone, saved)
+        (gone, saved, relayed)
     };
     for id in &gone {
         let _ = crate::issues::set_credential(&credential_name(id), None).await;
         forget_cache(id).await;
         forget_transcripts(id).await;
+    }
+    for id in &relayed {
+        forget_cache(id).await;
     }
     // Only on a change: the list is read every 30s, and each write tells the
     // Mac's server to read the file again.
@@ -2335,7 +2354,8 @@ pub async fn set_server_on(id: String, on: bool) -> Result<(), String> {
         let conn = list.iter_mut().find(|c| c.saved.id == id && c.via.is_none()).ok_or("no such server")?;
         conn.saved.off = !on;
         conn.restart();
-        // Turned off, its relayed machines go; back on, it lists them again once connected.
+        // Off, its relayed machines go and a copy of it comes back; on, it
+        // lists its machines again once connected.
         prune(&mut list);
     }
     // The row moves now; the file can follow.
@@ -3169,6 +3189,31 @@ mod tests {
         retire_twins(&mut list, "its-token");
         assert!(!list[0].shown());
         assert_eq!(list[0].status, ServerStatus::Disconnected);
+    }
+
+    /// A copy stands aside only while the server it copies is reached directly
+    /// and on: removed or turned off there, the copy is judged again.
+    #[tokio::test]
+    async fn a_twin_is_judged_again_once_its_direct_server_is_off() {
+        let welcome = |token: &str| Some(Welcome { identity: Some(crate::serve::server_id(token)), ..Default::default() });
+        let direct = |id: &str| {
+            let saved = Saved { id: id.into(), name: id.into(), url: String::new(), ssh: None, off: true, beta: false, ignored: None, boat: None, cloud: None, unknown: Default::default() };
+            let mut conn = Conn::new(saved);
+            conn.saved.off = false;
+            conn
+        };
+        let mut sandbox = direct("sandbox");
+        sandbox.met = welcome("sandbox-token");
+        let mut copy = Conn::relayed("vps", "m1", "sandbox");
+        copy.met = welcome("sandbox-token");
+        copy.twin = true;
+        let mut list = vec![direct("vps"), sandbox, copy];
+        prune(&mut list);
+        assert!(list[2].twin, "its direct server is on");
+        list[1].saved.off = true;
+        prune(&mut list);
+        assert!(!list[2].twin && !list[2].shown(), "unshown until its next welcome");
+        assert!(list[2].met.is_none());
     }
 
     /// Turning a server off or removing it takes the machines it relays with

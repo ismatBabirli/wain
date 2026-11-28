@@ -223,7 +223,9 @@ function ServerPicker({
   onChange: (server: ServerId) => void;
   disabled: boolean;
 }) {
-  const remotes = useServers().filter((s) => s.on);
+  // A relayed machine leaves the list with its server's last bot task there,
+  // and would take the bot with it.
+  const remotes = useServers().filter((s) => s.on && !s.via);
   if (remotes.length === 0) return null;
   return (
     <DropdownMenu>
