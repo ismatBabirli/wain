@@ -7,36 +7,46 @@
 //! `Command::new("claude")` resolves under `pnpm tauri dev` and fails from the
 //! bundle, which is the same binary behaving differently by how it was started.
 //!
-//! Resolved once and reused: the login-shell probe below costs real time (a
-//! shell reading the user's whole rc chain). Only Wain's own installs and the
-//! `gh` recheck throw an answer away.
+//! A found path is reused for the life of the process: the login-shell probe
+//! below costs real time (a shell reading the user's whole rc chain). A miss is
+//! looked for again after a few seconds, since an agent installed while Wain
+//! runs is exactly the one the reader is about to pick.
 
 use crate::harness::Harness;
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-/// One agent's resolved path. Not a `OnceCell`, so [`forget_agent`] can empty it
-/// once Wain has installed that agent itself. The answer sits behind a std lock
-/// that never waits on a resolve, so [`resolved_bin_dirs`] always sees it; the
-/// async mutex only keeps two resolves of one agent from running at once.
+/// One agent's resolved path. Not a `OnceCell`, so a miss can be looked for
+/// again: an agent installed while the server runs is the one the reader is
+/// about to pick (#54). The answer sits behind a std lock that never waits on
+/// a resolve, so [`resolved_bin_dirs`] always sees it; the async mutex only
+/// keeps two resolves of one agent from running at once.
 struct Slot {
-    path: RwLock<Option<PathBuf>>,
+    path: RwLock<Option<(PathBuf, Instant)>>,
     resolving: Mutex<()>,
 }
+
+/// How long a miss stands before the next ask looks again. A found path is
+/// kept for good; a miss ends in a login shell, so it is not redone per call.
+const MISS_RECHECK: Duration = Duration::from_secs(10);
 
 impl Slot {
     const fn new() -> Self {
         Slot { path: RwLock::new(None), resolving: Mutex::const_new(()) }
     }
 
+    /// The held answer, unless it is a miss old enough to look for again.
     fn get(&self) -> Option<PathBuf> {
-        self.path.read().unwrap().clone()
+        let held = self.path.read().unwrap();
+        let (path, at) = held.as_ref()?;
+        (path.is_absolute() || at.elapsed() < MISS_RECHECK).then(|| path.clone())
     }
 }
 
@@ -68,7 +78,8 @@ pub async fn claude() -> PathBuf {
     cached(&CLAUDE_PATH, or_bare("claude")).await
 }
 
-/// The slot's answer, or `resolve`'s, kept for the life of the process.
+/// The slot's answer, or `resolve`'s: a found path for the life of the
+/// process, a miss for [`MISS_RECHECK`].
 ///
 /// A caller arriving mid-resolve waits on it rather than starting its own:
 /// launch asks for every agent from several places at once, and a miss ends in
@@ -81,14 +92,20 @@ async fn cached(slot: &'static Slot, resolve: impl Future<Output = PathBuf>) -> 
     if let Some(hit) = slot.get() {
         return hit;
     }
+    // A miss looked for again: the install may have put its directory on
+    // `PATH` from an rc file, which only a fresh login shell reads.
+    let missed_at = slot.path.read().unwrap().as_ref().map(|(_, at)| *at);
+    if let Some(at) = missed_at {
+        login_path_stale_before(at);
+    }
     let found = resolve.await;
-    *slot.path.write().unwrap() = Some(found.clone());
+    *slot.path.write().unwrap() = Some((found.clone(), Instant::now()));
     found
 }
 
 /// Forgets where `harness` is, so the next ask resolves it again. Called after
-/// Wain installed it, or the miss cached before the install would stand until
-/// the server restarts.
+/// Wain installed or rechecked it, which should read as found at once rather
+/// than after [`MISS_RECHECK`].
 pub async fn forget_agent(harness: Harness) {
     let slot = match harness {
         Harness::ClaudeCode => &CLAUDE_PATH,
@@ -102,7 +119,7 @@ pub async fn forget_agent(harness: Harness) {
     // Waits out a resolve already running, or its pre-install miss lands after this.
     let _resolving = slot.resolving.lock().await;
     *slot.path.write().unwrap() = None;
-    LOGIN_PATH_STALE.store(true, Ordering::Release);
+    login_path_stale_before(Instant::now());
 }
 
 /// Resolves `name`, or the bare name for [`claude`]'s reason.
@@ -161,7 +178,7 @@ pub fn forget_gh() {
     let mut slot = GH_PATH.write().unwrap();
     *slot = None;
     GH_GENERATION.fetch_add(1, Ordering::Release);
-    LOGIN_PATH_STALE.store(true, Ordering::Release);
+    login_path_stale_before(Instant::now());
 }
 
 /// The absolute path to `boat`, or `None` where it isn't here. Asked again each
@@ -281,8 +298,8 @@ mod pi_resolution_tests {
 /// Whether the agent's CLI is installed and usable.
 ///
 /// Read off the resolver's own answer rather than probing again: each caches
-/// in its slot, absence included, so this costs nothing after the first
-/// call — which matters, since a failed resolution is the expensive one (it
+/// in its slot, so this costs nothing after the first call. A miss is held for
+/// [`MISS_RECHECK`] alone, since a failed resolution is the expensive one (it
 /// ends in a login shell reading the whole rc chain).
 ///
 /// **The test is `is_absolute`.** A successful resolution is always an absolute
@@ -292,8 +309,8 @@ mod pi_resolution_tests {
 /// falls through to the bare name exactly like an absent one — and "installed
 /// but cannot be driven" is the same answer to the reader as "not installed".
 ///
-/// A CLI the reader installs by hand while the app runs still reads as missing
-/// until restart; one Wain installs is forgotten by [`forget_agent`].
+/// A CLI the reader installs by hand is found on the first ask past
+/// [`MISS_RECHECK`]; one Wain installs is forgotten by [`forget_agent`] at once.
 pub async fn agent_available(harness: Harness) -> bool {
     harness.names_a_cli() && agent_installed(harness).await
 }
@@ -687,25 +704,34 @@ fn find_versioned(root: &Path, depth: usize, layouts: &[&str], bin: &str) -> Opt
 async fn login_shell_which(bin: &str) -> Option<PathBuf> {
     // Held across the shell, so callers arriving mid-read wait for it.
     let mut slot = LOGIN_PATH.lock().await;
-    if LOGIN_PATH_STALE.swap(false, Ordering::AcqRel) {
-        *slot = None;
+    let stale_before = *LOGIN_PATH_STALE_BEFORE.lock().unwrap();
+    let fresh = slot.as_ref().is_some_and(|(_, read)| stale_before.is_none_or(|t| *read > t));
+    if !fresh {
+        let started = Instant::now();
+        *slot = Some((login_shell_path().await, started));
     }
-    if slot.is_none() {
-        *slot = Some(login_shell_path().await);
-    }
-    let path = slot.as_ref()?.as_ref()?;
+    let path = slot.as_ref()?.0.as_ref()?;
     std::env::split_paths(path)
         .flat_map(|dir| spellings(dir.join(bin)))
         .find(|candidate| is_executable(candidate))
 }
 
-/// The login shell's `PATH`, read once for every binary. A shell per binary
-/// was several of them from a Dock launch, each reading the whole rc chain.
-static LOGIN_PATH: tokio::sync::Mutex<Option<Option<OsString>>> =
+/// The login shell's `PATH` and when its read started, read once for every
+/// binary. A shell per binary was several of them from a Dock launch, each
+/// reading the whole rc chain.
+static LOGIN_PATH: tokio::sync::Mutex<Option<(Option<OsString>, Instant)>> =
     tokio::sync::Mutex::const_new(None);
-/// Set by [`forget_gh`]: an install that also added its directory to the
-/// reader's rc files is only found by reading the `PATH` again.
-static LOGIN_PATH_STALE: AtomicBool = AtomicBool::new(false);
+/// A `PATH` read before this is reread: an install that also added its
+/// directory to the reader's rc files is only found by reading it again.
+static LOGIN_PATH_STALE_BEFORE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Has the next login-shell lookup reread `PATH` unless it was read after `at`.
+/// A time rather than a flag, so several misses looked for at once share one
+/// fresh read instead of each spending a login shell of its own.
+fn login_path_stale_before(at: Instant) {
+    let mut held = LOGIN_PATH_STALE_BEFORE.lock().unwrap();
+    *held = Some(held.map_or(at, |t| t.max(at)));
+}
 
 /// Windows keeps no `PATH` in rc files: the machine's and the user's live in
 /// the registry, and an installer that ran after Explorer started is only
@@ -858,6 +884,25 @@ mod tests {
     #[tokio::test]
     async fn a_missing_binary_resolves_to_none() {
         assert!(resolve("wain-definitely-not-a-real-binary").await.is_none());
+    }
+
+    /// A miss is looked for again once [`MISS_RECHECK`] has passed, and a found
+    /// path is never looked for again (#54).
+    #[tokio::test]
+    async fn a_miss_is_looked_for_again_and_a_hit_is_kept() {
+        static SLOT: Slot = Slot::new();
+        let age = || SLOT.path.write().unwrap().as_mut().unwrap().1 = Instant::now() - MISS_RECHECK;
+        let answer = |path: PathBuf| async move { path };
+        let (bare, found) = (PathBuf::from("pi"), std::env::temp_dir().join("pi"));
+
+        assert_eq!(cached(&SLOT, answer(bare.clone())).await, bare);
+        assert_eq!(cached(&SLOT, answer(found.clone())).await, bare, "a fresh miss stands");
+
+        age();
+        assert_eq!(cached(&SLOT, answer(found.clone())).await, found);
+
+        age();
+        assert_eq!(cached(&SLOT, answer(bare.clone())).await, found, "a hit is kept");
     }
 
     /// The marker is what separates the `PATH` from anything an rc file
