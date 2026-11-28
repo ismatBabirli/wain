@@ -5064,6 +5064,12 @@ pub async fn strand_queue_on_exit(
                     (message.text.clone(), Vec::new())
                 }
             };
+        // A report from another machine that never reached the agent: logged
+        // with its mark, it would read as delivered and be acked unread.
+        let mut from = message.from.clone();
+        if let Some(report) = from.as_mut().and_then(|f| f.report.take()) {
+            crate::remote_reports::unhand(&report);
+        }
         let bubble = AgentEvent::mint(
             session_id.to_string(),
             harness,
@@ -5076,7 +5082,7 @@ pub async fn strand_queue_on_exit(
                 images,
                 baseline: None,
                 queued: true,
-                from: message.from.clone(),
+                from,
                 cwd: None,
                 kickoff: false,
             },
