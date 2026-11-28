@@ -6,11 +6,11 @@ Limits: title 30 characters, short description 80, full description 4000.
 
 ## Answers that live only in Play Console
 
-- **Data safety.** Collected: Device or other IDs (Firebase's installation ID and the FCM token), for App functionality, required, encrypted in transit, not shared, no deletion request (Google holds it). Nothing else: no analytics, no account, and what the app sends to the user's own machines is not collected by us. Alert text passes straight through wainhq.com to Firebase.
+- **Data safety.** Collected: Device or other IDs (Firebase's installation ID and the FCM token), for App functionality, required, encrypted in transit, not shared, no deletion request (Google holds it). And by ML Kit, Google's QR scanner, per its [data disclosure](https://developers.google.com/ml-kit/android-data-disclosure): Device or other IDs (a per-installation ID) and App info and performance (diagnostics: performance metrics, error codes), for Analytics, encrypted in transit, not shared. Nothing else: no analytics of Wain's own, no account, and what the app sends to the user's own machines is not collected by us. Alert text passes straight through wainhq.com to Firebase.
 - **Content rating (IARC):** Utility. No violence, no user-to-user interaction, no location sharing, no purchases.
 - **Target audience:** 18 and over. Not designed for children.
 - **Ads:** none.
-- **App access:** some features need a paired machine; give the demo machine's address and code, as in `apps/ios/fastlane/metadata/review_information/notes.txt`.
+- **App access:** some features need a paired machine; give the demo machine's connect line, as in `apps/ios/fastlane/metadata/review_information/notes.txt`.
 - **Privacy policy:** https://www.wainhq.com/docs/reference/privacy
 - **Graphics:** `images/icon.png` (512 × 512, written by `brand/build.py --install`), `images/featureGraphic.png` (1024 × 500), and five phone screenshots in `images/phoneScreenshots/` (1440 × 2560).
 

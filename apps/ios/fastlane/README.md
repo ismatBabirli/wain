@@ -4,7 +4,7 @@
 
 Limits: name and subtitle 30 characters, promotional text 170, keywords 100, description 4000. Keywords skip the words already in the name, and name no other app or trademark. Other agents are named only in the description, as what Wain works with.
 
-`review_information/notes.txt` holds `DEMO_ADDRESS` and `DEMO_CODE` until a demo machine exists for App Review.
+`review_information/notes.txt` holds `DEMO_CONNECT_LINE` until a demo machine exists for App Review.
 
 ## Answers that live only in App Store Connect
 
