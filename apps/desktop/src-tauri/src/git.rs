@@ -1953,22 +1953,60 @@ pub async fn is_default_branch(cwd: &str, branch: &str) -> bool {
 pub async fn fetched_default_base(cwd: &str) -> Option<String> {
     let base = default_base(cwd).await?;
     if let Some(branch) = base.strip_prefix("origin/") {
-        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-        let args = ["fetch", "-q", "--no-tags", "origin", &refspec];
-        let fetch = exec(cwd, &[("GIT_TERMINAL_PROMPT", "0")], &args);
-        match tokio::time::timeout(DEFAULT_FETCH_LIMIT, fetch).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => eprintln!("[fetch] {base} in {cwd}, starting from it as last fetched: {e:#}"),
-            Err(_) => eprintln!("[fetch] {base} in {cwd} timed out, starting from it as last fetched"),
-        }
+        fetch_tracking(cwd, "origin", branch).await;
     }
     Some(base)
+}
+
+/// `name` split into the remote it names and that remote's branch —
+/// `origin/x` into `origin` and `x` — or `None` for a name not shaped like
+/// one. Reads only this clone's config, never the network.
+pub(crate) async fn split_remote_branch(cwd: &str, name: &str) -> Option<(String, String)> {
+    let remotes = git(cwd, &["remote"]).await?;
+    // A remote's name may itself hold a slash, so every one is tried as a prefix.
+    let (remote, branch) = remotes
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .find_map(|r| name.strip_prefix(r)?.strip_prefix('/').map(|b| (r, b)))?;
+    if branch.starts_with('-') || git(cwd, &["check-ref-format", "--branch", branch]).await.is_none() {
+        return None;
+    }
+    Some((remote.to_string(), branch.to_string()))
+}
+
+/// `<remote>/<branch>` fetched into its remote-tracking ref, `true` once that
+/// ref names a commit.
+///
+/// Fetched even when the ref is already here: a branch pushed from another
+/// machine moments ago is what a reviewer is pointed at, and a stale copy
+/// reviews work that is not the work asked about. A fetch that fails keeps the
+/// copy as last fetched, if there is one. `false` for a name not shaped like a
+/// remote's branch, without touching the network.
+pub async fn fetch_remote_branch(cwd: &str, name: &str) -> bool {
+    let Some((remote, branch)) = split_remote_branch(cwd, name).await else { return false };
+    fetch_tracking(cwd, &remote, &branch).await;
+    resolve_commit(cwd, &format!("refs/remotes/{remote}/{branch}")).await.is_some()
+}
+
+/// Fetches `branch` from `remote` into `refs/remotes/<remote>/<branch>`. A
+/// fetch that fails or outlasts [`DEFAULT_FETCH_LIMIT`] is logged and leaves
+/// the ref as it stands, which every caller falls back to.
+async fn fetch_tracking(cwd: &str, remote: &str, branch: &str) {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    let args = ["fetch", "-q", "--no-tags", remote, &refspec];
+    let fetch = exec(cwd, &[("GIT_TERMINAL_PROMPT", "0")], &args);
+    match tokio::time::timeout(DEFAULT_FETCH_LIMIT, fetch).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => eprintln!("[fetch] {remote}/{branch} in {cwd}, keeping it as last fetched: {e:#}"),
+        Err(_) => eprintln!("[fetch] {remote}/{branch} in {cwd} timed out, keeping it as last fetched"),
+    }
 }
 
 /// How long [`create_worktree_on_branch`] waits on its fetch.
 const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How long [`fetched_default_base`] waits on its fetch. Shorter, as it has a
+/// How long [`fetch_tracking`] waits on its fetch. Shorter, as it has a
 /// fallback and runs inside `send_msg`, which a client waits on for 60s: a
 /// hung remote taking all of that reads as a failed send whose task starts.
 const DEFAULT_FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -3658,6 +3696,43 @@ mod tests {
         assert!(create_worktree_from_branch(at, "t-none", "no-such-branch").await.is_err());
         assert!(create_worktree_from_branch(at, "t-flag", "--force").await.is_err());
         assert!(!is_branch(at, "origin/main").await, "a remote-tracking ref is a ref to fork");
+
+        fs::remove_dir_all(&dir).await.ok();
+        fs::remove_dir_all(&bare).await.ok();
+    }
+
+    /// `origin/<branch>` for a branch pushed from another clone and never
+    /// fetched here is fetched, and a stale copy here is moved up.
+    #[tokio::test]
+    async fn a_remote_branch_never_fetched_is_fetched() {
+        let dir = scratch_repo().await;
+        let at = dir.to_str().unwrap();
+        let bare = std::env::temp_dir().join(format!("wain-origin-{}", Uuid::now_v7()));
+        fs::create_dir_all(&bare).await.unwrap();
+        let origin = bare.to_str().unwrap();
+        run(origin, &["init", "-q", "--bare", "."]).await.unwrap();
+        run(at, &["remote", "add", "origin", origin]).await.unwrap();
+        run(at, &["push", "-q", "origin", "HEAD:refs/heads/main"]).await.unwrap();
+
+        run(origin, &["branch", "pushed-elsewhere", "main"]).await.unwrap();
+        assert!(resolve_commit(at, "origin/pushed-elsewhere").await.is_none());
+        assert!(fetch_remote_branch(at, "origin/pushed-elsewhere").await);
+        assert!(resolve_commit(at, "origin/pushed-elsewhere").await.is_some());
+
+        let tree = git_line(at, &["rev-parse", "HEAD^{tree}"]).await.unwrap();
+        let head = git_line(at, &["rev-parse", "HEAD"]).await.unwrap();
+        let newer = git_line(at, &["commit-tree", &tree, "-p", &head, "-m", "newer"]).await.unwrap();
+        run(at, &["push", "-q", "origin", &format!("{newer}:refs/heads/pushed-elsewhere")]).await.unwrap();
+        run(at, &["update-ref", "refs/remotes/origin/pushed-elsewhere", &head]).await.unwrap();
+        assert!(fetch_remote_branch(at, "origin/pushed-elsewhere").await);
+        assert_eq!(resolve_commit(at, "origin/pushed-elsewhere").await, Some(newer));
+
+        assert!(!fetch_remote_branch(at, "origin/no-such-branch").await);
+        assert!(!fetch_remote_branch(at, "elsewhere/main").await, "no such remote");
+        assert!(!fetch_remote_branch(at, "origin/--force").await);
+        assert!(!fetch_remote_branch(at, "main").await);
+        assert_eq!(split_remote_branch(at, "origin/a/b").await, Some(("origin".into(), "a/b".into())));
+        assert_eq!(split_remote_branch(at, "originx/main").await, None);
 
         fs::remove_dir_all(&dir).await.ok();
         fs::remove_dir_all(&bare).await.ok();

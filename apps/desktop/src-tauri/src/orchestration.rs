@@ -815,15 +815,17 @@ pub async fn answer_forward(forward: Forward, app: Sink) -> Response {
                 let pushed = crate::git::pushed_branch(project, base).await?;
                 *base = crate::git::resolve_commit(project, &pushed).await.unwrap_or(pushed);
             }
-            // A named tag or commit this checkout has yet to fetch; a branch is
-            // fetched by its own rules once it starts.
+            // A named tag or commit this checkout has yet to fetch; a branch,
+            // or a remote's copy of one, is fetched by its own rules once it
+            // starts.
             Request::CreateSession(CreateSession {
                 base: Some(base), project_path: Some(project), base_as_branch: true, ..
             })
             | Request::CreateDraft(CreateDraft {
                 base: Some(base), project_path: Some(project), base_as_branch: true, ..
             }) if store::get_session_index_item(base).await?.is_none()
-                && !crate::git::is_branch(project, base).await =>
+                && !crate::git::is_branch(project, base).await
+                && crate::git::split_remote_branch(project, base).await.is_none() =>
             {
                 *base = crate::git::pushed_branch(project, base).await?;
             }
@@ -2662,7 +2664,8 @@ async fn start_session(
 ///
 /// A branch — here, or only on the remote — is worked on by its own name, by
 /// the same rules as the new-task composer's branch picker
-/// ([`crate::git::create_worktree_from_branch`]). Any other ref is forked.
+/// ([`crate::git::create_worktree_from_branch`]). Any other ref is forked,
+/// `origin/<branch>` fetched first so one this clone never fetched still starts.
 ///
 /// The session's branch comes from [`store::session_branch`], the one reading
 /// of that question, so this cannot start a reviewer on one branch while the
@@ -2709,6 +2712,9 @@ pub(crate) async fn resolve_base(from: &str, project_path: &str) -> Result<Base>
 
     if crate::git::is_branch(project_path, from).await {
         return Ok(Base::Branch(from.to_string()));
+    }
+    if crate::git::fetch_remote_branch(project_path, from).await {
+        return Ok(Base::Fork(from.to_string()));
     }
     if crate::git::resolve_commit(project_path, from).await.is_some() {
         return Ok(Base::Fork(from.to_string()));
