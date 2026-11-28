@@ -72,6 +72,67 @@ fn at_the_computer() -> bool {
     false
 }
 
+/// How long a client's word that it shows a chat holds unless said again. A
+/// client renews well inside it while its reader is there, so one that hangs
+/// or drops off the network with its socket still open holds nothing for long.
+const VIEWING_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most chats one client may name, so a client cannot grow this without bound.
+const VIEWING_MAX: usize = 16;
+
+type Viewing = std::collections::BTreeMap<u64, (Vec<String>, std::time::Instant)>;
+
+/// The chats each connected client says its reader is looking at, by
+/// connection. Only the client can say: this machine's own input tells
+/// nothing of a reader at a desktop on another one (#60).
+static VIEWING: std::sync::Mutex<Viewing> = std::sync::Mutex::new(Viewing::new());
+
+fn viewing() -> std::sync::MutexGuard<'static, Viewing> {
+    VIEWING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `connection`'s reader is looking at `sessions`, replacing what it said
+/// before; an empty list is looking at nothing.
+pub fn set_viewing(connection: u64, sessions: Vec<String>) {
+    let mut list = viewing();
+    if sessions.is_empty() {
+        list.remove(&connection);
+    } else {
+        list.insert(connection, (sessions.into_iter().take(VIEWING_MAX).collect(), std::time::Instant::now()));
+    }
+}
+
+/// A closed connection shows nothing any more.
+pub fn connection_closed(connection: u64) {
+    viewing().remove(&connection);
+}
+
+/// Whether some client's reader is looking at `session` now, not counting
+/// what `asker` said itself.
+fn viewed(session: &str, asker: Option<u64>) -> bool {
+    viewing().iter().any(|(c, (shown, at))| {
+        Some(*c) != asker && at.elapsed() < VIEWING_LEASE && shown.iter().any(|s| s == session)
+    })
+}
+
+/// Whether a reader on another client is looking at `session`, or at the bot
+/// chat its alert opens: the desktop then holds its own banner and sound, as
+/// the phone's push holds for a chat on the desktop's screen.
+pub async fn viewed_elsewhere(session: &str, asker: u64) -> bool {
+    if viewed(session, Some(asker)) {
+        return true;
+    }
+    let Some(item) = store::get_session_index_item(session).await.ok().flatten() else { return false };
+    bot_chat_for(&item).await.is_some_and(|chat| viewed(&chat, Some(asker)))
+}
+
+/// The bot chat a tap on `item`'s alert opens, where its card waits: a bot's
+/// task's, or a bot chat's newest.
+async fn bot_chat_for(item: &store::SessionIndexItem) -> Option<String> {
+    let chat = crate::bots::bot_chat_of(item).await?;
+    Some(crate::bots::current_chat(chat).await.session_id)
+}
+
 /// A turn's last words as one line an alert can hold: the first line with
 /// text, its markdown marks dropped and each link as its text alone.
 fn first_line(text: &str) -> String {
@@ -122,8 +183,7 @@ async fn sender(session_id: &str, kind: &str) -> Option<Sender> {
         return None;
     }
     // A bot's task looks like any task, but its chat is the bot's.
-    if let Some(chat) = crate::bots::bot_chat_of(&item).await {
-        let open = crate::bots::current_chat(chat).await.session_id;
+    if let Some(open) = bot_chat_for(&item).await {
         return Some(Sender { name: item.title, face: None, open: Some(open) });
     }
     // A bot on another machine started this one: its chat is in no index here,
@@ -197,6 +257,11 @@ pub fn notify(session_id: &str, payload: &AgentEventPayload, said: Option<&str>)
             return;
         }
         let Some(from) = sender(&session_id, &kind).await else { return };
+        // A chat on someone's screen is its own alert. A bot's task's alert
+        // waits as a card in the bot's chat, so that chat counts too.
+        if viewed(&session_id, None) || from.open.as_deref().is_some_and(|chat| viewed(chat, None)) {
+            return;
+        }
         alert["session"] = json!(session_id);
         alert["open"] = json!(from.open);
         if alert["title"].is_null() {
@@ -294,6 +359,37 @@ mod tests {
         assert!(alert(&ask(false, "Green"), None).unwrap()["question"].is_object());
         assert!(alert(&ask(true, "Green"), None).unwrap()["question"].is_null());
         assert!(alert(&ask(false, &"g".repeat(61)), None).unwrap()["question"].is_null());
+    }
+
+    #[test]
+    fn a_chat_is_viewed_while_a_connection_says_so() {
+        set_viewing(901, vec!["s1".into(), "s2".into()]);
+        set_viewing(902, vec!["s2".into()]);
+        assert!(viewed("s1", None) && viewed("s2", None) && !viewed("s3", None));
+        set_viewing(901, vec![]);
+        assert!(!viewed("s1", None), "an empty list is looking at nothing");
+        assert!(viewed("s2", None), "another client still shows it");
+        connection_closed(902);
+        assert!(!viewed("s2", None), "a closed connection shows nothing");
+
+        set_viewing(904, vec!["s5".into()]);
+        assert!(!viewed("s5", Some(904)), "the asker's own word is not counted");
+        assert!(viewed("s5", Some(905)));
+        connection_closed(904);
+
+        set_viewing(903, vec!["s4".into()]);
+        if let Some((_, at)) = viewing().get_mut(&903) {
+            *at = at.checked_sub(VIEWING_LEASE).unwrap();
+        }
+        assert!(!viewed("s4", None), "a lease not renewed runs out");
+        connection_closed(903);
+    }
+
+    #[test]
+    fn a_client_names_a_bounded_list() {
+        set_viewing(906, (0..40).map(|i| format!("cap{i}")).collect());
+        assert!(viewed("cap15", None) && !viewed("cap16", None));
+        connection_closed(906);
     }
 
     #[test]

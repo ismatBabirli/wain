@@ -6,6 +6,7 @@ import type { CrewRow } from "@/lib/crew";
 import { isWindowFocused } from "@/lib/focus";
 import { islandOn } from "@/lib/island";
 import { notifyOS } from "@/lib/notify";
+import { viewedElsewhere } from "@/lib/presence";
 import {
   botCrews,
   cardRows,
@@ -207,9 +208,13 @@ export function useStalledTasks({
         ready: s.kind === "ready",
         pr: s.pr ?? null,
       }));
-      void islandOn("done", chatId).then((on) =>
-        on ? invoke("island_done", { sessionId: chatId, note: body, rows }).catch(banner) : banner(),
-      );
+      // A bot chat the reader's phone shows is read there.
+      void viewedElsewhere(chatId).then(async (held) => {
+        if (held) return;
+        const on = await islandOn("done", chatId);
+        if (on) void invoke("island_done", { sessionId: chatId, note: body, rows }).catch(banner);
+        else banner();
+      });
     }
   }, [bots, byBot]);
 
