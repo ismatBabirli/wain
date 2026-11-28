@@ -163,7 +163,7 @@ fun UserBubble(prompt: TurnPrompt, queued: Boolean = false) {
                 Text("From $it", style = Wain.Font.footnote.copy(color = Wain.tertiary))
             }
         }
-        Thumbnails(prompt.images, end = true)
+        Thumbnails(prompt.images, end = true, sent = true)
         if (prompt.text.isNotBlank()) {
             ClampedText(
                 prompt.text,

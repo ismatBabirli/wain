@@ -40,7 +40,7 @@ import { DEVICE, localNow } from "@/lib/platform";
 import { setCallReader, setOlderDropper, setOlderLoader } from "@/lib/olderPages";
 import { EMPTY_TASKS } from "@/lib/transcript";
 import { botStance, stanceFor, taskStance } from "@/lib/permission";
-import { isProvisional, nextMainSeq, provisionalId } from "@/lib/provisional";
+import { carryImages, isProvisional, nextMainSeq, provisionalId, takeOverLogged } from "@/lib/provisional";
 import { questionDrafts } from "@/lib/questionDrafts";
 import { appendLive, mergeMissed, missedEvents, type LiveState } from "@/lib/resync";
 import { forgetTranscript, keepTranscript, takeTranscript } from "@/lib/keptTranscripts";
@@ -790,7 +790,9 @@ const selectedSession = selectedSessionId ? sessions.find((s) => s.sessionId ===
 const mergeEvents = (into: SessionSnapshot, from: AgentEvent[]): SessionSnapshot => {
   const seen = new Set(into.events.map((e) => e.id));
   // A snapshot is read back from the log after the prompt landed, so it always
-  // carries the real prompt and the provisional one is retired here.
+  // carries the real prompt and the provisional one is retired here, handing
+  // its row on.
+  takeOverLogged(from, into.events);
   const missing = from.filter((e) => !seen.has(e.id) && !isProvisional(e));
   if (!missing.length) return into;
 
@@ -2580,6 +2582,8 @@ useEffect(() => {
               setQueuedBySession((prev) => {
                 const cur = prev[agentEvent.sessionId];
                 if (!cur?.length) return prev;
+                // Idempotent, so React invoking this twice carries nothing twice.
+                carryImages(imagesOf(cur[0].attachments), agentEvent);
                 return { ...prev, [agentEvent.sessionId]: cur.slice(1) };
               });
             }
