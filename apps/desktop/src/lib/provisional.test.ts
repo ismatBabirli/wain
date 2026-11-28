@@ -101,6 +101,11 @@ function withImages(id: string, images: ImageRef[], seq = 1): AgentEvent {
   return { ...e, payload: { ...e.payload, images } } as AgentEvent;
 }
 
+/// The same prompt saying `text`.
+function withText(e: AgentEvent, text: string): AgentEvent {
+  return { ...e, payload: { ...e.payload, text } } as AgentEvent;
+}
+
 /// A prompt relayed from another session rather than typed by the reader.
 function relayed(id: string, seq: number): AgentEvent {
   const e = event(id, seq);
@@ -137,6 +142,22 @@ describe("carryPreviews", () => {
     const from = withImages("provisional:x", [preview(4)]);
     carryPreviews({ ...from, payload: { ...from.payload, text: "mine" } } as AgentEvent, other);
     expect(carriedPreview(archivedAt("f.png"))).toBeUndefined();
+    // "hi" starts "hint", but the server only ever adds a line after the text.
+    carryPreviews(from, withText(withImages("real", [archived("g.png")]), "hint"));
+    expect(carriedPreview(archivedAt("g.png"))).toBeUndefined();
+  });
+
+  it("carries onto the text logged with mentions or tags after it", () => {
+    carryPreviews(withImages("provisional:x", [preview(5)]), withText(withImages("real", [archived("h.png")]), "hi\n@/tmp/notes.md"));
+    expect(carriedPreview(archivedAt("h.png"))).toBe("data:image/png;base64,5");
+  });
+
+  it("carries a send of pictures alone only onto a prompt with no text", () => {
+    const from = withText(withImages("provisional:x", [preview(6)]), "");
+    carryPreviews(from, withText(withImages("real", [archived("i.png")]), "from the phone"));
+    expect(carriedPreview(archivedAt("i.png"))).toBeUndefined();
+    carryPreviews(from, withText(withImages("real", [archived("j.png")]), ""));
+    expect(carriedPreview(archivedAt("j.png"))).toBe("data:image/png;base64,6");
   });
 
   it("carries only a `data:` preview, never another URL", () => {

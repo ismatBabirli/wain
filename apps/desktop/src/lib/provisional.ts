@@ -103,13 +103,22 @@ const CARRIED_MAX = 12;
 /// Paired by position, which holds because both lists are the attachments that
 /// travel as images, in the order they were pinned. Counts that differ say the
 /// two are not one send, and nothing is carried; so does text that differs, as
-/// a prompt sent from another device during the wait would. The logged text is
-/// the one sent, with any `@file` mentions after it.
+/// a prompt sent from another device during the wait would — see [logs].
 export function carryPreviews(from: AgentEvent, to: AgentEvent) {
   if (from.payload.type !== "user_message" || to.payload.type !== "user_message") return;
-  if (!to.payload.text.startsWith(from.payload.text)) return;
+  if (!logs(from.payload.text, to.payload.text)) return;
   carryImages(from.payload.images, to);
 }
+
+/// Whether `logged` is the text a prompt sent as `sent` is logged with. The
+/// server adds `@file` mentions and issue tags, each block on a line of its own
+/// after the reader's text, so it is that text whole or that text and a line
+/// break. A send of pictures alone has none, and only a prompt with none
+/// matches it: a prefix of `""` would match anything. That leaves pictures
+/// alone sent alongside files, whose mentions are then the whole text, to load
+/// from the archive as before.
+const logs = (sent: string, logged: string) =>
+  sent.trim() ? logged === sent || logged.startsWith(`${sent}\n`) : !logged.trim();
 
 /// [carryPreviews] from a list of pictures rather than an event: a queued
 /// prompt's row holds its attachments, not a provisional event.
