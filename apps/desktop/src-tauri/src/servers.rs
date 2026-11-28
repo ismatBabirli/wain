@@ -768,8 +768,12 @@ async fn run(id: String) {
                             let restart = json!({ "id": 0, "cmd": "restart_when_idle", "args": {} });
                             let _ = ws.send(Message::text(restart.to_string())).await;
                         }
-                        if let Some(conn) = conns().iter_mut().find(|c| c.saved.id == id) {
-                            conn.live = Some((url, token));
+                        {
+                            let mut list = conns();
+                            retire_twins(&mut list, &token);
+                            if let Some(conn) = list.iter_mut().find(|c| c.saved.id == id) {
+                                conn.live = Some((url, token));
+                            }
                         }
                         serve(&id, ws).await;
                         set_status(&id, ServerStatus::Disconnected, Some(format!("The server on {} restarted.", crate::ssh::HERE_MID)));
@@ -872,9 +876,13 @@ async fn run(id: String) {
                     let restart = json!({ "id": 0, "cmd": "restart_when_idle", "args": {} });
                     let _ = ws.send(Message::text(restart.to_string())).await;
                 }
-                if let Some(conn) = conns().iter_mut().find(|c| c.saved.id == id) {
-                    conn.live = Some((url.clone(), token.clone()));
-                    conn.met = Some(welcome);
+                {
+                    let mut list = conns();
+                    retire_twins(&mut list, &token);
+                    if let Some(conn) = list.iter_mut().find(|c| c.saved.id == id) {
+                        conn.live = Some((url.clone(), token.clone()));
+                        conn.met = Some(welcome);
+                    }
                 }
                 // The hourly read skips a launch with no servers, so a server
                 // added since would wait an hour for its row to say anything.
@@ -983,7 +991,8 @@ async fn is_twin(welcome: &Welcome) -> bool {
     false
 }
 
-/// Puts away the relayed copies of a server just added directly with `token`.
+/// Puts away the relayed copies of a server this app was just admitted to
+/// directly with `token`: added, turned back on, or reached at last.
 /// `run_relayed` asks [`is_twin`] only as it connects, so one already shown
 /// would stay beside its twin, every task listed twice, until its socket dropped.
 fn retire_twins(list: &mut [Conn], token: &str) {
@@ -2100,7 +2109,6 @@ pub async fn add_server(url: String, token: String, name: Option<String>, ticket
             } else {
                 list.push(Conn::new(Saved { id: id.clone(), name, url, ssh: None, off: false, beta: false, ignored: None, boat: None, cloud: None, unknown: Default::default() }));
             }
-            retire_twins(&mut list, &token);
         })
     };
     if let Err(e) = placed {
@@ -2275,19 +2283,19 @@ pub async fn add_ssh_server(line: String, name: Option<String>, ticket: Option<S
             Ok((mut ws, _)) => drop(ws.close(None).await),
             Err(e) => return Err(failed(tunnel.said().unwrap_or(e))),
         }
-        Ok(tunnel.token.clone())
+        Ok(())
     };
-    let token = tokio::select! {
+    tokio::select! {
         connected = connect => connected?,
         _ = cancel.woken.notified() => return Err(failed(CANCELLED.into())),
-    };
+    }
 
     let id = {
         let mut list = conns();
         // Again under the lock, for the token form's reason.
         let existing = list.iter().find(|c| c.saved.ssh.as_ref() == Some(&target)).map(|c| c.saved.id.clone());
         refuse_taken(&list, &name, existing.as_deref()).map_err(failed)?;
-        let id = if let Some(conn) = list.iter_mut().find(|c| c.saved.ssh.as_ref() == Some(&target)) {
+        if let Some(conn) = list.iter_mut().find(|c| c.saved.ssh.as_ref() == Some(&target)) {
             conn.saved.name = name;
             conn.saved.off = false;
             conn.restart();
@@ -2296,9 +2304,7 @@ pub async fn add_ssh_server(line: String, name: Option<String>, ticket: Option<S
             let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
             list.push(Conn::new(Saved { id: id.clone(), name, url: String::new(), ssh: Some(target), off: false, beta: false, ignored: None, boat: None, cloud: None, unknown: Default::default() }));
             id
-        };
-        retire_twins(&mut list, &token);
-        id
+        }
     };
     save().await.map_err(failed)?;
     announce();
