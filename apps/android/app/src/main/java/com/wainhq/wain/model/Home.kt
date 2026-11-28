@@ -22,14 +22,14 @@ fun <T> homeSections(entries: List<HomeEntry<T>>): Map<HomeSection, List<HomeEnt
     entries.groupBy { it.session }.values.map { same -> same.minWith(compareBy({ it.kind.ordinal }, { -it.at })) }
         .sortedByDescending { it.at }.groupBy { it.kind.section }.toSortedMap()
 
-/** Where a bot sits in the roster: waiting on the reader, unread, working, then the rest. */
-data class BotRank(val waiting: Boolean, val unread: Boolean, val working: Boolean, val at: Long) {
+/** Where a bot sits in the roster: waiting on the reader, unread, working, then the rest. `order` is its place from the desktop's drag. */
+data class BotRank(val waiting: Boolean, val unread: Boolean, val working: Boolean, val at: Long, val order: Long? = null) {
     val tier: Int get() = when { waiting -> 0; unread -> 1; working -> 2; else -> 3 }
 }
 
-/** The roster's order: by tier, then the latest activity first. */
+/** The roster's order: by tier, then the reader's own order within it, then the latest activity first for bots never placed. */
 fun <T> botOrder(bots: List<T>, rank: (T) -> BotRank): List<T> =
-    bots.sortedWith(compareBy<T> { rank(it).tier }.thenByDescending { rank(it).at })
+    bots.sortedWith(compareBy<T> { rank(it).tier }.thenBy { rank(it).order ?: Long.MAX_VALUE }.thenByDescending { rank(it).at })
 
 enum class MachineDot { Fine, Unreachable, NeedsYou }
 

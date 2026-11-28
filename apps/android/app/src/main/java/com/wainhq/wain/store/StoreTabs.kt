@@ -81,7 +81,7 @@ fun Store.botRank(server: String, bot: Bot): BotRank {
     val chat = botChat(server, bot)
     val item = chat.lastOrNull()?.let { items[it] }
     val waiting = chat.any { isAsking(it) } || hiddenAsks(botTasks(chat)).isNotEmpty()
-    return BotRank(waiting, item?.status == "completed", item?.busy == true, parseDate(item?.modified) ?: 0L)
+    return BotRank(waiting, item?.status == "completed", item?.busy == true, parseDate(item?.modified) ?: 0L, bot.order)
 }
 
 /** The Bots tab's red badge: bots on the shown machines with a reply the reader hasn't seen. */

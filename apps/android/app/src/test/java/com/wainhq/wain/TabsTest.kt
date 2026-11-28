@@ -59,6 +59,15 @@ class TabsTest {
         assertEquals(listOf("waiting", "unread", "working", "idle-new", "idle-old"), botOrder(ranks.keys.toList()) { ranks[it]!! })
     }
 
+    @Test fun theReadersOrderBeatsRecencyWithinATier() {
+        val ranks = mapOf(
+            "idle-new" to BotRank(false, false, false, 90), "second" to BotRank(false, false, false, 5, order = 1),
+            "first" to BotRank(false, false, false, 2, order = 0), "waiting" to BotRank(true, false, false, 1, order = 2),
+            "idle-old" to BotRank(false, false, false, 3),
+        )
+        assertEquals(listOf("waiting", "first", "second", "idle-new", "idle-old"), botOrder(ranks.keys.toList()) { ranks[it]!! })
+    }
+
     @Test fun machineDotIsTheWorst() {
         assertNull(machineDot(emptyList()))
         assertEquals(MachineDot.Fine, machineDot(listOf(MachineDot.Fine, MachineDot.Fine)))
