@@ -1,0 +1,120 @@
+package com.wainhq.wain
+
+import com.wainhq.wain.net.ConnState
+import com.wainhq.wain.net.Connection
+import com.wainhq.wain.wire.wireJson
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+/** The resume probe against a real socket: a server that stops answering is dropped, one that answers is kept. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class ConnectionTest {
+    private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val server = MockWebServer()
+    private val opened = AtomicInteger()
+    private val states = CopyOnWriteArrayList<ConnState>()
+
+    @Before
+    fun setUp() = Dispatchers.setMain(main)
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+        server.shutdown()
+        main.close()
+    }
+
+    /** A `wain-serve` stand-in: welcomes each socket, then answers `live_state` with what `reply` makes of the socket's number and the call id. */
+    private fun serve(reply: (socket: Int, id: Int) -> String?) {
+        repeat(3) {
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                var n = 0
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    n = opened.incrementAndGet()
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val frame = wireJson.parseToJsonElement(text).jsonObject
+                    if ("token" in frame) return run { webSocket.send("""{"version":"test"}""") }
+                    if (frame["cmd"]?.jsonPrimitive?.content != "live_state") return
+                    reply(n, frame["id"]!!.jsonPrimitive.int)?.let { webSocket.send(it) }
+                }
+            }))
+        }
+        server.start()
+    }
+
+    private fun connect(): Connection = runBlocking {
+        val c = Connection("test", "http://127.0.0.1:${server.port}", "t", CoroutineScope(main)) { true }
+        c.onState = { states += it }
+        withContext(main) { c.resume() }
+        waitFor(5_000) { states.lastOrNull() == ConnState.Connected }
+        c
+    }
+
+    private fun waitFor(ms: Long, done: () -> Boolean) {
+        val until = System.currentTimeMillis() + ms
+        while (!done() && System.currentTimeMillis() < until) Thread.sleep(50)
+    }
+
+    @Test
+    fun aSilentSocketIsReconnectedOnResume() = runBlocking {
+        // The first socket goes quiet, as one the server dropped while the phone slept does.
+        serve { socket, id -> if (socket == 1) null else """{"id":$id,"ok":{}}""" }
+        val c = connect()
+        val before = states.size
+        withContext(main) { c.resume() }
+        waitFor(9_000) { opened.get() == 2 && states.lastOrNull() == ConnState.Connected }
+        val after = states.drop(before)
+        assertEquals(2, opened.get())
+        assertTrue("dropped, then back: $after", after.first() is ConnState.Waiting && after.last() == ConnState.Connected)
+        withContext(main) { c.stop() }
+    }
+
+    @Test
+    fun anAnsweredProbeKeepsTheSocket() = runBlocking {
+        serve { _, id -> """{"id":$id,"ok":{}}""" }
+        val c = connect()
+        val before = states.toList()
+        withContext(main) { c.resume() }
+        Thread.sleep(6_000)
+        assertEquals(1, opened.get())
+        assertEquals(before, states.toList())
+        withContext(main) { c.stop() }
+    }
+
+    @Test
+    fun anErrorStillAnswersAProbe() = runBlocking {
+        // A server too old to know the command still heard it, so its socket is alive.
+        serve { _, id -> """{"id":$id,"err":"unknown command"}""" }
+        val c = connect()
+        val before = states.toList()
+        withContext(main) { c.retryNow() }
+        Thread.sleep(6_000)
+        assertEquals(1, opened.get())
+        assertEquals(before, states.toList())
+        withContext(main) { c.stop() }
+    }
+}
