@@ -1807,6 +1807,12 @@ async fn connection(
                 continue;
             }
         };
+        // In the loop rather than spawned, so two in a row land in the order
+        // sent: a reader looking away must never be overtaken by the look.
+        if call.cmd == "set_viewing" {
+            let _ = replies.send(reply(&call.id, set_viewing(connection, call.args)));
+            continue;
+        }
         // Concurrently, as Tauri runs async commands: a send that spawns a
         // child must not hold a permission reply behind it.
         let (sink, replies) = (sink.clone(), replies.clone());
@@ -1819,6 +1825,7 @@ async fn connection(
             let args = tag_dictation(&call.cmd, call.args, island);
             let answer = match call.cmd.as_str() {
                 "island_links" => island_links(island).await.into_reply(),
+                "viewed_elsewhere" => viewed_elsewhere(connection, args).await,
                 _ => dispatch(&call.cmd, args, sink).await,
             };
             if island && answer.is_ok() {
@@ -1840,6 +1847,7 @@ async fn connection(
         task.abort();
     }
 
+    crate::push::connection_closed(connection);
     let left = host_list().leave(connection);
     if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.
@@ -2013,6 +2021,25 @@ macro_rules! table {
             _ => Err(Json::text(format!("unknown command {}", $cmd))),
         }
     };
+}
+
+/// `set_viewing {sessions}`: the chats this client's reader is looking at,
+/// which hold back alerts for them on every other client (#60). Decided off
+/// the connection, since the word is this client's own. Any client may say
+/// it; a relayed one reaches this machine on a connection of its own.
+fn set_viewing(connection: u64, args: Value) -> Answer {
+    table! { "set_viewing", args;
+        set_viewing(sessions: Vec<String>) => ok(crate::push::set_viewing(connection, sessions));
+    }
+}
+
+/// `viewed_elsewhere {sessionId}`: whether a reader on some other client is
+/// looking at that chat now, so this one holds its own banner and sound.
+/// Decided off the connection, so the asker's own `set_viewing` never counts.
+async fn viewed_elsewhere(connection: u64, args: Value) -> Answer {
+    table! { "viewed_elsewhere", args;
+        viewed_elsewhere(session_id: String) => ok(crate::push::viewed_elsewhere(&session_id, connection).await);
+    }
 }
 
 /// What the Mac's server answers beyond the core: the restart an update asks
