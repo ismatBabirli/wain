@@ -38,11 +38,18 @@ const LOGIN_NEEDLES: &[&str] = &[
 /// A background subagent whose call has answered and whose child still runs.
 struct Background {
     call_id: String,
-    /// What the call answered — OpenCode's "working in the background" note,
-    /// the row's result if the child never says anything.
-    note: String,
     message: Option<String>,
     report: String,
+    /// The child's own calls not yet closed: a child mid-call is still working.
+    calls: HashSet<String>,
+}
+
+impl Background {
+    /// Whether the child looks done: it has said something and has no call
+    /// open. ACP marks no child going idle, so this is the nearest reading.
+    fn finished(&self) -> bool {
+        !self.report.trim().is_empty() && self.calls.is_empty()
+    }
 }
 
 /// The child session a `subagent` answer says is running in the background:
@@ -227,9 +234,9 @@ impl Mapper {
                         child,
                         Background {
                             call_id: tool_call_id,
-                            note: text,
                             message: None,
                             report: String::new(),
+                            calls: HashSet::new(),
                         },
                     );
                     out.push(self.event(AgentEventPayload::ModelRequestStarted));
@@ -356,33 +363,59 @@ impl Mapper {
         }
     }
 
-    /// Keeps a background child's newest message as its report; everything
-    /// else it says belongs to its own transcript, which Wain does not draw.
+    /// Keeps a background child's newest message as its report, and which of
+    /// its calls are open; everything else it says belongs to its own
+    /// transcript, which Wain does not draw.
     fn child_update(&mut self, child: &str, update: OpenCodeUpdate) {
         let Some(run) = self.background.get_mut(child) else {
             return;
         };
-        if let OpenCodeUpdate::AgentMessageChunk { content, message_id } = update {
-            if message_id != run.message {
-                run.report.clear();
-                run.message = message_id;
+        match update {
+            OpenCodeUpdate::AgentMessageChunk { content, message_id } => {
+                if message_id != run.message {
+                    run.report.clear();
+                    run.message = message_id;
+                }
+                run.report.push_str(content.text().unwrap_or_default());
             }
-            run.report.push_str(content.text().unwrap_or_default());
+            OpenCodeUpdate::ToolCall { tool_call_id, .. } => {
+                run.calls.insert(tool_call_id);
+            }
+            OpenCodeUpdate::ToolCallUpdate { tool_call_id, status, .. } => {
+                if status.is_some_and(ToolStatus::is_final) {
+                    run.calls.remove(&tool_call_id);
+                } else {
+                    run.calls.insert(tool_call_id);
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Closes every background run at the turn's end, which OpenCode holds
-    /// open until its children are idle: the call's row answers with the
-    /// child's last message, as a `task` row answers with its report.
+    /// Closes the background runs whose child is done, at a turn's end: the
+    /// call's row answers with the child's last message, as a `task` row
+    /// answers with its report.
+    ///
+    /// OpenCode often holds the turn until its children are idle, but not
+    /// always: a child asking permission outlives it (`child_permission_v2`).
+    /// Such a run stays open, its child's updates still read, and closes at
+    /// the end of a later turn — usually the one OpenCode opens to report it.
+    /// Its row reads as abandoned meanwhile, and the late result replaces that.
     fn settle_background(&mut self) -> Vec<AgentEvent> {
         let mut out = Vec::new();
-        for (_, run) in std::mem::take(&mut self.background) {
+        let done: Vec<String> = self
+            .background
+            .iter()
+            .filter(|(_, run)| run.finished())
+            .map(|(child, _)| child.clone())
+            .collect();
+        for child in done {
+            let Some(run) = self.background.remove(&child) else { continue };
             let report = run.report.trim().to_string();
-            let text = if report.is_empty() { run.note } else { report.clone() };
             out.push(self.event(AgentEventPayload::ToolCallCompleted {
                 call_id: run.call_id.clone(),
                 result: ToolResult {
-                    text,
+                    text: report.clone(),
                     is_error: false,
                     structured: None,
                     exit_code: None,
@@ -395,7 +428,7 @@ impl Mapper {
                 AgentEventPayload::SubagentCompleted {
                     agent_id: String::new(),
                     status: "completed".to_string(),
-                    summary: (!report.is_empty()).then_some(report),
+                    summary: Some(report),
                     usage: None,
                 },
             ));
@@ -703,7 +736,10 @@ mod tests {
     /// Replays a capture the way the read loop does: updates for the session
     /// the capture opened, then the answer to the last prompt sent.
     fn replay(fixture: &str) -> Vec<AgentEvent> {
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)));
+        replay_into(&mut Mapper::new("s".into(), Arc::new(AtomicU64::new(0))), fixture)
+    }
+
+    fn replay_into(mapper: &mut Mapper, fixture: &str) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         let mut session: Option<String> = None;
         let mut prompt_ids = Vec::new();
@@ -891,6 +927,66 @@ mod tests {
             .collect();
         assert_eq!(texts, ["Started the subagent; I\u{2019}ll report its reply once it responds.", "It said: **pong**"]);
         assert!(matches!(events.last().unwrap().payload, P::TurnCompleted { status: TurnStatus::Success, .. }));
+    }
+
+    /// OpenCode 2 can end the parent's turn while a background child still
+    /// works: in this capture the child asks to run `ls -1` after it. The row
+    /// stays open, and the child's reply closes it at a later turn's end —
+    /// not a message it sends mid-call.
+    #[test]
+    fn an_opencode_2_child_that_outlives_its_turn_reports_later() {
+        let call = "call_bb5a3d15c41046268b589f53a1cc67ad";
+        let closed = |events: &[AgentEvent]| {
+            events.iter().find_map(|e| match &e.payload {
+                P::ToolCallCompleted { call_id, result } if call_id == call => Some(result.text.clone()),
+                _ => None,
+            })
+        };
+        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)));
+        let first = replay_into(&mut mapper, include_str!("fixtures/child_permission_v2.jsonl"));
+        assert!(matches!(first.last().unwrap().payload, P::TurnCompleted { status: TurnStatus::Success, .. }));
+        assert_eq!(closed(&first), None, "the child is still running");
+        assert!(!first.iter().any(|e| matches!(e.payload, P::SubagentCompleted { .. })));
+
+        let child = "ses_de3764bcefferl70yBDtdw3I63";
+        let event = |update: Value| {
+            let note = super::super::parser::parse_notification(
+                "session/update",
+                json!({"sessionId": "ses_de37657cdffe2AYknrOatOgBZi", "update": update}),
+            )
+            .ok()
+            .unwrap();
+            match note.child {
+                Some(child) => OpenCodeEvent::ChildUpdate { child, update: note.update },
+                None => OpenCodeEvent::Update(note.update),
+            }
+        };
+        let tag = json!({"opencode/child-session": {"id": child, "depth": 1}});
+        let shell = format!("{child}:call_2a992cb92c654862b90fd4c441bf4364");
+        let done = || OpenCodeEvent::PromptDone(Box::new(PromptResponse { stop_reason: "end_turn".into(), ..Default::default() }));
+        let text = |id: &str, text: &str| json!({"sessionUpdate": "agent_message_chunk", "messageId": id, "content": {"type": "text", "text": text}});
+        let tagged = |mut update: Value| {
+            update["_meta"] = tag.clone();
+            update
+        };
+
+        mapper.map(event(tagged(json!({"sessionUpdate": "tool_call_update", "toolCallId": shell, "status": "in_progress"}))));
+        mapper.map(event(tagged(text("msg_a", "Running ls."))));
+        // A turn ending mid-call leaves the run open.
+        mapper.map(event(text("msg_p", "Still waiting.")));
+        assert_eq!(closed(&mapper.map(done())), None);
+
+        mapper.map(event(tagged(json!({"sessionUpdate": "tool_call_update", "toolCallId": shell, "status": "completed"}))));
+        mapper.map(event(tagged(text("msg_b", "notes.txt"))));
+        // OpenCode wakes the parent to report, and that turn's end closes it.
+        mapper.map(event(text("msg_q", "It found notes.txt.")));
+        let wake = mapper.map(done());
+        assert_eq!(closed(&wake).as_deref(), Some("notes.txt"));
+        let summary = wake.iter().find_map(|e| match &e.payload {
+            P::SubagentCompleted { summary, .. } => summary.clone(),
+            _ => None,
+        });
+        assert_eq!(summary.as_deref(), Some("notes.txt"));
     }
 
     /// OpenCode 2's compaction and retry markers ride `session_info_update`'s

@@ -138,19 +138,26 @@ async fn stop_if_idle() {
     }
 }
 
-/// What `service.json` holds: `{id?, version?, url, pid, password?}`.
+/// What `service.json` holds: `{id?, version?, url, pid, password?}`. Read
+/// here alone, for the stop and for a pasted key, so the two never disagree
+/// on its shape.
 #[derive(Debug, serde::Deserialize)]
-struct Registration {
-    url: String,
+pub(crate) struct Registration {
+    pub(crate) url: String,
     pid: u32,
     #[serde(default)]
-    password: Option<String>,
+    pub(crate) password: Option<String>,
+}
+
+/// The running service's registration, where one is written.
+pub(crate) async fn registration() -> Option<Registration> {
+    read_registration(&registration_file()?).await
 }
 
 /// A stable 2.x's registration. Other channels name theirs
 /// `service-<channel>.json` and are left alone.
-// ponytail: XDG on macOS and Linux, as `opencode_set_key` reads it; Windows
-// is unmeasured and never gets here.
+// ponytail: XDG on macOS and Linux; Windows keeps it elsewhere, so there the
+// stop never runs and a key is pasted in the terminal's sign-in instead.
 fn registration_file() -> Option<std::path::PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
         .filter(|dir| !dir.is_empty())

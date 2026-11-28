@@ -1407,32 +1407,20 @@ fn opencode_options(integration: &Integration) -> Vec<AuthOption> {
 /// Its CLI takes a key only at a prompt, and `opencode api` only on the command
 /// line, where any process here could read it. The server's own route takes
 /// it in a request body instead, authenticated with the password it leaves in
-/// `service.json` beside its address. `opencode api GET /api/info` first, which
+/// `service.json` beside its address, where it leaves one. `opencode api GET
+/// /api/info` first, which
 /// starts the server where it is not running.
 async fn opencode_set_key(provider: &str, key: &str) -> Result<(), String> {
-    #[derive(Deserialize)]
-    struct Service {
-        url: String,
-        password: String,
-    }
     run(Harness::OpenCode, &["api", "GET", "/api/info"], "")
         .await
         .map_err(|err| format!("{err:#}"))?;
-    // ponytail: the XDG layout OpenCode 2 uses on macOS and Linux; Windows
-    // keeps it elsewhere and gets the terminal's sign-in until measured.
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
-        .ok_or("no home directory to find OpenCode's server in")?;
-    let raw = tokio::fs::read_to_string(state.join("opencode/service.json"))
+    let service = crate::harness::opencode::service::registration()
         .await
-        .map_err(|err| format!("couldn't find OpenCode's server: {err}"))?;
-    let service: Service = serde_json::from_str(&raw).map_err(|err| format!("couldn't read OpenCode's server file: {err}"))?;
+        .ok_or("couldn't find or read OpenCode's server file")?;
 
     let response = crate::http()
         .post(format!("{}/api/integration/{provider}/connect/key", service.url.trim_end_matches('/')))
-        .basic_auth("opencode", Some(&service.password))
+        .basic_auth("opencode", service.password.as_deref())
         .json(&serde_json::json!({ "key": key }))
         .timeout(PROBE_TIMEOUT)
         .send()
