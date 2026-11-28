@@ -84,11 +84,6 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 /// the same pipe, so these start well clear of it and a reply is routed by
 /// which side of the line its id falls.
 const OWN: i32 = 1 << 30;
-/// Under a recording's 2x override this Chromium reads `Input.dispatchMouseEvent`
-/// in device pixels, so a click filmed unscaled lands at half its place and
-/// misses. CEF reads CSS pixels. Measured: a click at (720, 413) reached the
-/// page at (359, 206).
-const INPUT_IN_DEVICE_PIXELS: bool = true;
 static NEXT_CALL: AtomicI32 = AtomicI32::new(OWN);
 /// Each held with the generation it was written to, so a process exiting
 /// fails its own calls and never a successor's.
@@ -592,7 +587,12 @@ async fn launch(session: &str, exe: &Path, sandboxed: bool) -> Result<(), String
     });
     {
         let owner = session.to_string();
+        // Entered on the reader thread, so what `dispatch` hands to
+        // `crate::spawn` runs: a server's runtime is not global, and a task
+        // spawned off it is dropped.
+        let runtime = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
+            let _runtime = runtime.enter();
             let mut reader = BufReader::new(from_chrome);
             let mut buf = Vec::new();
             loop {
@@ -762,6 +762,13 @@ fn dispatch(session: &str, message: &Value) {
                     let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
                     let _ = write(session, &json!({ "id": id, "method": "Target.getTargetInfo", "params": { "targetId": target } }));
                 }
+            }
+        }
+        // A main-frame document committing, a back/forward cache restore
+        // included; same-document moves are `navigatedWithinDocument`.
+        "Page.frameNavigated" => {
+            if let Some(tab) = tab.filter(|_| params["frame"]["parentId"].is_null()) {
+                automation::navigated(tab);
             }
         }
         "Runtime.consoleAPICalled" => {
