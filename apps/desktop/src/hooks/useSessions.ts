@@ -32,6 +32,7 @@ import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/ea
 import { flushHeld, heldFlagFor, holdFlags, noteFlagWrite, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
+import { setShownChats, viewedElsewhere } from "@/lib/presence";
 import { lockedMidTurn } from "@/lib/liveControls";
 import { AGENT_LABELS, DEFAULT_MODEL_FOR, fxListFor, isUnsetModel, landedFxModel, rememberedModel, seededFxModel, usableEffort, usableFxModel, usableModel } from "@/lib/model";
 import { islandOn } from "@/lib/island";
@@ -442,6 +443,10 @@ export function useSessions() {
     // themselves are: no child survives a restart, so a request that outlived
     // one could never be answered.
     const [asksBySession, setAsksBySession] = useState<Record<string, string[]>>({});
+    // Open secret cards, apart from the asks above: they are logged, outlive
+    // the turn and the child, and close only on their own `secret_answered`,
+    // so no turn ending or task draining may strand them.
+    const [secretAsks, setSecretAsks] = useState<Record<string, string[]>>({});
     const [error, setError] = useState<string | null>(null);
     // Bumped by every navigation, so an action started before it and rejecting
     // after it can be told from one the reader is still standing next to.
@@ -2708,6 +2713,25 @@ useEffect(() => {
               announce(agentEvent.sessionId, "asking", asking);
             }
 
+            // A task's ask of its bot on another machine draws its card there.
+            if (agentEvent.payload.type === "secret_requested" && !agentEvent.payload.bot) {
+              const { requestId } = agentEvent.payload;
+              setSecretAsks((prev) => {
+                const cur = prev[agentEvent.sessionId] ?? [];
+                return cur.includes(requestId) ? prev : { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
+              });
+              announce(agentEvent.sessionId, "asking", "Needs a secret");
+            }
+            if (agentEvent.payload.type === "secret_answered") {
+              const { requestId } = agentEvent.payload;
+              setSecretAsks((prev) => {
+                const cur = prev[agentEvent.sessionId];
+                if (!cur?.includes(requestId)) return prev;
+                return { ...prev, [agentEvent.sessionId]: cur.filter((id) => id !== requestId) };
+              });
+              if (!asksBySessionRef.current[agentEvent.sessionId]?.length) dismissNotice(agentEvent.sessionId, "asking");
+            }
+
             // The card is answered, so both the rail mark and the notice
             // pointing at it have nothing left to point at.
             if (agentEvent.payload.type === "permission_decided") {
@@ -2831,6 +2855,7 @@ const selectionRequestRef = useRef<string | null>(selectedSessionId);
 // tracks the live one so "already being viewed" is judged against reality.
 const selectedSessionIdRef = useRef(selectedSessionId);
 selectedSessionIdRef.current = selectedSessionId;
+useEffect(() => setShownChats([selectedSessionId, ...onScreenRef.current]), [selectedSessionId]);
 
 // Same reason as the selection ref above: the status listener is registered
 // once, so it needs the live index to name the session that just finished, and
@@ -2869,6 +2894,8 @@ const sessionsRef = useRef(sessions);
 sessionsRef.current = sessions;
 const asksBySessionRef = useRef(asksBySession);
 asksBySessionRef.current = asksBySession;
+const secretAsksRef = useRef(secretAsks);
+secretAsksRef.current = secretAsks;
 
 /// Appends what a session's log gained since `held` — what the socket to a
 /// `wain-serve` missed while down, or what a kept transcript missed while
@@ -2975,7 +3002,7 @@ const missedFromTail = async (sessionId: string, held: AgentEvent[]) => {
 /// statuses are that server's to say, and its socket never dropped.
 useEffect(() => {
   const listenerPromise = listen<LiveState>("live_state", ({ payload, server }) => {
-    const { asks, tasks } = payload;
+    const { asks, tasks, secrets = [] } = payload;
     for (const e of [...asks, ...tasks]) noteSession(e.sessionId, server);
     const ours = (sessionId: string) => serverOfSession(sessionId) === server;
     const without = <T,>(map: Record<string, T>): Record<string, T> =>
@@ -2999,10 +3026,16 @@ useEffect(() => {
         (open[ask.sessionId] ??= []).push(ask.payload.requestId);
       }
     }
-    for (const id of Object.keys(asksBySessionRef.current)) {
-      if (ours(id) && !open[id]) dismissNotice(id, "asking");
+    const secretOpen: Record<string, string[]> = {};
+    for (const card of secrets) {
+      noteSession(card.sessionId, server);
+      if (card.payload.type === "secret_requested") (secretOpen[card.sessionId] ??= []).push(card.payload.requestId);
+    }
+    for (const id of new Set([...Object.keys(asksBySessionRef.current), ...Object.keys(secretAsksRef.current)])) {
+      if (ours(id) && !open[id] && !secretOpen[id]) dismissNotice(id, "asking");
     }
     setAsksBySession((prev) => ({ ...without(prev), ...open }));
+    setSecretAsks((prev) => ({ ...without(prev), ...secretOpen }));
     setTasksBySession((prev) => ({
       ...without(prev),
       ...Object.fromEntries(
@@ -3094,6 +3127,7 @@ const setOnScreen = (ids: string[]) => {
     if (id !== selectionRequestRef.current) refreshHeld(id);
   }
   onScreenRef.current = next;
+  setShownChats([selectedSessionIdRef.current, ...next]);
 };
 
 const onScreen = (sessionId: string) =>
@@ -3424,6 +3458,7 @@ const evictSessions = (force?: { sessionId: string; status?: SessionStatus }) =>
       || s.sessionId === selectionRequestRef.current
       || status === "in_progress"
       || (asksBySessionRef.current[s.sessionId]?.length ?? 0) > 0
+      || (secretAsksRef.current[s.sessionId]?.length ?? 0) > 0
     );
   };
   setSessions((prev) => {
@@ -3543,6 +3578,34 @@ const canAnnounce = (sessionId: string, kind?: NoticeKind): boolean => {
   return allowedInSpace(projectsRef.current, space, item?.projectPath ?? null);
 };
 
+/// The away half of `announce`: Wain Island where it takes this kind, the
+/// desktop banner otherwise.
+const raiseAway = (sessionId: string, kind: NoticeKind, label: string, title: string) => {
+  // A card is the island's to raise while it runs: its pill counts what waits
+  // and answers it in place, so a banner beside it says the same thing twice.
+  // Every machine: the island follows this app's connections.
+  if (kind === "asking") {
+    void islandOn("asks", sessionId).then((on) => on || notifyOS(sessionId, kind, label, title));
+    return;
+  }
+  // A finished turn is the island's done pill, which names the session and
+  // offers Open in app, so the banner would say it twice. A failed hand-off
+  // falls back to the banner rather than saying nothing.
+  if (kind === "completed") {
+    void islandOn("done", sessionId).then((on) =>
+      on
+        ? invoke("island_done", { sessionId }).catch(() => notifyOS(sessionId, kind, label, title))
+        : notifyOS(sessionId, kind, label, title),
+    );
+    return;
+  }
+  // Same order as the card: the verb first, because *what is wanted* is the
+  // one thing not on screen anywhere else. The session title follows as the
+  // body — a banner lands in a stack beside every other app's, so it has to
+  // say which session, where the card can lean on the sidebar rail for that.
+  notifyOS(sessionId, kind, label, title);
+};
+
 /// Tell the reader about something that happened in a session, on exactly one
 /// channel, chosen by where they are. Returns whether they were already looking
 /// at it — the one case nothing is raised, since the transcript itself is the
@@ -3571,37 +3634,18 @@ const announce = (sessionId: string, kind: NoticeKind, label: string): boolean =
   if (!canAnnounce(sessionId, kind)) return leftToParent(item, kind);
 
   if (!isWindowFocused()) {
-    // A card is the island's to raise while it runs: its pill counts what waits
-    // and answers it in place, so a banner beside it says the same thing twice.
-    // Every machine: the island follows this app's connections.
-    if (kind === "asking") {
-      void islandOn("asks", sessionId).then((on) => on || notifyOS(sessionId, kind, label, item?.title ?? ""));
-      return false;
-    }
-    // A finished turn is the island's done pill, which names the session and
-    // offers Open in app, so the banner would say it twice. A failed hand-off
-    // falls back to the banner rather than saying nothing.
-    if (kind === "completed") {
-      void islandOn("done", sessionId).then((on) =>
-        on
-          ? invoke("island_done", { sessionId }).catch(() => notifyOS(sessionId, kind, label, item?.title ?? ""))
-          : notifyOS(sessionId, kind, label, item?.title ?? ""),
-      );
-      return false;
-    }
-    // Same order as the card: the verb first, because *what is wanted* is the
-    // one thing not on screen anywhere else. The session title follows as the
-    // body — a banner lands in a stack beside every other app's, so it has to
-    // say which session, where the card can lean on the sidebar rail for that.
-    notifyOS(sessionId, kind, label, item?.title ?? "");
+    // A chat another client shows, the reader's phone say, is read there: the
+    // desk should not chime about it.
+    void viewedElsewhere(sessionId).then((held) => held || raiseAway(sessionId, kind, label, item?.title ?? ""));
     return false;
   }
   if (onScreen(sessionId)) return true;
 
   // The sound is the signal; the card is a thing to click. Fired side by side
   // rather than one from the other, so dropping either leaves the other
-  // working.
-  playNotification();
+  // working. The card goes up even for a chat read elsewhere, silent, so the
+  // reader at the desk can still find it.
+  void viewedElsewhere(sessionId).then((held) => held || playNotification());
 
   // A crew strip draws its own card, so an ask raised for a session the crew is
   // showing is already in front of the reader and gets the sound alone — and
@@ -3924,19 +3968,24 @@ const busy = selectedStatus === "in_progress";
 // The sessions standing still behind a card the reader has to answer. A set
 // rather than the id lists themselves: the sidebar only asks whether a row is
 // waiting, and passing the lists would re-render every row on each request.
+const allAsks = useMemo(() => {
+  const merged: Record<string, string[]> = { ...asksBySession };
+  for (const [id, ids] of Object.entries(secretAsks)) merged[id] = [...(merged[id] ?? []), ...ids];
+  return merged;
+}, [asksBySession, secretAsks]);
 const askingSessions = useMemo(
   () =>
     new Set(
-      Object.entries(asksBySession)
+      Object.entries(allAsks)
         .filter(([, ids]) => ids.length > 0)
         .map(([sessionId]) => sessionId),
     ),
-  [asksBySession],
+  [allAsks],
 );
 
 // The dock badge counts the same rows the rail marks, so it lives beside the
 // two maps that decide them rather than in `App`.
-useDockBadge(statusBySession, asksBySession, sessionIndexItems);
+useDockBadge(statusBySession, allAsks, sessionIndexItems);
 
 // Prompts typed into the running turn and not yet handed to the CLI. Not gated
 // on `busy` like the live state below: a queue only exists while a turn runs,

@@ -10,6 +10,7 @@ import "../App.css";
 /// The rows a bot's Bash calls draw in its chat. The question: does one call
 /// that sends to a task and starts another, its brief naming `wain session
 /// send`, draw one send and one start — and does a loop's `"$id"` draw nothing.
+/// A send naming `--machine`, before or after `session`, still draws its row.
 
 const SESSION = "01a1cfc8-demo-bot-sends";
 const SIDEBAR = "01a1d052-e620-74d4-8ef2-aa9965929e13";
@@ -51,6 +52,13 @@ const EVENTS: AgentEvent[] = [
   ...bash("c2", `for id in ${SIDEBAR} ${PROMPT}; do wain session send "$id" "status?"; done`, "Delivered.\nDelivered."),
   ...bash("c3", `wain session send 01a1d052 "status?" && wain session send 01a1d06c "status?" && wain session send deadbeef-gone "hello"`, "Delivered.\nDelivered.\nDelivered."),
   say("Asked them both."),
+  user("they're on the vps now, nudge them there"),
+  ...bash(
+    "c4",
+    `wain session send --machine vps ${SIDEBAR} "Rebase on main and push." && wain --machine=vps session send 01a1d06c "Any blockers?"`,
+    "Delivered.\nDelivered.",
+  ),
+  say("Nudged both on the vps."),
 ];
 
 const taskOf = (id: string): BotTask | undefined => {
@@ -67,6 +75,7 @@ function Demo() {
           <h1 className="text-lg font-medium">Bot chat: sends and starts</h1>
           <p className="text-ui text-muted-foreground">
             First call: one send, one start. Second, a loop over <code>"$id"</code>: nothing. Third: the two known tasks, not the gone one.
+            Fourth, two sends with <code>--machine</code>: both.
           </p>
           <p className="text-ui text-muted-foreground" data-opened>
             Opened: {opened ?? "nothing"}

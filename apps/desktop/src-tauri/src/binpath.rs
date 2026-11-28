@@ -273,10 +273,122 @@ pub async fn grok() -> PathBuf {
 
 static OPENCODE_PATH: Slot = Slot::new();
 
+/// The major version of the `opencode` [`opencode`] chose, `0` where unread.
+static OPENCODE_MAJOR: AtomicU64 = AtomicU64::new(0);
+
 /// Where `opencode` is, or the bare name as a last resort — [`claude`]'s shape.
-/// Its installer puts it in `~/.opencode/bin`, one of the known dirs.
+/// Its installers put it in `~/.opencode/bin`, one of the known dirs.
 pub async fn opencode() -> PathBuf {
-    cached(&OPENCODE_PATH, or_bare("opencode")).await
+    cached(&OPENCODE_PATH, resolve_opencode()).await
+}
+
+/// Whether the `opencode` Wain runs is OpenCode 2, whose CLI, credential store
+/// and config reading differ from 1's.
+pub async fn opencode_v2() -> bool {
+    opencode().await;
+    OPENCODE_MAJOR.load(Ordering::Acquire) >= 2
+}
+
+/// The newest `opencode` here, not the first.
+///
+/// OpenCode 2 installs beside 1 rather than over it — brew's `opencode-v2`
+/// next to curl's `~/.opencode/bin` — and the old one usually comes first on
+/// `PATH`. Run, it shares 2's data dir with 2's background server: `opencode
+/// models` failed on "database is locked", and the two copies of each OAuth
+/// login refreshed over each other until the provider refused both. So every
+/// copy found — on `PATH`, in the known dirs, under each version manager — is
+/// asked its version, once, and the newest wins; a tie keeps the search order.
+async fn resolve_opencode() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for candidate in std::env::split_paths(&path)
+        .chain(known_dirs())
+        .flat_map(|dir| spellings(dir.join("opencode")))
+        .filter(|candidate| is_executable(candidate))
+        .chain(versioned_hits("opencode"))
+    {
+        let real = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if !found.iter().any(|seen| std::fs::canonicalize(seen).unwrap_or_else(|_| seen.clone()) == real) {
+            found.push(candidate);
+        }
+    }
+    if found.is_empty() {
+        found.extend(login_shell_which("opencode").await);
+    }
+
+    let Some((bin, version)) = newest(found).await else {
+        OPENCODE_MAJOR.store(0, Ordering::Release);
+        return PathBuf::from("opencode");
+    };
+    OPENCODE_MAJOR.store(version.0, Ordering::Release);
+    bin
+}
+
+/// The copy whose `--version` reads highest, the first of a tie. A copy that
+/// cannot say reads as 0.0.0, so it wins only where nothing else answers.
+async fn newest(found: Vec<PathBuf>) -> Option<(PathBuf, (u64, u64, u64))> {
+    let mut best: Option<(PathBuf, (u64, u64, u64))> = None;
+    for candidate in found {
+        let version = opencode_version(&candidate).await.unwrap_or_default();
+        if best.as_ref().is_none_or(|(_, held)| version > *held) {
+            best = Some((candidate, version));
+        }
+    }
+    best
+}
+
+async fn opencode_version(bin: &Path) -> Option<(u64, u64, u64)> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        // The agent's `PATH`, as every other spawn: an npm install is a `node`
+        // script, and launchd's `PATH` has no `node`, so it read as 0.0.0.
+        command(bin)
+            .arg("--version")
+            .env("PATH", crate::harness::agent_path(bin))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    crate::agent_updates::parse(&crate::agent_updates::version_in(&text)?)
+}
+
+#[cfg(all(test, unix))]
+mod opencode_resolution_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A fake `opencode` in a folder of its own that prints `says` for
+    /// `--version`.
+    fn fake(root: &Path, dir: &str, says: &str) -> PathBuf {
+        let bin = root.join(dir).join("opencode");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// OpenCode 1 first on `PATH` and 2 after it: 2 is run. A tie keeps the
+    /// one found first, and a copy that cannot say its version loses to one
+    /// that can.
+    #[tokio::test]
+    async fn the_newest_opencode_wins_over_the_first() {
+        let root = std::env::temp_dir().join(format!("wain-opencode-{}", uuid::Uuid::new_v4().simple()));
+        let one = fake(&root, "npm", "1.18.25");
+        let two = fake(&root, "brew", "2.4.2");
+        let also_two = fake(&root, "curl", "opencode 2.4.2");
+        let mute = fake(&root, "broken", "no version here");
+
+        let picked = newest(vec![mute.clone(), one.clone(), two.clone(), also_two]).await;
+        assert_eq!(picked, Some((two, (2, 4, 2))));
+        assert_eq!(newest(vec![mute.clone(), one.clone()]).await, Some((one, (1, 18, 25))));
+        assert_eq!(newest(vec![mute.clone()]).await, Some((mute, (0, 0, 0))));
+        assert_eq!(newest(Vec::new()).await, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]
@@ -629,47 +741,49 @@ fn with_dirs(inherited: &std::ffi::OsStr, extra: Vec<PathBuf>) -> String {
 /// common bundle launch never pays for a shell spawn. Not exhaustive by design
 /// — [`login_shell_which`] is the general answer, this is the fast path.
 fn search_known_dirs(bin: &str) -> Option<PathBuf> {
-    let home = std::env::home_dir()?;
-    let candidates = known_dirs();
-
-    if let Some(found) = candidates
+    known_dirs()
         .iter()
         .flat_map(|dir| spellings(dir.join(bin)))
         .find(|candidate| is_executable(candidate))
-    {
-        return Some(found);
-    }
+        .or_else(|| versioned_hits(bin).next())
+}
 
+/// `bin` under each version manager, the newest version's copy of each.
+/// Lazy, so a caller after the first hit globs no further than it.
+fn versioned_hits(bin: &str) -> impl Iterator<Item = PathBuf> + '_ {
     // Version managers keep one directory per installed version, so the path
     // depends on which is current — glob the versions rather than guess one.
     // Each row: the root, how many directory levels sit between it and a
     // version, and where the binary lives relative to that version.
-    let versioned: [(PathBuf, usize, &[&str]); 7] = [
-        (home.join(".nvm/versions/node"), 1, &["bin"]),
-        (home.join(".nodenv/versions"), 1, &["bin"]),
-        (
-            home.join("Library/Application Support/fnm/node-versions"),
-            1,
-            &["installation/bin"],
-        ),
-        (home.join(".local/share/fnm/node-versions"), 1, &["installation/bin"]),
-        // installs/<tool>/<version>/bin — `<tool>` is `nodejs` for an `npm -g`
-        // under an asdf node, or the plugin's own name.
-        (home.join(".asdf/installs"), 2, &["bin"]),
-        // tools/<tool>/<version>/bin; an `npm -g` under a proto node lands in
-        // tools/node/globals/bin, which the same walk reaches.
-        (home.join(".proto/tools"), 2, &["bin"]),
-        // Same shape, but mise unpacks a release as it ships, so the binary
-        // sits wherever the archive put it: `bin`, the version root, or one
-        // level in under the tool's name (`installs/pi/latest/pi/pi`). Globbed
-        // across every tool rather than `installs/<bin>`, since a CLI lands
-        // under `node` (npm -g), its registry name (`claude`, `claude-code`,
-        // `codex`) or `npm-<package>` depending on how it was asked for.
-        (home.join(".local/share/mise/installs"), 2, &["bin", "", bin]),
-    ];
+    let versioned: Vec<(PathBuf, usize, Vec<&str>)> = match std::env::home_dir() {
+        None => Vec::new(),
+        Some(home) => vec![
+            (home.join(".nvm/versions/node"), 1, vec!["bin"]),
+            (home.join(".nodenv/versions"), 1, vec!["bin"]),
+            (
+                home.join("Library/Application Support/fnm/node-versions"),
+                1,
+                vec!["installation/bin"],
+            ),
+            (home.join(".local/share/fnm/node-versions"), 1, vec!["installation/bin"]),
+            // installs/<tool>/<version>/bin — `<tool>` is `nodejs` for an `npm -g`
+            // under an asdf node, or the plugin's own name.
+            (home.join(".asdf/installs"), 2, vec!["bin"]),
+            // tools/<tool>/<version>/bin; an `npm -g` under a proto node lands in
+            // tools/node/globals/bin, which the same walk reaches.
+            (home.join(".proto/tools"), 2, vec!["bin"]),
+            // Same shape, but mise unpacks a release as it ships, so the binary
+            // sits wherever the archive put it: `bin`, the version root, or one
+            // level in under the tool's name (`installs/pi/latest/pi/pi`). Globbed
+            // across every tool rather than `installs/<bin>`, since a CLI lands
+            // under `node` (npm -g), its registry name (`claude`, `claude-code`,
+            // `codex`) or `npm-<package>` depending on how it was asked for.
+            (home.join(".local/share/mise/installs"), 2, vec!["bin", "", bin]),
+        ],
+    };
     versioned
-        .iter()
-        .find_map(|(root, depth, layouts)| find_versioned(root, *depth, layouts, bin))
+        .into_iter()
+        .filter_map(move |(root, depth, layouts)| find_versioned(&root, depth, &layouts, bin))
 }
 
 /// Looks for `bin` under every directory `depth` levels below `root`, trying

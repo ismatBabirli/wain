@@ -18,7 +18,13 @@ impl Sink {
     /// Fails only where the payload will not serialize, which Tauri's own
     /// `emit` reported the same way.
     pub fn emit<S: serde::Serialize>(&self, event: &str, payload: S) -> anyhow::Result<()> {
-        (self.0)(event, serde_json::to_value(payload)?);
+        let mut payload = serde_json::to_value(payload)?;
+        // Every harness emits some events itself, permission cards among
+        // them, so a saved secret is masked here rather than at each.
+        if event == "agent_event" {
+            crate::secrets::mask_value(&mut payload);
+        }
+        (self.0)(event, payload);
         Ok(())
     }
 }

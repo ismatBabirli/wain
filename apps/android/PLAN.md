@@ -64,6 +64,19 @@ reads and drives it over the same WebSocket the desktop and iOS use
   reads with a call's body read whole on demand (`get_session_calls`);
   pictures inline and full screen (pager, pinch, double-tap, drag down);
   browser recordings play in place (Media3, token in `/file`'s query).
+  A chat's first read since launch draws "Checking new messages…" at its
+  foot; later opens read quietly (`serverRead`). That first read runs in the
+  store's scope, one per chat, so a screen leaving or restarting its effect
+  cancels only its wait, and a canceled read is never drawn as an error.
+- **A socket reading connected is not trusted** (#58). One the server dropped
+  while the phone slept stays open here and silent, and the app is frozen in
+  the background, so no ping runs to find it. Coming back to the front (and
+  Retry) probes it and reconnects where nothing answers in 5s; every 25s a
+  probe reconnects past 15s with neither its answer nor any frame. The probe
+  is a `live_state` call, not a WebSocket ping: OkHttp sends none on demand,
+  and a relay answers pings itself for the machine behind it. The reconnect
+  re-reads the index and every open transcript. `ConnectionTest` drives it
+  against a real socket.
 - **Composer** (`Composer.kt`), in every chat: the field with the mic at its
   end, which turns to Send once there are words; Stop beside it mid-turn, the
   field then queueing. Tap the mic for hands-free dictation, hold it to talk
@@ -98,6 +111,10 @@ reads and drives it over the same WebSocket the desktop and iOS use
   none and the tap opens the app) and Reply, answered on the store's socket or
   one of its own, with no app coming forward. A tap opens the chat (`open`
   where a bot's task alerts). Settings → Notifications holds the switches.
+  The chat open while the app is in front is told to its server
+  (`set_viewing`, Presence.kt, #60), which then alerts no other device for
+  it; the background says `[]`, a reconnect says it again, and an older
+  server's `unknown command` is asked again only after it reconnects.
 
 - **Pull requests and Issues pages** (Pulls.swift, PullDetail.swift,
   Issues.swift): in the Tasks tab's top bar. Each draws its last read at
@@ -115,6 +132,13 @@ reads and drives it over the same WebSocket the desktop and iOS use
   `send_msg` with its tag, link and body and `issueIds`, or
   `send_issue_to_bot`, so nothing goes through New task. Share is the
   system share sheet with the title and link; neither page opens a browser.
+- **Secrets** (#69, the desktop's [secrets.md](../desktop/docs/secrets.md)):
+  `wain secret request`'s card (`SecretCard.kt`) in the chat, a bot's chat and
+  under the row, answered through `answer_secret_request`; its closed lines in
+  both chats; Settings › Vault (`SecretsSettings.kt`), one machine at a time.
+  A value lives in plain `remember`, never saved state, and is cleared once
+  sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
+  answered card's prompt carries the file's path.
 
 Left for the tasks building on this: creating, editing or running a routine
 from the phone (the wire has list, pause and delete), the rest of Settings,

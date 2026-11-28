@@ -23,7 +23,7 @@ import { Input } from "@/components/ui/input";
 import Spinner from "@/components/ui/spinner";
 import { readLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import { MACHINE } from "@/lib/platform";
-import { serverName, useServers } from "@/lib/servers";
+import { pickable, serverName, useServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, qualify, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type { CloneProgress, GithubRepo, PrUnavailable, Project } from "@/types/events";
@@ -59,8 +59,7 @@ export default function AttachProjectDialog({
   /// Every route ends in the list `add_project` answers for `server`.
   onAttached: (server: ServerId, list: Project[]) => void;
 }) {
-  // A cloud machine is reached through placement, never picked by hand.
-  const remotes = useServers().filter((s) => s.status === "connected" && !s.cloud);
+  const remotes = useServers().filter((s) => s.status === "connected" && pickable(s.id));
   const [server, setServer] = useState<ServerId>(LOCAL);
   const [repos, setRepos] = useState<GithubRepo[] | null>(null);
   const [unavailable, setUnavailable] = useState<PrUnavailable | null>(null);

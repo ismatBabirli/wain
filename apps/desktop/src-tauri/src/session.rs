@@ -1112,6 +1112,23 @@ impl SessionManager {
         })
     }
 
+    /// Whether a `harness` child here is mid-turn, or waits on a card or a
+    /// queued prompt. A slot locked now, or a first send not in the map yet,
+    /// could be that harness, so either counts.
+    pub async fn harness_busy(&self, harness: Harness) -> bool {
+        if SENDS.load(SeqCst) > 0 {
+            return true;
+        }
+        let slots: Vec<Slot> = self.sessions.lock().await.values().cloned().collect();
+        slots.iter().any(|slot| {
+            let Ok(guard) = slot.try_lock() else { return true };
+            let Some(session) = guard.as_ref().filter(|s| s.harness == harness) else { return false };
+            session.status.try_lock().map_or(true, |t| t.turn_in_flight())
+                || !session.pending_permissions.try_lock().is_ok_and(|p| p.is_empty())
+                || !session.queued.try_lock().is_ok_and(|q| q.is_empty())
+        })
+    }
+
     /// Stops every child idle past [`IDLE_LIMIT`]. Each holds ~250MB doing
     /// nothing, and the next send resumes it as it does after a restart. A slot
     /// or tracker locked right now is busy by definition, so it is skipped.
@@ -1791,7 +1808,7 @@ impl SessionManager {
                 // drain it at the next boundary inside the run, so there is
                 // nothing for Wain's queue to do here and no boundary for it to
                 // race for — whether or not a tool happens to be running now.
-                if matches!(s.stdin, Transport::Pi(_) | Transport::Grok(_)) {
+                if s.stdin.steers() {
                     s.steer(prompt, attachment_paths, issues, from, origin, app).await?;
                     return Ok(SendOutcome {
                         issues: linked,
@@ -2401,7 +2418,8 @@ impl SessionManager {
     /// [`post_event`](Self::post_event) for a note made outside any turn, such
     /// as an Undo: marked as posted it would leave the next silent turn
     /// counted as an answered one.
-    pub async fn log_event(&self, session_id: &str, harness: Harness, payload: AgentEventPayload, app: &Sink) -> Result<()> {
+    /// Answers the event as logged, for a caller that keeps it.
+    pub async fn log_event(&self, session_id: &str, harness: Harness, payload: AgentEventPayload, app: &Sink) -> Result<AgentEvent> {
         let slot = self.slot(session_id).await;
         let guard = slot.lock().await;
         let (harness, seq) = match guard.as_ref() {
@@ -2411,7 +2429,8 @@ impl SessionManager {
         note_reaction(session_id, &payload);
         let event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
         app.emit("agent_event", &event)?;
-        append_session_event(session_id, event).await
+        append_session_event(session_id, event.clone()).await?;
+        Ok(event)
     }
 
     /// The agent process's pid, for finding what it started (a dev server is a
@@ -2462,6 +2481,7 @@ impl SessionManager {
     /// and a child left running behind a settled row was a dev server and a
     /// page nobody could see.
     pub async fn settle(&self, session_id: &str) -> Result<()> {
+        crate::secrets::forget(session_id).await;
         let running = self.take(session_id).await;
         // The tabs close whatever the kill answered: the session is already
         // out of the map, so nothing would come back to close them.
@@ -2668,9 +2688,19 @@ impl Transport {
     /// transport rather than a flag on the session.
     ///
     /// OpenCode is here for fx's reason: a second `session/prompt` is refused,
-    /// and it has no interject.
+    /// and 1 has no interject. 2's `_session/steering` is [`Self::steers`].
     pub fn one_prompt_per_turn(&self) -> bool {
         matches!(self, Transport::Fx(_) | Transport::OpenCode(_))
+    }
+
+    /// Whether a prompt sent mid-turn goes into the running turn rather than
+    /// Wain's queue: pi and grok always, OpenCode from 2.
+    pub fn steers(&self) -> bool {
+        match self {
+            Transport::Pi(_) | Transport::Grok(_) => true,
+            Transport::OpenCode(session) => session.steers,
+            _ => false,
+        }
     }
 
     /// Opens a turn with one prompt, for the transports that take it as a
@@ -3612,6 +3642,12 @@ impl Session {
                 let result = crate::harness::grok::permissions::question_answer(&answers);
                 session.client.respond(*rpc_id, result)?;
             }
+            // OpenCode 2's `elicitation/create`: answers go back on the form's
+            // own field keys, held on the entry when the card was raised.
+            (Transport::OpenCode(session), Reply::Rpc(rpc_id)) => {
+                let result = crate::harness::opencode::questions::answer(&pending.input, &answers);
+                session.client.respond(*rpc_id, result)?;
+            }
             _ => {
                 write_line(
                     self.stdin.lines()?,
@@ -4012,6 +4048,23 @@ async fn deliver_prompt(
         handover.sent();
         return Ok((given, true));
     }
+    // OpenCode 2 takes a prompt into the running turn through
+    // `_session/steering`. A turn that ended under the caller's check answers
+    // "promptRequired", and the prompt opens the next turn instead: written
+    // before the last turn's answer was read, it takes over the id that
+    // closes the turn, so the two read as one.
+    if let (Transport::OpenCode(session), crate::harness::pi::Delivery::Steer) = (transport, delivery) {
+        let injected = crate::harness::opencode::steer(session, &given, &prepared.images)
+            .await
+            .context(Undelivered)?;
+        if !injected {
+            crate::harness::opencode::start_turn(session, &given, &prepared.images)
+                .await
+                .context(Undelivered)?;
+        }
+        handover.sent();
+        return Ok((given, true));
+    }
     // fx and grok take a prompt as a request that blocks for the turn, so the
     // write is the send and the reader settles the answer.
     if let Some(sent) = transport.open_turn(&given, &prepared.images).await {
@@ -4241,6 +4294,9 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
     if let AgentEventPayload::ToolCallCompleted { ref mut result, .. } = agent_event.payload {
         crate::attachments::archive_result_images(ctx.session_id, &mut result.images).await;
     }
+    // Before the emit and the log alike: a value saved here that a command
+    // printed reaches neither.
+    crate::secrets::mask(&mut agent_event);
 
     // Read before the event is moved into the log below. These three are
     // the turn's boundaries in the sense that matters here: each is a point
@@ -5064,6 +5120,12 @@ pub async fn strand_queue_on_exit(
                     (message.text.clone(), Vec::new())
                 }
             };
+        // A report from another machine that never reached the agent: logged
+        // with its mark, it would read as delivered and be acked unread.
+        let mut from = message.from.clone();
+        if let Some(report) = from.as_mut().and_then(|f| f.report.take()) {
+            crate::remote_reports::unhand(&report);
+        }
         let bubble = AgentEvent::mint(
             session_id.to_string(),
             harness,
@@ -5076,7 +5138,7 @@ pub async fn strand_queue_on_exit(
                 images,
                 baseline: None,
                 queued: true,
-                from: message.from.clone(),
+                from,
                 cwd: None,
                 kickoff: false,
             },

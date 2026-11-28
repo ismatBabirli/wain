@@ -149,6 +149,7 @@ import BotAvatar from "@/components/BotAvatar";
 import Orb from "@/components/Orb";
 import PickTarget, { type PickOption } from "@/components/PickTarget";
 import { seededAvatar } from "@/lib/botAvatar";
+import { SecretPartiesContext, type SecretParties } from "@/hooks/useSecretParties";
 import { useFullscreen } from "@/hooks/useFullscreen";
 import { useGlass } from "@/hooks/useGlass";
 import { warmHighlighter } from "@/hooks/useHighlighter";
@@ -191,7 +192,7 @@ import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { onCloud, setCloudFailure, useCloud, useCloudFailure, usePlacing } from "@/lib/cloud";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
-import { cloudServer, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
+import { pickable, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
 import { notePrMerged, prMergedNoted } from "@/lib/signInNudge";
 import { canTagFrom } from "@/lib/sessionTag";
 import { useReachableSessions } from "@/hooks/useReachableSessions";
@@ -1864,8 +1865,8 @@ function App() {
     initial: (real: Project[], clones: Project[]) => string,
   ): PrMachines => {
     const name = repo.split("/").pop() ?? repo;
-    const real = projects.filter((p) => !cloudServer(serverOfPath(p.path)) && (p.remote === repo || also(p)));
-    const servers = [LOCAL, ...allServers.map((s) => s.id).filter((id) => id !== LOCAL && serverConnected(id) && !cloudServer(id))];
+    const real = projects.filter((p) => pickable(serverOfPath(p.path)) && (p.remote === repo || also(p)));
+    const servers = [LOCAL, ...allServers.map((s) => s.id).filter((id) => id !== LOCAL && serverConnected(id) && pickable(id))];
     const clones = servers
       .filter((server) => !real.some((p) => serverOfPath(p.path) === server))
       .map((server): Project => ({ path: qualify(`/~/wain/${name}`, server), name, space: null, remote: repo, lastSelected: "" }));
@@ -4035,6 +4036,20 @@ function App() {
     },
   };
 
+  // Who a secret card or line names: a bot's chat is the bot, a task itself,
+  // and a task on another machine has the server mark beside its name.
+  const secretParties: SecretParties = {
+    botOf: (sessionId) => {
+      const bot = botOf(bots, [...sessionIndexItems, ...otherIndexSide], sessionId);
+      return bot ? { id: bot.id, title: bot.name, avatar: bot.avatar ?? seededAvatar(bot.id) } : null;
+    },
+    open: (party, alone) => {
+      const bot = bots.find((b) => b.id === party.id);
+      if (bot) openBot(bot);
+      else paneChat.onOpenSession(party.id, alone);
+    },
+  };
+
   const paneChat: PaneChat = {
     onOpenSubagent: openSubagent,
     onOpenSession: (id, alone) =>
@@ -4170,6 +4185,7 @@ function App() {
 
   return (
     <TooltipProvider>
+    <SecretPartiesContext value={secretParties}>
     <MergeCardHostContext value={mergeCardHost}>
     <IssueStartContext value={issueStarter}>
     <DiffWorkerPool pair={codeThemePair}>
@@ -5322,6 +5338,7 @@ function App() {
     </DiffWorkerPool>
     </IssueStartContext>
     </MergeCardHostContext>
+    </SecretPartiesContext>
     </TooltipProvider>
   );
 }

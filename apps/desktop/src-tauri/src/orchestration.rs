@@ -611,6 +611,7 @@ fn session_named(request: &Request) -> Option<&str> {
         Request::Browser(r) => Some(&r.session_id),
         Request::MergeCard(r) => Some(&r.session_id),
         Request::IssueCard(r) => Some(&r.session_id),
+        Request::RequestSecret(r) => Some(&r.session_id),
         Request::SetNeed(r) => Some(&r.session_id),
         Request::React(r) => Some(&r.session_id),
         Request::SetModel(r) => Some(&r.session_id),
@@ -639,6 +640,9 @@ fn this_machine_only(request: &Request) -> bool {
             | Request::Login
             | Request::LinkStatus
             | Request::Logout
+            // A path is this machine's, and another may not learn its secrets.
+            | Request::SecretPath(_)
+            | Request::ListSecrets
     )
 }
 
@@ -1043,7 +1047,7 @@ pub(crate) mod elsewhere {
             Response::Created { session, .. } | Response::Session { session } | Response::Model { session, .. } => {
                 vec![session]
             }
-            Response::Listed { sessions } => sessions.iter_mut().collect(),
+            Response::Listed { sessions, .. } => sessions.iter_mut().collect(),
             _ => vec![],
         };
         for row in rows {
@@ -1193,19 +1197,22 @@ pub(crate) mod elsewhere {
     /// connected one's, every row naming where it runs.
     pub async fn list_everywhere(list: ListSessions) -> Result<Response> {
         let forward = prepare(Request::ListSessions(list.clone())).await?;
-        let Response::Listed { mut sessions } = list_sessions(list).await? else {
+        let Response::Listed { mut sessions, .. } = list_sessions(list).await? else {
             bail!("listing this machine's sessions answered something else");
         };
         let list: Vec<_> = machines::load().await.into_iter().filter(|m| !m.off).collect();
         let asks = list.iter().map(|m| tokio::time::timeout(machines::SWEEP, self::forward(&m.id, &forward)));
-        // ponytail: a machine that fails to answer is skipped unsaid; give
-        // `Listed` a warnings field if agents start missing rows.
-        for answer in futures_util::future::join_all(asks).await {
-            if let Ok(Ok(Response::Listed { sessions: theirs })) = answer {
-                sessions.extend(theirs);
+        let mut unanswered = Vec::new();
+        for (machine, answer) in list.iter().zip(futures_util::future::join_all(asks).await) {
+            match answer {
+                Ok(Ok(Response::Listed { sessions: theirs, .. })) => sessions.extend(theirs),
+                Ok(Ok(Response::Error { message })) => unanswered.push(format!("{}: {message}", machine.name)),
+                Ok(Ok(_)) => unanswered.push(format!("{}: answered something else", machine.name)),
+                Ok(Err(e)) => unanswered.push(format!("{}: {e:#}", machine.name)),
+                Err(_) => unanswered.push(format!("{}: did not answer in time", machine.name)),
             }
         }
-        Ok(Response::Listed { sessions })
+        Ok(Response::Listed { sessions, unanswered })
     }
 }
 
@@ -1262,6 +1269,9 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::AddImage(image) => add_video(image, true).await,
         Request::MergeCard(card) => post_merge_card(card, app).await,
         Request::IssueCard(card) => crate::issues::card::post(card, app).await,
+        Request::RequestSecret(ask) => crate::secrets::request(ask, app).await,
+        Request::SecretPath(secret) => crate::secrets::path_of(&secret.name).await,
+        Request::ListSecrets => crate::secrets::list().await,
         Request::React(react) => {
             let chat = store::get_session_index_item(&react.session_id)
                 .await?
@@ -2742,7 +2752,7 @@ async fn list_sessions(list: ListSessions) -> Result<Response> {
         .map(summarize)
         .collect();
 
-    Ok(Response::Listed { sessions })
+    Ok(Response::Listed { sessions, unanswered: Vec::new() })
 }
 
 /// Refuses a create from a caller already [`MAX_DEPTH`] deep.

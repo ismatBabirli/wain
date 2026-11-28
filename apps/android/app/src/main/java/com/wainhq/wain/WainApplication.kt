@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.wainhq.wain.push.Presence
 import com.wainhq.wain.push.Push
 import com.wainhq.wain.store.OpenIntoBot
 import com.wainhq.wain.store.Store
@@ -20,6 +21,7 @@ class WainApplication : Application() {
         super.onCreate()
         store = Store(this)
         Push.start(this, store)
+        Presence.start(store)
         Dictations.start(this)
         OpenIntoBot.start(this)
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {

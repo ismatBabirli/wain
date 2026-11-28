@@ -1,4 +1,4 @@
-import { cloudServer, serverConnected } from "@/lib/servers";
+import { pickable, serverConnected } from "@/lib/servers";
 import { serverOfPath, type ServerId } from "@/lib/transport";
 import type { Project } from "@/types/events";
 
@@ -42,9 +42,8 @@ export function leadPath(projects: Project[], path: string): string {
   return checkoutsOf(projects, path)[0]?.path ?? path;
 }
 
-/// Where a new task may be sent by hand: up, and not a Wain Cloud machine,
-/// since each of those is one task's own.
-const offered = (server: ServerId): boolean => serverConnected(server) && !cloudServer(server);
+/// Where a new task may be sent by hand: up, and [`pickable`].
+const offered = (server: ServerId): boolean => serverConnected(server) && pickable(server);
 
 /// The checkout a new task lands on: the newest pick still reachable, since one
 /// on a dropped server could not send. With none reachable, the newest anyway,
@@ -56,7 +55,7 @@ export function lastUsedCheckout(
   const newest = (list: Project[]) =>
     list.reduce((best, p) => (p.lastSelected > best.lastSelected ? p : best));
   const reachable = checkouts.filter((p) => connected(serverOfPath(p.path)));
-  const ordinary = checkouts.filter((p) => !cloudServer(serverOfPath(p.path)));
+  const ordinary = checkouts.filter((p) => pickable(serverOfPath(p.path)));
   return newest(reachable.length ? reachable : ordinary.length ? ordinary : checkouts);
 }
 

@@ -390,7 +390,55 @@ repo?: string, } | { "type": "issue_card", title?: string,
 /**
  * `owner/name`.
  */
-repo: string, issues: Array<IssueCardRow>, } | { "type": "issue_approved", cardId: string, number: number, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "reaction", 
+repo: string, issues: Array<IssueCardRow>, } | { "type": "issue_approved", cardId: string, number: number, } | { "type": "secret_requested", requestId: string, name: string, label?: string, reason: string, url?: string, 
+/**
+ * A secret by this name is already saved on the machine, so the
+ * card offers it in one click beside pasting a new one.
+ */
+saved?: boolean, 
+/**
+ * Every secret saved on the machine that answers, so the card can
+ * offer another than the one named.
+ */
+savedNames?: Array<string>, 
+/**
+ * The saved one the card offers first: `name` itself, the one picked
+ * for it before, or the nearest by its words (GITHUB_TOKEN for
+ * GH_TOKEN). Absent where none comes close.
+ */
+closest?: string, 
+/**
+ * The task's own record of asking its bot, whose chat on another
+ * machine draws the card and whose machine keeps the secrets. Draws
+ * a line here, never a card.
+ */
+bot?: boolean, 
+/**
+ * Set on the bot's side: the card answers this task on another
+ * machine, which gets the value as a one-time file there.
+ */
+task?: SecretTask, } | { "type": "secret_answered", requestId: string, name: string, outcome: SecretOutcome, 
+/**
+ * Kept on this machine under `name` rather than deleted after a day.
+ */
+kept?: boolean, 
+/**
+ * Later requests for `name` skip the card and get the saved file.
+ */
+always?: boolean, 
+/**
+ * No card was shown: a secret agents may use without asking answered
+ * on its own.
+ */
+auto?: boolean, 
+/**
+ * The task on another machine it went to.
+ */
+task?: SecretTask, 
+/**
+ * The saved secret handed over, where it is saved under another name.
+ */
+from?: string, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "reaction", 
 /**
  * The event reacted to, always in this same session: a `user_message`,
  * or with `by_user` an `assistant_text`.
@@ -646,7 +694,14 @@ welcome?: string | null,
  * and never saved: the welcome in today's words, then the question for
  * the user's name while no bot knows it. Empty with no welcome.
  */
-greeting?: Array<string>, };
+greeting?: Array<string>,
+/**
+ * Where the reader dragged it in their bot list. The list spans servers,
+ * so every client sorts all its servers' bots by this; kept on the bot's
+ * own server so a phone reads the order the desktop wrote (#63). `None`
+ * sorts after every placed bot, in the order it was listed.
+ */
+order?: number | null, };
 
 /**
  * A Blobatar face: which silhouette and which hue. Strings and degrees rather
@@ -1450,7 +1505,13 @@ ask?: boolean,
 /**
  * The answer to an `--ask`, passed back by Wain. Needs no answer itself.
  */
-reply?: boolean, };
+reply?: boolean, 
+/**
+ * The id of the report from a task on another machine that this message
+ * delivers (#53). Logged, so the bot's server finds it here before it acks
+ * the report, which is what makes delivery exactly once.
+ */
+report?: string, };
 
 export type Model = { 
 /**
@@ -2054,6 +2115,29 @@ repo: string,
 ownerIsOrg: boolean, mark: PrMark, };
 
 /**
+ * How a secret card closed. `Other` reads an outcome a later build adds, so
+ * the line still parses and the card still closes.
+ */
+export type SecretOutcome = "saved" | "declined" | "replaced" | "used" | "other";
+
+/**
+ * The task on another machine a bot's secret card answers.
+ */
+export type SecretTask = { sessionId: string, title: string, 
+/**
+ * The machine's name, for the card.
+ */
+machine: string, 
+/**
+ * Its id in `servers.json`, which the answer is sent through.
+ */
+machineId: string, 
+/**
+ * The task's own request there.
+ */
+requestId: string, };
+
+/**
  * What a send did. The two fields are mutually exclusive in practice — a
  * session being created cannot already be running a turn — but they answer
  * different questions and the frontend acts on each separately.
@@ -2138,7 +2222,12 @@ boat: BoatStatus | null,
  * A Wain Cloud machine (#857): drawn as no row of its own, and read as
  * "Cloud" wherever a machine is named.
  */
-cloud: boolean, };
+cloud: boolean, 
+/**
+ * The server this machine is reached through (#53), which lists it: no
+ * row in Settings, since it is that server's to add and remove.
+ */
+via: string | null, };
 
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 

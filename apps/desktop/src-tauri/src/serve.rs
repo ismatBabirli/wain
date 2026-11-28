@@ -172,8 +172,24 @@ pub async fn run(port: u16) -> Result<()> {
     if let Ok(exe) = std::env::current_exe() {
         let _ = STARTED_FROM.set((exe.clone(), stamp_of(&exe)));
     }
+    // Taken off the environment so no agent inherits it.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(wain_proto::SELF_RESTART_ENV).is_some() {
+        std::env::remove_var(wain_proto::SELF_RESTART_ENV);
+        RESTARTS_ITSELF.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let sink = Sink::new(|event, payload| HUB.publish(event, &payload));
     let home = start_core(sink.clone()).await?;
+    // `wain server stop` with no systemd signals this pid alone, and no cgroup
+    // takes the agents down beside it, so the server ends its own tree.
+    #[cfg(target_os = "linux")]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            term.recv().await;
+            shut_down(0).await;
+        }
+    });
     // A login shell, which a heavy profile makes slow, so not before the bind.
     // The heartbeat is the only reader.
     let beat_home = home.clone();
@@ -502,6 +518,10 @@ async fn shut_down(code: i32) -> ! {
     if code == RESTART_CODE {
         respawn();
     }
+    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+    if code == RESTART_CODE && RESTARTS_ITSELF.load(std::sync::atomic::Ordering::Relaxed) {
+        respawn();
+    }
     // `_exit`, not `process::exit`: once a phone's dictation has loaded a
     // model, ggml-metal's atexit handler aborts (lib.rs's `RunEvent::Exit`
     // says how), which would end every stop and restart as 134, not `code`.
@@ -510,31 +530,49 @@ async fn shut_down(code: i32) -> ! {
 
 /// Named to the server [`respawn`] starts: the pid it waits out before taking
 /// `serve.lock`, which the old one holds until it is gone.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const RESTART_AFTER: &str = "WAIN_RESTART_AFTER";
 
-/// Windows has no systemd to bring back a server that exits [`RESTART_CODE`],
-/// so it starts its own successor, with the arguments it was given — a login
-/// `Run` command's `--log` and `--env` among them — and no window. Started
-/// after the tree is killed, or it would be killed with it.
-#[cfg(all(windows, not(feature = "desktop")))]
+/// A server [`wain_proto::SELF_RESTART_ENV`] marked: Linux with no systemd.
+#[cfg(target_os = "linux")]
+static RESTARTS_ITSELF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where nothing brings back a server that exits [`RESTART_CODE`] — Windows,
+/// and Linux with no systemd — it starts its own successor, with the arguments
+/// it was given (a login `Run` command's `--log` and `--env` among them), its
+/// output where this one's went, and no window. Started after the tree is
+/// killed, or it would be killed with it.
+#[cfg(all(any(windows, target_os = "linux"), not(feature = "desktop")))]
 fn respawn() {
-    use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
     let Ok(exe) = std::env::current_exe() else { return };
-    let started = std::process::Command::new(exe)
+    // The path taken at start: once an update renamed a new binary over it,
+    // Linux's `current_exe` names the deleted old one.
+    #[cfg(target_os = "linux")]
+    let Some(exe) = STARTED_FROM.get().map(|(exe, _)| exe.clone()) else { return };
+    let mut command = std::process::Command::new(exe);
+    command
         .args(std::env::args_os().skip(1))
         .env(RESTART_AFTER, std::process::id().to_string())
-        .stdin(std::process::Stdio::null())
-        .creation_flags(crate::platform::CREATE_NO_WINDOW | 0x0000_0200) // CREATE_NEW_PROCESS_GROUP
-        .spawn();
-    if let Err(e) = started {
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::platform::CREATE_NO_WINDOW | 0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        command.env(wain_proto::SELF_RESTART_ENV, "1").process_group(0);
+    }
+    if let Err(e) = command.spawn() {
         eprintln!("[serve] could not start the next server: {e}");
     }
 }
 
 /// Waits for the server this one replaces to exit, up to 30s, then forgets
 /// its pid so no agent inherits the variable.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 async fn wait_for_predecessor() {
     let Some(pid) = std::env::var(RESTART_AFTER).ok().and_then(|p| p.parse::<u32>().ok()) else { return };
     std::env::remove_var(RESTART_AFTER);
@@ -578,7 +616,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     // each other's socket and rewrite one index whole, each over the other.
     // A socket that answers is a Wain already living here.
     let home = store::get_home_app_dir().await?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     wait_for_predecessor().await;
     // Held for the life of the process. The socket check below alone lets
     // two servers starting at once both pass it, since neither has bound yet.
@@ -626,11 +664,13 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::usage::load().await;
 
     crate::remote_asks::forget_unanswered().await;
+    crate::secrets::start().await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
+    tokio::spawn(crate::harness::opencode::service::run());
     // Agents this server spawns reach it through `wain`, so it serves the
     // socket the desktop app does — under `WAIN_HOME` where that is set.
     tokio::spawn(async move {
@@ -825,7 +865,7 @@ fn same_token(given: &str, token: &str) -> bool {
 /// directly and reaching it through a Mac that shares it (#1404) holds the
 /// token itself, so hashing that matches the two. One-way, so the welcome
 /// that carries it through a relay gives the token to no one.
-fn server_id(token: &str) -> String {
+pub fn server_id(token: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(format!("wain-server\0{token}"))[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1081,13 +1121,21 @@ impl Live {
         // Kept by `usage`, not noted here: it outlives the process, so it is
         // loaded from disk, which `note` never sees.
         let usage = crate::usage::readings();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage })
+        // Logged cards, so apart from `asks`, which a client merges into the
+        // transcript: these are already there, and only mark who is waiting.
+        let secrets = crate::secrets::open_cards();
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets })
     }
 
     fn flags(&self) -> LiveFlags {
         let ids = |m: &HashMap<String, Value>| m.keys().cloned().collect();
         LiveFlags {
-            asking: self.asks.iter().filter_map(|a| a["sessionId"].as_str().map(String::from)).collect(),
+            asking: self
+                .asks
+                .iter()
+                .filter_map(|a| a["sessionId"].as_str().map(String::from))
+                .chain(crate::secrets::asking())
+                .collect(),
             tasks: ids(&self.tasks),
             serving: ids(&self.serving),
         }
@@ -1807,6 +1855,12 @@ async fn connection(
                 continue;
             }
         };
+        // In the loop rather than spawned, so two in a row land in the order
+        // sent: a reader looking away must never be overtaken by the look.
+        if call.cmd == "set_viewing" {
+            let _ = replies.send(reply(&call.id, set_viewing(connection, call.args)));
+            continue;
+        }
         // Concurrently, as Tauri runs async commands: a send that spawns a
         // child must not hold a permission reply behind it.
         let (sink, replies) = (sink.clone(), replies.clone());
@@ -1819,6 +1873,7 @@ async fn connection(
             let args = tag_dictation(&call.cmd, call.args, island);
             let answer = match call.cmd.as_str() {
                 "island_links" => island_links(island).await.into_reply(),
+                "viewed_elsewhere" => viewed_elsewhere(connection, args).await,
                 _ => dispatch(&call.cmd, args, sink).await,
             };
             if island && answer.is_ok() {
@@ -1840,6 +1895,7 @@ async fn connection(
         task.abort();
     }
 
+    crate::push::connection_closed(connection);
     let left = host_list().leave(connection);
     if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.
@@ -2015,6 +2071,25 @@ macro_rules! table {
     };
 }
 
+/// `set_viewing {sessions}`: the chats this client's reader is looking at,
+/// which hold back alerts for them on every other client (#60). Decided off
+/// the connection, since the word is this client's own. Any client may say
+/// it; a relayed one reaches this machine on a connection of its own.
+fn set_viewing(connection: u64, args: Value) -> Answer {
+    table! { "set_viewing", args;
+        set_viewing(sessions: Vec<String>) => ok(crate::push::set_viewing(connection, sessions));
+    }
+}
+
+/// `viewed_elsewhere {sessionId}`: whether a reader on some other client is
+/// looking at that chat now, so this one holds its own banner and sound.
+/// Decided off the connection, so the asker's own `set_viewing` never counts.
+async fn viewed_elsewhere(connection: u64, args: Value) -> Answer {
+    table! { "viewed_elsewhere", args;
+        viewed_elsewhere(session_id: String) => ok(crate::push::viewed_elsewhere(&session_id, connection).await);
+    }
+}
+
 /// What the Mac's server answers beyond the core: the restart an update asks
 /// for, and dictation.
 #[cfg(feature = "desktop")]
@@ -2115,6 +2190,15 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         push_unregister(handle: String) => crate::push::push_unregister(handle).await;
         react_to_message(session_id: String, message_id: String, emoji: String) =>
             crate::bots::react::react_to_message(session_id, message_id, emoji, sink).await;
+        // The value rides this call alone and goes straight to a file.
+        answer_secret_request(
+            session_id: String, request_id: String, value: Option<String>, keep: bool,
+            use_saved: Option<bool>, always: Option<bool>, from: Option<String>,
+        ) => crate::secrets::answer_secret_request(session_id, request_id, value, keep, use_saved, always, from, sink).await;
+        set_secret_always(name: String, on: bool) => crate::secrets::set_secret_always(name, on, sink).await;
+        list_secrets() => crate::secrets::list_secrets().await;
+        save_secret(name: String, value: String) => crate::secrets::save_secret(name, value, sink).await;
+        delete_secret(name: String) => crate::secrets::delete_secret(name, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
             crate::issues::card::approve_issue(session_id, card_id, number, sink).await;
         send_issue_to_bot(bot_id: String, issue: crate::issues::IssueRef, note: Option<String>) =>
@@ -2156,8 +2240,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::orchestration::Forward { line, origin, caller, sender, ask }, sink,
         ).await);
         // A bot's server collecting what its tasks here said (#958).
-        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>) =>
-            crate::remote_reports::take(children, ack, forget.unwrap_or_default()).await;
+        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>, secrets: Option<bool>) =>
+            crate::remote_reports::take(children, ack, forget.unwrap_or_default(), secrets.unwrap_or(false)).await;
+        // A bot's server answering its task's ask for a secret: the value
+        // rides this call alone and goes straight to a one-time file.
+        secret_deliver(session_id: String, request_id: String, value: Option<String>) =>
+            crate::secrets::deliver(session_id, request_id, value, sink).await;
         // An asking server collecting its questions' answers here (#1463).
         bot_answers(asks: Vec<String>, ack: Vec<String>, undelivered: Vec<String>) =>
             crate::remote_asks::take(asks, ack, undelivered, &sink).await;
@@ -2262,6 +2350,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::bots::start_bot(id, harness, model, effort, permission_mode, fast, sink).await;
         delete_bot(id: String) => crate::bots::delete_bot(id, sink).await;
         edit_bot(id: String, name: String, avatar: crate::bots::BotAvatar) => crate::bots::edit_bot(id, name, avatar, sink).await;
+        set_bot_order(places: std::collections::HashMap<String, i64>) => crate::bots::set_bot_order(places, sink).await;
         bot_learned_diff(session_id: String, commit: String, path: String) => crate::bots::bot_learned_diff(session_id, commit, path).await;
         bot_undo_learned(session_id: String, commit: String, path: String) => crate::bots::bot_undo_learned(session_id, commit, path, sink).await;
         list_routines(bot_id: String) => crate::routines::list_routines(bot_id).await;
