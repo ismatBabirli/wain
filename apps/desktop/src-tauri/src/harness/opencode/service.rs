@@ -249,7 +249,9 @@ fn judge(pid: u32, table: &[(u32, u32, String)]) -> Result<(), String> {
         .iter()
         .find(|(pid, _, _)| roles.get(pid) == Some(&Some(Role::Client)) && !under_a_server(*pid))
     {
-        Some((client, _, args)) => Err(format!("an OpenCode client is open (pid {client}: {args})")),
+        // The pid alone: a client's command line can carry a prompt
+        // (`opencode run …`) or a project path, and this lands in the log.
+        Some((client, _, _)) => Err(format!("an OpenCode client is open (pid {client})")),
         None => Ok(()),
     }
 }
@@ -301,7 +303,8 @@ mod tests {
     #[test]
     fn a_run_holds_the_service_until_it_exits() {
         let table = [row(50, 1, "opencode serve --service"), row(81, 7, "opencode run write a poem")];
-        assert!(judge(50, &table).is_err());
+        let why = judge(50, &table).unwrap_err();
+        assert!(!why.contains("poem"), "the reader's prompt is never logged: {why}");
     }
 
     #[test]

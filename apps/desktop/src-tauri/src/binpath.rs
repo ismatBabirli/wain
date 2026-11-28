@@ -296,8 +296,8 @@ pub async fn opencode_v2() -> bool {
 /// `PATH`. Run, it shares 2's data dir with 2's background server: `opencode
 /// models` failed on "database is locked", and the two copies of each OAuth
 /// login refreshed over each other until the provider refused both. So every
-/// copy found is asked its version, once, and the newest wins; a tie keeps the
-/// search order.
+/// copy found — on `PATH`, in the known dirs, under each version manager — is
+/// asked its version, once, and the newest wins; a tie keeps the search order.
 async fn resolve_opencode() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut found: Vec<PathBuf> = Vec::new();
@@ -305,6 +305,7 @@ async fn resolve_opencode() -> PathBuf {
         .chain(known_dirs())
         .flat_map(|dir| spellings(dir.join("opencode")))
         .filter(|candidate| is_executable(candidate))
+        .chain(versioned_hits("opencode"))
     {
         let real = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
         if !found.iter().any(|seen| std::fs::canonicalize(seen).unwrap_or_else(|_| seen.clone()) == real) {
@@ -339,7 +340,14 @@ async fn newest(found: Vec<PathBuf>) -> Option<(PathBuf, (u64, u64, u64))> {
 async fn opencode_version(bin: &Path) -> Option<(u64, u64, u64)> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        command(bin).arg("--version").stdin(Stdio::null()).kill_on_drop(true).output(),
+        // The agent's `PATH`, as every other spawn: an npm install is a `node`
+        // script, and launchd's `PATH` has no `node`, so it read as 0.0.0.
+        command(bin)
+            .arg("--version")
+            .env("PATH", crate::harness::agent_path(bin))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     .ok()?
@@ -733,47 +741,49 @@ fn with_dirs(inherited: &std::ffi::OsStr, extra: Vec<PathBuf>) -> String {
 /// common bundle launch never pays for a shell spawn. Not exhaustive by design
 /// — [`login_shell_which`] is the general answer, this is the fast path.
 fn search_known_dirs(bin: &str) -> Option<PathBuf> {
-    let home = std::env::home_dir()?;
-    let candidates = known_dirs();
-
-    if let Some(found) = candidates
+    known_dirs()
         .iter()
         .flat_map(|dir| spellings(dir.join(bin)))
         .find(|candidate| is_executable(candidate))
-    {
-        return Some(found);
-    }
+        .or_else(|| versioned_hits(bin).next())
+}
 
+/// `bin` under each version manager, the newest version's copy of each.
+/// Lazy, so a caller after the first hit globs no further than it.
+fn versioned_hits(bin: &str) -> impl Iterator<Item = PathBuf> + '_ {
     // Version managers keep one directory per installed version, so the path
     // depends on which is current — glob the versions rather than guess one.
     // Each row: the root, how many directory levels sit between it and a
     // version, and where the binary lives relative to that version.
-    let versioned: [(PathBuf, usize, &[&str]); 7] = [
-        (home.join(".nvm/versions/node"), 1, &["bin"]),
-        (home.join(".nodenv/versions"), 1, &["bin"]),
-        (
-            home.join("Library/Application Support/fnm/node-versions"),
-            1,
-            &["installation/bin"],
-        ),
-        (home.join(".local/share/fnm/node-versions"), 1, &["installation/bin"]),
-        // installs/<tool>/<version>/bin — `<tool>` is `nodejs` for an `npm -g`
-        // under an asdf node, or the plugin's own name.
-        (home.join(".asdf/installs"), 2, &["bin"]),
-        // tools/<tool>/<version>/bin; an `npm -g` under a proto node lands in
-        // tools/node/globals/bin, which the same walk reaches.
-        (home.join(".proto/tools"), 2, &["bin"]),
-        // Same shape, but mise unpacks a release as it ships, so the binary
-        // sits wherever the archive put it: `bin`, the version root, or one
-        // level in under the tool's name (`installs/pi/latest/pi/pi`). Globbed
-        // across every tool rather than `installs/<bin>`, since a CLI lands
-        // under `node` (npm -g), its registry name (`claude`, `claude-code`,
-        // `codex`) or `npm-<package>` depending on how it was asked for.
-        (home.join(".local/share/mise/installs"), 2, &["bin", "", bin]),
-    ];
+    let versioned: Vec<(PathBuf, usize, Vec<&str>)> = match std::env::home_dir() {
+        None => Vec::new(),
+        Some(home) => vec![
+            (home.join(".nvm/versions/node"), 1, vec!["bin"]),
+            (home.join(".nodenv/versions"), 1, vec!["bin"]),
+            (
+                home.join("Library/Application Support/fnm/node-versions"),
+                1,
+                vec!["installation/bin"],
+            ),
+            (home.join(".local/share/fnm/node-versions"), 1, vec!["installation/bin"]),
+            // installs/<tool>/<version>/bin — `<tool>` is `nodejs` for an `npm -g`
+            // under an asdf node, or the plugin's own name.
+            (home.join(".asdf/installs"), 2, vec!["bin"]),
+            // tools/<tool>/<version>/bin; an `npm -g` under a proto node lands in
+            // tools/node/globals/bin, which the same walk reaches.
+            (home.join(".proto/tools"), 2, vec!["bin"]),
+            // Same shape, but mise unpacks a release as it ships, so the binary
+            // sits wherever the archive put it: `bin`, the version root, or one
+            // level in under the tool's name (`installs/pi/latest/pi/pi`). Globbed
+            // across every tool rather than `installs/<bin>`, since a CLI lands
+            // under `node` (npm -g), its registry name (`claude`, `claude-code`,
+            // `codex`) or `npm-<package>` depending on how it was asked for.
+            (home.join(".local/share/mise/installs"), 2, vec!["bin", "", bin]),
+        ],
+    };
     versioned
-        .iter()
-        .find_map(|(root, depth, layouts)| find_versioned(root, *depth, layouts, bin))
+        .into_iter()
+        .filter_map(move |(root, depth, layouts)| find_versioned(&root, depth, &layouts, bin))
 }
 
 /// Looks for `bin` under every directory `depth` levels below `root`, trying
