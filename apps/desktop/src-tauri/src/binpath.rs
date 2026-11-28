@@ -273,10 +273,114 @@ pub async fn grok() -> PathBuf {
 
 static OPENCODE_PATH: Slot = Slot::new();
 
+/// The major version of the `opencode` [`opencode`] chose, `0` where unread.
+static OPENCODE_MAJOR: AtomicU64 = AtomicU64::new(0);
+
 /// Where `opencode` is, or the bare name as a last resort — [`claude`]'s shape.
-/// Its installer puts it in `~/.opencode/bin`, one of the known dirs.
+/// Its installers put it in `~/.opencode/bin`, one of the known dirs.
 pub async fn opencode() -> PathBuf {
-    cached(&OPENCODE_PATH, or_bare("opencode")).await
+    cached(&OPENCODE_PATH, resolve_opencode()).await
+}
+
+/// Whether the `opencode` Wain runs is OpenCode 2, whose CLI, credential store
+/// and config reading differ from 1's.
+pub async fn opencode_v2() -> bool {
+    opencode().await;
+    OPENCODE_MAJOR.load(Ordering::Acquire) >= 2
+}
+
+/// The newest `opencode` here, not the first.
+///
+/// OpenCode 2 installs beside 1 rather than over it — brew's `opencode-v2`
+/// next to curl's `~/.opencode/bin` — and the old one usually comes first on
+/// `PATH`. Run, it shares 2's data dir with 2's background server: `opencode
+/// models` failed on "database is locked", and the two copies of each OAuth
+/// login refreshed over each other until the provider refused both. So every
+/// copy found is asked its version, once, and the newest wins; a tie keeps the
+/// search order.
+async fn resolve_opencode() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for candidate in std::env::split_paths(&path)
+        .chain(known_dirs())
+        .flat_map(|dir| spellings(dir.join("opencode")))
+        .filter(|candidate| is_executable(candidate))
+    {
+        let real = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if !found.iter().any(|seen| std::fs::canonicalize(seen).unwrap_or_else(|_| seen.clone()) == real) {
+            found.push(candidate);
+        }
+    }
+    if found.is_empty() {
+        found.extend(login_shell_which("opencode").await);
+    }
+
+    let Some((bin, version)) = newest(found).await else {
+        OPENCODE_MAJOR.store(0, Ordering::Release);
+        return PathBuf::from("opencode");
+    };
+    OPENCODE_MAJOR.store(version.0, Ordering::Release);
+    bin
+}
+
+/// The copy whose `--version` reads highest, the first of a tie. A copy that
+/// cannot say reads as 0.0.0, so it wins only where nothing else answers.
+async fn newest(found: Vec<PathBuf>) -> Option<(PathBuf, (u64, u64, u64))> {
+    let mut best: Option<(PathBuf, (u64, u64, u64))> = None;
+    for candidate in found {
+        let version = opencode_version(&candidate).await.unwrap_or_default();
+        if best.as_ref().is_none_or(|(_, held)| version > *held) {
+            best = Some((candidate, version));
+        }
+    }
+    best
+}
+
+async fn opencode_version(bin: &Path) -> Option<(u64, u64, u64)> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        command(bin).arg("--version").stdin(Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    crate::agent_updates::parse(&crate::agent_updates::version_in(&text)?)
+}
+
+#[cfg(all(test, unix))]
+mod opencode_resolution_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A fake `opencode` in a folder of its own that prints `says` for
+    /// `--version`.
+    fn fake(root: &Path, dir: &str, says: &str) -> PathBuf {
+        let bin = root.join(dir).join("opencode");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// OpenCode 1 first on `PATH` and 2 after it: 2 is run. A tie keeps the
+    /// one found first, and a copy that cannot say its version loses to one
+    /// that can.
+    #[tokio::test]
+    async fn the_newest_opencode_wins_over_the_first() {
+        let root = std::env::temp_dir().join(format!("wain-opencode-{}", uuid::Uuid::new_v4().simple()));
+        let one = fake(&root, "npm", "1.18.25");
+        let two = fake(&root, "brew", "2.4.2");
+        let also_two = fake(&root, "curl", "opencode 2.4.2");
+        let mute = fake(&root, "broken", "no version here");
+
+        let picked = newest(vec![mute.clone(), one.clone(), two.clone(), also_two]).await;
+        assert_eq!(picked, Some((two, (2, 4, 2))));
+        assert_eq!(newest(vec![mute.clone(), one.clone()]).await, Some((one, (1, 18, 25))));
+        assert_eq!(newest(vec![mute.clone()]).await, Some((mute, (0, 0, 0))));
+        assert_eq!(newest(Vec::new()).await, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]
