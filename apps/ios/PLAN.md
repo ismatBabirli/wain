@@ -67,6 +67,15 @@ phone reads and drives it over the same WebSocket the desktop uses
 - **Permission and question cards**, answered in place. A hidden task's card,
   a bot's above all, draws at the foot of the chat that started it under the
   task's title, on whichever machine the task runs, and lights the bot's face.
+- **Secret cards** (#90), the desktop's `SecretRequest` ([secrets.md](../desktop/docs/secrets.md),
+  `SecretCard.swift`): paste and Share, Save to Vault, Use saved with its
+  picker sheet, Decline. Held in `Store.secretAsks`, apart from `asks`, since
+  they are logged and close only on their own `secret_answered`, and the
+  Island, which shares the store, has no card for them. A closed card's line
+  leads the turn its answer opens, and Wain's own prompt carrying the path
+  draws no bubble, queued or not. Settings › Vault lists, adds, replaces and
+  deletes saved ones per machine. `SecretCardTests` runs against real agents
+  started by `scripts/secret_seed.py`.
 - **Reactions in a bot's chat** (#1416), never a task's: a long press on the
   bot's message opens the seven emoji and nothing else, so its words cannot be
   copied there while the chat is open (`react_to_message`). The pick is a badge
@@ -327,7 +336,13 @@ turn runs, gyro for a subagent, spiral for background tasks.
 
 Opens on the newest turns (`turns: 8`), pages older ones in on scroll to top.
 A reconnect re-reads the open session's tail and appends what it does not hold,
-matched on event id, never `seq`.
+matched on event id, never `seq`. **A socket reading connected is not trusted**
+(#68): one the server dropped while the phone slept stays open here and
+silent, failing no ping, so coming back to the front pings it and reconnects
+where no pong comes in 5s, and the 25s ping reconnects past 15s with neither a
+pong nor a frame. `StaleSocketTests` runs it behind `scripts/freeze_proxy.py`.
+A chat's first read since launch draws "Checking new messages…" at its foot;
+later opens read quietly (`serverRead`).
 
 The view holds the end only while the reader is within 40pt of it, the
 desktop's pin: a scroll up leaves them where they are, coming back or sending

@@ -19,6 +19,7 @@ import com.wainhq.wain.model.headline
 import com.wainhq.wain.model.used
 import com.wainhq.wain.wire.Routine
 import com.wainhq.wain.wire.RoutineSchedule
+import com.wainhq.wain.wire.decodeList
 import com.wainhq.wain.wire.UsageReading
 import com.wainhq.wain.wire.UsageWindow
 import com.wainhq.wain.wire.parseDate
@@ -98,6 +99,19 @@ class TabsTest {
         assertEquals("Due now", nextRunLabel(r("x", next = "2026-11-13T11:59:00Z"), now, t, d))
         assertEquals("Next in 34m", nextRunLabel(r("x", next = "2026-11-13T12:34:00Z"), now, t, d))
         assertTrue(nextRunLabel(r("x", next = "2026-11-20T12:34:00Z"), now, t, d).endsWith("on D"))
+    }
+
+    /** `list_routines` as the server writes it: the instructions the details edit, and a bad entry costing itself alone. */
+    @Test fun routinesReadTheirInstructions() {
+        val list = decodeList<Routine>(wireJson.parseToJsonElement(
+            """[{"id":"r1","botId":"b","name":"PR watch","prompt":"Check #970's CI.\nSay when it is green.","schedule":{"everyMinutes":30,"days":[]},
+                "check":"gh pr checks 970","paused":false,"created":"x","nextRun":"2026-11-13T12:30:00Z","lastResult":{"outcome":"silent","at":"y"}},
+               {"name":"no id"},
+               {"id":"r2","schedule":{"at":"09:00"}}]""",
+        ))
+        assertEquals(listOf("r1", "r2"), list.map { it.id })
+        assertEquals("Check #970's CI.\nSay when it is green.", list[0].prompt)
+        assertEquals("", list[1].prompt)
     }
 
     @Test fun routinesSoonestFirstPausedLast() {

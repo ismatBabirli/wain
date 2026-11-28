@@ -24,12 +24,15 @@ enum BotItem: Identifiable {
     case learned(id: String, lesson: Lesson, commit: String, undone: Bool, ts: String?)
     /// A routine's report-back: its name and when it reported, over the bot's reply to it.
     case routine(id: String, name: String, ts: String?)
+    /// A closed secret card: "Saved GH_TOKEN for 24 hours", "Sent GH_TOKEN to <task>".
+    case secret(AgentEvent)
 
     var id: String {
         switch self {
         case .user(let id, _, _, _, _), .assistant(let id, _, _, _, _), .notice(let id, _, _), .card(let id, _, _),
              .issues(let id, _, _, _, _), .task(let id, _, _, _), .sent(let id, _, _), .botMessage(let id, _, _, _, _), .botSent(let id, _, _, _),
              .learned(let id, _, _, _, _), .routine(let id, _, _): id
+        case .secret(let e): e.id
         }
     }
 
@@ -38,6 +41,7 @@ enum BotItem: Identifiable {
         case .user(_, _, _, _, let ts), .assistant(_, _, _, _, let ts), .notice(_, _, let ts), .card(_, _, let ts),
              .issues(_, _, _, _, let ts), .task(_, _, _, let ts), .sent(_, _, let ts), .botMessage(_, _, _, _, let ts), .botSent(_, _, _, let ts),
              .learned(_, _, _, _, let ts), .routine(_, _, let ts): ts
+        case .secret(let e): e.ts
         }
     }
 }
@@ -112,6 +116,8 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             items.append(.card(id: e.id, card, ts: e.ts))
         case .issueCard(let card):
             items.append(.issues(id: e.id, card, sessionId: e.sessionId, started: started[e.id] ?? [], ts: e.ts))
+        case .secretAnswered(let a) where a.draws:
+            items.append(.secret(e))
         case .taskStarted(let taskId, let title):
             items.append(.task(id: e.id, sessionId: taskId.lowercased(), title: title, ts: e.ts))
         case .learned(let commit, let files):
@@ -233,7 +239,8 @@ private let sessionIdLike = /(?i)^[0-9a-f][0-9a-f-]{7,}$/
 private func regex(_ p: String, _ o: NSRegularExpression.Options = []) -> NSRegularExpression {
     try! NSRegularExpression(pattern: p, options: o)
 }
-private let sends = regex(#"\bwain\s+(?:(session|bot)\s+)?send\b"#)
+/// Where a `wain` command may start; the words after it say whether it sends.
+private let wainStart = regex(#"\bwain(?=[ \t])"#)
 private let heredoc = regex(#"<<-?[ \t]*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n[ \t]*\2(?=[ \t]*(?:\n|\)|$))"#)
 private let subshell = regex(#"\$\(\s*\w+\s+"#)
 private let opener = regex(#"(?<!<)<<(?!<)-?[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|([^\s'"<>;&|()]+))"#)
@@ -309,33 +316,90 @@ func unquoted(_ cmd: String) -> String {
 /// A session send to anything but an id — a loop's `"$id"` — is skipped rather
 /// than drawn as a task that opens nothing. The message itself is never drawn.
 func sentMessages(_ cmd: String, _ plain: String) -> [(target: String, bot: Bool)] {
-    let s = cmd as NSString
-    let n = s.length
     var out: [(target: String, bot: Bool)] = []
-    for m in sends.matches(in: plain, range: NSRange(location: 0, length: (plain as NSString).length)) {
-        let bot = m.range(at: 1).location != NSNotFound && (plain as NSString).substring(with: m.range(at: 1)) == "bot"
-        var at = m.range.location + m.range.length
-        func skipSpace() {
-            while at < n, let u = Unicode.Scalar(s.character(at: at)), CharacterSet.whitespacesAndNewlines.contains(u) { at += 1 }
-        }
-        skipSpace()
-        guard at < n else { continue }
-        let rest = s.substring(from: at)
-        let target: (word: String, length: Int)
-        if let q = rest.first, q == "'" || q == "\"" {
-            guard let end = rest.dropFirst().firstIndex(of: q) else { continue }
-            let word = String(rest[rest.index(after: rest.startIndex)..<end])
-            target = (word, (word as NSString).length + 2)
+    for m in wainStart.matches(in: plain, range: NSRange(location: 0, length: (plain as NSString).length)) {
+        guard let words = wainWords(cmd, m.range.location + m.range.length) else { continue }
+        // `wain send` is `wain session send` spelled short.
+        let bot = words.first == "bot"
+        let path: Int
+        if words.first == "send" {
+            path = 1
+        } else if (bot || words.first == "session") && words.count > 1 && words[1] == "send" {
+            path = 2
         } else {
-            let word = String(rest.prefix { !$0.isWhitespace })
-            target = (word, (word as NSString).length)
+            continue
         }
-        if !bot && target.word.wholeMatch(of: sessionIdLike) == nil { continue }
-        at += target.length
-        skipSpace()
         // No message after the target is no send.
-        guard at < n else { continue }
-        out.append((target.word, bot))
+        guard words.count >= path + 2 else { continue }
+        let target = words[path]
+        if !bot && target.wholeMatch(of: sessionIdLike) == nil { continue }
+        out.append((target, bot))
     }
     return out
+}
+
+/// The words of the one `wain` command whose arguments start at `start` (a
+/// UTF-16 offset), with the send commands' options left out wherever clap lets
+/// them sit: the global `--machine <name>` or `--machine=<name>`
+/// (apps/cli/src/main.rs), `bot send`'s `--ask` (apps/cli/src/bot.rs), and a
+/// `--` ending them. Stops at the command's end or once it holds a send's
+/// target and message; `nil` for `--help`, which sends nothing.
+private func wainWords(_ cmd: String, _ start: Int) -> [String]? {
+    let s = cmd as NSString
+    let n = s.length
+    let space: unichar = 32, tab: unichar = 9, nl: unichar = 10, cr: unichar = 13
+    let slash: unichar = 92, single: unichar = 39, double: unichar = 34
+    let ends: Set<unichar> = [59, 38, 124, nl] // ; & | and a new line
+    var at = start
+    var words: [String] = []
+    var options = true
+    var machine = false
+    // `send <target> <message>`, or `session send …` and `bot send …`.
+    while words.count < (words.first == "send" ? 3 : 4) {
+        // A `\` line continuation is space to the shell.
+        while at < n {
+            let c = s.character(at: at)
+            if c == space || c == tab { at += 1 }
+            else if c == slash, at + 1 < n, s.character(at: at + 1) == nl { at += 2 }
+            else { break }
+        }
+        guard at < n, !ends.contains(s.character(at: at)) else { break }
+        // One shell word, unquoted. Only the target and the options are read
+        // for their value, so a message this misreads costs nothing.
+        let begin = at
+        var value: [unichar] = []
+        while at < n {
+            let c = s.character(at: at)
+            if c == space || c == tab || c == cr || ends.contains(c) { break }
+            if c == single {
+                let close = s.range(of: "'", range: NSRange(location: at + 1, length: n - at - 1)).location
+                let end = close == NSNotFound ? n : close
+                for k in (at + 1)..<end { value.append(s.character(at: k)) }
+                at = min(end + 1, n)
+            } else if c == double {
+                at += 1
+                while at < n && s.character(at: at) != double {
+                    if s.character(at: at) == slash && at + 1 < n { at += 1 }
+                    value.append(s.character(at: at))
+                    at += 1
+                }
+                at = min(at + 1, n)
+            } else if c == slash {
+                if at + 1 < n { value.append(s.character(at: at + 1)) }
+                at = min(at + 2, n)
+            } else {
+                value.append(c)
+                at += 1
+            }
+        }
+        if at == begin { break }
+        let v = String(utf16CodeUnits: value, count: value.count)
+        if machine { machine = false }
+        else if !options { words.append(v) }
+        else if v == "--" { options = false }
+        else if v == "--machine" { machine = true }
+        else if v == "-h" || v == "--help" { return nil }
+        else if v != "--ask" && !v.hasPrefix("--machine=") { words.append(v) }
+    }
+    return words
 }

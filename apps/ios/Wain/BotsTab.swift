@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Every bot on the shown machines, one row each, its state on its face:
-/// waiting, then unread, then working, then the rest, newest activity first.
+/// waiting, then unread, then working, then the rest; within each the desktop's
+/// order, then newest activity first.
 struct BotsView: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
@@ -14,7 +15,7 @@ struct BotsView: View {
             let item = chat.flatMap { store.items[$0] }
             let waiting = (chat.map(store.isAsking) ?? false) || !store.hiddenAsks(store.botTasks(store.botChat(b.server, b.bot))).isEmpty
             return BotFact(id: ref(b), waiting: waiting, unread: item?.status == "completed", working: item?.busy == true,
-                           active: item.flatMap { parseDate($0.modified) })
+                           active: item.flatMap { parseDate($0.modified) }, order: b.bot.order)
         }
         let byRef = Dictionary(bots.map { (ref($0), $0) }, uniquingKeysWith: { a, _ in a })
         let ordered = botOrder(facts).compactMap { byRef[$0] }
