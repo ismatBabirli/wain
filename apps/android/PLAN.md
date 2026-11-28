@@ -65,7 +65,9 @@ reads and drives it over the same WebSocket the desktop and iOS use
   pictures inline and full screen (pager, pinch, double-tap, drag down);
   browser recordings play in place (Media3, token in `/file`'s query).
   A chat's first read since launch draws "Checking new messages…" at its
-  foot; later opens read quietly (`serverRead`).
+  foot; later opens read quietly (`serverRead`). That first read runs in the
+  store's scope, one per chat, so a screen leaving or restarting its effect
+  cancels only its wait, and a canceled read is never drawn as an error.
 - **A socket reading connected is not trusted** (#58). One the server dropped
   while the phone slept stays open here and silent, and the app is frozen in
   the background, so no ping runs to find it. Coming back to the front (and
