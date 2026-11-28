@@ -16,11 +16,14 @@ import com.wainhq.wain.model.prStatus
 import com.wainhq.wain.model.sentMessages
 import com.wainhq.wain.model.unquoted
 import com.wainhq.wain.model.unreadStart
+import com.wainhq.wain.store.orderBots
 import com.wainhq.wain.wire.AgentEvent
+import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.BotAvatar
 import com.wainhq.wain.wire.Lesson
 import com.wainhq.wain.wire.PrMark
 import com.wainhq.wain.wire.arr
+import com.wainhq.wain.wire.decodeList
 import com.wainhq.wain.wire.double
 import com.wainhq.wain.wire.get
 import com.wainhq.wain.wire.str
@@ -293,5 +296,18 @@ class BotTest {
     fun seededFacesAreStable() {
         assertEquals(Blobatar.seededAvatar("abc"), Blobatar.seededAvatar("abc"))
         assertTrue(Blobatar.shapes.any { it.first == Blobatar.seededAvatar("3f0c2a9e").shape })
+    }
+
+    @Test
+    fun botsFollowTheirOrderAndUnplacedOnesKeepTheListedOrder() {
+        fun list(json: String) = decodeList<Bot>(wireJson.parseToJsonElement(json))
+        val mac = list("""[{"id":"a","name":"A","path":"/a"},{"id":"b","name":"B","path":"/b","order":2},{"id":"c","name":"C","path":"/c","order":null}]""")
+        val box = list("""[{"id":"d","name":"D","path":"/d","order":0},{"id":"e","name":"E","path":"/e"}]""")
+        assertEquals(listOf(null, 2L, null), mac.map { it.order })
+        val all = orderBots(mac.map { "mac" to it } + box.map { "box" to it })
+        assertEquals(listOf("d", "b", "a", "c", "e"), all.map { it.second.id })
+
+        val old = orderBots(list("""[{"id":"x","name":"X","path":"/x"},{"id":"y","name":"Y","path":"/y"}]""").map { "old" to it })
+        assertEquals(listOf("x", "y"), old.map { it.second.id })
     }
 }
