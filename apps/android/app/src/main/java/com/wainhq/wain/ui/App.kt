@@ -201,7 +201,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         } }
     }
 
-    CompositionLocalProvider(LocalNewTask provides task) { Box(Modifier.fillMaxSize()) {
+    CompositionLocalProvider(LocalNewTask provides task, LocalOpenSession provides { push(Route.Session(it)) }) { Box(Modifier.fillMaxSize()) {
         AnimatedContent(
             if (paned) Route.List else stack.last(),
             transitionSpec = {
