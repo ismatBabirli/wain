@@ -18,7 +18,9 @@ phone reads and drives it over the same WebSocket the desktop uses
   the roster (waiting, unread, working, the rest, newest first), its badge
   (red) the bots with unread replies. Routines lists every bot's routines,
   soonest next run first and paused ones last; the switch pauses one, a long
-  press deletes it, a tap opens its bot, and making one is asked of a bot. The
+  press deletes it, a tap opens its bot, and making one is asked of a bot. A
+  bot's Tasks sheet lists that bot's routines under its tasks, and a tap pushes
+  one to edit its name and instructions (`RoutineDetails`, `update_routine`). The
   tab bar hides inside a chat (`setTabBarHidden`, driven from the root: the
   adaptable tab view read SwiftUI's per-view setting from tabs not on screen).
 - **Machines** leads every tab's bar, its dot the worst state of the shown
@@ -286,7 +288,7 @@ Commands used: `list_session_index_items`, `get_session_by_id`,
 `prs_for_branch`, `merge_pr`, `mark_pr_ready`, `reopen_pr`, `set_last_selected_project`,
 `add_project`, `github_repos`, `clone_github_repo`, `recheck_gh`, `pr_marks`,
 `transcribe_upload`, `create_draft`, `delete_draft`, `list_bots`,
-`list_routines`, `set_routine_paused`, `delete_routine`. Events read beyond
+`list_routines`, `set_routine_paused`, `delete_routine`, `update_routine`. Events read beyond
 the session ones: `usage_changed`, whose payload is the server's whole list.
 
 **A new task restates the desktop composer's rules** (`Picks` in
