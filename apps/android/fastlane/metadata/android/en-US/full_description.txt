@@ -28,4 +28,4 @@ Works with the agent command-line tools Wain runs: Claude Code, Codex, Grok Buil
 GETTING STARTED
 Wain for Android needs a machine running Wain: the Wain app for Mac with Remote access on, or the Wain server on Linux. Pair by scanning the QR code it shows, or enter its address. Get Wain at wainhq.com.
 
-No ads, no analytics, no tracking.
+No ads and no tracking. Wain sends anonymous usage counts and crash reports, which you can turn off in Settings → Privacy.

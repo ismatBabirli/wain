@@ -12,8 +12,8 @@ Last updated: 29 November 2026.
 In short:
 
 - Your prompts, code, transcripts and files stay on your own machines.
-- The desktop app sends anonymous usage counts and crash reports, on by default. Turn either off in **Settings → Privacy**.
-- The phone apps send no analytics. The one exception is the Android app's QR scanner, from Google, which sends Google its own diagnostics.
+- The desktop and phone apps send anonymous usage counts and crash reports, on by default. Turn either off in **Settings → Privacy**.
+- The Android app's QR scanner, from Google, also sends Google its own diagnostics.
 - A [Wain account](#your-wain-account) holds your name, email address and the machines you sign in on.
 - We sell nothing, show no ads and do not track you across other apps or sites.
 
@@ -42,7 +42,16 @@ While usage data is on, Wain may now and then show a short survey in the app. Yo
 
 To turn everything off for one run, whatever the switches say, start Wain with `WAIN_NO_ANALYTICS` or `DO_NOT_TRACK=1` set. See [Data on disk](/reference/data#environment-variables).
 
-The `wain` command, the standalone server (`wain-serve`) and the iPhone and Android apps send none of this. The one exception is the Android app's QR scanner; see [Wain for iPhone, iPad and Android](#wain-for-iphone-ipad-and-android).
+### On iPhone, iPad and Android
+
+The phone apps send less, to the same place, with the same two switches in their own **Settings → Privacy**:
+
+- **Usage data:** that the app opened, the days you use it, the app's version and build, and your phone's operating system and its version.
+- **Crash reports:** the kind of crash and where in Wain's own code it happened, never the error's message. On iPhone and iPad, Wain reads the crash report iOS itself keeps; on Android, Wain notes the crash as it happens. Either way it is sent the next time you open the app.
+
+Each phone has its own random id, separate from your desktop's, and not tied to your Wain account, name, email or phone number. Turning both switches off deletes it.
+
+The `wain` command and the standalone server (`wain-serve`) send none of this. The Android app's QR scanner sends Google its own diagnostics; see [Wain for iPhone, iPad and Android](#wain-for-iphone-ipad-and-android).
 
 The full details of an error stay on your machine, in `~/.wain`. An agent line Wain could not read, for one, is kept in `~/.wain/parse_failures.jsonl`.
 
@@ -94,7 +103,7 @@ You can ask us for a copy of what your account holds, to correct it, or to delet
 
 ## Wain for iPhone, iPad and Android
 
-The phone apps have no account and send no analytics of their own. They connect to the machines you pair, directly or through Remote access, to wainhq.com for alerts, and to Wain's GitHub repository to see whether a paired machine runs an older Wain than the newest one.
+The phone apps have no account. They connect to the machines you pair, directly or through Remote access, to wainhq.com for alerts, to Wain's GitHub repository to see whether a paired machine runs an older Wain than the newest one, and to PostHog for the [usage data and crash reports](#on-iphone-ipad-and-android) you can turn off in **Settings → Privacy**.
 
 The phone keeps each paired machine's name, address and access token: on iPhone in the Keychain, on Android encrypted with the Android Keystore. Your picks, such as which machines to show, stay on the phone too.
 
