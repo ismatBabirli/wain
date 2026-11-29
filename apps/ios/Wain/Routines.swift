@@ -10,7 +10,8 @@ struct BotRoutine: Identifiable {
 
 /// Every routine of every bot on the shown machines, soonest next run first and
 /// paused ones last. The switch pauses one, a long press deletes it, a tap opens
-/// its bot. Making or changing one is asked of the bot, as on the desktop.
+/// its bot. Its name and instructions are edited from that bot's Tasks sheet;
+/// making one or changing when it runs is asked of the bot.
 struct RoutinesView: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
