@@ -96,7 +96,9 @@ const RECEIPT: usize = 4 * 1024;
 /// `events` as a bot's chat draws them. A bot is talked to like a person, so
 /// its chat shows the conversation and the tasks it started and never the
 /// work between: of its tool calls only a `wain … new` or `wain … send` is
-/// read, for a task or a message it names, and those are kept whole. Every
+/// read, for a task or a message it names, and a `wain browser record stop`
+/// or `wain video add`, for the recording it prints, which the side panel's
+/// More tab lists where no reply names it. Those are kept whole. Every
 /// other call goes with its result, and so do reasoning, reported edits and
 /// whatever a subagent did — in a bot's log, most of the bytes and most of
 /// the events.
@@ -104,6 +106,10 @@ const RECEIPT: usize = 4 * 1024;
 /// A call still open is kept too, whatever it runs: the chat's orb line names
 /// what the bot is doing now, and a chat opened mid-turn would otherwise say
 /// nothing until the next event.
+///
+/// So is a call whose result holds pictures, cut to the picture references:
+/// the chat hides a tool's screenshots, so More is their only home, and it
+/// reads them off these events.
 ///
 /// Whatever is not one of those is kept, so an event a later build adds
 /// reaches a chat that draws it.
@@ -115,6 +121,15 @@ pub fn chat(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
             _ => None,
         })
         .collect();
+    let pictured: std::collections::HashSet<String> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            AgentEventPayload::ToolCallCompleted { call_id, result } if !result.images.is_empty() => {
+                Some(call_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
     let mut read = std::collections::HashSet::new();
     events
         .into_iter()
@@ -123,17 +138,29 @@ pub fn chat(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
                 return None;
             }
             match &mut event.payload {
-                AgentEventPayload::ToolCallStarted { call_id, input, .. } => {
+                AgentEventPayload::ToolCallStarted { call_id, input, raw_input, title, .. } => {
                     let said = input.to_string();
-                    let ours = said.contains("wain") && (said.contains("new") || said.contains("send"));
+                    let ours = said.contains("wain")
+                        && ["new", "send", "record stop", "video add"].iter().any(|verb| said.contains(verb));
                     if ours {
                         read.insert(call_id.clone());
+                    } else if pictured.contains(call_id.as_str()) {
+                        // Kept so the result keeps the call it answers, as live.
+                        *input = json!({});
+                        *raw_input = None;
+                        *title = None;
+                        return Some(event);
                     }
                     (ours || !done.contains(call_id.as_str())).then_some(event)
                 }
                 AgentEventPayload::ToolCallCompleted { call_id, result } => {
                     if !read.contains(call_id.as_str()) {
-                        return None;
+                        if !pictured.contains(call_id.as_str()) {
+                            return None;
+                        }
+                        result.text.clear();
+                        result.structured = None;
+                        return Some(event);
                     }
                     cut_to(&mut result.text, RECEIPT);
                     result.structured = None;
@@ -367,6 +394,37 @@ mod tests {
         assert!(result.text.starts_with("01a1edc2"));
         let AgentEventPayload::ToolCallCompleted { result, .. } = &kept[4].payload else { panic!() };
         assert_eq!(result.text.len(), RECEIPT);
+    }
+
+    #[test]
+    fn a_bots_chat_keeps_a_calls_pictures_and_nothing_else_of_it() {
+        let log = vec![
+            prompt(0),
+            event(1, json!({ "type": "tool_call_started", "callId": "r", "name": "Read", "toolType": "file_read", "input": { "file_path": "/tmp/shot.png", "limit": 9 }, "rawInput": "raw", "title": "Read shot.png" })),
+            event(2, json!({ "type": "tool_call_completed", "callId": "r", "result": { "text": "x".repeat(5000), "isError": false, "structured": { "a": 1 }, "exitCode": null, "durationMs": 1, "images": [{ "path": "/att/r.png", "url": null, "mimeType": "image/png" }] } })),
+        ];
+        let kept = chat(log);
+        assert_eq!(kept.len(), 3);
+        let AgentEventPayload::ToolCallStarted { input, raw_input, title, .. } = &kept[1].payload else { panic!() };
+        assert_eq!((input, raw_input, title), (&json!({}), &None, &None));
+        let AgentEventPayload::ToolCallCompleted { result, .. } = &kept[2].payload else { panic!() };
+        assert!(result.text.is_empty() && result.structured.is_none());
+        assert_eq!(result.images[0].path.as_deref(), Some("/att/r.png"));
+    }
+
+    #[test]
+    fn a_bots_chat_keeps_the_call_that_prints_a_recording() {
+        let path = "/home/me/.wain/browser/recordings/s/checkout.mp4";
+        let log = vec![
+            prompt(0),
+            event(1, json!({ "type": "tool_call_started", "callId": "v", "name": "Bash", "toolType": "shell", "input": { "command": "wain browser record stop checkout" }, "rawInput": null, "title": null })),
+            event(2, json!({ "type": "tool_call_completed", "callId": "v", "result": { "text": path, "isError": false, "structured": null, "exitCode": 0, "durationMs": 1 } })),
+        ];
+        let kept = chat(log);
+        let AgentEventPayload::ToolCallStarted { input, .. } = &kept[1].payload else { panic!() };
+        assert_eq!(input["command"], "wain browser record stop checkout");
+        let AgentEventPayload::ToolCallCompleted { result, .. } = &kept[2].payload else { panic!() };
+        assert_eq!(result.text, path);
     }
 
     #[test]
