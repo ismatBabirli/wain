@@ -66,6 +66,11 @@ runs:
     # minutes a leg, under an exact hit. And it leaves out `wain`'s own
     # version, which a beta and every release bump change and which rebuilds
     # `wain` alone, so a version change still hits.
+    #
+    # `target/tauri-cli` is left out: the Tauri CLI the aarch64 leg copies in
+    # for `bundle`. Restored, it took the fresh copy inside itself, and
+    # `bundle` ran the cached one rather than the one the lockfile pins. A
+    # `!` only drops what an earlier pattern matched, hence `target/*`.
     - id: paths
       shell: bash
       env:
@@ -82,7 +87,7 @@ runs:
           echo 'paths<<EOF'
           printf '%s\n' '~/.cargo/registry/index' '~/.cargo/registry/cache' \
             '~/.cargo/registry/src' '~/.cargo/git/db' '~/.cache/cef' \
-            'apps/desktop/src-tauri/target'
+            'apps/desktop/src-tauri/target/*' '!apps/desktop/src-tauri/target/tauri-cli'
           echo 'EOF'
         } >> "$GITHUB_OUTPUT"
 

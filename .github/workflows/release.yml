@@ -727,7 +727,13 @@ jobs:
 
       # The cargo cache, saved at the end of a beta on `main` as the Mac legs
       # save theirs. Keyed off the locks without `wain`'s own version, which
-      # every beta and release bump changes; the bundles are left out.
+      # every beta and release bump changes.
+      #
+      # The bundles are left out, or every later build finds the saving
+      # beta's installers beside its own and the globs below take both.
+      # actions/cache tars a matched folder whole, so a `!` under one excludes
+      # nothing: `release/`'s children are listed instead, in order, and
+      # `bundle` taken back out of them.
       - id: cache-key
         env:
           RUST: ${{ steps.rust.outputs.cachekey }}
@@ -743,8 +749,9 @@ jobs:
             # actions/cache expands the tildes itself.
             # shellcheck disable=SC2088
             printf '%s\n' '~/.cargo/registry/index' '~/.cargo/registry/cache' '~/.cargo/registry/src' \
-              '~/.cargo/git/db' "$RUNNER_TEMP/cef" 'apps/desktop/src-tauri/target' 'apps/cli/target' 'apps/island-linux/target' \
-              '!apps/desktop/src-tauri/target/release/bundle'
+              '~/.cargo/git/db' "$RUNNER_TEMP/cef" 'apps/cli/target' 'apps/island-linux/target' \
+              'apps/desktop/src-tauri/target/*' '!apps/desktop/src-tauri/target/release' \
+              'apps/desktop/src-tauri/target/release/*' '!apps/desktop/src-tauri/target/release/bundle'
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
       - id: cache
@@ -950,7 +957,8 @@ jobs:
 
       # The cargo cache, saved at the end of a beta on `main` as the Mac legs
       # save theirs. Keyed off the locks without `wain`'s own version, which
-      # every beta and release bump changes; the bundles are left out.
+      # every beta and release bump changes; the bundles are left out the
+      # way the Linux job says.
       - id: cache-key
         env:
           RUST: ${{ steps.rust.outputs.cachekey }}
@@ -966,8 +974,9 @@ jobs:
             # actions/cache expands the tildes itself.
             # shellcheck disable=SC2088
             printf '%s\n' '~/.cargo/registry/index' '~/.cargo/registry/cache' '~/.cargo/registry/src' \
-              '~/.cargo/git/db' 'apps/desktop/src-tauri/target' 'apps/cli/target' 'apps/island-linux/target' \
-              '!apps/desktop/src-tauri/target/release/bundle'
+              '~/.cargo/git/db' 'apps/cli/target' 'apps/island-linux/target' \
+              'apps/desktop/src-tauri/target/*' '!apps/desktop/src-tauri/target/release' \
+              'apps/desktop/src-tauri/target/release/*' '!apps/desktop/src-tauri/target/release/bundle'
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
       - id: cache
