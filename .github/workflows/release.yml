@@ -845,9 +845,11 @@ jobs:
       # A reader's install on a clean system (linux-smoke.sh): the .deb through
       # apt, then the app must draw its window, and the AppImage after it. On
       # each arch's own runner, so arm64 is opened on arm64 every release.
+      # The release carries PostHog's key; a runner is not an install.
       - name: Install and open on a clean Ubuntu 22.04
         run: |
-          docker run --rm -v "$PWD/$BUNDLE:/b:ro" -v "$RUNNER_TEMP/smoke:/out" \
+          docker run --rm -e WAIN_NO_ANALYTICS=1 \
+            -v "$PWD/$BUNDLE:/b:ro" -v "$RUNNER_TEMP/smoke:/out" \
             -v "$PWD/.github/scripts:/s:ro" ubuntu:22.04 /s/linux-smoke.sh /b /out
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
