@@ -1,17 +1,23 @@
 # App Store listing
 
-`metadata/` is the listing for "Wain: AI Coding Agents" (Apple ID 6839484995), in the layout `fastlane deliver` reads. Nothing uploads it yet; paste it into App Store Connect, or upload it with the "Wain CI" API key the release uses.
+`metadata/` is the listing for "Wain: AI Coding Agents" (Apple ID 6839484995), in the layout `fastlane deliver` reads. `fastlane listing`, run from `apps/ios`, uploads it with the screenshots and `age_rating.json`, using the "Wain CI" API key from infra (Touch ID):
+
+```bash
+~/projects/infra/scripts/secret.sh run -f ~/projects/infra/services/wain/.env -- fastlane listing
+```
+
+It never uploads a build or submits; picking the build and Add for Review stay by hand. It sets the App Store version to the build's `MARKETING_VERSION`, since a build can only go on a version of its own number.
 
 Limits: name and subtitle 30 characters, promotional text 170, keywords 100, description 4000. Keywords skip the words already in the name, and name no other app or trademark. Other agents are named only in the description, as what Wain works with.
 
-`review_information/notes.txt` holds `DEMO_CONNECT_LINE` until a demo machine exists for App Review.
+`review_information/notes.txt` holds `DEMO_CONNECT_LINE`, which the lane fills from `WAIN_REVIEW_CONNECT_LINE` in infra's env: the line carries the demo machine's token, so it never goes in this public repo. Without it the notes say TODO. The review contact is set in App Store Connect and the lane leaves it alone.
 
 ## Answers that live only in App Store Connect
 
 - **App Privacy: Data Not Linked to You**, and no tracking. Collected, for Analytics: Usage Data → Product Interaction (that the app opened, the days it is used), Diagnostics → Crash Data (the crash type and offsets into Wain's own code, never a message), and Identifiers → Device ID (a random id made on the phone). Usage data and crash reports are each on by default, and each can be turned off in Settings → Privacy; with both off the id is deleted. They go to PostHog in the US with the app's version and build and the iOS version, tied to no account, name or email, and PostHog drops the IP address. No account. The push token goes to wainhq.com once, which seals it into a handle and keeps nothing; the handle lives on the user's own machines. Alert text passes straight through to Apple. Dictation runs on the phone or on the user's own Mac. The one judgment call: the relay keeps a per-phone alert count under a one-way hash of the token for about a day, to rate-limit.
-- **Age rating: 4+.** Every content question is None. No user-to-user messaging, no web browsing, no ads. The app shows text the user's own coding agents write.
+- **Age rating: 4+.** Every content question is None; `age_rating.json` holds the answers fastlane knows, and Shared Location and Dating, which it doesn't yet, are No in App Store Connect. No user-to-user messaging, no web browsing, no ads. The app shows text the user's own coding agents write.
 - **Category:** Developer Tools (`metadata/primary_category.txt`).
-- **Price:** free, every country.
+- **Price:** free, every country but China mainland, which asks new apps for a Security Assessment and an AIGC filing first.
 - **Export compliance:** HTTPS and standard crypto only, already declared by `ITSAppUsesNonExemptEncryption = NO`.
 - **Screenshots:** `screenshots/en-US/`, five on a 6.9" iPhone (1320 × 2868) and four on a 13" iPad (2064 × 2752), since the app runs on iPad.
 

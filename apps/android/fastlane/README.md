@@ -1,6 +1,12 @@
 # Google Play listing
 
-`metadata/android/en-US/` is the listing for "Wain: AI Coding Agents" (`com.plorigo.wain`), in the layout `fastlane supply` reads. Nothing uploads it yet; paste it into Play Console, or upload it with the `PLAY_SERVICE_ACCOUNT` key the release uses.
+`metadata/android/en-US/` is the listing for "Wain: AI Coding Agents" (`com.plorigo.wain`), in the layout `fastlane supply` reads. `fastlane listing`, run from `apps/android`, uploads the text and graphics with the Play service account from infra (Touch ID):
+
+```bash
+~/projects/infra/scripts/secret.sh run -f ~/projects/infra/services/wain/.env -- fastlane listing
+```
+
+It never uploads a bundle or a release. Everything under App content below has no API and is answered in Play Console.
 
 Limits: title 30 characters, short description 80, full description 4000.
 
