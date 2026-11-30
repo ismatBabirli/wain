@@ -1,6 +1,6 @@
 # Google Play listing
 
-`metadata/android/en-US/` is the listing for "Wain: AI Coding Agents" (`com.plorigo.wain`), in the layout `fastlane supply` reads. `fastlane listing`, run from `apps/android`, uploads the text and graphics with the Play service account from infra (Touch ID):
+`metadata/android/en-US/` is the listing for "Wain: AI Bots & Coding Agents" (`com.plorigo.wain`), in the layout `fastlane supply` reads. `fastlane listing`, run from `apps/android`, uploads the text and graphics with the Play service account from infra (Touch ID):
 
 ```bash
 ~/projects/infra/scripts/secret.sh run -f ~/projects/infra/services/wain/.env -- fastlane listing

@@ -1,6 +1,6 @@
 # App Store listing
 
-`metadata/` is the listing for "Wain: AI Coding Agents" (Apple ID 6839484995), in the layout `fastlane deliver` reads. `fastlane listing`, run from `apps/ios`, uploads it with the screenshots and `age_rating.json`, using the "Wain CI" API key from infra (Touch ID):
+`metadata/` is the listing for "Wain: AI Bots & Coding Agents" (Apple ID 6839484995), in the layout `fastlane deliver` reads. `fastlane listing`, run from `apps/ios`, uploads it with the screenshots and `age_rating.json`, using the "Wain CI" API key from infra (Touch ID):
 
 ```bash
 ~/projects/infra/scripts/secret.sh run -f ~/projects/infra/services/wain/.env -- fastlane listing
