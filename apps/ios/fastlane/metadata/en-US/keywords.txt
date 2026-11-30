@@ -1,1 +1,1 @@
-code,developer,programming,cli,terminal,remote,pull request,merge,review,bot,assistant,automation
+assistant,automation,chatbot,routines,productivity,research,remote,developer,code,pull request,merge

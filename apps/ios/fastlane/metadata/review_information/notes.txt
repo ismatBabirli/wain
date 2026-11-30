@@ -1,4 +1,4 @@
-Wain is a remote control for coding agents that run on the user's own computer. The app has no account and no content of its own: everything it shows comes from a machine running Wain (the Wain app for Mac, or the Wain server on Linux) that the user pairs with.
+Wain is a remote control for AI bots and coding agents that run on the user's own computer. The app has no account and no content of its own: everything it shows comes from a machine running Wain (the Wain app for Mac, or the Wain server on Linux) that the user pairs with.
 
 To review the app, pair it with our demo machine:
 1. Open the app and tap Enter an address.

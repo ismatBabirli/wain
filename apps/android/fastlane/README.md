@@ -16,6 +16,7 @@ Limits: title 30 characters, short description 80, full description 4000.
 - **Content rating (IARC):** Utility. No violence, no user-to-user interaction, no location sharing, no purchases.
 - **Target audience:** 18 and over. Not designed for children.
 - **Ads:** none.
+- **Store settings:** category Productivity; contact `support@wainhq.com` and https://www.wainhq.com.
 - **App access:** some features need a paired machine; give the demo machine's connect line, as in `apps/ios/fastlane/metadata/review_information/notes.txt`.
 - **Privacy policy:** https://www.wainhq.com/docs/reference/privacy
 - **Graphics:** `images/icon.png` (512 × 512, written by `brand/build.py --install`), `images/featureGraphic.png` (1024 × 500), and five phone screenshots in `images/phoneScreenshots/` (1440 × 2560).
