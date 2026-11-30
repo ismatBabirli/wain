@@ -12,6 +12,18 @@ Limits: name and subtitle 30 characters, promotional text 170, keywords 100, des
 
 `review_information/notes.txt` holds `DEMO_CONNECT_LINE`, which the lane fills from `WAIN_REVIEW_CONNECT_LINE` in infra's env: the line carries the demo machine's token, so it never goes in this public repo. Without it the notes say TODO. The review contact is set in App Store Connect and the lane leaves it alone.
 
+## The App Review demo machine
+
+Reviewers pair with `wain@162.35.112.152`, a box that runs nothing else: `wain-serve` as the unprivileged `wain` user, its home in `~/demo/home` (a systemd drop-in sets `WAIN_HOME`), reached only through its tunnel, analytics off. Claude Code there signs in with a capped Anthropic API key in `~/.config/wain-demo/agent.env`, which agents on the box can read, so it must never be a personal login.
+
+The demo is the store seed: two bots, three projects, routines, and live question and permission cards. A card is gone once answered or after a restart, so run the reset before each submission:
+
+```bash
+ssh wain@162.35.112.152 demo-seed/reset.sh
+```
+
+`scripts/review_demo_reset.sh` is that script (copy it to `~/demo-seed/reset.sh` beside `store_seed.py`). It keeps the box's own token, its tunnel and `settings.json`, so the connect line in the review notes and Play's sign-in details stays valid. To change the token, delete `~/.config/wain-demo/keep/serve-token` and `~/demo/home/serve-token`, reset, then update `WAIN_REVIEW_CONNECT_LINE`, rerun the lane and paste the line into Play. The line goes into infra's env single-quoted, since its loader reads the file as shell.
+
 ## Answers that live only in App Store Connect
 
 - **App Privacy: Data Not Linked to You**, and no tracking. Collected, for Analytics: Usage Data → Product Interaction (that the app opened, the days it is used), Diagnostics → Crash Data (the crash type and offsets into Wain's own code, never a message), and Identifiers → Device ID (a random id made on the phone). Usage data and crash reports are each on by default, and each can be turned off in Settings → Privacy; with both off the id is deleted. They go to PostHog in the US with the app's version and build and the iOS version, tied to no account, name or email, and PostHog drops the IP address. No account. The push token goes to wainhq.com once, which seals it into a handle and keeps nothing; the handle lives on the user's own machines. Alert text passes straight through to Apple. Dictation runs on the phone or on the user's own Mac. The one judgment call: the relay keeps a per-phone alert count under a one-way hash of the token for about a day, to rate-limit.
