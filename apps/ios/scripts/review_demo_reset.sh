@@ -18,8 +18,9 @@ done
 
 python3 -I "$SEED" "$ROOT" >/dev/null
 
-# The seed's token is printed in a public repo; this box has its own.
-if [ ! -s "$KEEP/serve-token" ]; then
+# The seed's token is printed in a public repo; this box has its own, even
+# where a home seeded by hand already saved the seed's.
+if [ ! -s "$KEEP/serve-token" ] || cmp -s "$KEEP/serve-token" "$DEMO/serve-token"; then
   (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$KEEP/serve-token")
 fi
 for f in serve-token settings.json opentunnel; do
