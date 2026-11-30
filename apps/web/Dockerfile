@@ -7,11 +7,13 @@ WORKDIR /repo
 COPY . .
 RUN pnpm install --frozen-lockfile --filter @wain/web
 
-# Both read by next build and baked in, the docs origin into the /docs rewrite;
-# Coolify passes them as --build-arg.
+# All read by next build and baked in, the docs origin into the /docs rewrite;
+# Coolify passes them as --build-arg. Without the PostHog key the site counts nothing.
 ARG NEXT_PUBLIC_SITE_URL
 ARG DOCS_ORIGIN
-ENV NEXT_PUBLIC_SITE_URL=$NEXT_PUBLIC_SITE_URL DOCS_ORIGIN=$DOCS_ORIGIN NEXT_TELEMETRY_DISABLED=1
+ARG NEXT_PUBLIC_POSTHOG_KEY
+ENV NEXT_PUBLIC_SITE_URL=$NEXT_PUBLIC_SITE_URL DOCS_ORIGIN=$DOCS_ORIGIN \
+    NEXT_PUBLIC_POSTHOG_KEY=$NEXT_PUBLIC_POSTHOG_KEY NEXT_TELEMETRY_DISABLED=1
 WORKDIR /repo/apps/web
 RUN pnpm build
 

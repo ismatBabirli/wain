@@ -39,7 +39,8 @@ const MAX_READ: usize = 4096;
 /// A whole connect: login, script, `wain service start`'s own 1.5s check.
 const OPEN: Duration = Duration::from_secs(45);
 
-const INSTALLER: &str = "https://www.wainhq.com/install.sh";
+/// `via=app` lets the site count this apart from an install by hand.
+const INSTALLER: &str = "https://www.wainhq.com/install.sh?via=app";
 
 /// An install over a login: a package manager and five vendor scripts.
 const INSTALLING: Duration = Duration::from_secs(30 * 60);
@@ -814,7 +815,7 @@ pub async fn install(target: &Target, picks: &[String], mut line: impl FnMut(&st
     let install = if picks.is_empty() { String::new() } else { format!(" --install {}", picks.join(",")) };
     let script = format!(
         "PATH=\"{AGENT_DIRS}:$PATH\"; echo WAIN-SSH hello; exec 2>&1; \
-         s=$(curl -fsSL {INSTALLER} 2>/dev/null || wget -qO- {INSTALLER} 2>/dev/null) \
+         s=$(curl -fsSL \"{INSTALLER}\" 2>/dev/null || wget -qO- \"{INSTALLER}\" 2>/dev/null) \
          || {{ echo Could not download {INSTALLER}; exit 1; }}; \
          WAIN_UPDATING=1 sh -c \"$s\" && \"$HOME/.local/bin/wain\" setup{install}"
     );

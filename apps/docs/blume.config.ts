@@ -36,6 +36,7 @@ export default defineConfig({
       disable_session_recording: true,
       capture_pageview: "history_change",
       person_profiles: "identified_only",
+      respect_dnt: true,
     }),
     script({ content: 'posthog.register({ source: "docs" });' }),
   ] : [],

@@ -5,6 +5,7 @@ import { lastLoginMethod } from "better-auth/plugins";
 import { emailOTP } from "better-auth/plugins/email-otp";
 import { organization } from "better-auth/plugins/organization";
 
+import { capture, visitorId } from "./capture";
 import { pool } from "./db";
 import { sendMail } from "./mail";
 import { wainTables } from "./schema";
@@ -105,9 +106,17 @@ export const auth = betterAuth({
   databaseHooks: {
     user: {
       create: {
-        after: async (user) => {
+        after: async (user, ctx) => {
           await createPersonalOrg(user);
           await assignUsername(user);
+          // A count, never a name: no email or account id rides it (privacy page).
+          const headers = ctx?.headers ?? new Headers();
+          void capture(
+            "account_created",
+            { method: ctx?.path === "/sign-up/email" ? "email" : ctx?.params?.id },
+            headers,
+            visitorId(headers),
+          );
         },
       },
     },

@@ -32,9 +32,10 @@ use std::process::ExitCode;
 /// than no skill, and fetching it separately is exactly how that happens.
 const SKILL: &str = include_str!("../skill/SKILL.md");
 
-const INSTALLER_URL: &str = "https://www.wainhq.com/install.sh";
+/// `via=update` lets the site count an update apart from a new install.
+const INSTALLER_URL: &str = "https://www.wainhq.com/install.sh?via=update";
 /// install.sh's Windows twin, which `wain update` runs there.
-const WINDOWS_INSTALLER_URL: &str = "https://www.wainhq.com/install.ps1";
+const WINDOWS_INSTALLER_URL: &str = "https://www.wainhq.com/install.ps1?via=update";
 
 #[derive(Parser)]
 #[command(
