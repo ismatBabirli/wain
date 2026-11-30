@@ -123,17 +123,20 @@ object Analytics {
     /**
      * [e] as an `$exception`: its class name, and the frames in this app's own code, outermost first,
      * from the first throwable in its cause chain that has any. Never the message, which is free text.
-     * Readable without a mapping file because proguard-rules.pro keeps these names.
+     * Java frames, so PostHog decodes a release's lines with the R8 mapping release-android.yml uploads:
+     * R8 names every file after that mapping's id, and inlines library code into ours, so a crash inside a
+     * library still shows up in one of these frames.
      */
     fun crash(e: Throwable, at: String): JsonObject {
         val ours = generateSequence(e) { it.cause }.take(5)
             .map { t -> t.stackTrace.filter { it.className.startsWith("com.wainhq.wain") }.take(20) }
             .firstOrNull { it.isNotEmpty() }.orEmpty()
         val frames = ours.reversed().map { f ->
-            mapOf("platform" to "custom", "lang" to "kotlin", "function" to "${f.className}.${f.methodName}", "filename" to f.fileName,
-                "lineno" to f.lineNumber.takeIf { it > 0 }, "colno" to null, "resolved" to true, "in_app" to true)
+            mapOf("platform" to "java", "module" to f.className, "function" to f.methodName, "filename" to f.fileName,
+                "lineno" to f.lineNumber.takeIf { it > 0 }, "map_id" to f.fileName?.takeIf { it.startsWith(R8_MAP) }?.removePrefix(R8_MAP),
+                "in_app" to true)
         }
-        val where = ours.firstOrNull()?.let { f -> f.fileName?.let { "crash at $it:${f.lineNumber}" } } ?: "crash"
+        val where = ours.firstOrNull()?.let { "crash in ${it.className.substringAfterLast('.')}.${it.methodName}" } ?: "crash"
         return toJson(mapOf(
             "timestamp" to at,
             "kind" to "crash",
@@ -149,6 +152,7 @@ object Analytics {
         )) as JsonObject
     }
 
+    private const val R8_MAP = "r8-map-id-"
     private const val USAGE = "usage"
     private const val CRASHES = "crashReports"
     private const val ID = "installId"

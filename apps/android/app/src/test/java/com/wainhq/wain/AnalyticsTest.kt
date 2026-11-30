@@ -25,10 +25,13 @@ class AnalyticsTest {
         val props = Analytics.crash(e, "2026-11-28T17:00:00Z")
         val ex = props["\$exception_list"].arr.single()
         assertEquals("java.lang.IllegalStateException", ex["type"].str)
-        assertEquals("crash at Settings.kt:42", ex["value"].str)
+        assertEquals("crash in SettingsKt.Privacy", ex["value"].str)
         val frames = ex["stacktrace"]["frames"].arr
-        assertEquals(listOf("com.wainhq.wain.ui.AppKt.App", "com.wainhq.wain.ui.SettingsKt.Privacy"), frames.map { it["function"].str })
+        assertEquals(listOf("com.wainhq.wain.ui.AppKt", "com.wainhq.wain.ui.SettingsKt"), frames.map { it["module"].str })
+        assertEquals(listOf("App", "Privacy"), frames.map { it["function"].str })
         assertEquals(42, frames.last()["lineno"].int)
+        // A debug build has no mapping to name.
+        assertEquals(null, frames.last()["map_id"]?.str)
         // Stamped at the crash, so an update before the next launch can't file it under the new build.
         assertEquals(BuildConfig.VERSION_CODE.toString(), props["build"].str)
         // The message is free text and may name a path: it never leaves the phone.
@@ -40,6 +43,17 @@ class AnalyticsTest {
         val cause = RuntimeException().apply { stackTrace = arrayOf(frame("com.wainhq.wain.store.Store", "load", "Store.kt", 3)) }
         val e = RuntimeException(cause).apply { stackTrace = arrayOf(frame("java.lang.Thread", "run", "Thread.java", 1)) }
         val ex = Analytics.crash(e, "t")["\$exception_list"].arr.single()
-        assertEquals(listOf("com.wainhq.wain.store.Store.load"), ex["stacktrace"]["frames"].arr.map { it["function"].str })
+        assertEquals(listOf("load"), ex["stacktrace"]["frames"].arr.map { it["function"].str })
+    }
+
+    @Test
+    fun aReleaseFrameNamesTheMappingR8WroteItsFileAs() {
+        val e = NullPointerException().apply {
+            stackTrace = arrayOf(frame("com.wainhq.wain.ui.AddServerKt", "CameraScanner", "r8-map-id-b46eac22", 110))
+        }
+        val f = Analytics.crash(e, "t")["\$exception_list"].arr.single()["stacktrace"]["frames"].arr.single()
+        assertEquals("java", f["platform"].str)
+        assertEquals("b46eac22", f["map_id"].str)
+        assertEquals("r8-map-id-b46eac22", f["filename"].str)
     }
 }
