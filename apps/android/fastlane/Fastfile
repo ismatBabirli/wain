@@ -1,0 +1,25 @@
+# Uploads the Play listing in metadata/android: text, icon, feature graphic and
+# phone screenshots. Never a bundle or a release. Run from apps/android with the
+# Play service account loaded from infra (Touch ID):
+#
+#   ~/projects/infra/scripts/secret.sh run -f ~/projects/infra/services/wain/.env -- fastlane listing
+
+require "base64"
+
+skip_docs
+
+lane :listing do
+  key = Base64.decode64(ENV.fetch("WAIN_PLAY_SERVICE_ACCOUNT"))
+  # supply edits a listing only beside a release it can find, so name the newest internal one.
+  newest = google_play_track_version_codes(package_name: "com.plorigo.wain", json_key_data: key, track: "internal").max
+  supply(
+    package_name: "com.plorigo.wain",
+    json_key_data: key,
+    track: "internal",
+    version_code: newest,
+    skip_upload_apk: true,
+    skip_upload_aab: true,
+    skip_upload_changelogs: true,
+    sync_image_upload: true
+  )
+end

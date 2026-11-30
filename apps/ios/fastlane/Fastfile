@@ -1,0 +1,34 @@
+# Uploads the App Store listing: metadata/, screenshots/ and age_rating.json.
+# Never a build and never a submission: those stay by hand. Run from apps/ios
+# with the "Wain CI" key loaded from infra (Touch ID):
+#
+#   ~/projects/infra/scripts/secret.sh run -f ~/projects/infra/services/wain/.env -- fastlane listing
+
+skip_docs
+
+lane :listing do
+  app_store_connect_api_key(
+    key_id: ENV.fetch("WAIN_ASC_API_KEY_ID"),
+    issuer_id: ENV.fetch("WAIN_ASC_API_ISSUER_ID"),
+    key_content: ENV.fetch("WAIN_ASC_API_KEY"),
+    is_key_content_base64: true
+  )
+  deliver(
+    app_identifier: "com.plorigo.wain.ios",
+    # The App Store version must carry the build's version, or no build can be picked.
+    app_version: File.read("../project.yml")[/MARKETING_VERSION: (\S+)/, 1],
+    skip_binary_upload: true,
+    overwrite_screenshots: true,
+    app_rating_config_path: "fastlane/age_rating.json",
+    # The connect line carries the demo machine's token, so it lives in infra, never in this public repo.
+    app_review_information: {
+      notes: File.read("metadata/review_information/notes.txt").sub(
+        "DEMO_CONNECT_LINE",
+        ENV.fetch("WAIN_REVIEW_CONNECT_LINE", "TODO: paste the demo machine's connect line here")
+      )
+    },
+    submit_for_review: false,
+    run_precheck_before_submit: false,
+    force: true
+  )
+end
