@@ -122,7 +122,7 @@ import {
 } from "@/lib/groups";
 import ComposerToolbar from "@/components/composer/ComposerToolbar";
 import DictateControl from "@/components/composer/DictateControl";
-import { DEVICE, HAS_DICTATION, IS_MAC, localNow } from "@/lib/platform";
+import { DEVICE, HAS_DICTATION, IS_MAC, localNow, MACHINE } from "@/lib/platform";
 import AppShell from "@/components/layout/AppShell";
 import WindowControls from "@/components/layout/WindowControls";
 import { offersFast } from "@/lib/fastMode";
@@ -172,11 +172,13 @@ import {
   showJumpBadges,
 } from "@/lib/digitChords";
 import { dismissNotice, getNotices, pushNotice } from "@/hooks/useNotices";
-import { checkChangelog, markChangelogSeen, type Announcement } from "@/lib/changelog";
+import { checkChangelog, markChangelogSeen, markPhoneAppSeen, phoneAppDue, type Announcement } from "@/lib/changelog";
 import { isSettingsTab } from "@/lib/settingsTabs";
 import WhatsNewCard from "@/components/WhatsNewCard";
 import WhatsNewPage from "@/components/WhatsNewPage";
 import StarCard from "@/components/StarCard";
+import PairPhoneDialog from "@/components/PairPhoneDialog";
+import PhoneAppCard from "@/components/PhoneAppCard";
 import { noteMergeForStar, useStarPrompt } from "@/hooks/useStarPrompt";
 import { useIntegrations } from "@/hooks/useIntegrations";
 import { readIssueDetail, useSessionIssues } from "@/hooks/useIssues";
@@ -873,9 +875,20 @@ function App() {
   // card.
   const [whatsNew, setWhatsNew] = useState<Announcement | null>(null);
   const starPrompt = useStarPrompt();
+  // Read once the changelog has answered, so it never flashes up and then
+  // gives way to What's New arriving a moment later.
+  const [phoneApp, setPhoneApp] = useState(false);
+  const [pairingPhone, setPairingPhone] = useState(false);
   useEffect(() => {
-    checkChangelog().then(setWhatsNew, () => {});
+    checkChangelog()
+      .then(setWhatsNew, () => {})
+      .finally(() => setPhoneApp(phoneAppDue()));
   }, []);
+  const closePhoneApp = (pair: boolean) => {
+    markPhoneAppSeen();
+    setPhoneApp(false);
+    if (pair) setPairingPhone(true);
+  };
   const closeWhatsNew = (view: boolean) => {
     if (whatsNew) markChangelogSeen(whatsNew.seen);
     setWhatsNew(null);
@@ -5232,6 +5245,12 @@ function App() {
     )}
     {/* Same corner as What's New, so it waits for that card to go. */}
     {starPrompt && !whatsNew && <StarCard />}
+    {phoneApp && !whatsNew && !starPrompt && (
+      <PhoneAppCard onDismiss={() => closePhoneApp(false)} onPair={() => closePhoneApp(true)} />
+    )}
+    {pairingPhone && (
+      <PairPhoneDialog server={LOCAL} label={`this ${MACHINE}`} onClose={() => setPairingPhone(false)} />
+    )}
     <DragGhost />
     <QuitDialog />
     <LinkDialog />

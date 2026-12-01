@@ -39,13 +39,21 @@ const URL =
 /// The newest release the reader has been told about, or skipped past.
 const SEEN_KEY = "ade.changelogSeen";
 
+/// Whether the iPhone app's card (#157) has been dealt with. It is news only
+/// to an install that ran Wain before the app was out, so a fresh install
+/// marks it seen below, with the changelog.
+const PHONE_APP_SEEN_KEY = "wain.phoneAppSeen";
+
 /// A webview that never ran Wain holds no keys at all, which is the one reading
 /// that tells a fresh install from an older one meeting this feature. So a fresh
 /// install records its own version as seen here, at module load, before
 /// anything else writes a key — not once the feed arrives, since a launch whose
 /// request fails would leave the next one looking like an old install.
 try {
-  if (localStorage.length === 0) writeLocalStorage(SEEN_KEY, APP_VERSION);
+  if (localStorage.length === 0) {
+    writeLocalStorage(SEEN_KEY, APP_VERSION);
+    writeLocalStorage(PHONE_APP_SEEN_KEY, true);
+  }
 } catch {
   // No store at all; the card simply follows whatever reads succeed.
 }
@@ -151,3 +159,9 @@ export async function checkChangelog(): Promise<Announcement | null> {
 export function markChangelogSeen(version: string) {
   writeLocalStorage(SEEN_KEY, version);
 }
+
+/// Whether the iPhone app's card is still to be shown.
+export const phoneAppDue = () => !readLocalStorage(PHONE_APP_SEEN_KEY, false);
+
+/// On Dismiss or Pair a phone, like `markChangelogSeen`, never on showing.
+export const markPhoneAppSeen = () => writeLocalStorage(PHONE_APP_SEEN_KEY, true);

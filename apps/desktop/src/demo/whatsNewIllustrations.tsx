@@ -2,11 +2,11 @@ import React, { type ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 
 import AgentIcon from "@/components/AgentIcon";
+import AppStoreQr from "@/components/AppStoreQr";
 import type { Harness } from "@/types/events";
 import { AGENT_LABELS, HARNESS_ORDER } from "@/lib/model";
 import { cn } from "@/lib/utils";
 import DemoThemeBar from "@/demo/ThemeBar";
-import { APP_STORE_QR } from "./appStoreQr";
 import "../App.css";
 
 /// Illustrations for What's New highlights, drawn in code in the site's own
@@ -378,26 +378,10 @@ function OpenCodeLogo() {
   );
 }
 
-/// The App Store link as a scannable code, dark on white with the four-module
-/// quiet zone the spec asks for, since the tile around it is dark.
-function Qr({ size }: { size: number }) {
-  const n = APP_STORE_QR.length + 8;
-  let d = "";
-  APP_STORE_QR.forEach((row, y) => {
-    for (let x = 0; x < row.length; x++) if (row[x] === "1") d += `M${x + 4} ${y + 4}h1v1h-1z`;
-  });
-  return (
-    <svg width={size} height={size} viewBox={`0 0 ${n} ${n}`} shapeRendering="crispEdges" className="shrink-0">
-      <rect width={n} height={n} fill="#FFFFFF" />
-      <path d={d} fill="#000000" />
-    </svg>
-  );
-}
-
 function ScanToInstall() {
   return (
     <div className="absolute top-1/2 right-7 flex -translate-y-1/2 flex-col items-center gap-2">
-      <Qr size={100} />
+      <AppStoreQr size={100} />
       <span className={cn(MONO, "text-[11px] leading-[14px]", WHITE ? "text-[#0A0A0A]" : "text-white")}>Scan to install</span>
     </div>
   );
