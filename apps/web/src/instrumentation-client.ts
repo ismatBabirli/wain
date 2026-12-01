@@ -37,6 +37,9 @@ if (key) {
     // navigation misses every client-side move between them.
     capture_pageview: "history_change",
     person_profiles: "identified_only",
+    // Do Not Track and Global Privacy Control turn it off, as the privacy page
+    // promises; the server's own counts (`lib/capture.ts`) follow the same two.
+    respect_dnt: true,
     // The desktop app reports into this same project under a stable install
     // uuid where a visitor here is a browser cookie, so an unfiltered
     // "unique users" figure is the sum of two populations that mean different

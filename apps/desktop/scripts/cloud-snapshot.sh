@@ -63,7 +63,7 @@ step() { printf '\033[36m●\033[0m  [sandbox] %s\n' "$*"; }
 # The release install first even when building from source: it also puts the
 # skill in place and `~/.local/bin` on PATH. No setup questions here.
 step "Installing wain ${WAIN_VERSION:-(newest release)}"
-curl -fsSL https://www.wainhq.com/install.sh | WAIN_UPDATING=1 WAIN_VERSION="$WAIN_VERSION" sh
+curl -fsSL 'https://www.wainhq.com/install.sh?via=cloud' | WAIN_UPDATING=1 WAIN_VERSION="$WAIN_VERSION" sh
 
 if [ -n "$WAIN_REF" ]; then
   step "Building wain and wain-serve at $WAIN_REF"

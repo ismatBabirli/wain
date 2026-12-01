@@ -7,6 +7,9 @@ RUN corepack enable
 WORKDIR /repo
 COPY . .
 RUN pnpm install --frozen-lockfile --filter @wain/docs
+# Read by blume.config.ts at build; unset, the docs count nothing. Coolify
+# passes it as --build-arg.
+ARG DOCS_POSTHOG_KEY
 WORKDIR /repo/apps/docs
 RUN pnpm build
 

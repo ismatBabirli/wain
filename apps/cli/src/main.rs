@@ -32,9 +32,13 @@ use std::process::ExitCode;
 /// than no skill, and fetching it separately is exactly how that happens.
 const SKILL: &str = include_str!("../skill/SKILL.md");
 
+/// What the reader is told to paste, so it carries no `?` for zsh to glob.
 const INSTALLER_URL: &str = "https://www.wainhq.com/install.sh";
+/// What `wain update` fetches: `via=update` lets the site count an update
+/// apart from a new install.
+const UPDATE_URL: &str = "https://www.wainhq.com/install.sh?via=update";
 /// install.sh's Windows twin, which `wain update` runs there.
-const WINDOWS_INSTALLER_URL: &str = "https://www.wainhq.com/install.ps1";
+const WINDOWS_INSTALLER_URL: &str = "https://www.wainhq.com/install.ps1?via=update";
 
 #[derive(Parser)]
 #[command(
@@ -1328,7 +1332,7 @@ fn installer() -> std::process::Command {
         "t=$(mktemp) && trap 'rm -f \"$t\"' EXIT && \
          if command -v curl >/dev/null; then curl -fsSL \"$0\" -o \"$t\"; else wget -qO \"$t\" \"$0\"; fi && \
          sh \"$t\"",
-        INSTALLER_URL,
+        UPDATE_URL,
     ]);
     sh
 }

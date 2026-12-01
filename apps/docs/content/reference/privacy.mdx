@@ -7,13 +7,14 @@ sidebar:
 
 This is Wain's privacy policy. It covers the Wain desktop app, the Wain apps for iPhone, iPad and Android, the `wain` command line and server, Wain accounts, and wainhq.com with these docs. Wain is run by Ismat Babirli; "we" and "us" here mean him. Write to [support@wainhq.com](mailto:support@wainhq.com) about anything on this page.
 
-Last updated: 29 November 2026.
+Last updated: 1 December 2026.
 
 In short:
 
 - Your prompts, code, transcripts and files stay on your own machines.
 - The desktop and phone apps send anonymous usage counts and crash reports, on by default. Turn either off in **Settings → Privacy**.
 - The Android app's QR scanner, from Google, also sends Google its own diagnostics.
+- wainhq.com and these docs count visits and downloads, with one cookie. Do Not Track or Global Privacy Control turns that off.
 - A [Wain account](#your-wain-account) holds your name, email address and the machines you sign in on.
 - We sell nothing, show no ads and do not track you across other apps or sites.
 
@@ -70,7 +71,23 @@ Your agents talk to their own providers, as they do in a terminal; see [Other co
 
 ## The website and these docs
 
-wainhq.com and these docs run no analytics and set no tracking cookies. Signing in sets a session cookie, which keeps you signed in and nothing else.
+wainhq.com and these docs count visits with [PostHog](https://posthog.com), the same place the apps report to. They note:
+
+- Which pages you open, and the site that sent you there.
+- When you click to download Wain or open the App Store, and which button you used.
+- When you click a support link, open an FAQ question, or switch the site between light and dark.
+- Your browser, operating system and screen size, and your country.
+
+The site sets one cookie, `ph_…_posthog`, which holds a random id. It lets a return visit count once, and a download count with the visit that led to it. The id is not tied to your Wain account, or to the id the apps use. PostHog reads your IP address once to note the country, then drops it. Nothing else is recorded: no other clicks, no typing, no recordings of the page.
+
+Our server also counts two things no page sees:
+
+- **The install script being fetched**, with `curl`, `wget` or PowerShell. It notes whether you fetched it, `wain update` did, or the app did while setting up a server, and which tool asked. That is all it notes, apart from the country.
+- **A Wain account being made**, and whether with GitHub, Google or email. It notes no name, email address or account id. It is counted under the cookie's id, so a visit, a download and a sign-up read as one path.
+
+Turn on Do Not Track or Global Privacy Control in your browser, and the site and docs send nothing from it. A new account is then counted without the cookie's id. Blocking cookies for wainhq.com, or a content blocker, works too.
+
+Signing in sets a session cookie, which keeps you signed in and nothing else.
 
 Cloudflare carries every request to the site on its way to our server. It sees your IP address, as any network in the path does, and may set a cookie it needs to protect the site from attacks.
 
@@ -138,7 +155,7 @@ Dictation runs on your Mac. Your voice never leaves it.
 - **Cloudflare** runs the domain's DNS and carries traffic to wainhq.com.
 - **netcup**, in Austria, hosts wainhq.com, these docs and the database that holds Wain accounts, on a server we run.
 - **Contabo**, in Germany, hosts the mail server for wainhq.com addresses, on a server we run. Mail you send to support@wainhq.com is kept there.
-- **PostHog**, in the US, receives the usage data and crash reports described above.
+- **PostHog**, in the US, receives the usage data and crash reports described above, and the website's counts.
 - **GitHub** and **Google** sign you in, when you choose them. GitHub also hosts Wain's source code and releases.
 - **Apple** and **Google** deliver [phone alerts](#phone-alerts), through Apple Push Notification service and Firebase Cloud Messaging.
 - **Google's ML Kit** reads the pairing QR code in the Android app, and sends Google its own diagnostics.
