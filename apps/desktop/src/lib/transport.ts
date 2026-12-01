@@ -144,6 +144,7 @@ const QUALIFIED_EVENTS: Record<string, (payload: unknown, server: ServerId) => u
   session_created: qualifyRecord,
   session_changed: qualifyRecord,
   session_model_changed: qualifyRecord,
+  bot_permission_changed: qualifyRecord,
   doc_changed: (payload, server) => (typeof payload === "string" ? qualify(payload, server) : payload),
 };
 

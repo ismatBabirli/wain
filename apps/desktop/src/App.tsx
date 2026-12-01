@@ -229,7 +229,6 @@ import { botAt, botBrowser, botChat, botEntries, botOf, botSession, greetingOf, 
 import NewBotDialog from "@/components/NewBotDialog";
 import AgentIcon from "@/components/AgentIcon";
 import ModelSelector from "@/components/composer/ModelSelector";
-import { botStance } from "@/lib/permission";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -5271,6 +5270,8 @@ function App() {
       open={newBotOpen}
       // Kept through the close, so the title does not flip to New bot as it fades.
       editing={botToEdit}
+      // Its chat's stance, not the composer's, which may be on another session.
+      chat={botToEdit ? botSession(sessionIndexItems, botToEdit) : undefined}
       onOpenChange={(open) => {
         setNewBotOpen(open);
         if (!open) setBotServer(null);
@@ -5301,7 +5302,6 @@ function App() {
         harness,
         model: modelId,
         effort,
-        permissionMode: botStance(harness, permissionMode),
         fast,
       }}
       onStarted={(chat) => goToSession(() => void handleSelectSessionIndexItem(chat.sessionId))}

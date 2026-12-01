@@ -288,7 +288,8 @@ struct BotSheet: View {
         }
     }
 
-    /// The picked agent and model; effort, fast mode and stance as the dock has them, where they apply.
+    /// The picked agent and model; effort and fast mode as the dock has them, where they apply. The
+    /// stance is Auto, never the dock's: a Plan task behind the sheet says nothing about how a bot runs.
     private func startArgs(_ bot: Bot) -> [String: JSON] {
         let model = models.first { $0.id == modelId }
         let asDock = harness == task.harness && modelId == task.modelId
@@ -297,7 +298,7 @@ struct BotSheet: View {
             "harness": .string(harness),
             "model": .string(modelId),
             "effort": JSON(model.flatMap { Picks.usableEffort($0, asDock ? task.effort : nil) }),
-            "permissionMode": .string(Picks.stanceFor(harness, task.stance)),
+            "permissionMode": .string(Picks.stanceFor(harness, "auto")),
             "fast": .bool(asDock && task.fast && Picks.offersFast(harness, model)),
         ]
     }
