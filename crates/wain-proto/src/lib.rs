@@ -53,8 +53,9 @@ pub mod login;
 /// routine verbs. v24 added `ask` on a bot send: an older app delivers the
 /// message and passes no answer back, so the asking bot waits on nothing.
 /// v25 added `detach_session`, which an older app reads as a broken CLI, and
-/// v26 `attach_session`, v27 `issue_card`, v28 the secret verbs.
-pub const PROTOCOL_VERSION: u32 = 28;
+/// v26 `attach_session`, v27 `issue_card`, v28 the secret verbs, v29 the
+/// transcription verbs.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -152,6 +153,11 @@ impl Request {
             Request::AttachSession(_) => 26,
             Request::IssueCard(_) => 27,
             Request::RequestSecret(_) | Request::SecretPath(_) | Request::ListSecrets => 28,
+            Request::ListTranscription
+            | Request::DownloadTranscription(_)
+            | Request::CancelTranscriptionDownload(_)
+            | Request::DeleteTranscription(_)
+            | Request::SelectTranscription(_) => 29,
         }
     }
 }
@@ -214,6 +220,42 @@ pub enum Request {
     RequestSecret(RequestSecret),
     SecretPath(SecretName),
     ListSecrets,
+    /// `wain transcription`: this machine's speech-to-text models (#137).
+    /// Each answers [`Response::Transcription`], the list as it stands after.
+    ListTranscription,
+    /// Starts a download and answers at once; the CLI polls the list for its
+    /// progress, so a dropped SSH session leaves it running.
+    DownloadTranscription(TranscriptionModelRef),
+    CancelTranscriptionDownload(TranscriptionModelRef),
+    DeleteTranscription(TranscriptionModelRef),
+    SelectTranscription(TranscriptionModelRef),
+}
+
+/// A catalog model by id, like `parakeet-unified-en-0.6b`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptionModelRef {
+    pub model: String,
+}
+
+/// One catalog model as `wain transcription ls` lists it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptionModelSummary {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    /// A phrase: "English", or "25 languages".
+    pub languages: String,
+    pub installed: bool,
+    pub selected: bool,
+    pub recommended: bool,
+    /// Bytes so far, while a download runs.
+    #[serde(default)]
+    pub downloading: Option<u64>,
+    /// Why the last download failed, until another starts.
+    #[serde(default)]
+    pub failed: Option<String>,
 }
 
 /// `wain session attach`: the task, and the bot by id or name.
@@ -1207,6 +1249,8 @@ pub enum Response {
     /// one removed.
     Routine { routine: RoutineSummary },
     Routines { routines: Vec<RoutineSummary> },
+    /// `unsupported` says why this machine's CPU cannot run a model at all.
+    Transcription { models: Vec<TranscriptionModelSummary>, unsupported: Option<String> },
     Error { message: String },
 }
 
@@ -1632,6 +1676,16 @@ mod tests {
         for request in &secrets {
             assert_eq!(Envelope::new(request.clone()).v, 28, "{request:?}");
         }
+        let transcription = [
+            Request::ListTranscription,
+            Request::DownloadTranscription(Default::default()),
+            Request::CancelTranscriptionDownload(Default::default()),
+            Request::DeleteTranscription(Default::default()),
+            Request::SelectTranscription(Default::default()),
+        ];
+        for request in &transcription {
+            assert_eq!(Envelope::new(request.clone()).v, 29, "{request:?}");
+        }
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1646,6 +1700,7 @@ mod tests {
             .chain(&routines)
             .chain([&ask, &detach, &attach, &issues])
             .chain(&secrets)
+            .chain(&transcription)
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

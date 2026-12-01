@@ -1272,6 +1272,11 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::RequestSecret(ask) => crate::secrets::request(ask, app).await,
         Request::SecretPath(secret) => crate::secrets::path_of(&secret.name).await,
         Request::ListSecrets => crate::secrets::list().await,
+        request @ (Request::ListTranscription
+        | Request::DownloadTranscription(_)
+        | Request::CancelTranscriptionDownload(_)
+        | Request::DeleteTranscription(_)
+        | Request::SelectTranscription(_)) => crate::transcription::answer_cli(request, app).await,
         Request::React(react) => {
             let chat = store::get_session_index_item(&react.session_id)
                 .await?

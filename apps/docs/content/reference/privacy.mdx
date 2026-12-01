@@ -125,7 +125,7 @@ The phone apps have no account. They connect to the machines you pair, directly 
 The phone keeps each paired machine's name, address and access token: on iPhone in the Keychain, on Android encrypted with the Android Keystore. Your picks, such as which machines to show, stay on the phone too.
 
 - **Camera.** Used only to scan a machine's pairing QR code. Nothing is recorded, and the picture stays on the phone. On Android the code is read by Google's ML Kit, which sends Google information about the device and the app, a per-install ID and how the scanner performed, for Google's diagnostics and usage analytics. It goes over HTTPS and Google does not pass it on.
-- **Microphone.** Used only for dictation. On iPhone, Apple's speech models turn what you say into text on the phone, or the recording goes to your own Mac to be read there. On Android, the phone's speech recognition does it: on the phone where Android offers that, otherwise through the phone's speech service, usually Google's.
+- **Microphone.** Used only for dictation. On iPhone, Apple's speech models turn what you say into text on the phone, or the recording goes to your own Mac or Wain server to be read there. On Android, the phone's speech recognition does it: on the phone where Android offers that, otherwise through the phone's speech service, usually Google's.
 - **Photos.** On iPhone, Wain asks to add to your photos only when you save a picture.
 
 ### Phone alerts
@@ -148,7 +148,7 @@ Wain connects to the network for:
 - **GitHub and Linear,** when you use pull requests or issues, through `gh` or your Linear key.
 - **OpenTunnel,** only while [Remote access](/reference/remote-access#remote-access) is on or a [public link](/reference/remote-access#share-a-dev-server) is live.
 
-Dictation runs on your Mac. Your voice never leaves it.
+Dictation runs on your own machines. Your voice never leaves them: a recording goes only to a Wain server of your own, when you pick one under **Transcribe on** in the app or your phone sends it there (see [Dictation](/settings/dictation#on-a-server)).
 
 ## Services we use
 

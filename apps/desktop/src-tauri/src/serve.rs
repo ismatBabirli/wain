@@ -1754,13 +1754,19 @@ async fn connection(
     // `release` is the CLI release this binary shipped in, which is what the
     // app compares with the newest one out. Set by release-cli.yml alone, so a
     // local build says none and is never offered an update. `dictation` is
-    // whether `transcribe_upload` exists here, so a phone knows to draw a mic.
+    // whether a phone may send its recording here, so it knows to draw a mic:
+    // the Mac's always, a `wain-serve`'s once a model is ready (#137), read
+    // at connect. `transcription` is whether the models can be managed here,
+    // ready or not, and `app` what `dictation` alone used to say.
+    let dictation = cfg!(feature = "desktop") || crate::transcription::dictation_ready().await;
     let welcome = json!({
         "v": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "release": option_env!("WAIN_CLI_VERSION"),
         "stale": stale(),
-        "dictation": cfg!(feature = "desktop"),
+        "dictation": dictation,
+        "transcription": crate::transcription::unsupported().is_none(),
+        "app": cfg!(feature = "desktop"),
         // A dev build's version is whatever its checkout says, never a release.
         "dev": cfg!(debug_assertions),
         // Read by the app to tag a session it starts here, as a closed value.
@@ -2091,12 +2097,11 @@ async fn viewed_elsewhere(connection: u64, args: Value) -> Answer {
 }
 
 /// What the Mac's server answers beyond the core: the restart an update asks
-/// for, and dictation.
+/// for.
 #[cfg(feature = "desktop")]
-async fn dispatch_mac(cmd: &str, args: Value, sink: Sink) -> Answer {
+async fn dispatch_mac(cmd: &str, args: Value) -> Answer {
     table! { cmd, args;
         restart_when_idle() => ok(restart_when_idle().await);
-        transcribe_upload(path: String) => crate::transcription::transcribe_upload(path).await;
     }
 }
 
@@ -2108,8 +2113,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         return Err(Json::text(format!("unknown command {cmd}")));
     }
     #[cfg(feature = "desktop")]
-    if matches!(cmd, "restart_when_idle" | "transcribe_upload") {
-        return dispatch_mac(cmd, args, sink).await;
+    if cmd == "restart_when_idle" {
+        return dispatch_mac(cmd, args).await;
     }
     // The recorder and model live in the app, so a client with no microphone
     // of its own — the Island — dictates through the app's.
@@ -2149,6 +2154,14 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         set_remote_access(on: bool) => crate::remote_access::set_remote_access(sink, on).await;
         remote_access_token() => crate::remote_access::remote_access_token().await;
         remote_access_qr(name: Option<String>) => crate::remote_access::remote_access_qr(name).await;
+        // Transcription, on whatever this server holds: a phone's or a
+        // desktop's upload, and the models Settings manages here (#137).
+        transcribe_upload(path: String, via: Option<String>) => crate::transcription::transcribe_upload(path, via).await;
+        transcription_status() => crate::transcription::transcription_status().await;
+        download_transcription_model(model_id: String) => crate::transcription::download_transcription_model(sink, model_id).await;
+        cancel_transcription_download(model_id: String) => crate::transcription::cancel_transcription_download(model_id).await;
+        delete_transcription_model(model_id: String) => crate::transcription::delete_transcription_model(model_id).await;
+        select_transcription_model(model_id: Option<String>) => crate::transcription::select_transcription_model(model_id).await;
         // Sessions.
         send_msg(
             session_id: String, prompt: String, attachment_paths: Vec<String>,

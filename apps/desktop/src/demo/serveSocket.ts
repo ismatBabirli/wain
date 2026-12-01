@@ -6,7 +6,12 @@ import type { ServerInfo } from "@/types/events";
 type Call = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
 
 /// One socket to a `wain-serve`, reopened a second after any drop.
-export function connect(url: string, token: string, onEvent: (event: string, payload: unknown) => void, onStatus: (s: ServerInfo["status"], error?: string) => void) {
+export function connect(
+  url: string,
+  token: string,
+  onEvent: (event: string, payload: unknown) => void,
+  onStatus: (s: ServerInfo["status"], error?: string, welcome?: Record<string, unknown>) => void,
+) {
   let ws: WebSocket | null = null;
   let admitted = false;
   let next = 0;
@@ -26,7 +31,7 @@ export function connect(url: string, token: string, onEvent: (event: string, pay
       if (!admitted) {
         if ("err" in frame) return onStatus("disconnected", frame.err);
         admitted = true;
-        return onStatus("connected");
+        return onStatus("connected", undefined, frame);
       }
       if ("id" in frame) {
         const call = pending.get(frame.id);
