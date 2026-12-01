@@ -780,7 +780,26 @@ async fn close_unanswered_stop(
     let Some(s) = guard.as_ref().filter(|s| Arc::ptr_eq(&s.status, status)) else {
         return;
     };
-    let session_cwd = match get_session_index_item(session_id).await {
+    let turn = OpenTurn { session_id, harness: s.harness, seq: &s.seq, status, queued: &s.queued, transport: &s.stdin };
+    close_turn_unmoved(&turn, epoch, closing_turn("aborted", None), app).await;
+}
+
+/// A turn Wain closes itself, and everything closing it through [`ingest`]
+/// needs: the child's own tracker, its queue and its transport.
+struct OpenTurn<'a> {
+    session_id: &'a str,
+    harness: Harness,
+    seq: &'a Arc<AtomicU64>,
+    status: &'a Arc<Mutex<StatusTracker>>,
+    queued: &'a QueuedMessages,
+    transport: &'a Transport,
+}
+
+/// Closes `turn` with `payload` where nothing has moved it since `epoch`.
+/// Through [`ingest`] like a real turn end, so the closing snapshot is taken
+/// and a prompt queued behind the turn goes out.
+async fn close_turn_unmoved(turn: &OpenTurn<'_>, epoch: u64, payload: AgentEventPayload, app: &Sink) {
+    let session_cwd = match get_session_index_item(turn.session_id).await {
         Ok(Some(item)) => item.cwd,
         _ => return,
     };
@@ -788,36 +807,79 @@ async fn close_unanswered_stop(
     // Checked and closed under one lock. Released between the two, the read
     // loop could end this turn and open the next, which this would then close.
     let (closed, next) = {
-        let mut tracker = status.lock().await;
+        let mut tracker = turn.status.lock().await;
         if !tracker.turn_in_flight() || tracker.epoch() != epoch {
             return;
         }
         let closed = AgentEvent::mint(
-            session_id.to_string(),
-            s.harness,
-            s.seq.fetch_add(1, Relaxed),
+            turn.session_id.to_string(),
+            turn.harness,
+            turn.seq.fetch_add(1, Relaxed),
             None,
             None,
-            closing_turn("aborted", None),
+            payload,
         );
         tracker.note_tool_call(&closed.payload);
         let next = tracker.on_event(&closed.payload);
         (closed, next)
     };
     if let Some(next) = next {
-        publish_status(session_id, next, app).await;
+        publish_status(turn.session_id, next, app).await;
     }
 
     let ctx = Ingest {
-        session_id,
-        harness: s.harness,
+        session_id: turn.session_id,
+        harness: turn.harness,
         session_cwd: &session_cwd,
-        status,
-        queued: &s.queued,
-        flush_seq: &s.seq,
-        flush_transport: &s.stdin,
+        status: turn.status,
+        queued: turn.queued,
+        flush_seq: turn.seq,
+        flush_transport: turn.transport,
     };
     ingest_event(&ctx, closed, app, false).await;
+}
+
+/// Runs pi's compaction, which answers only once the summary is written and
+/// opens no run, then closes the turn the send opened for it. Off the slot's
+/// lock: awaited inside the send, it held that lock for minutes, every other
+/// send and turn check on the session waiting behind it, with nothing on
+/// screen saying the session was busy.
+#[allow(clippy::too_many_arguments)]
+async fn run_pi_compaction(
+    session_id: String,
+    client: crate::harness::pi::rpc::PiClient,
+    epoch: u64,
+    seq: Arc<AtomicU64>,
+    status: Arc<Mutex<StatusTracker>>,
+    queued: QueuedMessages,
+    transport: Transport,
+    app: Sink,
+) {
+    let closing = match crate::harness::pi::compact(&client).await {
+        Ok(()) => AgentEventPayload::TurnCompleted {
+            status: TurnStatus::Success,
+            stop_reason: None,
+            final_text: None,
+            usage: None,
+            duration_ms: None,
+            head: None,
+            auth_failed: false,
+        },
+        Err(e) => closing_turn("error", Some(&format!("pi couldn't compact this conversation: {e:#}"))),
+    };
+    let turn = OpenTurn {
+        session_id: &session_id,
+        harness: Harness::Pi,
+        seq: &seq,
+        status: &status,
+        queued: &queued,
+        transport: &transport,
+    };
+    // Closed before the flag drops, so a send landing between the two finds
+    // the turn over and goes out as an ordinary prompt, never steered into a
+    // compaction that has ended.
+    close_turn_unmoved(&turn, epoch, closing, &app).await;
+    client.set_compacting(false);
 }
 
 /// What a child that exited leaves behind: its background tasks, which died
@@ -1632,10 +1694,8 @@ impl SessionManager {
         // every request past a tenth of the window, which would cost a real
         // turn its own context. Unlocked while it waits, as the compaction's
         // close may need the slot.
-        let fx_compact = harness == Harness::Fx
-            && !is_new_session
-            && prompt.trim() == crate::bots::compact::COMPACT
-            && attachment_paths.is_empty();
+        let fx_compact =
+            harness == Harness::Fx && !is_new_session && crate::bots::compact::is_compact(prompt, attachment_paths);
         for _ in 0..FX_COMPACTION_WAIT_SECS {
             let compacting = match slot_guard.as_ref() {
                 Some(s) if !fx_compact && matches!(&s.stdin, Transport::Fx(fx) if fx.compacts()) => s.status.clone(),
@@ -1720,11 +1780,18 @@ impl SessionManager {
             // child, so a pick never replaces anything.
         });
 
-        // fx compacts only in a child started to (`fx::compact`), so a
+        // Codex, pi and fx compact through a call of their own
+        // (`deliver_prompt`), which would abort or be refused inside a running
+        // turn, so none is steered or queued into one. fx's also replaces the
+        // child (`fx::compact`), so it waits on background tasks too: a
         // `/compact` and the send after it each swap the child for the other
         // kind, under the same idle rule as a setting.
-        if fx_compact && (turn_in_flight || busy) {
-            bail!("fx can compact only once this task is idle, with no turn or background task running.");
+        let own_compact = fx_compact
+            || (matches!(harness, Harness::Codex | Harness::Pi)
+                && crate::bots::compact::is_compact(prompt, attachment_paths));
+        if own_compact && (turn_in_flight || (fx_compact && busy)) {
+            let tasks = if fx_compact { " or background task" } else { "" };
+            bail!("{} can compact only once this task is idle, with no turn{tasks} running.", harness.label());
         }
         let swap_fx = slot_guard
             .as_ref()
@@ -2741,7 +2808,10 @@ impl Transport {
     /// Wain's queue: pi and grok always, OpenCode from 2.
     pub fn steers(&self) -> bool {
         match self {
-            Transport::Pi(_) | Transport::Grok(_) => true,
+            // A compaction opens no run, so a prompt waits in Wain's queue
+            // for its close instead.
+            Transport::Pi(client) => !client.compacting(),
+            Transport::Grok(_) => true,
             Transport::OpenCode(session) => session.steers,
             _ => false,
         }
@@ -3033,6 +3103,26 @@ impl Session {
         // After the write: a prompt that never reached the child starts
         // nothing, and the command's error is what the frontend acts on.
         let mut next = self.status.lock().await.on_send();
+
+        // pi's compaction runs as the turn `on_send` just opened, started
+        // here rather than in `deliver_prompt` since closing it takes the
+        // tracker. Its answer can only land once this send lets the slot go.
+        if let Transport::Pi(client) = &self.stdin {
+            if crate::bots::compact::is_compact(prompt, attachment_paths) {
+                client.set_compacting(true);
+                let epoch = self.status.lock().await.epoch();
+                tokio::spawn(run_pi_compaction(
+                    self.id.clone(),
+                    client.clone(),
+                    epoch,
+                    self.seq.clone(),
+                    self.status.clone(),
+                    self.queued.clone(),
+                    self.stdin.clone(),
+                    app.clone(),
+                ));
+            }
+        }
 
         // A prompt pi handled itself starts no run, so nothing will ever close
         // the turn the send just opened — and the composer, already busy
@@ -3960,9 +4050,10 @@ async fn deliver_prompt(
     // Codex, pi and fx expand no `/compact` typed as a prompt — Codex and fx
     // hand it to the model as text, pi runs only extension commands — so each
     // is routed to its own compaction below, with nothing riding along.
-    let compact = text.trim() == crate::bots::compact::COMPACT
-        && prepared.images.is_empty()
-        && (matches!(transport, Transport::Rpc(_) | Transport::Pi(_))
+    let compact = crate::bots::compact::is_compact(prompt, attachment_paths)
+        && (matches!(transport, Transport::Rpc(_))
+            || (matches!(transport, Transport::Pi(_))
+                && matches!(delivery, crate::harness::pi::Delivery::WhenIdle))
             || (send && matches!(transport, Transport::Fx(session) if session.compacts())));
     let lead_in = send && !compact && (!slash || fx || matches!(transport, Transport::Rpc(_)));
     let mut handover =
@@ -4072,7 +4163,8 @@ async fn deliver_prompt(
     }
 
     // Codex's and fx's compactions open a turn of their own, closed as any
-    // other. pi's answers once done and opens no run, so the caller closes it.
+    // other. pi's opens none, and [`Session::send_msg`] runs it as the turn
+    // that send opens, off the session's lock.
     if compact {
         match transport {
             Transport::Rpc(thread) => {
@@ -4080,10 +4172,9 @@ async fn deliver_prompt(
                 handover.sent();
                 return Ok((given, true));
             }
-            Transport::Pi(client) => {
-                crate::harness::pi::compact(client).await?;
+            Transport::Pi(_) => {
                 handover.sent();
-                return Ok((given, false));
+                return Ok((given, true));
             }
             Transport::Fx(session) => {
                 let before = crate::bots::compact::occupancy(session_id).await;
@@ -6133,5 +6224,19 @@ mod tests {
 
         assert_eq!(tracker.mark_read(false), Some(SessionStatus::Completed));
         assert_eq!(tracker.mark_read(false), None, "already unread");
+    }
+
+    /// pi's compaction opens no run, so a prompt sent while it runs waits in
+    /// Wain's queue rather than being steered into nothing, on every clone of
+    /// the client, and pi steers again once it is over.
+    #[tokio::test]
+    async fn pi_steers_again_only_once_its_compaction_is_over() {
+        let client = crate::harness::pi::rpc::PiClient::detached();
+        let transport = Transport::Pi(client.clone());
+        assert!(transport.steers());
+        client.set_compacting(true);
+        assert!(!transport.steers());
+        client.set_compacting(false);
+        assert!(transport.steers());
     }
 }

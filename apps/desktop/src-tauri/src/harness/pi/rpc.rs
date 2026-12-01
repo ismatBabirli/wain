@@ -105,6 +105,10 @@ pub struct PiClient {
     /// `stopping`'s reason: the mapper reads it and an in-place model switch
     /// writes it, and the client is what both hold.
     context_window: Arc<AtomicU64>,
+    /// Set while a compaction Wain asked for runs ([`super::compact`]). pi
+    /// opens no run for one, so there is nothing to steer a prompt into: a
+    /// send meanwhile waits in Wain's queue for the compaction's close.
+    compacting: Arc<AtomicBool>,
 }
 
 impl PiClient {
@@ -119,6 +123,7 @@ impl PiClient {
             next_id: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
+            compacting: Arc::new(AtomicBool::new(false)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         }
@@ -164,6 +169,16 @@ impl PiClient {
     /// Whether a dialog arriving now belongs to a run the reader stopped.
     pub fn stopping(&self) -> bool {
         self.stopping.load(Relaxed)
+    }
+
+    /// Marks a compaction Wain asked for as running, or over.
+    pub fn set_compacting(&self, on: bool) {
+        self.compacting.store(on, Relaxed);
+    }
+
+    /// Whether a compaction Wain asked for is running.
+    pub fn compacting(&self) -> bool {
+        self.compacting.load(Relaxed)
     }
 
     /// Sends a command and waits for its answer, up to [`REQUEST_TIMEOUT`].
@@ -312,6 +327,7 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
+            compacting: Arc::new(AtomicBool::new(false)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         }
@@ -492,6 +508,7 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
+            compacting: Arc::new(AtomicBool::new(false)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         };
@@ -519,6 +536,7 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
+            compacting: Arc::new(AtomicBool::new(false)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         };
@@ -551,6 +569,7 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(1)),
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
+            compacting: Arc::new(AtomicBool::new(false)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         };

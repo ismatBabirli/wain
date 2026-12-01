@@ -34,6 +34,12 @@ pub const WINDOW_SHARE: f64 = 0.5;
 /// command; Codex, pi and fx are routed to their own compaction in the send path.
 pub const COMPACT: &str = "/compact";
 
+/// Whether a send is a bare `/compact`, the one a harness's own compaction
+/// call stands in for. Anything attached makes it a prompt for the model.
+pub fn is_compact(prompt: &str, attachment_paths: &[String]) -> bool {
+    prompt.trim() == COMPACT && attachment_paths.is_empty()
+}
+
 /// Lowers both limits for testing: `WAIN_AUTO_COMPACT_IDLE_SECS` replaces
 /// every harness's idle time, `WAIN_AUTO_COMPACT_TOKENS` every harness's
 /// threshold, each with one value.

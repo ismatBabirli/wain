@@ -431,7 +431,8 @@ pub async fn send_prompt(
 }
 
 /// Compacts the conversation. pi answers once the summary is written and
-/// opens no run, so this waits as long as a summary can take.
+/// opens no run, so this waits as long as a summary can take — off the
+/// session's lock, as the turn the send opened (`run_pi_compaction`).
 pub async fn compact(client: &PiClient) -> Result<()> {
     client.request_within("compact", json!({}), std::time::Duration::from_secs(600)).await?;
     Ok(())
