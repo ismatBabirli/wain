@@ -15,9 +15,9 @@ How Wain is run, kept beside `CLAUDE.md`'s engineering rules. **Where this file 
 - **Pictures of the app are captured from Wain's own code**; retake one after changing what it shows:
   - The docs' server-setup screenshots: `node scripts/docs-screenshots.mjs` against the desktop's dev server (the script says how).
   - The homepage's phone stills (`hero-mobile*.webp`) are the live app window captured at 1x (dark) and 1.2x (light), and its bot scene's video (`bots/changelog-0.42.mp4`) is `/changelog` with the story's made-up 0.42 release added on top, scrolling. The bots-video demo's `homepage.jpg` and `changelog.mp4` are the same captures.
-  - The What's New iPhone pictures and the site's `changelog/iphone.png` come from `demo/whats-new-illustrations.html?art=…`; their QR code (`src/demo/appStoreQr.ts`) is Wain's App Store link, made with the `qrcode` crate.
+  - The What's New iPhone pictures and the site's `changelog/iphone.png` come from `demo/whats-new-illustrations.html?art=…`; their QR code (`src/lib/appStore.ts`, which the app's Pair a phone, Settings → Servers and iPhone card draw too) is Wain's App Store link, made with the `qrcode` crate.
   - `brand/build.py` also draws the red profile picture, and the brand video's `src/marks.js` carries Wain's mark and lockup from `brand/`.
-- **The App Store link** is Wain's listing, `id6839484995`, and stays dead until App Review approves the app. Until then `APP_STORE` in `apps/web/src/lib/links.ts` is empty, which hides the site's iPhone line; set it once the listing is live.
+- **The App Store link** is Wain's listing, `id6839484995`, live since 1 Dec 2026 (iPhone 0.2.0). `APP_STORE` in `apps/web/src/lib/links.ts` is still empty, which hides the site's iPhone line; setting it is what puts the line back.
 - **No vendor colours** (`pluginBrand.ts`) and no PostHog key in the docs but `DOCS_POSTHOG_KEY`. The updater trusts only Wain's key; its private half is in `~/projects/infra/services/wain/.env`, encrypted.
 - **No onboarding song**: `startOnboardingMusic` does nothing (`welcomeSounds.ts`).
 - **Apple team `FBH9JL8MB9`** (Ismat's). **The iPhone app is `com.plorigo.wain.ios`**, Plorigo's namespace on that team; the site's push relay pins pushes to it. The Mac app and its server are `com.wainhq.wain`.

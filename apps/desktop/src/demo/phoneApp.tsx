@@ -1,0 +1,120 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import React, { useEffect, useState } from "react";
+import ReactDOM from "react-dom/client";
+
+import PairPhoneDialog from "@/components/PairPhoneDialog";
+import PhoneAppCard from "@/components/PhoneAppCard";
+import ServersSettings from "@/components/settings/ServersSettings";
+import { Button } from "@/components/ui/button";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import DemoThemeBar from "@/demo/ThemeBar";
+import "../App.css";
+
+/// Every place the iPhone app's App Store link shows (#157), the real
+/// components with Rust stubbed: Settings → Servers with its iPhone app row,
+/// the one-time card in the corner, and Pair a phone opened from either.
+/// `?remote=off` opens Pair a phone on a Mac with no public address yet. The
+/// log under the page is every link the page asked to open.
+
+let remoteOn = new URLSearchParams(location.search).get("remote") !== "off";
+const remote = () => ({ on: remoteOn, address: remoteOn ? "wss://demo-mac.relay.wainhq.com" : null, error: null });
+const listeners = new Set<(line: string) => void>();
+const log = (line: string) => listeners.forEach((l) => l(line));
+
+/// A made-up pairing code: the shape of one, holding nothing.
+function fakePairingQr(): string {
+  const n = 25;
+  let seed = 7;
+  const dark = (x: number, y: number) => {
+    const finder = (fx: number, fy: number) => {
+      const dx = x - fx;
+      const dy = y - fy;
+      if (dx < 0 || dy < 0 || dx > 6 || dy > 6) return null;
+      return dx === 0 || dy === 0 || dx === 6 || dy === 6 || (dx > 1 && dx < 5 && dy > 1 && dy < 5);
+    };
+    const f = finder(0, 0) ?? finder(n - 7, 0) ?? finder(0, n - 7);
+    if (f !== null) return f;
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % 3 === 0;
+  };
+  let d = "";
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (dark(x, y)) d += `M${x} ${y}h1v1h-1z`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges"><path d="${d}" fill="#000"/></svg>`;
+}
+
+mockIPC(async (cmd, args) => {
+  const call =
+    cmd === "server_invoke"
+      ? (args as { server: string; cmd: string; args: Record<string, unknown> })
+      : { server: "local", cmd, args: args as Record<string, unknown> };
+  switch (call.cmd) {
+    case "list_servers":
+    case "mcp_assistants":
+      return [];
+    case "get_remote_access":
+      return remote();
+    case "set_remote_access":
+      remoteOn = Boolean(call.args.on);
+      return remote();
+    case "remote_access_qr":
+      return fakePairingQr();
+    case "plugin:opener|open_url":
+      log(`open ${String(call.args.url)}`);
+      return null;
+    default:
+      return null;
+  }
+});
+
+function Demo() {
+  const [lines, setLines] = useState<string[]>([]);
+  const [card, setCard] = useState(true);
+  const [pairing, setPairing] = useState(false);
+  useEffect(() => {
+    const add = (line: string) => setLines((l) => [...l, line]);
+    listeners.add(add);
+    return () => void listeners.delete(add);
+  }, []);
+  return (
+    <TooltipProvider>
+      {/* The bar is fixed to the bottom-left, the card's own corner; a
+          transformed box is what a fixed child lays out in instead. */}
+      <div className="fixed top-0 right-0 z-50 h-56 w-60" style={{ transform: "translateZ(0)" }}>
+        <DemoThemeBar />
+      </div>
+      <main className="mx-auto flex max-w-160 flex-col gap-7 px-8 pt-10 pb-48">
+        <header className="flex flex-col gap-1">
+          <h1 className="text-base font-medium">Servers</h1>
+          <p className="text-ui text-muted-foreground">
+            Ask your bot or any session to set one up for you. No need to add each by hand.
+          </p>
+        </header>
+        <ServersSettings />
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" disabled={card} onClick={() => setCard(true)}>
+            Show the card again
+          </Button>
+          <pre data-testid="log" className="text-xs text-muted-foreground">
+            {lines.join("\n") || "no links opened yet"}
+          </pre>
+        </div>
+      </main>
+      {card && (
+        <PhoneAppCard
+          onDismiss={() => setCard(false)}
+          onPair={() => {
+            setCard(false);
+            setPairing(true);
+          }}
+        />
+      )}
+      {pairing && <PairPhoneDialog server="local" label="this Mac" onClose={() => setPairing(false)} />}
+    </TooltipProvider>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <Demo />
+  </React.StrictMode>,
+);

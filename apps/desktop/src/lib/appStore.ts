@@ -1,7 +1,16 @@
-/// Wain's App Store link (https://apps.apple.com/app/id6839484995) as a QR code:
-/// version 3, error level M, one string per row, 1 dark. Made once with the
-/// `qrcode` crate the CLI already uses, rather than a QR package here, since
-/// only this demo draws one.
+import { openUrl } from "@tauri-apps/plugin-opener";
+
+/// The iPhone app's App Store listing. No storefront in the path, so Apple
+/// sends each reader to their own country's store.
+export const APP_STORE_URL = "https://apps.apple.com/app/id6839484995";
+
+/// The listing in the reader's own browser, never in Wain's.
+export const openAppStore = () => void openUrl(APP_STORE_URL).catch(console.error);
+
+/// `APP_STORE_URL` as a QR code: version 3, error level M, one string per row,
+/// 1 dark. Made once with the `qrcode` crate the CLI already uses, rather than
+/// a QR package here, since this one link is the only code the app draws
+/// itself. A changed URL means a new matrix from that crate.
 export const APP_STORE_QR = [
   "11111110110010011111001111111",
   "10000010100110110010001000001",

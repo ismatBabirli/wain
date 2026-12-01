@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   announcement,
@@ -107,5 +107,40 @@ describe("highlights", () => {
     const old = withItems("0.30.0", true, [{ title: "X", body: "", media: [] }]);
     expect(desktopHighlights(old)).toEqual([]);
     expect(announcement([old], "0.30.0", "0.29.0").release?.version).toBe("0.30.0");
+  });
+});
+
+describe("the iPhone app's card", () => {
+  /// changelog.ts reads the store at load, so each case loads it afresh.
+  async function load(stored: Record<string, string>) {
+    vi.stubGlobal("localStorage", {
+      get length() {
+        return Object.keys(stored).length;
+      },
+      getItem: (k: string) => stored[k] ?? null,
+      setItem: (k: string, v: string) => void (stored[k] = v),
+    });
+    vi.resetModules();
+    return import("@/lib/changelog");
+  }
+
+  it("is never shown to a fresh install", async () => {
+    try {
+      expect((await load({})).phoneAppDue()).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("is shown to an install from before, until it is dealt with", async () => {
+    try {
+      const stored = { "ade.changelogSeen": '"0.38.0"' };
+      const first = await load(stored);
+      expect(first.phoneAppDue()).toBe(true);
+      first.markPhoneAppSeen();
+      expect((await load(stored)).phoneAppDue()).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

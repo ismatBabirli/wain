@@ -1,6 +1,8 @@
-import { Bot, Check, CircleArrowUp, Copy, Globe, GlobeOff, Link2, MoreHorizontal, Plus, QrCode, RotateCw } from "lucide-react";
+import { ArrowUpRight, Bot, Check, CircleArrowUp, Copy, Globe, GlobeOff, Link2, MoreHorizontal, Plus, QrCode, RotateCw, Smartphone } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import AppStoreQr from "@/components/AppStoreQr";
+import PairPhoneDialog from "@/components/PairPhoneDialog";
 import CommandChip from "@/components/settings/CommandChip";
 import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
 import SettingsHeaderAction from "@/components/settings/headerAction";
@@ -26,6 +28,7 @@ import Spinner from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { useCopied } from "@/hooks/useCopied";
 import { useOrgLink } from "@/hooks/useOrgLink";
+import { openAppStore } from "@/lib/appStore";
 import { boatAsleep, resumeBoat } from "@/lib/boat";
 import { relativeTime } from "@/lib/format";
 import { MACHINE } from "@/lib/platform";
@@ -299,6 +302,7 @@ export default function ServersSettings() {
         ))}
         {servers.length > 0 && <ShareMachinesRow />}
       </div>
+      <PhoneAppRow />
 
       <AddServerDialog
         open={adding}
@@ -316,7 +320,7 @@ export default function ServersSettings() {
       {installing && <ServerSetupDialog {...installing} onClose={() => setInstalling(null)} />}
       {pairing && <ConnectAssistantDialog server={pairing.id} name={pairing.name} onClose={() => setPairing(null)} />}
       {pairingPhone && (
-        <PairDialog
+        <PairPhoneDialog
           server={pairingPhone.id}
           name={pairingPhone.named ? pairingPhone.name : undefined}
           label={pairingPhone.name}
@@ -336,6 +340,36 @@ export default function ServersSettings() {
         />
       )}
     </>
+  );
+}
+
+/// The iPhone app, for anyone yet to get it (#157): its App Store code and
+/// link, and Pair a phone for this machine, the server a phone fresh from the
+/// store most likely wants first. Every other server pairs from its own ⋯.
+function PhoneAppRow() {
+  const [pairing, setPairing] = useState(false);
+  return (
+    <div className="flex items-center gap-3 py-1.5 pl-4.5">
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="text-ui font-medium">iPhone app</span>
+        <span className="text-ui text-muted-foreground">
+          Every task on every machine, with questions to answer and permissions to allow. Scan the code with the
+          iPhone's Camera to get it.
+        </span>
+        <div className="flex items-center gap-1.5 pt-1.5">
+          <Button variant="secondary" size="sm" onClick={openAppStore}>
+            <ArrowUpRight />
+            App Store
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => setPairing(true)}>
+            <Smartphone />
+            Pair a phone
+          </Button>
+        </div>
+      </div>
+      <AppStoreQr size={88} className="rounded-md ring-1 ring-border" />
+      {pairing && <PairPhoneDialog server={LOCAL} label={`this ${MACHINE}`} onClose={() => setPairing(false)} />}
+    </div>
   );
 }
 
@@ -619,126 +653,8 @@ function PairButton() {
       <button type="button" aria-label="Pair a phone" onClick={() => setOpen(true)} className={STRIP_ICON}>
         <QrCode className="size-3.5" />
       </button>
-      {open && <PairDialog server={LOCAL} label={`this ${MACHINE}`} onClose={() => setOpen(false)} />}
+      {open && <PairPhoneDialog server={LOCAL} label={`this ${MACHINE}`} onClose={() => setOpen(false)} />}
     </>
-  );
-}
-
-/// The phone's way in to one server (#23): a QR of that server's public
-/// address, token and name, which the server itself draws. It carries the
-/// token, so it is fetched while this is mounted and gone with it. A server
-/// with no public address gets the switch for one, and never a Turn off: a
-/// restart drops every client, and an app reaching it by that address could
-/// not get back in.
-function PairDialog({
-  server,
-  name,
-  label,
-  onClose,
-}: {
-  server: string;
-  /// What the phone will call the server. None lets the server name itself.
-  name?: string;
-  /// How this copy names the server.
-  label: string;
-  onClose: () => void;
-}) {
-  const [remote, setRemote] = useState<RemoteAccess | null>(null);
-  const [svg, setSvg] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [old, setOld] = useState(false);
-  const [turningOn, setTurningOn] = useState(false);
-
-  useEffect(() => {
-    let live = true;
-    let unlisten: (() => void) | undefined;
-    void listen<RemoteAccess>("remote_access_changed", ({ payload, server: from }) => {
-      if (from === server) setRemote(payload);
-    }).then((off) => {
-      if (!live) return off();
-      unlisten = off;
-      void invoke<RemoteAccess>("get_remote_access", {}, server)
-        .then((now) => live && setRemote(now))
-        .catch((e) => {
-          if (!live) return;
-          // A server from before #23 answers this on a Mac alone.
-          if (String(e).includes("unknown command")) setOld(true);
-          else setError(String(e));
-        });
-    });
-    return () => {
-      live = false;
-      unlisten?.();
-    };
-  }, [server]);
-
-  const address = remote?.on ? remote.address : null;
-  useEffect(() => {
-    if (!address) return;
-    let live = true;
-    setSvg(null);
-    setError(null);
-    void invoke<string>("remote_access_qr", { name }, server)
-      .then((qr) => live && setSvg(qr))
-      .catch((e) => live && setError(String(e)));
-    return () => {
-      live = false;
-    };
-  }, [server, name, address]);
-
-  const turnOn = () => {
-    setTurningOn(true);
-    void invoke<RemoteAccess>("set_remote_access", { on: true }, server)
-      .then(setRemote)
-      .catch((e) => setError(String(e)))
-      .finally(() => setTurningOn(false));
-  };
-
-  const off = remote && !remote.on;
-  return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="max-w-80">
-        <DialogHeader>
-          <DialogTitle>Pair a phone</DialogTitle>
-          <DialogDescription>
-            {old
-              ? `${label} runs a Wain from before pairing from here. Update it from its ⋯ menu, or run this on it:`
-              : off
-                ? `A phone reaches ${label} through a public address, and it has none yet. The phone still needs the code to get in, and the relay can't read your traffic.`
-                : `Point the iPhone's Camera at this, or scan it from Wain's Add server. Anyone holding it can use ${label}.`}
-          </DialogDescription>
-        </DialogHeader>
-        {old ? (
-          <CommandChip command="wain server pair" />
-        ) : off ? (
-          <div className="flex flex-col items-end gap-2">
-            {error && <p className="self-stretch text-ui text-destructive">{error}</p>}
-            <Button size="sm" disabled={turningOn} onClick={turnOn}>
-              {turningOn ? <Spinner className="size-3.5" /> : <Globe />}
-              Turn on public address
-            </Button>
-          </div>
-        ) : (
-          // White under the code whatever the theme: a scanner reads dark on light.
-          <div className="flex aspect-square min-w-0 flex-col items-center justify-center gap-2.5 rounded-lg bg-white p-3">
-            {svg ? (
-              <img alt="Pairing QR code" className="size-full" src={`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`} />
-            ) : error || (remote?.on && !address && remote.error) ? (
-              <p className="px-3 text-center text-ui text-black/60">{error ?? remote?.error}</p>
-            ) : (
-              <>
-                <Spinner className="size-4 text-black/40" />
-                {remote?.on && !address && (
-                  <p className="px-3 text-center text-ui text-black/60">
-                    Starting its public address. The first time takes about 30 seconds.
-                  </p>
-                )}
-              </>
-            )}
-          </div>
-        )}
-      </DialogContent>
-    </Dialog>
   );
 }
 
