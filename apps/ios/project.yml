@@ -25,6 +25,9 @@ targets:
       # Bot faces: the app's Blobatar bundled for JavaScriptCore, the Island's own copy.
       - path: ../island/Island/botface.js
         buildPhase: resources
+      # Mermaid's tiny build for ```mermaid fences, the one Android ships, so the two never drift.
+      - path: ../android/app/src/main/assets/mermaid/mermaid.tiny.js
+        buildPhase: resources
       # The extension's dressing, for the simulator test that simctl push gives no extension.
       - path: WainNotify/Dress.swift
     dependencies:
