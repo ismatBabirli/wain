@@ -18,6 +18,11 @@ macro_rules! fail {
     };
 }
 
+// The server's static engine under the app's name, so the transcription
+// module spells one crate whichever build it is in. See Cargo.toml.
+#[cfg(all(feature = "serve", not(feature = "desktop")))]
+extern crate transcribe_serve as transcribe_cpp;
+
 pub mod accounts;
 pub mod agent_updates;
 pub mod analytics;
@@ -106,6 +111,8 @@ pub mod cloud;
 #[cfg(feature = "desktop")]
 pub mod file_picker;
 #[cfg(feature = "desktop")]
+pub mod network;
+#[cfg(feature = "desktop")]
 pub mod servers;
 pub mod session;
 pub mod share;
@@ -120,7 +127,7 @@ pub mod star;
 pub mod store;
 pub mod thin;
 pub mod title;
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "serve", feature = "desktop"))]
 #[path = "transcription/transcription.rs"]
 pub mod transcription;
 #[cfg(feature = "desktop")]
@@ -1066,7 +1073,7 @@ pub fn run() {
         })
         .manage(updater::PendingUpdate::default())
         .manage(quit::PendingQuit::default())
-        .manage(transcription::TranscriptionState::default())
+        .manage(transcription::recorder::TranscriptionState::default())
         .menu(quit::menu)
         .on_menu_event(|app, event| {
             if event.id() == quit::QUIT_ID {
@@ -1246,6 +1253,8 @@ pub fn run() {
             servers::add_ssh_server,
             servers::cancel_add_server,
             servers::set_server_on,
+            network::network_offline,
+            network::network_hint,
             servers::rename_server,
             servers::set_server_address,
             servers::trust_host_key,
@@ -1322,17 +1331,14 @@ pub fn run() {
             agent_updates::update_agent_in_terminal,
             agent_updates::install_agent_in_terminal,
             transcription::transcription_status,
-            transcription::download_transcription_model,
-            transcription::cancel_transcription_download,
-            transcription::delete_transcription_model,
-            transcription::select_transcription_model,
-            transcription::select_transcription_device,
-            transcription::set_transcription_mute,
-            transcription::start_transcription,
-            transcription::transcription_level,
-            transcription::stop_transcription,
-            transcription::retry_transcription,
-            transcription::cancel_transcription,
+            transcription::recorder::select_transcription_device,
+            transcription::recorder::set_transcription_mute,
+            transcription::recorder::set_transcribe_on,
+            transcription::recorder::start_transcription,
+            transcription::recorder::transcription_level,
+            transcription::recorder::stop_transcription,
+            transcription::recorder::retry_transcription,
+            transcription::recorder::cancel_transcription,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

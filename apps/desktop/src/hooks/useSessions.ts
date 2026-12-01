@@ -2,6 +2,7 @@ import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, s
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, isBotPath, keepBots, refreshBots, useBots } from "@/lib/bots";
 import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers } from "@/lib/servers";
+import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
 import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, withKept } from "@/lib/serverCache";
 import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptPrMark, prMarksChanged } from "@/hooks/usePrMarks";
@@ -9,7 +10,7 @@ import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import { CloudError, cloudIo, isCloud, onCloud, placeTask, setCloudFailure, setPlacing } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
 import { readDraft, writeDraft } from "@/hooks/useDraft";
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
 import { appendStreamingText, peekStreamingBlock, retireStreamingBlock, startStreamingBlock, type StreamingBlock } from "@/hooks/useStreamingBlock";
@@ -50,7 +51,7 @@ import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KE
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
-import { AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, BranchList, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent } from "../types/events";
+import { AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent } from "../types/events";
 
 const DEFAULT_EFFORT: Effort = "high";
 
@@ -447,7 +448,18 @@ export function useSessions() {
     // the turn and the child, and close only on their own `secret_answered`,
     // so no turn ending or task draining may strand them.
     const [secretAsks, setSecretAsks] = useState<Record<string, string[]>>({});
-    const [error, setError] = useState<string | null>(null);
+    const [error, setShownError] = useState<string | null>(null);
+    // A failure being offline explains is said by the offline line already.
+    const setError = useCallback((next: string | null) => {
+      if (!next || !offlineFailure(next)) setShownError(next);
+    }, []);
+    useEffect(
+      () =>
+        subscribeNetwork(() => {
+          if (networkOffline()) setShownError((now) => (now && offlineFailure(now) ? null : now));
+        }),
+      [],
+    );
     // Bumped by every navigation, so an action started before it and rejecting
     // after it can be told from one the reader is still standing next to.
     // Clearing the slot on the way in is only half of keeping it to its
@@ -1667,13 +1679,20 @@ const detachSession = async (sessionId: string) => {
   }
 };
 
-/// Hands a task to `botId`'s chat on the task's own server (#1395), detach's
-/// reverse. The row comes back hidden under the chat, which takes it out of the
-/// sidebar and into the bot's Tasks; what it started follows on `session_changed`.
-const attachSession = async (sessionId: string, botId: string) => {
+/// Hands a task to `bot`'s chat (#1395), detach's reverse, asked of the bot's
+/// server: a task on another machine is handed over there and its reports
+/// collected from the bot's. The row comes back hidden under the chat, which
+/// takes it out of the sidebar and into the bot's Tasks; a task elsewhere
+/// answers `null` and its row follows on `session_changed`, as does what it
+/// started.
+const attachSession = async (sessionId: string, bot: Bot) => {
   const fail = failUnlessLeft();
   try {
-    const updated = await invoke<SessionIndexItem | null>("attach_session", { sessionId, bot: botId });
+    const updated = await invoke<SessionIndexItem | null>(
+      "attach_session",
+      { sessionId, bot: bot.id },
+      serverOfPath(bot.path),
+    );
     if (!updated) return;
     setSessionIndexItems((prev) => prev.map((i) => (i.sessionId === sessionId ? updated : i)));
   } catch (e) {
@@ -1686,6 +1705,9 @@ const attachSession = async (sessionId: string, botId: string) => {
 /// the ones `wain session settle` and friends make.
 const applyIndexItem = (updated: SessionIndexItem) => {
   const { sessionId } = updated;
+  // The row's own server sent it, so it says where the session lives, over
+  // any note a card drawing it from elsewhere left.
+  noteSession(sessionId, serverOfPath(updated.cwd));
   // Settled from anywhere, the CLI included: its machine may be done with.
   if (updated.archived) void retireIfDone(serverOfPath(updated.cwd));
   indexWrites.set(sessionId, (indexWrites.get(sessionId) ?? 0) + 1);
@@ -2363,6 +2385,9 @@ const readServer = (server: ServerId) => {
       if (removed(server)) return;
       lastIndex.set(`${server}:${archived}`, items);
       answered.add(`${server}:sessions`);
+      // A remote answer noted its rows as it was qualified; This Mac's
+      // clears any note that sent one of its own sessions elsewhere.
+      if (server === LOCAL) for (const item of items) noteSession(item.sessionId, LOCAL);
       // A read outlived by a toggle is the side just left.
       if (archived !== showArchivedRef.current) return;
       // A pick moved while this server was out of reach sent no event here.

@@ -33,15 +33,17 @@ const remotes: Remote[] = [];
 const announce = () => void emit("servers_changed", remotes.map((r) => r.info));
 
 function addRemote(url: string, token: string, name: string, id = crypto.randomUUID().slice(0, 8)): ServerInfo {
-  const info: ServerInfo = { id, name, named: true, url, ssh: null, on: true, status: "connecting", stage: null, error: null, fix: null, release: null, beta: false, latest: null, app: false, restarting: false, boat: null, cloud: false, via: null };
+  const info: ServerInfo = { id, name, named: true, url, ssh: null, on: true, status: "connecting", stage: null, error: null, fix: null, release: null, beta: false, latest: null, app: false, transcription: false, restarting: false, boat: null, cloud: false, via: null };
   const remote: Remote = {
     info,
     conn: connect(
       url,
       token,
       (event, payload) => void emit("server_event", { server: id, event, payload }),
-      (status, error) => {
+      (status, error, welcome) => {
         remote.info = { ...remote.info, status, error: error ?? null };
+        // As `servers.rs` reads it: a Mac older than `transcription` says only `dictation`.
+        if (welcome) remote.info.transcription = !!(welcome.transcription || welcome.dictation);
         announce();
       },
     ),
@@ -53,6 +55,8 @@ function addRemote(url: string, token: string, name: string, id = crypto.randomU
 if (query.get("remote")) {
   addRemote(query.get("remoteUrl") ?? "ws://127.0.0.1:7319", query.get("remote")!, query.get("remoteName") ?? "vps", "vps1");
 }
+
+let transcribeOn: string | null = null;
 
 mockConvertFileSrc("macos");
 mockIPC(
@@ -113,6 +117,13 @@ mockIPC(
         announce();
         return cmd === "check_server_update" ? latest : cmd === "update_server" ? "restarting" : null;
       }
+      // "Transcribe on" is the app's own setting, which a `wain-serve` standing
+      // in for the core does not keep, so the page keeps it.
+      case "set_transcribe_on":
+        transcribeOn = (a.server as string | null) ?? null;
+        return null;
+      case "transcription_status":
+        return { ...((await local.call(cmd, a)) as object), transcribeOn };
       case "servers_behind":
         return remotes.filter((r) => r.info.latest && (r.info.beta || !a.beta)).map((r) => r.info.id);
       case "server_invoke": {
