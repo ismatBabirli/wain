@@ -3365,9 +3365,9 @@ pub fn deliver_report(
     })
 }
 
-/// Wain's hidden review into a bot's chat (#973): sent like the reader's own
-/// message, signed by nobody, and drawn as nothing, as the kickoff is. Boxed
-/// for the reason [`report_to_parent`] is.
+/// Wain's hidden prompt into a bot's chat, a review (#973) or a compaction
+/// (#131): sent like the reader's own message, signed by nobody, and drawn as
+/// nothing, as the kickoff is. Boxed for the reason [`report_to_parent`] is.
 pub fn send_review(
     session_id: String,
     prompt: String,

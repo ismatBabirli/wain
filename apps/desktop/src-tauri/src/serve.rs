@@ -670,6 +670,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     tokio::spawn(crate::stalls::run(sink.clone()));
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
+    tokio::spawn(crate::bots::compact::run(sink.clone()));
     tokio::spawn(crate::harness::opencode::service::run());
     // Agents this server spawns reach it through `wain`, so it serves the
     // socket the desktop app does — under `WAIN_HOME` where that is set.
@@ -1138,18 +1139,21 @@ impl Live {
                 .collect(),
             tasks: ids(&self.tasks),
             serving: ids(&self.serving),
+            queued: ids(&self.queued),
         }
     }
 }
 
-/// Which sessions are behind a card, hold background tasks, or hold only
-/// servers: what a client reads off `live_state` and the events after it, read
-/// here by the stall judge so it sees exactly what a client would.
+/// Which sessions are behind a card, hold background tasks, hold only servers
+/// or hold queued messages: what a client reads off `live_state` and the events
+/// after it, read here by the stall judge and idle compaction so each sees
+/// exactly what a client would.
 #[derive(Default)]
 pub struct LiveFlags {
     pub asking: std::collections::HashSet<String>,
     pub tasks: std::collections::HashSet<String>,
     pub serving: std::collections::HashSet<String>,
+    pub queued: std::collections::HashSet<String>,
 }
 
 pub fn live_flags() -> LiveFlags {
