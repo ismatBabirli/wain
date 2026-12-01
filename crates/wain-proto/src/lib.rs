@@ -54,8 +54,9 @@ pub mod login;
 /// message and passes no answer back, so the asking bot waits on nothing.
 /// v25 added `detach_session`, which an older app reads as a broken CLI, and
 /// v26 `attach_session`, v27 `issue_card`, v28 the secret verbs, v29 the
-/// transcription verbs.
-pub const PROTOCOL_VERSION: u32 = 29;
+/// transcription verbs. v31 added `cancel_secret`, which an older app
+/// reads as a broken CLI.
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -158,6 +159,7 @@ impl Request {
             | Request::CancelTranscriptionDownload(_)
             | Request::DeleteTranscription(_)
             | Request::SelectTranscription(_) => 29,
+            Request::CancelSecret(_) => 31,
         }
     }
 }
@@ -229,6 +231,7 @@ pub enum Request {
     CancelTranscriptionDownload(TranscriptionModelRef),
     DeleteTranscription(TranscriptionModelRef),
     SelectTranscription(TranscriptionModelRef),
+    CancelSecret(CancelSecret),
 }
 
 /// A catalog model by id, like `parakeet-unified-en-0.6b`.
@@ -409,6 +412,16 @@ pub struct RequestSecret {
     /// Where the user makes or finds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// An agent taking back its own open secret card in `session_id`'s chat, by
+/// name: asking again replaces a card, so a name has at most one open there.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelSecret {
+    /// The calling session: only its own cards are found.
+    pub session_id: String,
+    pub name: String,
 }
 
 /// A secret saved on this machine, by name.
@@ -1205,6 +1218,9 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bot: bool,
     },
+    /// `withdrawn` is false where no card for `name` was open in that chat:
+    /// answered, declined, taken back already, or never asked there.
+    SecretCancelled { name: String, withdrawn: bool },
     /// Where a saved secret's file is on this machine.
     SecretPath { name: String, path: String },
     Secrets { secrets: Vec<SecretSummary> },
@@ -1686,6 +1702,8 @@ mod tests {
         for request in &transcription {
             assert_eq!(Envelope::new(request.clone()).v, 29, "{request:?}");
         }
+        let cancel = Request::CancelSecret(Default::default());
+        assert_eq!(Envelope::new(cancel.clone()).v, 31);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1701,6 +1719,7 @@ mod tests {
             .chain([&ask, &detach, &attach, &issues])
             .chain(&secrets)
             .chain(&transcription)
+            .chain([&cancel])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

@@ -41,6 +41,12 @@ A permission card is answered to the child that asked, so it dies with the child
 
 Asking again for a name whose card is still open in that session closes the old one as `replaced`, which draws no row.
 
+## Taking a card back
+
+**`wain secret cancel NAME` closes the calling session's open card for NAME as `withdrawn`** (#124), so an agent that found another way in never leaves a card for the user to decline. By name, since asking again replaces a card and a name has at most one open per chat. It logs `secret_answered` with `withdrawn` and drops the card from `pending.json`, so every client closes it the way it closes any answered card, and nothing is sent to the agent. `withdrawn` draws no row, like `replaced`: the agent says why in its own reply. The desktop and the phones draw only `saved`, `declined` and `used`, so none needed a change to draw nothing. A session finds only its own cards, never another session's, and never a card relayed into a bot's chat from a task: that one is the task's to take back. None open answers `withdrawn: false`, which the CLI says in words and exits 0, since the card is gone either way.
+
+A bot's task on another machine takes back its ask the same way, on its own server. The bot's server needs nothing new: the ask is gone from the task's next collect answer (every 10s), so `close_vanished` closes the relayed card with no row, as it does for a replaced ask or a settled task. An answer the reader sends in between finds no ask there (`secret_deliver` answers false), and the card says nothing was sent until that collect closes it.
+
 ## Masking is a safety net
 
 `secrets::mask` blanks any value saved here (6 characters or more) out of events at three places: in `ingest_event` (so a push notification built from the event is masked too), in `Sink::emit` for every `agent_event` (which covers the cards each harness emits itself), and in `append_session_event` before the log. `parse_failures.jsonl` lines are masked the same way. It matches the raw and the JSON-escaped form. A value split across deltas, encoded or reformatted gets through, and the model has already seen whatever a command printed. Nothing relies on it.

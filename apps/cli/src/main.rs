@@ -78,7 +78,7 @@ enum Command {
     /// Make, list, message, rename and delete bots.
     #[command(subcommand, arg_required_else_help = true)]
     Bot(bot::BotCommand),
-    /// Ask the user for a token or password privately, and find saved ones.
+    /// Ask the user for a token or password privately, take a card back, and find saved ones.
     #[command(subcommand, arg_required_else_help = true)]
     Secret(secret::SecretCommand),
     /// Drive this session's browser: open pages, read them, click and type.
