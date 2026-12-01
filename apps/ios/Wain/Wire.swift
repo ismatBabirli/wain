@@ -165,9 +165,14 @@ struct Welcome: Decodable {
     let dev: Bool?
     /// A hash of the server's token, so the same machine reached two ways is one (`serverId`).
     let identity: String?
+    /// Wain.app's own server, not a `wain-serve`. Absent before #137, when `dictation` alone said so.
+    let app: Bool?
+
+    /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
+    var isApp: Bool { app ?? (dictation == true) }
 
     /// Wain on a Mac, whose server follows the app's own updates.
-    var macApp: Bool { dictation == true && release == nil && dev != true }
+    var macApp: Bool { isApp && release == nil && dev != true }
 }
 
 /// One index entry. Fields the phone does not read are left undecoded, so a

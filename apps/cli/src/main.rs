@@ -16,6 +16,7 @@ mod library;
 mod machine;
 mod routine;
 mod secret;
+mod transcription;
 mod setup;
 mod upload;
 use draft::DraftCommand;
@@ -99,6 +100,10 @@ enum Command {
     /// `gh auth token` or GITHUB_TOKEN.
     #[command(arg_required_else_help = true, hide = true)]
     Upload(upload::Upload),
+    /// The speech-to-text models on this machine's server: list, download,
+    /// use, delete. Phones and desktops dictating here use the one in use.
+    #[command(subcommand, arg_required_else_help = true)]
+    Transcription(transcription::TranscriptionCommand),
     /// The machines this one reaches: add, list, rename, connect, remove.
     #[command(subcommand, arg_required_else_help = true)]
     Machine(machine::MachineCommand),
@@ -556,6 +561,7 @@ fn run() -> Result<(), String> {
         Command::Draft(command) => draft::run(command),
         Command::Bot(command) => bot::run(command),
         Command::Secret(command) => secret::run(command),
+        Command::Transcription(command) => transcription::run(command),
         Command::Browser(args) => browser(args),
         Command::Video(VideoCommand::Add(args)) => add_media(args.file, args.name, args.session, false),
         Command::Image(ImageCommand::Add(args)) => add_media(args.file, args.name, args.session, true),
@@ -591,10 +597,12 @@ fn machine_refusal(command: &Command) -> Option<String> {
         | Command::Share(_)
         | Command::New(_)
         | Command::Ls(_)
-        | Command::Send(_) => None,
+        | Command::Send(_)
+        // A server reached over SSH is where models are managed from afar.
+        | Command::Transcription(_) => None,
         Command::Bot(command) => bot::machine_refusal(command),
         // These act on this machine, or on nothing a server answers.
-        _ => Some("--machine takes session, draft, issue, browser, share and bot commands".into()),
+        _ => Some("--machine takes session, draft, issue, browser, share, bot and transcription commands".into()),
     }
 }
 
@@ -2042,6 +2050,18 @@ mod tests {
         let mut zsh = Vec::new();
         clap_complete::generate(clap_complete::Shell::Zsh, &mut completion_command(), "wain", &mut zsh);
         assert!(!String::from_utf8(zsh).unwrap().contains("Upload screenshots"));
+    }
+
+    /// Models are managed on a server from wherever the reader sits.
+    #[test]
+    fn machine_takes_transcription_commands() {
+        for argv in [
+            &["wain", "--machine", "vps", "transcription", "ls"][..],
+            &["wain", "--machine", "vps", "transcription", "download", "canary-180m-flash"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(machine_refusal(&cli.command), None, "{argv:?}");
+        }
     }
 
     /// Every bot verb rides `--machine` to that machine's server, `--ask`
