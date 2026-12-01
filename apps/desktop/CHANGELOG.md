@@ -32,7 +32,7 @@ reads:
 ### New
 
 - **Wain for iPhone is on the App Store.** Version 0.2.0 is out for
-  iPhone and iPad. [Get it on the App Store](https://apps.apple.com/us/app/wain-ai-bots-coding-agents/id6839484995).
+  iPhone and iPad. [Get it on the App Store](https://apps.apple.com/app/id6839484995).
 
   New since 0.1.0: Home, Bots, Tasks and Routines tabs, with what waits
   on you at the top of Home. A mic in every composer. New task asks for

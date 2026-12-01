@@ -7,7 +7,7 @@ its own worktree, diff view, PR panel, issue panel and embedded browser.
 ## Download
 
 - **Mac, Windows and Linux:** [wainhq.com/download](https://www.wainhq.com/download). Windows and Linux are in beta.
-- **iPhone and iPad:** [Wain on the App Store](https://apps.apple.com/us/app/wain-ai-bots-coding-agents/id6839484995).
+- **iPhone and iPad:** [Wain on the App Store](https://apps.apple.com/app/id6839484995).
 
 Wain is open source under the Apache License 2.0; see [LICENSE](LICENSE) and
 [NOTICE](NOTICE).
