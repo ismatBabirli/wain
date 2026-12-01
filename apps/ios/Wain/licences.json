@@ -31,6 +31,14 @@
    ]
   },
   {
+   "name": "mermaid",
+   "licence": "MIT",
+   "copyright": "Copyright (c) 2014 - 2022 Knut Sveidqvist",
+   "covers": [
+    "mermaid.tiny.js"
+   ]
+  },
+  {
    "name": "thinking-orbs",
    "licence": "MIT",
    "copyright": "Copyright (c) 2026 Yogesh",
