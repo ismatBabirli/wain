@@ -7,6 +7,7 @@ import com.wainhq.wain.model.SentTo
 import com.wainhq.wain.model.Unread
 import com.wainhq.wain.model.botItems
 import com.wainhq.wain.model.botRows
+import com.wainhq.wain.model.botShots
 import com.wainhq.wain.model.chatTime
 import com.wainhq.wain.model.currentTool
 import com.wainhq.wain.model.inReviewTurn
@@ -20,6 +21,7 @@ import com.wainhq.wain.store.orderBots
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.BotAvatar
+import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.wire.Lesson
 import com.wainhq.wain.wire.PrMark
 import com.wainhq.wain.wire.arr
@@ -309,5 +311,39 @@ class BotTest {
 
         val old = orderBots(list("""[{"id":"x","name":"X","path":"/x"},{"id":"y","name":"Y","path":"/y"}]""").map { "old" to it })
         assertEquals(listOf("x", "y"), old.map { it.second.id })
+    }
+
+    @Test
+    fun tappingAPictureInABotReplyPagesThroughThatReplyAlone() {
+        val reply = "Before\n\n![one](https://img.test/one.png)\n\nAfter that, /tmp/two.png beside /tmp/three.png\n\n![four](https://img.test/four.png)"
+        val items = listOf(
+            BotItem.User("me", "here", listOf(ImageRef(path = "/att/sent.png")), null, null),
+            BotItem.Assistant("reply", reply, null),
+            BotItem.Assistant("other", "Only /tmp/alone.png", null),
+        )
+        // Markdown image blocks first, then the paths named, the order the reply draws them in.
+        assertEquals(
+            listOf(
+                ImageRef(url = "https://img.test/one.png"),
+                ImageRef(url = "https://img.test/four.png"),
+                ImageRef(path = "/tmp/two.png"),
+                ImageRef(path = "/tmp/three.png"),
+            ),
+            botShots(items, ImageRef(path = "/tmp/three.png"))!!.map { it.ref },
+        )
+        assertEquals(listOf(ImageRef(path = "/tmp/alone.png")), botShots(items, ImageRef(path = "/tmp/alone.png"))!!.map { it.ref })
+        // The reader's own pictures page among themselves, never with a reply's.
+        assertEquals(listOf(ImageRef(path = "/att/sent.png")), botShots(items, ImageRef(path = "/att/sent.png"))!!.map { it.ref })
+        assertNull(botShots(items, ImageRef(path = "/tmp/nowhere.png")))
+    }
+
+    @Test
+    fun aPictureAReplyShowsTwiceIsOnePage() {
+        val reply = "![a](https://img.test/a.png)\n\nThen /tmp/b.png\n\n![a again](https://img.test/a.png)"
+        val items = listOf(BotItem.Assistant("r", reply, null))
+        assertEquals(
+            listOf(ImageRef(url = "https://img.test/a.png"), ImageRef(path = "/tmp/b.png")),
+            botShots(items, ImageRef(path = "/tmp/b.png"))!!.map { it.ref },
+        )
     }
 }

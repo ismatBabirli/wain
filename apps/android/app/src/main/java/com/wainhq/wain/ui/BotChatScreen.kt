@@ -55,6 +55,7 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.Shot
 import com.wainhq.wain.model.botItems
 import com.wainhq.wain.model.botRows
+import com.wainhq.wain.model.botShots
 import com.wainhq.wain.model.currentTool
 import com.wainhq.wain.model.inReviewTurn
 import com.wainhq.wain.model.plural
@@ -156,8 +157,7 @@ fun BotChatScreen(
         LocalCallSession provides key,
         LocalChatList provides list,
         LocalOpenImage provides { ref: ImageRef ->
-            val shots = items.filterIsInstance<BotItem.User>().flatMap { it.images }.map { Shot(it, "Image", it.path ?: it.url) }
-                .ifEmpty { listOf(Shot(ref, "Image", ref.path ?: ref.url)) }
+            val shots = botShots(items, ref) ?: listOf(Shot(ref, "Image", ref.path ?: ref.url))
             gallery = shots to shots.indexOfFirst { it.ref == ref }.coerceAtLeast(0)
         },
     ) {
