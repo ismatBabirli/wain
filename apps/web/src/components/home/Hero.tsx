@@ -43,7 +43,7 @@ export function Hero() {
               <WindowsButton from="hero" beta="text-[#A1A1A1] light:text-[#6B6B6B]" className="inline-flex h-10 items-center gap-2 rounded-[6px] border border-white/20 px-4 text-[14px] leading-5 font-medium text-white transition-colors hover:bg-white/10 light:border-black/15 light:text-[#0A0A0A] light:hover:bg-black/5" />
             </div>
           </div>
-          <PhonesLine className="mt-4 max-sm:hidden text-[14px] leading-5 tracking-[-0.01em] text-white/50 light:text-black/50" />
+          <PhonesLine from="hero" className="mt-4 max-sm:hidden text-[14px] leading-5 tracking-[-0.01em] text-white/50 light:text-black/50" />
         </div>
 
         <div className="relative mt-12 sm:left-1/2 sm:w-[min(1200px,calc(100vw-64px))] sm:-translate-x-1/2 lg:rounded-[12px] lg:shadow-[0_2px_50px_12px_#0000004D] light:lg:shadow-none">

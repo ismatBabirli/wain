@@ -31,9 +31,10 @@ export function WindowsButton({
   );
 }
 
-/// The hero's line under its buttons, pointing at the iPhone app. Android
-/// stays off it until `/download` has an Android card to point at.
-export function PhonesLine({ className }: { className: string }) {
+/// The line under the desktop buttons, in the hero and the closing band,
+/// pointing at the iPhone app. Android stays off it until `/download` has an
+/// Android card to point at.
+export function PhonesLine({ className, from }: { className: string; from: "hero" | "cta" }) {
   return (
     <p className={className}>
       Also on{" "}
@@ -41,7 +42,7 @@ export function PhonesLine({ className }: { className: string }) {
         href={APP_STORE}
         target="_blank"
         rel="noopener noreferrer"
-        onClick={() => posthog.capture("app_store_click", { from: "hero" }, { transport: "sendBeacon" })}
+        onClick={() => posthog.capture("app_store_click", { from }, { transport: "sendBeacon" })}
         className="text-white underline decoration-white/30 underline-offset-4 transition-colors hover:decoration-white light:text-[#0A0A0A] light:decoration-black/30 light:hover:decoration-black"
       >
         iPhone
