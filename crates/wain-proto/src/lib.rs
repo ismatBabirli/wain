@@ -134,7 +134,9 @@ impl Request {
             | Request::SetAside(_)
             | Request::ListShares(_) => 10,
             Request::SetRemoteAccess(_) => 11,
-            Request::OnMachine(_) => 12,
+            // Its inner request's too: an older app parses that inner request
+            // and drops fields it does not know before passing it on.
+            Request::OnMachine(on) => on.request.version().max(12),
             Request::AddVideo(_) => 13,
             Request::ShareMachines(_) => 14,
             Request::PairAssistant(_) | Request::ListAssistants | Request::RevokeAssistant(_) => 15,
@@ -1709,6 +1711,16 @@ mod tests {
             request: Box::new(Request::ListSessions(Default::default())),
         });
         assert_eq!(Envelope::new(elsewhere.clone()).v, 12);
+        // A newer request sent elsewhere keeps its own version, or an older
+        // app would drop what it cannot read and pass the rest on.
+        let stanced_elsewhere = Request::OnMachine(OnMachine {
+            machine: "vps".into(),
+            request: Box::new(Request::CreateSession(CreateSession {
+                permission_mode: Some("plan".into()),
+                ..Default::default()
+            })),
+        });
+        assert_eq!(Envelope::new(stanced_elsewhere).v, 32);
         let video = Request::AddVideo(AddVideo { session_id: "s".into(), path: "/v.mov".into(), name: None });
         assert_eq!(Envelope::new(video.clone()).v, 13);
         let sharing = Request::ShareMachines(Default::default());
