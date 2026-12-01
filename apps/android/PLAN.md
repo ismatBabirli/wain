@@ -134,6 +134,23 @@ reads and drives it over the same WebSocket the desktop and iOS use
   `send_msg` with its tag, link and body and `issueIds`, or
   `send_issue_to_bot`, so nothing goes through New task. Share is the
   system share sheet with the title and link; neither page opens a browser.
+- **Mermaid diagrams** (#109, the desktop's #107): a ```mermaid fence in any
+  `MarkdownText` (PR and issue bodies, comments, chat and bot replies) draws
+  as its diagram in a web view of its own (`ui/MermaidDiagram.kt`), made once
+  the fence is on screen. It shows as code until drawn, and stays code where
+  mermaid refuses it, the fence is still streaming, or the phone has no web
+  view. The page is `assets/mermaid`, served from
+  `appassets.androidplatform.net` with nothing else loading, under mermaid's
+  `strict` security level, the theme following `Wain.dark`. The view never
+  takes a touch, so the list scrolls over it; past 0.7 of its own size it
+  scrolls sideways instead of shrinking (`fit`). Drawings are kept per source
+  and mode for the run (`model/Diagrams.kt`), so one scrolled back to shows at
+  once. Mermaid is `@mermaid-js/tiny`, the official build without mindmaps,
+  architecture diagrams or KaTeX: 761 KB in the APK against about 1.6 MB for the
+  full one, and a mindmap stays code. Keep its version with the desktop's
+  `mermaid`; to move it, `npm pack @mermaid-js/tiny@<version>` and copy its
+  `dist/mermaid.tiny.js` over. Debug builds draw every case in
+  `MermaidDemoActivity`.
 - **Secrets** (#69, the desktop's [secrets.md](../desktop/docs/secrets.md)):
   `wain secret request`'s card (`SecretCard.kt`) in the chat, a bot's chat and
   under the row, answered through `answer_secret_request`; its closed lines in
