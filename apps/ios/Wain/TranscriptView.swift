@@ -917,10 +917,11 @@ struct MarkdownText: View {
                         .padding(.leading, Theme.Space.m)
                         .overlay(alignment: .leading) { Rectangle().fill(Theme.border).frame(width: 3) }
                 case .code(let s, let lang):
-                    ScrollView(.horizontal) {
-                        CodeBlock(code: s, lang: lang).font(Theme.Font.footnote).foregroundStyle(Theme.text).padding(Theme.Space.m)
+                    if lang.lowercased() == "mermaid" {
+                        MermaidBlock(code: s).id(s)
+                    } else {
+                        CodeWell(code: s, lang: lang)
                     }
-                    .well()
                 case .rule:
                     Rectangle().fill(Theme.border).frame(height: 1).padding(.vertical, 4)
                 case .table(let rows):

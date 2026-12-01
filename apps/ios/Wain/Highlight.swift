@@ -138,3 +138,16 @@ struct CodeBlock: View {
         }
     }
 }
+
+/// A fenced block in a message: coloured, scrolling sideways, cut into the page.
+struct CodeWell: View {
+    let code: String
+    let lang: String
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            CodeBlock(code: code, lang: lang).font(Theme.Font.footnote).foregroundStyle(Theme.text).padding(Theme.Space.m)
+        }
+        .well()
+    }
+}

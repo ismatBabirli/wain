@@ -18,8 +18,14 @@ final class LicencesTests: XCTestCase {
             .filter { !$0.hasPrefix("   ") }
             .map { String($0.trimmingCharacters(in: .whitespaces).dropLast()) }
         XCTAssertFalse(packages.isEmpty)
+        // Scripts in Wain/, and those shipped by path from the island and Android.
+        let byPath = spec.components(separatedBy: "\n").compactMap { line -> String? in
+            let path = line.trimmingCharacters(in: .whitespaces)
+            guard path.hasPrefix("- path: "), path.hasSuffix(".js") else { return nil }
+            return (path as NSString).lastPathComponent
+        }
         let scripts = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent("Wain").path)
-            .filter { $0.hasSuffix(".js") } + (spec.contains("botface.js") ? ["botface.js"] : [])
+            .filter { $0.hasSuffix(".js") } + byPath
         for name in packages + scripts {
             XCTAssertTrue(covered.contains(name), "\(name) ships with no entry in licences.json")
         }
