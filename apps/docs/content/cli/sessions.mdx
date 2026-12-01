@@ -187,7 +187,7 @@ wain session attach <task-id> --bot "Ops"
 wain session detach <task-id>
 ```
 
-`attach` is the sidebar's **Attach to bot**. The task leaves the sidebar for the bot's Tasks tab, the bot gets a note saying where the task stands, and from then on the task reports to the bot after every turn. `--bot` takes the bot's name or id. The bot must be on the same machine as the task and have a chat already. A settled task, a bot's own chat, and a task already under a bot are refused.
+`attach` is the sidebar's **Attach to bot**. The task leaves the sidebar for the bot's Tasks tab, the bot gets a note saying where the task stands, and from then on the task reports to the bot after every turn. `--bot` takes the bot's name or id. The bot must have a chat already. It can be on another machine than the task: run the command there, or pass `--machine` with the bot's machine, and that machine must reach the task's (`wain machine add`), since it collects the task's reports. A settled task, a bot's own chat, and a task already under a bot are refused.
 
 `detach` is **Detach from parent**, or **Detach from bot** for a bot's task. The task stops nesting under the session that started it, shows in the sidebar even if it ran hidden, and reports to nobody.
 
