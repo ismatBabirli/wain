@@ -282,10 +282,18 @@ pub struct Welcome {
     /// an ordinary client's and says nothing of it.
     #[serde(default)]
     pub forwarding: bool,
-    /// Only a desktop build serves dictation, so this marks Wain.app's own
-    /// server — the one signal a 0.29 app already sends.
+    /// The server takes a phone's dictation now. Always true from Wain.app's
+    /// own server; from a `wain-serve`, only once a model is ready (#137).
     #[serde(default)]
     pub dictation: bool,
+    /// The server runs a model and answers the transcription commands, model
+    /// or not. Absent from a server older than #137.
+    #[serde(default)]
+    pub transcription: bool,
+    /// Wain.app's own server, said outright. Absent from one older than
+    /// #137, which [`Welcome::is_mac_app`] reads off `dictation` instead.
+    #[serde(default)]
+    pub app: Option<bool>,
     #[serde(default)]
     pub dev: bool,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
@@ -297,8 +305,11 @@ pub struct Welcome {
 impl Welcome {
     /// Wain.app's server on another Mac: it follows that app's updater, so it
     /// is measured against app releases and has no `update_server`.
+    ///
+    /// `dictation` alone said so until a `wain-serve` could transcribe too;
+    /// it still answers for a server that does not say `app`.
     pub fn is_mac_app(&self) -> bool {
-        self.dictation && self.release.is_none() && !self.dev
+        self.app.unwrap_or(self.dictation) && self.release.is_none() && !self.dev
     }
 }
 
@@ -780,6 +791,20 @@ pub async fn set_on(name: &str, on: bool) -> Result<Row, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `wain-serve` with a model says `dictation` too now, which alone used
+    /// to mean Wain.app — and a local build of one carries no `release`. Its
+    /// `app: false` is what keeps it from being updated as a Mac.
+    #[test]
+    fn a_transcribing_server_is_not_read_as_the_mac_app() {
+        let welcome = |json: serde_json::Value| serde_json::from_value::<Welcome>(json).unwrap();
+
+        assert!(!welcome(serde_json::json!({ "dictation": true, "transcription": true, "app": false })).is_mac_app());
+        assert!(welcome(serde_json::json!({ "dictation": true, "transcription": true, "app": true })).is_mac_app());
+        // A Mac from before `app`, and a `wain-serve` from before transcription.
+        assert!(welcome(serde_json::json!({ "dictation": true })).is_mac_app());
+        assert!(!welcome(serde_json::json!({ "dictation": false, "release": "0.20.7" })).is_mac_app());
+    }
 
     /// A kept login whose forward went dead — a dropped link, a restart there —
     /// heals inside the call that finds it, rather than failing that call and
