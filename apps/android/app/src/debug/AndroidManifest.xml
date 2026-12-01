@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Debug builds alone: the voice orb in every state, every reaction's centring and mermaid diagrams, for screenshots. -->
+<!-- Debug builds alone: the voice orb in every state, every reaction's centring, mermaid diagrams and a bot chat's pictures in one viewer, for screenshots. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
+        <activity
+            android:name=".ui.BotMediaDemoActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Wain" />
         <activity
             android:name=".ui.MermaidDemoActivity"
             android:exported="true"
