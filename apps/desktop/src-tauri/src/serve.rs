@@ -1871,6 +1871,10 @@ async fn connection(
             let _ = replies.send(reply(&call.id, set_viewing(connection, call.args)));
             continue;
         }
+        if call.cmd == "set_present" {
+            let _ = replies.send(reply(&call.id, set_present(connection, call.args)));
+            continue;
+        }
         // Concurrently, as Tauri runs async commands: a send that spawns a
         // child must not hold a permission reply behind it.
         let (sink, replies) = (sink.clone(), replies.clone());
@@ -2088,6 +2092,15 @@ macro_rules! table {
 fn set_viewing(connection: u64, args: Value) -> Answer {
     table! { "set_viewing", args;
         set_viewing(sessions: Vec<String>) => ok(crate::push::set_viewing(connection, sessions));
+    }
+}
+
+/// `set_present {present}`: whether this client's reader used their computer
+/// in the last two minutes, which holds every phone alert while it does. The
+/// desktop app says it; a phone never does.
+fn set_present(connection: u64, args: Value) -> Answer {
+    table! { "set_present", args;
+        set_present(present: bool) => ok(crate::push::set_present(connection, present));
     }
 }
 
