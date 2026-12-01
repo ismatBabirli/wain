@@ -80,7 +80,7 @@ function CopyCommand() {
 }
 
 /// Every way to get Wain, one card each: the desktops, then the server and
-/// the phones, three across on a wide screen.
+/// the iPhone, three across on a wide screen.
 export function DownloadCards() {
   return (
     <div className="grid gap-[2px] sm:grid-cols-2 lg:grid-cols-3">
@@ -116,7 +116,6 @@ export function DownloadCards() {
         <CopyCommand />
       </Card>
 
-      {APP_STORE && (
       <Card art={<PhoneGlyph className={ART} />} name="iPhone" line="iOS 17 or later.">
         <a
           href={APP_STORE}
@@ -131,7 +130,6 @@ export function DownloadCards() {
           </svg>
         </a>
       </Card>
-      )}
     </div>
   );
 }

@@ -19,9 +19,10 @@ export const WINDOWS_MSI = "https://downloads.wainhq.com/Wain_x64.msi";
 /// itself, so this line never needs a version in it.
 export const INSTALL_LINE = "curl -fsSL https://www.wainhq.com/install.sh | sh";
 
-/// The iPhone app on the App Store. Empty until Wain's own listing (id6839484995)
-/// is live: every iPhone link hides while this is "".
-export const APP_STORE = "";
+/// The iPhone and iPad app on the App Store. No storefront in the path, so
+/// Apple sends each reader to their own country's store. The desktop app's
+/// APP_STORE_URL and the docs' `app-store` variable hold the same URL.
+export const APP_STORE = "https://apps.apple.com/app/id6839484995";
 
 /// Where feedback goes: the repo's issues, until Wain has a social account of its own.
 export const FEEDBACK = `${REPO}/issues`;

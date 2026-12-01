@@ -31,12 +31,10 @@ export function WindowsButton({
   );
 }
 
-/// The hero's line under its buttons, pointing at the phone apps: the App
-/// Store, and the Android beta's card on `/download`.
-export function PhonesLine({ className }: { className: string }) {
-  // Wain: hidden until its App Store listing is live; there is no Android card to point at either.
-  if (!APP_STORE) return null;
-  const link = "text-white underline decoration-white/30 underline-offset-4 transition-colors hover:decoration-white light:text-[#0A0A0A] light:decoration-black/30 light:hover:decoration-black";
+/// The line under the desktop buttons, in the hero and the closing band,
+/// pointing at the iPhone app. Android stays off it until `/download` has an
+/// Android card to point at.
+export function PhonesLine({ className, from }: { className: string; from: "hero" | "cta" }) {
   return (
     <p className={className}>
       Also on{" "}
@@ -44,16 +42,12 @@ export function PhonesLine({ className }: { className: string }) {
         href={APP_STORE}
         target="_blank"
         rel="noopener noreferrer"
-        onClick={() => posthog.capture("app_store_click", { from: "hero" }, { transport: "sendBeacon" })}
-        className={link}
+        onClick={() => posthog.capture("app_store_click", { from }, { transport: "sendBeacon" })}
+        className="text-white underline decoration-white/30 underline-offset-4 transition-colors hover:decoration-white light:text-[#0A0A0A] light:decoration-black/30 light:hover:decoration-black"
       >
         iPhone
-      </a>{" "}
-      and{" "}
-      <a href="/download#android" className={link}>
-        Android
-      </a>{" "}
-      (beta).
+      </a>
+      .
     </p>
   );
 }

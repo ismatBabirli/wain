@@ -4,6 +4,11 @@ A desktop home for your coding agents. Wain wraps coding-agent CLIs (Claude
 Code, Codex, pi, fx, Grok) in a native chat UI. Run many sessions at once. Each gets
 its own worktree, diff view, PR panel, issue panel and embedded browser.
 
+## Download
+
+- **Mac, Windows and Linux:** [wainhq.com/download](https://www.wainhq.com/download). Windows and Linux are in beta.
+- **iPhone and iPad:** [Wain on the App Store](https://apps.apple.com/app/id6839484995).
+
 Wain is open source under the Apache License 2.0; see [LICENSE](LICENSE) and
 [NOTICE](NOTICE).
 

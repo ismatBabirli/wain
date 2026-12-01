@@ -1,7 +1,8 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 /// The iPhone app's App Store listing. No storefront in the path, so Apple
-/// sends each reader to their own country's store.
+/// sends each reader to their own country's store. The site's APP_STORE and
+/// the docs' `app-store` variable hold the same URL.
 export const APP_STORE_URL = "https://apps.apple.com/app/id6839484995";
 
 /// The listing in the reader's own browser, never in Wain's.
