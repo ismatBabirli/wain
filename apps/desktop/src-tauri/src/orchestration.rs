@@ -852,7 +852,7 @@ pub async fn answer_forward(forward: Forward, app: Sink) -> Response {
             // A bot's machine handing it a task that runs here (`attach_from_afar`).
             Request::AttachSession(attach) if caller.is_some_and(|c| c.bot_tree) => {
                 let chat = &caller.expect("matched above").session;
-                attach_for_bot_elsewhere(&attach.session_id, &attach.bot, chat, &app).await
+                attach_for_bot_elsewhere(&attach.session_id, chat, &app).await
             }
             other => dispatch(other, &app).await,
         }
@@ -1826,14 +1826,22 @@ async fn attach_from_afar(id: &str, bot: &bots::Bot) -> Result<SessionSummary> {
         ),
     };
     let saved = crate::machines::on(&machine).await.map_err(anyhow::Error::msg)?;
-    let attach = AttachSession { session_id: id.to_string(), bot: bot.name.clone() };
+    // The id, never the name: a server from before this ignores the caller and
+    // attaches to a bot of its own, and only an id no other server holds makes
+    // it refuse instead of handing the task to, say, its own Wain Bot.
+    let attach = AttachSession { session_id: id.to_string(), bot: bot.id.clone() };
     let mut forward = elsewhere::prepare(Request::AttachSession(attach)).await?;
     // What a forwarded create carries, read the same way there: the chat the
     // task now reports to, which that machine holds no row for.
     forward.caller = Some(Caller { session: chat.clone(), depth: 0, bot_tree: true });
     let session = match elsewhere::forward(&machine, &forward).await? {
         Response::Session { session } => session,
-        Response::Error { message } => bail!(message),
+        // Only an older server looks the bot up; this one's far half never does.
+        Response::Error { message } if message.starts_with("no bot named") => bail!(
+            "{} runs a Wain too old to hand its task to a bot on another machine. Update it (`wain update` there), then attach again",
+            saved.name
+        ),
+        Response::Error { message } => bail!("{}: {message}", saved.name),
         other => bail!("{} answered the attach with {other:?}", saved.name),
     };
     crate::remote_reports::track(&saved.id, id, &chat.session_id).await?;
@@ -1847,8 +1855,9 @@ async fn attach_from_afar(id: &str, _bot: &bots::Bot) -> Result<SessionSummary> 
 
 /// The far half of [`attach_from_afar`], on the task's own machine: `chat` is
 /// the bot's chat on the machine that asked, which collects what this one
-/// keeps for it. Refused where a local attach would be.
-async fn attach_for_bot_elsewhere(id: &str, bot_name: &str, chat: &SessionIndexItem, app: &Sink) -> Result<Response> {
+/// keeps for it. Refused where a local attach would be. The bot is named by
+/// its chat's title, which a rename keeps in step (`bots::update_bot`).
+async fn attach_for_bot_elsewhere(id: &str, chat: &SessionIndexItem, app: &Sink) -> Result<Response> {
     let item = store::get_session_index_item(id).await?.with_context(|| format!("no session {id}"))?;
     if bots::bot_holding(&item.cwd).await.is_some() {
         bail!("session {id} is a bot's own chat, not a task");
@@ -1872,12 +1881,12 @@ async fn attach_for_bot_elsewhere(id: &str, bot_name: &str, chat: &SessionIndexI
         }
     };
     announce_change(&changed, app).await;
-    tell_running_child(id, bot_name).await;
+    tell_running_child(id, &chat.title).await;
     // Kept as a stall nudge for a task here is: the bot's server delivers it
     // as a message from the task, which is how a local attach briefs the bot.
     let brief = attach_brief(&item, working).await?;
     if let Err(e) = crate::remote_reports::keep(id, &chat.session_id, &item.title, brief).await {
-        eprintln!("[attach] could not keep the briefing for {bot_name} on {id}: {e:#}");
+        eprintln!("[attach] could not keep the briefing for {} on {id}: {e:#}", chat.title);
     }
     answer_session(id).await
 }
