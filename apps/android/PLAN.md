@@ -86,9 +86,10 @@ reads and drives it over the same WebSocket the desktop and iOS use
   server. A server going to Waiting asks again, at most once per 30s while the
   network proves fine. While offline, toasts for connection failures are
   dropped, and the network coming back retries every server at once. Test it
-  with `iptables -I OUTPUT -o wlan0 -j DROP` (and `eth0`) under `adb root`;
-  `svc wifi disable` only covers a network that is gone, and `adb reverse`
-  keeps the socket up through both.
+  with `iptables -I OUTPUT -o wlan0 -j DROP` and `ip6tables` the same (each
+  for `eth0` too) under `adb root`: wainhq.com answers over IPv6, so IPv4
+  alone holds only while DNS fails. `svc wifi disable` only covers a network
+  that is gone, and `adb reverse` keeps the socket up through both.
 - **Composer** (`Composer.kt`), in every chat: the field with the mic at its
   end, which turns to Send once there are words; Stop beside it mid-turn, the
   field then queueing. Tap the mic for hands-free dictation, hold it to talk
