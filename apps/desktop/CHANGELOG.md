@@ -27,6 +27,64 @@ reads:
   to a line or two. A release with no highlights for an app gets the small
   card there instead, when it carries `notify`.
 
+## 0.39.0 · 2026-12-01 · notify
+
+### New
+
+- **A Library for each bot.** A bot's More tab lists its docs, plus the
+  links and files it files there with `wain bot library add`. Pin,
+  search and filter them, and read or edit a Markdown doc in place.
+- **Pick a bot's permission mode.** A bot's chat has the permission
+  picker a task has, in the composer, New bot and Edit bot. A new bot
+  starts on Auto, and so do its tasks, drafts and routine runs.
+- **Diagrams in Markdown.** A `mermaid` code block draws as a diagram in
+  chats, pull request bodies and everywhere else Wain shows Markdown, in
+  light and dark.
+- **Dictate through any server.** A server installed with the CLI alone
+  can now transcribe, so the desktop and phones dictate through it.
+  **Settings → Transcription** picks where, with **Transcribe on**, and
+  lists each machine's models. `wain transcription` manages them from
+  the command line.
+- **Get the iPhone app from the desktop.** Pair a phone shows an App
+  Store code under the pairing code, and **Settings → Servers** has an
+  **iPhone app** row with the code, the App Store link and Pair a phone.
+
+### Improved
+
+- Every picture, screenshot and recording in an agent's message pages
+  in one viewer, in the order they appear.
+- When this computer goes offline, Wain says "You're offline" instead
+  of blaming each server, and retries them all once the network is
+  back.
+- Phone alerts wait while you are at the computer, in any app, and each
+  phone gets one push per alert.
+- A routine with a `--check` can run as often as every minute.
+- A long bot chat left idle is compacted before the provider's prompt
+  cache lapses, so the next message costs less. Codex, pi and fx now
+  take `/compact` too.
+- A stall nudge is read by a cheap model first, so a bot whose task
+  only waits on you is not woken.
+- A bot's row in the sidebar drags at once, with no press and hold.
+- Attach to bot works when the bot and the task are on different
+  machines, and the menu lists the bots on every server.
+- An agent can take back a secret request it no longer needs, with
+  `wain secret cancel`.
+- Wain Island shows a bot's chat as the app does, without its internal
+  messages.
+- The desktop app moves to Tauri 2.13. On Linux, file and folder
+  pickers open GTK's own window, so they work with no portal or zenity.
+
+### Fixed
+
+- A bot's chat can no longer be settled while the bot exists. Settling
+  one of its routine runs had settled the chat and its tasks.
+- Settling a task leaves behind any sub-task whose work has not landed,
+  worktree and all.
+- A task detached from its bot still reaches its server, so sends,
+  pictures and its transcript keep working.
+- Issue cards and the Issues page work with older `gh`, such as 2.46 on
+  Ubuntu.
+
 ## 0.38.0 · 2026-12-01 · notify
 
 ### New
