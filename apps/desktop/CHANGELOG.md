@@ -31,6 +31,19 @@ reads:
 
 ### New
 
+- **Wain for iPhone is on the App Store.** Version 0.2.0 is out for
+  iPhone and iPad. [Get it on the App Store](https://apps.apple.com/us/app/wain-ai-bots-coding-agents/id6839484995).
+
+  New since 0.1.0: Home, Bots, Tasks and Routines tabs, with what waits
+  on you at the top of Home. A mic in every composer. New task asks for
+  the machine first, and clones a project that machine lacks. Pull
+  requests and Issues pages that start tasks. A bot's pictures,
+  recordings and routines, and routines you can edit. Switch a task's
+  agent mid-chat, react to a bot's messages, answer an agent's secret
+  requests and manage the Vault. Each agent's usage, bots in the order
+  you set on the desktop, light mode that follows the system, and
+  Settings → Privacy.
+  ![Wain's bot chat on an iPhone, beside a QR code for the App Store](changelog/iphone.png)
 - **Agents ask for secrets privately.** When an agent needs a token or a
   password, it asks through a card in the chat. What you type there
   never reaches the transcript or the agent: it goes to a private file

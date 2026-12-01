@@ -8,6 +8,11 @@ export default defineConfig({
   // the docs for the site, since `/` here is the docs' own index.
   logo: { image: "/logo.svg", text: "", href: "https://www.wainhq.com" },
   content: { root: "content" },
+  // `{{app-store}}` in a page. The site keeps its own copy as APP_STORE in
+  // apps/web/src/lib/links.ts, since the two apps share no code.
+  variables: {
+    "app-store": "https://apps.apple.com/us/app/wain-ai-bots-coding-agents/id6839484995",
+  },
   // Dark first, like the site and the app. The palette is the site's: neutral
   // ramp, near-white accent, Geist.
   theme: {

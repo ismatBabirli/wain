@@ -19,9 +19,8 @@ export const WINDOWS_MSI = "https://downloads.wainhq.com/Wain_x64.msi";
 /// itself, so this line never needs a version in it.
 export const INSTALL_LINE = "curl -fsSL https://www.wainhq.com/install.sh | sh";
 
-/// The iPhone app on the App Store. Empty until Wain's own listing (id6839484995)
-/// is live: every iPhone link hides while this is "".
-export const APP_STORE = "";
+/// The iPhone and iPad app on the App Store, "Wain: AI Bots & Coding Agents".
+export const APP_STORE = "https://apps.apple.com/us/app/wain-ai-bots-coding-agents/id6839484995";
 
 /// Where feedback goes: the repo's issues, until Wain has a social account of its own.
 export const FEEDBACK = `${REPO}/issues`;

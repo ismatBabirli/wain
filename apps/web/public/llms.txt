@@ -24,7 +24,8 @@
 
 - [Download for Mac](https://downloads.wainhq.com/Wain_universal.dmg)
 - [Download for Windows (beta)](https://downloads.wainhq.com/Wain_x64-setup.exe)
-- [All downloads](https://www.wainhq.com/download): Mac, Windows (beta), Linux (beta: .deb and AppImage, x64 and arm64) and the server.
+- [All downloads](https://www.wainhq.com/download): Mac, Windows (beta), Linux (beta: .deb and AppImage, x64 and arm64), iPhone and the server.
+- [iPhone and iPad app on the App Store](https://apps.apple.com/us/app/wain-ai-bots-coding-agents/id6839484995): follow and drive the sessions on your Mac or server from your phone.
 - [Install on a server](https://www.wainhq.com/install.sh): `curl -fsSL https://www.wainhq.com/install.sh | sh`
 - [Install on Windows](https://www.wainhq.com/install.ps1): `irm https://www.wainhq.com/install.ps1 | iex` installs the `wain` CLI and server.
 - [GitHub](https://github.com/ismatbabirli/wain)

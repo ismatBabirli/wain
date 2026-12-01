@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { Closing } from "@/components/home/Closing";
 import { CARD, CARD_BODY, CARD_TITLE, LABEL } from "@/components/home/Section";
 import { SiteNav } from "@/components/home/SiteNav";
-import { REPO, SUPPORT_EMAIL } from "@/lib/links";
+import { APP_STORE, REPO, SUPPORT_EMAIL } from "@/lib/links";
 
 export const metadata: Metadata = {
   title: "Help - Wain",
@@ -32,7 +32,11 @@ export default function HelpPage() {
               Get help with Wain.
             </h1>
             <p className="mt-4 text-[16px] leading-6 tracking-[-0.01em] text-[#7C7C7C] light:text-[#8A8A8A]">
-              For the Mac and Linux apps, the server, and the app for iPhone and iPad.
+              For the Mac and Linux apps, the server, and the{" "}
+              <a href={APP_STORE} target="_blank" rel="noopener noreferrer" className={LINK}>
+                app for iPhone and iPad
+              </a>
+              .
             </p>
           </div>
 
@@ -96,7 +100,11 @@ export default function HelpPage() {
           <section className="mt-16 lg:ml-[102px] lg:max-w-[756px]">
             <h2 className={`${LABEL} mb-4`}>Connect the iPhone and iPad app</h2>
             <p className={CARD_BODY}>
-              The app works with Wain on your Mac, or a Wain server on Linux. It needs no account.
+              Get it from the{" "}
+              <a href={APP_STORE} target="_blank" rel="noopener noreferrer" className={LINK}>
+                App Store
+              </a>
+              . The app works with Wain on your Mac, or a Wain server on Linux. It needs no account.
             </p>
             <ol className={`mt-4 list-decimal space-y-2 pl-5 ${CARD_BODY}`}>
               <li>On your Mac, open Wain, then Settings → Servers.</li>
