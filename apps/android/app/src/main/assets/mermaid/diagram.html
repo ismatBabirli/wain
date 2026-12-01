@@ -9,6 +9,9 @@
 <style>
 html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
 #diagram svg { display: block; margin: 0 auto; }
+/* WebView draws an SVG filter wrong far enough down or across the page: mermaid's drop shadows cut
+   off a tall diagram's last boxes and fill the space around them with pieces from higher up (#111). */
+#diagram * { filter: none !important; }
 </style>
 </head>
 <body>

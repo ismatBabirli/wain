@@ -26,8 +26,9 @@ import java.io.File
 
 /**
  * ```mermaid fences in a PR's description, as the PR page draws one, then a chat reply's: a
- * sequence diagram, a flowchart, one mermaid refuses, a mindmap (which the bundled build leaves
- * out) and one still streaming. Light and Dark switch at the top.
+ * sequence diagram, one taller than the screen (whose last boxes #111 cut off), a flowchart, one
+ * mermaid refuses, a mindmap (which the bundled build leaves out) and one still streaming. Light
+ * and Dark switch at the top.
  * `adb shell am start -n com.plorigo.wain/com.wainhq.wain.ui.MermaidDemoActivity --ez dark false`
  *
  * A real PR body can stand in for the sample, kept off the repo:
@@ -87,6 +88,32 @@ sequenceDiagram
     GitHub-->>Server: body with a mermaid fence
     Server-->>Phone: the body
     Note over Phone: drawn in a web view once on screen
+```
+
+A tall one draws whole, its last row of boxes included:
+
+```mermaid
+sequenceDiagram
+    participant Phone
+    participant Server as wain-serve
+    Phone->>Server: transcript page 1
+    Server-->>Phone: events 1 to 200
+    Phone->>Server: transcript page 2
+    Server-->>Phone: events 201 to 400
+    Phone->>Server: transcript page 3
+    Server-->>Phone: events 401 to 600
+    Phone->>Server: transcript page 4
+    Server-->>Phone: events 601 to 800
+    Phone->>Server: transcript page 5
+    Server-->>Phone: events 801 to 1000
+    Phone->>Server: transcript page 6
+    Server-->>Phone: events 1001 to 1200
+    Phone->>Server: transcript page 7
+    Server-->>Phone: events 1201 to 1400
+    Phone->>Server: transcript page 8
+    Server-->>Phone: events 1401 to 1600
+    Phone->>Server: follow the turn
+    Server-->>Phone: live events
 ```
 
 A fence mermaid cannot parse stays code:
