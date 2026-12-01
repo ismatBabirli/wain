@@ -77,11 +77,22 @@ fn resolve(target: &str) -> String {
     }
 }
 
+/// What `add` files. A target written as a path, `./out/chart.png` or
+/// `~/report.pdf`, must be a file here: sent on as text it would file as a link.
+fn resolve_new(target: &str) -> Result<String, String> {
+    let resolved = resolve(target);
+    let pathlike = ["./", "../", "~"].iter().any(|p| target.starts_with(p)) || target == "." || target == "..";
+    if MACHINE.get().is_none() && pathlike && resolved == target {
+        return Err(format!("no file at {target}"));
+    }
+    Ok(resolved)
+}
+
 pub fn run(command: LibraryCommand) -> Result<(), String> {
     let from_session_id = parent_session_id();
     match command {
         LibraryCommand::Add(args) => {
-            let target = resolve(&args.target);
+            let target = resolve_new(&args.target)?;
             let request = Request::AddLibraryItem(AddLibraryItem { bot: args.bot, from_session_id, target, title: args.title });
             let item = answered(send(request)?)?;
             println!("{}", item.id.as_deref().unwrap_or_default());
@@ -128,4 +139,17 @@ fn line(item: &LibraryItemSummary) -> String {
     let id = item.id.as_deref().unwrap_or("-");
     let title = item.title.as_deref().map(|t| format!("  {t}")).unwrap_or_default();
     format!("{id:<10}  {:<4}  {}{title}", item.kind, item.target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_new;
+
+    #[test]
+    fn a_missing_path_is_refused_rather_than_filed_as_a_link() {
+        assert_eq!(resolve_new("./no-such-dir/chart.png").unwrap_err(), "no file at ./no-such-dir/chart.png");
+        assert_eq!(resolve_new("example.com/dash").unwrap(), "example.com/dash");
+        let manifest = std::fs::canonicalize("Cargo.toml").unwrap();
+        assert_eq!(resolve_new("./Cargo.toml").unwrap(), manifest.to_string_lossy());
+    }
 }

@@ -118,9 +118,11 @@ fn normalize_url(raw: &str) -> Result<String> {
         None => (host, None),
     };
     // `javascript:` and `mailto:` have no `//` either: past a colon only a port passes.
+    // An empty label is a relative path, `./out/chart.png`, whose file was not there.
     anyhow::ensure!(
         port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            && (name.contains('.') || name == "localhost"),
+            && (name.contains('.') || name == "localhost")
+            && name.split('.').all(|label| !label.is_empty()),
         "that isn't a link or a file: {raw:?}"
     );
     let plain = port.is_some() || name == "localhost" || name.split('.').all(|p| p.parse::<u8>().is_ok());
@@ -324,6 +326,10 @@ mod tests {
         assert!(normalize_url("javascript:alert(1)").is_err());
         assert!(normalize_url("weekly review").is_err());
         assert!(normalize_url("notes").is_err());
+        assert!(normalize_url("./out/q4-chart.png").is_err());
+        assert!(normalize_url("../chart.png").is_err());
+        assert!(normalize_url(".hidden/x").is_err());
+        assert!(normalize_url("example.com.").is_err());
     }
 
     #[tokio::test]
