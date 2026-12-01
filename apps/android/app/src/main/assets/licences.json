@@ -93,6 +93,12 @@
    "covers": []
   },
   {
+   "name": "Mermaid",
+   "licence": "MIT",
+   "copyright": "Copyright (c) 2014 - 2022 Knut Sveidqvist",
+   "covers": []
+  },
+  {
    "name": "OkHttp and Okio",
    "licence": "Apache-2.0",
    "copyright": "Copyright Square, Inc.",

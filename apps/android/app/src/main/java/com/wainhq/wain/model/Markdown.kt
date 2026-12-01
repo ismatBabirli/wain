@@ -5,7 +5,11 @@ package com.wainhq.wain.model
 
 sealed interface MdBlock {
     data class Prose(val text: String) : MdBlock
-    data class Code(val text: String) : MdBlock
+    /**
+     * [language] is the fence's info string up to its first space, lowercased, or empty. [closed] is
+     * false for a fence the text never closes, which a reply still streaming leaves.
+     */
+    data class Code(val text: String, val language: String = "", val closed: Boolean = true) : MdBlock
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Quote(val text: String) : MdBlock
     data object Rule : MdBlock
@@ -45,6 +49,7 @@ fun markdownBlocks(text: String): List<MdBlock> {
     // Set once the header's delimiter is skipped, so a data row of dashes stays a row.
     var delimited = false
     var fenced = false
+    var language = ""
     fun flush() {
         val p = prose.joinToString("\n").trim('\n')
         if (p.isNotEmpty()) out += MdBlock.Prose(p)
@@ -58,10 +63,11 @@ fun markdownBlocks(text: String): List<MdBlock> {
         val trimmed = line.trim()
         if (trimmed.startsWith("```")) {
             if (fenced) {
-                out += MdBlock.Code(code.joinToString("\n"))
+                out += MdBlock.Code(code.joinToString("\n"), language)
                 code.clear()
             } else {
                 flush()
+                language = trimmed.trimStart('`').trim().substringBefore(' ').lowercase()
             }
             fenced = !fenced
             continue
@@ -110,7 +116,7 @@ fun markdownBlocks(text: String): List<MdBlock> {
         }
     }
     // An unclosed fence still shows what it holds.
-    if (fenced && code.isNotEmpty()) out += MdBlock.Code(code.joinToString("\n"))
+    if (fenced && code.isNotEmpty()) out += MdBlock.Code(code.joinToString("\n"), language, closed = false)
     flush()
     return out
 }
