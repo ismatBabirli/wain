@@ -5,6 +5,7 @@ import { Streamdown, defaultComponents, type Components, type ThemeInput } from 
 import FileLink from "@/components/chat/FileLink";
 import ImageGallery, { GalleryPicture, useGallerySlot } from "@/components/chat/ImageGallery";
 import { MarkdownTable } from "@/components/chat/MarkdownTable";
+import { MERMAID_RENDERER } from "@/components/chat/MermaidBlock";
 import ProofImage from "@/components/chat/ProofImage";
 import VideoPlayer from "@/components/chat/VideoPlayer";
 import { useCodeTheme } from "@/hooks/useCodeTheme";
@@ -83,6 +84,8 @@ function codePlugin(pair: CodeThemePair, streaming: boolean) {
 // tabbed to either.
 const CONTROLS = { table: false, code: { copy: true, download: false } };
 
+const RENDERERS = [MERMAID_RENDERER];
+
 // A link opens in Wain's browser; ⌘-click leaves for the system one.
 // Passing `a` replaces Streamdown's renderer and its classes with it, so the
 // look is restated here — the same classes `FileLink` copies for a file link.
@@ -125,7 +128,10 @@ function MarkdownImpl({
     (): [ThemeInput, ThemeInput] => [pair.light as ThemeInput, pair.dark as ThemeInput],
     [pair.light, pair.dark],
   );
-  const plugins = useMemo(() => ({ code: codePlugin(pair, streaming) }), [pair, streaming]);
+  const plugins = useMemo(
+    () => ({ code: codePlugin(pair, streaming), renderers: RENDERERS }),
+    [pair, streaming],
+  );
 
   // The caller's own overrides win, so a surface needing its own `span` or
   // `table` is not quietly handed this one instead.
