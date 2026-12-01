@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -119,15 +120,23 @@ private fun DiagramView(
             kept?.let { put("svg", it.svg) }
         }.toString()
     }
+    val made = remember { arrayOfNulls<View>(1) }
     AndroidView(
         factory = { context ->
             val done = { d: Drawing? -> if (d != null) drawn(d) else refused() }
             // A phone with its web view disabled or mid-update throws here; the code stays.
-            runCatching { DiagramWebView(context, job, done) { gone(it) } }
+            runCatching<View> { DiagramWebView(context, job, done) { gone(it) } }
                 .getOrElse { Handler(Looper.getMainLooper()).post { done(null) }; View(context) }
+                .also { made[0] = it }
         },
-        modifier = modifier,
-        onRelease = { (it as? WebView)?.destroy() },
+        // A web view rasters only the part of itself on screen when it last drew, and Compose
+        // moving it draws nothing new, so a part scrolled into view showed stale pixels. A move
+        // redraws it, which rasters what is now on screen.
+        modifier = modifier.onGloballyPositioned { made[0]?.invalidate() },
+        onRelease = {
+            made[0] = null
+            (it as? WebView)?.destroy()
+        },
     )
 }
 
