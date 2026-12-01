@@ -26,10 +26,12 @@ import com.wainhq.wain.model.issuePrompt
 import com.wainhq.wain.model.issueRepo
 import com.wainhq.wain.model.prRepoSlug
 import com.wainhq.wain.model.sessionsForPr
+import com.wainhq.wain.store.pickTracker
 import com.wainhq.wain.wire.PrListing
 import com.wainhq.wain.wire.PrMark
 import com.wainhq.wain.wire.Project
 import com.wainhq.wain.wire.SessionItem
+import com.wainhq.wain.wire.Welcome
 import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.wireJson
 import org.junit.Assert.assertEquals
@@ -45,6 +47,38 @@ class PullsTest {
             PrMark(number = number, headRefName = branch, state = "OPEN", url = "https://github.com/ismatbabirli/wain/pull/$number"),
             PrListing(title = title, author = author),
         )
+
+    private fun welcome(json: String) = wireJson.decodeFromString<Welcome>(json)
+
+    /** A `wain-serve` with a model says `dictation` too (#137), so only `app` names the desktop's server. */
+    @Test
+    fun searchAsksTheDesktopsServerNotATranscribingVps() {
+        val welcomes = mapOf(
+            "vps" to welcome("""{"dictation":true,"transcription":true,"app":false,"release":"0.20.8"}"""),
+            "mac" to welcome("""{"dictation":true,"transcription":true,"app":true}"""),
+        )
+        assertEquals("mac", pickTracker(listOf("vps", "mac")) { welcomes[it] })
+        assertEquals("vps", pickTracker(listOf("vps")) { welcomes[it] })
+        assertEquals(null, pickTracker(emptyList()) { welcomes[it] })
+    }
+
+    /** A server from before `app` is read as it was: `dictation` meant the Mac. */
+    @Test
+    fun anOldServerWithoutAppFallsBackToDictation() {
+        val old = mapOf("cli" to welcome("""{"release":"0.20.6"}"""), "mac" to welcome("""{"dictation":true}"""))
+        assertEquals("mac", pickTracker(listOf("cli", "mac")) { old[it] })
+        assertTrue(old.getValue("mac").isApp)
+        assertTrue(old.getValue("mac").macApp)
+        assertFalse(old.getValue("cli").isApp)
+        assertEquals("cli", pickTracker(listOf("cli", "gone")) { old[it] })
+    }
+
+    @Test
+    fun aTranscribingServerIsNotUpdatedAsAMac() {
+        assertFalse(welcome("""{"dictation":true,"app":false}""").macApp)
+        assertTrue(welcome("""{"dictation":true,"app":true}""").macApp)
+        assertFalse(welcome("""{"dictation":true,"app":true,"dev":true}""").macApp)
+    }
 
     @Test
     fun repoComesOffTheLink() {

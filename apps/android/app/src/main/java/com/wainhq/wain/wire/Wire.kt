@@ -43,9 +43,14 @@ data class Welcome(
     val dev: Boolean? = null,
     /** A hash of the server's token, so one machine reached two ways is one (`serverId`). */
     val identity: String? = null,
+    /** Wain.app's own server, not a `wain-serve`. Absent before #137, when `dictation` alone said so. */
+    val app: Boolean? = null,
 ) {
+    /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
+    val isApp: Boolean get() = app ?: (dictation == true)
+
     /** Wain on a Mac, whose server follows the app's own updates. */
-    val macApp: Boolean get() = dictation == true && release == null && dev != true
+    val macApp: Boolean get() = isApp && release == null && dev != true
 }
 
 @Serializable

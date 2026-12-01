@@ -68,7 +68,7 @@ curl -fsSL 'https://www.wainhq.com/install.sh?via=cloud' | WAIN_UPDATING=1 WAIN_
 if [ -n "$WAIN_REF" ]; then
   step "Building wain and wain-serve at $WAIN_REF"
   sudo -n apt-get update -qq
-  sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config git curl
+  sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config cmake git curl
   command -v cargo >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
   src=$(mktemp -d)
   git clone -q https://github.com/ismatbabirli/wain "$src"
