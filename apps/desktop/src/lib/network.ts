@@ -24,7 +24,12 @@ function start() {
     if (server === LOCAL) set(payload);
   }).then(() => invoke<boolean>("network_offline", {}, LOCAL).then(set).catch(() => {}));
   if (typeof window === "undefined") return;
-  const hint = (online: boolean) => void invoke("network_hint", { online }, LOCAL).catch(() => {});
+  // No app to answer — a plain browser on a `wain-serve` — leaves the
+  // webview's word the only one, or a single drop would stick until reload.
+  const hint = (online: boolean) =>
+    void invoke("network_hint", { online }, LOCAL).catch(() => {
+      if (online) set(false);
+    });
   window.addEventListener("online", () => hint(true));
   window.addEventListener("offline", () => {
     set(true);
