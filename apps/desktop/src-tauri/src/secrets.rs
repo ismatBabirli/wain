@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
-use wain_proto::{RequestSecret, Response, SecretSummary};
+use wain_proto::{CancelSecret, RequestSecret, Response, SecretSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::events::{AgentEvent, AgentEventPayload, SecretOutcome};
@@ -339,6 +339,20 @@ pub fn asking() -> impl Iterator<Item = String> {
     open_cards().into_iter().map(|e| e.session_id)
 }
 
+/// A card closed by Wain or the agent rather than answered: nothing kept.
+fn closed(request_id: &str, name: &str, outcome: SecretOutcome, task: Option<crate::events::SecretTask>) -> AgentEventPayload {
+    AgentEventPayload::SecretAnswered {
+        request_id: request_id.to_string(),
+        name: name.to_string(),
+        outcome,
+        kept: false,
+        always: false,
+        auto: false,
+        task,
+        from: None,
+    }
+}
+
 /// Closes `chat`'s open cards for `name` as replaced, so a retry never leaves
 /// two. Answers whether there was one.
 async fn close_replaced(open: &mut Vec<AgentEvent>, chat: &store::SessionIndexItem, name: &str, app: &Sink) -> Result<bool> {
@@ -348,16 +362,7 @@ async fn close_replaced(open: &mut Vec<AgentEvent>, chat: &store::SessionIndexIt
         if old_name != name {
             continue;
         }
-        let payload = AgentEventPayload::SecretAnswered {
-            request_id: request_id.to_string(),
-            name: name.to_string(),
-            outcome: SecretOutcome::Replaced,
-            kept: false,
-            always: false,
-            auto: false,
-            task: None,
-            from: None,
-        };
+        let payload = closed(request_id, name, SecretOutcome::Replaced, None);
         manager().log_event(&chat.session_id, chat.harness, payload, app).await?;
         replaced = true;
     }
@@ -451,6 +456,35 @@ pub async fn request(ask: RequestSecret, app: &Sink) -> Result<Response> {
     open.push(event);
     write_pending(open).await?;
     Ok(Response::SecretRequested { request_id, name, replaced, path: None, bot: false })
+}
+
+/// `wain secret cancel`: the agent takes back its own open card for `name`,
+/// and is sent no answer. A task's ask of its bot is one too: the bot's
+/// server closes its card once the ask drops out of the next collect.
+pub async fn cancel(cancel: CancelSecret, app: &Sink) -> Result<Response> {
+    let name = cancel.name.trim().to_string();
+    check_name(&name)?;
+    let chat = store::get_session_index_item(&cancel.session_id)
+        .await?
+        .with_context(|| format!("no session {}", cancel.session_id))?;
+    let _held = LOCK.lock().await;
+    let mut open = read_pending().await?;
+    let Some(at) = open.iter().position(|e| own_card(e, &chat.session_id, &name)) else {
+        return Ok(Response::SecretCancelled { name, withdrawn: false });
+    };
+    let request_id = card_of(&open[at]).map(|(id, _)| id.to_string()).unwrap_or_default();
+    let payload = closed(&request_id, &name, SecretOutcome::Withdrawn, None);
+    manager().log_event(&chat.session_id, chat.harness, payload, app).await?;
+    open.remove(at);
+    write_pending(open).await?;
+    Ok(Response::SecretCancelled { name, withdrawn: true })
+}
+
+/// `session_id`'s own open card for `name`. Never one relayed into a bot's
+/// chat from a task: that card is the task's to take back.
+fn own_card(event: &AgentEvent, session_id: &str, name: &str) -> bool {
+    event.session_id == session_id
+        && matches!(&event.payload, AgentEventPayload::SecretRequested { name: n, task: None, .. } if n == name)
 }
 
 /// What the agent is told once the user saved it. Hidden, like an issue
@@ -906,8 +940,8 @@ async fn send_to_task(task: &crate::events::SecretTask, value: Option<String>) -
 }
 
 /// After a collect from `saved`: closes this server's cards for that machine's
-/// asks it no longer reports, replaced there or with their task settled, so
-/// none is left whose answer would go nowhere.
+/// asks it no longer reports, replaced or taken back there, or with their task
+/// settled, so none is left whose answer would go nowhere.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[BotAsk], app: &Sink) {
     let reported = |id: &str| asks.iter().any(|a| a.request_id == id);
@@ -938,16 +972,7 @@ pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[BotAsk], app
 async fn close_silently(card: &AgentEvent, app: &Sink) -> bool {
     let AgentEventPayload::SecretRequested { request_id, name, task, .. } = &card.payload else { return false };
     let Ok(Some(item)) = store::get_session_index_item(&card.session_id).await else { return true };
-    let payload = AgentEventPayload::SecretAnswered {
-        request_id: request_id.clone(),
-        name: name.clone(),
-        outcome: SecretOutcome::Replaced,
-        kept: false,
-        always: false,
-        auto: false,
-        task: task.clone(),
-        from: None,
-    };
+    let payload = closed(request_id, name, SecretOutcome::Replaced, task.clone());
     match manager().log_event(&card.session_id, item.harness, payload, app).await {
         Ok(_) => true,
         Err(e) => {
@@ -1051,9 +1076,52 @@ mod tests {
             include_str!("../../../cli/skill/SKILL.md"),
         ] {
             assert!(prompt.contains("wain secret request"));
+            assert!(prompt.contains("wain secret cancel"), "an agent leaves a card it no longer needs unless told how to take it back");
             assert!(prompt.contains("never invent one"));
         }
         assert!(include_str!("bots/bot_prompt.md").contains("wain secret request"));
+    }
+
+    fn card(session_id: &str, name: &str, bot: bool, task: Option<crate::events::SecretTask>) -> AgentEvent {
+        AgentEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: session_id.into(),
+            harness: crate::harness::Harness::ClaudeCode,
+            seq: 1,
+            ts: String::new(),
+            turn_id: None,
+            subagent: None,
+            payload: AgentEventPayload::SecretRequested {
+                request_id: "r1".into(),
+                name: name.into(),
+                label: None,
+                reason: "why".into(),
+                url: None,
+                saved: false,
+                saved_names: Vec::new(),
+                closest: None,
+                bot,
+                task,
+            },
+        }
+    }
+
+    #[test]
+    fn a_session_takes_back_only_its_own_card() {
+        let mine = card("a", "GH_TOKEN", false, None);
+        assert!(own_card(&mine, "a", "GH_TOKEN"));
+        assert!(!own_card(&mine, "b", "GH_TOKEN"), "another session's card");
+        assert!(!own_card(&mine, "a", "NPM_TOKEN"), "another name");
+        assert!(own_card(&card("a", "GH_TOKEN", true, None), "a", "GH_TOKEN"), "a task's ask of its bot");
+        let task = crate::events::SecretTask {
+            session_id: "task".into(),
+            title: "Task".into(),
+            machine: "vps".into(),
+            machine_id: "m1".into(),
+            request_id: "t1".into(),
+        };
+        let relayed = card("a", "GH_TOKEN", false, Some(task));
+        assert!(!own_card(&relayed, "a", "GH_TOKEN"), "a task's card in the bot's chat is the task's");
     }
 
     #[test]
