@@ -37,7 +37,9 @@ const RECORDING = "/demo/bots-video/changelog.mp4";
   convertFileSrc: (path: string) => {
     if (path.endsWith(".mp4")) return RECORDING;
     const name = path.split("/").pop()!.replace(/\.\w+$/, "");
-    return `data:image/svg+xml;base64,${btoa(PICTURES[name] ?? PICTURES.settings)}`;
+    // Percent-encoded, since `btoa` writes the labels' "·" as one Latin-1 byte
+    // and the browser refuses an SVG that is not UTF-8.
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(PICTURES[name] ?? PICTURES.settings)}`;
   },
   invoke: async (cmd: string) => {
     throw new Error(`demo: nothing stubbed for ${cmd}`);
