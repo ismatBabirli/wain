@@ -227,7 +227,12 @@ pub async fn transcription_status() -> Result<TranscriptionStatus, String> {
 /// it never does: replace a working choice — a reader adding a second model to
 /// compare has not asked to switch to it — or select a download that was
 /// called off.
-#[cfg_attr(feature = "desktop", tauri::command)]
+///
+/// This and the other model commands are the server's alone, This Mac's
+/// included: a download's lock, cancel flag and progress record live in one
+/// process, and `wain transcription` reaches the server. While the app
+/// answered them for This Mac, Settings' Cancel missed a CLI download, and two
+/// downloads of one model could write one `.part`.
 pub async fn download_transcription_model(sink: Sink, model_id: String) -> Result<(), String> {
     let model = catalog::require(&model_id)?;
 
@@ -256,14 +261,12 @@ pub async fn download_transcription_model(sink: Sink, model_id: String) -> Resul
 }
 
 /// Calls off a running download. Harmless where none is running.
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn cancel_transcription_download(model_id: String) -> Result<(), String> {
     download::cancel_flag(&model_id, true);
 
     Ok(())
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn delete_transcription_model(model_id: String) -> Result<(), String> {
     let model = catalog::require(&model_id)?;
 
@@ -285,7 +288,6 @@ pub async fn delete_transcription_model(model_id: String) -> Result<(), String> 
     Ok(())
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn select_transcription_model(model_id: Option<String>) -> Result<(), String> {
     if let Some(id) = &model_id {
         catalog::require(id)?;
