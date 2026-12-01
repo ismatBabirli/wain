@@ -50,6 +50,60 @@ final class ImageViewerTests: XCTestCase {
         snap(app, "closed")
     }
 
+    /// #150: a bot reply holding four pictures, then a reply holding one. A tap pages the
+    /// reply's own, opened on the one tapped; the lone one opens alone.
+    /// Seeded by `scripts/bot_reply_pages_seed.py`: TEST_RUNNER_WAIN_BOT=Ops, with the URL and token above.
+    func testBotReplyPages() throws {
+        guard let bot = env["WAIN_BOT"] else { throw XCTSkip("set TEST_RUNNER_WAIN_BOT") }
+        let app = try pair()
+        app.tab("Bots")
+        let row = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", bot)).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 20), "no bot listed")
+        row.tap()
+        let opens = app.buttons.matching(identifier: "Open image")
+        XCTAssertTrue(opens.element(boundBy: 4).waitForExistence(timeout: 15), "the chat drew fewer than five images")
+        sleep(2)
+        snap(app, "chat")
+        func inOrder() -> [XCUIElement] { opens.allElementsBoundByIndex.sorted { $0.frame.midY < $1.frame.midY } }
+        inOrder()[2].tap()
+
+        let close = app.buttons["Close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5), "the viewer didn't open")
+        XCTAssertTrue(app.staticTexts["3 of 4"].waitForExistence(timeout: 5), "didn't open on the third of four")
+        sleep(1)
+        snap(app, "third")
+        app.descendants(matching: .any)["image-pager"].swipeLeft()
+        XCTAssertTrue(app.staticTexts["4 of 4"].waitForExistence(timeout: 5), "swiping didn't page")
+        sleep(1)
+        app.buttons["Image 1 of 4"].tap()
+        XCTAssertTrue(app.staticTexts["1 of 4"].waitForExistence(timeout: 5), "the strip didn't jump")
+        sleep(1)
+        snap(app, "first")
+        dragClosed(app)
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5), "dragging down didn't close")
+        sleep(1)
+
+        // The lone picture sits in the last reply; scroll to the end so nothing covers it.
+        app.scrollViews.firstMatch.swipeUp()
+        sleep(1)
+        inOrder()[4].tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 5), "the lone image didn't open")
+        sleep(1)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH ' of 1'")).firstMatch.exists, "a lone image counts pages")
+        XCTAssertFalse(app.buttons["Image 1 of 1"].exists, "a lone image draws a strip")
+        snap(app, "alone")
+        dragClosed(app)
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5), "dragging down didn't close")
+    }
+
+    /// Pulls the open picture down past the close line.
+    func dragClosed(_ app: XCUIApplication) {
+        let pager = app.descendants(matching: .any)["image-pager"]
+        let from = pager.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        let to = pager.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        from.press(forDuration: 0.2, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.4)
+    }
+
     /// Shows a page whose picture the server can't send, for the failure state.
     func testFailure() throws {
         let app = try pair()
@@ -83,6 +137,9 @@ final class ImageViewerTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-servers", ""]
         app.launch()
+        // A fresh install asks for alerts at launch, over the add sheet's button.
+        let deny = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Don’t Allow"]
+        if deny.waitForExistence(timeout: 5) { deny.tap() }
         var link = URLComponents(string: "wain://connect")!
         link.queryItems = [.init(name: "url", value: url), .init(name: "token", value: token), .init(name: "name", value: "Studio Mac")]
         app.open(link.url!)
