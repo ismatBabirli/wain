@@ -381,12 +381,11 @@ pub fn notify(session_id: &str, payload: &AgentEventPayload, said: Option<&str>)
             alert["bot"] = json!(from.face);
         }
         // A phone held under several handles gets this once, not once per handle.
-        let phones = match phones.iter().any(|p| p.device.is_none()) {
-            true => {
-                tidy().await;
-                wanted(read().await)
-            }
-            false => phones,
+        let phones = if phones.iter().any(|p| p.device.is_none()) {
+            tidy().await;
+            wanted(read().await)
+        } else {
+            phones
         };
         let round = deliver_round(phones, |phone| {
             let mut body = alert.clone();
