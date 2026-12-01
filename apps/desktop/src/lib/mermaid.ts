@@ -24,11 +24,15 @@ export function diagramConfig(mode: ResolvedMode): MermaidConfig {
 /// again draws at once instead of flashing its code first.
 const MAX_DRAWN = 64;
 
-const drawn = new Map<string, string>();
-const drawing = new Map<string, Promise<string>>();
+/// A drawn SVG and the id mermaid wrote all through it.
+type Drawing = { id: string; svg: string };
+
+const drawn = new Map<string, Drawing>();
+const drawing = new Map<string, Promise<Drawing>>();
 let loading: Promise<Mermaid> | null = null;
 let queue: Promise<unknown> = Promise.resolve();
-let nextId = 0;
+let nextRender = 0;
+let nextCopy = 0;
 
 const keyOf = (source: string, mode: ResolvedMode) => `${mode}\n${source}`;
 
@@ -45,17 +49,35 @@ function load(): Promise<Mermaid> {
   return loading;
 }
 
-/// The SVG for a diagram already drawn in this mode, if there is one.
-export function drawnDiagram(source: string, mode: ResolvedMode): string | undefined {
-  return drawn.get(keyOf(source, mode));
+/// A fresh id for one diagram on screen, to draw it under.
+export function diagramId(): string {
+  return `wain-diagram-${nextCopy++}`;
 }
 
-/// Draws a mermaid diagram to SVG, loading mermaid on the first call.
-/// Rejects when the source does not parse.
-export function drawDiagram(source: string, mode: ResolvedMode): Promise<string> {
+// One drawing can be on screen in several places, and mermaid writes its id
+// into the SVG's root, its scoped styles and every arrowhead's `url(#…)`. A
+// reference resolves to the first element in the document with that id, which
+// can sit in a hidden pane, where a marker draws nothing — so every copy is
+// given an id of its own.
+const copyOf = ({ id, svg }: Drawing, copy: string) =>
+  svg.replace(new RegExp(`${id}(?!\\d)`, "g"), copy);
+
+/// The SVG for a diagram already drawn in this mode, under `id`, if there is one.
+export function drawnDiagram(source: string, mode: ResolvedMode, id: string): string | undefined {
+  const done = drawn.get(keyOf(source, mode));
+  return done && copyOf(done, id);
+}
+
+/// Draws a mermaid diagram to SVG under `id`, loading mermaid on the first
+/// call. Rejects when the source does not parse.
+export async function drawDiagram(source: string, mode: ResolvedMode, id: string): Promise<string> {
+  return copyOf(await draw(source, mode), id);
+}
+
+function draw(source: string, mode: ResolvedMode): Promise<Drawing> {
   const key = keyOf(source, mode);
   const done = drawn.get(key);
-  if (done !== undefined) return Promise.resolve(done);
+  if (done) return Promise.resolve(done);
   const pending = drawing.get(key);
   if (pending) return pending;
 
@@ -65,15 +87,16 @@ export function drawDiagram(source: string, mode: ResolvedMode): Promise<string>
   const next = queue.then(async () => {
     const mermaid = await load();
     mermaid.initialize(diagramConfig(mode));
-    const { svg } = await mermaid.render(`wain-mermaid-${nextId++}`, source);
-    return svg;
+    const id = `wain-mermaid-${nextRender++}`;
+    const { svg } = await mermaid.render(id, source);
+    return { id, svg };
   });
   queue = next.catch(() => {});
   drawing.set(key, next);
   next.then(
-    (svg) => {
+    (result) => {
       drawing.delete(key);
-      drawn.set(key, svg);
+      drawn.set(key, result);
       if (drawn.size > MAX_DRAWN) drawn.delete(drawn.keys().next().value!);
     },
     () => drawing.delete(key),

@@ -8,7 +8,7 @@ import {
 } from "streamdown";
 
 import { useTheme } from "@/hooks/useTheme";
-import { drawDiagram, drawnDiagram } from "@/lib/mermaid";
+import { diagramId, drawDiagram, drawnDiagram } from "@/lib/mermaid";
 
 /// A ```mermaid fence drawn as its diagram, the way GitHub draws one.
 ///
@@ -22,24 +22,25 @@ function MermaidBlock({ code, language, isIncomplete }: CustomRendererProps) {
   const { resolvedMode } = useTheme();
   const box = useRef<HTMLDivElement>(null);
   const near = useNearScreen(box);
+  const [id] = useState(diagramId);
   // The source each SVG was drawn from, so a theme switch keeps the old picture
   // up until the new one is ready rather than dropping back to code between.
   const [shown, setShown] = useState(() => {
-    const svg = drawnDiagram(code, resolvedMode);
+    const svg = drawnDiagram(code, resolvedMode, id);
     return svg ? { code, svg } : null;
   });
 
   useEffect(() => {
     if (!near || isIncomplete) return;
     let live = true;
-    drawDiagram(code, resolvedMode).then(
+    drawDiagram(code, resolvedMode, id).then(
       (svg) => live && setShown((s) => (s?.code === code && s.svg === svg ? s : { code, svg })),
       () => live && setShown(null),
     );
     return () => {
       live = false;
     };
-  }, [near, isIncomplete, code, resolvedMode]);
+  }, [near, isIncomplete, code, resolvedMode, id]);
 
   const svg = shown?.code === code ? shown.svg : null;
 
