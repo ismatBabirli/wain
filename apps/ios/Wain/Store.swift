@@ -98,14 +98,9 @@ final class Store {
     /// answer, so no turn ending or task draining may strand them. Not in `asks`
     /// either because the Island, which shares this store, has no card for them.
     private(set) var secretAsks: [SessionKey: [AgentEvent]] = [:]
-    /// A failure being offline explains is dropped: the offline line says it already.
-    var lastError: String? {
-        didSet { if !online, let e = lastError, offlineFailure(e) { lastError = nil } }
-    }
+    var lastError: String? { didSet { dropOffline() } }
     /// False while the device reaches no network, which every server shares.
-    private(set) var online = true {
-        didSet { if !online, let e = lastError, offlineFailure(e) { lastError = nil } }
-    }
+    private(set) var online = true { didSet { dropOffline() } }
     /// A server that connected and then failed to read its sessions, by server.
     private(set) var loadErrors: [UUID: String] = [:]
     /// A transcript that could not be read with nothing of it held yet.
@@ -237,6 +232,11 @@ final class Store {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-offline") { return }
         #endif
+        // The Island's home is loopback and it draws no offline line, so the path alone decides there.
+        if home != nil {
+            if routed && !online { resume(now: true) }
+            return online = routed
+        }
         if !fresh, checking != nil || online && upAt.timeIntervalSinceNow > -30 { return }
         checking?.cancel()
         checking = Task {
@@ -257,6 +257,15 @@ final class Store {
             }
             checking = nil
         }
+    }
+
+    /// Drops a failure being offline explains, but only where the offline line says it
+    /// already: on the phone, with no server answering. A LAN server still connected
+    /// draws no such line, and the Island draws none at all.
+    private func dropOffline() {
+        guard home == nil, !online, let e = lastError, offlineFailure(e),
+              !serverState.values.contains(.connected) else { return }
+        lastError = nil
     }
 
     /// Over HTTPS, so a portal's own page fails the certificate rather than passing
