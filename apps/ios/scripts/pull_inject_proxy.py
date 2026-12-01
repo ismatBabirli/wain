@@ -1,7 +1,7 @@
 """Sits between the phone and an isolated wain-serve and forwards everything,
 but adds one pull request to every `pr_search` answer, so a merged PR (which
 the page's `is:open` search never finds) opens on the PR page. Its body, checks
-and comments are still the real server's. What `MermaidTests` runs against.
+and comments are still the real server's. What `DiagramTests` runs against.
 
 Setup, from apps/ios:
   1. A server of its own, with the PR's repo attached:
@@ -11,7 +11,7 @@ Setup, from apps/ios:
        python3 scripts/pull_inject_proxy.py 64998 $(head -1 /tmp/mm-home/serve-port) \\
          https://github.com/Plorigo/chatale/pull/231 plo-689-android-library-language "PLO-689: Android fetches…"
   3. TEST_RUNNER_WAIN_URL=ws://127.0.0.1:64998 TEST_RUNNER_WAIN_TOKEN=$(cat /tmp/mm-home/serve-token) \\
-       TEST_RUNNER_WAIN_PR_TITLE="PLO-689" xcodebuild test -only-testing:WainUITests/MermaidTests …
+       TEST_RUNNER_WAIN_PR_TITLE="PLO-689" xcodebuild test -only-testing:WainUITests/DiagramTests …
 """
 import asyncio, copy, json, re, sys
 import websockets

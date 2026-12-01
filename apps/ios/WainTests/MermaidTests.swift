@@ -71,6 +71,23 @@ final class MermaidTests: XCTestCase {
         XCTAssertEqual(ran as? Bool, true)
     }
 
+    /// A diagram's image is refused by the page's CSP rather than fetched.
+    func testImagesFetchNothing() async throws {
+        let (drawer, window) = drawer()
+        defer { window.isHidden = true }
+        _ = try await drawer.draw(flow, dark: false)
+        _ = try await drawer.view.callAsyncJavaScript(
+            "window.refused = []; document.addEventListener('securitypolicyviolation', e => refused.push(e.blockedURI)); return true",
+            contentWorld: .page)
+        // Mermaid refuses the diagram once its image can't load, so the fence stays code.
+        do {
+            _ = try await drawer.draw("flowchart TD\n  A@{ img: \"https://example.com/x.png\", label: \"pic\", pos: \"t\", w: 60, h: 60 }", dark: false)
+        } catch is MermaidDrawer.Unparsed {}
+        try await Task.sleep(for: .milliseconds(500))
+        let refused = try await drawer.view.callAsyncJavaScript("return refused", contentWorld: .page) as? [String]
+        XCTAssertEqual(refused, ["https://example.com/x.png"])
+    }
+
     func testScaleStopsAtSevenTenths() {
         XCTAssertEqual(diagramScale(300, room: 360), 1)
         XCTAssertEqual(diagramScale(400, room: 360), 0.9, accuracy: 0.001)

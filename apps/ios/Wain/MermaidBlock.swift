@@ -146,7 +146,7 @@ final class MermaidDrawer: NSObject, WKNavigationDelegate {
             answer = try await view.callAsyncJavaScript("return await draw(code, dark)",
                                                         arguments: ["code": code, "dark": dark], contentWorld: .page)
         } catch let e as WKError where e.code == .javaScriptExceptionOccurred {
-            // A rejected promise lands here too: mermaid's parse error.
+            // A page without mermaid, `draw` undefined; mermaid's own refusals answer `{}`.
             throw Unparsed()
         }
         guard let d = answer as? [String: Any], let w = d["w"] as? Double, let h = d["h"] as? Double, w > 0, h > 0 else {
@@ -181,8 +181,11 @@ final class MermaidDrawer: NSObject, WKNavigationDelegate {
         action.request.url?.scheme == "about" ? .allow : .cancel
     }
 
+    // The CSP keeps a diagram's images (`A@{ img: … }`, an <img> in a label) from fetching,
+    // as Android's page does; mermaid itself runs as a user script, which CSP never blocks.
     private static let page = """
     <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
     <style>html{-webkit-text-size-adjust:100%}html,body{margin:0;background:transparent}svg{display:block}</style>
     <div id="diagram"></div>
     """
@@ -209,7 +212,9 @@ final class MermaidDrawer: NSObject, WKNavigationDelegate {
         return { w: w, h: h };
       });
       queue = next.catch(function () {});
-      return next;
+      // A refusal answers no size. Mermaid sometimes rejects with a bare event (an image
+      // the CSP refused), which WebKit cannot hand back to Swift as an error.
+      return next.catch(function () { return {}; });
     }
     """#
 
