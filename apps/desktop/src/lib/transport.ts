@@ -59,13 +59,20 @@ export function qualify(path: string, server: ServerId): string {
 
 // ── sessions ──────────────────────────────────────────────────────────────────
 
-/// Which server each session lives on. A session never moves servers, so an
-/// entry is never wrong once written.
+/// Which server each session lives on, absent for This Mac. A session never
+/// moves servers, but a wrong note would send its every call and picture to
+/// one it is not on, so only a server's own word on a session writes here.
 const sessionServers = new Map<string, ServerId>();
 const sessionNoted = channel<void>();
 
+/// Records that `server` holds `sessionId`. Say it only where that server
+/// itself named the session; This Mac saying so clears an older note.
 export function noteSession(sessionId: string, server: ServerId): void {
-  if (server === LOCAL || sessionServers.get(sessionId) === server) return;
+  if (server === LOCAL) {
+    if (sessionServers.delete(sessionId)) sessionNoted.emit();
+    return;
+  }
+  if (sessionServers.get(sessionId) === server) return;
   sessionServers.set(sessionId, server);
   sessionNoted.emit();
 }
@@ -82,15 +89,26 @@ type Rec = Record<string, unknown>;
 
 /// Qualifies the path fields of a project, index item or snapshot, and of
 /// a send's or fork's `snapshot`. Events inside are left as the agent wrote them.
+/// Notes each session as `server`'s, so it is for that server's own answers.
 export function qualifyRecord(value: unknown, server: ServerId): unknown {
-  if (Array.isArray(value)) return value.map((v) => qualifyRecord(v, server));
+  return qualifyAs(value, server, true);
+}
+
+/// [`qualifyRecord`] noting nothing, for a row drawn under a server that did
+/// not send it: a bot's card naming a task on another machine.
+export function qualifyPaths(value: unknown, server: ServerId): unknown {
+  return qualifyAs(value, server, false);
+}
+
+function qualifyAs(value: unknown, server: ServerId, note: boolean): unknown {
+  if (Array.isArray(value)) return value.map((v) => qualifyAs(v, server, note));
   if (!value || typeof value !== "object") return value;
   const out: Rec = { ...(value as Rec) };
   for (const key of ["cwd", "projectPath", "path"]) {
     if (typeof out[key] === "string") out[key] = qualify(out[key] as string, server);
   }
-  if (out.snapshot) out.snapshot = qualifyRecord(out.snapshot, server);
-  if (typeof out.sessionId === "string") noteSession(out.sessionId, server);
+  if (out.snapshot) out.snapshot = qualifyAs(out.snapshot, server, note);
+  if (note && typeof out.sessionId === "string") noteSession(out.sessionId, server);
   return out;
 }
 
@@ -186,6 +204,8 @@ export const APP_COMMANDS = new Set([
   "add_ssh_server",
   "cancel_add_server",
   "set_server_on",
+  "network_offline",
+  "network_hint",
   "rename_server",
   "set_server_address",
   "trust_host_key",
@@ -243,12 +263,9 @@ export const APP_COMMANDS = new Set([
   "update_agent_in_terminal",
   "install_agent_in_terminal",
   "transcription_status",
-  "download_transcription_model",
-  "cancel_transcription_download",
-  "delete_transcription_model",
-  "select_transcription_model",
   "select_transcription_device",
   "set_transcription_mute",
+  "set_transcribe_on",
   "start_transcription",
   "transcription_level",
   "stop_transcription",

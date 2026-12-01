@@ -7,7 +7,7 @@ import SwiftUI
 @main
 struct StatusDemo: App {
     init() {
-        // `--snapshot <dir>`: the grown waiting pill as PNGs, drawn offscreen, then quit.
+        // `--snapshot <dir>`: the grown waiting pill and the bot chat as PNGs, drawn offscreen, then quit.
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--snapshot"), args.indices.contains(i + 1) {
             let dir = URL(fileURLWithPath: args[i + 1])
@@ -105,6 +105,8 @@ private struct Case: Identifiable {
     var bots: [Bot] = []
     /// Bot chats' waiting tasks by session id, as Wain hands them over with its note.
     var waiting: [String: [WaitingTask]] = [:]
+    /// Transcripts by session id, held as if read off the server.
+    var events: [String: [AgentEvent]] = [:]
 }
 
 private let sections: [(String, [Case])] = [
@@ -149,6 +151,8 @@ private let sections: [(String, [Case])] = [
         Case(name: "Working on a PR", note: "Working outranks the PR glyph.", open: true, items: [workingPr], prs: pr("OPEN", "CLEAR"), pinned: workingPr.sessionId),
         Case(name: "Task list open", open: true, listShown: true, items: [s1, working, s4, s5, withPr], prs: pr("OPEN", "FAILING"), pinned: working.sessionId),
         Case(name: "Bot", open: true, items: [botChat], pinned: botChat.sessionId, bots: bots),
+        Case(name: "Bot chat", note: "Only the conversation: a task's report, Wain's review and a turn of tool calls alone draw nothing.",
+             open: true, items: [botChat], pinned: botChat.sessionId, bots: bots, events: [botChat.sessionId: botLog]),
         Case(name: "Bot working", note: "The title shimmers, as a task's does; dots are the list's.", open: true, items: [opsChat], pinned: opsChat.sessionId, bots: bots),
         Case(name: "Task list with bots", note: "Face and name; no folder id.", open: true, listShown: true,
              items: [s1, botChat, opsChat, working, s5], pinned: botChat.sessionId, bots: bots),
@@ -198,6 +202,37 @@ private let waitingRows = [
 ]
 /// Ops waits on two tasks, Wain Bot on one.
 private let twoBots = [opsChat.sessionId: Array(waitingRows.prefix(2)), botChat.sessionId: [waitingRows[2]]]
+
+/// A bot's chat holding all it hides: a task's report, Wain's review and the
+/// reply to it, and a stall nudge answered with tool calls alone.
+private let botLog: [AgentEvent] = {
+    var n = 0
+    func e(_ payload: [String: Any]) -> AgentEvent {
+        n += 1
+        return decode(["id": "bl\(n)", "sessionId": botChat.sessionId, "payload": payload])
+    }
+    func say(_ text: String, kickoff: Bool = false, from: [String: Any]? = nil) -> AgentEvent {
+        var p: [String: Any] = ["type": "user_message", "text": text, "images": [], "kickoff": kickoff]
+        if let from { p["from"] = from }
+        return e(p)
+    }
+    func reply(_ text: String) -> AgentEvent { e(["type": "assistant_text", "text": text]) }
+    func run(_ command: String, _ output: String) -> [AgentEvent] {
+        let id = "call\(n)"
+        return [e(["type": "tool_call_started", "callId": id, "name": "Bash", "toolType": "shell", "input": ["command": command]]),
+                e(["type": "tool_call_completed", "callId": id, "result": ["text": output, "isError": false]])]
+    }
+    func end() -> AgentEvent { e(["type": "turn_completed", "status": "completed"]) }
+    let task: [String: Any] = ["title": "Fix the flaky login test", "sessionId": "019a7d11-0c4e-7a21-8f3b-5e6d7c8b9a04"]
+    var log = [say("Fix the flaky login test and open a PR"), reply("On it. I started a task for it."), end()]
+    log += [say("[message from the Wain session \"Fix the flaky login test\" (019a7d11-0c4e-7a21-8f3b-5e6d7c8b9a04)]\n\nPR #42 is open, checks green.", from: task),
+            reply("The login fix is ready: PR #42, checks green."), end()]
+    log += [say("Review: look over your running tasks and say what changed.", kickoff: true)]
+    log += run("wain session ls --json", "[]") + [reply("Nothing changed since the last review."), end()]
+    log += [say("A task has been quiet for 20 minutes. Check on it.", kickoff: true)]
+    log += run("wain session ls", "Fix the flaky login test  idle") + [end()]
+    return log
+}()
 
 private func pr(_ state: String, _ checks: String) -> [String: [String: PrMark]] {
     ["/Users/me/wain": ["worktree-globe": PrMark(number: 573, headRefName: "worktree-globe", isDraft: false, state: state, checksState: checks)]]
@@ -285,7 +320,8 @@ private func stamp(ago: TimeInterval = 0) -> String {
 // MARK: Snapshot
 
 /// The waiting pill: one bot's grown, and on its first card's merge confirm; two bots'
-/// shut and grown. Each in an offscreen window: shown without a window on screen or the pointer moved.
+/// shut and grown; and the bot chat case. Each in an offscreen window: shown without a
+/// window on screen or the pointer moved.
 @MainActor private func snapshotWaiting(to dir: URL) {
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let ops = [opsChat.sessionId: Array(waitingRows.prefix(2))]
@@ -293,7 +329,7 @@ private func stamp(ago: TimeInterval = 0) -> String {
         ("waiting-grown", ops, true, nil), ("waiting-confirm", ops, true, waitingRows[0].id),
         ("bots-shut", twoBots, false, nil), ("bots-grown", twoBots, true, nil),
     ]
-    var windows: [NSWindow] = []
+    var windows: [(name: String, window: NSWindow)] = []
     for shot in shots {
         let store = Store()
         let server = UUID()
@@ -318,17 +354,24 @@ private func stamp(ago: TimeInterval = 0) -> String {
                               backing: .buffered, defer: false)
         window.contentView = host
         window.orderFrontRegardless()
-        windows.append(window)
+        windows.append((shot.name, window))
+    }
+    if let chat = sections.flatMap(\.1).first(where: { $0.name == "Bot chat" }) {
+        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 600, height: 680), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: CaseStage(chat, placement: .notch).environment(\.colorScheme, .dark))
+        window.orderFrontRegardless()
+        windows.append(("bot-chat", window))
     }
     // Two passes: the card list measures itself before the pill takes its height.
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-        for (shot, window) in zip(shots, windows) {
+        for (_, window) in windows {
             guard let host = window.contentView else { continue }
             window.setContentSize(host.fittingSize)
             host.layoutSubtreeIfNeeded()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            for (shot, window) in zip(shots, windows) {
+            for (name, window) in windows {
                 guard let host = window.contentView,
                       let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * 2),
                                                  pixelsHigh: Int(host.bounds.height * 2), bitsPerSample: 8, samplesPerPixel: 4,
@@ -336,7 +379,7 @@ private func stamp(ago: TimeInterval = 0) -> String {
                                                  bitsPerPixel: 0) else { continue }
                 rep.size = host.bounds.size
                 host.cacheDisplay(in: host.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(shot.name).png"))
+                try? rep.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(name).png"))
             }
             NSApp.terminate(nil)
         }
@@ -360,6 +403,7 @@ private struct CaseStage: View {
         let server = UUID()
         store.seed(server, items: c.items, asks: c.asks, prs: c.prs)
         store.seed(home: server, bots: c.bots)
+        for (id, events) in c.events { store.seed(SessionKey(server: server, id: id), events: events) }
         let composer = Composer(store: store, server: server)
         composer.placement = placement
         composer.notchHeight = placement == .notch ? 32 : 0

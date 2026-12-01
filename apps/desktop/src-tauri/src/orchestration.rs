@@ -26,7 +26,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use wain_proto::{
-    encode_line, CreateDraft, CreateSession, DraftSummary, Envelope, StartDraft, IssueInput, IssueLink, LinkIssues, ListSessions, Request,
+    encode_line, AttachSession, CreateDraft, CreateSession, DraftSummary, Envelope, StartDraft, IssueInput, IssueLink, LinkIssues, ListSessions, Request,
     Response, SendMessage, SendToBot, SessionSummary, SetAside, MAX_LINE, OLDEST_SPOKEN, PROTOCOL_VERSION,
 };
 use std::path::Path;
@@ -563,6 +563,13 @@ async fn route_to(request: Request, app: &Sink) -> Result<Response> {
     if let Request::OnMachine(on) = request {
         return on_machine(&on.machine, *on.request, app).await;
     }
+    // A bot here takes a task from any machine it reaches (`attach_from_afar`),
+    // so the attach is this machine's to make.
+    if let Request::AttachSession(attach) = &request {
+        if bots::find_bot(&attach.bot).await.is_ok() {
+            return dispatch(request, app).await;
+        }
+    }
     #[cfg(any(feature = "serve", feature = "desktop"))]
     if let Some(id) = session_named(&request) {
         if store::get_session_index_item(id).await?.is_none() {
@@ -604,7 +611,7 @@ fn session_named(request: &Request) -> Option<&str> {
         Request::StopSession(r) => Some(&r.session_id),
         Request::SettleSession(r) => Some(&r.session_id),
         Request::DetachSession(r) => Some(&r.session_id),
-        // The bot must be on the task's machine too, which that machine checks.
+        // A bot here takes it in `route_to`; one elsewhere is the task's machine's to find.
         Request::AttachSession(r) => Some(&r.session_id),
         Request::SetAside(r) => Some(&r.session_id),
         Request::Share(r) => Some(&r.session_id),
@@ -842,6 +849,11 @@ pub async fn answer_forward(forward: Forward, app: Sink) -> Response {
             Request::StartDraft(start) => start_draft(start, caller, &app).await,
             Request::SendMessage(send) => send_message(send, forward.sender, &app).await,
             Request::SendToBot(send) => send_to_bot(send, forward.sender, forward.ask, &app).await,
+            // A bot's machine handing it a task that runs here (`attach_from_afar`).
+            Request::AttachSession(attach) if caller.is_some_and(|c| c.bot_tree) => {
+                let chat = &caller.expect("matched above").session;
+                attach_for_bot_elsewhere(&attach.session_id, chat, &app).await
+            }
             other => dispatch(other, &app).await,
         }
     };
@@ -1272,6 +1284,11 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::RequestSecret(ask) => crate::secrets::request(ask, app).await,
         Request::SecretPath(secret) => crate::secrets::path_of(&secret.name).await,
         Request::ListSecrets => crate::secrets::list().await,
+        request @ (Request::ListTranscription
+        | Request::DownloadTranscription(_)
+        | Request::CancelTranscriptionDownload(_)
+        | Request::DeleteTranscription(_)
+        | Request::SelectTranscription(_)) => crate::transcription::answer_cli(request, app).await,
         Request::React(react) => {
             let chat = store::get_session_index_item(&react.session_id)
                 .await?
@@ -1304,10 +1321,10 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         }
         Request::SettleSession(settle) => settle_session(settle, app).await,
         Request::DetachSession(detach) => detach_session(&detach.session_id, app).await,
-        Request::AttachSession(attach) => {
-            let item = attach_to_bot(&attach.session_id, &attach.bot, app).await?;
-            Ok(Response::Session { session: summarize(item) })
-        }
+        Request::AttachSession(attach) => match attach_to_bot(&attach.session_id, &attach.bot, app).await? {
+            Attached::Here(item) => Ok(Response::Session { session: summarize(item) }),
+            Attached::There(session) => Ok(Response::Session { session }),
+        },
         Request::CreateBot(create) => {
             let avatar = bots::face(create.shape.as_deref(), create.hue)?;
             let bot = bots::create_bot(create.name, Some(avatar)).await?;
@@ -1340,8 +1357,13 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             let bot = crate::routines::bot_for(add.bot.as_deref(), add.from_session_id.as_deref())
                 .await?
                 .context("pass --bot: this isn't a bot's chat")?;
-            let schedule =
-                crate::routines::Schedule::parse(add.every.as_deref(), add.at.as_deref(), add.days.as_deref())?;
+            let checked = add.check.as_deref().is_some_and(|c| !c.trim().is_empty());
+            let schedule = crate::routines::Schedule::parse(
+                add.every.as_deref(),
+                add.at.as_deref(),
+                add.days.as_deref(),
+                checked,
+            )?;
             let routine = crate::routines::add(&bot, &add.name, &add.prompt, schedule, add.check).await?;
             crate::analytics::routine_added(routine.schedule.every_minutes.is_some(), routine.check.is_some());
             app.emit(crate::routines::ROUTINES_CHANGED, ()).ok();
@@ -1743,19 +1765,27 @@ async fn detach_session(id: &str, app: &Sink) -> Result<Response> {
     answer_session(id).await
 }
 
+/// Where [`attach_to_bot`] left the task: its row, where it runs here, or the
+/// answer of the machine it runs on, which announced the change itself.
+pub enum Attached {
+    Here(SessionIndexItem),
+    There(SessionSummary),
+}
+
 /// Hands session `id` to the bot `bot` names (#1395), detach's reverse: it
 /// becomes that bot's task, hidden under its chat, reporting after each turn.
 /// The sidebar's Attach to bot, `wain session attach` and the iOS menu all
-/// come here, on the task's own machine. Only a bot there: the task's reports
-/// go out from there, and a bot elsewhere would need the outbox a
-/// cross-machine create sets up.
-pub async fn attach_to_bot(id: &str, bot: &str, app: &Sink) -> Result<SessionIndexItem> {
-    let item = store::get_session_index_item(id)
-        .await?
-        .with_context(|| format!("no session {id}"))?;
-    let bot = bots::find_bot(bot)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e:#} (a task attaches only to a bot on the machine it runs on)"))?;
+/// come here, on the bot's machine. A task on another machine is handed over
+/// there and tracked from here, as a `--machine` create's is: its reports wait
+/// on its own server for this one to collect, since that machine rarely holds
+/// a way back.
+pub async fn attach_to_bot(id: &str, bot: &str, app: &Sink) -> Result<Attached> {
+    let bot = bots::find_bot(bot).await.map_err(|e| {
+        anyhow::anyhow!("{e:#} (a task attaches to a bot on the machine you ask; `wain --machine <name> session attach` asks another)")
+    })?;
+    let Some(item) = store::get_session_index_item(id).await? else {
+        return attach_from_afar(id, &bot).await.map(Attached::There);
+    };
     if bots::bot_holding(&item.cwd).await.is_some() {
         bail!("session {id} is a bot's own chat, not a task");
     }
@@ -1769,20 +1799,125 @@ pub async fn attach_to_bot(id: &str, bot: &str, app: &Sink) -> Result<SessionInd
         .await
         .with_context(|| format!("{} has no chat yet. Write to it once, then attach the task.", bot.name))?;
     let working = manager().turn_in_flight(id).await;
-    let idle = idle_since(&item.modified);
     let changed = store::attach_session(id, &chat.session_id).await?.with_context(|| format!("no session {id}"))?;
     announce_change(&changed, app).await;
-    // A running child read its system prompt with no bot to report to; a
-    // later spawn reads it with one (`bots::system_prompt`).
+    tell_running_child(id, &bot.name).await;
+    let prompt = attach_brief(&item, working).await?;
+    let send = SendMessage { session_id: chat.session_id, prompt, from_session_id: Some(id.to_string()) };
+    // The task is the bot's whether or not this lands; a failed note costs
+    // the bot its briefing, never the attach.
+    if let Err(e) = send_message(send, None, app).await {
+        eprintln!("[attach] could not brief {} on {id}: {e:#}", bot.name);
+    }
+    let item = store::get_session_index_item(id).await?.with_context(|| format!("no session {id}"))?;
+    Ok(Attached::Here(item))
+}
+
+/// [`attach_to_bot`] for a task this index does not hold: the machine holding
+/// it hangs it under `bot`'s chat and keeps its reports, and this server
+/// collects them. Found the way any verb's session is, so the task's machine
+/// must be one this server reaches.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn attach_from_afar(id: &str, bot: &bots::Bot) -> Result<SessionSummary> {
+    if crate::remote_reports::machine_of(id).await.is_some() {
+        bail!("session {id} is already a bot's task — detach it first");
+    }
+    let chat = bots::chat_of(bot)
+        .await
+        .with_context(|| format!("{} has no chat yet. Write to it once, then attach the task.", bot.name))?;
+    let machine = match elsewhere::locate(id).await {
+        elsewhere::Located::On(machine) => machine,
+        elsewhere::Located::Missing(unasked) if !unasked.is_empty() => {
+            bail!("no session {id}{}", elsewhere::unasked_note(&unasked))
+        }
+        elsewhere::Located::Missing(_) => bail!(
+            "no session {id} on {}'s machine or any machine it reaches. A bot collects its tasks' reports itself, so add the task's machine to the bot's with `wain machine add`",
+            bot.name
+        ),
+    };
+    let saved = crate::machines::on(&machine).await.map_err(anyhow::Error::msg)?;
+    // The id, never the name: a server from before this ignores the caller and
+    // attaches to a bot of its own, and only an id no other server holds makes
+    // it refuse instead of handing the task to, say, its own Wain Bot.
+    let attach = AttachSession { session_id: id.to_string(), bot: bot.id.clone() };
+    let mut forward = elsewhere::prepare(Request::AttachSession(attach)).await?;
+    // What a forwarded create carries, read the same way there: the chat the
+    // task now reports to, which that machine holds no row for.
+    forward.caller = Some(Caller { session: chat.clone(), depth: 0, bot_tree: true });
+    let session = match elsewhere::forward(&machine, &forward).await? {
+        Response::Session { session } => session,
+        // Only an older server looks the bot up; this one's far half never does.
+        Response::Error { message } if message.starts_with("no bot named") => bail!(
+            "{} runs a Wain too old to hand its task to a bot on another machine. Update it (`wain update` there), then attach again",
+            saved.name
+        ),
+        Response::Error { message } => bail!("{}: {message}", saved.name),
+        other => bail!("{} answered the attach with {other:?}", saved.name),
+    };
+    crate::remote_reports::track(&saved.id, id, &chat.session_id).await?;
+    Ok(session)
+}
+
+#[cfg(not(any(feature = "serve", feature = "desktop")))]
+async fn attach_from_afar(id: &str, _bot: &bots::Bot) -> Result<SessionSummary> {
+    bail!("no session {id}")
+}
+
+/// The far half of [`attach_from_afar`], on the task's own machine: `chat` is
+/// the bot's chat on the machine that asked, which collects what this one
+/// keeps for it. Refused where a local attach would be. The bot is named by
+/// its chat's title, which a rename keeps in step (`bots::update_bot`).
+async fn attach_for_bot_elsewhere(id: &str, chat: &SessionIndexItem, app: &Sink) -> Result<Response> {
+    let item = store::get_session_index_item(id).await?.with_context(|| format!("no session {id}"))?;
+    if bots::bot_holding(&item.cwd).await.is_some() {
+        bail!("session {id} is a bot's own chat, not a task");
+    }
+    if bots::in_bot_tree(&item).await {
+        bail!("session {id} is already a bot's task — detach it first");
+    }
+    if item.archived {
+        bail!("session {id} is settled — unsettle it first");
+    }
+    let working = manager().turn_in_flight(id).await;
+    // Before the row moves, so a child spawned from here on reads the task
+    // prompt that says its replies are relayed.
+    crate::remote_reports::owe(id).await?;
+    let changed = match store::attach_session(id, &chat.session_id).await {
+        Ok(Some(changed)) => changed,
+        failed => {
+            crate::remote_reports::disown(id).await.ok();
+            failed?;
+            bail!("no session {id}");
+        }
+    };
+    announce_change(&changed, app).await;
+    tell_running_child(id, &chat.title).await;
+    // Kept as a stall nudge for a task here is: the bot's server delivers it
+    // as a message from the task, which is how a local attach briefs the bot.
+    let brief = attach_brief(&item, working).await?;
+    if let Err(e) = crate::remote_reports::keep(id, &chat.session_id, &item.title, brief).await {
+        eprintln!("[attach] could not keep the briefing for {} on {id}: {e:#}", chat.title);
+    }
+    answer_session(id).await
+}
+
+/// A running child read its system prompt with no bot to report to; a later
+/// spawn reads it with one (`bots::system_prompt`).
+async fn tell_running_child(id: &str, bot_name: &str) {
     if manager().has_child(id).await {
         bots::lead_in(
             id,
             format!(
                 "[Wain: the user handed this session to the bot \"{}\". Wain now sends your final message of each turn to it automatically, so end each turn with what it needs to know, and don't send that message yourself. It may message you with `wain session send`.]\n\n",
-                bot.name.replace(['\n', '\r', ']', '"'], " ")
+                bot_name.replace(['\n', '\r', ']', '"'], " ")
             ),
         );
     }
+}
+
+/// What a bot is told of a task handed to it: where it runs, whether it is
+/// working, and its last words. `item` is the row from before the attach.
+async fn attach_brief(item: &SessionIndexItem, working: bool) -> Result<String> {
     let place = match item.branch.as_deref() {
         Some(branch) => format!("{} on branch {branch}", item.project_path),
         None => item.project_path.clone(),
@@ -1790,19 +1925,12 @@ pub async fn attach_to_bot(id: &str, bot: &str, app: &Sink) -> Result<SessionInd
     let state = if working {
         "It is working on a turn now; its report comes when that turn ends.".to_string()
     } else {
-        format!("It is idle, last active {idle} ago.")
+        format!("It is idle, last active {} ago.", idle_since(&item.modified))
     };
-    let prompt = format!(
+    Ok(format!(
         "Attached: the user handed you this task, started outside your chat. It is yours now like a task you started: its reports come to you after every turn, and you can message, settle and stop it. It runs in {place}. {state} Its last message:\n\n{}",
-        last_message_tail(id).await?
-    );
-    let send = SendMessage { session_id: chat.session_id, prompt, from_session_id: Some(id.to_string()) };
-    // The task is the bot's whether or not this lands; a failed note costs
-    // the bot its briefing, never the attach.
-    if let Err(e) = send_message(send, None, app).await {
-        eprintln!("[attach] could not brief {} on {id}: {e:#}", bot.name);
-    }
-    store::get_session_index_item(id).await?.with_context(|| format!("no session {id}"))
+        last_message_tail(&item.session_id).await?
+    ))
 }
 
 /// Settles task `id` once the reader merged its PR on `head`, here or on the
@@ -3365,9 +3493,9 @@ pub fn deliver_report(
     })
 }
 
-/// Wain's hidden review into a bot's chat (#973): sent like the reader's own
-/// message, signed by nobody, and drawn as nothing, as the kickoff is. Boxed
-/// for the reason [`report_to_parent`] is.
+/// Wain's hidden prompt into a bot's chat, a review (#973) or a compaction
+/// (#131): sent like the reader's own message, signed by nobody, and drawn as
+/// nothing, as the kickoff is. Boxed for the reason [`report_to_parent`] is.
 pub fn send_review(
     session_id: String,
     prompt: String,

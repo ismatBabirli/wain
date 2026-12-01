@@ -343,8 +343,9 @@ reports back. Use it when the user wants to work with a task directly.
 
 `attach` is the sidebar's Attach to bot, detach's reverse: the task leaves the
 sidebar for the bot's Tasks, the bot gets a note saying where it stands, and
-its reports go to the bot after every turn. The bot must be on the same machine
-as the task and have a chat already.
+its reports go to the bot after every turn. The bot must have a chat already.
+It may be on another machine than the task: run it there, or pass that
+machine's `--machine`, and its machine must reach the task's (`wain machine add`).
 
 **`--delete-worktree` deletes whatever the worktree holds**, uncommitted and
 unpushed work included, and nothing asks. Before passing it, check the tree
@@ -502,7 +503,7 @@ theirs, and `rm` deletes the bot's instructions and memory with it.
 ```bash
 wain bot routine add "PR watch" "<what to do each run>" --every 2h
 wain bot routine add "Standup" "<what to do>" --at 9am --days weekdays
-wain bot routine add "CI" "<what to do>" --every 10m --check "gh pr checks 970 --json state -q '.[].state'"
+wain bot routine add "CI" "<what to do>" --every 10m --check "gh pr view 970 --json statusCheckRollup -q '.statusCheckRollup[] | .conclusion // .state'"
 wain bot routine ls            # this bot's: schedule, next run, last result; --json
 wain bot routine pause <id|name>    # also resume, rm, and run (fires once, now)
 ```
@@ -510,13 +511,15 @@ wain bot routine pause <id|name>    # also resume, rm, and run (fires once, now)
 A routine is a bot's own scheduled check: Wain sends the bot its prompt on the
 schedule, hidden from the chat, and the user sees and stops it under Routines in
 the bot's More tab. Run from a bot's chat, every verb acts on that bot; `--bot`
-names another. `--every` is at least 5m; `--at` is local time, daily unless
-`--days` says otherwise. A machine that slept through runs runs once on waking.
+names another. `--every` is at least 5m, or 1m with a `--check`; `--at` is
+local time, daily unless `--days` says otherwise. A machine that slept through
+runs runs once on waking.
 
 `--check` runs a shell command in the bot's folder first and wakes the bot only
 when its output differs from the last run's, so a quiet watch costs no turn.
 Print only what matters, and nothing that changes every run. A failing check
-wakes the bot once, then waits quietly until it passes again.
+wakes the bot once, then waits quietly until it passes again. A check is cut
+off after 60s, so a one-minute watch wants a quick one.
 
 ## Driving the browser
 

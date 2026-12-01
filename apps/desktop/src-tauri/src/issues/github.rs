@@ -54,6 +54,9 @@ pub fn forget_account() {
     if let Ok(mut held) = ACCOUNT.write() {
         *held = None;
     }
+    if let Ok(mut held) = REFUSED_FIELDS.write() {
+        held.clear();
+    }
 }
 
 /// Where `gh` is run from for a question about no repository in particular.
@@ -88,26 +91,148 @@ async fn run(cwd: &str, args: &[&str]) -> Result<String, IssueUnavailable> {
     })
 }
 
-/// [`run`] with `--json <fields>`, retried without `issueType` where this `gh`
-/// predates the field. An older `gh` refuses the whole read over one unknown
-/// field, and losing the issue type costs a chip where refusing costs the list.
+/// The `--json` field naming an issue's linked pull requests. gh 2.46, the
+/// version Ubuntu packages, does not know it; GraphQL does, so
+/// [`backfill_pull_requests`] reads it there instead.
+const PRS_FIELD: &str = "closedByPullRequestsReferences";
+
+/// The `--json` fields this `gh` refused, learned from its first refusal so
+/// every later read asks only for what it knows and costs one spawn, not two.
+/// [`forget_account`] clears it, which is the recheck a `gh` upgrade gets.
+static REFUSED_FIELDS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// `fields` with every name in `refused` taken out.
+fn fields_without(fields: &str, refused: &[String]) -> String {
+    fields
+        .split(',')
+        .filter(|field| !refused.iter().any(|r| r == field))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Which of `asked` an older `gh` cannot answer, read from its refusal, or
+/// `None` where the failure is not a refused field.
 ///
-/// ponytail: an older `gh` pays two spawns per read; a cached version probe is
-/// the upgrade if that ever shows.
-async fn run_json(cwd: &str, args: &[&str], fields: &str) -> Result<String, IssueUnavailable> {
-    fn with<'a>(args: &[&'a str], fields: &'a str) -> Vec<&'a str> {
-        let mut args = args.to_vec();
-        args.extend(["--json", fields]);
-        args
+/// `gh` names only the first unknown field, then prints every field it does
+/// know under `Available fields:`. Reading that list is what lets one retry
+/// cover every missing field; the named field is the fallback when no list
+/// follows.
+fn refused_fields(message: &str, asked: &str) -> Option<Vec<String>> {
+    let named = message
+        .split("Unknown JSON field: \"")
+        .nth(1)?
+        .split('"')
+        .next()?
+        .to_string();
+
+    let known: Vec<&str> = message
+        .split_once("Available fields:")
+        .map(|(_, list)| list.split_whitespace().collect())
+        .unwrap_or_default();
+
+    let mut refused: Vec<String> = asked
+        .split(',')
+        .filter(|field| !known.is_empty() && !known.contains(field))
+        .map(str::to_string)
+        .collect();
+    if !refused.contains(&named) {
+        refused.push(named);
+    }
+    Some(refused)
+}
+
+/// [`run`] with `--json <fields>`, asking an older `gh` only for the fields it
+/// knows.
+///
+/// An older `gh` refuses the whole read over one unknown field, and 2.46 knows
+/// neither `issueType` nor [`PRS_FIELD`]. A missing field costs a chip; a
+/// refused read costs the list or the card. Answers the output and the fields
+/// left out, so a caller can fetch one another way.
+async fn run_json(
+    cwd: &str,
+    args: &[&str],
+    fields: &str,
+) -> Result<(String, Vec<String>), IssueUnavailable> {
+    let mut refused = REFUSED_FIELDS.read().map(|held| held.clone()).unwrap_or_default();
+
+    // Every refusal takes out at least the field it names, so this ends; the
+    // field list makes it one retry in practice.
+    for _ in 0..=fields.split(',').count() {
+        let asked = fields_without(fields, &refused);
+        let mut argv = args.to_vec();
+        argv.extend(["--json", &asked]);
+
+        match run(cwd, &argv).await {
+            Ok(out) => {
+                let left_out = fields.split(',').filter(|f| refused.iter().any(|r| r == f));
+                return Ok((out, left_out.map(str::to_string).collect()));
+            }
+            Err(IssueUnavailable::Other(message)) => {
+                let Some(more) = refused_fields(&message, &asked) else {
+                    return Err(IssueUnavailable::Other(message));
+                };
+                if let Ok(mut held) = REFUSED_FIELDS.write() {
+                    for field in &more {
+                        if !held.contains(field) {
+                            held.push(field.clone());
+                        }
+                    }
+                }
+                refused.extend(more);
+            }
+            Err(other) => return Err(other),
+        }
     }
 
-    match run(cwd, &with(args, fields)).await {
-        Err(IssueUnavailable::Other(message))
-            if message.contains("Unknown JSON field: \"issueType\"") =>
-        {
-            run(cwd, &with(args, &fields.replace(",issueType", ""))).await
+    Err(IssueUnavailable::Other(format!(
+        "this gh refuses the --json fields {}",
+        refused.join(", ")
+    )))
+}
+
+/// Fills in [`PRS_FIELD`] on `rows` through GraphQL, for a `gh` too old to
+/// answer it in `--json`. One query covers every row, each issue by alias.
+///
+/// Best effort: a failure costs the linked-PR chips, never the read.
+async fn backfill_pull_requests(dir: &str, repo: &str, rows: &mut [Value]) {
+    let numbers: Vec<u64> = rows.iter().filter_map(|row| row.get("number")?.as_u64()).collect();
+    let Some((owner, name)) = repo.split_once('/') else { return };
+    if numbers.is_empty() {
+        return;
+    }
+
+    let query = format!("query={}", linked_prs_query(&numbers));
+    let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
+    let out = run(dir, &["api", "graphql", "-f", &query, "-f", &owner, "-f", &name]).await;
+
+    // `gh` exits 1 on any GraphQL error, partial data included, so one issue it
+    // cannot resolve costs every row's chips. The numbers came from `gh`'s own
+    // read of this repository, so each one resolves.
+    match out.and_then(|out| parse(&out)) {
+        Ok(body) => merge_linked_prs(rows, &body),
+        Err(e) => eprintln!("[github linked prs {repo}] {e:?}"),
+    }
+}
+
+/// One GraphQL query for each issue's closing pull requests, aliased `i<number>`.
+fn linked_prs_query(numbers: &[u64]) -> String {
+    let issues: String = numbers
+        .iter()
+        .map(|n| format!(" i{n}: issue(number: {n}) {{ {PRS_FIELD}(first: 10) {{ nodes {{ number }} }} }}"))
+        .collect();
+    format!("query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{{issues} }} }}")
+}
+
+/// Writes the GraphQL answer onto each row in `--json`'s own shape, so
+/// [`map_issue`] reads it the same whichever way it came.
+fn merge_linked_prs(rows: &mut [Value], body: &Value) {
+    for row in rows {
+        let Some(number) = row.get("number").and_then(Value::as_u64) else { continue };
+        let pointer = format!("/data/repository/i{number}/{PRS_FIELD}/nodes");
+        let Some(nodes) = body.pointer(&pointer) else { continue };
+        if let Some(row) = row.as_object_mut() {
+            row.insert(PRS_FIELD.to_string(), nodes.clone());
         }
-        out => out,
     }
 }
 
@@ -253,8 +378,13 @@ pub async fn list_issues(
 
     args.extend(["--search", &search]);
 
-    let out = run_json(&dir, &args, LIST_FIELDS).await?;
-    let rows = parse(&out)?;
+    let (out, left_out) = run_json(&dir, &args, LIST_FIELDS).await?;
+    let mut rows = parse(&out)?;
+    if left_out.iter().any(|f| f == PRS_FIELD) {
+        if let Some(rows) = rows.as_array_mut() {
+            backfill_pull_requests(&dir, repo, rows).await;
+        }
+    }
 
     Ok(rows
         .as_array()
@@ -282,8 +412,11 @@ pub async fn get_issue(identifier: &str) -> Result<IssueDetail, IssueUnavailable
     let dir = neutral_dir().await?;
     let number = number.to_string();
 
-    let out = run_json(&dir, &["issue", "view", &number, "-R", &repo], VIEW_FIELDS).await?;
-    let node = parse(&out)?;
+    let (out, left_out) = run_json(&dir, &["issue", "view", &number, "-R", &repo], VIEW_FIELDS).await?;
+    let mut node = parse(&out)?;
+    if left_out.iter().any(|f| f == PRS_FIELD) {
+        backfill_pull_requests(&dir, &repo, std::slice::from_mut(&mut node)).await;
+    }
 
     let issue = map_issue(&node, &repo)
         .ok_or_else(|| IssueUnavailable::Other(format!("Could not read {identifier}")))?;
@@ -353,10 +486,13 @@ pub async fn update_issue(identifier: &str, state_id: &str) -> Result<(), IssueU
 }
 
 /// One issue as a list row reads it, with its description.
+///
+/// No linked-PR back-fill on an older `gh`: the issue card, the only caller,
+/// draws none, and it reads up to twenty of these at once.
 pub async fn get_row(repo: &str, number: u64) -> Result<(Issue, Option<String>), IssueUnavailable> {
     let dir = neutral_dir().await?;
     let fields = format!("{LIST_FIELDS},body");
-    let out = run_json(&dir, &["issue", "view", &number.to_string(), "-R", repo], &fields).await?;
+    let (out, _) = run_json(&dir, &["issue", "view", &number.to_string(), "-R", repo], &fields).await?;
     let node = parse(&out)?;
     let issue = map_issue(&node, repo).ok_or_else(|| IssueUnavailable::Other(format!("Could not read {repo}#{number}")))?;
     Ok((issue, optional(&node, "body")))
@@ -881,5 +1017,68 @@ mod tests {
 
         let row = serde_json::json!({ "number": 1, "issueType": null });
         assert_eq!(map_issue(&row, "a/b").unwrap().issue_type, None);
+    }
+
+    /// gh 2.46.0's refusal of `issue view --json number,closedByPullRequestsReferences,issueType`,
+    /// verbatim.
+    const OLD_GH_REFUSAL: &str = "Unknown JSON field: \"closedByPullRequestsReferences\"\nAvailable fields:\n  assignees\n  author\n  body\n  closed\n  closedAt\n  comments\n  createdAt\n  id\n  labels\n  milestone\n  number\n  projectCards\n  projectItems\n  reactionGroups\n  state\n  title\n  updatedAt\n  url\n";
+
+    /// The refusal names one field, but its list shows every field this `gh`
+    /// lacks, so one retry leaves out both that 2.46 is missing.
+    #[test]
+    fn an_old_gh_refusal_names_every_field_it_lacks() {
+        let asked = format!("{LIST_FIELDS},body");
+        let refused = refused_fields(OLD_GH_REFUSAL, &asked).unwrap();
+        assert_eq!(refused, vec![PRS_FIELD.to_string(), "issueType".to_string()]);
+
+        let retry = fields_without(&asked, &refused);
+        assert_eq!(retry, "number,title,url,state,assignees,author,labels,createdAt,updatedAt,id,body");
+
+        let view = refused_fields(OLD_GH_REFUSAL, VIEW_FIELDS).unwrap();
+        assert_eq!(view, vec![PRS_FIELD.to_string(), "issueType".to_string()]);
+    }
+
+    /// With no list, only the named field is left out; any other failure is not
+    /// a refused field at all.
+    #[test]
+    fn a_refusal_without_a_list_still_names_its_field() {
+        let refused = refused_fields("Unknown JSON field: \"issueType\"", "number,issueType").unwrap();
+        assert_eq!(refused, vec!["issueType".to_string()]);
+        assert_eq!(fields_without("number,issueType", &refused), "number");
+
+        assert!(refused_fields("HTTP 404: Not Found", "number").is_none());
+        assert!(refused_fields("could not resolve to an Issue", "number").is_none());
+    }
+
+    #[test]
+    fn the_back_fill_asks_each_issue_by_alias() {
+        let query = linked_prs_query(&[708, 1501]);
+        assert!(query.starts_with("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {"));
+        assert!(query.contains("i708: issue(number: 708) { closedByPullRequestsReferences(first: 10) { nodes { number } } }"));
+        assert!(query.contains("i1501: issue(number: 1501)"));
+        assert_eq!(query.matches('{').count(), query.matches('}').count());
+    }
+
+    /// A real answer to that query, written onto rows in `--json`'s shape, reads
+    /// back through [`map_issue`] as linked PRs. A row GraphQL did not answer
+    /// keeps none.
+    #[test]
+    fn back_filled_pull_requests_read_like_gh_json_ones() {
+        let body: Value = serde_json::from_str(
+            r#"{"data":{"repository":{"i708":{"closedByPullRequestsReferences":{"nodes":[]}},"i1501":{"closedByPullRequestsReferences":{"nodes":[{"number":1502}]}}}}}"#,
+        )
+        .unwrap();
+        let mut rows = vec![
+            serde_json::json!({ "number": 708, "title": "a" }),
+            serde_json::json!({ "number": 1501, "title": "b" }),
+            serde_json::json!({ "number": 9, "title": "c" }),
+        ];
+        merge_linked_prs(&mut rows, &body);
+
+        let prs: Vec<Vec<u32>> = rows
+            .iter()
+            .map(|row| map_issue(row, "ismatbabirli/wain").unwrap().pull_requests)
+            .collect();
+        assert_eq!(prs, vec![vec![], vec![1502], vec![]]);
     }
 }

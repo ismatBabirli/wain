@@ -670,6 +670,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     tokio::spawn(crate::stalls::run(sink.clone()));
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
+    tokio::spawn(crate::bots::compact::run(sink.clone()));
     tokio::spawn(crate::harness::opencode::service::run());
     // Agents this server spawns reach it through `wain`, so it serves the
     // socket the desktop app does — under `WAIN_HOME` where that is set.
@@ -1138,18 +1139,21 @@ impl Live {
                 .collect(),
             tasks: ids(&self.tasks),
             serving: ids(&self.serving),
+            queued: ids(&self.queued),
         }
     }
 }
 
-/// Which sessions are behind a card, hold background tasks, or hold only
-/// servers: what a client reads off `live_state` and the events after it, read
-/// here by the stall judge so it sees exactly what a client would.
+/// Which sessions are behind a card, hold background tasks, hold only servers
+/// or hold queued messages: what a client reads off `live_state` and the events
+/// after it, read here by the stall judge and idle compaction so each sees
+/// exactly what a client would.
 #[derive(Default)]
 pub struct LiveFlags {
     pub asking: std::collections::HashSet<String>,
     pub tasks: std::collections::HashSet<String>,
     pub serving: std::collections::HashSet<String>,
+    pub queued: std::collections::HashSet<String>,
 }
 
 pub fn live_flags() -> LiveFlags {
@@ -1754,13 +1758,19 @@ async fn connection(
     // `release` is the CLI release this binary shipped in, which is what the
     // app compares with the newest one out. Set by release-cli.yml alone, so a
     // local build says none and is never offered an update. `dictation` is
-    // whether `transcribe_upload` exists here, so a phone knows to draw a mic.
+    // whether a phone may send its recording here, so it knows to draw a mic:
+    // the Mac's always, a `wain-serve`'s once a model is ready (#137), read
+    // at connect. `transcription` is whether the models can be managed here,
+    // ready or not, and `app` what `dictation` alone used to say.
+    let dictation = cfg!(feature = "desktop") || crate::transcription::dictation_ready().await;
     let welcome = json!({
         "v": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "release": option_env!("WAIN_CLI_VERSION"),
         "stale": stale(),
-        "dictation": cfg!(feature = "desktop"),
+        "dictation": dictation,
+        "transcription": crate::transcription::unsupported().is_none(),
+        "app": cfg!(feature = "desktop"),
         // A dev build's version is whatever its checkout says, never a release.
         "dev": cfg!(debug_assertions),
         // Read by the app to tag a session it starts here, as a closed value.
@@ -2104,12 +2114,11 @@ async fn viewed_elsewhere(connection: u64, args: Value) -> Answer {
 }
 
 /// What the Mac's server answers beyond the core: the restart an update asks
-/// for, and dictation.
+/// for.
 #[cfg(feature = "desktop")]
-async fn dispatch_mac(cmd: &str, args: Value, sink: Sink) -> Answer {
+async fn dispatch_mac(cmd: &str, args: Value) -> Answer {
     table! { cmd, args;
         restart_when_idle() => ok(restart_when_idle().await);
-        transcribe_upload(path: String) => crate::transcription::transcribe_upload(path).await;
     }
 }
 
@@ -2121,8 +2130,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         return Err(Json::text(format!("unknown command {cmd}")));
     }
     #[cfg(feature = "desktop")]
-    if matches!(cmd, "restart_when_idle" | "transcribe_upload") {
-        return dispatch_mac(cmd, args, sink).await;
+    if cmd == "restart_when_idle" {
+        return dispatch_mac(cmd, args).await;
     }
     // The recorder and model live in the app, so a client with no microphone
     // of its own — the Island — dictates through the app's.
@@ -2162,6 +2171,14 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         set_remote_access(on: bool) => crate::remote_access::set_remote_access(sink, on).await;
         remote_access_token() => crate::remote_access::remote_access_token().await;
         remote_access_qr(name: Option<String>) => crate::remote_access::remote_access_qr(name).await;
+        // Transcription, on whatever this server holds: a phone's or a
+        // desktop's upload, and the models Settings manages here (#137).
+        transcribe_upload(path: String, via: Option<String>) => crate::transcription::transcribe_upload(path, via).await;
+        transcription_status() => crate::transcription::transcription_status().await;
+        download_transcription_model(model_id: String) => crate::transcription::download_transcription_model(sink, model_id).await;
+        cancel_transcription_download(model_id: String) => crate::transcription::cancel_transcription_download(model_id).await;
+        delete_transcription_model(model_id: String) => crate::transcription::delete_transcription_model(model_id).await;
+        select_transcription_model(model_id: Option<String>) => crate::transcription::select_transcription_model(model_id).await;
         // Sessions.
         send_msg(
             session_id: String, prompt: String, attachment_paths: Vec<String>,
@@ -2266,7 +2283,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         worktree_disposition(session_id: String) =>crate::worktree_disposition(&session_id).await;
         remove_session_worktree(session_id: String) => crate::remove_session_worktree(&session_id).await;
         detach_session(session_id: String) => crate::detach_session(&session_id, sink).await;
-        attach_session(session_id: String, bot: String) => crate::orchestration::attach_to_bot(&session_id, &bot, &sink).await.map_err(crate::Fail::from);
+        // `null` for a task on another machine, which announces its own row.
+        attach_session(session_id: String, bot: String) => crate::orchestration::attach_to_bot(&session_id, &bot, &sink).await.map(|a| match a { crate::orchestration::Attached::Here(item) => Some(item), crate::orchestration::Attached::There(_) => None }).map_err(crate::Fail::from);
         set_auto_continue(session_id: String, on: bool) => crate::auto_continue::set_auto_continue(session_id, on, sink).await;
         list_session_index_items(archived: bool) => store::list_session_index_items(archived).await;
         reachable_sessions() => ok(crate::machines::reachable_sessions().await);

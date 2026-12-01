@@ -3,9 +3,9 @@
 // unread reply, then works again with the count still on its face, so the
 // typing dots and the glimpse that replaces them both get seen. Wain Bot has
 // no chat yet, as on a fresh install, so its row shows its welcome. Tauri's
-// IPC is mocked as in the new-task demo. Hold a row and drag it to reorder;
-// **Run drag check** does that with synthetic pointer events, for an agent
-// with no drag verb, and puts its verdict in the title.
+// IPC is mocked as in the new-task demo. Drag a row to reorder it; **Run drag
+// check** does that with synthetic pointer events, for an agent with no drag
+// verb, and puts its verdict in the title.
 
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
@@ -157,8 +157,9 @@ function botRows(): HTMLElement[] {
 
 const names = () => botRows().map(nameOf).join(", ");
 
-/// A flick on the last row, which must stay a click, then a held drag of it
-/// to the top, which must move it and write the order once.
+/// A tap on the second row, which must open it, then a drag of the last row
+/// to the top begun at once, with no hold, which must move it, write the
+/// order once and open nothing when its release clicks.
 async function dragCheck(): Promise<string> {
   const frame = () => new Promise((r) => requestAnimationFrame(r));
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -167,23 +168,25 @@ async function dragCheck(): Promise<string> {
     const r = row.getBoundingClientRect();
     row.dispatchEvent(new PointerEvent(type, { ...base, buttons, clientX: r.left + 40, clientY: y }));
   };
+  // A synthetic pointerup fires no click, so each release clicks by hand, as a real one does.
+  const release = (row: HTMLElement, y: number) => {
+    press(row, "pointerup", y, 0);
+    row.click();
+  };
+  const open = (row: HTMLElement) => row.className.includes("text-sidebar-accent-foreground");
   const out: string[] = [];
   const before = names();
   const writes = orderWrites.length;
 
   let rows = botRows();
-  let row = rows.at(-1)!;
+  let row = rows[1];
   let y0 = row.getBoundingClientRect().top + 20;
   press(row, "pointerdown", y0, 1);
-  for (let i = 1; i <= 6; i++) {
-    press(row, "pointermove", y0 - i * 10, 1);
-    await frame();
-  }
-  press(row, "pointerup", y0 - 60, 0);
+  press(row, "pointermove", y0 + 2, 1);
+  release(row, y0 + 2);
   await wait(300);
-  const flick = names();
-  const still = flick === before && orderWrites.length === writes;
-  out.push(still ? "flick: stayed a click" : `flick: moved to ${flick}`);
+  const tapped = open(botRows()[1]) && names() === before && orderWrites.length === writes;
+  out.push(tapped ? "tap: opened, nothing moved" : "tap: did not open");
 
   rows = botRows();
   row = rows.at(-1)!;
@@ -191,20 +194,24 @@ async function dragCheck(): Promise<string> {
   y0 = row.getBoundingClientRect().top + 20;
   const y1 = rows[0].getBoundingClientRect().top + 4;
   press(row, "pointerdown", y0, 1);
-  await wait(400);
+  press(row, "pointermove", y0 - 6, 1);
+  await frame();
   const lifted = row.className.includes("z-10");
-  out.push(lifted ? "hold: lifted" : "hold: not lifted");
+  out.push(lifted ? "drag: lifted at once" : "drag: not lifted");
   for (let i = 1; i <= 40; i++) {
     press(row, "pointermove", y0 + ((y1 - y0) * i) / 40, 1);
     await frame();
   }
-  await wait(600);
-  press(row, "pointerup", y1, 0);
+  await wait(300);
+  release(row, y1);
   await wait(500);
   const after = names();
+  const dropped = !open(row);
   const top = BOTS.find((b) => b.order === 0)?.name;
   out.push(`drag: ${before} -> ${after}; ${orderWrites.length - writes} write, ${top} at 0`);
-  const pass = still && lifted && after.startsWith(moving) && top === moving && orderWrites.length === writes + 1;
+  out.push(dropped ? "drop: opened none" : "drop: opened the bot");
+  const pass =
+    tapped && lifted && dropped && after.startsWith(moving) && top === moving && orderWrites.length === writes + 1;
   document.title = `drag check: ${pass ? "pass" : "FAIL"} | ${out.join(" | ")}`;
   return out.join("\n");
 }
