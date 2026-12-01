@@ -31,6 +31,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.78.0",
+    "mermaid": "^12.3.0",
     "posthog-js": "^1.454.0",
     "radix-ui": "^1.8.1",
     "react": "^19.3.1",

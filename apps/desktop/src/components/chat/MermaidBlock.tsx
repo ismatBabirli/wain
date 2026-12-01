@@ -1,0 +1,93 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  CodeBlock,
+  CodeBlockContainer,
+  CodeBlockCopyButton,
+  type CustomRenderer,
+  type CustomRendererProps,
+} from "streamdown";
+
+import { useTheme } from "@/hooks/useTheme";
+import { drawDiagram, drawnDiagram } from "@/lib/mermaid";
+
+/// A ```mermaid fence drawn as its diagram, the way GitHub draws one.
+///
+/// The fence shows as ordinary code until its diagram is drawn, and stays code
+/// if mermaid cannot parse it, so a broken diagram loses nothing. Mermaid loads
+/// only once a diagram comes near the screen.
+///
+/// Ours rather than Streamdown's own mermaid block: that one takes the mouse
+/// wheel to zoom, so a transcript or PR body stops scrolling under the cursor.
+function MermaidBlock({ code, language, isIncomplete }: CustomRendererProps) {
+  const { resolvedMode } = useTheme();
+  const box = useRef<HTMLDivElement>(null);
+  const near = useNearScreen(box);
+  // The source each SVG was drawn from, so a theme switch keeps the old picture
+  // up until the new one is ready rather than dropping back to code between.
+  const [shown, setShown] = useState(() => {
+    const svg = drawnDiagram(code, resolvedMode);
+    return svg ? { code, svg } : null;
+  });
+
+  useEffect(() => {
+    if (!near || isIncomplete) return;
+    let live = true;
+    drawDiagram(code, resolvedMode).then(
+      (svg) => live && setShown((s) => (s?.code === code && s.svg === svg ? s : { code, svg })),
+      () => live && setShown(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [near, isIncomplete, code, resolvedMode]);
+
+  const svg = shown?.code === code ? shown.svg : null;
+
+  return (
+    <div ref={box}>
+      {svg ? (
+        <CodeBlockContainer language={language}>
+          {/* Streamdown's own action bar, nested as it nests it, so the
+              copy control sits where it does on every code block. */}
+          <div className="pointer-events-none absolute top-2 right-2 z-10 flex items-center">
+            <div className="pointer-events-auto flex" data-streamdown="code-block-actions">
+              <CodeBlockCopyButton code={code} />
+            </div>
+          </div>
+          <div
+            role="img"
+            aria-label="Mermaid diagram"
+            className="flex justify-center overflow-x-auto p-4"
+            dangerouslySetInnerHTML={{ __html: svg }}
+          />
+        </CodeBlockContainer>
+      ) : (
+        <CodeBlock code={code} language={language} isIncomplete={isIncomplete} lineNumbers={false}>
+          <CodeBlockCopyButton />
+        </CodeBlock>
+      )}
+    </div>
+  );
+}
+
+/// True once the element has come within a screen's margin of view, and stays
+/// true: the point is only to put off the first load.
+function useNearScreen(ref: React.RefObject<HTMLElement | null>): boolean {
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || near) return;
+    const seen = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setNear(true);
+      },
+      { rootMargin: "200px" },
+    );
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, [ref, near]);
+  return near;
+}
+
+/// Hands ```mermaid fences to [MermaidBlock] through Streamdown's renderer slot.
+export const MERMAID_RENDERER: CustomRenderer = { language: "mermaid", component: MermaidBlock };
