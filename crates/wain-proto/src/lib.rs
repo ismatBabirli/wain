@@ -55,8 +55,10 @@ pub mod login;
 /// v25 added `detach_session`, which an older app reads as a broken CLI, and
 /// v26 `attach_session`, v27 `issue_card`, v28 the secret verbs, v29 the
 /// transcription verbs. v30 added `wain bot library`, and v31
-/// `cancel_secret`; an older app reads either as a broken CLI.
-pub const PROTOCOL_VERSION: u32 = 31;
+/// `cancel_secret`; an older app reads either as a broken CLI. v32 added
+/// `permission_mode` on a create or a draft: an older app ignores it and runs
+/// the session on its parent's stance, which answers like success.
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -107,6 +109,8 @@ impl Request {
     pub fn version(&self) -> u32 {
         match self {
             Request::SendToBot(send) if send.ask => 24,
+            Request::CreateSession(create) if create.permission_mode.is_some() => 32,
+            Request::CreateDraft(draft) if draft.permission_mode.is_some() => 32,
             Request::CreateSession(create) if create.base.is_some() => 10,
             Request::CreateDraft(draft) if draft.base.is_some() => 10,
             Request::CreateSession(_)
@@ -130,7 +134,9 @@ impl Request {
             | Request::SetAside(_)
             | Request::ListShares(_) => 10,
             Request::SetRemoteAccess(_) => 11,
-            Request::OnMachine(_) => 12,
+            // Its inner request's too: an older app parses that inner request
+            // and drops fields it does not know before passing it on.
+            Request::OnMachine(on) => on.request.version().max(12),
             Request::AddVideo(_) => 13,
             Request::ShareMachines(_) => 14,
             Request::PairAssistant(_) | Request::ListAssistants | Request::RevokeAssistant(_) => 15,
@@ -823,6 +829,9 @@ pub struct CreateDraft {
     /// checked out by name would take commits onto the author's work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_as_branch: bool,
+    /// The stance it starts on, as [`CreateSession::permission_mode`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1129,6 +1138,11 @@ pub struct CreateSession {
     /// worktree, which [`SessionSummary::worktree_name`] shows the CLI.
     #[serde(default)]
     pub no_worktree: bool,
+    /// `auto`, `manual`, `plan` or `bypassPermissions`, never looser than the
+    /// caller's own. `None` inherits the parent's stance, except under a bot,
+    /// whose tasks start on Auto. A string, since the CLI has no use for the enum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// Tagging a session that already exists — or untagging it.
@@ -1221,6 +1235,7 @@ pub enum Response {
         base_ref: Option<String>,
         /// Said to a bot's task starting in a project where another bot has
         /// open tasks: who, and which, so the bot checks before it overlaps.
+        /// Also a `permission_mode` the caller's own stance lowered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
     },
@@ -1233,7 +1248,13 @@ pub enum Response {
     },
     /// A draft written, or one taken off the list — the answer to
     /// `CreateDraft` and `RemoveDraft` alike.
-    Draft { draft: DraftSummary },
+    Draft {
+        draft: DraftSummary,
+        /// A `permission_mode` the caller's own stance lowered, said so the
+        /// agent does not believe the draft runs on what it asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
     Drafts { drafts: Vec<DraftSummary> },
     /// Every issue the session carries *after* the change, so the caller sees
     /// the result rather than a diff it has to apply to what it believed.
@@ -1662,6 +1683,13 @@ mod tests {
         for request in &servers {
             assert_eq!(Envelope::new(request.clone()).v, 9, "{request:?}");
         }
+        let stanced = [
+            Request::CreateSession(CreateSession { permission_mode: Some("plan".into()), ..Default::default() }),
+            Request::CreateDraft(CreateDraft { permission_mode: Some("plan".into()), ..Default::default() }),
+        ];
+        for request in &stanced {
+            assert_eq!(Envelope::new(request.clone()).v, 32, "{request:?}");
+        }
         let based = [
             Request::CreateSession(CreateSession { base: Some("main".into()), ..Default::default() }),
             Request::CreateDraft(CreateDraft { base: Some("main".into()), ..Default::default() }),
@@ -1683,6 +1711,16 @@ mod tests {
             request: Box::new(Request::ListSessions(Default::default())),
         });
         assert_eq!(Envelope::new(elsewhere.clone()).v, 12);
+        // A newer request sent elsewhere keeps its own version, or an older
+        // app would drop what it cannot read and pass the rest on.
+        let stanced_elsewhere = Request::OnMachine(OnMachine {
+            machine: "vps".into(),
+            request: Box::new(Request::CreateSession(CreateSession {
+                permission_mode: Some("plan".into()),
+                ..Default::default()
+            })),
+        });
+        assert_eq!(Envelope::new(stanced_elsewhere).v, 32);
         let video = Request::AddVideo(AddVideo { session_id: "s".into(), path: "/v.mov".into(), name: None });
         assert_eq!(Envelope::new(video.clone()).v, 13);
         let sharing = Request::ShareMachines(Default::default());
@@ -1783,6 +1821,7 @@ mod tests {
             .chain(&transcription)
             .chain(&library)
             .chain([&cancel])
+            .chain(&stanced)
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

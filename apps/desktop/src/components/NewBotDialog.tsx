@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
 import ServerFilledIcon from "@/components/icons/ServerFilledIcon";
@@ -12,8 +12,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import PermissionSelector, { offersPermissionModes } from "@/components/composer/PermissionSelector";
 import { DEFAULT_AVATAR, HUES, SHAPES, swatch } from "@/lib/botAvatar";
 import { refreshBots, serverOfBot } from "@/lib/bots";
+import { stanceFor } from "@/lib/permission";
 import { serverName, useServers } from "@/lib/servers";
 import { invoke, LOCAL, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
@@ -27,24 +29,27 @@ import type {
   SessionIndexItem,
 } from "@/types/events";
 
-/// What the bot's chat runs on, as the composer's picker has it.
+/// What the bot's chat runs on, as the composer's picker has it. The stance is
+/// the dialog's own pick, since a new bot opens on Auto whatever the composer
+/// holds: a Plan thread behind the dialog says nothing about how a bot runs.
 export type BotPick = {
   harness: Harness;
   model: ModelId;
   effort: Effort | null;
-  permissionMode: ApprovalPolicy;
   fast: boolean;
 };
 
-/// Makes a bot — a name, a face and what it runs on — and starts its chat with
-/// the bot speaking first. Its job is told in reply, never in a form.
+/// Makes a bot — a name, a face, a stance and what it runs on — and starts its
+/// chat with the bot speaking first. Its job is told in reply, never in a form.
 ///
-/// Given `editing`, the same dialog filled in with that bot's name and face,
-/// saving those alone: its server and agent are its chat's, not the form's.
+/// Given `editing`, the same dialog filled in with that bot's name, face and
+/// its chat's stance, saving those alone: its server and agent are its chat's,
+/// not the form's.
 export default function NewBotDialog({
   open,
   onOpenChange,
   editing,
+  chat,
   server,
   onServerChange,
   picker,
@@ -54,6 +59,9 @@ export default function NewBotDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing?: Bot | null;
+  /// The edited bot's chat, whose stance the dialog shows and saves. A bot
+  /// with no chat yet has nowhere to keep one, so it draws no stance picker.
+  chat?: SessionIndexItem;
   /// Where the bot is made and runs: its folder, its chat and its tasks.
   server: ServerId;
   onServerChange: (server: ServerId) => void;
@@ -64,19 +72,36 @@ export default function NewBotDialog({
 }) {
   const [name, setName] = useState("");
   const [avatar, setAvatar] = useState<Avatar>(DEFAULT_AVATAR);
+  const [permissionMode, setPermissionMode] = useState<ApprovalPolicy>("auto");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // A bot already made whose first chat failed to start: a retry starts it
   // again rather than making a second bot beside it.
   const [made, setMade] = useState<Bot | null>(null);
+  // The stance it opened on, so Save sends one only when the reader moved it:
+  // a rename must not write back a stance it merely read.
+  const seeded = useRef<ApprovalPolicy | null>(null);
 
-  // Filled in each time it opens on a bot. One made before there was a pick
-  // starts from the default face, since its seeded one has no shape name.
+  const harness = editing ? chat?.harness : pick.harness;
+
+  // Filled in once per opening: refilled on every change, an index update
+  // landing mid-edit would put the reader's pick back. One made before there
+  // was a pick starts from the default face, since its seeded one has no
+  // shape name.
   useEffect(() => {
-    if (!open || !editing) return;
-    setName(editing.name);
-    setAvatar(editing.avatar ?? DEFAULT_AVATAR);
-  }, [open, editing]);
+    if (!open) {
+      seeded.current = null;
+      return;
+    }
+    if (seeded.current !== null) return;
+    const opening = (editing && chat?.permissionMode) || "auto";
+    seeded.current = opening;
+    setPermissionMode(opening);
+    if (editing) {
+      setName(editing.name);
+      setAvatar(editing.avatar ?? DEFAULT_AVATAR);
+    }
+  }, [open, editing, chat]);
 
   const shut = () => {
     onOpenChange(false);
@@ -95,7 +120,9 @@ export default function NewBotDialog({
 
   const save = async (bot: Bot) => {
     const at = serverOfBot(bot);
-    await invoke<Bot>("edit_bot", { id: bot.id, name: name.trim(), avatar }, at);
+    const stance = harness && stanceFor(harness, permissionMode);
+    const moved = harness && seeded.current !== null && stance !== stanceFor(harness, seeded.current);
+    await invoke<Bot>("edit_bot", { id: bot.id, name: name.trim(), avatar, ...(moved && { permissionMode: stance }) }, at);
     await refreshBots(at);
   };
 
@@ -106,7 +133,11 @@ export default function NewBotDialog({
       setMade(bot);
       await refreshBots(server);
     }
-    return invoke<SessionIndexItem>("start_bot", { id: bot.id, ...pick }, serverOfBot(bot));
+    return invoke<SessionIndexItem>(
+      "start_bot",
+      { id: bot.id, ...pick, permissionMode: stanceFor(pick.harness, permissionMode) },
+      serverOfBot(bot),
+    );
   };
 
   const submit = async () => {
@@ -188,12 +219,19 @@ export default function NewBotDialog({
           ))}
         </div>
 
-        {!editing && (
-          <div className="flex justify-center gap-1">
-            {/* Locked from Create on: the bot lives on the server it was made
-                on, and a retry starts that one. */}
-            <ServerPicker value={server} onChange={onServerChange} disabled={busy || !!made} />
-            {picker}
+        {(!editing || (harness && offersPermissionModes(harness))) && (
+          <div className="flex flex-wrap items-center justify-center gap-1">
+            {!editing && (
+              <>
+                {/* Locked from Create on: the bot lives on the server it was
+                    made on, and a retry starts that one. */}
+                <ServerPicker value={server} onChange={onServerChange} disabled={busy || !!made} />
+                {picker}
+              </>
+            )}
+            {harness && offersPermissionModes(harness) && (
+              <PermissionSelector harness={harness} value={permissionMode} onChange={setPermissionMode} />
+            )}
           </div>
         )}
 
