@@ -17,6 +17,8 @@ export function diagramConfig(mode: ResolvedMode): MermaidConfig {
     suppressErrorRendering: true,
     theme: mode === "dark" ? "dark" : "default",
     fontFamily: "var(--font-sans)",
+    // Without it a long note keeps its text on one line and runs out of its box.
+    sequence: { wrap: true },
   };
 }
 

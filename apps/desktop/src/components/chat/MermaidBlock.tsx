@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   CodeBlock,
   CodeBlockContainer,
@@ -9,6 +9,8 @@ import {
 
 import { useTheme } from "@/hooks/useTheme";
 import { diagramId, drawDiagram, drawnDiagram } from "@/lib/mermaid";
+
+const MIN_SCALE = 0.7;
 
 /// A ```mermaid fence drawn as its diagram, the way GitHub draws one.
 ///
@@ -44,6 +46,16 @@ function MermaidBlock({ code, language, isIncomplete }: CustomRendererProps) {
 
   const svg = shown?.code === code ? shown.svg : null;
 
+  // Mermaid shrinks the whole picture to fit its box, which left a PR panel's
+  // diagram with 6–7px text. Below 0.7 of its own size it scrolls sideways
+  // instead, which keeps mermaid's 16px text at 11px.
+  const picture = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const drawn = picture.current?.querySelector("svg");
+    const width = drawn?.viewBox.baseVal?.width;
+    if (drawn && width) drawn.style.minWidth = `${Math.round(width * MIN_SCALE)}px`;
+  }, [svg]);
+
   return (
     <div ref={box}>
       {svg ? (
@@ -55,10 +67,13 @@ function MermaidBlock({ code, language, isIncomplete }: CustomRendererProps) {
               <CodeBlockCopyButton code={code} />
             </div>
           </div>
+          {/* Safe centring, or a diagram wider than the box loses its left
+              edge past where the scroll can reach. */}
           <div
+            ref={picture}
             role="img"
             aria-label="Mermaid diagram"
-            className="flex justify-center overflow-x-auto p-4"
+            className="flex justify-center-safe overflow-x-auto p-4"
             dangerouslySetInnerHTML={{ __html: svg }}
           />
         </CodeBlockContainer>
