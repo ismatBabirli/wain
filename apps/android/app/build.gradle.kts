@@ -35,7 +35,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "0.1.1"
         // The push relay. A debug build can be pointed at a local one with the `pushRelay` intent extra.
         buildConfigField("String", "PUSH_RELAY", "\"https://wainhq.com\"")
         // PostHog's project key, from release-android.yml's secret. Empty everywhere else, which sends nothing.
