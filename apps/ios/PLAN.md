@@ -199,7 +199,8 @@ for text, VisionKit's `DataScannerViewController` for QR, Keychain for tokens.
 **A ```mermaid fence draws as its diagram** (#109, `MermaidBlock.swift`), in every
 `MarkdownText`: PR bodies and comments, issues, chat and bot replies. Mermaid's tiny
 build, the desktop's 12.3.0, is bundled as `mermaid.tiny.js` (2.85 MB, 0.76 MB
-gzipped; the full build is 5.5 MB) and has no mindmap, architecture or KaTeX. Each
+gzipped; the full build is 5.5 MB) and has no mindmap, architecture or KaTeX. The
+file is Android's (`apps/android/app/src/main/assets/mermaid/`), taken by path. Each
 diagram is its own web view, made once the block is within a screen of view, sized
 to the SVG and shrunk to fit down to 0.7 of it, past which it scrolls sideways. It
 stays the code block until drawn, and for good where mermaid can't parse it. The
