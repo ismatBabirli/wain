@@ -70,7 +70,11 @@ function report() {
     if (sessions.length) said.set(server, { key: sessions.join("\n"), at: now });
     else said.delete(server);
     // A server from before this answers `unknown command`, and holds nothing.
-    void invoke("set_viewing", { sessions }, server).catch(() => {});
+    // Anything else, a socket down most likely, is said again next tick rather
+    // than at the renewal 20s on, with the chat's alerts going to the phone.
+    void invoke("set_viewing", { sessions }, server).catch((e) => {
+      if (!String(e).includes("unknown command") && said.get(server)?.at === now) said.delete(server);
+    });
   }
 }
 

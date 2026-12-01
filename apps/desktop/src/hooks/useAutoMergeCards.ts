@@ -87,7 +87,7 @@ export function useAutoMergeCards({ items, bots, prFor, readAt, statusBySession 
       inFlight.current.add(key);
       tried.current.set(key, now);
       // To the chat's server, which finds a task on another machine itself. A
-      // parent no list here holds — a bot chat Start fresh settled — is asked
+      // parent no list here holds — a bot chat an older build settled — is asked
       // of each server that could own it, until one answers with a chat.
       const parentId = task.parentSessionId as string;
       const servers = listed.has(parentId)

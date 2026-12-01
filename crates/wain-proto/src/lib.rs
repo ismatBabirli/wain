@@ -54,8 +54,8 @@ pub mod login;
 /// message and passes no answer back, so the asking bot waits on nothing.
 /// v25 added `detach_session`, which an older app reads as a broken CLI, and
 /// v26 `attach_session`, v27 `issue_card`, v28 the secret verbs, v29 the
-/// transcription verbs. v31 added `cancel_secret`, which an older app
-/// reads as a broken CLI.
+/// transcription verbs. v30 added `wain bot library`, and v31
+/// `cancel_secret`; an older app reads either as a broken CLI.
 pub const PROTOCOL_VERSION: u32 = 31;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
@@ -159,6 +159,7 @@ impl Request {
             | Request::CancelTranscriptionDownload(_)
             | Request::DeleteTranscription(_)
             | Request::SelectTranscription(_) => 29,
+            Request::AddLibraryItem(_) | Request::ListLibrary(_) | Request::RemoveLibraryItem(_) => 30,
             Request::CancelSecret(_) => 31,
         }
     }
@@ -231,6 +232,10 @@ pub enum Request {
     CancelTranscriptionDownload(TranscriptionModelRef),
     DeleteTranscription(TranscriptionModelRef),
     SelectTranscription(TranscriptionModelRef),
+    /// `wain bot library`: what a bot files in its Library (#136).
+    AddLibraryItem(AddLibraryItem),
+    ListLibrary(RoutineScope),
+    RemoveLibraryItem(LibraryItemRef),
     CancelSecret(CancelSecret),
 }
 
@@ -356,6 +361,51 @@ pub struct RoutineSummary {
     pub last_result: Option<String>,
     #[serde(default)]
     pub last_run: Option<String>,
+}
+
+/// A link or a file filed in a bot's Library. `target` is a URL, or a file's
+/// absolute path on the bot's machine. Filing one already there retitles it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddLibraryItem {
+    /// The bot's name or id; the calling bot where absent.
+    #[serde(default)]
+    pub bot: Option<String>,
+    #[serde(default)]
+    pub from_session_id: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// A filed item by id, URL or path, in the bot named or else the calling
+/// bot's Library.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemRef {
+    pub item: String,
+    #[serde(default)]
+    pub bot: Option<String>,
+    #[serde(default)]
+    pub from_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemSummary {
+    /// `None` for a file in `docs/`, which is listed rather than filed.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The bot's name.
+    pub bot: String,
+    /// `doc`, `file` or `link`.
+    pub kind: String,
+    /// The URL or the path.
+    pub target: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// RFC3339: when it was filed, or a doc's last change.
+    pub added: String,
 }
 
 /// A merge card for a task's open pull request, posted into `session_id`'s
@@ -1267,6 +1317,10 @@ pub enum Response {
     Routines { routines: Vec<RoutineSummary> },
     /// `unsupported` says why this machine's CPU cannot run a model at all.
     Transcription { models: Vec<TranscriptionModelSummary>, unsupported: Option<String> },
+    /// The item a verb acted on, as it stands after — or as it stood, for one
+    /// removed.
+    LibraryItem { item: LibraryItemSummary },
+    LibraryItems { items: Vec<LibraryItemSummary> },
     Error { message: String },
 }
 
@@ -1702,6 +1756,14 @@ mod tests {
         for request in &transcription {
             assert_eq!(Envelope::new(request.clone()).v, 29, "{request:?}");
         }
+        let library = [
+            Request::AddLibraryItem(Default::default()),
+            Request::ListLibrary(Default::default()),
+            Request::RemoveLibraryItem(Default::default()),
+        ];
+        for request in &library {
+            assert_eq!(Envelope::new(request.clone()).v, 30, "{request:?}");
+        }
         let cancel = Request::CancelSecret(Default::default());
         assert_eq!(Envelope::new(cancel.clone()).v, 31);
         let newest = old
@@ -1719,6 +1781,7 @@ mod tests {
             .chain([&ask, &detach, &attach, &issues])
             .chain(&secrets)
             .chain(&transcription)
+            .chain(&library)
             .chain([&cancel])
             .map(Request::version)
             .max();

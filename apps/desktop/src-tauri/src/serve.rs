@@ -1871,6 +1871,10 @@ async fn connection(
             let _ = replies.send(reply(&call.id, set_viewing(connection, call.args)));
             continue;
         }
+        if call.cmd == "set_present" {
+            let _ = replies.send(reply(&call.id, set_present(connection, call.args)));
+            continue;
+        }
         // Concurrently, as Tauri runs async commands: a send that spawns a
         // child must not hold a permission reply behind it.
         let (sink, replies) = (sink.clone(), replies.clone());
@@ -2088,6 +2092,15 @@ macro_rules! table {
 fn set_viewing(connection: u64, args: Value) -> Answer {
     table! { "set_viewing", args;
         set_viewing(sessions: Vec<String>) => ok(crate::push::set_viewing(connection, sessions));
+    }
+}
+
+/// `set_present {present}`: whether this client's reader used their computer
+/// in the last two minutes, which holds every phone alert while it does. The
+/// desktop app says it; a phone never does.
+fn set_present(connection: u64, args: Value) -> Answer {
+    table! { "set_present", args;
+        set_present(present: bool) => ok(crate::push::set_present(connection, present));
     }
 }
 
@@ -2375,6 +2388,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         set_routine_paused(id: String, paused: bool) => crate::routines::set_routine_paused(id, paused, sink).await;
         delete_routine(id: String) => crate::routines::delete_routine(id, sink).await;
         update_routine(id: String, name: String, prompt: String) => crate::routines::update_routine(id, name, prompt, sink).await;
+        list_library(bot_id: String) => crate::library::list_library(bot_id).await;
+        remove_library_item(bot_id: String, id: String) => crate::library::remove_library_item(bot_id, id, sink).await;
+        set_library_pinned(bot_id: String, key: String, pinned: bool) => crate::library::set_library_pinned(bot_id, key, pinned, sink).await;
 
         // Assistants signed in to `/mcp`.
         mcp_pair(read_only: bool, replaces: Option<String>) => crate::mcp::pair(sink, read_only, replaces).await;
