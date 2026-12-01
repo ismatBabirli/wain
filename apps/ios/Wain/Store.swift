@@ -1601,5 +1601,11 @@ extension Store {
         home = server
         self.bots = [server: bots]
     }
+
+    func seed(_ key: SessionKey, events: [AgentEvent]) {
+        var t = Transcript()
+        for e in events { t.append(e) }
+        transcripts[key] = t
+    }
 }
 #endif
