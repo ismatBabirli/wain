@@ -1465,16 +1465,25 @@ pub async fn worktree_disposition(worktree_path: &str, project_path: &str) -> Wo
         return WorktreeDisposition::default();
     }
 
-    let changed_files = dirty_count(worktree_path).await;
+    let (changed_files, unpushed_commits) = tokio::join!(dirty_count(worktree_path), unpushed_commits(worktree_path));
 
-    let branch = current_branch(worktree_path).await;
+    WorktreeDisposition {
+        exists: true,
+        changed_files,
+        unpushed_commits,
+        locked_by: live_lock(worktree_path, project_path).await,
+    }
+}
 
+/// Commits only the tree at `worktree_path` holds: reachable from its HEAD
+/// and from no other branch, remote or tag.
+async fn unpushed_commits(worktree_path: &str) -> u32 {
     // `--exclude` applies to the *next* ref-enumerating option only, so this
     // drops the worktree's own branch from `--branches` while `--remotes` and
     // `--tags` stay whole — which is what lets a pushed branch read as safe.
     // The glob is relative to `refs/heads`, and spelling it in full silently
     // matches nothing, leaving every count at zero.
-    let unpushed_commits = match &branch {
+    match current_branch(worktree_path).await.as_ref() {
         Some(branch) => git_count(
             worktree_path,
             &[
@@ -1502,14 +1511,20 @@ pub async fn worktree_disposition(worktree_path: &str, project_path: &str) -> Wo
         )
         .await
         .unwrap_or(0),
-    };
-
-    WorktreeDisposition {
-        exists: true,
-        changed_files,
-        unpushed_commits,
-        locked_by: live_lock(worktree_path, project_path).await,
     }
+}
+
+/// Whether the worktree at `path` holds work its default branch has not
+/// taken: changed files, commits no other ref holds, or a pushed branch ahead
+/// of the default one, as an open pull request's is. A squash-merged branch
+/// still reads as unlanded, as in [`worktree_disposition`]: keeping too much
+/// costs a row to settle by hand, keeping too little costs the work.
+pub async fn holds_unlanded_work(path: &str) -> bool {
+    if !Path::new(path).is_dir() {
+        return false;
+    }
+    let (status, unpushed) = tokio::join!(work_status(path), unpushed_commits(path));
+    status.dirty > 0 || unpushed > 0 || (status.upstream.is_some() && status.ahead_of_base != Some(0))
 }
 
 /// The reason on a worktree's lock, where the process that took it is still
@@ -3944,6 +3959,44 @@ mod tests {
         let pushed = work_status(at).await;
         assert_eq!(pushed.ahead, 0);
         assert_eq!(pushed.ahead_of_base, Some(1));
+
+        fs::remove_dir_all(&dir).await.ok();
+        fs::remove_dir_all(&remote).await.ok();
+    }
+
+    /// What a parent's settle must not take a task along with (#151): a tree
+    /// holding anything its default branch lacks. A reviewer's tree on its
+    /// parent's branch holds the parent's work, not its own.
+    #[tokio::test]
+    async fn unlanded_work_is_what_the_default_branch_lacks() {
+        let dir = scratch_repo().await;
+        let at = dir.to_str().unwrap();
+        let remote = std::env::temp_dir().join(format!("wain-remote-{}", Uuid::now_v7()));
+        fs::create_dir_all(&remote).await.unwrap();
+        run(remote.to_str().unwrap(), &["init", "-q", "--bare", "."]).await.unwrap();
+        run(at, &["remote", "add", "origin", remote.to_str().unwrap()]).await.unwrap();
+        run(at, &["push", "-q", "-u", "origin", "HEAD"]).await.unwrap();
+        let default = current_branch(at).await.unwrap();
+        assert!(!holds_unlanded_work(at).await, "the pushed default branch");
+
+        run(at, &["checkout", "-q", "-b", "feature"]).await.unwrap();
+        assert!(!holds_unlanded_work(at).await, "a fresh branch");
+        fs::write(dir.join("keep.txt"), "changed\n").await.unwrap();
+        assert!(holds_unlanded_work(at).await, "a changed file");
+        run(at, &["commit", "-qam", "work"]).await.unwrap();
+        assert!(holds_unlanded_work(at).await, "a commit no other ref holds");
+        run(at, &["push", "-q", "-u", "origin", "HEAD"]).await.unwrap();
+        assert!(holds_unlanded_work(at).await, "pushed, as an open pull request's is");
+
+        run(at, &["checkout", "-q", "-b", "review"]).await.unwrap();
+        assert!(!holds_unlanded_work(at).await, "a reviewer's tree on another task's commit");
+
+        run(at, &["checkout", "-q", "feature"]).await.unwrap();
+        run(at, &["push", "-q", "origin", &format!("feature:{default}")]).await.unwrap();
+        assert!(!holds_unlanded_work(at).await, "landed on the default branch");
+
+        let gone = dir.join("gone-tree");
+        assert!(!holds_unlanded_work(gone.to_str().unwrap()).await, "a tree already deleted");
 
         fs::remove_dir_all(&dir).await.ok();
         fs::remove_dir_all(&remote).await.ok();

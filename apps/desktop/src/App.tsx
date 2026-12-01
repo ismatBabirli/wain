@@ -242,6 +242,7 @@ import {
 import { crewRows, crewSeen, inSidebar, withHiddenAsks, type CrewRow } from "@/lib/crew";
 import type { Stall } from "@/lib/stalled";
 import { useStalledTasks } from "@/hooks/useStalledTasks";
+import { useLibrary } from "@/hooks/useLibrary";
 import { useRoutines } from "@/hooks/useRoutines";
 import {
   addPickTab,
@@ -1611,6 +1612,7 @@ function App() {
   });
   const stalls = (selectedBot && stalled.byBot.get(selectedBot.id)?.card) || NO_STALLS;
   const routines = useRoutines(selectedBot);
+  const library = useLibrary(selectedBot, busy);
 
   // Read here rather than inside the panel: the tab row needs to know whether
   // there is an open PR before that tab has ever been shown, so ordering it
@@ -2303,7 +2305,11 @@ function App() {
   }, [selectedBot, selectedSession, sessionAttachments, earlier]);
   // Older history counts too: its pictures are reached only through the
   // grid's Load more, so the tab has to be there to press it.
-  const hasMoreTab = moreForTasks || attachmentLogs !== null || (!!selectedBot && routines.routines.length > 0);
+  const libraryCount = (library.library?.docs.length ?? 0) + (library.library?.items.length ?? 0);
+  const hasMoreTab =
+    moreForTasks ||
+    attachmentLogs !== null ||
+    (!!selectedBot && (routines.routines.length > 0 || libraryCount > 0));
 
   const tabs = tabOrder({
     pr: hasPrTab,
@@ -4735,6 +4741,17 @@ function App() {
                   onOpen: stripOwner ? undefined : (run) => openSubagentTab(shownSession.sessionId, run),
                   onStopTask: handleStopTask,
                 }}
+                library={
+                  selectedBot && library.library
+                    ? {
+                        library: library.library,
+                        sessionId: shownSession.sessionId,
+                        error: library.error,
+                        onPin: library.setPinned,
+                        onRemove: library.remove,
+                      }
+                    : undefined
+                }
                 routines={
                   selectedBot
                     ? {

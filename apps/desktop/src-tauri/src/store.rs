@@ -1422,12 +1422,42 @@ pub async fn hidden_descendants(parent_id: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// The hidden sessions below `parent_id` that its settle leaves open, topmost
+/// first: each open one `stays` answers true for. What lies below one stays
+/// with it, so it is never judged on its own.
+pub fn left_behind_in(
+    items: &[SessionIndexItem],
+    parent_id: &str,
+    stays: impl Fn(&SessionIndexItem) -> bool,
+) -> Vec<String> {
+    let mut left = Vec::new();
+    let mut seen = std::collections::HashSet::from([parent_id.to_string()]);
+    let mut queue = std::collections::VecDeque::from([parent_id.to_string()]);
+    while let Some(at) = queue.pop_front() {
+        for child in items.iter().filter(|i| i.hidden && tree_parent_in(items, i).is_some_and(|p| p.session_id == at)) {
+            if !seen.insert(child.session_id.clone()) {
+                continue;
+            }
+            if !child.archived && stays(child) {
+                left.push(child.session_id.clone());
+            } else {
+                queue.push_back(child.session_id.clone());
+            }
+        }
+    }
+    left
+}
+
 /// Sets `archived`, `pinned`, `hidden` and/or `aside` on one entry. `None` leaves that
 /// flag alone, so the controls share one command without clobbering each
 /// other's field. Returns the entry as written, or `None` if the id is unknown.
 ///
 /// The index write alone. The command in `lib.rs` wraps it, since settling
 /// also stops the session and that needs the manager.
+///
+/// Refuses to settle a bot's chat while the bot exists, whoever asks: its
+/// tasks hang under it and report to it, so a settle took every one along and
+/// stopped the chat mid-turn (#151). Deleting the bot is how a chat ends.
 pub async fn set_session_flags(
     session_id: &str,
     archived: Option<bool>,
@@ -1435,6 +1465,13 @@ pub async fn set_session_flags(
     hidden: Option<bool>,
     aside: Option<bool>,
 ) -> Result<Option<SessionIndexItem>> {
+    if archived == Some(true) {
+        if let Some(item) = get_session_index_item(session_id).await?.filter(|i| !i.archived) {
+            if let Some(bot) = crate::bots::chat_bot(&item).await {
+                bail!("session {session_id} is {}'s chat, and a bot's chat is never settled. Settle its tasks instead, or delete the bot", bot.name);
+            }
+        }
+    }
     let written = update_item(session_id, |item| {
         // Collected here and reported after the write, so a failed write reports
         // nothing. Only a flag that actually *changed* is an action: the frontend
@@ -3558,6 +3595,28 @@ mod tests {
         items[1].archived = true;
         assert!(readopt_in(&mut items, "task", None).is_empty());
         assert_eq!(live_ancestor_in(&items, "sub"), None);
+    }
+
+    /// A parent's settle leaves behind each open session `stays` picks, the
+    /// topmost one only: a sub-task below it goes where it goes. A settled
+    /// child is no reason to stop, and a visible one never followed at all.
+    #[test]
+    fn a_settle_leaves_behind_the_topmost_work_it_must_not_take() {
+        let mut items = vec![
+            tree_item("parent", None),
+            tree_item("open-pr", Some("parent")),
+            tree_item("its-sub", Some("open-pr")),
+            tree_item("clean", Some("parent")),
+            tree_item("dirty-sub", Some("clean")),
+            tree_item("settled", Some("parent")),
+            tree_item("shown", Some("parent")),
+        ];
+        items[5].archived = true;
+        items[6].hidden = false;
+        let unlanded = ["open-pr", "its-sub", "dirty-sub", "settled", "shown"];
+        let left = left_behind_in(&items, "parent", |i| unlanded.contains(&i.session_id.as_str()));
+        assert_eq!(left, ["open-pr", "dirty-sub"]);
+        assert!(left_behind_in(&items, "parent", |_| false).is_empty());
     }
 
     fn live_ancestor_in<'a>(items: &'a [SessionIndexItem], id: &str) -> Option<&'a str> {

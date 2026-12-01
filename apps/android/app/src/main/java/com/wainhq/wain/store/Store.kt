@@ -184,6 +184,8 @@ class Store(private val context: Context) {
     val usage = mutableStateMapOf<String, List<UsageReading>>()
     /** Bumped on every `routines_changed`, so the Routines tab reads again. */
     var routinesRevision by mutableIntStateOf(0)
+    /** Bumped on every `library_changed`, so an open bot Library reads again. */
+    var libraryRevision by mutableIntStateOf(0)
 
     /**
      * The one machine the Machines sheet shows, or null for all of them. Kept per device;
@@ -1122,6 +1124,7 @@ class Store(private val context: Context) {
             "session_deleted" -> decodeOrNull<DeletedEvent>(payload)?.let { forget(SessionKey(server, it.sessionId)) }
             "bots_changed" -> scope.launch { loadBots(server) }
             "routines_changed" -> routinesRevision++
+            "library_changed" -> libraryRevision++
             "usage_changed" -> usage[server] = UsageReading.list(payload["usage"])
             // Any client saved or dropped a draft, the CLI included: the drafts view reads again.
             "drafts_changed" -> draftsRevision++

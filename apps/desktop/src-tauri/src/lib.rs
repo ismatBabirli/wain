@@ -80,6 +80,7 @@ pub mod remote_reports;
 pub mod remote_asks;
 pub mod secrets;
 pub mod held_flags;
+pub mod library;
 pub mod routines;
 #[cfg(feature = "desktop")]
 pub mod quit;
@@ -109,7 +110,11 @@ pub mod boat;
 #[cfg(feature = "desktop")]
 pub mod cloud;
 #[cfg(feature = "desktop")]
+pub mod file_picker;
+#[cfg(feature = "desktop")]
 pub mod network;
+#[cfg(feature = "desktop")]
+pub mod presence;
 #[cfg(feature = "desktop")]
 pub mod servers;
 pub mod session;
@@ -790,43 +795,24 @@ async fn set_session_flags(
     aside: Option<bool>,
     sink: Sink,
 ) -> Result<Option<SessionIndexItem>, Fail> {
-    // Read first: settling an already settled session from an older chat must
-    // not reach the chat the bot moved on to.
-    let was_open = archived == Some(true)
-        && store::get_session_index_item(session_id).await?.is_some_and(|i| !i.archived);
-    let updated = store::set_session_flags(session_id, archived, pinned, hidden, aside).await?;
-    if updated.is_none() {
+    let Some(item) = store::set_session_flags(session_id, archived, pinned, hidden, aside).await? else {
         return Ok(None);
-    }
+    };
     // A hidden child settles and unsettles with its parent, since nothing on
     // screen lists it. Here off the whole index, where the frontend
     // holds one side of the split and can miss a child on the other.
     let mut settling = vec![session_id.to_string()];
-    // A bot chat that switched agent spans several sessions, and settling it
-    // settles them all: left open, the previous one would be the chat again.
-    if was_open {
-        if let Some(item) = &updated {
-            for id in bots::rest_of_chat(item).await {
-                store::set_session_flags(&id, Some(true), None, None, None).await?;
-                settling.push(id);
-            }
-        }
-    }
-    // A bot's task is the exception: its sub-tasks keep running and report to
-    // whatever above it is still live.
+    // A bot's task or routine run is the exception: its tasks keep running and
+    // report to whatever above it is still live.
     let mut adopted = Vec::new();
-    if let Some(archived) = archived {
-        let keeps = match &updated {
-            Some(item) => bots::keeps_children(item).await,
-            None => false,
-        };
-        for id in settling.clone() {
-            if keeps && id == session_id {
-                adopted = store::readopt(&id, None).await?;
-            } else {
-                settling.extend(store::archive_hidden_descendants(&id, archived).await?);
-            }
+    match archived {
+        Some(_) if bots::keeps_children(&item).await => adopted = store::readopt(session_id, None).await?,
+        Some(true) => {
+            adopted = keep_unlanded_work(session_id).await?;
+            settling.extend(store::archive_hidden_descendants(session_id, true).await?);
         }
+        Some(false) => settling.extend(store::archive_hidden_descendants(session_id, false).await?),
+        None => {}
     }
     // The answer reaches the caller alone, and a server has other clients.
     // Ahead of the stop, which can take seconds.
@@ -838,7 +824,39 @@ async fn set_session_flags(
             }
         }
     }
-    Ok(updated)
+    Ok(Some(item))
+}
+
+/// Detaches each open hidden session below `parent` that its settle must not
+/// take along, answering their ids: one whose worktree holds unlanded work, or
+/// a bot's chat. Each surfaces in the reader's own list with everything below
+/// it still running, out of reach of the cascade that follows (#151), and of a
+/// `--delete-worktree` on the parent.
+async fn keep_unlanded_work(parent: &str) -> Result<Vec<String>, Fail> {
+    let below = store::hidden_descendants(parent).await?;
+    let items = store::read_index().await?;
+    let mut staying = std::collections::HashSet::new();
+    for item in items.iter().filter(|i| !i.archived && below.contains(&i.session_id)) {
+        if stays_behind(item).await {
+            staying.insert(item.session_id.as_str());
+        }
+    }
+    let kept = store::left_behind_in(&items, parent, |i| staying.contains(i.session_id.as_str()));
+    for id in &kept {
+        store::detach_session(id).await?;
+    }
+    Ok(kept)
+}
+
+/// Whether `item` stays open when the parent above it settles.
+async fn stays_behind(item: &SessionIndexItem) -> bool {
+    if bots::chat_bot(item).await.is_some() {
+        return true;
+    }
+    match (&item.worktree_name, item.worktree_removed) {
+        (Some(name), false) => git::holds_unlanded_work(&store::worktree_path(&item.project_path, name)).await,
+        _ => false,
+    }
 }
 
 /// Removes a session for good: its child, its index entry, and its log. `false`
@@ -1273,6 +1291,7 @@ pub fn run() {
             servers::save_cloud_transcript,
             servers::cloud_transcript,
             attachments::paste_attachments,
+            file_picker::pick_paths,
             // Here and not on the server: a video plays through this
             // webview's asset protocol, which only this process can widen.
             files::read_file,

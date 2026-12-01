@@ -276,6 +276,6 @@ fun BotChatScreen(
         }
     }
 
-    if (showingTasks) BotTasksSheet(key.server, bot, tasks, openTask) { showingTasks = false }
+    if (showingTasks) BotTasksSheet(key.server, bot, tasks, openTask, openImage = { gallery = listOf(it) to 0 }) { showingTasks = false }
     if (editing) BotSheet(editing = key.server to bot, close = { editing = false })
 }

@@ -122,3 +122,36 @@ data class Routine(
 /** Every `everyMinutes`, or at `at` (local HH:MM) on `days`, 0 = Monday, none = every day. */
 @Serializable
 data class RoutineSchedule(val everyMinutes: Int? = null, val at: String? = null, val days: List<Int> = emptyList())
+
+/** A file in a bot's `docs/` folder, as `list_library` lists it. */
+@Serializable
+data class LibraryDoc(
+    /** Absolute, on the bot's server. */
+    val path: String,
+    /** Under `docs/`, `/`-separated: `marketing/weekly-review.md`. */
+    val rel: String = "",
+    /** A Markdown doc's first `# ` heading. */
+    val title: String? = null,
+    /** RFC3339. */
+    val modified: String = "",
+)
+
+/** A link or a file the bot filed with `wain bot library add`. `kind` is `link` or `file`, a string so a later kind cannot fail the read. */
+@Serializable
+data class LibraryItem(
+    val id: String,
+    val kind: String = "",
+    /** The URL, or the file's absolute path on the bot's server. */
+    val target: String = "",
+    val title: String? = null,
+    /** RFC3339. */
+    val added: String = "",
+)
+
+/** A bot's Library (#136). `pinned` holds `doc:<rel>` and `item:<id>` keys, oldest pin first. */
+@Serializable
+data class Library(
+    val docs: List<LibraryDoc> = emptyList(),
+    val items: List<LibraryItem> = emptyList(),
+    val pinned: List<String> = emptyList(),
+)
