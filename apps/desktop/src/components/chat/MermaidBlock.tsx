@@ -68,12 +68,14 @@ function MermaidBlock({ code, language, isIncomplete }: CustomRendererProps) {
             </div>
           </div>
           {/* Safe centring, or a diagram wider than the box loses its left
-              edge past where the scroll can reach. */}
+              edge past where the scroll can reach. Thin sides, since the SVG
+              carries its own margin and every pixel there can tip a diagram
+              into scrolling. */}
           <div
             ref={picture}
             role="img"
             aria-label="Mermaid diagram"
-            className="flex justify-center-safe overflow-x-auto p-4"
+            className="flex justify-center-safe overflow-x-auto px-2 py-4"
             dangerouslySetInnerHTML={{ __html: svg }}
           />
         </CodeBlockContainer>
