@@ -331,9 +331,12 @@ struct GlassCircleStyle: ButtonStyle {
             .font(Theme.Viewer.glyph)
             .foregroundStyle(Theme.text)
             .frame(width: Theme.Viewer.thumb, height: Theme.Viewer.thumb)
+            .contentShape(.circle)
         Group {
             if #available(iOS 26, *) {
-                label.glassEffect(.regular.interactive(), in: .circle)
+                // Behind the label, never around it: a tap on a glass's own content goes to
+                // whatever lies under it, here the pager, and the button never hears it (#154).
+                label.background { Color.clear.glassEffect(.regular.interactive(), in: .circle) }
             } else {
                 label.background(.ultraThinMaterial, in: Circle()).pressed(configuration.isPressed)
             }
