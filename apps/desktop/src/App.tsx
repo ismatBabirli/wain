@@ -4298,7 +4298,7 @@ function App() {
             removeDraft(id);
           }}
           onDetach={detachSession}
-          onAttach={(sessionId, bot) => attachSession(sessionId, bot.id)}
+          onAttach={attachSession}
           onSetFlags={handleSetSessionFlags}
           onFork={forkSession}
           onDelete={deleteTask}

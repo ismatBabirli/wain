@@ -343,8 +343,9 @@ reports back. Use it when the user wants to work with a task directly.
 
 `attach` is the sidebar's Attach to bot, detach's reverse: the task leaves the
 sidebar for the bot's Tasks, the bot gets a note saying where it stands, and
-its reports go to the bot after every turn. The bot must be on the same machine
-as the task and have a chat already.
+its reports go to the bot after every turn. The bot must have a chat already.
+It may be on another machine than the task: run it there, or pass that
+machine's `--machine`, and its machine must reach the task's (`wain machine add`).
 
 **`--delete-worktree` deletes whatever the worktree holds**, uncommitted and
 unpushed work included, and nothing asks. Before passing it, check the tree
