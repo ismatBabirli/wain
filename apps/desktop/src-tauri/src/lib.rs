@@ -104,6 +104,8 @@ pub mod boat;
 #[cfg(feature = "desktop")]
 pub mod cloud;
 #[cfg(feature = "desktop")]
+pub mod file_picker;
+#[cfg(feature = "desktop")]
 pub mod servers;
 pub mod session;
 pub mod share;
@@ -1264,6 +1266,7 @@ pub fn run() {
             servers::save_cloud_transcript,
             servers::cloud_transcript,
             attachments::paste_attachments,
+            file_picker::pick_paths,
             // Here and not on the server: a video plays through this
             // webview's asset protocol, which only this process can widen.
             files::read_file,
