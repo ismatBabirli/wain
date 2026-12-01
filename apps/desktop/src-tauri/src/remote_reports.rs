@@ -541,6 +541,8 @@ mod collect {
             }
         }
         crate::stalls::remote_answered(&saved.id, &saved.name, taken.facts.clone()).await;
+        let said = taken.reports.iter().map(|r| (r.child.clone(), r.text.clone()));
+        crate::stalls::note_said(&saved.id, said).await;
         // Into the chat this server tracked the task under, as reports are.
         for ask in &taken.secrets {
             if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.child) {
