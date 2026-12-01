@@ -100,17 +100,22 @@ private fun Block(block: MdBlock, style: TextStyle) {
                 .padding(start = 12.dp),
             style = style.copy(color = Wain.secondary),
         )
-        is MdBlock.Code -> Box(Modifier.fillMaxWidth().well()) {
-            Text(
-                block.text,
-                Modifier.horizontalScroll(rememberScrollState()).padding(12.dp),
-                style = Wain.Font.footnote.copy(fontFamily = FontFamily.Monospace),
-                softWrap = false,
-            )
-        }
+        is MdBlock.Code -> if (block.language == "mermaid" && block.closed) MermaidDiagram(block.text) else CodeBlock(block.text)
         MdBlock.Rule -> Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(Wain.border))
         is MdBlock.Image -> InlineImage(ImageRef(url = block.url), fallback = block.alt.ifEmpty { block.url })
         is MdBlock.Table -> Table(block.rows, style)
+    }
+}
+
+@Composable
+fun CodeBlock(text: String) {
+    Box(Modifier.fillMaxWidth().well()) {
+        Text(
+            text,
+            Modifier.horizontalScroll(rememberScrollState()).padding(12.dp),
+            style = Wain.Font.footnote.copy(fontFamily = FontFamily.Monospace),
+            softWrap = false,
+        )
     }
 }
 
