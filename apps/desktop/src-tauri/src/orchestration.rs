@@ -2311,8 +2311,9 @@ impl CardTask {
 /// The chat a merge card goes in for a task `parent` started, as its sessions
 /// oldest first: the card is posted in the last, and a card in any of them
 /// counts. A normal task's is `parent` itself. A bot's task goes to the bot's
-/// chat, since Start fresh settles the session that started it, and an agent
-/// switch leaves earlier sessions on screen in the same conversation. A bot's
+/// chat, since the session that started it may be one an older build settled
+/// (#151), and an agent switch leaves earlier sessions on screen in the same
+/// conversation. A bot's
 /// sub-task goes to the task that started it, or once that is settled, the
 /// nearest live session above it. Empty where there is none.
 async fn card_chat(parent: SessionIndexItem) -> Result<Vec<SessionIndexItem>> {
@@ -3475,14 +3476,14 @@ pub fn deliver_report(
     app: Sink,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
     Box::pin(async move {
-        // A settled chat — Start fresh, or the child put away — takes no more
-        // reports: sending would resume a conversation the reader closed.
+        // A settled parent — a task put away, or a chat an older build settled —
+        // takes no more reports: sending would resume a conversation the reader closed.
         if store::get_session_index_item(&parent_id).await?.is_none_or(|p| p.archived) {
             return Ok(());
         }
         let send = SendMessage { session_id: parent_id.clone(), prompt: text, from_session_id: Some(from.session_id.clone()) };
         send_message(send, Some(from), &app).await?;
-        // Settling writes the flag and then stops the child, so a Start fresh
+        // Settling writes the flag and then stops the child, so a settle
         // landing between the check above and this send resumed the chat it
         // had just closed. Read again and stop it: one landing after this read
         // waits on the slot lock the send held, and stops the child itself.
