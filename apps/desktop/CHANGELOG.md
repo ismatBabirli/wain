@@ -27,6 +27,67 @@ reads:
   to a line or two. A release with no highlights for an app gets the small
   card there instead, when it carries `notify`.
 
+## 0.38.0 · 2026-12-01 · notify
+
+### New
+
+- **Agents ask for secrets privately.** When an agent needs a token or a
+  password, it asks through a card in the chat. What you type there
+  never reaches the transcript or the agent: it goes to a private file
+  on the task's machine, used once or kept in **Settings → Vault**, and
+  a saved one can be handed over in one click.
+- **Edit a routine.** Click a routine in a bot's More tab to change its
+  name and instructions. Its schedule and last result stay as they were.
+- **Reorder bots.** Hold a bot in the sidebar, then drag it up or down.
+  The iPhone and Android apps follow the same order.
+- **OpenCode 2.** Wain runs the newest OpenCode installed and, on 2,
+  reads its models, sign-ins and updates, and shows its questions,
+  background subagents and diffs.
+- **Settings → Privacy.** Wain now sends anonymous usage counts and
+  crash reports, so we can see what breaks and what gets used. Both are
+  on by default and switch off there. A crash report names the error and
+  the place in Wain's code, never its message, and nothing you type is
+  sent. [What is sent](https://www.wainhq.com/docs/reference/privacy).
+
+### Improved
+
+- A reply you are already reading on another device no longer alerts
+  you: no phone push for a chat open on the desktop, and no banner or
+  sound on the desktop for a chat open on the phone.
+- A bot's Tasks tab lists the tasks its server started on its other
+  machines, and a task there reports back to its bot once, within 30
+  seconds of the connection returning.
+- Wain checks for updates every hour and when you come back to the
+  window, not every six hours.
+- An agent installed while Wain is open is found without a restart.
+- The built-in browser moves to Chromium 158, with Chrome 157's and
+  158's security fixes, as does the headless browser a server uses.
+- Installing a server over SSH works on Linux with no systemd user
+  session, or with no systemd at all, and a failed install says why.
+- A Linux server holds its agents to 80% of memory, so a runaway task
+  can no longer starve the machine.
+- `wain session new --base origin/<branch>` fetches the branch first,
+  so a branch pushed from another machine works.
+- Sent pictures show as squares with a thin edge in every chat and no
+  longer flash blank on send. A picture in the composer opens in the
+  viewer.
+- The `#` menu's Issues/PRs switch is a shortcut you can change in
+  Settings.
+- Claude model names keep their version, such as Opus 5.5, when Claude
+  Code signs in with a token.
+
+### Fixed
+
+- Shift+Tab in an open picker no longer picks the highlighted row and
+  changes the model at once.
+- A browser recording keeps filming after the page navigates, and its
+  clicks land where they should.
+- A bot's More tab keeps its screenshots and recordings once the chat is
+  read back.
+- A bot's chat shows the row for a `wain session send --machine …`.
+- After a laptop wakes, a task on another machine is found by its id
+  again.
+
 ## 0.37.0 · 2026-11-27 · notify
 
 ### New
