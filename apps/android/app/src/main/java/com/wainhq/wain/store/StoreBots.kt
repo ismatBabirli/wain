@@ -12,6 +12,7 @@ import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.BotPreview
 import com.wainhq.wain.wire.BotStalls
 import com.wainhq.wain.wire.WainError
+import com.wainhq.wain.wire.Library
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.PrMark
 import com.wainhq.wain.wire.Queued
@@ -76,6 +77,36 @@ suspend fun Store.updateRoutine(server: String, id: String, name: String, prompt
 } catch (e: Exception) {
     throw if (e.message.orEmpty().contains("unknown command")) WainError("Update ${name(server)} to edit routines.") else e
 }
+
+/**
+ * A bot's Library (#136). Null where the read failed, which keeps what is on screen; empty from a
+ * server too old to keep one, which answers `unknown command` and so draws no section.
+ */
+suspend fun Store.library(server: String, botId: String): Library? = try {
+    decodeOrNull<Library>(call(server, "list_library", jsonOf("botId" to botId)))
+} catch (e: Exception) {
+    if (e.message.orEmpty().contains("unknown command")) Library() else null
+}
+
+/** Pins a Library row to the top, or unpins it. `key` is `doc:<rel>` or `item:<id>`. Throws why it could not. */
+suspend fun Store.setLibraryPinned(server: String, botId: String, key: String, pinned: Boolean) {
+    call(server, "set_library_pinned", jsonOf("botId" to botId, "key" to key, "pinned" to pinned))
+}
+
+/** Takes an item the bot filed out of its Library. Throws why it could not. */
+suspend fun Store.removeLibraryItem(server: String, botId: String, id: String) {
+    call(server, "remove_library_item", jsonOf("botId" to botId, "id" to id))
+}
+
+/** A doc's text, read whole; the server refuses one past 1 MB or not UTF-8, and says why. */
+suspend fun Store.readDoc(server: String, path: String): String = call(server, "read_doc", jsonOf("path" to path)).str.orEmpty()
+
+/**
+ * Writes a doc back. `expect` is the text the editor opened on, and the server answers false
+ * without writing where the file no longer holds it; null writes regardless.
+ */
+suspend fun Store.saveDoc(server: String, path: String, text: String, expect: String?): Boolean =
+    call(server, "save_doc", jsonOf("path" to path, "text" to text, "expect" to expect)).str != "stale"
 
 /** A bot's task that waits on the reader: a PR ready to merge, or a task gone quiet. */
 data class Stall(
