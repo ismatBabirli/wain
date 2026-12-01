@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -55,6 +56,8 @@ fun MermaidDiagram(source: String) {
     var drawing by remember(source, dark) { mutableStateOf(Diagrams.drawn(source, dark)) }
     var refused by remember(source) { mutableStateOf(Diagrams.refused(source)) }
     var seen by remember { mutableStateOf(false) }
+    // Bumped when the view's renderer goes, for a fresh view in its place.
+    var views by remember { mutableIntStateOf(0) }
     if (refused) {
         CodeBlock(source)
         return
@@ -73,13 +76,21 @@ fun MermaidDiagram(source: String) {
             val view = if (size != null) Modifier.size(size.width.dp, size.height.dp)
             else Modifier.size(room, (maxHeight - 24.dp).coerceAtLeast(1.dp))
             Box(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 12.dp)) {
-                if (seen) key(source, dark) {
+                if (seen) key(source, dark, views) {
                     DiagramView(source, dark, shown, view, onDrawn = {
                         Diagrams.keep(source, dark, it)
                         drawing = it
                     }, onRefused = {
                         Diagrams.refuse(source)
                         refused = true
+                    }, onGone = { crashed ->
+                        // Every web view shares one renderer, and the system takes it back to free
+                        // memory, which says nothing about this source. Only a crash mid-draw blames
+                        // it; a drawn one comes back from its kept SVG, which drew once already.
+                        if (crashed && drawing == null) {
+                            Diagrams.refuse(source)
+                            refused = true
+                        } else views++
                     })
                 } else Spacer(view)
             }
@@ -89,9 +100,18 @@ fun MermaidDiagram(source: String) {
 }
 
 @Composable
-private fun DiagramView(source: String, dark: Boolean, kept: Drawing?, modifier: Modifier, onDrawn: (Drawing) -> Unit, onRefused: () -> Unit) {
+private fun DiagramView(
+    source: String,
+    dark: Boolean,
+    kept: Drawing?,
+    modifier: Modifier,
+    onDrawn: (Drawing) -> Unit,
+    onRefused: () -> Unit,
+    onGone: (crashed: Boolean) -> Unit,
+) {
     val drawn by rememberUpdatedState(onDrawn)
     val refused by rememberUpdatedState(onRefused)
+    val gone by rememberUpdatedState(onGone)
     val job = remember(source, dark) {
         buildJsonObject {
             put("source", source)
@@ -103,7 +123,7 @@ private fun DiagramView(source: String, dark: Boolean, kept: Drawing?, modifier:
         factory = { context ->
             val done = { d: Drawing? -> if (d != null) drawn(d) else refused() }
             // A phone with its web view disabled or mid-update throws here; the code stays.
-            runCatching { DiagramWebView(context, job, done) }
+            runCatching { DiagramWebView(context, job, done) { gone(it) } }
                 .getOrElse { Handler(Looper.getMainLooper()).post { done(null) }; View(context) }
         },
         modifier = modifier,
@@ -124,7 +144,7 @@ private val FILES = mapOf(
  * Nothing else loads, and the page never navigates.
  */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
-private class DiagramWebView(context: Context, job: String, done: (Drawing?) -> Unit) : WebView(context) {
+private class DiagramWebView(context: Context, job: String, done: (Drawing?) -> Unit, gone: (crashed: Boolean) -> Unit) : WebView(context) {
     init {
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
         isVerticalScrollBarEnabled = false
@@ -136,7 +156,7 @@ private class DiagramWebView(context: Context, job: String, done: (Drawing?) -> 
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         addJavascriptInterface(DiagramBridge(job, done), "WainDiagram")
-        webViewClient = DiagramClient(context.assets, done)
+        webViewClient = DiagramClient(context.assets, gone)
         loadUrl(PAGE)
     }
 
@@ -162,7 +182,8 @@ private class DiagramBridge(private val job: String, private val done: (Drawing?
     }
 }
 
-private class DiagramClient(private val assets: AssetManager, private val done: (Drawing?) -> Unit) : WebViewClient() {
+/** [gone] is told the view's renderer went, and whether it crashed or the system took it back. */
+private class DiagramClient(private val assets: AssetManager, private val gone: (crashed: Boolean) -> Unit) : WebViewClient() {
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
         val url = request.url
         val type = if ("${url.scheme}://${url.host}" == ORIGIN) FILES[url.path] else null
@@ -172,9 +193,9 @@ private class DiagramClient(private val assets: AssetManager, private val done: 
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
 
-    // Unhandled, a renderer crash takes the whole app down with it. This source stays code for the run.
+    // Unhandled, a renderer going takes the whole app down with it. The view is dead either way.
     override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-        done(null)
+        gone(detail.didCrash())
         return true
     }
 }
