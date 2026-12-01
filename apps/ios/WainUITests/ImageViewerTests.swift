@@ -51,7 +51,8 @@ final class ImageViewerTests: XCTestCase {
     }
 
     /// #150: a bot reply holding four pictures, then a reply holding one. A tap pages the
-    /// reply's own, opened on the one tapped; the lone one opens alone.
+    /// reply's own, opened on the one tapped; the lone one opens alone. Share opens the
+    /// system's sheet and Close closes the viewer (#154).
     /// Seeded by `scripts/bot_reply_pages_seed.py`: TEST_RUNNER_WAIN_BOT=Ops, with the URL and token above.
     func testBotReplyPages() throws {
         guard let bot = env["WAIN_BOT"] else { throw XCTSkip("set TEST_RUNNER_WAIN_BOT") }
@@ -79,8 +80,15 @@ final class ImageViewerTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["1 of 4"].waitForExistence(timeout: 5), "the strip didn't jump")
         sleep(1)
         snap(app, "first")
-        dragClosed(app)
-        XCTAssertTrue(close.waitForNonExistence(timeout: 5), "dragging down didn't close")
+        app.buttons["Share"].tap()
+        XCTAssertTrue(app.otherElements["ActivityListView"].waitForExistence(timeout: 5), "Share opened no sheet")
+        sleep(1)
+        snap(app, "share")
+        // No Close of its own: a tap on the dimmed page above it puts it away.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+        XCTAssertTrue(app.otherElements["ActivityListView"].waitForNonExistence(timeout: 5), "the share sheet stayed up")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5), "Close didn't close")
         sleep(1)
 
         // The lone picture sits in the last reply; scroll to the end so nothing covers it.
@@ -92,16 +100,8 @@ final class ImageViewerTests: XCTestCase {
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH ' of 1'")).firstMatch.exists, "a lone image counts pages")
         XCTAssertFalse(app.buttons["Image 1 of 1"].exists, "a lone image draws a strip")
         snap(app, "alone")
-        dragClosed(app)
-        XCTAssertTrue(close.waitForNonExistence(timeout: 5), "dragging down didn't close")
-    }
-
-    /// Pulls the open picture down past the close line.
-    func dragClosed(_ app: XCUIApplication) {
-        let pager = app.descendants(matching: .any)["image-pager"]
-        let from = pager.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
-        let to = pager.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
-        from.press(forDuration: 0.2, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.4)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5), "Close didn't close")
     }
 
     /// Shows a page whose picture the server can't send, for the failure state.
