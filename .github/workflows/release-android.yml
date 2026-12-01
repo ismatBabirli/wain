@@ -77,3 +77,23 @@ jobs:
           releaseFiles: apps/android/app/build/outputs/bundle/release/app-release.aab
           track: internal
           status: ${{ vars.PLAY_RELEASE_STATUS || 'completed' }}
+
+      # PostHog decodes the crash frames Analytics.kt sends with this build's R8 mapping, found by the
+      # id R8 wrote at its top and named every frame's file after. Last, so PostHog can't hold up Play.
+      # The key is a personal API key (error tracking write, organization read), not the project token.
+      - name: Upload the R8 mapping to PostHog
+        working-directory: apps/android
+        env:
+          POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_CLI_API_KEY }}
+          POSTHOG_CLI_PROJECT_ID: "772831"
+          POSTHOG_CLI_HOST: https://us.posthog.com
+        run: |
+          if [ -z "$POSTHOG_CLI_API_KEY" ]; then
+            echo "::warning::No POSTHOG_CLI_API_KEY secret: this build's crash reports stay undecoded."
+            exit 0
+          fi
+          map=app/build/outputs/mapping/release/mapping.txt
+          id=$(sed -n 's/^# pg_map_id: //p' "$map")
+          [ -n "$id" ] || { echo "::error::No pg_map_id in $map"; exit 1; }
+          npm install -g @posthog/cli@0.20.1
+          posthog-cli proguard upload --path "$map" --map-id "$id"
