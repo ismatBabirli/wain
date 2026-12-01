@@ -64,8 +64,14 @@ pub async fn judge(harness: Harness, session_id: &str, last: &str, pr: Option<&P
         _ => (ran.stdout, String::new()),
     };
     let verdict = verdict(&answer, ready.is_some());
+    // The kind alone: the need paraphrases the task's reply, which no log carries.
+    let kind = match &verdict {
+        Verdict::User(Some(_)) => "user",
+        Verdict::User(None) => "none",
+        Verdict::Bot => "bot",
+    };
     eprintln!(
-        "[stall triage] {session_id}: {verdict:?} on {}{cost} in {}ms",
+        "[stall triage] {session_id}: {kind} on {}{cost} in {}ms",
         harness.label(),
         started.elapsed().as_millis()
     );
