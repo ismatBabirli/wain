@@ -141,7 +141,9 @@ reads and drives it over the same WebSocket the desktop and iOS use
   mermaid refuses it, the fence is still streaming, or the phone has no web
   view. The page is `assets/mermaid`, served from
   `appassets.androidplatform.net` with nothing else loading, under mermaid's
-  `strict` security level, the theme following `Wain.dark`. The view never
+  `strict` security level, the theme following `Wain.dark`. It draws no
+  shadows: WebView draws an SVG filter wrong far enough down or across a page,
+  which cut off a tall diagram's last boxes (#111). The view never
   takes a touch, so the list scrolls over it; past 0.7 of its own size it
   scrolls sideways instead of shrinking (`fit`). Drawings are kept per source
   and mode for the run (`model/Diagrams.kt`), so one scrolled back to shows at
