@@ -58,6 +58,24 @@ describe("setShownChats", () => {
       ["set_viewing", { sessions: [] }, "local"],
     ]);
   });
+
+  it("says a list again once it failed to land, but not to a server that cannot hear it", async () => {
+    invoke.mockImplementation(async () => Promise.reject("vps is not connected"));
+    setShownChats(["vps-a"]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    invoke.mockReset();
+    invoke.mockImplementation(async () => null);
+    setShownChats(["vps-a", "b"]);
+    expect(invoke).toHaveBeenCalledWith("set_viewing", { sessions: ["vps-a"] }, "vps");
+
+    invoke.mockImplementation(async () => Promise.reject("unknown command set_viewing"));
+    setShownChats(["vps-c"]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    invoke.mockClear();
+    setShownChats(["vps-c", "b"]);
+    expect(invoke).not.toHaveBeenCalledWith("set_viewing", { sessions: ["vps-c"] }, "vps");
+    setShownChats([]);
+  });
 });
 
 describe("viewedElsewhere", () => {

@@ -619,6 +619,7 @@ fn session_named(request: &Request) -> Option<&str> {
         Request::MergeCard(r) => Some(&r.session_id),
         Request::IssueCard(r) => Some(&r.session_id),
         Request::RequestSecret(r) => Some(&r.session_id),
+        Request::CancelSecret(r) => Some(&r.session_id),
         Request::SetNeed(r) => Some(&r.session_id),
         Request::React(r) => Some(&r.session_id),
         Request::SetModel(r) => Some(&r.session_id),
@@ -1289,6 +1290,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         | Request::CancelTranscriptionDownload(_)
         | Request::DeleteTranscription(_)
         | Request::SelectTranscription(_)) => crate::transcription::answer_cli(request, app).await,
+        Request::CancelSecret(cancel) => crate::secrets::cancel(cancel, app).await,
         Request::React(react) => {
             let chat = store::get_session_index_item(&react.session_id)
                 .await?
@@ -1389,6 +1391,38 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             let routine = crate::routines::remove(&remove.routine, bot.as_ref().map(|b| b.id.as_str())).await?;
             app.emit(crate::routines::ROUTINES_CHANGED, ()).ok();
             Ok(Response::Routine { routine: routine_summary(routine).await })
+        }
+        Request::AddLibraryItem(add) => {
+            let bot = crate::routines::bot_for(add.bot.as_deref(), add.from_session_id.as_deref())
+                .await?
+                .context("pass --bot: this isn't a bot's chat")?;
+            let item = crate::library::add(&bot, &add.target, add.title.as_deref()).await?;
+            app.emit(crate::library::LIBRARY_CHANGED, ()).ok();
+            Ok(Response::LibraryItem { item: library_summary(&bot, item) })
+        }
+        Request::ListLibrary(scope) => {
+            let bot = crate::routines::bot_for(scope.bot.as_deref(), scope.from_session_id.as_deref())
+                .await?
+                .context("pass --bot: this isn't a bot's chat")?;
+            let library = crate::library::read(&bot).await?;
+            let docs = library.docs.into_iter().map(|d| wain_proto::LibraryItemSummary {
+                id: None,
+                bot: bot.name.clone(),
+                kind: "doc".into(),
+                target: d.path,
+                title: d.title,
+                added: d.modified,
+            });
+            let items = library.items.into_iter().map(|i| library_summary(&bot, i)).chain(docs).collect();
+            Ok(Response::LibraryItems { items })
+        }
+        Request::RemoveLibraryItem(remove) => {
+            let bot = crate::routines::bot_for(remove.bot.as_deref(), remove.from_session_id.as_deref())
+                .await?
+                .context("pass --bot: this isn't a bot's chat")?;
+            let item = crate::library::remove(&bot, &remove.item).await?;
+            app.emit(crate::library::LIBRARY_CHANGED, ()).ok();
+            Ok(Response::LibraryItem { item: library_summary(&bot, item) })
         }
         Request::RunRoutine(run) => {
             let bot = crate::routines::bot_for(None, run.from_session_id.as_deref()).await?;
@@ -2311,8 +2345,9 @@ impl CardTask {
 /// The chat a merge card goes in for a task `parent` started, as its sessions
 /// oldest first: the card is posted in the last, and a card in any of them
 /// counts. A normal task's is `parent` itself. A bot's task goes to the bot's
-/// chat, since Start fresh settles the session that started it, and an agent
-/// switch leaves earlier sessions on screen in the same conversation. A bot's
+/// chat, since the session that started it may be one an older build settled
+/// (#151), and an agent switch leaves earlier sessions on screen in the same
+/// conversation. A bot's
 /// sub-task goes to the task that started it, or once that is settled, the
 /// nearest live session above it. Empty where there is none.
 async fn card_chat(parent: SessionIndexItem) -> Result<Vec<SessionIndexItem>> {
@@ -2504,7 +2539,8 @@ async fn create_session(create: CreateSession, caller: Option<&Caller>, app: &Si
         bail!("--hidden needs a calling session: a hidden session shows only beside its parent");
     }
 
-    let hidden = create.hidden || under_bot(parent.as_ref(), caller).await;
+    let by_bot = under_bot(parent.as_ref(), caller).await;
+    let hidden = create.hidden || by_bot;
 
     let project_path = resolve_project(&create, parent.as_ref())?;
     refuse_bot_folder(&project_path).await?;
@@ -2526,10 +2562,8 @@ async fn create_session(create: CreateSession, caller: Option<&Caller>, app: &Si
     let model = resolve_model(create.model.as_deref(), parent.as_ref(), harness).await?;
 
     let effort = resolve_effort(create.effort.as_deref(), parent.as_ref(), harness)?;
-    let permission_mode = parent
-        .as_ref()
-        .map(|p| p.permission_mode)
-        .unwrap_or_else(ApprovalPolicy::default);
+    let (permission_mode, lowered) =
+        resolve_stance(create.permission_mode.as_deref(), parent.as_ref(), by_bot, harness)?;
     let fast = resolve_fast(create.fast, parent.as_ref(), harness);
 
     // Resolved before anything is written, so a `--base` naming a session or a
@@ -2550,6 +2584,10 @@ async fn create_session(create: CreateSession, caller: Option<&Caller>, app: &Si
             None => None,
         },
         None => None,
+    };
+    let warning = match (lowered, warning) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (a, b) => a.or(b),
     };
 
     let session_id = uuid::Uuid::now_v7().to_string();
@@ -2628,6 +2666,12 @@ async fn create_draft(create: CreateDraft, caller: Option<&Caller>, app: &Sink) 
     if let Some(base) = create.base.as_deref() {
         resolve_base(base, &project_path).await?;
     }
+    let (permission_mode, warning) = resolve_stance(
+        create.permission_mode.as_deref(),
+        parent.as_ref(),
+        under_bot(parent.as_ref(), caller).await,
+        harness,
+    )?;
     let draft = StoredDraft {
         id: uuid::Uuid::now_v7().to_string(),
         prompt: create.prompt,
@@ -2635,7 +2679,7 @@ async fn create_draft(create: CreateDraft, caller: Option<&Caller>, app: &Sink) 
         harness,
         model: resolve_model(create.model.as_deref(), parent.as_ref(), harness).await?,
         effort: resolve_effort(create.effort.as_deref(), parent.as_ref(), harness)?,
-        permission_mode: parent.as_ref().map(|p| p.permission_mode).unwrap_or_default(),
+        permission_mode,
         fast: resolve_fast(create.fast, parent.as_ref(), harness),
         use_worktree: true,
         base: create.base,
@@ -2643,7 +2687,7 @@ async fn create_draft(create: CreateDraft, caller: Option<&Caller>, app: &Sink) 
     };
     drafts::save_draft(serde_json::to_value(&draft)?).await?;
     app.emit(DRAFTS_CHANGED, ()).ok();
-    Ok(Response::Draft { draft: summarize_draft(draft) })
+    Ok(Response::Draft { draft: summarize_draft(draft), warning })
 }
 
 /// Every draft `start` can start, newest first, or those of the project
@@ -2695,7 +2739,7 @@ async fn remove_draft(id: &str, app: &Sink) -> Result<Response> {
     let draft = find_draft(id).await?;
     drafts::take(id).await?.with_context(|| format!("no draft {id}"))?;
     app.emit(DRAFTS_CHANGED, ()).ok();
-    Ok(Response::Draft { draft: summarize_draft(draft) })
+    Ok(Response::Draft { draft: summarize_draft(draft), warning: None })
 }
 
 async fn find_draft(id: &str) -> Result<StoredDraft> {
@@ -2988,6 +3032,68 @@ fn resolve_effort(
     Ok(parent.filter(|p| p.harness == harness).and_then(|p| p.effort))
 }
 
+/// The new session's stance, and a note when the flag asked for more than it
+/// got: the flag if given, else Auto under a bot, else the parent's. A bot's
+/// chat stance is the reader's pick for talking to it, and a Plan or Ask every
+/// time chat handing that to every task it starts would stall work nobody is
+/// watching.
+///
+/// The flag is capped by the caller, or a prompt-injected agent could start a
+/// task freer than itself: at its own stance, or at what it would get unasked
+/// where that is looser, since a Plan bot's tasks start on Auto anyway. A call
+/// with no calling session is capped at the default stance, because the CLI
+/// names its caller by `WAIN_SESSION_ID` alone and an agent can unset that.
+fn resolve_stance(
+    requested: Option<&str>,
+    parent: Option<&SessionIndexItem>,
+    by_bot: bool,
+    harness: Harness,
+) -> Result<(ApprovalPolicy, Option<String>)> {
+    let own = parent.map_or_else(ApprovalPolicy::default, |p| p.permission_mode);
+    let unasked = if by_bot { ApprovalPolicy::Auto } else { own };
+    let Some(arg) = requested else {
+        return Ok((if by_bot { stance_on(harness, unasked) } else { unasked }, None));
+    };
+    // The picker's four and nothing else: `dontAsk` is Bypass on grok, so a
+    // looser stance would slip under a cap that ranks it beside Auto.
+    let asked = match arg {
+        "plan" => ApprovalPolicy::Plan,
+        "manual" => ApprovalPolicy::Manual,
+        "auto" => ApprovalPolicy::Auto,
+        "bypassPermissions" => ApprovalPolicy::BypassPermissions,
+        _ => bail!("unknown permission mode {arg:?} — try auto, manual, plan or bypassPermissions"),
+    };
+    let cap = latitude(own).max(latitude(unasked));
+    if latitude(asked) <= cap {
+        return Ok((stance_on(harness, asked), None));
+    }
+    // Lowered to the picker's stance at that level, never the caller's own:
+    // a Claude Code caller's `dontAsk` would make a grok task Bypass.
+    let cap = match cap {
+        0 => ApprovalPolicy::Plan,
+        1 => ApprovalPolicy::Manual,
+        _ => ApprovalPolicy::Auto,
+    };
+    let why = if parent.is_some() {
+        "a task cannot run looser than the session that starts it"
+    } else {
+        "a session started from outside any Wain session runs no looser than that; pick a looser one in the app"
+    };
+    let note = format!("Asked for {}, got {}: {why}.", asked.as_arg(), cap.as_arg());
+    Ok((stance_on(harness, cap), Some(note)))
+}
+
+/// How much a stance lets an agent do unasked, for capping one against another.
+/// `dontAsk` ranks with Auto, which most harnesses run it as.
+fn latitude(mode: ApprovalPolicy) -> u8 {
+    match mode {
+        ApprovalPolicy::Plan => 0,
+        ApprovalPolicy::Manual => 1,
+        ApprovalPolicy::Auto | ApprovalPolicy::DontAsk => 2,
+        ApprovalPolicy::BypassPermissions => 3,
+    }
+}
+
 /// The new session's fast mode: the flag if given, else the parent's, else off.
 ///
 /// Inherited **within one harness only**, the boundary `model` and `effort`
@@ -3219,9 +3325,8 @@ pub(crate) async fn open_bot_chat(
     let harness = like.as_ref().map_or(Harness::ClaudeCode, |l| l.harness);
     let model = resolve_model(None, like.as_ref(), harness).await?;
     let effort = resolve_effort(None, like.as_ref(), harness)?;
-    // The bot's own stance, never the sender's: a bot chat runs on Auto and
-    // its toolbar has no picker, so a Plan or bypass sender would leave it
-    // on a stance nobody could see.
+    // The bot's own stance, never the sender's: a Plan or bypass sender would
+    // put the bot on a stance the reader never picked for it.
     let permission_mode = own.map_or(ApprovalPolicy::Auto, |o| o.permission_mode);
     let fast = resolve_fast(None, like.as_ref(), harness);
     let session_id = uuid::Uuid::now_v7().to_string();
@@ -3303,6 +3408,7 @@ pub async fn nudge_bot(
     }
     let chat = bots::bot_chat_of(&task).await;
     let owed = chat.is_none() && crate::remote_reports::owed(&session_id).await;
+    let bot = chat.as_ref().map(|c| (c.session_id.clone(), c.harness));
     // A sub-task's nudge goes where its reports do: the task that started it
     // while that is live, else the nearest live session above it.
     let to = match &chat {
@@ -3316,7 +3422,10 @@ pub async fn nudge_bot(
     if !crate::stalls::claim_nudge(&mark).await {
         return Ok(true);
     }
-    let sent = send_nudge(&task, problem, ready, route, &sink).await;
+    // Only a bot's own task is triaged: a sub-task's nudge goes to the task
+    // above it, which is no user, and a remote bot's harness is not known here.
+    let triage = to.as_ref().zip(bot).filter(|(to, (chat, _))| &to.session_id == chat).map(|(_, (_, harness))| harness);
+    let sent = send_nudge(&task, problem, ready, route, triage, &sink).await;
     match sent {
         Ok(()) => crate::stalls::note_nudged(mark).await,
         Err(_) => crate::stalls::release_nudge(&mark).await,
@@ -3347,13 +3456,28 @@ async fn forward_nudge(
 }
 
 /// Delivers a stall nudge on `route`, for [`nudge_bot`], which holds its claim.
-async fn send_nudge(task: &SessionIndexItem, problem: Option<String>, ready: Option<u32>, route: NudgeRoute, sink: &Sink) -> Result<()> {
+/// With `triage`, the bot's harness, a stall only the user can move is settled
+/// on that harness's cheapest model instead, and the bot is not woken.
+async fn send_nudge(
+    task: &SessionIndexItem,
+    problem: Option<String>,
+    ready: Option<u32>,
+    route: NudgeRoute,
+    triage: Option<Harness>,
+    sink: &Sink,
+) -> Result<()> {
     let session_id = task.session_id.clone();
     // A need written while the PR waited on review would outlive the review
     // on the ready row, since approving a PR does not move its task.
     if ready.is_some() && problem.is_none() && task.need.is_some() {
         store::set_session_need(&session_id, None).await?;
         announce_change(std::slice::from_ref(&session_id), sink).await;
+    }
+    // A problem is the task's to mend, which only the bot can ask of it.
+    if let (None, Some(harness)) = (&problem, triage) {
+        if spared_by_triage(task, harness, ready, sink).await {
+            return Ok(());
+        }
     }
     let idle = idle_since(&task.modified);
     let prompt = match (problem, ready) {
@@ -3378,6 +3502,80 @@ async fn send_nudge(task: &SessionIndexItem, problem: Option<String>, ready: Opt
         }
     }
     Ok(())
+}
+
+/// Whether the stall triage (`bots::triage`) found the task only waiting on
+/// the user and wrote its need line, so the bot need not wake. False on any
+/// doubt or error, which wakes the bot as before.
+async fn spared_by_triage(task: &SessionIndexItem, harness: Harness, ready: Option<u32>, sink: &Sink) -> bool {
+    let id = &task.session_id;
+    let Ok(last) = last_message_tail(id).await else { return false };
+    let pr = crate::stalls::pr_of(task).await;
+    let Some(need) = triage(harness, id, &last, pr.as_ref(), ready).await else { return false };
+    // A task that moved while the model read it is no longer this stall, and a
+    // need written now would sit under the new work.
+    let now = store::get_session_index_item(id).await.ok().flatten();
+    if !now.is_some_and(|n| n.modified == task.modified && n.status != store::SessionStatus::InProgress) {
+        return true;
+    }
+    let Some(need) = need else { return true };
+    match store::set_session_need(id, Some(need)).await {
+        Ok(_) => {
+            announce_change(std::slice::from_ref(id), sink).await;
+            true
+        }
+        Err(e) => {
+            eprintln!("[stall triage need err] {id}: {e:#}");
+            false
+        }
+    }
+}
+
+/// The triage's verdict on one stall: `Some` with the need to write where the
+/// task only waits on the user, `None` to wake the bot.
+async fn triage(harness: Harness, id: &str, last: &str, pr: Option<&crate::github::PrMark>, ready: Option<u32>) -> Option<Option<String>> {
+    let last: String = last.chars().rev().take(NUDGE_TAIL).collect::<Vec<_>>().into_iter().rev().collect();
+    match bots::triage::judge(harness, id, &last, pr, ready).await {
+        Ok(bots::triage::Verdict::User(need)) => Some(need),
+        Ok(bots::triage::Verdict::Bot) => None,
+        Err(e) => {
+            eprintln!("[stall triage err] {id}: {e:#}");
+            None
+        }
+    }
+}
+
+/// [`spared_by_triage`] for a bot's task on another machine, run on the bot's
+/// server, which judges its stalls: `last` is its newest report, `pr` the PR
+/// its machine last reported. The need is written on the task's machine, as
+/// the bot's own `wain session need` would be, and comes back with its facts.
+/// False for a sub-task there, whose nudge goes to a task, not a user.
+pub(crate) async fn spared_remote(task: &SessionIndexItem, last: &str, pr: Option<&crate::github::PrMark>, ready: Option<u32>, sink: &Sink) -> bool {
+    let id = &task.session_id;
+    let Some(parent) = task.parent_session_id.as_deref() else { return false };
+    let Ok(Some(chat)) = store::get_session_index_item(parent).await else { return false };
+    if chat.archived || bots::bot_at(&chat.cwd).await.is_none() {
+        return false;
+    }
+    let Some(need) = triage(chat.harness, id, last, pr, ready).await else { return false };
+    // Moved while the model read it, by what its machine last said.
+    if crate::stalls::last_known(id).await.is_none_or(|now| now.modified != task.modified) {
+        return true;
+    }
+    // A ready stall clears a need left from the review wait, as its nudge would.
+    let need = match need {
+        Some(need) => need,
+        None if task.need.is_some() => String::new(),
+        None => return true,
+    };
+    let set = Request::SetNeed(wain_proto::SetNeed { session_id: id.clone(), need });
+    match route_to(set, sink).await {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[stall triage need err] {id}: {e:#}");
+            false
+        }
+    }
 }
 
 /// Where a stall nudge goes: into the bot's chat or the live task above it on
@@ -3475,14 +3673,14 @@ pub fn deliver_report(
     app: Sink,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
     Box::pin(async move {
-        // A settled chat — Start fresh, or the child put away — takes no more
-        // reports: sending would resume a conversation the reader closed.
+        // A settled parent — a task put away, or a chat an older build settled —
+        // takes no more reports: sending would resume a conversation the reader closed.
         if store::get_session_index_item(&parent_id).await?.is_none_or(|p| p.archived) {
             return Ok(());
         }
         let send = SendMessage { session_id: parent_id.clone(), prompt: text, from_session_id: Some(from.session_id.clone()) };
         send_message(send, Some(from), &app).await?;
-        // Settling writes the flag and then stops the child, so a Start fresh
+        // Settling writes the flag and then stops the child, so a settle
         // landing between the check above and this send resumed the chat it
         // had just closed. Read again and stop it: one landing after this read
         // waits on the slot lock the send held, and stops the child itself.
@@ -3518,6 +3716,17 @@ pub fn send_review(
     })
 }
 
+fn library_summary(bot: &bots::Bot, i: crate::library::LibraryItem) -> wain_proto::LibraryItemSummary {
+    wain_proto::LibraryItemSummary {
+        id: Some(i.id),
+        bot: bot.name.clone(),
+        kind: i.kind,
+        target: i.target,
+        title: i.title,
+        added: i.added,
+    }
+}
+
 /// What `wain bot routine` prints for a routine.
 async fn routine_summary(r: crate::routines::Routine) -> wain_proto::RoutineSummary {
     let bot = bots::list_bots().await.ok().and_then(|l| l.into_iter().find(|b| b.id == r.bot_id));
@@ -3540,7 +3749,8 @@ async fn routine_summary(r: crate::routines::Routine) -> wain_proto::RoutineSumm
 }
 
 /// Starts one run of a routine (#972): a hidden session in the bot's folder on
-/// its chat's agent, model, effort and stance, with no worktree, whose parent
+/// its chat's agent, model and effort but always Auto, since a run has nobody
+/// watching to answer a card or read a plan, with no worktree, whose parent
 /// is the chat, so it reports back like a task. Not through `create_session`,
 /// which refuses a bot's folder as a project; `session_id` was minted by the
 /// caller and is stamped a run by `routines::pending_run`.
@@ -3561,7 +3771,7 @@ pub async fn start_routine_run(
             chat.harness,
             chat.model.clone(),
             chat.effort,
-            chat.permission_mode,
+            stance_on(chat.harness, ApprovalPolicy::Auto),
             chat.fast,
             &bot.path,
             None,
@@ -3935,6 +4145,76 @@ mod tests {
         assert!(!resolve_fast(Some(false), Some(&parent), Harness::ClaudeCode));
         // No parent at all is the ordinary terminal call: off.
         assert!(!resolve_fast(None, None, Harness::ClaudeCode));
+    }
+
+    /// A bot's chat on Plan or Ask every time must not hand that to its tasks,
+    /// which run with nobody watching; an explicit flag still wins.
+    #[test]
+    fn a_bots_tasks_start_on_auto_unless_asked() {
+        use ApprovalPolicy as A;
+        let mut parent = item("a", None);
+        parent.permission_mode = A::Manual;
+        let cc = Harness::ClaudeCode;
+        let stance = |asked, parent, bot, harness| resolve_stance(asked, parent, bot, harness).unwrap().0;
+
+        assert_eq!(stance(None, Some(&parent), true, cc), A::Auto);
+        assert_eq!(stance(None, Some(&parent), false, cc), A::Manual);
+        assert_eq!(stance(Some("plan"), Some(&parent), true, cc), A::Plan);
+        // Named a stance the agent has none of, it gets the nearest one.
+        assert_eq!(stance(Some("plan"), None, true, Harness::Codex), A::Manual);
+        assert!(resolve_stance(Some("yolo"), None, true, cc).is_err());
+        // Outside the picker's four: grok runs `dontAsk` as Bypass.
+        assert!(resolve_stance(Some("dontAsk"), Some(&parent), false, Harness::Grok).is_err());
+    }
+
+    /// A prompt-injected agent must not start a task freer than itself, so the
+    /// flag is capped at the caller's stance, or at a bot's Auto where that is
+    /// looser, and the lowering is said.
+    #[test]
+    fn a_requested_stance_never_beats_the_callers() {
+        use ApprovalPolicy as A;
+        let cc = Harness::ClaudeCode;
+        let on = |mode| {
+            let mut p = item("a", None);
+            p.permission_mode = mode;
+            p
+        };
+
+        for caller in [A::Plan, A::Manual, A::Auto] {
+            let (got, note) = resolve_stance(Some("bypassPermissions"), Some(&on(caller)), false, cc).unwrap();
+            assert_eq!(got, caller, "{caller:?}");
+            assert!(note.unwrap().contains("bypassPermissions"));
+        }
+        let (got, note) = resolve_stance(Some("auto"), Some(&on(A::Plan)), false, cc).unwrap();
+        assert_eq!((got, note.is_some()), (A::Plan, true));
+        // A Plan bot's tasks start on Auto anyway, so asking for it is no escalation.
+        let (got, note) = resolve_stance(Some("auto"), Some(&on(A::Plan)), true, cc).unwrap();
+        assert_eq!((got, note), (A::Auto, None));
+        let (got, _) = resolve_stance(Some("bypassPermissions"), Some(&on(A::Plan)), true, cc).unwrap();
+        assert_eq!(got, A::Auto);
+        // Asking for less than the caller has is always taken as asked.
+        let (got, note) = resolve_stance(Some("plan"), Some(&on(A::Auto)), false, cc).unwrap();
+        assert_eq!((got, note), (A::Plan, None));
+        // A caller's `dontAsk` caps at Auto, never at itself: grok runs it as Bypass.
+        let (got, _) = resolve_stance(Some("bypassPermissions"), Some(&on(A::DontAsk)), false, Harness::Grok).unwrap();
+        assert_eq!(got, A::Auto);
+        // Only a Bypass caller starts a Bypass task.
+        let bypass = on(A::BypassPermissions);
+        let (got, note) = resolve_stance(Some("bypassPermissions"), Some(&bypass), true, cc).unwrap();
+        assert_eq!((got, note), (A::BypassPermissions, None));
+    }
+
+    /// The CLI names its caller by its environment alone, so an agent that
+    /// clears it must not get past the cap by looking like a terminal.
+    #[test]
+    fn a_call_from_no_session_is_capped_at_the_default() {
+        use ApprovalPolicy as A;
+        let cc = Harness::ClaudeCode;
+        let (got, note) = resolve_stance(Some("bypassPermissions"), None, false, cc).unwrap();
+        assert_eq!(got, A::default());
+        assert!(note.unwrap().contains("outside any Wain session"));
+        assert_eq!(resolve_stance(Some("manual"), None, false, cc).unwrap(), (A::Manual, None));
+        assert_eq!(resolve_stance(None, None, false, cc).unwrap(), (A::default(), None));
     }
 
     /// A task on another machine finds no bot on its own server, and was

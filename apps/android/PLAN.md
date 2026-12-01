@@ -171,6 +171,14 @@ reads and drives it over the same WebSocket the desktop and iOS use
   A value lives in plain `remember`, never saved state, and is cleared once
   sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
   answered card's prompt carries the file's path.
+- **A bot's Library** (#136): a section of its Tasks sheet (`BotLibrary.kt`),
+  `list_library` read again on `library_changed`. One-line rows, pinned first;
+  search, filter and Load more past 10. A long press pins, copies or removes.
+  A link goes to the system browser (the app has none of its own), a Markdown
+  doc opens in Read with Edit and Save (`read_doc`/`save_doc`, a stale save
+  refused and named), a picture in the image viewer, a video in place after
+  `read_file` lets `/file` stream it, and anything else is shared out: its
+  bytes where the server hands them over, else its path.
 
 Left for the tasks building on this: creating, editing or running a routine
 from the phone (the wire has list, pause and delete), the rest of Settings,

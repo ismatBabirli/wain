@@ -54,8 +54,11 @@ pub mod login;
 /// message and passes no answer back, so the asking bot waits on nothing.
 /// v25 added `detach_session`, which an older app reads as a broken CLI, and
 /// v26 `attach_session`, v27 `issue_card`, v28 the secret verbs, v29 the
-/// transcription verbs.
-pub const PROTOCOL_VERSION: u32 = 29;
+/// transcription verbs. v30 added `wain bot library`, and v31
+/// `cancel_secret`; an older app reads either as a broken CLI. v32 added
+/// `permission_mode` on a create or a draft: an older app ignores it and runs
+/// the session on its parent's stance, which answers like success.
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -106,6 +109,8 @@ impl Request {
     pub fn version(&self) -> u32 {
         match self {
             Request::SendToBot(send) if send.ask => 24,
+            Request::CreateSession(create) if create.permission_mode.is_some() => 32,
+            Request::CreateDraft(draft) if draft.permission_mode.is_some() => 32,
             Request::CreateSession(create) if create.base.is_some() => 10,
             Request::CreateDraft(draft) if draft.base.is_some() => 10,
             Request::CreateSession(_)
@@ -129,7 +134,9 @@ impl Request {
             | Request::SetAside(_)
             | Request::ListShares(_) => 10,
             Request::SetRemoteAccess(_) => 11,
-            Request::OnMachine(_) => 12,
+            // Its inner request's too: an older app parses that inner request
+            // and drops fields it does not know before passing it on.
+            Request::OnMachine(on) => on.request.version().max(12),
             Request::AddVideo(_) => 13,
             Request::ShareMachines(_) => 14,
             Request::PairAssistant(_) | Request::ListAssistants | Request::RevokeAssistant(_) => 15,
@@ -158,6 +165,8 @@ impl Request {
             | Request::CancelTranscriptionDownload(_)
             | Request::DeleteTranscription(_)
             | Request::SelectTranscription(_) => 29,
+            Request::AddLibraryItem(_) | Request::ListLibrary(_) | Request::RemoveLibraryItem(_) => 30,
+            Request::CancelSecret(_) => 31,
         }
     }
 }
@@ -229,6 +238,11 @@ pub enum Request {
     CancelTranscriptionDownload(TranscriptionModelRef),
     DeleteTranscription(TranscriptionModelRef),
     SelectTranscription(TranscriptionModelRef),
+    /// `wain bot library`: what a bot files in its Library (#136).
+    AddLibraryItem(AddLibraryItem),
+    ListLibrary(RoutineScope),
+    RemoveLibraryItem(LibraryItemRef),
+    CancelSecret(CancelSecret),
 }
 
 /// A catalog model by id, like `parakeet-unified-en-0.6b`.
@@ -355,6 +369,51 @@ pub struct RoutineSummary {
     pub last_run: Option<String>,
 }
 
+/// A link or a file filed in a bot's Library. `target` is a URL, or a file's
+/// absolute path on the bot's machine. Filing one already there retitles it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddLibraryItem {
+    /// The bot's name or id; the calling bot where absent.
+    #[serde(default)]
+    pub bot: Option<String>,
+    #[serde(default)]
+    pub from_session_id: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// A filed item by id, URL or path, in the bot named or else the calling
+/// bot's Library.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemRef {
+    pub item: String,
+    #[serde(default)]
+    pub bot: Option<String>,
+    #[serde(default)]
+    pub from_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemSummary {
+    /// `None` for a file in `docs/`, which is listed rather than filed.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The bot's name.
+    pub bot: String,
+    /// `doc`, `file` or `link`.
+    pub kind: String,
+    /// The URL or the path.
+    pub target: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// RFC3339: when it was filed, or a doc's last change.
+    pub added: String,
+}
+
 /// A merge card for a task's open pull request, posted into `session_id`'s
 /// chat for the reader to land from there.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -409,6 +468,16 @@ pub struct RequestSecret {
     /// Where the user makes or finds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// An agent taking back its own open secret card in `session_id`'s chat, by
+/// name: asking again replaces a card, so a name has at most one open there.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelSecret {
+    /// The calling session: only its own cards are found.
+    pub session_id: String,
+    pub name: String,
 }
 
 /// A secret saved on this machine, by name.
@@ -760,6 +829,9 @@ pub struct CreateDraft {
     /// checked out by name would take commits onto the author's work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_as_branch: bool,
+    /// The stance it starts on, as [`CreateSession::permission_mode`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1066,6 +1138,11 @@ pub struct CreateSession {
     /// worktree, which [`SessionSummary::worktree_name`] shows the CLI.
     #[serde(default)]
     pub no_worktree: bool,
+    /// `auto`, `manual`, `plan` or `bypassPermissions`, never looser than the
+    /// caller's own. `None` inherits the parent's stance, except under a bot,
+    /// whose tasks start on Auto. A string, since the CLI has no use for the enum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// Tagging a session that already exists — or untagging it.
@@ -1158,6 +1235,7 @@ pub enum Response {
         base_ref: Option<String>,
         /// Said to a bot's task starting in a project where another bot has
         /// open tasks: who, and which, so the bot checks before it overlaps.
+        /// Also a `permission_mode` the caller's own stance lowered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
     },
@@ -1170,7 +1248,13 @@ pub enum Response {
     },
     /// A draft written, or one taken off the list — the answer to
     /// `CreateDraft` and `RemoveDraft` alike.
-    Draft { draft: DraftSummary },
+    Draft {
+        draft: DraftSummary,
+        /// A `permission_mode` the caller's own stance lowered, said so the
+        /// agent does not believe the draft runs on what it asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
     Drafts { drafts: Vec<DraftSummary> },
     /// Every issue the session carries *after* the change, so the caller sees
     /// the result rather than a diff it has to apply to what it believed.
@@ -1205,6 +1289,9 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bot: bool,
     },
+    /// `withdrawn` is false where no card for `name` was open in that chat:
+    /// answered, declined, taken back already, or never asked there.
+    SecretCancelled { name: String, withdrawn: bool },
     /// Where a saved secret's file is on this machine.
     SecretPath { name: String, path: String },
     Secrets { secrets: Vec<SecretSummary> },
@@ -1251,6 +1338,10 @@ pub enum Response {
     Routines { routines: Vec<RoutineSummary> },
     /// `unsupported` says why this machine's CPU cannot run a model at all.
     Transcription { models: Vec<TranscriptionModelSummary>, unsupported: Option<String> },
+    /// The item a verb acted on, as it stands after — or as it stood, for one
+    /// removed.
+    LibraryItem { item: LibraryItemSummary },
+    LibraryItems { items: Vec<LibraryItemSummary> },
     Error { message: String },
 }
 
@@ -1592,6 +1683,13 @@ mod tests {
         for request in &servers {
             assert_eq!(Envelope::new(request.clone()).v, 9, "{request:?}");
         }
+        let stanced = [
+            Request::CreateSession(CreateSession { permission_mode: Some("plan".into()), ..Default::default() }),
+            Request::CreateDraft(CreateDraft { permission_mode: Some("plan".into()), ..Default::default() }),
+        ];
+        for request in &stanced {
+            assert_eq!(Envelope::new(request.clone()).v, 32, "{request:?}");
+        }
         let based = [
             Request::CreateSession(CreateSession { base: Some("main".into()), ..Default::default() }),
             Request::CreateDraft(CreateDraft { base: Some("main".into()), ..Default::default() }),
@@ -1613,6 +1711,16 @@ mod tests {
             request: Box::new(Request::ListSessions(Default::default())),
         });
         assert_eq!(Envelope::new(elsewhere.clone()).v, 12);
+        // A newer request sent elsewhere keeps its own version, or an older
+        // app would drop what it cannot read and pass the rest on.
+        let stanced_elsewhere = Request::OnMachine(OnMachine {
+            machine: "vps".into(),
+            request: Box::new(Request::CreateSession(CreateSession {
+                permission_mode: Some("plan".into()),
+                ..Default::default()
+            })),
+        });
+        assert_eq!(Envelope::new(stanced_elsewhere).v, 32);
         let video = Request::AddVideo(AddVideo { session_id: "s".into(), path: "/v.mov".into(), name: None });
         assert_eq!(Envelope::new(video.clone()).v, 13);
         let sharing = Request::ShareMachines(Default::default());
@@ -1686,6 +1794,16 @@ mod tests {
         for request in &transcription {
             assert_eq!(Envelope::new(request.clone()).v, 29, "{request:?}");
         }
+        let library = [
+            Request::AddLibraryItem(Default::default()),
+            Request::ListLibrary(Default::default()),
+            Request::RemoveLibraryItem(Default::default()),
+        ];
+        for request in &library {
+            assert_eq!(Envelope::new(request.clone()).v, 30, "{request:?}");
+        }
+        let cancel = Request::CancelSecret(Default::default());
+        assert_eq!(Envelope::new(cancel.clone()).v, 31);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1701,6 +1819,9 @@ mod tests {
             .chain([&ask, &detach, &attach, &issues])
             .chain(&secrets)
             .chain(&transcription)
+            .chain(&library)
+            .chain([&cancel])
+            .chain(&stanced)
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

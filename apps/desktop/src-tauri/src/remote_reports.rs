@@ -541,6 +541,8 @@ mod collect {
             }
         }
         crate::stalls::remote_answered(&saved.id, &saved.name, taken.facts.clone()).await;
+        let said = taken.reports.iter().map(|r| (r.child.clone(), r.text.clone()));
+        crate::stalls::note_said(&saved.id, said).await;
         // Into the chat this server tracked the task under, as reports are.
         for ask in &taken.secrets {
             if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.child) {
@@ -616,7 +618,7 @@ mod collect {
         serde_json::from_value(answer).map_err(|e| e.to_string())
     }
 
-    /// The chat a send to `parent` lands in, which a bot's Start fresh moves on.
+    /// The chat a send to `parent` lands in, which a bot's agent switch moves on.
     async fn chat_of(parent: &str) -> String {
         match store::get_session_index_item(parent).await.ok().flatten() {
             Some(item) => crate::bots::current_chat(item).await.session_id,

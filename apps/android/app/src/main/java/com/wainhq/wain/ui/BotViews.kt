@@ -76,6 +76,7 @@ import com.wainhq.wain.model.BotRow
 import com.wainhq.wain.model.BotVerdict
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.Shot
 import com.wainhq.wain.model.chatTime
 import com.wainhq.wain.model.lessonKind
 import com.wainhq.wain.model.prStatus
@@ -748,12 +749,12 @@ fun BotReplySheet(chat: SessionKey, task: SessionKey, title: String, text: Strin
 /**
  * A bot's tasks, which the list leaves out, grouped as the desktop Tasks tab does: pinned, then
  * waiting on the reader, a PR ready to merge, one about to be, idle, working, set-aside ones last
- * and faded. A tap opens one over the bot's chat. The bot's routines sit under them, and a tap on
+ * and faded. A tap opens one over the bot's chat. The bot's Library and routines sit under them, and a tap on
  * one opens it in place of the list.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BotTasksSheet(server: String, bot: Bot, tasks: List<SessionKey>, open: (SessionKey) -> Unit, dismiss: () -> Unit) {
+fun BotTasksSheet(server: String, bot: Bot, tasks: List<SessionKey>, open: (SessionKey) -> Unit, openImage: (Shot) -> Unit, dismiss: () -> Unit) {
     val store = LocalStore.current
     LaunchedEffect(Unit) {
         tasks.mapNotNull { k -> store.items[k]?.let { k.server to it.projectPath } }.toSet().forEach { (s, p) -> store.ensureMarks(s, p) }
@@ -800,15 +801,30 @@ fun BotTasksSheet(server: String, bot: Bot, tasks: List<SessionKey>, open: (Sess
     // or a sheet brought back after a rotation would drop the one it had open.
     LaunchedEffect(openRoutine, routine == null, routines.loaded) { if (routine == null && routines.loaded) openRoutine = null }
 
+    val library = rememberBotLibrary(server, bot.id)
+    var openEntry by rememberSaveable { mutableStateOf<String?>(null) }
+    // By key off the live list, for the routine's reason: a doc the bot deleted falls back to the list.
+    val entry = openEntry?.let { k -> library.entries.firstOrNull { it.key == k } }
+    LaunchedEffect(openEntry, entry == null, library.library == null) { if (entry == null && library.library != null) openEntry = null }
+    // A picture goes to the chat's own viewer, which the sheet would sit over.
+    val opener = rememberLibraryOpener(server, view = { openEntry = it.key }, image = { dismiss(); openImage(it) })
+
     ModalBottomSheet(
         dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false), containerColor = Wain.card,
         // The details take Back for themselves, to step out to the list.
-        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = routine == null),
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = routine == null && entry == null),
     ) {
-        BackHandler(routine != null) { openRoutine = null }
+        BackHandler(routine != null || entry != null) { openRoutine = null; openEntry = null }
         if (routine != null) {
             Column(Modifier.imePadding().padding(horizontal = 8.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState())) {
                 RoutineDetails(routines, routine) { openRoutine = null }
+            }
+            return@ModalBottomSheet
+        }
+        if (entry != null) {
+            // Not scrolled here: the view keeps its bar, and Save in it, in sight and scrolls its body.
+            Column(Modifier.imePadding().padding(horizontal = 8.dp).padding(bottom = 24.dp)) {
+                LibraryView(server, entry) { openEntry = null }
             }
             return@ModalBottomSheet
         }
@@ -828,6 +844,7 @@ fun BotTasksSheet(server: String, bot: Bot, tasks: List<SessionKey>, open: (Sess
                 if (i > 0 || pinned.isNotEmpty()) Spacer(Modifier.height(16.dp))
                 for (k in run) TaskRow(server, k) { dismiss(); open(k) }
             }
+            BotLibrary(library, opener::open)
             BotRoutines(routines, bot.name) { openRoutine = it.id }
         }
     }

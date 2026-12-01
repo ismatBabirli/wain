@@ -9,6 +9,7 @@ pub mod compact;
 pub mod learn;
 pub mod react;
 pub mod talk;
+pub mod triage;
 
 use crate::{
     events::ApprovalPolicy,
@@ -937,20 +938,21 @@ fn since_text(tasks: &[(String, String, Vec<String>)]) -> String {
     format!("[Since your last turn, outside this chat:\n{}]\n\n", lines.join("\n"))
 }
 
-/// The other sessions of the bot chat `item` belongs to, unsettled. A switch
-/// leaves the earlier ones open, so settling the chat has to settle them all,
-/// or the previous agent's session becomes the bot's chat again.
-pub async fn rest_of_chat(item: &SessionIndexItem) -> Vec<String> {
-    if bot_at(&item.cwd).await.is_none() {
-        return Vec::new();
-    }
-    chat_sessions(&item.cwd)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| i.session_id != item.session_id)
-        .map(|i| i.session_id)
-        .collect()
+/// Whether `item` is one session of the chat of the bot whose folder is `path`.
+/// A routine run shares the folder and is never the conversation.
+fn in_chat(item: &SessionIndexItem, path: &str) -> bool {
+    same_dir(&item.cwd, path) && item.routine_run.is_none()
+}
+
+/// The bot whose chat `item` is a session of, settled or not. Nothing settles
+/// a bot's chat while the bot exists (`store::set_session_flags`): its tasks
+/// and their reports hang under it.
+pub async fn chat_bot(item: &SessionIndexItem) -> Option<Bot> {
+    chat_bot_in(&read_list().await.ok()?, item).cloned()
+}
+
+fn chat_bot_in<'a>(bots: &'a [Bot], item: &SessionIndexItem) -> Option<&'a Bot> {
+    bots.iter().find(|b| in_chat(item, &b.path))
 }
 
 /// A bot's chat, oldest first: every unsettled session run in its folder. An
@@ -959,8 +961,7 @@ pub(crate) async fn chat_sessions(path: &str) -> Result<Vec<SessionIndexItem>> {
     let mut items: Vec<SessionIndexItem> = crate::store::list_session_index_items(false)
         .await?
         .into_iter()
-        // A routine run shares the folder and is never the conversation.
-        .filter(|i| same_dir(&i.cwd, path) && i.routine_run.is_none())
+        .filter(|i| in_chat(i, path))
         .collect();
     items.sort_by_key(|i| chrono::DateTime::parse_from_rfc3339(&i.created).ok());
     Ok(items)
@@ -1339,6 +1340,11 @@ pub async fn create_bot(name: String, avatar: Option<BotAvatar>) -> Result<Bot, 
 /// Told to the app whenever the list changes from outside it: `wain bot`.
 pub const BOTS_CHANGED: &str = "bots_changed";
 
+/// An Edit bot stance change, carrying the chat's updated index entry. The app
+/// syncs its composer pick to it, or a send still holding the old stance would
+/// quietly write that one back.
+pub const BOT_PERMISSION_CHANGED: &str = "bot_permission_changed";
+
 /// The shapes and hues a face can take, as the app's `SHAPES` and `HUES`
 /// name them, for a bot made with no pick.
 const SHAPES: [&str; 9] = ["round", "organic", "boxy", "capsule", "nub", "cloud", "hexagon", "sun", "triangle"];
@@ -1400,12 +1406,42 @@ pub async fn rename_bot(key: &str, name: &str, sink: &Sink) -> Result<Bot> {
     update_bot(key, name, None, sink).await
 }
 
-/// Edit in the sidebar: the New bot dialog's name and face, on a bot already made.
+/// Edit in the sidebar: the New bot dialog's name, face and stance, on a bot
+/// already made. `permission_mode` comes only when the reader moved it, so a
+/// phone's rename, which sends none, leaves the stance alone.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn edit_bot(id: String, name: String, avatar: BotAvatar, sink: Sink) -> Result<Bot, Fail> {
+pub async fn edit_bot(
+    id: String,
+    name: String,
+    avatar: BotAvatar,
+    permission_mode: Option<ApprovalPolicy>,
+    sink: Sink,
+) -> Result<Bot, Fail> {
     let bot = update_bot(&id, &name, Some(avatar), &sink).await?;
     sink.emit(BOTS_CHANGED, ()).ok();
+    if let Some(mode) = permission_mode {
+        // Written now rather than on the next send, so it survives a restart
+        // and reaches a phone reading the same chat; the child takes it on
+        // that send, as a thread's does.
+        set_chat_stance(&bot, mode, &sink)
+            .await
+            .map_err(|e| anyhow::anyhow!("saved the name and face, but not the permission: {e:#}"))?;
+    }
     Ok(bot)
+}
+
+/// Records `mode` on `bot`'s chat and nothing else: the composer's own write
+/// would also clear a scheduled continue and bring a set-aside chat back.
+async fn set_chat_stance(bot: &Bot, mode: ApprovalPolicy, sink: &Sink) -> Result<()> {
+    let Some(chat) = chat_of(bot).await else { return Ok(()) };
+    if chat.permission_mode == mode {
+        return Ok(());
+    }
+    if let Some(item) = crate::store::set_session_stance(&chat.session_id, mode).await? {
+        sink.emit(crate::orchestration::SESSION_CHANGED, &item).ok();
+        sink.emit(BOT_PERMISSION_CHANGED, &item).ok();
+    }
+    Ok(())
 }
 
 /// The sidebar's drag: each named bot's place in the reader's whole list. A
@@ -1494,7 +1530,7 @@ pub async fn last_session_of(bot: &Bot) -> Option<SessionIndexItem> {
     let index = crate::store::read_index().await.ok()?;
     index
         .into_iter()
-        .filter(|i| same_dir(&i.cwd, &bot.path) && i.routine_run.is_none())
+        .filter(|i| in_chat(i, &bot.path))
         .max_by_key(|i| chrono::DateTime::parse_from_rfc3339(&i.created).ok())
 }
 
@@ -1680,8 +1716,8 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
     let Some(at) = bots.iter().position(|b| b.id == id) else {
         return Ok(());
     };
-    // Every chat still open in its folder is settled first, here rather than
-    // by the caller: the frontend holds one side of the index and, with the
+    // Every session still open in its folder is settled, here rather than by
+    // the caller: the frontend holds one side of the index and, with the
     // settled list up, cannot see the open chat. Settling stops it and its
     // hidden children; once the folder is gone nothing marks it a bot's.
     let open: Vec<String> = crate::store::read_index()
@@ -1690,13 +1726,22 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
         .filter(|s| !s.archived && Path::new(&s.cwd) == Path::new(&bots[at].path))
         .map(|s| s.session_id)
         .collect();
-    for session_id in open {
-        crate::set_session_flags(&session_id, Some(true), None, None, None, sink.clone()).await?;
-    }
+    // Off the list first: a bot's chat is never settled while the bot exists.
     let bot = bots.remove(at);
     save_list(&bots).await?;
+    for session_id in open {
+        if let Err(e) = crate::set_session_flags(&session_id, Some(true), None, None, None, sink.clone()).await {
+            // Back on the list, so the delete can be tried again.
+            bots.insert(at, bot);
+            save_list(&bots).await?;
+            return Err(e);
+        }
+    }
     if let Err(e) = crate::routines::remove_bot(&bot.id).await {
         eprintln!("[routines] {e:#}");
+    }
+    if let Err(e) = crate::library::remove_bot(&bot.id).await {
+        eprintln!("[library] {e:#}");
     }
     // Only a folder this module made: a list entry edited by hand must not
     // aim the removal anywhere else.
@@ -2068,12 +2113,12 @@ pub(crate) async fn bot_chat_of(item: &SessionIndexItem) -> Option<SessionIndexI
     None
 }
 
-/// Whether `item` is a bot's task, whose sub-tasks outlive it: settling or
-/// deleting it leaves them running, adopted by the nearest live ancestor, where
-/// any other session's hidden children go with it. Only under a bot here: one
-/// on another machine leaves no live session here to adopt them.
+/// Whether `item` is a bot's task or routine run, whose tasks outlive it:
+/// settling or deleting it leaves them running, adopted by the nearest live
+/// ancestor, where any other session's hidden children go with it. Only under
+/// a bot here: one on another machine leaves no live session here to adopt them.
 pub async fn keeps_children(item: &SessionIndexItem) -> bool {
-    bot_at(&item.cwd).await.is_none() && bot_chat_of(item).await.is_some()
+    chat_bot(item).await.is_none() && bot_chat_of(item).await.is_some()
 }
 
 /// `base` with the bot's own block added where `cwd` is a bot's folder, or the
@@ -2602,6 +2647,20 @@ mod tests {
         let ids: Vec<&str> = open_tasks(&bot(), &items).iter().map(|i| i.session_id.as_str()).collect();
         assert_eq!(ids.len(), 2, "{ids:?}");
         assert!(ids.contains(&"by-chat") && ids.contains(&"by-run"));
+    }
+
+    /// Settling a routine run, which shares the chat's folder, settled the
+    /// chat and every task under it (#151). The chat alone is held back.
+    #[test]
+    fn only_the_chat_is_a_bots_chat() {
+        let bots = [bot(), Bot { id: "c".into(), path: "/h/bots/c/".into(), ..bot() }];
+        let chat_of = |item: SessionIndexItem| chat_bot_in(&bots, &item).map(|b| b.id.clone());
+        assert_eq!(chat_of(indexed("chat", "/h/bots/b", None, false)).as_deref(), Some("b"));
+        assert_eq!(chat_of(indexed("switched", "/h/bots/b/", None, false)).as_deref(), Some("b"));
+        assert_eq!(chat_of(indexed("other", "/h/bots/c", None, false)).as_deref(), Some("c"));
+        assert_eq!(chat_of(indexed("run", "/h/bots/b", Some("chat"), true)), None);
+        assert_eq!(chat_of(indexed("task", "/r", Some("chat"), false)), None);
+        assert_eq!(chat_of(indexed("inside", "/h/bots/b/docs", Some("chat"), false)), None);
     }
 
     #[test]

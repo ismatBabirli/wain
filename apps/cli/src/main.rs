@@ -12,6 +12,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 
 mod bot;
 mod draft;
+mod library;
 mod machine;
 mod routine;
 mod secret;
@@ -78,7 +79,7 @@ enum Command {
     /// Make, list, message, rename and delete bots.
     #[command(subcommand, arg_required_else_help = true)]
     Bot(bot::BotCommand),
-    /// Ask the user for a token or password privately, and find saved ones.
+    /// Ask the user for a token or password privately, take a card back, and find saved ones.
     #[command(subcommand, arg_required_else_help = true)]
     Secret(secret::SecretCommand),
     /// Drive this session's browser: open pages, read them, click and type.
@@ -317,6 +318,12 @@ struct New {
     /// calling session's setting when the agent is the same.
     #[arg(long)]
     fast: bool,
+
+    /// auto, manual (ask every time), plan or bypassPermissions. Defaults to
+    /// the calling session's, or auto when a bot or its task is calling. Never
+    /// looser than the calling session's own; a looser ask is lowered.
+    #[arg(long, value_name = "MODE")]
+    permission_mode: Option<String>,
 
     /// Keep the session out of the sidebar. It shows only in the calling
     /// session's crew, where the user can still open it or show it in the
@@ -684,6 +691,7 @@ fn new(args: New) -> Result<(), String> {
         fast: args.fast.then_some(true),
         hidden: args.hidden,
         no_worktree: args.no_worktree,
+        permission_mode: args.permission_mode,
     });
 
     match send(request)? {

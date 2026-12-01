@@ -1427,6 +1427,45 @@ change: string,
 summary: string, };
 
 /**
+ * What the More tab draws. `pinned` holds `doc:<rel>` and `item:<id>` keys,
+ * oldest pin first.
+ */
+export type Library = { docs: Array<LibraryDoc>, items: Array<LibraryItem>, pinned: Array<string>, };
+
+export type LibraryDoc = { 
+/**
+ * Absolute, on the server holding the bot.
+ */
+path: string, 
+/**
+ * Under `docs/`, `/`-separated: `marketing/weekly-review.md`.
+ */
+rel: string, 
+/**
+ * A markdown doc's first `# ` heading: the bot names files by date or
+ * slug, and the heading is what it called the doc.
+ */
+title?: string, 
+/**
+ * RFC3339.
+ */
+modified: string, };
+
+/**
+ * A link or a file outside `docs/`, filed by the bot. `kind` is `link` or
+ * `file`, a string so a kind a later build adds cannot fail this one's read.
+ */
+export type LibraryItem = { id: string, kind: string, 
+/**
+ * The URL, or the file's absolute path on the server holding the bot.
+ */
+target: string, title?: string, 
+/**
+ * RFC3339.
+ */
+added: string, };
+
+/**
  * Where this server stands, as the app and `wain login` read it.
  */
 export type LinkState = { linked: Linked | null, pending: PendingLink | null, 
@@ -2118,7 +2157,7 @@ ownerIsOrg: boolean, mark: PrMark, };
  * How a secret card closed. `Other` reads an outcome a later build adds, so
  * the line still parses and the card still closes.
  */
-export type SecretOutcome = "saved" | "declined" | "replaced" | "used" | "other";
+export type SecretOutcome = "saved" | "declined" | "replaced" | "used" | "withdrawn" | "other";
 
 /**
  * The task on another machine a bot's secret card answers.

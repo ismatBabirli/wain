@@ -53,6 +53,7 @@ Options:
 | `--title <title>` | The session's title. Without it one is generated from the prompt; pass one when you already know the right name, like the issue's title. |
 | `--issue <ID>` | The issue this work is against, like `DRA-53`. Repeat for several. |
 | `--fast` | Run at the agent's faster tier, which spends more usage. Inherits this session's when the harness is the same — see *Fast mode*. |
+| `--permission-mode <mode>` | `auto`, `manual` (ask every time), `plan` or `bypassPermissions`. Defaults to the current session's; a bot's tasks start on `auto`. Never looser than your own stance: a looser ask is lowered, and the output says so. Pass it only when the user asked for a stance. |
 | `--hidden` | Keep the session out of the sidebar — see *Hidden sessions*. |
 
 ### Fast mode
@@ -405,6 +406,7 @@ your turn without writing anything after it.
 ```bash
 wain secret ls                    # names saved on this machine, and which agents use without asking
 wain secret request GITHUB_TOKEN --reason "Sign gh in" --url https://github.com/settings/tokens
+wain secret cancel GITHUB_TOKEN   # take that card back: you no longer need it
 ```
 
 Whenever you need a token, API key or password, ask this way. Run `wain secret
@@ -427,9 +429,16 @@ the user lets agents use a saved name without asking, the request posts no card
 and prints the file's path at once: use it and carry on. Asking again for a
 name whose card is still open replaces that card.
 
+**Take back a card you no longer need** with `wain secret cancel NAME`: you
+found another way in, the user switched login method, the work moved on. The
+card closes in every client and no answer comes. Never leave one open for the
+user to decline by hand. It finds only this chat's own cards, and says so when
+none was open for that name.
+
 A bot's task on another machine asks the same way. Its bot's machine keeps the
 secrets, the card shows in the bot's chat, and the value arrives as a one-time
-file on the task's own machine.
+file on the task's own machine. Its `cancel` closes the card in the bot's chat
+too, within seconds.
 
 ## Saving work for later
 
@@ -448,8 +457,8 @@ Reach for it when the user asks you to note work down rather than begin it —
 "park this", "save that for later", "queue up a task". Write the prompt for
 someone who has not read your conversation, the same as for `wain session new`.
 
-`draft new` takes `--project`, `--model`, `--effort`, `--harness`, `--fast` and
-`--base`, inheriting from your session exactly as `wain session new` does. `draft start` starts
+`draft new` takes `--project`, `--model`, `--effort`, `--harness`, `--fast`,
+`--permission-mode` and `--base`, inheriting from your session exactly as `wain session new` does. `draft start` starts
 it as a session spawned by yours, so the depth limit and `wain session ls`'s
 `spawned by` apply as usual. A draft the user saved with the worktree off
 starts in the project checkout, and the line `start` prints says so.
@@ -520,6 +529,23 @@ when its output differs from the last run's, so a quiet watch costs no turn.
 Print only what matters, and nothing that changes every run. A failing check
 wakes the bot once, then waits quietly until it passes again. A check is cut
 off after 60s, so a one-minute watch wants a quick one.
+
+### Library
+
+```bash
+wain bot library add http://100.66.247.24:4401/ --title "Weekly review dashboard"
+wain bot library add ./out/q4-chart.png --title "Q4 signups chart"
+wain bot library ls            # docs and filed items; --json
+wain bot library rm <id|url|path>
+```
+
+A bot's Library sits in its More tab: every file in its `docs/` folder, listed
+on its own, and the links and files filed here. File what the user will come
+back to that lives outside `docs/`: a dashboard or a page you host, or a
+report, image or video somewhere on this machine. A file stays where it is,
+and drops out of the Library if it is deleted. Filing one already there
+retitles it. Run from a bot's chat, every verb acts on that bot; `--bot` names
+another.
 
 ## Driving the browser
 

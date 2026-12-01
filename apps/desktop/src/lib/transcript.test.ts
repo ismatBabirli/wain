@@ -931,7 +931,8 @@ describe("a pending ask", () => {
 describe("a secret card", () => {
   const asked = (seq: number, requestId: string, bot = false) =>
     event(seq, { type: "secret_requested", requestId, name: "GH_TOKEN", reason: "gh login", bot });
-  const answered = (seq: number, requestId: string, outcome: "saved" | "declined" | "replaced" | "used") =>
+  type Outcome = "saved" | "declined" | "replaced" | "used" | "withdrawn";
+  const answered = (seq: number, requestId: string, outcome: Outcome) =>
     event(seq, { type: "secret_answered", requestId, name: "GH_TOKEN", outcome });
   const pending = (events: AgentEvent[], live: boolean) =>
     buildTranscript(events, live).pendingAsks.map((a) => a.requestId);
@@ -941,7 +942,7 @@ describe("a secret card", () => {
   });
 
   it("closes on its own answer, whatever the outcome", () => {
-    for (const outcome of ["saved", "declined", "replaced", "used"] as const) {
+    for (const outcome of ["saved", "declined", "replaced", "used", "withdrawn"] as const) {
       expect(pending([asked(0, "r"), answered(1, "r", outcome)], true)).toEqual([]);
     }
   });
@@ -950,11 +951,10 @@ describe("a secret card", () => {
     expect(pending([prompt(0, "log in", false), asked(1, "r", true)], true)).toEqual([]);
   });
 
-  it("draws a row for a saved, declined or used answer, none for a replaced one or the ask", () => {
-    const draws = (outcome: "saved" | "declined" | "replaced" | "used") => rendersRow(answered(0, "r", outcome));
-    expect([draws("saved"), draws("declined"), draws("used"), draws("replaced"), rendersRow(asked(0, "r"))]).toEqual([
-      true, true, true, false, false,
-    ]);
+  it("draws a row for a saved, declined or used answer, none for a replaced or withdrawn one or the ask", () => {
+    const draws = (outcome: Outcome) => rendersRow(answered(0, "r", outcome));
+    const rows = [draws("saved"), draws("declined"), draws("used"), draws("replaced"), draws("withdrawn")];
+    expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, true, false, false, false]);
     expect(rendersRow(asked(0, "r", true))).toBe(true);
   });
 

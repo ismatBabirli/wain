@@ -83,6 +83,13 @@ phone reads and drives it over the same WebSocket the desktop uses
   copied there while the chat is open (`react_to_message`). The pick is a badge
   beside the bubble's bottom corner; the bot's own sits beside the top corner
   of the reader's. Both are overlays, so neither moves a row.
+- **A bot's Library** (#136) in its Tasks sheet, the desktop's: its `docs/`
+  files and what it filed (`list_library`), pinned first, search, filter and
+  Load more past ten. A long press pins, copies or removes. A link opens in
+  Safari's in-app view, a Markdown doc in Read with Edit and Save
+  (`read_doc`/`save_doc`), anything else in Quick Look through `read_file`,
+  which hands over text and pictures alone, so a PDF says why it can't. Its UI
+  test runs on a home made by `scripts/library_seed.py`.
 - **New task** from the compose button at the top right of Home and Tasks:
   a sheet with the composer's field and mic, then Run by (Me, or a bot, whose
   folder the words go to), Machine, Project, Worktree and Agent, and Start
