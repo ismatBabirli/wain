@@ -21,6 +21,11 @@ struct Phone {
     /// later reaches a phone that never heard of it.
     #[serde(default)]
     off: Vec<String>,
+    /// The relay's id for the phone behind the handle, learned off its answers:
+    /// one phone registered under several tags or handles is still one phone,
+    /// and gets one alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
 }
 
 /// Every read-modify-write of the file goes through this, so a register racing a 410's removal loses nothing.
@@ -51,11 +56,64 @@ pub async fn push_register(handle: String, tag: String, off: Option<Vec<String>>
     if !handle.starts_with("dph_") || handle.len() > 512 || tag.is_empty() || tag.len() > 64 {
         return Err("not a push handle".into());
     }
-    update(|phones| {
-        phones.retain(|p| p.tag != tag && p.handle != handle);
-        phones.push(Phone { handle, tag, off: off.unwrap_or_default() });
+    let new = !read().await.iter().any(|p| p.handle == handle && p.device.is_some());
+    update(|phones| register(phones, handle, tag, off.unwrap_or_default())).await?;
+    // A handle not named yet may be a phone already here under an older one:
+    // tidied now, off the reply, so registering again never adds an alert.
+    if new {
+        tokio::spawn(tidy());
+    }
+    Ok(())
+}
+
+/// [`push_register`]'s change to the list. The same handle is the same phone,
+/// so what the relay said of it carries over to its new entry.
+fn register(phones: &mut Vec<Phone>, handle: String, tag: String, off: Vec<String>) {
+    let device = phones.iter().find(|p| p.handle == handle).and_then(|p| p.device.clone());
+    phones.retain(|p| p.tag != tag && p.handle != handle);
+    phones.push(Phone { handle, tag, off, device });
+}
+
+/// Asks the relay which phone each handle not yet named is, then keeps one
+/// entry per phone. Asked once per handle, since a name, once learned, is kept.
+async fn tidy() {
+    let (mut learned, mut gone) = (Vec::new(), Vec::new());
+    for phone in read().await.into_iter().filter(|p| p.device.is_none()) {
+        match identify(&phone.handle).await {
+            Some(Ok(device)) => learned.push((phone.handle, device)),
+            Some(Err(())) => gone.push(phone.handle),
+            None => {}
+        }
+    }
+    if learned.is_empty() && gone.is_empty() {
+        return;
+    }
+    let _ = update(|phones| {
+        settle(phones, &learned, &gone);
+        keep_newest(phones);
     })
-    .await
+    .await;
+}
+
+/// One entry per phone the relay has named: the newest, whose tag is the one
+/// the phone gave last.
+fn keep_newest(phones: &mut Vec<Phone>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut keep: Vec<bool> = phones.iter().rev().map(|p| p.device.as_ref().is_none_or(|d| seen.insert(d.clone()))).collect();
+    keep.reverse();
+    let mut keep = keep.into_iter();
+    phones.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// Records what the relay named each handle's phone, and drops the handles
+/// that go: gone, or a phone already reached through a newer one.
+fn settle(phones: &mut Vec<Phone>, learned: &[(String, String)], dropped: &[String]) {
+    for (handle, device) in learned {
+        if let Some(p) = phones.iter_mut().find(|p| &p.handle == handle) {
+            p.device = Some(device.clone());
+        }
+    }
+    phones.retain(|p| !dropped.contains(&p.handle));
 }
 
 /// A phone that turned alerts off, or a handle the relay says is gone.
@@ -94,17 +152,62 @@ fn viewing() -> std::sync::MutexGuard<'static, Viewing> {
 /// `connection`'s reader is looking at `sessions`, replacing what it said
 /// before; an empty list is looking at nothing.
 pub fn set_viewing(connection: u64, sessions: Vec<String>) {
+    let sessions: Vec<String> = sessions.into_iter().take(VIEWING_MAX).collect();
     let mut list = viewing();
-    if sessions.is_empty() {
-        list.remove(&connection);
-    } else {
-        list.insert(connection, (sessions.into_iter().take(VIEWING_MAX).collect(), std::time::Instant::now()));
+    let before = list.remove(&connection);
+    // Logged on a change alone, not on every renewal: what this says is what
+    // tells a held alert from a lost report afterwards.
+    if before.as_ref().map_or(&[][..], |(s, _)| &s[..]) != &sessions[..] {
+        eprintln!("[push] connection {connection} shows {}", short_ids(&sessions));
+    }
+    if !sessions.is_empty() {
+        list.insert(connection, (sessions, std::time::Instant::now()));
     }
 }
 
-/// A closed connection shows nothing any more.
+/// Session ids cut to their first eight characters, enough to match in a log.
+fn short_ids(ids: &[String]) -> String {
+    match ids {
+        [] => "nothing".into(),
+        _ => ids.iter().map(|s| s.chars().take(8).collect::<String>()).collect::<Vec<_>>().join(", "),
+    }
+}
+
+/// When each connection's reader last said they were at their computer.
+static PRESENT: std::sync::Mutex<std::collections::BTreeMap<u64, std::time::Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn present() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, std::time::Instant>> {
+    PRESENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `connection`'s reader used their computer in the last two minutes, in any
+/// app: while that holds they see alerts there, and no phone needs one for any
+/// chat. Held for [`VIEWING_LEASE`] unless said again; `false` lets go at once.
+pub fn set_present(connection: u64, now: bool) {
+    let mut list = present();
+    let was = list.remove(&connection).is_some();
+    if now {
+        list.insert(connection, std::time::Instant::now());
+    }
+    if was != now {
+        eprintln!("[push] connection {connection} {}", if now { "is at its computer" } else { "left its computer" });
+    }
+}
+
+/// Whether some client's reader is at their computer now.
+fn someone_present() -> bool {
+    present().values().any(|at| at.elapsed() < VIEWING_LEASE)
+}
+
+/// A closed connection shows nothing any more, and its reader is not here.
 pub fn connection_closed(connection: u64) {
-    viewing().remove(&connection);
+    if viewing().remove(&connection).is_some() {
+        eprintln!("[push] connection {connection} closed, showing a chat");
+    }
+    if present().remove(&connection).is_some() {
+        eprintln!("[push] connection {connection} closed, at its computer");
+    }
 }
 
 /// Whether some client's reader is looking at `session` now, not counting
@@ -252,15 +355,24 @@ pub fn notify(session_id: &str, payload: &AgentEventPayload, said: Option<&str>)
     let session_id = session_id.to_string();
     tokio::spawn(async move {
         let kind = alert["kind"].as_str().unwrap_or_default().to_string();
-        let phones: Vec<Phone> = read().await.into_iter().filter(|p| !p.off.contains(&kind)).collect();
-        if phones.is_empty() || at_the_computer() {
+        let wanted = |phones: Vec<Phone>| -> Vec<Phone> { phones.into_iter().filter(|p| !p.off.contains(&kind)).collect() };
+        let phones = wanted(read().await);
+        if phones.is_empty() {
             return;
+        }
+        let short = short_ids(std::slice::from_ref(&session_id));
+        if at_the_computer() {
+            return eprintln!("[push] {kind} in {short} held: someone is at this computer");
+        }
+        // The reader's desktop draws its own banner for this.
+        if someone_present() {
+            return eprintln!("[push] {kind} in {short} held: a client's reader is at their computer");
         }
         let Some(from) = sender(&session_id, &kind).await else { return };
         // A chat on someone's screen is its own alert. A bot's task's alert
         // waits as a card in the bot's chat, so that chat counts too.
         if viewed(&session_id, None) || from.open.as_deref().is_some_and(|chat| viewed(chat, None)) {
-            return;
+            return eprintln!("[push] {kind} in {short} held: a client shows its chat");
         }
         alert["session"] = json!(session_id);
         alert["open"] = json!(from.open);
@@ -268,33 +380,134 @@ pub fn notify(session_id: &str, payload: &AgentEventPayload, said: Option<&str>)
             alert["title"] = json!(from.name);
             alert["bot"] = json!(from.face);
         }
-        for phone in phones {
+        // A phone held under several handles gets this once, not once per handle.
+        let phones = match phones.iter().any(|p| p.device.is_none()) {
+            true => {
+                tidy().await;
+                wanted(read().await)
+            }
+            false => phones,
+        };
+        let round = deliver_round(phones, |phone| {
             let mut body = alert.clone();
             body["handle"] = json!(phone.handle);
             body["server"] = json!(phone.tag);
-            match send(&body).await {
-                Ok(reqwest::StatusCode::GONE) => {
-                    let _ = push_unregister(phone.handle).await;
-                }
-                Ok(status) if !status.is_success() => eprintln!("[push] relay answered {status}"),
-                Err(e) => eprintln!("[push] relay unreachable: {e}"),
-                _ => {}
-            }
+            async move { send(&body).await }
+        })
+        .await;
+        eprintln!("[push] {kind} in {short} delivered {} time(s), {} handle(s) dropped", round.delivered, round.dropped.len());
+        if !round.learned.is_empty() || !round.dropped.is_empty() {
+            let _ = update(|phones| settle(phones, &round.learned, &round.dropped)).await;
         }
     });
 }
 
+/// What one alert's sends taught: each handle's phone, the handles to drop,
+/// and how many sends landed.
+#[derive(Debug, Default, PartialEq)]
+struct Round {
+    learned: Vec<(String, String)>,
+    dropped: Vec<String>,
+    delivered: usize,
+}
+
+/// Sends to each phone once. Newest entry first: a phone registered twice is
+/// reached on the entry it gave last, and the older one is the duplicate. A
+/// phone the relay names only in its answer is caught from the second send on.
+async fn deliver_round<F, Fut>(phones: Vec<Phone>, send: F) -> Round
+where
+    F: Fn(&Phone) -> Fut,
+    Fut: std::future::Future<Output = Result<Answer, reqwest::Error>>,
+{
+    let mut round = Round::default();
+    let mut reached: Vec<String> = Vec::new();
+    for phone in phones.into_iter().rev() {
+        if phone.device.as_ref().is_some_and(|d| reached.contains(d)) {
+            round.dropped.push(phone.handle);
+            continue;
+        }
+        let answer = match send(&phone).await {
+            Ok(answer) => answer,
+            Err(e) => {
+                eprintln!("[push] relay unreachable: {e}");
+                continue;
+            }
+        };
+        if let Some(device) = answer.phone {
+            if reached.contains(&device) {
+                round.dropped.push(phone.handle.clone());
+            } else {
+                reached.push(device.clone());
+            }
+            if phone.device.as_ref() != Some(&device) {
+                round.learned.push((phone.handle.clone(), device));
+            }
+        }
+        match answer.status {
+            reqwest::StatusCode::GONE => round.dropped.push(phone.handle),
+            status if !status.is_success() => {
+                eprintln!("[push] relay answered {status}: {}", answer.error.as_deref().unwrap_or("no reason given"))
+            }
+            _ => round.delivered += 1,
+        }
+    }
+    round
+}
+
+/// What the relay said of one send. `phone` is its id for the phone behind
+/// the handle, absent from a relay older than it.
+struct Answer {
+    status: reqwest::StatusCode,
+    phone: Option<String>,
+    error: Option<String>,
+}
+
+/// A relay's phone id, where it reads as one.
+fn device_id(said: &Value) -> Option<String> {
+    said["phone"].as_str().filter(|p| !p.is_empty() && p.len() <= 64).map(str::to_string)
+}
+
 /// Hands one alert to the relay, which lives on the site `org_link` names.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-async fn send(body: &Value) -> Result<reqwest::StatusCode, reqwest::Error> {
+async fn send(body: &Value) -> Result<Answer, reqwest::Error> {
     let url = format!("{}/api/push/send", crate::org_link::site());
-    Ok(crate::http().post(url).json(body).timeout(std::time::Duration::from_secs(15)).send().await?.status())
+    let res = crate::http().post(url).json(body).timeout(std::time::Duration::from_secs(15)).send().await?;
+    let status = res.status();
+    let said: Value = res.json().await.unwrap_or_default();
+    Ok(Answer { status, phone: device_id(&said), error: said["error"].as_str().map(str::to_string) })
+}
+
+/// The relay's id for the phone behind `handle`, sending nothing: `Err` for a
+/// handle it says is gone, `None` where it could not say, a relay older than
+/// the question included.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn identify(handle: &str) -> Option<Result<String, ()>> {
+    let url = format!("{}/api/push/phone", crate::org_link::site());
+    let res = crate::http()
+        .post(url)
+        .json(&json!({ "handle": handle }))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if res.status() == reqwest::StatusCode::GONE {
+        return Some(Err(()));
+    }
+    if !res.status().is_success() {
+        return None;
+    }
+    device_id(&res.json().await.ok()?).map(Ok)
 }
 
 /// A build with neither the app nor the server knows no site, so it sends nothing.
 #[cfg(not(any(feature = "serve", feature = "desktop")))]
-async fn send(_: &Value) -> Result<reqwest::StatusCode, reqwest::Error> {
-    Ok(reqwest::StatusCode::OK)
+async fn send(_: &Value) -> Result<Answer, reqwest::Error> {
+    Ok(Answer { status: reqwest::StatusCode::OK, phone: None, error: None })
+}
+
+#[cfg(not(any(feature = "serve", feature = "desktop")))]
+async fn identify(_: &str) -> Option<Result<String, ()>> {
+    None
 }
 
 #[cfg(test)]
@@ -390,6 +603,103 @@ mod tests {
         set_viewing(906, (0..40).map(|i| format!("cap{i}")).collect());
         assert!(viewed("cap15", None) && !viewed("cap16", None));
         connection_closed(906);
+    }
+
+    #[test]
+    fn a_reader_at_their_computer_holds_every_alert_while_fresh() {
+        assert!(!someone_present());
+        set_present(911, true);
+        assert!(someone_present());
+        set_present(911, false);
+        assert!(!someone_present(), "let go at once");
+        set_present(912, true);
+        present().values_mut().for_each(|at| *at = at.checked_sub(VIEWING_LEASE).unwrap());
+        assert!(!someone_present(), "a lease not renewed runs out");
+        set_present(912, true);
+        connection_closed(912);
+        assert!(!someone_present(), "a closed connection is not there");
+    }
+
+    fn phone(handle: &str, tag: &str, device: Option<&str>) -> Phone {
+        Phone { handle: handle.into(), tag: tag.into(), off: vec![], device: device.map(Into::into) }
+    }
+
+    fn handles(phones: &[Phone]) -> Vec<&str> {
+        phones.iter().map(|p| p.handle.as_str()).collect()
+    }
+
+    #[test]
+    fn registering_again_replaces_by_tag_or_handle() {
+        let mut phones = vec![phone("dph_a", "t1", Some("d1")), phone("dph_b", "t2", None)];
+        register(&mut phones, "dph_a".into(), "t3".into(), vec![]);
+        assert_eq!(phones.iter().map(|p| (&p.handle[..], &p.tag[..])).collect::<Vec<_>>(), [("dph_b", "t2"), ("dph_a", "t3")]);
+        assert_eq!(phones[1].device.as_deref(), Some("d1"), "the same handle is the same phone");
+        register(&mut phones, "dph_c".into(), "t2".into(), vec![]);
+        assert_eq!(phones.len(), 2, "a tag held takes the new handle");
+        register(&mut phones, "dph_c".into(), "t2".into(), vec![]);
+        assert_eq!(phones.len(), 2, "the same registration again adds nothing");
+    }
+
+    #[test]
+    fn one_entry_is_kept_per_phone_the_newest() {
+        let mut phones = vec![
+            phone("dph_old", "t1", Some("d1")),
+            phone("dph_other", "t2", Some("d2")),
+            phone("dph_unnamed", "t4", None),
+            phone("dph_new", "t3", Some("d1")),
+        ];
+        keep_newest(&mut phones);
+        assert_eq!(handles(&phones), ["dph_other", "dph_unnamed", "dph_new"]);
+    }
+
+    #[test]
+    fn settling_names_phones_and_drops_handles() {
+        let mut phones = vec![phone("dph_old", "t1", None), phone("dph_gone", "t2", None), phone("dph_new", "t3", None)];
+        let learned = [("dph_new".to_string(), "d1".to_string()), ("dph_old".to_string(), "d1".to_string())];
+        settle(&mut phones, &learned, &["dph_old".into(), "dph_gone".into()]);
+        assert_eq!(handles(&phones), ["dph_new"]);
+        assert_eq!(phones[0].device.as_deref(), Some("d1"));
+    }
+
+    fn answer(status: u16, phone: Option<&str>) -> Result<Answer, reqwest::Error> {
+        Ok(Answer { status: reqwest::StatusCode::from_u16(status).unwrap(), phone: phone.map(Into::into), error: None })
+    }
+
+    #[tokio::test]
+    async fn a_phone_under_seven_handles_gets_one_alert() {
+        let mut phones: Vec<Phone> = (0..7).map(|i| phone(&format!("dph_{i}"), &format!("t{i}"), Some("d1"))).collect();
+        phones.push(phone("dph_other", "t9", Some("d2")));
+        let sent = std::sync::Mutex::new(Vec::new());
+        let round = deliver_round(phones, |p| {
+            sent.lock().unwrap().push(p.handle.clone());
+            let device = if p.handle == "dph_other" { "d2" } else { "d1" };
+            std::future::ready(answer(200, Some(device)))
+        })
+        .await;
+        assert_eq!(*sent.lock().unwrap(), ["dph_other", "dph_6"], "each phone on the entry it gave last");
+        assert_eq!(round.delivered, 2);
+        assert_eq!(round.dropped, ["dph_5", "dph_4", "dph_3", "dph_2", "dph_1", "dph_0"]);
+        assert!(round.learned.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_handle_the_relay_names_only_on_sending_is_caught_after() {
+        // Why `notify` tidies before a round: an unnamed duplicate is only
+        // known once it has been sent to.
+        let phones = vec![phone("dph_unnamed", "t1", None), phone("dph_new", "t2", Some("d1"))];
+        let round = deliver_round(phones, |_| std::future::ready(answer(200, Some("d1")))).await;
+        assert_eq!(round.dropped, ["dph_unnamed"]);
+        assert_eq!(round.learned, [("dph_unnamed".to_string(), "d1".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_gone_handle_is_dropped_and_an_older_relay_names_nothing() {
+        let phones = vec![phone("dph_a", "t1", None), phone("dph_b", "t2", None)];
+        let round = deliver_round(phones, |p| {
+            std::future::ready(if p.handle == "dph_b" { answer(410, None) } else { answer(200, None) })
+        })
+        .await;
+        assert_eq!(round, Round { learned: vec![], dropped: vec!["dph_b".into()], delivered: 1 });
     }
 
     #[test]
