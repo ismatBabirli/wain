@@ -937,20 +937,21 @@ fn since_text(tasks: &[(String, String, Vec<String>)]) -> String {
     format!("[Since your last turn, outside this chat:\n{}]\n\n", lines.join("\n"))
 }
 
-/// The other sessions of the bot chat `item` belongs to, unsettled. A switch
-/// leaves the earlier ones open, so settling the chat has to settle them all,
-/// or the previous agent's session becomes the bot's chat again.
-pub async fn rest_of_chat(item: &SessionIndexItem) -> Vec<String> {
-    if bot_at(&item.cwd).await.is_none() {
-        return Vec::new();
-    }
-    chat_sessions(&item.cwd)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| i.session_id != item.session_id)
-        .map(|i| i.session_id)
-        .collect()
+/// Whether `item` is one session of the chat of the bot whose folder is `path`.
+/// A routine run shares the folder and is never the conversation.
+fn in_chat(item: &SessionIndexItem, path: &str) -> bool {
+    same_dir(&item.cwd, path) && item.routine_run.is_none()
+}
+
+/// The bot whose chat `item` is a session of, settled or not. Nothing settles
+/// a bot's chat while the bot exists (`store::set_session_flags`): its tasks
+/// and their reports hang under it.
+pub async fn chat_bot(item: &SessionIndexItem) -> Option<Bot> {
+    chat_bot_in(&read_list().await.ok()?, item).cloned()
+}
+
+fn chat_bot_in<'a>(bots: &'a [Bot], item: &SessionIndexItem) -> Option<&'a Bot> {
+    bots.iter().find(|b| in_chat(item, &b.path))
 }
 
 /// A bot's chat, oldest first: every unsettled session run in its folder. An
@@ -959,8 +960,7 @@ pub(crate) async fn chat_sessions(path: &str) -> Result<Vec<SessionIndexItem>> {
     let mut items: Vec<SessionIndexItem> = crate::store::list_session_index_items(false)
         .await?
         .into_iter()
-        // A routine run shares the folder and is never the conversation.
-        .filter(|i| same_dir(&i.cwd, path) && i.routine_run.is_none())
+        .filter(|i| in_chat(i, path))
         .collect();
     items.sort_by_key(|i| chrono::DateTime::parse_from_rfc3339(&i.created).ok());
     Ok(items)
@@ -1494,7 +1494,7 @@ pub async fn last_session_of(bot: &Bot) -> Option<SessionIndexItem> {
     let index = crate::store::read_index().await.ok()?;
     index
         .into_iter()
-        .filter(|i| same_dir(&i.cwd, &bot.path) && i.routine_run.is_none())
+        .filter(|i| in_chat(i, &bot.path))
         .max_by_key(|i| chrono::DateTime::parse_from_rfc3339(&i.created).ok())
 }
 
@@ -1680,8 +1680,8 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
     let Some(at) = bots.iter().position(|b| b.id == id) else {
         return Ok(());
     };
-    // Every chat still open in its folder is settled first, here rather than
-    // by the caller: the frontend holds one side of the index and, with the
+    // Every session still open in its folder is settled, here rather than by
+    // the caller: the frontend holds one side of the index and, with the
     // settled list up, cannot see the open chat. Settling stops it and its
     // hidden children; once the folder is gone nothing marks it a bot's.
     let open: Vec<String> = crate::store::read_index()
@@ -1690,11 +1690,17 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
         .filter(|s| !s.archived && Path::new(&s.cwd) == Path::new(&bots[at].path))
         .map(|s| s.session_id)
         .collect();
-    for session_id in open {
-        crate::set_session_flags(&session_id, Some(true), None, None, None, sink.clone()).await?;
-    }
+    // Off the list first: a bot's chat is never settled while the bot exists.
     let bot = bots.remove(at);
     save_list(&bots).await?;
+    for session_id in open {
+        if let Err(e) = crate::set_session_flags(&session_id, Some(true), None, None, None, sink.clone()).await {
+            // Back on the list, so the delete can be tried again.
+            bots.insert(at, bot);
+            save_list(&bots).await?;
+            return Err(e);
+        }
+    }
     if let Err(e) = crate::routines::remove_bot(&bot.id).await {
         eprintln!("[routines] {e:#}");
     }
@@ -2068,12 +2074,12 @@ pub(crate) async fn bot_chat_of(item: &SessionIndexItem) -> Option<SessionIndexI
     None
 }
 
-/// Whether `item` is a bot's task, whose sub-tasks outlive it: settling or
-/// deleting it leaves them running, adopted by the nearest live ancestor, where
-/// any other session's hidden children go with it. Only under a bot here: one
-/// on another machine leaves no live session here to adopt them.
+/// Whether `item` is a bot's task or routine run, whose tasks outlive it:
+/// settling or deleting it leaves them running, adopted by the nearest live
+/// ancestor, where any other session's hidden children go with it. Only under
+/// a bot here: one on another machine leaves no live session here to adopt them.
 pub async fn keeps_children(item: &SessionIndexItem) -> bool {
-    bot_at(&item.cwd).await.is_none() && bot_chat_of(item).await.is_some()
+    chat_bot(item).await.is_none() && bot_chat_of(item).await.is_some()
 }
 
 /// `base` with the bot's own block added where `cwd` is a bot's folder, or the
@@ -2602,6 +2608,20 @@ mod tests {
         let ids: Vec<&str> = open_tasks(&bot(), &items).iter().map(|i| i.session_id.as_str()).collect();
         assert_eq!(ids.len(), 2, "{ids:?}");
         assert!(ids.contains(&"by-chat") && ids.contains(&"by-run"));
+    }
+
+    /// Settling a routine run, which shares the chat's folder, settled the
+    /// chat and every task under it (#151). The chat alone is held back.
+    #[test]
+    fn only_the_chat_is_a_bots_chat() {
+        let bots = [bot(), Bot { id: "c".into(), path: "/h/bots/c/".into(), ..bot() }];
+        let chat_of = |item: SessionIndexItem| chat_bot_in(&bots, &item).map(|b| b.id.clone());
+        assert_eq!(chat_of(indexed("chat", "/h/bots/b", None, false)).as_deref(), Some("b"));
+        assert_eq!(chat_of(indexed("switched", "/h/bots/b/", None, false)).as_deref(), Some("b"));
+        assert_eq!(chat_of(indexed("other", "/h/bots/c", None, false)).as_deref(), Some("c"));
+        assert_eq!(chat_of(indexed("run", "/h/bots/b", Some("chat"), true)), None);
+        assert_eq!(chat_of(indexed("task", "/r", Some("chat"), false)), None);
+        assert_eq!(chat_of(indexed("inside", "/h/bots/b/docs", Some("chat"), false)), None);
     }
 
     #[test]
