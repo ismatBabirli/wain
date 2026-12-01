@@ -65,7 +65,7 @@ A routine is a prompt Wain sends a bot on a schedule. Each run is a session of i
 wain bot routine add "PR watch" "Check PR #970. Tell me when it can merge." --every 2h
 wain bot routine add "Standup" "List what merged yesterday across my repos." --at 9am --days weekdays
 wain bot routine add "CI" "Say whether CI on #970 passed." --every 10m \
-  --check "gh pr checks 970 --json state -q '.[].state'"
+  --check "gh pr view 970 --json statusCheckRollup -q '.statusCheckRollup[] | .conclusion // .state'"
 ```
 
 Prints the routine's id, then its schedule and next run.
