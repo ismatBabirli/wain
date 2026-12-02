@@ -164,3 +164,24 @@ export function useChord(id: ShortcutId): Chord | null {
 export function useShortcutOverrides() {
   return useSyncExternalStore(changed.subscribe, store, store);
 }
+
+/// Whether keycaps show as hints in tooltips, menu items and the sidebar.
+/// Only `HintSurface` and `HintBlock` read it, so no keycap checks it itself.
+const HINTS_KEY = "wain.shortcutHints";
+const hintsChanged = channel<void>();
+let hints: boolean | null = null;
+
+// Anything but a stored `false` reads as on, the default.
+export const shortcutHintsShown = () =>
+  (hints ??= readLocalStorage<unknown>(HINTS_KEY, true) !== false);
+
+export function setShortcutHints(on: boolean) {
+  hints = on;
+  writeLocalStorage(HINTS_KEY, on);
+  hintsChanged.emit();
+}
+
+/// The hints switch; re-renders when it flips.
+export function useShortcutHints(): boolean {
+  return useSyncExternalStore(hintsChanged.subscribe, shortcutHintsShown, shortcutHintsShown);
+}

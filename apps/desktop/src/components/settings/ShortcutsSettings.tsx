@@ -1,9 +1,11 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 
+import SettingRow from "@/components/settings/SettingRow";
 import ShortcutKeys, { DigitKeys } from "@/components/ShortcutKeys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   chordFor,
@@ -12,6 +14,8 @@ import {
   resetAllChords,
   resetChord,
   setChord,
+  setShortcutHints,
+  useShortcutHints,
   useShortcutOverrides,
 } from "@/hooks/useShortcuts";
 import {
@@ -203,9 +207,18 @@ export default function ShortcutsSettings({ onOpenIsland }: { onOpenIsland: () =
     digits: DIGIT_CHORDS.filter((c) => c.group === group && matches(c.label, group)),
   })).filter((g) => g.rows.length + g.digits.length > 0);
   const islandShown = HAS_ISLAND && matches("Open Wain Island", "Wain Island");
+  const hintsId = useId();
+  const hints = useShortcutHints();
 
   return (
     <div className="flex flex-col gap-5">
+      <SettingRow
+        id={hintsId}
+        label="Show shortcut hints"
+        description="Keys in the sidebar, tooltips and menus. The shortcuts work either way."
+      >
+        <Switch id={hintsId} checked={hints} onCheckedChange={setShortcutHints} />
+      </SettingRow>
       <Input
         value={query}
         onChange={(e) => setQuery(e.target.value)}
