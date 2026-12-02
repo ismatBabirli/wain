@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds the `wain-cloud` saved snapshot every Wain Cloud machine is created
 # from (#857): a boat sandbox with `wain` and `wain-serve` installed, agents
-# installed but signed in nowhere, and the server enabled as a systemd user
-# service that starts on its own after create and resume.
+# installed but signed in nowhere, the browser and ffmpeg the server fetched
+# for itself (#169), and the server enabled as a systemd user service that
+# starts on its own after create and resume.
 #
 # Run it on a machine where `boat login` is done, with the Wain Cloud org:
 #
@@ -26,7 +27,7 @@
 set -euo pipefail
 
 NAME=wain-cloud
-TOOLS="${WAIN_CLOUD_TOOLS:-git,gh,claude_code,codex,browser,ffmpeg}"
+TOOLS="${WAIN_CLOUD_TOOLS:-git,gh,claude_code,codex}"
 
 die() { printf 'cloud-snapshot: %s\n' "$*" >&2; exit 1; }
 say() { printf '\033[36m●\033[0m  %s\n' "$*"; }
@@ -94,7 +95,7 @@ wain setup --tools "$TOOLS" </dev/null
 
 # setup warns on a tool that failed and starts the server anyway. Run again
 # with nothing named and no terminal, it lists what is still missing, judged
-# by its own test — the browser's is a set of libraries, not a binary.
+# by its own test.
 missing=$(wain setup </dev/null 2>&1 | sed -n 's/.*Not installed: //p' | tr -d ' ')
 failed=
 for tool in ${TOOLS//,/ }; do
@@ -106,6 +107,27 @@ done
   || { echo "the unit has no OOMPolicy=continue; this wain predates #708's fix" >&2; exit 1; }
 for _ in $(seq 30); do [ -s "$HOME/.wain/serve-token" ] && break; sleep 1; done
 [ -s "$HOME/.wain/serve-token" ] || { echo "the server never wrote its token" >&2; exit 1; }
+
+# The server fetches Chromium, the part of the browser pack this image lacks
+# and ffmpeg at start, one after another, and says so in its log. Stopped
+# before that lands, every machine made from the snapshot would download it
+# all again at its own start. ffmpeg comes last, and only where the image has
+# none.
+step "Waiting for the server to fetch its browser and ffmpeg"
+fetched() {
+  log=$(journalctl --user -u wain -o cat --no-pager 2>/dev/null) || return 1
+  if grep -E '\[headless\] Chromium is not ready|waits for its first use' <<<"$log" >&2; then
+    echo "the server did not fetch its browser and ffmpeg; see journalctl --user -u wain" >&2
+    exit 1
+  fi
+  grep -q '\[headless\] Chromium is ready' <<<"$log" || return 1
+  command -v ffmpeg >/dev/null || grep -q '^\[ffmpeg\] .* ready at ' <<<"$log"
+}
+for _ in $(seq 1200); do fetched && break; sleep 1; done
+fetched || {
+  echo "the server's log says no browser and ffmpeg after 20 minutes. One from before #173 and #172 fetches nothing at start: set WAIN_REF, or a WAIN_VERSION that carries them" >&2
+  exit 1
+}
 
 step "Stopping the server and clearing what is this sandbox's own"
 systemctl --user stop wain
