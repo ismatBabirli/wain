@@ -1245,14 +1245,24 @@ fn claim_continue(item: &mut SessionIndexItem, at: &str, now: &str) -> Option<(b
 }
 
 /// Puts a restart cut on a session's entry: a resume at `at`, or with `off`
-/// one waiting on the reader, the row then marked unread so it surfaces.
-pub async fn set_cut(session_id: &str, at: &str, off: bool, cut: Cut) -> Result<Option<SessionIndexItem>> {
+/// one waiting on the reader, the row then marked unread so it surfaces;
+/// `need` is a bot's task's line on its bot's card.
+pub async fn set_cut(
+    session_id: &str,
+    at: &str,
+    off: bool,
+    cut: Cut,
+    need: Option<String>,
+) -> Result<Option<SessionIndexItem>> {
     update_item(session_id, |item| {
         item.continue_at = Some(at.to_string());
         item.continue_off = off;
         item.cut = Some(cut);
         if off {
             item.status = SessionStatus::Completed;
+        }
+        if let Some(text) = need {
+            item.need = Some(TaskNeed { text, at: now_rfc3339() });
         }
         item.clone()
     })
@@ -1663,6 +1673,7 @@ pub async fn unlink_session_issue(session_id: &str, key: &str) -> Result<Vec<Iss
 /// back as a session with no events. Only one of those is a lie the UI shows.
 pub async fn delete_session(session_id: &str) -> Result<bool> {
     crate::secrets::forget(session_id).await;
+    crate::session::forget_queue(session_id);
     let existed = {
         let _guard = INDEX_LOCK.lock().await;
 

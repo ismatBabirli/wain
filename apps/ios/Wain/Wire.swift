@@ -583,6 +583,39 @@ struct SecretAnswer: Decodable, Hashable {
     var draws: Bool { ["saved", "declined", "used"].contains(outcome) }
 }
 
+/// What a server restart did to a session (#165), logged once per cut.
+struct RestartCut: Decodable, Hashable {
+    /// `resumed`, `cut_again`, `stopped`, `too_old` or `crash_loop`.
+    let outcome: String
+    let cause: String
+    let subagents: [String]?
+    /// When the turn was cut, RFC3339.
+    let at: String?
+
+    /// Its one muted line, the desktop's `restartLine`: a command between backticks is
+    /// set in mono, and an outcome this build cannot spell draws nothing. The machine is
+    /// never named, as the chat's header already does.
+    func line(now: Date = .now) -> String? {
+        switch outcome {
+        case "resumed":
+            let n = subagents?.count ?? 0
+            let stopped = n == 0 ? "" : " · \(n) \(n == 1 ? "subagent was" : "subagents were") stopped"
+            return "Resumed after \(cause == "update" ? "an update" : "a restart")\(stopped)"
+        case "cut_again": return "Cut off by a restart again. Not resumed, to avoid a loop."
+        case "stopped":
+            if cause == "quit" { return "Stopped when Wain quit completely." }
+            if cause == "sandbox_stop" { return "Stopped when its sandbox shut down on its timer." }
+            return "Stopped by `wain server stop`."
+        case "too_old":
+            let days = at.flatMap(parseDate).map { Int(now.timeIntervalSince($0) / 86_400) } ?? 0
+            return days >= 1 ? "Not resumed: a restart cut this off \(days) \(days == 1 ? "day" : "days") ago."
+                : "Not resumed: a restart cut this off over a day ago."
+        case "crash_loop": return "Not resumed: the server restarted 3 times in 15 minutes."
+        default: return nil
+        }
+    }
+}
+
 /// A picture on a prompt or a tool result. `path` is the archived copy under
 /// `~/.wain/attachments`, read through the server's `/file`.
 struct ImageRef: Decodable, Hashable {
@@ -652,6 +685,7 @@ enum Payload: Decodable {
     case agentSwitched(to: String)
     case secretRequested(SecretRequest)
     case secretAnswered(SecretAnswer)
+    case restartCut(RestartCut)
     case error(String)
     case other(String)
 
@@ -739,6 +773,8 @@ enum Payload: Decodable {
                 self = .secretRequested(try SecretRequest(from: decoder))
             case "secret_answered":
                 self = .secretAnswered(try SecretAnswer(from: decoder))
+            case "restart_cut":
+                self = .restartCut(try RestartCut(from: decoder))
             default:
                 self = .other(type)
             }

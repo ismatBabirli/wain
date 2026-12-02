@@ -51,12 +51,32 @@ Measured, not assumed:
 (`ldd` names them: nss, nspr, atk, atk-bridge, atspi, Xcomposite, Xdamage,
 Xfixes, Xrandr, gbm, xkbcommon, asound), and with no fontconfig config it
 aborts on the first page (`SkFontMgr_FontConfigInterface: Not implemented`).
-So the list is those libraries plus `fontconfig fonts-liberation
-fonts-dejavu-core`. CJK and emoji draw as boxes without more fonts; not
-installed by default (`fonts-noto-cjk` is ~90MB). Ubuntu 24.04+ renames four of
-them with a `t64` suffix, so the installer takes the first name in each pair
-that apt has a candidate for. Checked on noble (arm64, x86_64) and resolute
-(the VPS).
+A Debian 13 box lacked 13, and a slim or Fedora image more.
+
+**Wain brings them itself, with no root** (#169). `wain setup` once had two
+apt rows for them, run as root or handed over as a `sudo sh -c '…'` line, and
+nothing ran them on an update, so a server stayed broken until someone read the
+error. Gone: nobody runs a setup command or a sudo line for the browser.
+Instead `browser-pack.yml` builds a **browser pack** per arch from Ubuntu 22.04
+packages, Wain's glibc floor, at one snapshot of Ubuntu's archive: every
+library `chrome-headless-shell` needs beyond glibc on a bare Ubuntu 22.04 or
+24.04, Debian 12 or 13 or Fedora 41 (36 on x86_64, NSS's modules beside them),
+and a font zip (Liberation 2, DejaVu, Noto Sans CJK and Noto Color Emoji) with
+a `fonts.conf` template. It is reproducible, checked in those five bare images
+on both arches, published to downloads.wainhq.com with its sources, and pinned
+in `headless/browser-pack.json`. A Chromium bump that needs a new library
+fails that check.
+
+The server takes only the gaps ([pack.rs](src-tauri/src/headless/pack.rs)):
+`ldd` with nothing added, each soname it cannot find linked from the pack into
+`<home>/chromium/libs/active/`, and `ldd` again until nothing is missing. The
+whole pack first on the path was rejected: jammy's glib beside a newer system's
+GIO modules fails ("undefined symbol: g_module_open_full"). The folder is
+rebuilt every start, so a library apt installs later wins, and a box with every
+library downloads no pack. Fonts come only where `/etc/fonts/fonts.conf` is
+missing. `LD_LIBRARY_PATH` and `FONTCONFIG_FILE` go on Chromium's own
+`Command`, never the server's environment, or every agent's shell and `git`
+would load the pack too.
 
 **The sandbox does not start on a typical VPS.** Measured on the real one: as
 root Chromium refuses to run without `--no-sandbox`; as a non-root user Ubuntu
@@ -147,9 +167,10 @@ the Mac pane's and goes nowhere.
   shutdown closes every browser the same way.
 - **Zoom** is CSS `zoom` on the document. ponytail: resets on navigation, unlike
   the Mac's per-host level; CDP exposes no browser zoom.
-- **Before launching**, `ldd` on the binary and a look for
-  `/etc/fonts/fonts.conf`. Missing either answers one sentence naming the
-  libraries and `wain setup`, rather than a crash in Chromium's words.
+- **Before launching**, the gap-fill above. A soname still missing after it
+  is a bug in Wain, not the machine's: the agent reads one sentence naming the
+  library and saying so, the server's log names the pack and Chromium version,
+  and nothing tells anyone to install anything.
 
 ## The download
 
@@ -157,20 +178,24 @@ the Mac pane's and goes nowhere.
 `.part` through `download::download_verified` (size and sha256), unpacked by
 the `zip` crate — already in the lockfile under the updater, and needed since a
 fresh Ubuntu has no `unzip` — into `<version>.part/`, renamed into place, older
-versions swept. Started by the first `wain browser` call that needs Chromium;
-that call answers "Chromium is still downloading (n%)", as later ones do until
-it lands. Backoff and retry as on the Mac. No UI: the status lives in the
-server's memory and reaches only the agent.
+versions swept. The pack's two zips come the same way, one at a time after
+Chromium and only where wanted: the libraries where the first `ldd` finds a
+gap, the fonts where there is no system fontconfig.
 
-`wain setup` gains two pick-list rows on Linux, apt only, installed the way
-`git` is (root runs it, passwordless sudo runs it, anyone else is handed the
-command): **Browser for agents** (the libraries above) and **ffmpeg**. The
-libraries row reads as installed where `ldconfig -p` names every one and
-`/etc/fonts/fonts.conf` exists, and resolves each package with `apt-cache show`,
-`t64` name first: on noble and later the old name is virtual, which `apt-get
-install` refuses.
-Chromium itself is not fetched by setup — the CLI links nothing, and the server
-fetches it on first use.
+**A Linux `wain-serve` fetches at start** (`headless::prefetch`, then
+ffmpeg's, from `start_core`), so a first install and every update both set the
+browser up with nobody asking: an update is a restart onto the new binary. A
+home with under 2 GiB free (`PREFETCH_MIN_FREE`) waits for first use instead,
+and so does every other server: a Mac's, and the Linux app's own, which has
+the app's CEF. A call that comes first answers "Chromium is still downloading
+(n%)", one sentence across all three zips, as later ones do until it lands.
+Failure answers the reason and "Trying again; ask in a minute", with backoff
+and retry as on the Mac. No UI: the status lives in the server's memory and
+reaches only the agent.
+
+`wain server install` offers neither the browser nor ffmpeg. `--tools
+browser,ffmpeg` is still taken on Linux, so an old script works, and prints
+that the server sets them up itself.
 
 ## Screenshots and recordings
 
@@ -178,8 +203,12 @@ fetches it on first use.
   `/file` serves it beside attachments and recordings.
 - Recording: the same frame clock and the same Photo-JPEG `.mov` muxer, then
   `ffmpeg -c:v libx264 -pix_fmt yuv420p -movflags +faststart` where the Mac
-  runs `avconvert`. A server with no `ffmpeg` refuses `record start` in one
-  sentence naming `wain setup`. A Mac `wain-serve` keeps `avconvert`.
+  runs `avconvert`. A system `ffmpeg` wins; a Linux server with none downloads
+  Wain's own ([ffmpeg.rs](src-tauri/src/ffmpeg.rs)): BtbN's static GPL build,
+  `libx264` in it, repacked with only `ffmpeg` by `ffmpeg.yml`, its complete
+  source beside it on downloads.wainhq.com, pinned in `ffmpeg.json`, into
+  `<home>/ffmpeg/<version>/`. Until it lands, `record start` answers that it
+  is still downloading, with progress. A Mac `wain-serve` keeps `avconvert`.
 
 ## The live view (#168)
 
@@ -422,7 +451,8 @@ the downloading sentence, every verb, popup and dialog, `set device`, full-page
 screenshot, recording to a 750×1334 H.264 MP4 where ffmpeg is installed and
 the refusal where it is not. A killed Chromium comes back on the next verb with
 its tabs. A bare Ubuntu answers the missing-libraries sentence, and `wain setup
---install browser,ffmpeg` cures it. `ssh::forward` against the VPS fetched a
+--install browser,ffmpeg` cured it then; since #169 the server fills both
+gaps itself and those rows are gone. `ssh::forward` against the VPS fetched a
 page through the forwarded port (`forwards_a_real_dev_server`, ignored by
 default); `finds_its_own_listener` runs the real `/proc` read on Linux. The
 Browser tab's click on a remote row was type-checked, not clicked by hand.

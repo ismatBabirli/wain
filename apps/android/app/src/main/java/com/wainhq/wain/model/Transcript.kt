@@ -3,6 +3,7 @@ package com.wainhq.wain.model
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.wire.Payload
+import com.wainhq.wain.wire.RestartCut
 import com.wainhq.wain.wire.SecretAnswer
 import com.wainhq.wain.wire.ToolResult
 import com.wainhq.wain.wire.isCut
@@ -66,8 +67,11 @@ sealed interface Item {
     /**
      * Where a secret went: a closed card, or a task's ask its bot's chat on another machine draws
      * (`askedName`). Never folded behind tool calls, so it is drawn beside a stretch, not inside it.
+     * A server restart's line rides here too (`restart`, #165), for the same place.
      */
-    data class Secret(override val id: String, val answer: SecretAnswer?, val askedName: String? = null) : Item
+    data class Secret(
+        override val id: String, val answer: SecretAnswer?, val askedName: String? = null, val restart: RestartCut? = null,
+    ) : Item
 
     /** Moves whenever the row grows: a group keeps its first call's id but gains calls. */
     val newestId: String get() = if (this is Group) calls.lastOrNull()?.id ?: id else id
@@ -272,6 +276,11 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
             is Payload.SecretRequested -> if (p.request.bot) {
                 ensureTurn(e)
                 secret(Item.Secret(e.id, null, p.request.name))
+            }
+            // Under the cut turn, never folded; or leading the resumed one, whose prompt draws nothing.
+            is Payload.RestartCutLine -> if (p.cut.line() != null) {
+                ensureTurn(e)
+                secret(Item.Secret(e.id, null, restart = p.cut))
             }
             is Payload.AssistantText -> if (p.text.isNotBlank()) {
                 ensureTurn(e)

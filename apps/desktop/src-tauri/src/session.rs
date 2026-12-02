@@ -79,12 +79,13 @@ pub struct SessionServingEvent {
 /// A prompt typed while a turn was running, held here until the turn reaches a
 /// point where handing it to the CLI costs nothing.
 ///
-/// It is *not* persisted while it waits, and that is what makes cancelling it
+/// It is *not* logged while it waits, and that is what makes cancelling it
 /// clean: the log is append-only, so a queued message written on arrival could
 /// only be retracted with a tombstone event. Held here instead, a cancel leaves
-/// no trace at all. Nothing is lost by waiting — the flush persists it, and the
-/// only window where it exists solely in memory is one the user is still
-/// allowed to take it back from.
+/// no trace at all; the flush logs it. It is kept beside the log, in
+/// `queued/<session-id>.json`, rewritten whole as the queue moves
+/// ([`save_queue`]), so a restart that cuts the turn it waits behind still
+/// sends it after the resume (#165).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "events.ts")]
 #[serde(rename_all = "camelCase")]
@@ -215,7 +216,10 @@ pub struct QueueChangedEvent {
 /// left out: it is for the agent, and every client drew it as the reader's own
 /// bubble until its flush. So is Wain's own prompt ([`QueuedMessage::hidden`]).
 pub async fn publish_queue(session_id: &str, queued: &QueuedMessages, app: &Sink) {
-    let held = queued.lock().await;
+    emit_queue(session_id, &queued.lock().await, app);
+}
+
+fn emit_queue(session_id: &str, held: &[QueuedMessage], app: &Sink) {
     let event = QueueChangedEvent {
         session_id: session_id.to_string(),
         queued: held.iter().filter(|m| m.typed()).cloned().collect(),
@@ -223,6 +227,129 @@ pub async fn publish_queue(session_id: &str, queued: &QueuedMessages, app: &Sink
     if let Err(e) = app.emit("queue_changed", &event) {
         eprintln!("[queue emit err] {e}");
     }
+}
+
+/// `queued/` under the home, where each session's queue is written as it
+/// moves, one file per session, so a restart still sends it (#165). Set by
+/// [`restore_queues`] at server start; unset, as in tests, nothing is written.
+static QUEUE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The queues the last server left, each waiting on its session's next child,
+/// which takes it whole ([`take_restored`]).
+static RESTORED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<QueuedMessage>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One held prompt as kept on disk: the message, and the far ask id its own
+/// serde leaves out, without which a remote `--ask`'s answer has nowhere to go.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Kept {
+    #[serde(flatten)]
+    message: QueuedMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ask_id: Option<String>,
+}
+
+/// Writes `held` as `session_id`'s queue, or removes the file once it is empty.
+/// Called under the queue's lock at every change, so the file lands in the
+/// order the changes did. A flush calls it as it takes the batch, before
+/// anything is sent, so a crash mid-send can lose a prompt but never send one
+/// twice. A far task's report is left out: it is acked only once logged, so its
+/// server hands it again after a restart (`remote_reports::HANDED`).
+fn save_queue(session_id: &str, held: &[QueuedMessage]) {
+    let Some(dir) = QUEUE_DIR.get() else { return };
+    let path = dir.join(format!("{session_id}.json"));
+    let kept: Vec<Kept> = held
+        .iter()
+        .filter(|m| m.from.as_ref().is_none_or(|f| f.report.is_none()))
+        .map(|m| Kept { message: m.clone(), ask_id: m.from.as_ref().and_then(|f| f.ask_id.clone()) })
+        .collect();
+    let written = match kept.is_empty() {
+        true => std::fs::remove_file(&path).or_else(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        }),
+        false => serde_json::to_vec(&kept)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| crate::store::write_private_atomic(&path, &bytes)),
+    };
+    if let Err(e) = written {
+        eprintln!("[queue keep err] {session_id}: {e}");
+    }
+}
+
+/// At server start, before any send: reads back the queues the last server
+/// left, drops those of sessions gone or settled, and shows the rest as
+/// queued again, as each stood. Answers the far ask ids they hold, whose
+/// questions must outlive the start.
+pub fn restore_queues(home: &std::path::Path, live: &std::collections::HashSet<String>, app: &Sink) -> Vec<String> {
+    let dir = home.join("queued");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[queue keep err] {e}");
+        return Vec::new();
+    }
+    let mut asks = Vec::new();
+    let mut restored = RESTORED.lock().unwrap();
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        let kept: Option<Vec<Kept>> = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let Some(kept) = kept.filter(|_| live.contains(&id)) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let held: Vec<QueuedMessage> = kept
+            .into_iter()
+            .map(|Kept { mut message, ask_id }| {
+                if let Some(from) = message.from.as_mut() {
+                    asks.extend(ask_id.clone());
+                    from.ask_id = ask_id;
+                }
+                // The mark lives in memory: without it the flush would log
+                // Wain's own prompt as one the reader typed.
+                if message.hidden {
+                    crate::bots::mark_wain_prompt(&id, &message.text);
+                }
+                message
+            })
+            .collect();
+        emit_queue(&id, &held, app);
+        restored.insert(id, held);
+    }
+    let _ = QUEUE_DIR.set(dir);
+    asks
+}
+
+/// The queue the last server left for `session_id`, taken by its first child.
+fn take_restored(session_id: &str) -> Vec<QueuedMessage> {
+    RESTORED.lock().unwrap().remove(session_id).unwrap_or_default()
+}
+
+/// Puts back a restored queue whose child never got going, for the next send.
+fn put_back(session_id: &str, held: Vec<QueuedMessage>) {
+    if !held.is_empty() {
+        RESTORED.lock().unwrap().insert(session_id.to_string(), held);
+    }
+}
+
+/// Forgets a deleted session's queue, file and all.
+pub fn forget_queue(session_id: &str) {
+    RESTORED.lock().unwrap().remove(session_id);
+    save_queue(session_id, &[]);
+}
+
+/// [`Session::cancel_queued`] for a queue a restart left and no child holds yet.
+fn cancel_restored(session_id: &str, app: &Sink) -> Option<QueuedMessage> {
+    let mut restored = RESTORED.lock().unwrap();
+    let held = restored.get_mut(session_id)?;
+    let newest = held.iter().rposition(QueuedMessage::typed)?;
+    let cancelled = held.remove(newest);
+    save_queue(session_id, held);
+    emit_queue(session_id, held, app);
+    if held.is_empty() {
+        restored.remove(session_id);
+    }
+    Some(cancelled)
 }
 
 /// What a send did. The two fields are mutually exclusive in practice — a
@@ -1199,7 +1326,8 @@ impl SessionManager {
     }
 
     /// Each session an exit now would cut off, with its subagents: a turn
-    /// running, or a subagent still out after its turn ended. A slot or tracker
+    /// running, a subagent still out after its turn ended, or prompts still
+    /// queued. A slot or tracker
     /// held right now is a send or a stop mid-way, passed over: a turn it
     /// opened is `in_progress` on the index, which the next start reads too.
     pub async fn cut_by_exit(&self) -> Vec<(String, Vec<String>)> {
@@ -1210,7 +1338,10 @@ impl SessionManager {
             let Ok(guard) = slot.try_lock() else { continue };
             let Some(session) = guard.as_ref() else { continue };
             let Ok(tracker) = session.status.try_lock() else { continue };
-            if tracker.turn_in_flight() || !tracker.subagents().is_empty() {
+            // A turn that ended as the exit began leaves its queue unflushed,
+            // and only a resume sends it.
+            let held = session.queued.try_lock().is_ok_and(|q| !q.is_empty());
+            if tracker.turn_in_flight() || !tracker.subagents().is_empty() || held {
                 cut.push((id, tracker.subagents().to_vec()));
             }
         }
@@ -1785,6 +1916,9 @@ impl SessionManager {
             }
         }
 
+        // This send is a restart's resume, which goes ahead of the queue the
+        // restart left: that queue waited behind the turn the resume carries on.
+        let mut resuming = false;
         if let Some(at) = claim_continue {
             let Some((item, send, cut)) = crate::store::take_continue_at(session_id, at).await? else {
                 return Ok(SendOutcome::default());
@@ -1797,6 +1931,7 @@ impl SessionManager {
             // names a resume a send of the reader's beat. The prompt is
             // Wain's own, which no client draws.
             if let Some(cut) = cut {
+                resuming = true;
                 crate::bots::mark_wain_prompt(session_id, prompt);
                 let seq = match slot_guard.as_ref() {
                     Some(s) => s.seq.fetch_add(1, Relaxed),
@@ -2197,10 +2332,30 @@ impl SessionManager {
             clear_fork_from(session_id).await?;
         }
 
-        if let Err(error) = session
-            .send_msg(prompt, attachment_paths, issues, baseline, from, origin, app)
-            .await
-        {
+        // The queue the last server left, as it stood (#165). A resume goes
+        // ahead of it and it flushes at the turn's next boundary, as it would
+        // have behind the cut turn; any other send waits behind it, so a
+        // prompt typed after the restart never overtakes one typed before.
+        let restored = take_restored(session_id);
+        let behind = !restored.is_empty() && !resuming;
+        *session.queued.lock().await = restored;
+        let sent = if behind {
+            session.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
+            // The reservation `ingest` makes for a one-prompt-per-turn flush.
+            if session.stdin.one_prompt_per_turn() {
+                if let Some(next) = session.status.lock().await.on_send() {
+                    publish_status(session_id, next, app).await;
+                }
+            }
+            // A fresh turn on a new child, so its first prompt takes the send's baseline.
+            let (queued, seq, stdin, status) = (&session.queued, &session.seq, &session.stdin, &session.status);
+            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, app).await;
+            Ok(())
+        } else {
+            session.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app).await
+        };
+        if let Err(error) = sent {
+            put_back(session_id, std::mem::take(&mut *session.queued.lock().await));
             // Same reason as the creation path above: the insert is below, so
             // this is the last reference to a child that is still running.
             let _ = session.kill().await;
@@ -2474,13 +2629,17 @@ impl SessionManager {
     /// Takes back the newest prompt still waiting on a boundary, returning it
     /// so the composer can put the text back where the user left it.
     ///
-    /// A session with no live child answers `None` rather than erroring: the
-    /// queue died with the process, which is the same "nothing to take back"
-    /// the frontend already handles.
+    /// A session with no live child takes it back from the queue a restart
+    /// left, under the slot's lock, which a send taking that queue holds too.
+    /// With none it answers `None`, the "nothing to take back" the frontend
+    /// already handles.
     pub async fn cancel_queued(&self, session_id: &str, app: &Sink) -> Option<QueuedMessage> {
-        let slot = self.existing(session_id).await?;
+        let slot = self.slot(session_id).await;
         let guard = slot.lock().await;
-        guard.as_ref()?.cancel_queued(app).await
+        match guard.as_ref() {
+            Some(session) => session.cancel_queued(app).await,
+            None => cancel_restored(session_id, app),
+        }
     }
 
     /// Answers a permission request. Errors when the session has no live child:
@@ -3273,8 +3432,10 @@ impl Session {
             hidden: crate::bots::is_wain_prompt(&self.id, prompt),
             origin,
         };
-        self.queued.lock().await.push(message.clone());
-        publish_queue(&self.id, &self.queued, app).await;
+        let mut held = self.queued.lock().await;
+        held.push(message.clone());
+        save_queue(&self.id, &held);
+        emit_queue(&self.id, &held, app);
         message
     }
 
@@ -3320,15 +3481,12 @@ impl Session {
     /// learns so from the `user_message` that follows. A relayed message is
     /// skipped: the reader never saw it, so Esc must not drop a task's report.
     pub async fn cancel_queued(&self, app: &Sink) -> Option<QueuedMessage> {
-        let cancelled = {
-            let mut held = self.queued.lock().await;
-            let newest = held.iter().rposition(QueuedMessage::typed);
-            newest.map(|i| held.remove(i))
-        };
-        if cancelled.is_some() {
-            publish_queue(&self.id, &self.queued, app).await;
-        }
-        cancelled
+        let mut held = self.queued.lock().await;
+        let newest = held.iter().rposition(QueuedMessage::typed)?;
+        let cancelled = held.remove(newest);
+        save_queue(&self.id, &held);
+        emit_queue(&self.id, &held, app);
+        Some(cancelled)
     }
 
     /// Sends a prompt *into* the turn already running, for a harness that takes
@@ -3418,6 +3576,7 @@ impl Session {
             &self.seq,
             &self.stdin,
             &self.status,
+            None,
             app,
         )
         .await;
@@ -4840,7 +4999,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
 
         tokio::spawn(async move {
             flush_queued(
-                &session_id, harness, &queued, &seq, &transport, &status, &app,
+                &session_id, harness, &queued, &seq, &transport, &status, None, &app,
             )
             .await;
         });
@@ -4854,6 +5013,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         ctx.flush_seq,
         ctx.flush_transport,
         ctx.status,
+        None,
         app,
     )
     .await;
@@ -5062,6 +5222,10 @@ async fn apply_deferred(
 ///
 /// Failures are logged, not propagated — the stdout loop must survive anything,
 /// and a prompt that cannot be written is one the user can retype.
+///
+/// `baseline` goes on the first prompt, and only a batch that opens a fresh
+/// turn has one: a send behind a restored queue (#165). At a boundary it is
+/// `None`, for [`deliver_batch`]'s reason.
 pub async fn flush_queued(
     session_id: &str,
     harness: Harness,
@@ -5069,27 +5233,38 @@ pub async fn flush_queued(
     seq: &Arc<AtomicU64>,
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
+    baseline: Option<String>,
     app: &Sink,
 ) {
+    // A server on its way out hands nothing to a child it is about to stop:
+    // the queue stays on disk and goes after the restart's resume (#165).
+    if exiting() {
+        return;
+    }
+
     // fx drains one prompt per turn and reserves the next in `ingest`, so its
     // release is a two-lock affair the batch model has no answer to. Its own
     // path.
     if transport.one_prompt_per_turn() {
-        flush_one_per_turn(session_id, harness, queued, seq, transport, status, app).await;
+        flush_one_per_turn(session_id, harness, queued, seq, transport, status, baseline, app).await;
         return;
     }
 
     // Every other transport takes the whole batch at a boundary. Drained under
     // one lock so a cancel arriving mid-flush either takes a message back before
     // any of this or finds nothing — never races a half-written batch.
-    let batch: Vec<QueuedMessage> = std::mem::take(&mut *queued.lock().await);
-    if batch.is_empty() {
-        return;
-    }
+    let batch: Vec<QueuedMessage> = {
+        let mut held = queued.lock().await;
+        if held.is_empty() {
+            return;
+        }
+        save_queue(session_id, &[]);
+        std::mem::take(&mut *held)
+    };
 
     let mut delivered = 0;
     deliver_batch(
-        batch, session_id, harness, seq, transport, app, &mut delivered,
+        batch, session_id, harness, seq, transport, baseline, app, &mut delivered,
     )
     .await;
     // After delivery, so the pending row goes as its bubble lands.
@@ -5144,6 +5319,7 @@ async fn flush_one_per_turn(
     seq: &Arc<AtomicU64>,
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
+    mut baseline: Option<String>,
     app: &Sink,
 ) {
     loop {
@@ -5165,6 +5341,7 @@ async fn flush_one_per_turn(
                 }
                 return;
             }
+            save_queue(session_id, &[]);
             // Under the queue lock with the batch: a send defers before it
             // enqueues, so every prompt drained here has its settings here too.
             let deferred = match transport {
@@ -5192,8 +5369,8 @@ async fn flush_one_per_turn(
                 &message.text,
                 &message.attachment_paths,
                 &message.issues,
-                // No baseline, for `deliver_batch`'s reason.
-                None,
+                // None past the first, for `deliver_batch`'s reason.
+                baseline.take(),
                 true,
                 crate::harness::pi::Delivery::WhenIdle,
                 false,
@@ -5255,13 +5432,15 @@ async fn deliver_batch(
     harness: Harness,
     seq: &Arc<AtomicU64>,
     transport: &Transport,
+    mut baseline: Option<String>,
     app: &Sink,
     delivered: &mut usize,
 ) {
     for message in batch {
-        // No baseline, and this is the load-bearing half of the queued case:
-        // the changes panel pairs the newest baseline with the newest head
-        // after it, so a snapshot taken here would cut the running turn's
+        // Only a fresh turn's first prompt takes a baseline. A boundary's
+        // batch takes none, and this is the load-bearing half of the queued
+        // case: the changes panel pairs the newest baseline with the newest
+        // head after it, so a snapshot taken here would cut the running turn's
         // range in two and credit it with only the work that came after this
         // prompt. `None` makes `changeRange` walk past it to the real prompt.
         match deliver_prompt(
@@ -5270,7 +5449,7 @@ async fn deliver_batch(
             &message.text,
             &message.attachment_paths,
             &message.issues,
-            None,
+            baseline.take(),
             true,
             // A flush runs at a boundary, so there is no turn to steer into.
             crate::harness::pi::Delivery::WhenIdle,
@@ -5371,7 +5550,17 @@ pub async fn strand_queue_on_exit(
     seq: &Arc<AtomicU64>,
     app: &Sink,
 ) {
-    let stranded: Vec<QueuedMessage> = std::mem::take(&mut *queued.lock().await);
+    // Stopped by a server on its way out: kept, for the restart to send (#165).
+    if exiting() {
+        return;
+    }
+    let stranded: Vec<QueuedMessage> = {
+        let mut held = queued.lock().await;
+        if !held.is_empty() {
+            save_queue(session_id, &[]);
+        }
+        std::mem::take(&mut *held)
+    };
     for message in stranded {
         // The same preparation delivery does, so the bubble carries exactly what
         // would have been sent: images resolved to `ImageRef`, non-image
@@ -5671,18 +5860,25 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn a_claude_child_is_let_go_rather_than_killed() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let cases = [
             (false, "cat >/dev/null; echo eof > \"$1\"", "eof"),
             (true, "while :; do sleep 0.05; done", "term"),
         ];
         for (running, body, saw) in cases {
             let note = std::env::temp_dir().join(format!("wain-kill-{}-{running}", std::process::id()));
-            let script = format!("trap 'echo term > \"$1\"; exit 0' TERM; {body}");
-            let child = tokio::process::Command::new("/bin/sh")
+            let script = format!("trap 'echo term > \"$1\"; exit 0' TERM; echo ready; {body}");
+            let mut child = tokio::process::Command::new("/bin/sh")
                 .args(["-c", &script, "sh", &note.to_string_lossy()])
                 .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
+            // A `SIGTERM` landing before the trap is set kills `sh` outright
+            // and leaves no note, so nothing is sent until it says it is set.
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).await.unwrap();
+            assert_eq!(ready.trim(), "ready");
             let mut tracker = StatusTracker::default();
             if running {
                 tracker.on_send();
@@ -5800,6 +5996,105 @@ mod tests {
         assert!(session.cancel_queued(&sink).await.is_none());
         assert_eq!(session.queued.lock().await[0].text, "done", "the report still reaches the bot");
         assert_eq!(shown.lock().unwrap().last().unwrap(), &serde_json::json!([]));
+    }
+
+    /// A restart's queue comes back as it stood (#165): a far ask keeps its
+    /// id, Wain's own prompt stays Wain's, a far task's report is left for its
+    /// server to hand again, and a settled session's file goes. Esc still takes
+    /// the reader's prompt back before any child holds it, and the next child's
+    /// flush sends the rest in order, the file gone before the first is out.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_queue_outlives_a_restart() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let home = std::env::temp_dir().join(format!("wain-queue-{}", Uuid::new_v4().simple()));
+        let id = format!("kept-{}", Uuid::now_v7());
+        let gone = format!("gone-{}", Uuid::now_v7());
+        let live: std::collections::HashSet<String> = [id.clone()].into();
+        let shown = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = {
+            let shown = shown.clone();
+            Sink::new(move |name, payload| {
+                if name == "queue_changed" {
+                    shown.lock().unwrap().push(payload);
+                }
+            })
+        };
+        restore_queues(&home, &live, &sink);
+        let dir = home.join("queued");
+        let file = |id: &str| dir.join(format!("{id}.json"));
+
+        let manager = SessionManager::default();
+        let slot = child_with(&manager, &id, StatusTracker::default()).await;
+        {
+            let guard = slot.lock().await;
+            let s = guard.as_ref().unwrap();
+            let ask = MessageSender {
+                session_id: "a".into(),
+                title: "Ops".into(),
+                bot_id: Some("ops".into()),
+                ask: Some(true),
+                ask_id: Some("q1".into()),
+                ..Default::default()
+            };
+            let report = MessageSender { session_id: "t".into(), title: "T".into(), report: Some("r1".into()), ..Default::default() };
+            s.queue_msg("first", &[], &[], None, None, &sink).await;
+            s.queue_msg("asked", &[], &[], Some(ask), None, &sink).await;
+            s.queue_msg("far report", &[], &[], Some(report), None, &sink).await;
+            crate::bots::mark_wain_prompt(&id, "[Wain: x]");
+            s.queue_msg("[Wain: x]", &[], &[], None, None, &sink).await;
+            s.queue_msg("second", &[], &[], None, None, &sink).await;
+        }
+        let kept: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(file(&id)).unwrap()).unwrap();
+        assert_eq!(kept.len(), 4, "the far report is left out");
+        std::fs::write(file(&gone), "[]").unwrap();
+
+        // The server goes, and its memory with it.
+        slot.lock().await.take();
+        assert!(crate::bots::take_wain_prompt(&id, "[Wain: x]"));
+
+        assert_eq!(restore_queues(&home, &live, &sink), ["q1"]);
+        assert!(!file(&gone).exists(), "a session gone or settled has its queue dropped");
+        assert!(crate::bots::is_wain_prompt(&id, "[Wain: x]"), "Wain's own prompt still logs as one");
+        let drawn = shown.lock().unwrap().iter().rev().find(|e| e["sessionId"] == id.as_str()).cloned().unwrap();
+        let texts: Vec<&str> = drawn["queued"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["first", "second"], "shown queued again, as the reader typed them");
+
+        assert_eq!(manager.cancel_queued(&id, &sink).await.unwrap().text, "second");
+        let kept: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(file(&id)).unwrap()).unwrap();
+        assert_eq!(kept.len(), 3, "the cancel is kept too");
+
+        let restored = take_restored(&id);
+        assert_eq!(restored[1].from.as_ref().unwrap().ask_id.as_deref(), Some("q1"));
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let transport = Transport::Lines(Arc::new(Mutex::new(Some(child.stdin.take().unwrap()))));
+        let mut echoed = BufReader::new(child.stdout.take().unwrap()).lines();
+        let queued: QueuedMessages = Arc::new(Mutex::new(restored));
+        let status = Arc::new(Mutex::new(StatusTracker::default()));
+        let seq = Arc::new(AtomicU64::new(0));
+        flush_queued(&id, Harness::ClaudeCode, &queued, &seq, &transport, &status, Some("tree".into()), &sink).await;
+        assert!(!file(&id).exists());
+        for text in ["first", "asked", "[Wain: x]"] {
+            let line: serde_json::Value = serde_json::from_str(&echoed.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(line["message"]["content"], text);
+        }
+        assert_eq!(crate::bots::talk::take_asks(&id)[0].remote.as_deref(), Some("q1"), "the far ask is armed");
+
+        let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(logged.lines().filter(|l| l.contains("\"kickoff\":true")).count(), 1);
+        let baselines: Vec<serde_json::Value> = logged
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["payload"]["baseline"].clone())
+            .collect();
+        assert_eq!(baselines, [serde_json::json!("tree"), serde_json::Value::Null, serde_json::Value::Null], "a fresh turn's first prompt alone");
+        let _ = std::fs::remove_file(log);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// The send path read the turn as running, then awaited long enough for it

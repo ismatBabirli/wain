@@ -431,6 +431,10 @@ pub enum AgentEventPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         machine: Option<String>,
+        /// When the turn was cut, RFC3339: a cut too old to resume says how old.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        at: Option<String>,
     },
 
     /// The reader moved this task to another agent (#1414), logged ahead of the

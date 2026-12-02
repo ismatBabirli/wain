@@ -2352,6 +2352,10 @@ mod tests {
             .await
             .unwrap();
         run(at, &["config", "user.name", "Test"]).await.unwrap();
+        // The repo's own config outranks the machine's, whose signing setup
+        // would make every commit and tag here want a key and a message.
+        run(at, &["config", "commit.gpgSign", "false"]).await.unwrap();
+        run(at, &["config", "tag.gpgSign", "false"]).await.unwrap();
 
         fs::write(dir.join("keep.txt"), "a\nb\nc\n").await.unwrap();
         fs::write(dir.join("gone.txt"), "x\ny\n").await.unwrap();

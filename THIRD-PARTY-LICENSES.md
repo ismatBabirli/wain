@@ -4,6 +4,9 @@ Other people's work that Wain ships. Each is MIT or Apache-2.0, both of which
 ask that the notice travel with the work, so each licence is reproduced in
 full. Ported palettes live in `apps/desktop/src/App.css`.
 
+The last section is different: what a Linux server downloads for itself, under
+the LGPL, MPL, GPL and font licences, whose texts travel inside each download.
+
 ---
 
 ## Catppuccin
@@ -505,3 +508,40 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+---
+
+## What a Linux server downloads
+
+None of this is in any download of Wain. A Linux `wain-serve` fetches it from
+downloads.wainhq.com when it starts, and only what the machine lacks (#169).
+Each zip is pinned by size and sha256 (`headless/browser-pack.json` and
+`ffmpeg.json` under `apps/desktop/src-tauri/src`) and carries its own licence
+texts. The sources sit beside the zips.
+
+**The browser pack's libraries**, `browser-pack/<version>/wain-browser-libs-<version>-<arch>.zip`.
+Shared libraries from Ubuntu 22.04's packages, unmodified, for the headless
+Chromium. NSS and NSPR are MPL-2.0. GLib, ATK, AT-SPI, at-spi2-atk and
+alsa-lib are LGPL, version 2 or 2.1 or any later version, and libdbus is
+AFL-2.1 or GPL-2.0 or later. The
+rest (libX11 and its X extensions, libxcb, libxkbcommon, Mesa's libgbm, libdrm,
+Wayland, expat, libffi, PCRE, SQLite, libbsd, libmd) are MIT, BSD-style or
+public domain. Each package's Debian `copyright` file is in the zip under
+`licenses/`, and `manifest.json` names each package's source and version.
+Ubuntu's source for every one of those packages (`.dsc`, `.orig` and `.debian`
+tarballs, as `apt source` fetches them) is at
+<https://downloads.wainhq.com/browser-pack/1/sources/>, under Ubuntu's own file
+names, such as `nss_3.98-0ubuntu0.22.04.5.dsc`.
+
+**The browser pack's fonts**, `browser-pack/<version>/wain-browser-fonts-<version>.zip`.
+Liberation 2, Noto Sans CJK and Noto Color Emoji under the SIL Open Font
+Licence 1.1, and DejaVu under the Bitstream Vera licence. Their texts are in
+the zip under `licenses/`. Neither licence asks for source.
+
+**ffmpeg**, `ffmpeg/<version>/wain-ffmpeg-<version>-<arch>.zip`. FFmpeg
+`n9.1-7-gb19b76de55`, unmodified, from BtbN/FFmpeg-Builds' static GPL build,
+with libx264 and the other libraries that build links in. Only the `ffmpeg`
+program is kept. It is GPL-3.0: the zip carries `LICENSE.txt`, and
+`SOURCES.txt` says where the source is. The complete corresponding source,
+FFmpeg's, every library built into it and the scripts that built them, is at
+<https://downloads.wainhq.com/ffmpeg/n9.1-7-gb19b76de55/sources/>, where
+`SHA256SUMS` lists each file.
