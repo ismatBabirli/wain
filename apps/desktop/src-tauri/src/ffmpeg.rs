@@ -149,7 +149,12 @@ async fn run(dir: PathBuf, pin: &'static Pin) {
             Err(e) => {
                 eprintln!("[ffmpeg download err] {e:#}");
                 set(Status::Failed(format!("{e:#}")));
-                let Some(secs) = backoff.get(attempt) else { break };
+                // Said once, as Chromium's prefetch says its outcome, so a
+                // reader of the log (cloud-snapshot.sh) knows it stopped.
+                let Some(secs) = backoff.get(attempt) else {
+                    eprintln!("[ffmpeg] {} is not ready; the next recording tries again", PINS.version);
+                    break;
+                };
                 attempt += 1;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(*secs)) => {}

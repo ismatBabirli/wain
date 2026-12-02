@@ -253,6 +253,34 @@ data class SecretAnswer(
     val draws: Boolean get() = outcome == "saved" || outcome == "declined" || outcome == "used"
 }
 
+/** What a server restart did to a session (#165), logged once per cut. `at`: when the turn was cut. */
+data class RestartCut(val outcome: String, val cause: String, val subagents: Int, val at: String?) {
+    /**
+     * Its one muted line, the desktop's `restartLine`: a command between backticks is set in mono,
+     * and an outcome this build cannot spell draws nothing. The machine goes unnamed, as the chat's
+     * header already names it.
+     */
+    fun line(now: Long = System.currentTimeMillis()): String? = when (outcome) {
+        "resumed" -> {
+            val stopped = if (subagents == 0) "" else " · $subagents ${if (subagents == 1) "subagent was" else "subagents were"} stopped"
+            "Resumed after ${if (cause == "update") "an update" else "a restart"}$stopped"
+        }
+        "cut_again" -> "Cut off by a restart again. Not resumed, to avoid a loop."
+        "stopped" -> when (cause) {
+            "quit" -> "Stopped when Wain quit completely."
+            "sandbox_stop" -> "Stopped when its sandbox shut down on its timer."
+            else -> "Stopped by `wain server stop`."
+        }
+        "too_old" -> {
+            val days = parseDate(at)?.let { ((now - it) / 86_400_000).toInt() } ?: 0
+            if (days >= 1) "Not resumed: a restart cut this off $days ${if (days == 1) "day" else "days"} ago."
+            else "Not resumed: a restart cut this off over a day ago."
+        }
+        "crash_loop" -> "Not resumed: the server restarted 3 times in 15 minutes."
+        else -> null
+    }
+}
+
 data class ToolResult(val text: String, val isError: Boolean, val images: List<ImageRef>, val cut: Boolean)
 
 /** Whether a call's `input`, or its result's `structured`, was cut by the server: thin.rs's `CUT` mark. */
@@ -275,6 +303,7 @@ sealed interface Payload {
     data class PermissionDecided(val requestId: String) : Payload
     data class SecretRequested(val request: SecretRequest) : Payload
     data class SecretAnswered(val answer: SecretAnswer) : Payload
+    data class RestartCutLine(val cut: RestartCut) : Payload
     data class BackgroundTasks(val tasks: List<BackgroundTask>) : Payload
     /** A subagent or backgrounded shell's lifecycle; which run is on the event's `subagent`. */
     data class SubagentStarted(val agentId: String, val label: String?, val description: String?) : Payload
@@ -348,6 +377,9 @@ sealed interface Payload {
             "permission_decided" -> PermissionDecided(o["requestId"].str ?: return null)
             "secret_requested" -> SecretRequested(wireJson.decodeFromJsonElement(SecretRequest.serializer(), o))
             "secret_answered" -> SecretAnswered(wireJson.decodeFromJsonElement(SecretAnswer.serializer(), o))
+            "restart_cut" -> RestartCutLine(
+                RestartCut(o["outcome"].str ?: return null, o["cause"].str ?: "restart", o["subagents"].arr.size, o["at"].str),
+            )
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)

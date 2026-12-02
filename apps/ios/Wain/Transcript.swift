@@ -321,6 +321,9 @@ func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
             secretLine(e)
         case .secretRequested(let r) where r.bot == true:
             secretLine(e)
+        // Under the cut turn, never folded; or leading the resumed one, whose prompt draws nothing.
+        case .restartCut(let cut) where cut.line() != nil:
+            secretLine(e)
         default:
             break
         }

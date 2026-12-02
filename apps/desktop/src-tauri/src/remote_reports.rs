@@ -282,9 +282,9 @@ fn report_mark(id: &str) -> String {
 
 /// Reports this process handed to a bot chat that its log does not hold yet,
 /// with the chat and how long its log was before: queued behind the bot's
-/// turn, a prompt lives in memory alone, so it is never handed twice here and
-/// acked only once logged. A restart empties this and that queue alike, so a
-/// report in neither is handed again.
+/// turn, a report is never handed twice here and acked only once logged. A
+/// restart empties this, and the kept queue leaves reports out
+/// (`session::save_queue`), so a report in neither is handed again.
 static HANDED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>> =
     std::sync::LazyLock::new(Default::default);
 

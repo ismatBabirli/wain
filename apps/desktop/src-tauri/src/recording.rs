@@ -287,13 +287,7 @@ fn to_mp4(source: &Path, mp4: &Path) -> Result<(), String> {
     let refused = format!("{} is not an MP4", source.display());
     match ffmpeg() {
         Some(ffmpeg) => ffmpeg_convert(&ffmpeg, source, mp4),
-        None if cfg!(target_os = "linux") => {
-            Err(format!("{refused}. Converting it needs ffmpeg, and {}. Or send an H.264 MP4.", missing()))
-        }
-        None => Err(format!(
-            "{refused}. Converting it needs ffmpeg on this machine and there is none: \
-             install ffmpeg (on a server, `wain setup` offers it), or send an H.264 MP4."
-        )),
+        None => Err(format!("{refused}. Converting it needs ffmpeg, and {}. Or send an H.264 MP4.", missing())),
     }
 }
 

@@ -19,7 +19,7 @@ All you need is a Linux server you can reach over SSH with a key. The Mac app do
     The app connects with your Mac's own `ssh`. No port is opened, no password is stored, and Wain never sees your key. If SSH asks for a password, the app shows the `ssh-copy-id` line that sets up a key.
   </Step>
   <Step title="Install Wain there">
-    If Wain is not on the server yet, the app offers to install it. Pick what else to install: Claude Code, Codex, pi, fx, Grok Build and OpenCode, plus git, the GitHub CLI, ffmpeg and a browser for your agents.
+    If Wain is not on the server yet, the app offers to install it. Pick what else to install: Claude Code, Codex, pi, fx, Grok Build and OpenCode, plus git and the GitHub CLI. The server sets up the browser your agents drive, and ffmpeg for their recordings, by itself once it runs. See [On a server](/cli/browser#on-a-server).
 
     <Frame>
       <img src="./images/server-install-light.png" alt="The install dialog, listing what is already on the server and what to add" width="400" className="dark:hidden" />
@@ -56,7 +56,7 @@ If you would rather install by hand, log in to the server and run:
 curl -fsSL https://www.wainhq.com/install.sh | sh
 ```
 
-This installs `wain` and `wain-serve` into `~/.local/bin`, then `wain setup` asks the same questions as the app and starts the service. It ends by printing the SSH line to paste into Add server.
+This installs `wain` and `wain-serve` into `~/.local/bin`, then `wain server install` asks the same questions as the app and starts the service. It ends by printing the SSH line to paste into Add server.
 
 ## What works today
 

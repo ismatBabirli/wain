@@ -75,6 +75,7 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.matchSecrets
 import com.wainhq.wain.store.Store
 import com.wainhq.wain.wire.Bot
+import com.wainhq.wain.wire.RestartCut
 import com.wainhq.wain.wire.SecretAnswer
 import com.wainhq.wain.wire.SecretRequest
 import com.wainhq.wain.wire.SecretTask
@@ -497,6 +498,7 @@ private fun Store.botAbove(key: SessionKey): SecretParty? {
 fun SecretItemLine(item: Item.Secret) {
     val store = LocalStore.current
     val key = LocalCallSession.current
+    item.restart?.let { return RestartLine(it) }
     val answer = item.answer
     if (answer != null) {
         SecretAnswerLine(answer, key?.server)
@@ -526,6 +528,19 @@ fun SecretAnswerLine(answer: SecretAnswer, server: String?) {
         Text(said, style = lineStyle)
         party?.let { PartyChip(it) }
     }
+}
+
+/** A server restart's line (#165): a secret line's words with no glyph. Only a resume holds to one line. */
+@Composable
+fun RestartLine(cut: RestartCut) {
+    val line = cut.line() ?: return
+    val words = buildAnnotatedString {
+        line.split("`").forEachIndexed { i, part ->
+            if (i % 2 == 1) withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(part) } else append(part)
+        }
+    }
+    val one = cut.outcome == "resumed"
+    Text(words, style = lineStyle, maxLines = if (one) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
 }
 
 private val lineStyle get() = Wain.Font.subhead.copy(color = Wain.tertiary)

@@ -118,6 +118,8 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             items.append(.issues(id: e.id, card, sessionId: e.sessionId, started: started[e.id] ?? [], ts: e.ts))
         case .secretAnswered(let a) where a.draws:
             items.append(.secret(e))
+        case .restartCut(let cut) where cut.line() != nil:
+            items.append(.secret(e))
         case .taskStarted(let taskId, let title):
             items.append(.task(id: e.id, sessionId: taskId.lowercased(), title: title, ts: e.ts))
         case .learned(let commit, let files):

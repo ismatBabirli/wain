@@ -15,8 +15,7 @@ use clap::{Args, Subcommand};
 #[derive(Args)]
 pub struct Install {
     /// Install these without asking, which is how a run with no terminal
-    /// installs anything: git, gh, claude_code, codex, pi, fx, grok, opencode, and on
-    /// Linux browser and ffmpeg.
+    /// installs anything: git, gh, claude_code, codex, pi, fx, grok, opencode.
     #[arg(long, alias = "install", value_delimiter = ',', value_name = "TOOL")]
     tools: Vec<String>,
 }
@@ -330,71 +329,18 @@ fn tools() -> Vec<Tool> {
         Tool { id: "gh", name: "GitHub CLI", bin: "gh" },
     ];
     tools.extend(wain_proto::AGENTS.iter().map(|a| Tool { id: a.id, name: a.name, bin: a.bin }));
-    // A server's `wain browser` downloads its own Chromium; what it cannot
-    // fetch is the system libraries that Chromium links against, nor ffmpeg
-    // for `record`.
-    if LINUX {
-        tools.push(Tool { id: "browser", name: "Browser for agents", bin: "" });
-        tools.push(Tool { id: "ffmpeg", name: "ffmpeg", bin: "ffmpeg" });
-    }
     tools
 }
 
-fn present(tool: &Tool) -> bool {
-    match tool.id {
-        "browser" => browser_libs_present(),
-        _ => find(tool.bin).is_some(),
+/// What `--tools browser,ffmpeg` once installed through apt on Linux, which a
+/// server now fetches itself with no root (#169). Still taken, so a script
+/// naming them works.
+fn fetched_by_server(name: &str) -> Option<&'static str> {
+    match name {
+        "browser" if LINUX => Some("its browser"),
+        "ffmpeg" if LINUX => Some("ffmpeg"),
+        _ => None,
     }
-}
-
-/// What headless Chromium links against and a fresh Ubuntu lacks, as `ldd`
-/// reported it, each with the packages that carry it — the `t64` name first,
-/// since noble and later renamed them and the old name became virtual, which
-/// `apt-get install` refuses.
-const BROWSER_LIBS: [(&str, &[&str]); 12] = [
-    ("libnspr4.so", &["libnspr4"]),
-    ("libnss3.so", &["libnss3"]),
-    ("libatk-1.0.so.0", &["libatk1.0-0t64", "libatk1.0-0"]),
-    ("libatk-bridge-2.0.so.0", &["libatk-bridge2.0-0t64", "libatk-bridge2.0-0"]),
-    ("libatspi.so.0", &["libatspi2.0-0t64", "libatspi2.0-0"]),
-    ("libXcomposite.so.1", &["libxcomposite1"]),
-    ("libXdamage.so.1", &["libxdamage1"]),
-    ("libXfixes.so.3", &["libxfixes3"]),
-    ("libXrandr.so.2", &["libxrandr2"]),
-    ("libgbm.so.1", &["libgbm1"]),
-    ("libxkbcommon.so.0", &["libxkbcommon0"]),
-    ("libasound.so.2", &["libasound2t64", "libasound2"]),
-];
-
-/// No library Chromium links against, but without fontconfig's config it
-/// aborts on start, and without a font every page draws as boxes.
-const FONT_PACKAGES: [&str; 3] = ["fontconfig", "fonts-liberation", "fonts-dejavu-core"];
-
-fn browser_libs_present() -> bool {
-    let Some(cache) = output("/sbin/ldconfig", &["-p"]) else { return false };
-    Path::new("/etc/fonts/fonts.conf").is_file()
-        && BROWSER_LIBS.iter().all(|(lib, _)| cache.contains(lib))
-}
-
-/// Installs each library's package as this machine's apt names it. Chosen in
-/// the script, after `apt-get update`: a fresh image's lists are empty, so
-/// asking apt-cache first finds nothing. Single-quote free, since `as_admin`
-/// may wrap it in `sudo sh -c '…'`.
-fn browser_script() -> String {
-    let choose: String = BROWSER_LIBS
-        .iter()
-        .map(|(lib, packages)| {
-            let candidates = packages.join(" ");
-            format!(
-                "p=; for c in {candidates}; do if apt-cache show $c >/dev/null 2>&1; then p=$c; break; fi; done; \
-                 [ -n \"$p\" ] || {{ echo \"apt knows no package for {lib}\" >&2; exit 1; }}; pkgs=\"$pkgs $p\"; "
-            )
-        })
-        .collect();
-    format!(
-        "apt-get update && pkgs=\"{}\" && {{ {choose}DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs; }}",
-        FONT_PACKAGES.join(" ")
-    )
 }
 
 /// Where vendor installers put a binary, reaching `PATH` only through
@@ -434,13 +380,18 @@ fn executable(_: &std::fs::Metadata) -> bool {
 
 pub fn setup(args: Install) -> Result<(), String> {
     let all = tools();
-    if let Some(bad) = args.tools.iter().find(|n| !all.iter().any(|t| t.id == *n)) {
+    let known = |n: &String| all.iter().any(|t| t.id == *n) || fetched_by_server(n).is_some();
+    if let Some(bad) = args.tools.iter().find(|n| !known(n)) {
         let names: Vec<_> = all.iter().map(|t| t.id).collect();
         return Err(format!("unknown tool {bad}; pick from {}", names.join(", ")));
     }
 
     println!("\x1b[90m┌\x1b[0m  Wain setup");
-    let (found, missing): (Vec<&Tool>, Vec<&Tool>) = all.iter().partition(|t| present(t));
+    let fetched: Vec<_> = args.tools.iter().filter_map(|n| fetched_by_server(n)).collect();
+    if !fetched.is_empty() {
+        done(&format!("The server sets up {} itself", fetched.join(" and ")), "");
+    }
+    let (found, missing): (Vec<&Tool>, Vec<&Tool>) = all.iter().partition(|t| find(t.bin).is_some());
     if !found.is_empty() {
         let names: Vec<_> = found.iter().map(|t| t.name).collect();
         done("Found", &names.join(", "));
@@ -454,8 +405,6 @@ pub fn setup(args: Install) -> Result<(), String> {
             .iter()
             .map(|t| match t.id {
                 "git" => (format!("git {DIM}(Wain needs it){RESET}"), true),
-                "browser" => (format!("Browser for agents {DIM}(system libraries for wain browser){RESET}"), false),
-                "ffmpeg" => (format!("ffmpeg {DIM}(wain browser record){RESET}"), false),
                 _ => (t.name.to_string(), false),
             })
             .collect();
@@ -474,7 +423,7 @@ pub fn setup(args: Install) -> Result<(), String> {
     for tool in picked {
         println!("{BAR}\n\x1b[36m●\x1b[0m  Installing {}", tool.name);
         match install(tool, tty.as_ref().map(|t| &t.input)) {
-            Ok(()) if present(tool) => done(&format!("{} installed", tool.name), ""),
+            Ok(()) if find(tool.bin).is_some() => done(&format!("{} installed", tool.name), ""),
             Ok(()) => warn(&format!("{} installed, but not where wain can see it yet", tool.name)),
             Err(Manual(command)) => todo.push(command),
             Err(Failed(why)) => warn(&format!("{} did not install: {why}", tool.name)),
@@ -556,12 +505,6 @@ fn install(tool: &Tool, tty: Option<&File>) -> Result<(), InstallError> {
     let stdin = || tty.and_then(|t| t.try_clone().ok()).map_or(Stdio::null(), Stdio::from);
     let script = match tool.id {
         "git" => return install_git(stdin()),
-        // The browser's two rows know apt's package names alone.
-        "browser" | "ffmpeg" if find("apt-get").is_none() => {
-            return Err(Failed("this installs with apt alone; use your package manager".into()))
-        }
-        "browser" => return as_admin(&browser_script(), stdin()),
-        "ffmpeg" => return apt("ffmpeg", stdin()),
         "gh" if LINUX => GH_LINUX.to_string(),
         "gh" if find("brew").is_some() => "brew install gh".to_string(),
         "gh" => return Err(Failed("get it from https://cli.github.com".into())),
@@ -615,10 +558,6 @@ fn install_git(stdin: Stdio) -> Result<(), InstallError> {
         return Err(Failed("no package manager this knows".into()));
     };
     as_admin(cmd, stdin)
-}
-
-fn apt(packages: &str, stdin: Stdio) -> Result<(), InstallError> {
-    as_admin(&format!("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {packages}"), stdin)
 }
 
 fn as_admin(cmd: &str, stdin: Stdio) -> Result<(), InstallError> {
@@ -1747,36 +1686,15 @@ fn multiselect(tty: &Tty, title: &str, items: &[(String, bool)]) -> Result<Vec<b
 mod tests {
     use super::ssh_line_for;
 
-    /// Runs the browser script against a fake apt that knows only the old
-    /// spellings plus `libasound2t64`, and reads back what it installed.
+    /// A script may still name the two rows a Linux server now fetches itself:
+    /// taken there, as before, and never offered as rows again.
     #[test]
-    #[cfg(unix)]
-    fn browser_script_picks_names_after_updating() {
-        use std::os::unix::fs::PermissionsExt;
-        let script = super::browser_script();
-        assert!(!script.contains('\''), "as_admin wraps it in single quotes");
-        let dir = std::env::temp_dir().join(format!("wain-apt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("log");
-        let stub = |name: &str, body: &str| {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        // Lists are empty until `update` has run, the way a fresh image's are.
-        stub("apt-get", &format!("[ \"$1\" = update ] && touch {0}/updated; echo \"$@\" >> {0}/log", dir.display()));
-        stub(
-            "apt-cache",
-            &format!("[ -e {}/updated ] || exit 100; case $2 in libasound2t64) exit 0;; *t64) exit 100;; esac", dir.display()),
-        );
-        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
-        let ok = std::process::Command::new("sh").args(["-c", &script]).env("PATH", path).status().unwrap();
-        let installed = std::fs::read_to_string(&log).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(ok.success(), "{installed}");
-        let install = installed.lines().last().unwrap();
-        assert!(install.starts_with("install -y fontconfig"), "{install}");
-        assert!(install.contains(" libatk1.0-0 ") && install.contains(" libasound2t64"), "{install}");
+    fn browser_and_ffmpeg_are_taken_but_never_offered() {
+        let offered: Vec<_> = super::tools().iter().map(|t| t.id).collect();
+        for name in ["browser", "ffmpeg"] {
+            assert!(!offered.contains(&name), "{name} is a row again");
+            assert_eq!(super::fetched_by_server(name).is_some(), cfg!(target_os = "linux"), "{name}");
+        }
     }
 
     #[test]

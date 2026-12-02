@@ -373,13 +373,24 @@ struct SecretLine: View {
     let event: AgentEvent
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "key.fill").imageScale(.small)
-            words
+        if case .restartCut(let cut) = event.payload, let line = cut.line() {
+            // A restart's line in this shape, with no glyph (#165). Only a resume is
+            // short enough to hold to one line; a reason not to wraps.
+            line.split(separator: "`", omittingEmptySubsequences: false).enumerated()
+                .reduce(Text("")) { $0 + ($1.offset % 2 == 1 ? Text($1.element).monospaced() : Text($1.element)) }
+                .font(Theme.Font.subhead)
+                .foregroundStyle(Theme.tertiary)
+                .lineLimit(cut.outcome == "resumed" ? 1 : nil)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "key.fill").imageScale(.small)
+                words
+            }
+            .font(Theme.Font.subhead)
+            .foregroundStyle(Theme.tertiary)
+            .lineLimit(1)
         }
-        .font(Theme.Font.subhead)
-        .foregroundStyle(Theme.tertiary)
-        .lineLimit(1)
     }
 
     @ViewBuilder private var words: some View {

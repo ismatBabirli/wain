@@ -6,11 +6,16 @@
 //! message started. The server numbers it, never the model, so no bot can
 //! reset it; anyone else's message to a bot — the user's above all — ends it.
 //! Held in memory: a restart ends every turn, and a chain lives inside turns.
+//! The asks are the exception, kept in `asks.json`: a restart's resume carries
+//! the cut turn on, and its end still answers the asker (#165).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::{LazyLock, Mutex};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::events::MessageSender;
 use crate::sink::Sink;
@@ -30,13 +35,17 @@ const CHAIN_LIFE: Duration = Duration::from_secs(60 * 60);
 static CURRENT: LazyLock<Mutex<HashMap<String, (String, u32)>>> = LazyLock::new(Default::default);
 /// Asks a session's child has been given and whose turn has not ended.
 static ASKS: LazyLock<Mutex<HashMap<String, Vec<Ask>>>> = LazyLock::new(Default::default);
+/// Where [`ASKS`] is written on every change. Set by [`restore`] at server
+/// start; unset, as in tests, nothing is written.
+static ASKS_FILE: OnceLock<PathBuf> = OnceLock::new();
 /// Per chain, what was sent to whom, for the repeat check.
 static SENT: LazyLock<Mutex<HashMap<String, (Instant, HashSet<(String, u64)>)>>> = LazyLock::new(Default::default);
 /// Per pair of bots, when each message between them went.
 static PAIRS: LazyLock<Mutex<HashMap<(String, String), VecDeque<Instant>>>> = LazyLock::new(Default::default);
 
 /// An `--ask` waiting on the end of the turn it reached.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Ask {
     /// The session that asked. A bot's answer goes to its chat's newest
     /// session instead, since an agent switch may have moved it on.
@@ -140,8 +149,13 @@ fn count_reply(from: &str, to: &str) {
 /// `session_id` answered the bot `to` with a message of its own, so an ask
 /// from that bot needs nothing passed back.
 pub fn answered(session_id: &str, to: &str) {
-    if let Some(asks) = ASKS.lock().unwrap().get_mut(session_id) {
+    let mut all = ASKS.lock().unwrap();
+    if let Some(asks) = all.get_mut(session_id) {
+        let before = asks.len();
         asks.retain(|a| a.bot_id.as_deref() != Some(to));
+        if asks.len() != before {
+            save(&all);
+        }
     }
 }
 
@@ -161,21 +175,54 @@ pub fn delivered(session_id: &str, from: Option<&MessageSender>) -> bool {
         hop: from.hop,
         remote: from.ask_id.clone(),
     };
-    ASKS.lock().unwrap().entry(session_id.to_string()).or_default().push(ask);
+    let mut all = ASKS.lock().unwrap();
+    all.entry(session_id.to_string()).or_default().push(ask);
+    save(&all);
     true
 }
 
 /// Takes back the ask [`delivered`] armed last, for a send that never reached
 /// the child: left armed, the next turn's words would answer it.
 pub fn undo_ask(session_id: &str) {
-    if let Some(asks) = ASKS.lock().unwrap().get_mut(session_id) {
-        asks.pop();
+    let mut all = ASKS.lock().unwrap();
+    if all.get_mut(session_id).and_then(Vec::pop).is_some() {
+        save(&all);
     }
 }
 
 /// The asks `session_id`'s ending turn answers, taken once.
 pub fn take_asks(session_id: &str) -> Vec<Ask> {
-    ASKS.lock().unwrap().remove(session_id).unwrap_or_default()
+    let mut all = ASKS.lock().unwrap();
+    let taken = all.remove(session_id);
+    if taken.is_some() {
+        save(&all);
+    }
+    taken.unwrap_or_default()
+}
+
+/// At server start: puts back the asks the last server left armed, for the
+/// sessions `keep` names, and writes [`ASKS`] to `path` from then on.
+/// Answers the ids of those asked from another machine, whose questions must
+/// outlive the start.
+pub fn restore(path: PathBuf, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    let kept: HashMap<String, Vec<Ask>> =
+        std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let mut all = ASKS.lock().unwrap();
+    all.extend(kept.into_iter().filter(|(id, _)| keep(id)));
+    let _ = ASKS_FILE.set(path);
+    save(&all);
+    all.values().flatten().filter_map(|a| a.remote.clone()).collect()
+}
+
+/// Written under [`ASKS`]'s lock, so the file lands in the order the changes did.
+fn save(all: &HashMap<String, Vec<Ask>>) {
+    let Some(path) = ASKS_FILE.get() else { return };
+    let written = serde_json::to_vec(all)
+        .map_err(std::io::Error::from)
+        .and_then(|bytes| crate::store::write_private_atomic(path, &bytes));
+    if let Err(e) = written {
+        eprintln!("[asks keep err] {e}");
+    }
 }
 
 /// Passes `text`, the last words of `session_id`'s turn, back to each bot in
@@ -326,6 +373,26 @@ mod tests {
         let ask = Ask { session_id: "task".into(), bot_id: None, chain: None, hop: None, remote: None };
         assert_eq!(take_asks("t-task"), vec![ask]);
         assert!(!delivered("t-task", None));
+    }
+
+    /// A restart keeps the asks armed for a session still here, so the resumed
+    /// turn's end answers them, and drops those of one gone (#165). The file
+    /// follows every change.
+    #[test]
+    fn an_ask_outlives_a_restart() {
+        let path = std::env::temp_dir().join(format!("wain-asks-{}.json", uuid::Uuid::new_v4().simple()));
+        let ask = Ask { session_id: "asker".into(), bot_id: Some("ops".into()), chain: Some("c".into()), hop: Some(2), remote: Some("q9".into()) };
+        std::fs::write(&path, serde_json::json!({ "t-kept": [ask], "t-gone": [ask] }).to_string()).unwrap();
+        let saved = || -> HashMap<String, Vec<Ask>> { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+
+        assert!(restore(path.clone(), |id| id == "t-kept").contains(&"q9".to_string()));
+        assert_eq!(saved()["t-kept"], [ask.clone()]);
+        assert!(!saved().contains_key("t-gone"));
+
+        assert_eq!(take_asks("t-kept"), [ask]);
+        assert!(!saved().contains_key("t-kept"));
+        assert!(take_asks("t-gone").is_empty());
+        std::fs::remove_file(&path).ok();
     }
 
     /// An ask from another machine carries the id its server collects by, and

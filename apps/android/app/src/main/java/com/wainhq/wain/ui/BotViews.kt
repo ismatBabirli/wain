@@ -403,6 +403,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
                 )
             }
             is BotItem.Secret -> SecretAnswerLine(item.answer, key.server)
+            is BotItem.Restart -> RestartLine(item.cut)
             is BotItem.Sent -> {}
         }
     }

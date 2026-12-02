@@ -67,8 +67,8 @@ struct Inbox {
 pub struct Collected {
     /// Answers to the questions asked about, by question id.
     pub answers: Vec<(String, Answer)>,
-    /// Questions asked about that this server no longer holds: lost to a
-    /// restart before the bot answered, or kept past [`KEEP_FOR`].
+    /// Questions asked about that this server no longer holds: lost before
+    /// the bot answered, or kept past [`KEEP_FOR`].
     pub gone: Vec<String>,
 }
 
@@ -114,7 +114,7 @@ pub async fn unexpect(id: &str) {
 }
 
 /// Files the bot's answer to question `id` for the asking server to collect.
-/// A question already gone — expired, or dropped at a restart — takes none.
+/// A question already gone — expired, or dropped at a start — takes none.
 pub async fn answer(id: &str, answer: Answer) -> anyhow::Result<()> {
     let _guard = INBOX.lock().await;
     let mut inbox: Inbox = store::read_json(&inbox_path().await?).await?;
@@ -123,14 +123,15 @@ pub async fn answer(id: &str, answer: Answer) -> anyhow::Result<()> {
     save_inbox(&inbox).await
 }
 
-/// At start: a restart ended every turn, so a question still unanswered will
-/// never be. Dropped, the asking server hears it is gone on its next collect.
-pub async fn forget_unanswered() {
+/// At start: a question unanswered and in no ask the last server left armed
+/// or queued (`held`, #165) will never be answered. Dropped, the asking server
+/// hears it is gone on its next collect.
+pub async fn forget_unanswered(held: &[String]) {
     let _guard = INBOX.lock().await;
     let dropped = async {
         let mut inbox: Inbox = store::read_json(&inbox_path().await?).await?;
         let before = inbox.questions.len();
-        inbox.questions.retain(|q| q.answer.is_some());
+        inbox.questions.retain(|q| q.answer.is_some() || held.contains(&q.id));
         if inbox.questions.len() != before {
             save_inbox(&inbox).await?;
         }
@@ -442,7 +443,7 @@ mod collect {
             }
             for asked in gone.into_iter().filter(|a| a.state == State::Waiting) {
                 let text = format!(
-                    "No answer is coming from {} on {}: its server lost the question, most likely to a restart before the bot answered.",
+                    "No answer is coming from {} on {}: its server lost the question before the bot answered.",
                     asked.bot, asked.machine_name
                 );
                 tell_asker(asked, text, app).await;
