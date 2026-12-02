@@ -25,6 +25,8 @@ pub mod rpc;
 
 pub mod acp;
 
+pub mod wind_down;
+
 use serde::{Deserialize, Serialize};
 
 /// Reads `null` as the type's default, which `#[serde(default)]` alone will not:

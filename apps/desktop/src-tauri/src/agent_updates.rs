@@ -99,13 +99,18 @@ pub async fn update_agent(harness: Harness) -> Result<Option<AgentUpdate>, Strin
     if !bin.is_absolute() {
         return Err(format!("{} is not installed", harness.label()));
     }
-    let output = tokio::time::timeout(
-        UPDATE_TIMEOUT,
-        command(&bin).args(update_args(harness)).output(),
-    )
-    .await
-    .map_err(|_| format!("{} update took too long", harness.label()))?
-    .map_err(|err| format!("could not run {}: {err}", harness.label()))?;
+    // Wound down past the timeout rather than killed, as every `claude` child
+    // is (#161).
+    let child = command(&bin)
+        .args(update_args(harness))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not run {}: {err}", harness.label()))?;
+    let output = crate::harness::wind_down::output_within(child, UPDATE_TIMEOUT)
+        .await
+        .map_err(|_| format!("{} update took too long", harness.label()))?
+        .map_err(|err| format!("could not run {}: {err}", harness.label()))?;
 
     if !output.status.success() {
         // stderr last, since that is where the reason usually is.
@@ -214,10 +219,7 @@ fn command(bin: &std::path::Path) -> Command {
     let mut command = crate::binpath::command(bin);
     // `agent_path` because pi is a `node` script and its updater runs npm, and
     // a Dock-launched bundle has neither on launchd's `PATH`.
-    command
-        .env("PATH", agent_path(bin))
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    command.env("PATH", agent_path(bin)).stdin(Stdio::null());
     command
 }
 
@@ -262,12 +264,14 @@ async fn versions(harness: Harness, bin: &std::path::Path) -> Option<(String, St
             current_version: String,
             latest_version: String,
         }
-        let out = command(bin).args(["update", "--check", "--json"]).output().await.ok()?;
+        let out = command(bin).args(["update", "--check", "--json"]).kill_on_drop(true).output().await.ok()?;
         let check: Check = serde_json::from_slice(&out.stdout).ok()?;
         return Some((check.current_version, check.latest_version));
     }
 
-    let out = command(bin).arg("--version").output().await.ok()?;
+    // Killed on the caller's timeout, which is safe here alone: `--version`
+    // answers before any CLI loads its login.
+    let out = command(bin).arg("--version").kill_on_drop(true).output().await.ok()?;
     let current = version_in(&String::from_utf8_lossy(&out.stdout))?;
     let latest = match harness {
         Harness::ClaudeCode => {
