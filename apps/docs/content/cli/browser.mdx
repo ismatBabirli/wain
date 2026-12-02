@@ -151,7 +151,9 @@ While a recording runs, the pane shows a notice in place of the page, and you ca
 
 ## On a server
 
-On a Linux server, `wain browser` runs its own Chromium with no window. It needs the system libraries Chromium uses, and `record` needs ffmpeg. `wain server install` offers both as **Browser for agents** and **ffmpeg**. See [Servers](/cli/servers).
+On a Linux server, `wain browser` runs its own Chromium with no window. The server sets it up by itself each time it starts, so after the first install and every update, with no admin rights and nothing to run. It downloads Chromium, then only what the machine lacks: the libraries Chromium needs, fonts, and ffmpeg for `record` and `wain video add`. Libraries, fonts and an ffmpeg the machine already has are used instead. That is about 240 MB to download at most.
+
+Until the downloads finish, a command answers with how far along they are, like `Chromium is still downloading (42%)`. Ask again in a minute. If a download fails, it says why and tries again by itself. A server with less than 2 GB free waits for the first command that needs the browser or ffmpeg instead of downloading at start.
 
 That Chromium closes after 5 minutes with nothing driving it, and keeps the session's tabs. The next command opens the same pages again. A recording, a command in progress or a screenshot keeps it open.
 

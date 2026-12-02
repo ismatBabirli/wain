@@ -37,7 +37,7 @@ wain server install
 wain server install --tools git,gh,claude_code
 ```
 
-Lists what is already here, asks what to install from what is missing, then starts the server. The choices are git, the GitHub CLI and the six agents (`claude_code`, `codex`, `pi`, `fx`, `grok`, `opencode`). On Linux it also offers **Browser for agents**, the system libraries `wain browser` needs, and **ffmpeg**, which `wain browser record` needs. Those two install with apt only.
+Lists what is already here, asks what to install from what is missing, then starts the server. The choices are git, the GitHub CLI and the six agents (`claude_code`, `codex`, `pi`, `fx`, `grok`, `opencode`). A Linux server sets up the browser for `wain browser`, and ffmpeg for its recordings, by itself once it runs, so neither is on the list. See [On a server](/cli/browser#on-a-server). `--tools browser,ffmpeg` is still accepted and says so.
 
 `--tools` installs the ones you name without asking. With no terminal to ask in and no `--tools`, it installs nothing and says what is missing. Anything that needs admin rights it cannot get is printed for you to run yourself.
 
@@ -161,5 +161,4 @@ If the connection fails, `add` saves nothing and says why: an unknown host key, 
 
 ## Limits
 
-- `wain server` installs browser libraries and ffmpeg with apt alone.
 - On a Mac, the background server runs only while you are logged in.
