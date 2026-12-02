@@ -73,8 +73,21 @@ The server takes only the gaps ([pack.rs](src-tauri/src/headless/pack.rs)):
 whole pack first on the path was rejected: jammy's glib beside a newer system's
 GIO modules fails ("undefined symbol: g_module_open_full"). The folder is
 rebuilt every start, so a library apt installs later wins, and a box with every
-library downloads no pack. Fonts come only where `/etc/fonts/fonts.conf` is
-missing. `LD_LIBRARY_PATH` and `FONTCONFIG_FILE` go on Chromium's own
+library downloads no pack.
+
+Fonts fill gaps the same way. With no `/etc/fonts/fonts.conf`, Chromium gets
+Wain's whole `fonts.conf` and every font in the zip. With one, `fc-list -q`
+asks the system's config, once per start, for `zh-cn`, `zh-tw`, `ja`, `ko` and
+a colour font with U+1F600. Where any is missing, Chromium gets `gaps.conf`:
+the system's config included first, then Wain's, with every Wain font
+rejected but the CJK TTC or the emoji font that fills the gap. So the system's
+fonts still draw Latin, and a family its config prefers stays ahead. A box
+that covers all five fetches no font zip; one with a config but no `fc-list`
+counts as not covered, a download rather than boxes. `fc-match` is no witness
+here: jammy's answers the SC face for every language under `gaps.conf`, while
+Chromium's bundled fontconfig picks JP, KR and TC.
+
+`LD_LIBRARY_PATH` and `FONTCONFIG_FILE` go on Chromium's own
 `Command`, never the server's environment, or every agent's shell and `git`
 would load the pack too.
 
@@ -180,7 +193,8 @@ the `zip` crate — already in the lockfile under the updater, and needed since 
 fresh Ubuntu has no `unzip` — into `<version>.part/`, renamed into place, older
 versions swept. The pack's two zips come the same way, one at a time after
 Chromium and only where wanted: the libraries where the first `ldd` finds a
-gap, the fonts where there is no system fontconfig.
+gap, the fonts where the machine has no fontconfig or its fonts lack CJK or
+colour emoji. Never the libraries just for fonts.
 
 **A Linux `wain-serve` fetches at start** (`headless::prefetch`, then
 ffmpeg's, from `start_core`), so a first install and every update both set the

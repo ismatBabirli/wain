@@ -277,7 +277,7 @@ struct Progress {
 }
 
 /// Chromium, then the pack's libraries where this machine lacks some, then
-/// its fonts where the machine has no fontconfig: one zip at a time.
+/// its fonts where the machine's own fall short (`pack::fonts`): one zip at a time.
 async fn fetch(dir: &Path, zip: &'static Zip) -> Result<()> {
     pack::sweep(dir).await;
     let exe = binary_in(&dir.join(VERSION), zip);
@@ -289,7 +289,7 @@ async fn fetch(dir: &Path, zip: &'static Zip) -> Result<()> {
         Some(_) if chromium.is_none() && !pack::gaps(&exe).await => None,
         libs => libs,
     };
-    let fonts = pack::fonts(dir);
+    let fonts = pack::fonts(dir).await;
     let total = [&chromium, &libs, &fonts].into_iter().flatten().map(|item| item.size).sum();
     let mut progress = Progress { done: 0, total };
     if let Some(item) = &chromium {
