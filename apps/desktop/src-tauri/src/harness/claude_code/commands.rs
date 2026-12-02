@@ -157,22 +157,61 @@ impl std::error::Error for LoginDueRefresh {}
 /// minutes ahead of expiry, and a probe lives seconds.
 const REFRESH_MARGIN: Duration = Duration::from_secs(10 * 60);
 
-/// Whether the CLI would refresh its login if started now.
+/// Each gives the CLI a login of its own, ahead of the stored claude.ai one in
+/// its documented precedence: another provider, a bearer token, an API key, a
+/// `setup-token` token. With one set, the stored login is never used or
+/// refreshed, and a stale file left from an old sign-in would hold probes back
+/// for good.
+const OTHER_LOGINS: [&str; 10] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+/// Whether the CLI would refresh its stored login if started now.
 ///
 /// A probe started then begins a refresh it may not live to save: even wound
 /// down gently, the CLI's own exit is not known to wait for one. A session runs
 /// long enough to finish it, so probes wait for a session to do it.
 ///
-/// `CLAUDE_CODE_OAUTH_TOKEN` replaces the stored login, so nothing there gets
-/// refreshed; nor where no file exists — a Mac keeps the login in its
-/// Keychain, and an API key has none.
+/// Never where the CLI logs in another way ([`OTHER_LOGINS`], or an
+/// `apiKeyHelper`), nor where no file exists: a Mac keeps the login in its
+/// Keychain.
 async fn login_due_refresh() -> bool {
-    if std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some_and(|token| !token.is_empty()) {
+    if other_login_in_env(|key| std::env::var_os(key)) {
         return false;
     }
     let Some(dir) = config_dir() else { return false };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     login_due_in(&dir, now).await
+}
+
+/// Whether the environment the child inherits names another login.
+fn other_login_in_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    OTHER_LOGINS.iter().any(|key| var(key).is_some_and(|value| !value.is_empty()))
+}
+
+/// Whether the CLI's own `settings.json` names another login: `apiKeyHelper`,
+/// or one of [`OTHER_LOGINS`] in the `env` block it applies to itself. Read for
+/// key names alone, so a key's value is never held.
+fn other_login_in_settings(settings: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settings {
+        api_key_helper: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        env: std::collections::HashMap<String, serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<Settings>(settings).is_ok_and(|settings| {
+        settings.api_key_helper.is_some() || OTHER_LOGINS.iter().any(|key| settings.env.contains_key(*key))
+    })
 }
 
 /// The CLI's own config directory: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -184,6 +223,10 @@ fn config_dir() -> Option<PathBuf> {
 }
 
 async fn login_due_in(dir: &Path, now: Duration) -> bool {
+    let settings = tokio::fs::read_to_string(dir.join("settings.json")).await.unwrap_or_default();
+    if other_login_in_settings(&settings) {
+        return false;
+    }
     let Ok(text) = tokio::fs::read_to_string(dir.join(".credentials.json")).await else {
         return false;
     };
@@ -414,7 +457,35 @@ mod tests {
         assert!(login_due_in(&dir, expiry).await, "expiring");
         assert!(!login_due_in(&dir, expiry - Duration::from_secs(3_600)).await, "an hour left");
 
+        // A stale file beside a key the CLI's own settings hand it is never
+        // refreshed, so it must not hold probes back.
+        tokio::fs::write(dir.join("settings.json"), r#"{"env":{"ANTHROPIC_API_KEY":"sk-made-up"}}"#)
+            .await
+            .unwrap();
+        assert!(!login_due_in(&dir, expiry).await, "a key in settings");
+
         tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    /// Any login the CLI puts ahead of the stored one, in either place it
+    /// reads one from, lifts the hold. An empty variable is no login.
+    #[test]
+    fn another_login_lifts_the_hold() {
+        let env = |set: &'static str| {
+            move |key: &str| (key == set).then(|| std::ffi::OsString::from("1"))
+        };
+        for key in OTHER_LOGINS {
+            assert!(other_login_in_env(env(key)), "{key}");
+        }
+        assert!(!other_login_in_env(|_| None));
+        assert!(!other_login_in_env(|key| (key == "ANTHROPIC_API_KEY").then(Default::default)));
+        assert!(!other_login_in_env(env("CLAUDE_CODE_USE_POWERSHELL_TOOL")));
+
+        assert!(other_login_in_settings(r#"{"apiKeyHelper":"~/bin/key.sh"}"#));
+        assert!(other_login_in_settings(r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#));
+        assert!(!other_login_in_settings(r#"{"env":{"DISABLE_TELEMETRY":"1"},"model":"opus"}"#));
+        assert!(!other_login_in_settings(r#"{"apiKeyHelper":null}"#));
+        assert!(!other_login_in_settings(""));
     }
 }
 
