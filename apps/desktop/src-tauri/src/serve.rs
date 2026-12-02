@@ -28,7 +28,7 @@ use crate::{
     github::{self, MergeMethod},
     harness::Harness,
     issues::{self, IssuePriority, IssueQuery, IssueTracker},
-    events::ApprovalPolicy,
+    events::{ApprovalPolicy, CutCause},
     models::{Effort, ModelId},
     sink::Sink,
     store,
@@ -187,7 +187,7 @@ pub async fn run(port: u16) -> Result<()> {
         use tokio::signal::unix::{signal, SignalKind};
         if let Ok(mut term) = signal(SignalKind::terminate()) {
             term.recv().await;
-            shut_down(0).await;
+            shut_down(0, CutCause::Restart).await;
         }
     });
     // A login shell, which a heavy profile makes slow, so not before the bind.
@@ -252,14 +252,14 @@ pub async fn run_mac() -> Result<()> {
             _ = term.recv() => {}
             _ = int.recv() => {}
         }
-        shut_down(0).await;
+        shut_down(0, CutCause::Restart).await;
     });
     // Windows has no SIGTERM; a stop there is `TerminateProcess`, which no
     // handler sees. Ctrl-C reaches a server run in a console.
     #[cfg(windows)]
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
-            shut_down(0).await;
+            shut_down(0, CutCause::Restart).await;
         }
     });
 
@@ -420,7 +420,7 @@ async fn restart_when_idle() {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         eprintln!("[serve] restarting onto the binary now on disk");
-        shut_down(RESTART_CODE).await;
+        shut_down(RESTART_CODE, CutCause::Update).await;
     });
 }
 
@@ -486,7 +486,7 @@ fn restart_now() {
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         eprintln!("[serve] restarting now, as asked");
-        shut_down(RESTART_CODE).await;
+        shut_down(RESTART_CODE, CutCause::Update).await;
     });
 }
 
@@ -499,8 +499,10 @@ fn restart_now() {
 /// whatever is left is killed off the process table, walked *before* the
 /// agents went, so their reparented children are still named — and never off
 /// the session map alone, whose locks a stuck send can hold forever.
-async fn shut_down(code: i32) -> ! {
+async fn shut_down(code: i32, cause: CutCause) -> ! {
     crate::session::hold_sends();
+    // Before the agents go, while their turns and subagents can still be read.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), crate::restart::note_exit(cause)).await;
     #[cfg(feature = "desktop")]
     crate::remote_access::stop_on_exit();
     let me = std::process::id();
@@ -653,13 +655,17 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
         );
     }
 
-    if let Err(e) = store::reset_in_progress_sessions().await {
+    let cut = store::reset_in_progress_sessions().await.unwrap_or_else(|e| {
         eprintln!("[status reset err] {e}");
-    }
+        Vec::new()
+    });
     if let Err(e) = store::backfill_removed_worktrees().await {
         eprintln!("[worktree backfill err] {e}");
     }
     sweep_browser_profiles().await;
+    // Before the rearm, which arms what this schedules, and before the stall
+    // judge and the routines, which read it.
+    crate::restart::sweep(cut, &sink).await;
     crate::auto_continue::rearm(&sink).await;
     crate::usage::load().await;
 

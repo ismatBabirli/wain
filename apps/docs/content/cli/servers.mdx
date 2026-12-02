@@ -61,7 +61,13 @@ On a Mac with no Wain app, `start` installs a login agent. Its log is `~/.wain/s
 
 `start` never restarts a server that is already running, since that stops its agents. After `wain update`, it prints the command that restarts it onto the new version.
 
-`stop` stops the background server and removes the service. It removes only the server `wain server start` installed.
+`stop` stops the background server and removes the service. It removes only the server `wain server start` installed. Sessions it cuts off mid-turn stay stopped: nothing resumes them when the server starts again.
+
+### When the server restarts
+
+A server that restarts mid-turn (a crash, a reboot, an update, `systemctl --user restart wain`) picks every cut session back up on its own when it starts. Each one is told its last turn was cut off, so it checks what already happened, a push or a sent message, before it redoes anything. They resume two at a time, a few seconds apart, with bot chats after their tasks.
+
+A session does not resume when its cut is more than a day old, when it was cut again within ten minutes of resuming, or when the server started three times in fifteen minutes. `wain server stop`, the app's **Quit completely**, and a boat sandbox stopping on its timer count as deliberate stops, so nothing resumes after them either. A bot's task that does not resume tells its bot so.
 
 ### Public address
 

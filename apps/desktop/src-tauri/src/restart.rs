@@ -1,0 +1,627 @@
+//! Sessions a server restart cut off carry on by themselves (#165).
+//!
+//! The exiting server leaves each cut turn `in_progress` on the index and
+//! notes why it is going and which subagents it stops ([`note_exit`]); a
+//! deliberate stop writes [`wain_proto::STOP_FILE`] before it signals. The next
+//! start reads both ([`sweep`]) and schedules each cut session's resume on the
+//! auto-continue machinery, two at a time, bot chats last. The resume is a
+//! hidden prompt ([`prompt`]) saying what the cut stopped, so the agent checks
+//! a push or a send took effect before it redoes it. A crash, a kill or a power
+//! cut leaves no note, and reads as one.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::events::{AgentEvent, AgentEventPayload, CutCause, CutOutcome};
+use crate::harness::Harness;
+use crate::orchestration::SESSION_CHANGED;
+use crate::sink::Sink;
+use crate::store::{self, Cut, SessionIndexItem};
+
+/// Written by the exiting server: why it went, when, and what it cut.
+const EXIT_FILE: &str = "serve-exit.json";
+/// The last fifteen minutes of server starts, for the crash-loop guard.
+const STARTS_FILE: &str = "serve-starts.json";
+
+/// A cut older than this is not resumed: the machine came back days later.
+const MAX_AGE: Duration = Duration::hours(24);
+/// A cut this soon after the session's last resume is a crash loop.
+const AGAIN_WITHIN: Duration = Duration::minutes(10);
+/// Starts within [`LOOP_WINDOW`] that make a crash loop, this one included.
+const LOOP_STARTS: usize = 3;
+const LOOP_WINDOW: Duration = Duration::minutes(15);
+/// When the first resumes go out, and how far apart each pair is: each Claude
+/// Code child holds about 250 MB, so ten cuts never spawn ten agents at once.
+const FIRST: Duration = Duration::seconds(5);
+const GAP: Duration = Duration::seconds(10);
+
+#[derive(Serialize, Deserialize)]
+struct ExitNote {
+    cause: CutCause,
+    at: String,
+    /// Each session the exit cut, with the subagents it stopped. Holds a
+    /// session whose turn had ended while a subagent ran on, which the index
+    /// reads as `completed`.
+    #[serde(default)]
+    cut: HashMap<String, Vec<String>>,
+}
+
+/// Called by a server on its way out, once sends are held and before its
+/// agents are stopped.
+pub async fn note_exit(cause: CutCause) {
+    let Ok(home) = store::get_home_app_dir().await else { return };
+    let cut = crate::session::manager().cut_by_exit().await.into_iter().collect();
+    let note = ExitNote { cause, at: now(), cut };
+    let written = match serde_json::to_vec(&note) {
+        Ok(bytes) => store::write_atomic(&home.join(EXIT_FILE), bytes).await,
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = written {
+        eprintln!("[restart] could not note the exit: {e:#}");
+    }
+}
+
+/// The sessions this start resumes, for routines: a run resumed in its own
+/// session is not also run again.
+static RESUMING: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Whether this start is resuming `session_id`.
+pub fn resumes(session_id: &str) -> bool {
+    RESUMING.get().is_some_and(|ids| ids.contains(session_id))
+}
+
+/// Finds every session the last exit cut and schedules its resume, or logs
+/// why it does not resume. `reset` is what [`store::reset_in_progress_sessions`]
+/// just reset. Runs at start, before the stall judge and the routines, which
+/// both read what it writes.
+pub async fn sweep(reset: Vec<String>, sink: &Sink) {
+    let resumed = match sweep_in(reset, sink).await {
+        Ok(resumed) => resumed,
+        Err(e) => {
+            eprintln!("[restart] could not sweep: {e:#}");
+            HashSet::new()
+        }
+    };
+    let _ = RESUMING.set(resumed);
+}
+
+async fn sweep_in(reset: Vec<String>, sink: &Sink) -> Result<HashSet<String>> {
+    let home = store::get_home_app_dir().await?;
+    let exit: Option<ExitNote> =
+        take(&home.join(EXIT_FILE)).and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let stop = take(&home.join(wain_proto::STOP_FILE)).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string());
+    let now = Utc::now();
+    let looping = note_start(&home, now);
+
+    let items = store::read_index().await?;
+    let mut cut_ids: HashSet<&str> = reset.iter().map(String::as_str).collect();
+    if let Some(exit) = &exit {
+        cut_ids.extend(exit.cut.keys().map(String::as_str));
+    }
+    // A resume an earlier start scheduled that never went out, the server
+    // going down again first: judged again, and staggered with the rest.
+    let waiting = |i: &SessionIndexItem| i.cut.is_some() && i.continue_pending();
+    let cuts: Vec<&SessionIndexItem> =
+        items.iter().filter(|i| cut_ids.contains(i.session_id.as_str()) || waiting(i)).collect();
+    if cuts.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let stopped = match stop.as_deref() {
+        Some("quit") => Some(CutCause::Quit),
+        Some(_) => Some(CutCause::ServerStop),
+        None if sandbox_stopped(&home).await => Some(CutCause::SandboxStop),
+        None => None,
+    };
+    let alive = agents_alive();
+    let mut resume = Vec::new();
+    let mut reports = Vec::new();
+    for item in cuts {
+        let kind = kind_of(item).await;
+        let id = &item.session_id;
+        // Never resumed and never drawn: settled, an agent this build cannot
+        // run, a folder that is gone, or an agent that outlived the server
+        // and would share the conversation with a second one.
+        // A settled one is not reported either: its bot let it go.
+        let skipped = if item.archived {
+            Some(None)
+        } else if !item.harness.names_a_cli() {
+            Some(Some("this Wain cannot run its agent"))
+        } else if !tokio::fs::metadata(&item.cwd).await.is_ok_and(|m| m.is_dir()) {
+            Some(Some("its folder is gone"))
+        } else if alive.contains(&(id.clone(), program(item.harness).to_string())) {
+            Some(Some("its agent from before the restart is still running, cut off from Wain"))
+        } else {
+            None
+        };
+        if let Some(why) = skipped {
+            track(item, kind, "skipped", None);
+            if let Some(why) = why {
+                reports.push((id.clone(), why.to_string()));
+            }
+            continue;
+        }
+
+        let earlier = item.cut.as_ref().filter(|_| waiting(item));
+        let in_exit = exit.as_ref().and_then(|e| e.cut.get(id).map(|subagents| (e, subagents)));
+        let subagents = match (earlier, in_exit) {
+            (Some(cut), _) => cut.subagents.clone(),
+            (None, Some((_, subagents))) => subagents.clone(),
+            (None, None) => logged_subagents(id).await,
+        };
+        let at = match (earlier, &exit) {
+            (Some(cut), _) => cut.at.clone(),
+            (None, Some(exit)) => exit.at.clone(),
+            (None, None) => log_touched(id).await.unwrap_or_else(|| now.to_rfc3339()),
+        };
+        let cause = stopped
+            .or(earlier.map(|c| c.cause))
+            .or(exit.as_ref().map(|e| e.cause))
+            .unwrap_or(CutCause::Crash);
+        let cut = Cut { cause, subagents, at };
+        let outcome = judge(&cut, item.resumed_at.as_deref(), stopped.is_some(), looping, now);
+        track(item, kind, outcome_name(outcome), Some(cause));
+        if outcome == CutOutcome::Resumed {
+            resume.push((item, cut, kind));
+            continue;
+        }
+        if let Ok(seq) = store::next_seq_by_session_id(id).await {
+            log_line(id, item.harness, seq, outcome, &cut, sink).await;
+        }
+        match store::set_cut(id, &now.to_rfc3339(), true, cut).await {
+            Ok(Some(written)) => {
+                sink.emit(SESSION_CHANGED, &written).ok();
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[restart] {id}: {e:#}"),
+        }
+        reports.push((id.clone(), not_resumed(outcome, cause).to_string()));
+    }
+
+    // Bot chats last, so a bot finds its tasks already working.
+    resume.sort_by_key(|(_, _, kind)| *kind == "bot_chat");
+    let mut resumed = HashSet::new();
+    for (n, (item, cut, _)) in resume.iter().enumerate() {
+        let at = (now + FIRST + GAP * (n / 2) as i32).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        match store::set_cut(&item.session_id, &at, false, cut.clone()).await {
+            Ok(Some(written)) => {
+                sink.emit(SESSION_CHANGED, &written).ok();
+                resumed.insert(item.session_id.clone());
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[restart] could not schedule {}: {e:#}", item.session_id),
+        }
+    }
+
+    // After the resumes, so a report never wakes a bot chat ahead of them.
+    // A task that resumes reports when its resumed turn ends, as any does.
+    if !reports.is_empty() {
+        let wait = (FIRST + GAP * (resume.len() / 2 + 1) as i32).to_std().unwrap_or_default();
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            for (id, why) in reports {
+                let text = format!("(this task was cut off mid-turn by a server restart and has not resumed: {why}. The user can resume it.)");
+                if let Err(e) = crate::orchestration::report_to_parent(id, text, sink.clone()).await {
+                    eprintln!("[restart] report: {e:#}");
+                }
+            }
+        });
+    }
+    Ok(resumed)
+}
+
+/// What becomes of one cut. `stopped` is a deliberate stop, which outranks
+/// everything; `looping` is the server's own crash-loop guard.
+fn judge(cut: &Cut, resumed_at: Option<&str>, stopped: bool, looping: bool, now: DateTime<Utc>) -> CutOutcome {
+    let at = parse(&cut.at).unwrap_or(now);
+    if stopped {
+        CutOutcome::Stopped
+    } else if looping {
+        CutOutcome::CrashLoop
+    } else if now - at > MAX_AGE {
+        CutOutcome::TooOld
+    } else if resumed_at.and_then(parse).is_some_and(|r| r <= at && at - r < AGAIN_WITHIN) {
+        CutOutcome::CutAgain
+    } else {
+        CutOutcome::Resumed
+    }
+}
+
+/// How the wire spells `outcome`.
+fn outcome_name(outcome: CutOutcome) -> &'static str {
+    match outcome {
+        CutOutcome::Resumed => "resumed",
+        CutOutcome::CutAgain => "cut_again",
+        CutOutcome::Stopped => "stopped",
+        CutOutcome::TooOld => "too_old",
+        CutOutcome::CrashLoop => "crash_loop",
+    }
+}
+
+/// The reason a bot hears for its task not resuming.
+fn not_resumed(outcome: CutOutcome, cause: CutCause) -> &'static str {
+    match (outcome, cause) {
+        (CutOutcome::Stopped, CutCause::Quit) => "Wain was quit completely",
+        (CutOutcome::Stopped, CutCause::SandboxStop) => "its sandbox stopped on its timer",
+        (CutOutcome::Stopped, _) => "the server was stopped with `wain server stop`",
+        (CutOutcome::CutAgain, _) => "it was cut off again within ten minutes of resuming, so it stays put to avoid a loop",
+        (CutOutcome::TooOld, _) => "the cut was more than a day ago",
+        (CutOutcome::CrashLoop, _) => "the server started three times in fifteen minutes",
+        (CutOutcome::Resumed, _) => "it resumed",
+    }
+}
+
+/// Logs the `restart_cut` line. `seq` is the caller's, from the live child's
+/// counter where there is one.
+pub async fn log_line(session_id: &str, harness: Harness, seq: u64, outcome: CutOutcome, cut: &Cut, app: &Sink) {
+    let machine = Some(crate::platform::hostname()).filter(|h| !h.is_empty());
+    let payload =
+        AgentEventPayload::RestartCut { outcome, cause: cut.cause, subagents: cut.subagents.clone(), machine };
+    let event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
+    app.emit("agent_event", &event).ok();
+    if let Err(e) = store::append_session_event(session_id, event).await {
+        eprintln!("[restart] {session_id}: {e:#}");
+    }
+}
+
+/// The hidden prompt that resumes a cut session.
+pub async fn prompt(item: &SessionIndexItem, cut: &Cut) -> String {
+    format!("{}Then carry on.]", told(item, cut).await)
+}
+
+/// What a send beating the resume carries ahead of its own words.
+pub async fn note(item: &SessionIndexItem, cut: &Cut) -> String {
+    format!("{}Then answer the message below.]\n\n", told(item, cut).await)
+}
+
+async fn told(item: &SessionIndexItem, cut: &Cut) -> String {
+    let (call, asked) = last_turn(item, cut).await;
+    words(item.harness, cut, call.as_deref(), asked.as_deref())
+}
+
+/// [`told`]'s text, given what the log says the cut turn was doing.
+fn words(harness: Harness, cut: &Cut, call: Option<&str>, asked: Option<&str>) -> String {
+    let went = match cut.cause {
+        CutCause::Update => "restarted for an update",
+        CutCause::Quit | CutCause::ServerStop | CutCause::SandboxStop => "stopped",
+        CutCause::Restart | CutCause::Crash => "restarted",
+    };
+    let mut text = format!(
+        "[Wain: Wain's server {went} and cut your last turn off. Your processes and background tasks were stopped. "
+    );
+    if let Some(call) = call {
+        text += &format!("The call running at the cut was `{call}`, and the restart stopped it. ");
+    }
+    if !cut.subagents.is_empty() {
+        let names: Vec<String> = cut.subagents.iter().map(|d| format!("\"{d}\"")).collect();
+        text += &format!("Background subagents that were stopped: {}. ", names.join(", "));
+    }
+    // fx killed outright may not have written the prompt it was working on to
+    // its own history (harness/fx/fixtures/README.md), so it is said again.
+    if let (Harness::Fx, Some(asked)) = (harness, asked) {
+        text += &format!("In case your history lost it, the message you were working on was:\n\n<message>\n{asked}\n</message>\n\n");
+    }
+    text += "Before you redo anything, check whether it already happened: a push, deploy, merge, migration, sent message or posted comment. Don't repeat one that took effect. ";
+    if !cut.subagents.is_empty() {
+        text += "Restart the subagents you still need. ";
+    }
+    text
+}
+
+/// The tool call the newest turn left open, as one line, and the newest
+/// prompt where the reader or a relay wrote it.
+async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> (Option<String>, Option<String>) {
+    let at = parse(&cut.at);
+    let found = store::find_newest(&item.session_id, |events| cut_turn(events, &item.cwd, at));
+    found.await.ok().flatten().unwrap_or_default()
+}
+
+/// [`last_turn`] over one page of the log, oldest first; `None` where the page
+/// holds no prompt, so the caller reads further back. Only calls since the
+/// newest prompt or turn end count: one an earlier turn left open was not cut.
+/// A result or turn end logged from `cut` on is the exit's own doing: a
+/// graceful one kills the running call before its agent goes.
+fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Option<(Option<String>, Option<String>)> {
+    use AgentEventPayload as P;
+    let main = |e: &&AgentEvent| e.subagent.is_none();
+    let before = |e: &AgentEvent| cut.zip(parse(&e.ts)).is_none_or(|(cut, ts)| ts < cut);
+    let at = events.iter().rposition(|e| e.subagent.is_none() && matches!(e.payload, P::UserMessage { .. }))?;
+    let from = events
+        .iter()
+        .rposition(|e| e.subagent.is_none() && before(e) && matches!(e.payload, P::TurnCompleted { .. }))
+        .filter(|&end| end > at)
+        .unwrap_or(at);
+    let after = &events[from + 1..];
+    let done: HashSet<&str> = after
+        .iter()
+        .filter(|e| before(e))
+        .filter_map(|e| match &e.payload {
+            P::ToolCallCompleted { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let call = after.iter().rev().filter(main).find_map(|e| match &e.payload {
+        P::ToolCallStarted { call_id, name, tool_type, input, title, .. } if !done.contains(call_id.as_str()) => {
+            let line = crate::bots::tool_line(name, *tool_type, input, title.as_deref(), cwd);
+            Some(line.trim_start_matches("- ").to_string())
+        }
+        _ => None,
+    });
+    let asked = match &events[at].payload {
+        P::UserMessage { text, kickoff: false, .. } => Some(text.clone()),
+        _ => None,
+    };
+    Some((call, asked))
+}
+
+/// The subagents a crash left out, off the newest task set the log holds:
+/// the exit that would have noted them never ran.
+async fn logged_subagents(session_id: &str) -> Vec<String> {
+    let found = store::find_newest(session_id, |events| {
+        events.iter().rev().find_map(|e| match &e.payload {
+            AgentEventPayload::BackgroundTasksChanged { tasks } => Some(crate::session::subagents_of(tasks)),
+            _ => None,
+        })
+    });
+    found.await.ok().flatten().unwrap_or_default()
+}
+
+/// When the session's log last moved: as near to a crash as the next start
+/// can get.
+async fn log_touched(session_id: &str) -> Option<String> {
+    let path = store::get_session_path(session_id).await.ok()?;
+    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    Some(DateTime::<Utc>::from(modified).to_rfc3339())
+}
+
+/// One event per cut session: what it was and what became of it. Never its
+/// text, title or path.
+fn track(item: &SessionIndexItem, kind: &str, outcome: &str, cause: Option<CutCause>) {
+    crate::analytics::track(
+        "restart_cut",
+        json!({ "harness": item.harness, "kind": kind, "outcome": outcome, "cause": cause }),
+    );
+}
+
+/// `session`, `bot_chat`, `bot_task` or `routine`.
+async fn kind_of(item: &SessionIndexItem) -> &'static str {
+    if item.routine_run.is_some() {
+        "routine"
+    } else if crate::bots::chat_bot(item).await.is_some() {
+        "bot_chat"
+    } else if crate::bots::in_bot_tree(item).await {
+        "bot_task"
+    } else {
+        "session"
+    }
+}
+
+/// Records this start, answering whether it is the third in fifteen minutes:
+/// a server crash-looping, where each session's own guard alone would still
+/// let every cut session take the server down once.
+fn note_start(home: &Path, now: DateTime<Utc>) -> bool {
+    let path = home.join(STARTS_FILE);
+    let mut starts: Vec<i64> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    starts.retain(|&t| now.timestamp() - t < LOOP_WINDOW.num_seconds());
+    starts.push(now.timestamp());
+    if let Ok(bytes) = serde_json::to_vec(&starts) {
+        let _ = std::fs::write(&path, bytes);
+    }
+    starts.len() >= LOOP_STARTS
+}
+
+/// A boat sandbox stops on its timer, and the machine it wakes on was booted
+/// since the last server started. Counted as a deliberate stop: a resume on
+/// wake would spend a model call nobody asked for.
+async fn sandbox_stopped(home: &Path) -> bool {
+    booted_since(&home.join(crate::serve::PORT_FILE)) && crate::cloud_machine::boat_id().await.is_some()
+}
+
+/// Whether the machine booted after `file` was last written.
+#[cfg(target_os = "linux")]
+fn booted_since(file: &Path) -> bool {
+    let Ok(stat) = std::fs::read_to_string("/proc/stat") else { return false };
+    let Some(boot) = stat.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok()) else {
+        return false;
+    };
+    let Ok(written) = std::fs::metadata(file).and_then(|m| m.modified()) else { return false };
+    written.duration_since(std::time::UNIX_EPOCH).is_ok_and(|w| w.as_secs() < boot)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn booted_since(_: &Path) -> bool {
+    false
+}
+
+/// The program name each harness's agent runs as.
+fn program(harness: Harness) -> &'static str {
+    match harness {
+        Harness::ClaudeCode => "claude",
+        Harness::Codex => "codex",
+        Harness::Pi => "pi",
+        Harness::Fx => "fx",
+        Harness::Grok => "grok",
+        Harness::OpenCode => "opencode",
+        Harness::Other(_) => "",
+    }
+}
+
+/// Agents still running from a server killed outright, by session id and
+/// program name. A Linux server with no cgroup around it leaves them, where
+/// systemd and launchd take the whole tree. Every agent carries its session in
+/// `WAIN_SESSION_ID`, and so does everything it starts, so the program name
+/// tells the agent from a dev server it left. Only Linux reads another
+/// process's environment cheaply; elsewhere none is found.
+// shortcut: Windows' killed server leaves orphans too, and they are not seen;
+// reading a process's environment there means its PEB.
+fn agents_alive() -> HashSet<(String, String)> {
+    #[allow(unused_mut)]
+    let mut alive = HashSet::new();
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(environ) = std::fs::read(entry.path().join("environ")) else { continue };
+        let Some(session) = environ.split(|&b| b == 0).find_map(|v| v.strip_prefix(b"WAIN_SESSION_ID=")) else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        let session = String::from_utf8_lossy(session).into_owned();
+        // A script runs as its interpreter, `node /path/claude`, so its name
+        // is the second word.
+        for word in cmdline.split(|&b| b == 0).take(2) {
+            let name = Path::new(&*String::from_utf8_lossy(word)).file_name().map(|n| n.to_string_lossy().into_owned());
+            if let Some(name) = name {
+                alive.insert((session.clone(), name));
+            }
+        }
+    }
+    alive
+}
+
+/// Reads and deletes `path`, a note for this start alone.
+fn take(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    Some(bytes)
+}
+
+fn parse(at: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at).ok().map(|t| t.with_timezone(&Utc))
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut(at: DateTime<Utc>) -> Cut {
+        Cut { cause: CutCause::Crash, subagents: vec![], at: at.to_rfc3339() }
+    }
+
+    #[test]
+    fn a_cut_resumes_once_and_not_when_stopped_old_or_looping() {
+        let now = Utc::now();
+        let fresh = cut(now - Duration::minutes(1));
+        assert_eq!(judge(&fresh, None, false, false, now), CutOutcome::Resumed);
+        assert_eq!(judge(&fresh, None, true, true, now), CutOutcome::Stopped, "a deliberate stop outranks all");
+        assert_eq!(judge(&fresh, None, false, true, now), CutOutcome::CrashLoop);
+        assert_eq!(judge(&cut(now - Duration::hours(25)), None, false, false, now), CutOutcome::TooOld);
+
+        let resumed = (now - Duration::minutes(6)).to_rfc3339();
+        assert_eq!(judge(&fresh, Some(&resumed), false, false, now), CutOutcome::CutAgain, "cut 5 min after its resume");
+        let long_ago = (now - Duration::minutes(30)).to_rfc3339();
+        assert_eq!(judge(&fresh, Some(&long_ago), false, false, now), CutOutcome::Resumed, "cut 29 min after its resume");
+        let later = (now + Duration::minutes(1)).to_rfc3339();
+        assert_eq!(judge(&fresh, Some(&later), false, false, now), CutOutcome::Resumed, "a resume after the cut is not this cut's");
+    }
+
+    #[test]
+    fn the_third_start_in_fifteen_minutes_is_a_loop() {
+        let home = std::env::temp_dir().join(format!("wain-restart-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&home).unwrap();
+        let t = Utc::now();
+        assert!(!note_start(&home, t));
+        assert!(!note_start(&home, t + Duration::minutes(5)));
+        assert!(note_start(&home, t + Duration::minutes(10)));
+        // The first two have aged out by now.
+        assert!(!note_start(&home, t + Duration::minutes(40)));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    fn event(seq: u64, payload: serde_json::Value) -> AgentEvent {
+        let payload: AgentEventPayload = serde_json::from_value(payload).unwrap();
+        AgentEvent::mint("s".into(), Harness::Fx, seq, None, None, payload)
+    }
+
+    fn prompt_event(seq: u64, text: &str, kickoff: bool) -> AgentEvent {
+        event(seq, json!({
+            "type": "user_message", "text": text, "images": [], "issues": [], "baseline": null,
+            "queued": false, "from": null, "cwd": null, "kickoff": kickoff,
+        }))
+    }
+
+    fn started(seq: u64, id: &str, command: &str) -> AgentEvent {
+        event(seq, json!({
+            "type": "tool_call_started", "callId": id, "name": "Bash", "toolType": "shell",
+            "input": { "command": command }, "rawInput": null, "title": null,
+        }))
+    }
+
+    fn done(seq: u64, id: &str) -> AgentEvent {
+        event(seq, json!({
+            "type": "tool_call_completed", "callId": id,
+            "result": { "text": "", "isError": false },
+        }))
+    }
+
+    #[test]
+    fn the_cut_call_is_the_one_left_open_in_the_newest_turn() {
+        let events = [
+            prompt_event(0, "ship it", false),
+            started(1, "a", "cargo test"),
+            done(2, "a"),
+            started(3, "b", "git push origin main"),
+        ];
+        let (call, asked) = cut_turn(&events, "/p", None).unwrap();
+        assert_eq!(call.as_deref(), Some("ran git push origin main"));
+        assert_eq!(asked.as_deref(), Some("ship it"));
+
+        let mut ended = events.to_vec();
+        ended.push(event(4, json!({
+            "type": "turn_completed", "status": "success", "stopReason": null, "finalText": null,
+            "usage": null, "durationMs": null, "head": null, "authFailed": false,
+        })));
+        assert_eq!(cut_turn(&ended, "/p", None).unwrap().0, None, "a call left open before the turn ended was not cut");
+
+        let resumed = [prompt_event(0, "[Wain: …]", true), started(1, "c", "ls")];
+        assert_eq!(cut_turn(&resumed, "/p", None).unwrap(), (Some("ran ls".into()), None), "Wain's own prompt is not restated");
+        assert_eq!(cut_turn(&[started(0, "d", "ls")], "/p", None), None, "no prompt on the page: read further back");
+
+        let mut killed = ended.clone();
+        killed.insert(4, done(4, "b"));
+        for (e, ts) in killed.iter_mut().zip(["12:00:00", "12:00:01", "12:00:02", "12:00:03", "12:00:09", "12:00:09"]) {
+            e.ts = format!("2026-12-02T{ts}.000Z");
+        }
+        let exit = parse("2026-12-02T12:00:05+00:00");
+        assert_eq!(cut_turn(&killed, "/p", None).unwrap().0, None);
+        assert_eq!(
+            cut_turn(&killed, "/p", exit).unwrap().0.as_deref(),
+            Some("ran git push origin main"),
+            "a result and a turn end the exit's own kill logged leave the call cut",
+        );
+    }
+
+    #[test]
+    fn the_resume_names_the_call_the_subagents_and_restates_for_fx() {
+        let cut = Cut { cause: CutCause::Update, subagents: vec!["Review the diff".into()], at: now() };
+        let text = words(Harness::Fx, &cut, Some("ran git push"), Some("ship it"));
+        assert!(text.starts_with("[Wain: Wain's server restarted for an update and cut your last turn off."));
+        assert!(text.contains("The call running at the cut was `ran git push`, and the restart stopped it."));
+        assert!(text.contains(r#"Background subagents that were stopped: "Review the diff"."#));
+        assert!(text.contains("<message>\nship it\n</message>"));
+        assert!(text.contains("Restart the subagents you still need."));
+
+        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now() };
+        let text = words(Harness::ClaudeCode, &plain, None, Some("ship it"));
+        assert!(!text.contains("<message>"), "only fx is told its prompt again");
+        assert!(!text.contains("subagents"));
+        assert!(text.contains("check whether it already happened"));
+    }
+
+    #[test]
+    fn an_unknown_cause_on_the_index_reads_as_a_restart() {
+        let cut: Cut = serde_json::from_str(r#"{"cause":"solar_flare","at":"2026-12-02T10:00:00Z"}"#).unwrap();
+        assert_eq!(cut.cause, CutCause::Restart);
+        let cut: Cut = serde_json::from_str(r#"{"cause":"update","at":"2026-12-02T10:00:00Z"}"#).unwrap();
+        assert_eq!(cut.cause, CutCause::Update);
+    }
+}

@@ -448,11 +448,19 @@ static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// slept runs on the first tick after it wakes.
 pub async fn run(sink: Sink) {
     // A run cut off by a restart never reports its end: its child died with the
-    // server that spawned it. Tried once more, and given up on if that one is
-    // cut off too.
+    // server that spawned it. It resumes in its own session where the restart
+    // sweep resumes that (#165), else it is tried once more as a fresh run;
+    // either way it is given up on if that one is cut off too.
+    let mut resumed = Vec::new();
     let interrupted = edit(|list| {
         let mut any = false;
         for r in list.iter_mut().filter(|r| r.run_session.is_some()) {
+            if let Some(session) = r.run_session.clone().filter(|s| crate::restart::resumes(s)) {
+                r.run_is_retry = true;
+                resumed.push((session, r.id.clone(), run_cap(&r.schedule)));
+                any = true;
+                continue;
+            }
             r.run_session = None;
             if r.run_is_retry {
                 r.run_is_retry = false;
@@ -467,6 +475,14 @@ pub async fn run(sink: Sink) {
     .await;
     if matches!(interrupted, Ok(true)) {
         sink.emit(ROUTINES_CHANGED, ()).ok();
+    }
+    for (session_id, id, cap) in resumed {
+        RUNNING.lock().unwrap().insert(session_id.clone(), id);
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(cap).await;
+            time_out(&session_id, cap, &sink).await;
+        });
     }
     loop {
         tokio::select! {
