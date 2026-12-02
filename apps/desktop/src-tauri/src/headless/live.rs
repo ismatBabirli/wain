@@ -46,6 +46,8 @@ pub const COMMANDS: &[&str] = &[
     "server_browser_done",
     "server_browser_nav",
     "server_browser_dialog",
+    "server_browser_setup",
+    "server_browser_setup_retry",
 ];
 
 /// The event every client hears when a session's server tabs or driver
@@ -1158,6 +1160,24 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             super::answer_dialog(tab, accept, text)?;
             Answer::Now(Ok(Value::Null))
         }
+        // The browser and ffmpeg apart: a pane waits on the browser alone,
+        // where ffmpeg only matters to a recording.
+        "server_browser_setup" => later(async {
+            #[cfg(target_os = "linux")]
+            let ffmpeg = json!(crate::ffmpeg::setup());
+            #[cfg(not(target_os = "linux"))]
+            let ffmpeg = Value::Null;
+            Ok(json!({ "browser": super::download::setup().await, "ffmpeg": ffmpeg }))
+        }),
+        "server_browser_setup_retry" => {
+            may_launch()?;
+            crate::spawn(async {
+                super::download::retry().await;
+                #[cfg(target_os = "linux")]
+                crate::ffmpeg::retry().await;
+            });
+            Answer::Now(Ok(Value::Null))
+        }
         other => return Err(format!("unknown command {other}")),
     })
 }
@@ -1370,6 +1390,21 @@ mod tests {
         let held = super::super::TABS.lock().unwrap().iter().find(|t| t.id == -4343).map(|t| t.dialog.clone());
         assert_eq!(held, Some(None), "released with the drive");
         super::super::TABS.lock().unwrap().retain(|t| t.id != -4343);
+    }
+
+    /// What a client's pane decodes: the browser's state, ffmpeg's apart.
+    #[tokio::test]
+    async fn setup_answers_the_browser_and_ffmpeg_apart() {
+        let frames = Arc::new(Frames::default());
+        let Answer::Later(answer) = call(51, &frames, "server_browser_setup", Value::Null) else {
+            panic!("setup reads the home in a task");
+        };
+        let answer = answer.await.unwrap();
+        let state = answer["browser"]["state"].as_str().unwrap_or_default().to_string();
+        assert!(["absent", "setting_up", "ready", "failed"].contains(&state.as_str()), "{answer}");
+        assert!(answer.get("ffmpeg").is_some());
+        #[cfg(not(target_os = "linux"))]
+        assert!(answer["ffmpeg"].is_null());
     }
 
     /// Closing the last tab ends the drive, so the agent is not left behind a

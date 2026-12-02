@@ -17,6 +17,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use tokio::{fs, sync::Notify};
 
+use crate::download::{Failure, Setup};
+
 #[derive(Deserialize)]
 struct Pins {
     version: String,
@@ -47,7 +49,7 @@ enum Status {
     Idle,
     Downloading { received: u64, total: u64 },
     Unpacking,
-    Failed(String),
+    Failed(anyhow::Error),
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status::Idle);
@@ -92,8 +94,8 @@ pub fn missing() -> String {
             (received * 100).checked_div(*total).unwrap_or(0)
         ),
         Status::Unpacking => "this server is still downloading it (unpacking); try again in a minute".into(),
-        Status::Failed(reason) => {
-            format!("this server could not download it ({reason}) and is trying again; ask in a minute")
+        Status::Failed(e) => {
+            format!("this server could not download it ({e:#}) and is trying again; ask in a minute")
         }
         Status::Idle => "this server is still downloading it (0%); try again in a minute".into(),
     };
@@ -127,6 +129,31 @@ pub async fn prefetch() {
     run(dir, pin).await;
 }
 
+/// The prefetch again, at once and whatever the disk says: a reader's Retry.
+pub async fn retry() {
+    let Some(pin) = pin() else { return };
+    if crate::recording::on_system().is_some() || installed().is_some() {
+        return;
+    }
+    run(dir(), pin).await;
+}
+
+/// This server's ffmpeg, for a client's pane: ready where the system has one.
+pub fn setup() -> Setup {
+    if crate::recording::on_system().is_some() || installed().is_some() {
+        return Setup::Ready;
+    }
+    if pin().is_none() {
+        return Setup::Failed(Failure::Unsupported);
+    }
+    match &*STATUS.lock().unwrap() {
+        Status::Downloading { received, total } => Setup::setting_up(*received, *total),
+        Status::Unpacking => Setup::setting_up(1, 1),
+        Status::Failed(e) => Setup::Failed(crate::download::failure(e)),
+        Status::Idle => Setup::Absent,
+    }
+}
+
 /// Download with backoff. Each failure is reported as it happens; the next
 /// ask wakes the wait rather than starting a second loop.
 async fn run(dir: PathBuf, pin: &'static Pin) {
@@ -148,7 +175,7 @@ async fn run(dir: PathBuf, pin: &'static Pin) {
             }
             Err(e) => {
                 eprintln!("[ffmpeg download err] {e:#}");
-                set(Status::Failed(format!("{e:#}")));
+                set(Status::Failed(e));
                 let Some(secs) = backoff.get(attempt) else { break };
                 attempt += 1;
                 tokio::select! {

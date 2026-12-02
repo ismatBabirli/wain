@@ -127,3 +127,42 @@ describe("the store, through its events", () => {
     expect(invoke).toHaveBeenCalledWith("server_browser_take", expect.objectContaining({ sessionId: "s2", tab: 5, device: "Mac" }));
   });
 });
+
+describe("setupView", () => {
+  it("shows a percentage while the server fetches, held under 100", () => {
+    expect(sb.setupView({ state: "setting_up", percent: 42 })).toEqual({ kind: "setting_up", percent: 42 });
+    expect(sb.setupView({ state: "setting_up", percent: 100 })).toEqual({ kind: "setting_up", percent: 99 });
+    expect(sb.setupView({ state: "setting_up" })).toEqual({ kind: "setting_up", percent: 0 });
+  });
+
+  it("names each failure, with Retry everywhere but an unsupported machine", () => {
+    expect(sb.setupView({ state: "failed", reason: "disk" })).toEqual({ kind: "failed", reason: "disk", host: null, detail: null, retry: true });
+    expect(sb.setupView({ state: "failed", reason: "network", host: "downloads.wainhq.com" })).toMatchObject({
+      reason: "network",
+      host: "downloads.wainhq.com",
+      retry: true,
+    });
+    expect(sb.setupView({ state: "failed", reason: "unsupported" })).toMatchObject({ reason: "unsupported", retry: false });
+    expect(sb.setupView({ state: "failed", reason: "other", detail: "the archive did not contain ffmpeg" })).toMatchObject({
+      reason: "other",
+      detail: "the archive did not contain ffmpeg",
+      retry: true,
+    });
+  });
+
+  it("draws nothing once ready, while idle, or for a shape it cannot read", () => {
+    expect(sb.setupView({ state: "ready" })).toBeNull();
+    expect(sb.setupView({ state: "absent" })).toBeNull();
+    expect(sb.setupView({ state: "fetching_faster" })).toBeNull();
+    expect(sb.setupView(null)).toBeNull();
+    expect(sb.setupView("ready")).toBeNull();
+    // A reason a newer server adds still reads as a failure the reader can retry.
+    expect(sb.setupView({ state: "failed", reason: "quota" })).toMatchObject({ reason: "other", retry: true });
+  });
+
+  it("asks the server for its prefetch again", async () => {
+    invoke.mockClear();
+    await sb.retrySetup("vps");
+    expect(invoke).toHaveBeenCalledWith("server_browser_setup_retry", {});
+  });
+});

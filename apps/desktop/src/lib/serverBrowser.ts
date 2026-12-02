@@ -1,5 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { DOING, selectServerTab, serverPick } from "@/lib/browser";
 import { channel } from "@/lib/channel";
@@ -260,6 +260,75 @@ export async function sendInput(sessionId: string, tab: number, events: Input[])
   const wasSlow = (was ?? 0) >= SLOW;
   lag.set(sessionId, next);
   if (wasSlow !== next >= SLOW || next >= SLOW) notify();
+}
+
+// --- Setting up -------------------------------------------------------------------
+
+/// Why a server could not fetch its browser, as `download::Failure` says it.
+export type SetupFailure = "disk" | "network" | "unsupported" | "other";
+
+/// What a pane draws while a server's browser is not ready yet.
+export type SetupView =
+  | { kind: "setting_up"; percent: number }
+  | { kind: "failed"; reason: SetupFailure; host: string | null; detail: string | null; retry: boolean };
+
+/// A server's `server_browser_setup` answer for its browser, read leniently:
+/// null once it is ready, while nothing is fetching, and for any shape this
+/// build cannot spell.
+export function setupView(browser: unknown): SetupView | null {
+  if (!browser || typeof browser !== "object") return null;
+  const b = browser as Record<string, unknown>;
+  const text = (v: unknown) => (typeof v === "string" && v ? v : null);
+  if (b.state === "setting_up") {
+    const percent = typeof b.percent === "number" && Number.isFinite(b.percent) ? b.percent : 0;
+    return { kind: "setting_up", percent: Math.min(99, Math.max(0, Math.round(percent))) };
+  }
+  if (b.state !== "failed") return null;
+  const known = ["disk", "network", "unsupported"] as const;
+  const reason = known.find((r) => r === b.reason) ?? "other";
+  // No Retry where the machine itself is the reason.
+  return { kind: "failed", reason, host: text(b.host), detail: text(b.detail), retry: reason !== "unsupported" };
+}
+
+const SETUP_POLL = 1000;
+const SETUP_POLL_UNANSWERED = 5000;
+
+/// `server`'s browser setup while `on`, polled until it is ready. Null once
+/// ready, and from a server older than the command.
+export function useServerSetup(server: ServerId | null, on = true): SetupView | null {
+  const [view, setView] = useState<SetupView | null>(null);
+  useEffect(() => {
+    setView(null);
+    if (!server || !on) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      let wait = SETUP_POLL;
+      try {
+        const answer = await invoke<{ browser?: { state?: string } }>("server_browser_setup", {}, server);
+        if (!live) return;
+        setView(setupView(answer?.browser));
+        if (answer?.browser?.state === "ready") return;
+      } catch (e) {
+        if (!live) return;
+        setView(null);
+        if (String(e).includes("unknown command")) return;
+        wait = SETUP_POLL_UNANSWERED;
+      }
+      timer = setTimeout(() => void poll(), wait);
+    };
+    void poll();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [server, on]);
+  return view;
+}
+
+/// The server's prefetch again, Chromium then ffmpeg; the next poll shows it.
+export function retrySetup(server: ServerId) {
+  return invoke("server_browser_setup_retry", {}, server);
 }
 
 // --- Frames ---------------------------------------------------------------------

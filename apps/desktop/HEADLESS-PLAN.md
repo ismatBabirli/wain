@@ -271,6 +271,24 @@ pixel size: `deviceWidth`×`deviceHeight` is the viewport in CSS pixels.
   otherwise) for the client to draw; a drive ending accepts any still open, as
   the agent's browser always has.
 
+**Setting up.** What the server fetches for itself (#169), for a pane that
+waits on it:
+
+- `server_browser_setup {}` answers `{browser, ffmpeg}`, each
+  `{"state":"absent"}`, `{"state":"setting_up","percent"}`, `{"state":"ready"}`
+  or `{"state":"failed","reason",…}`. `percent` covers Chromium and the pack's
+  zips as one download and stays under 100 until it is ready. `reason` is
+  `disk` (a full disk or quota met anywhere in the fetch), `network` with the
+  `host` that never answered, `unsupported` (no build for this OS or arch), or
+  `other` with its `detail`. `ffmpeg` is `null` off Linux and never holds the
+  browser: only a recording wants it.
+- `server_browser_setup_retry {}` starts the prefetch again, whatever the disk
+  says, waking a loop in its backoff or one that gave up. It answers at once;
+  the next poll shows it.
+
+A server from before them answers `unknown command`, and the client draws no
+setup state.
+
 **A drive outlives its tab, not its last one.** It belongs to the session, so a
 closed popup leaves the reader driving its opener. Closing the session's last
 tab hands the browser back as Done does, login kept: no client could show a Done
