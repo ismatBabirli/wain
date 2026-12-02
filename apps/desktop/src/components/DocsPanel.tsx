@@ -11,6 +11,7 @@ import {
 import FileIcon from "@/components/FileIcon";
 import MarkdownDoc from "@/components/MarkdownDoc";
 import ShortcutKeys from "@/components/ShortcutKeys";
+import { HintBlock } from "@/components/ui/kbd";
 import {
   Tooltip,
   TooltipContent,
@@ -214,13 +215,15 @@ function Chip({
         </div>
       </TooltipTrigger>
 
-      {/* Nothing to say where the chord cannot fire, and an empty box under the
-          cursor is worse than no box — so the tooltip is withheld outright
-          rather than drawn holding nothing. */}
+      {/* Nothing to say where the chord cannot fire or hints are off, and an
+          empty box under the cursor is worse than no box — so the tooltip is
+          withheld outright rather than drawn holding nothing. */}
       {chord && (
-        <TooltipContent side="bottom" className="px-1.5">
-          <ShortcutKeys ids={["subtab.prev", "subtab.next"]} />
-        </TooltipContent>
+        <HintBlock>
+          <TooltipContent side="bottom" className="px-1.5">
+            <ShortcutKeys ids={["subtab.prev", "subtab.next"]} />
+          </TooltipContent>
+        </HintBlock>
       )}
     </Tooltip>
   );

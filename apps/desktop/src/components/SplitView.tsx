@@ -6,6 +6,7 @@ import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import GitBranchIcon from "@/components/icons/GitBranchIcon";
 import { Button } from "@/components/ui/button";
 import ShortcutKeys, { DigitKeys } from "@/components/ShortcutKeys";
+import { HintBlock } from "@/components/ui/kbd";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useHasDraft } from "@/hooks/useDraft";
 import type { PaneState } from "@/hooks/useSessions";
@@ -300,9 +301,12 @@ function PaneHeader({
               <X />
             </Button>
           </TooltipTrigger>
-          <TooltipContent>
-            <ShortcutKeys ids={["tab.close"]} />
-          </TooltipContent>
+          {/* Keys are all it says, so hints off means no tooltip at all. */}
+          <HintBlock>
+            <TooltipContent>
+              <ShortcutKeys ids={["tab.close"]} />
+            </TooltipContent>
+          </HintBlock>
         </Tooltip>
       )}
     </div>

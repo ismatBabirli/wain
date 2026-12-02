@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -74,5 +76,31 @@ describe("HintBlock", () => {
     expect(block()).toBe("or swipe the sidebar");
     setShortcutHints(false);
     expect(block()).toBe("trigger");
+  });
+});
+
+// A tooltip is a hint surface, so one holding nothing but keys opens as an
+// empty box with hints off unless a `HintBlock` takes it away whole.
+describe("a tooltip of keys alone", () => {
+  it("sits inside a HintBlock", () => {
+    const src = join(__dirname, "../..");
+    const bare: string[] = [];
+    for (const file of readdirSync(src, { recursive: true }) as string[]) {
+      if (!file.endsWith(".tsx") || file.startsWith("demo/")) continue;
+      const code = readFileSync(join(src, file), "utf8");
+      for (const m of code.matchAll(/<TooltipContent\b[^>]*>([\s\S]*?)<\/TooltipContent>/g)) {
+        const words = m[1]
+          .replace(/\{\/\*[\s\S]*?\*\/\}/g, "")
+          .replace(/<(ShortcutKeys|DigitKeys|Kbd|KbdGroup)\b[\s\S]*?(\/>|<\/\1>)/g, "")
+          .replace(/<\/?(Kbd|KbdGroup)>/g, "")
+          .replace(/[\s{}()]/g, "");
+        if (words) continue;
+        const before = code.slice(0, m.index);
+        if (before.lastIndexOf("<HintBlock") <= before.lastIndexOf("</HintBlock>")) {
+          bare.push(`${file}:${before.split("\n").length}`);
+        }
+      }
+    }
+    expect(bare).toEqual([]);
   });
 });
