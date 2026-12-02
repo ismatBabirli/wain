@@ -116,7 +116,8 @@ for _ in $(seq 30); do [ -s "$HOME/.wain/serve-token" ] && break; sleep 1; done
 step "Waiting for the server to fetch its browser and ffmpeg"
 fetched() {
   log=$(journalctl --user -u wain -o cat --no-pager 2>/dev/null) || return 1
-  if grep -E '\[headless\] Chromium is not ready|waits for its first use' <<<"$log" >&2; then
+  if grep -qE '(Chromium|\[ffmpeg\] .*) is not ready|waits for its first use' <<<"$log"; then
+    grep -E 'is not ready|waits for its first use|download err\]' <<<"$log" | tail -n 4 >&2
     echo "the server did not fetch its browser and ffmpeg; see journalctl --user -u wain" >&2
     exit 1
   fi
