@@ -69,6 +69,8 @@ A server that restarts mid-turn (a crash, a reboot, an update, `systemctl --user
 
 A session does not resume when its cut is more than a day old, when it was cut again within ten minutes of resuming, or when the server started three times in fifteen minutes. `wain server stop`, the app's **Quit completely**, and a boat sandbox stopping on its timer count as deliberate stops, so nothing resumes after them either. A bot's task that does not resume tells its bot so, unless the server was stopped on purpose or kept restarting.
 
+The chat shows one muted line where the turn was cut: "Resumed after a restart", or the reason it did not resume. While a session waits its turn to resume, the desktop app shows **Resuming after a restart…** above the composer, with **Cancel**, and a waiting mark on its sidebar row. A session that did not resume is marked unread and shows **Resume** there instead, as does one whose resume you cancelled. Sending any message also carries on, and the agent is still told its last turn was cut.
+
 ### Public address
 
 ```bash

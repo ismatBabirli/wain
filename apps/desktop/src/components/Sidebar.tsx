@@ -3417,7 +3417,11 @@ function SessionRow({
   // The trailing slot is drawing a spinner or an orb rather than a timestamp.
   // An offline row's mark stays under the cursor like the orb does, since its
   // tooltip is the only place the reason is said.
-  const live = !!offline || (marksLive && pr?.checksState === "RUNNING") || status === "in_progress";
+  // A restart's resume is due (#165): marked, so the reader does not type
+  // "continue" over it.
+  const resuming = !!item.cut && !!item.continueAt && !item.continueOff && status !== "in_progress";
+  const live =
+    !!offline || (marksLive && pr?.checksState === "RUNNING") || status === "in_progress" || resuming;
   // While the jump modifier is held, this row's digit takes the slot.
   const digit = useJumpDigit(item.sessionId);
 
@@ -3682,6 +3686,15 @@ function SessionRow({
                 <ChecksRunningIcon className="mr-[3px]" />
               ) : status === "in_progress" ? (
                 <Orb state="working" label="Working" />
+              ) : resuming ? (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="pointer-events-auto flex">
+                      <Orb state="waiting" label="Resumes after a restart" />
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>Resumes after a restart</TooltipContent>
+                </Tooltip>
               ) : (
                 relativeTime(item.modified)
               )}

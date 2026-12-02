@@ -11,7 +11,10 @@ import { PartyChip, type Party } from "@/components/chat/PartyChip";
 import { useSecretParties } from "@/hooks/useSecretParties";
 import { compactTokens, resetTime } from "@/lib/format";
 import { isModClick } from "@/lib/platform";
+import { restartLine } from "@/lib/restartCut";
+import { cloudServer, serverName } from "@/lib/servers";
 import { drawsFailure, drawsSecretAnswer } from "@/lib/transcript";
+import { LOCAL, serverOfSession } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type { AgentEvent, Bot, FileEdit, SecretTask, ToolResult } from "@/types/events";
 
@@ -244,6 +247,21 @@ export default function EventRow({
 
     case "notice":
       return <Notice wrap>{payload.text}</Notice>;
+
+    // Muted, never yellow or red: a resume asks nothing of the reader, and a
+    // restart is no failure of the turn (#165). Only a remote session names its
+    // server, by the name the reader gave it.
+    case "restart_cut": {
+      const server = serverOfSession(event.sessionId);
+      const machine = server !== LOCAL && !cloudServer(server) ? serverName(server) : null;
+      const text = restartLine(payload, machine);
+      if (!text) return null;
+      return (
+        <Notice wrap={payload.outcome !== "resumed"}>
+          {text.split("`").map((part, i) => (i % 2 ? <span key={i} className="font-mono text-code">{part}</span> : part))}
+        </Notice>
+      );
+    }
 
     case "rate_limited": {
       // Only actionable reports reach here — the mapper drops the healthy ones

@@ -358,6 +358,7 @@ const RENDERS = new Set([
   "permission_denied",
   "notice",
   "secret_answered",
+  "restart_cut",
 ]);
 
 /// A card a newer one replaced closes silently: the newer card is the row.
@@ -702,8 +703,14 @@ function groupTurns(events: AgentEvent[], subagentIds: Set<string>): Turn[] {
       continue;
     }
 
-    // Where a secret went is always in view, never folded behind tool calls.
-    if (event.payload.type === "merge_card" || event.payload.type === "issue_card" || drawsSecretLine(event.payload)) {
+    // Where a secret went, and what a restart did to the turn, are always in
+    // view, never folded behind tool calls.
+    if (
+      event.payload.type === "merge_card" ||
+      event.payload.type === "issue_card" ||
+      event.payload.type === "restart_cut" ||
+      drawsSecretLine(event.payload)
+    ) {
       current.cards.push(event);
       continue;
     }

@@ -174,7 +174,10 @@ async fn sweep_in(reset: Vec<String>, sink: &Sink) -> Result<HashSet<String>> {
         if let Ok(seq) = store::next_seq_by_session_id(id).await {
             log_line(id, item.harness, seq, outcome, &cut, sink).await;
         }
-        match store::set_cut(id, &now.to_rfc3339(), true, cut).await {
+        // A bot's task says why on its row of the bot's "Waiting on you" card,
+        // and a need also keeps the stall judge from waking the bot about it.
+        let need = (kind == "bot_task").then(|| need_line(outcome).to_string());
+        match store::set_cut(id, &now.to_rfc3339(), true, cut, need).await {
             Ok(Some(written)) => {
                 sink.emit(SESSION_CHANGED, &written).ok();
             }
@@ -189,7 +192,7 @@ async fn sweep_in(reset: Vec<String>, sink: &Sink) -> Result<HashSet<String>> {
     let mut resumed = HashSet::new();
     for (n, (item, cut, _)) in resume.iter().enumerate() {
         let at = (now + FIRST + GAP * (n / 2) as i32).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        match store::set_cut(&item.session_id, &at, false, cut.clone()).await {
+        match store::set_cut(&item.session_id, &at, false, cut.clone(), None).await {
             Ok(Some(written)) => {
                 sink.emit(SESSION_CHANGED, &written).ok();
                 resumed.insert(item.session_id.clone());
@@ -260,12 +263,28 @@ fn not_resumed(outcome: CutOutcome, cause: CutCause) -> &'static str {
     }
 }
 
+/// A not-resumed task's need line on its bot's card, as the reader reads it.
+fn need_line(outcome: CutOutcome) -> &'static str {
+    match outcome {
+        CutOutcome::CutAgain => "Cut off by a restart twice",
+        CutOutcome::Stopped => "Stopped with the server",
+        _ => "Cut off by a restart",
+    }
+}
+
 /// Logs the `restart_cut` line. `seq` is the caller's, from the live child's
 /// counter where there is one.
 pub async fn log_line(session_id: &str, harness: Harness, seq: u64, outcome: CutOutcome, cut: &Cut, app: &Sink) {
     let machine = Some(crate::platform::hostname()).filter(|h| !h.is_empty());
     let payload =
-        AgentEventPayload::RestartCut { outcome, cause: cut.cause, subagents: cut.subagents.clone(), machine };
+        AgentEventPayload::RestartCut {
+            outcome,
+            cause: cut.cause,
+            subagents: cut.subagents.clone(),
+            machine,
+            // Whole seconds, which every client's date parser reads.
+            at: parse(&cut.at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        };
     let event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
     app.emit("agent_event", &event).ok();
     if let Err(e) = store::append_session_event(session_id, event).await {

@@ -375,7 +375,11 @@ subagents: Array<string>,
 /**
  * The host name of the machine that restarted, where it has one.
  */
-machine?: string, } | { "type": "agent_switched", from: Harness, to: Harness, 
+machine?: string, 
+/**
+ * When the turn was cut, RFC3339: a cut too old to resume says how old.
+ */
+at?: string, } | { "type": "agent_switched", from: Harness, to: Harness, 
 /**
  * `to` picks its own earlier conversation in this session back up,
  * so it is handed only what happened since it left.

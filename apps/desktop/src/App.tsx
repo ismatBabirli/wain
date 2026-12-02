@@ -4939,11 +4939,11 @@ function App() {
                   Your next message goes to {AGENT_LABELS[harness]}
                 </p>
               </div>
-            ) : selectedItem?.continueAt && !selectedItem.cut && (
-              // A restart's resume (`cut`) gets a notice of its own (#165).
+            ) : selectedItem?.continueAt && (
               <AutoContinueNotice
                 at={selectedItem.continueAt}
                 off={selectedItem.continueOff}
+                cut={!!selectedItem.cut}
                 onToggle={(on) =>
                   void invoke("set_auto_continue", { sessionId: selectedItem.sessionId, on }).catch(
                     setError,
