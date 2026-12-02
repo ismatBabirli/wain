@@ -12,6 +12,13 @@
 //! library's own needs show up a pass after it lands. The folder is rebuilt
 //! once per server start, so a library apt installed since then wins.
 //!
+//! **Fonts fill gaps too.** A machine with no fontconfig of its own gets
+//! Wain's whole config and every font in the zip. One with its own config
+//! keeps it, and gets Wain's CJK and colour emoji fonts only where `fc-list`
+//! finds its own fonts lack them: `gaps.conf` includes the system's config
+//! first, so its fonts still win for Latin, then Wain's rules, with every
+//! other font of Wain's rejected. A machine that covers them fetches nothing.
+//!
 //! **Chromium's command alone carries it.** `LD_LIBRARY_PATH` and
 //! `FONTCONFIG_FILE` go on that `Command`, never on the server's environment,
 //! or every agent's shell and `git` would load the pack's libraries too.
@@ -20,7 +27,7 @@
 //! <home>/chromium/libs/<pack>/   lib/, licenses/, manifest.json
 //! <home>/chromium/libs/active/   links to what this machine lacks
 //! <home>/chromium/fonts/<pack>/  fonts/, fonts.conf.in, licenses/, manifest.json,
-//!                                and the fonts.conf and cache/ written from it
+//!                                and the fonts.conf, gaps.conf and cache/ written from it
 //! ```
 
 use std::collections::{BTreeSet, HashMap};
@@ -92,26 +99,95 @@ pub(super) fn libs(dir: &Path) -> Option<Item> {
     (!into.join("manifest.json").is_file()).then(|| pin.item(into, "manifest.json"))
 }
 
-/// The font zip, where the machine has no fontconfig of its own and it is not
-/// on disk yet. Without a config Chromium 158's renderer aborts on its first page.
-pub(super) fn fonts(dir: &Path) -> Option<Item> {
-    if !cfg!(target_os = "linux") || system_fonts() {
+/// The font zip, where the machine wants any of it and it is not on disk yet.
+/// Without a config Chromium 158's renderer aborts on its first page.
+pub(super) async fn fonts(dir: &Path) -> Option<Item> {
+    if !cfg!(target_os = "linux") || matches!(font_plan().await, Fonts::Covered) {
         return None;
     }
     let into = fonts_dir(dir);
     (!into.join("fonts.conf.in").is_file()).then(|| PINS.fonts.item(into, "fonts.conf.in"))
 }
 
-/// Whether the machine configures fontconfig itself. Taken over only where it
-/// does not, so a box set up with apt keeps its own fonts and rules; Wain's
-/// config still lists the system's font folders.
-fn system_fonts() -> bool {
-    Path::new("/etc/fonts/fonts.conf").exists()
+const SYSTEM_FONTS_CONF: &str = "/etc/fonts/fonts.conf";
+
+/// The font zip's files a machine with its own fontconfig may lack, each with
+/// the `fc-list` patterns its own fonts must all match to do without it.
+/// Chinese both ways, since a Simplified-only font leaves Traditional pages
+/// in boxes.
+const GAP_FONTS: [(&str, &[&str]); 2] = [
+    ("NotoSansCJK-Regular.ttc", &[":lang=zh-cn", ":lang=zh-tw", ":lang=ja", ":lang=ko"]),
+    ("NotoColorEmoji.ttf", &[":charset=1f600:color=true"]),
+];
+
+/// What Wain's fonts add to this machine's.
+#[derive(Debug, PartialEq)]
+enum Fonts {
+    /// The machine's own fonts cover every script Wain checks for.
+    Covered,
+    /// No fontconfig of its own: Wain's config, and every font in the zip.
+    Own,
+    /// The machine's config first, then only these of the zip's fonts.
+    Gaps(Vec<&'static str>),
+}
+
+/// Worked out once per server start, like the libraries' gaps, so fonts apt
+/// installed since the last one win.
+async fn font_plan() -> &'static Fonts {
+    static PLAN: tokio::sync::OnceCell<Fonts> = tokio::sync::OnceCell::const_new();
+    PLAN.get_or_init(|| plan_fonts(Path::new(SYSTEM_FONTS_CONF).exists(), covers)).await
+}
+
+/// `covers` answers whether the machine's own fonts match a pattern, or
+/// `None` where it cannot be asked; `font_plan` passes `fc-list`.
+async fn plan_fonts(system: bool, covers: impl AsyncFn(&str) -> Option<bool>) -> Fonts {
+    if !system {
+        return Fonts::Own;
+    }
+    let mut gaps = Vec::new();
+    let mut unasked = false;
+    for (file, patterns) in GAP_FONTS {
+        for pattern in patterns {
+            match covers(pattern).await {
+                Some(true) => continue,
+                Some(false) => {}
+                None => unasked = true,
+            }
+            gaps.push(file);
+            break;
+        }
+    }
+    if unasked {
+        // fontconfig's library without its tools: adding fonts the machine
+        // already has costs a download, lacking them draws boxes.
+        eprintln!("[headless] no fc-list to ask what this machine's fonts cover, so Chromium adds Wain's after them");
+    }
+    if gaps.is_empty() {
+        Fonts::Covered
+    } else {
+        Fonts::Gaps(gaps)
+    }
+}
+
+/// `fc-list -q`, which exits 0 only where some font matches, read against the
+/// system's own config whatever the server's environment names.
+async fn covers(pattern: &str) -> Option<bool> {
+    let status = tokio::process::Command::new("fc-list")
+        .args(["-q", pattern])
+        .env("FONTCONFIG_FILE", SYSTEM_FONTS_CONF)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .ok()?;
+    Some(status.success())
 }
 
 /// Whether anything is left to download before Chromium can start here.
 pub(super) async fn wanted(dir: &Path, exe: &Path) -> bool {
-    fonts(dir).is_some() || (libs(dir).is_some() && gaps(exe).await)
+    fonts(dir).await.is_some() || (libs(dir).is_some() && gaps(exe).await)
 }
 
 /// Whether the machine lacks any library Chromium links, asked with nothing
@@ -215,10 +291,17 @@ pub(super) async fn prepare(dir: &Path, exe: &Path) -> Result<Vec<(&'static str,
             ));
         }
     }
-    if !system_fonts() {
-        let conf = write_fonts_conf(&fonts_dir(&dir)).await.map_err(|e| format!("Chromium could not get ready: {e:#}"))?;
-        env.push(("FONTCONFIG_FILE", conf.into_os_string()));
-    }
+    let gaps = match font_plan().await {
+        Fonts::Covered => return Ok(env),
+        Fonts::Own => None,
+        Fonts::Gaps(files) => {
+            eprintln!("[headless] Chromium adds Wain's {} after this machine's own fonts", files.join(" and "));
+            Some(files.as_slice())
+        }
+    };
+    let conf =
+        write_fonts_conf(&fonts_dir(&dir), gaps).await.map_err(|e| format!("Chromium could not get ready: {e:#}"))?;
+    env.push(("FONTCONFIG_FILE", conf.into_os_string()));
     Ok(env)
 }
 
@@ -309,21 +392,58 @@ async fn link(from: &Path, active: &Path, name: &str) -> Result<()> {
     linked.with_context(|| format!("could not link {}", at.display()))
 }
 
-/// Writes `fonts.conf` beside the template with this home's absolute paths,
-/// fontconfig's cache inside the home too, and answers its path. Rewritten
-/// each start, so a home that moved still points at its own fonts.
-async fn write_fonts_conf(fonts: &Path) -> Result<PathBuf> {
+/// Writes `fonts.conf` beside the template with this home's paths and
+/// fontconfig's cache inside the home too, and answers the file Chromium
+/// reads: that one, or `gaps.conf` around it where only `gaps` are wanted.
+/// Rewritten each start, so a home that moved still points at its own fonts.
+async fn write_fonts_conf(fonts: &Path, gaps: Option<&[&str]>) -> Result<PathBuf> {
+    // Canonical, since `gaps.conf`'s globs must spell each font's path the
+    // way fontconfig does, and it drops a `..` that `absolute` keeps.
+    let fonts = fs::canonicalize(fonts).await.with_context(|| format!("could not find {}", fonts.display()))?;
     let template = fs::read_to_string(fonts.join("fonts.conf.in"))
         .await
         .with_context(|| format!("could not read {}", fonts.join("fonts.conf.in").display()))?;
-    let conf = fonts.join("fonts.conf");
-    crate::store::write_atomic(&conf, fill_fonts_conf(&template, &fonts.join("fonts"), &fonts.join("cache"))).await?;
-    Ok(conf)
+    let (files, cache, conf) = (fonts.join("fonts"), fonts.join("cache"), fonts.join("fonts.conf"));
+    crate::store::write_atomic(&conf, fill_fonts_conf(&template, &files, &cache)).await?;
+    let Some(gaps) = gaps else { return Ok(conf) };
+    let wrapper = fonts.join("gaps.conf");
+    crate::store::write_atomic(&wrapper, gaps_conf(&conf, &files, &cache, gaps)).await?;
+    Ok(wrapper)
+}
+
+fn xml(path: &Path) -> String {
+    path.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 fn fill_fonts_conf(template: &str, fonts: &Path, cache: &Path) -> String {
-    let xml = |p: &Path| p.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     template.replace("@WAIN_FONTS@", &xml(fonts)).replace("@WAIN_FONT_CACHE@", &xml(cache))
+}
+
+/// The machine's own config, then Wain's. Wain's rules land after the
+/// system's, so a family the system already prefers stays ahead, and every
+/// font of Wain's but `gaps` is rejected, so the system's own draw Latin.
+fn gaps_conf(conf: &Path, files: &Path, cache: &Path, gaps: &[&str]) -> String {
+    let accept: String = gaps.iter().map(|file| format!("<glob>{}</glob>", xml(&files.join(file)))).collect();
+    format!(
+        r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- Written by wain-serve each start: this machine's fonts lack CJK or colour emoji. -->
+<fontconfig>
+  <!-- First, so the cache of Wain's fonts lands in its home, not ~/.cache. -->
+  <cachedir>{cache}</cachedir>
+  <include ignore_missing="yes">{system}</include>
+  <include>{conf}</include>
+  <selectfont>
+    <acceptfont>{accept}</acceptfont>
+    <rejectfont><glob>{files}/*</glob></rejectfont>
+  </selectfont>
+</fontconfig>
+"#,
+        cache = xml(cache),
+        system = SYSTEM_FONTS_CONF,
+        conf = xml(conf),
+        files = xml(files),
+    )
 }
 
 /// Every pack folder but this binary's, and whatever a cut download left:
@@ -386,6 +506,73 @@ mod tests {
         let filled = fill_fonts_conf(template, Path::new("/h/fonts"), Path::new("/h/cache"));
         assert!(filled.contains("<dir>/h/fonts</dir>") && filled.contains("<cachedir>/h/cache</cachedir>"));
         assert!(!filled.contains("@WAIN_"));
+    }
+
+    /// The files `gaps.conf` accepts are ones the font zip carries.
+    #[test]
+    fn gap_fonts_are_in_the_zip() {
+        let recipe = include_str!("../../../../../.github/scripts/browser-pack/jammy.sh");
+        for (file, _) in GAP_FONTS {
+            assert!(recipe.contains(&format!("/{file}")), "jammy.sh does not copy {file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plans_fonts_from_what_the_machine_covers() {
+        let lacking = |missing: &'static [&'static str]| {
+            async move |pattern: &str| Some(!missing.iter().any(|m| pattern.contains(m)))
+        };
+        let (cjk, emoji) = (GAP_FONTS[0].0, GAP_FONTS[1].0);
+        assert_eq!(plan_fonts(false, lacking(&[])).await, Fonts::Own);
+        assert_eq!(plan_fonts(true, lacking(&[])).await, Fonts::Covered);
+        assert_eq!(plan_fonts(true, lacking(&["ko"])).await, Fonts::Gaps(vec![cjk]));
+        assert_eq!(plan_fonts(true, lacking(&["zh-tw"])).await, Fonts::Gaps(vec![cjk]));
+        assert_eq!(plan_fonts(true, lacking(&["1f600"])).await, Fonts::Gaps(vec![emoji]));
+        assert_eq!(plan_fonts(true, lacking(&["ja", "color"])).await, Fonts::Gaps(vec![cjk, emoji]));
+        // No fc-list: nothing can say they are covered.
+        assert_eq!(plan_fonts(true, async |_: &str| None).await, Fonts::Gaps(vec![cjk, emoji]));
+    }
+
+    /// The system's config comes before Wain's, the cache directory before
+    /// both, and only the gaps survive the reject.
+    #[test]
+    fn gaps_conf_puts_the_system_first() {
+        let conf = gaps_conf(
+            Path::new("/h/a&b/fonts.conf"),
+            Path::new("/h/a&b/fonts"),
+            Path::new("/h/a&b/cache"),
+            &["NotoColorEmoji.ttf"],
+        );
+        let at = |needle: &str| conf.find(needle).unwrap_or_else(|| panic!("no {needle} in {conf}"));
+        let system = r#"<include ignore_missing="yes">/etc/fonts/fonts.conf</include>"#;
+        assert!(at("<cachedir>/h/a&amp;b/cache</cachedir>") < at(system));
+        assert!(at("/etc/fonts/fonts.conf") < at("<include>/h/a&amp;b/fonts.conf</include>"));
+        assert!(conf.contains("<acceptfont><glob>/h/a&amp;b/fonts/NotoColorEmoji.ttf</glob></acceptfont>"));
+        assert!(conf.contains("<rejectfont><glob>/h/a&amp;b/fonts/*</glob></rejectfont>"));
+        assert!(!conf.contains("NotoSansCJK"));
+    }
+
+    /// Chromium is pointed at `gaps.conf` only where gaps were asked for, and
+    /// its paths are canonical, a `..` in the home included.
+    #[tokio::test]
+    async fn writes_the_config_chromium_reads() {
+        let root = std::env::temp_dir().join(format!("wain-fonts-{}", uuid::Uuid::new_v4()));
+        let fonts = root.join("fonts/1");
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::write(fonts.join("fonts.conf.in"), "<dir>@WAIN_FONTS@</dir>").unwrap();
+        let canonical = std::fs::canonicalize(&fonts).unwrap();
+        let roundabout = root.join("fonts/../fonts/1");
+
+        let own = write_fonts_conf(&roundabout, None).await.unwrap();
+        assert_eq!(own, canonical.join("fonts.conf"));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), format!("<dir>{}</dir>", canonical.join("fonts").display()));
+
+        let gaps = write_fonts_conf(&roundabout, Some(&["NotoColorEmoji.ttf"])).await.unwrap();
+        assert_eq!(gaps, canonical.join("gaps.conf"));
+        let written = std::fs::read_to_string(&gaps).unwrap();
+        assert!(written.contains(&format!("<include>{}</include>", canonical.join("fonts.conf").display())));
+        assert!(written.contains(&format!("<glob>{}</glob>", canonical.join("fonts/NotoColorEmoji.ttf").display())));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A machine as `ldd` sees it: what each file needs, and what the system
