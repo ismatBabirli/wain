@@ -1,0 +1,21 @@
+{
+  "version": "1",
+  "snapshot": "20261201T000000Z",
+  "libs": {
+    "x86_64": {
+      "url": "https://downloads.wainhq.com/browser-pack/1/wain-browser-libs-1-x86_64.zip",
+      "size": 5957252,
+      "sha256": "7160a79e5ee962e39ed43a691ab53ead9cb440ff6cc0e0134bfec416e5452048"
+    },
+    "aarch64": {
+      "url": "https://downloads.wainhq.com/browser-pack/1/wain-browser-libs-1-aarch64.zip",
+      "size": 0,
+      "sha256": ""
+    }
+  },
+  "fonts": {
+    "url": "https://downloads.wainhq.com/browser-pack/1/wain-browser-fonts-1.zip",
+    "size": 29753032,
+    "sha256": "30cf7daae22f6079e8b57eed2b67fbbdd92aef28c02f82354c31faad7a146d0f"
+  }
+}
