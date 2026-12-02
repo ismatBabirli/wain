@@ -151,7 +151,7 @@ While a recording runs, the pane shows a notice in place of the page, and you ca
 
 ## On a server
 
-On a Linux server, `wain browser` runs its own Chromium with no window. The server sets it up by itself each time it starts, so after the first install and every update, with no admin rights and nothing to run. It downloads Chromium, then only what the machine lacks: the libraries Chromium needs, fonts, and ffmpeg for `record` and `wain video add`. Libraries, fonts and an ffmpeg the machine already has are used instead. That is about 240 MB to download at most.
+On a Linux server, `wain browser` runs its own Chromium with no window. The server sets it up by itself each time it starts, so after the first install and every update, with no admin rights and nothing to run. It downloads Chromium, then only what the machine lacks: the libraries Chromium needs, fonts, and ffmpeg for `record` and `wain video add`. Libraries, fonts and an ffmpeg the machine already has are used instead. Where its own fonts lack Chinese, Japanese, Korean or colour emoji, it adds Wain's for those alone, so pages in them never show boxes. That is about 240 MB to download at most.
 
 Until the downloads finish, a command answers with how far along they are, like `Chromium is still downloading (42%)`. Ask again in a minute. If a download fails, it says why and tries again by itself. A server with less than 2 GB free waits for the first command that needs the browser or ffmpeg instead of downloading at start.
 
