@@ -2213,6 +2213,11 @@ async fn browse(request: wain_proto::BrowserRequest) -> Result<Response> {
     if !crate::is_server() {
         return Ok(answered(crate::cef::automation::run(&request.session_id, request.action).await));
     }
+    // Held while a reader drives the server's browser, and refused once they
+    // are done: the page is not the one the agent last read.
+    if let Err(note) = crate::headless::live::agent_may_act(&request.session_id).await {
+        return Ok(Response::error(note));
+    }
     Ok(answered(crate::headless::automation::run(&request.session_id, request.action).await))
 }
 
