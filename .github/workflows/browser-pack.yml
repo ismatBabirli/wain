@@ -1,0 +1,203 @@
+# The browser pack (#169): the libraries and fonts a Linux server's headless
+# Chromium needs on a bare system, so a server sets its browser up with no
+# root. Built from Ubuntu 22.04 packages, Wain's glibc floor, by
+# .github/scripts/browser-pack/pack.sh, and hosted on downloads.wainhq.com.
+# apps/desktop/src-tauri/src/headless/browser-pack.json pins each zip's URL,
+# size and sha256, which is what a server reads.
+#
+# The build is reproducible: one dated snapshot of Ubuntu's archive, base
+# images by digest, fixed names, order and times in each zip. So the pins are
+# committed before anything is uploaded, and every run proves the recipe still
+# makes exactly those bytes; the fonts, built on both arches, prove it across
+# machines too.
+#
+# On a pull request touching the recipe, the pins or download.rs (a Chromium
+# bump), and on a push of those to `main`, per arch on a native runner:
+#   - build both packs, growing the library pack until ldd finds nothing
+#     missing for Chromium or the pack itself in bare ubuntu 22.04 and 24.04,
+#     debian 12 and 13 slim and fedora 41;
+#   - in each of those images, link only what it lacks, as a server does, and
+#     drive Chromium: zero "not found", each script in its font, ink in the
+#     screenshot, Wain's own key events with no xkb-data, an HTTPS page;
+#   - fail where the bytes are not the pinned ones, printing the pin they want.
+# On `main` alone, publish: each zip not yet on R2 goes up, with the
+# libraries' Ubuntu sources beside it, and is read back from its public URL.
+# Keys are never overwritten, so a new recipe needs a new pack `version`.
+#
+# A Chromium bump that needs a library the pack lacks fails here, naming it:
+# bump `version`, push, and commit the pins the run prints.
+#
+# Third-party actions are pinned to commit SHAs, as in release.yml.
+name: Browser pack
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/browser-pack.yml
+      - .github/scripts/browser-pack/**
+      - apps/desktop/src-tauri/src/headless/browser-pack.json
+      - apps/desktop/src-tauri/src/headless/download.rs
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/browser-pack.yml
+      - .github/scripts/browser-pack/**
+      - apps/desktop/src-tauri/src/headless/browser-pack.json
+      - apps/desktop/src-tauri/src/headless/download.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request's newest push wins; `main` publishes one run at a time.
+concurrency:
+  group: browser-pack-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pack:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: aarch64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # check.mjs wants Node's own WebSocket.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Fetch the pinned Chromium
+        id: chromium
+        run: echo "dir=$(.github/scripts/browser-pack/pack.sh chromium "$RUNNER_TEMP/chromium")" >>"$GITHUB_OUTPUT"
+
+      - name: Build the packs
+        id: build
+        run: |
+          .github/scripts/browser-pack/pack.sh libs "${{ steps.chromium.outputs.dir }}" "$RUNNER_TEMP/pack"
+          .github/scripts/browser-pack/pack.sh fonts "$RUNNER_TEMP/pack"
+          jq '{libs: .libs, nss: .nss, glibc: .glibc}' "$RUNNER_TEMP/pack/libs-${{ matrix.arch }}/manifest.json"
+
+      - name: Check them in bare containers
+        run: .github/scripts/browser-pack/pack.sh check "${{ steps.chromium.outputs.dir }}" "$RUNNER_TEMP/pack"
+
+      # What publish will fetch, resolved without downloading it.
+      - name: Find the libraries' sources
+        run: .github/scripts/browser-pack/pack.sh sources "$RUNNER_TEMP/pack" "$RUNNER_TEMP/pack/libs-${{ matrix.arch }}/manifest.json" --list
+
+      - name: Compare with the pins
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/scripts/browser-pack/pack.sh pins "$RUNNER_TEMP/pack"
+
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: browser-pack-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/pack/*.zip
+            ${{ runner.temp }}/pack/check-*/*/screenshot.png
+            ${{ runner.temp }}/pack/check-*/*/check.json
+            ${{ runner.temp }}/pack/check-*/*/ldd.txt
+            ${{ runner.temp }}/pack/check-*/*/chromium.log
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: pack
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: browser-pack-*
+          path: ${{ runner.temp }}/built
+
+      # From each arch's manifest inside its zip, so the sources are exactly
+      # the versions the zips carry.
+      - name: Fetch the libraries' sources
+        run: |
+          mkdir -p "$RUNNER_TEMP/manifests"
+          for zip in "$RUNNER_TEMP"/built/*/wain-browser-libs-*.zip; do
+            unzip -p "$zip" manifest.json >"$RUNNER_TEMP/manifests/$(basename "$zip" .zip).json"
+          done
+          .github/scripts/browser-pack/pack.sh sources "$RUNNER_TEMP/out" "$RUNNER_TEMP"/manifests/*.json
+          du -sh "$RUNNER_TEMP/out/sources"
+
+      # Each key is written once and never replaced: a key already up must
+      # hold its pinned bytes, which the read-back checks. Sources go first,
+      # so a zip on R2 always has its sources beside it.
+      - name: Publish to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # R2 refuses the checksum headers newer CLIs send by default.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          DOWNLOADS_URL: ${{ vars.DOWNLOADS_URL }}
+        run: |
+          set -euo pipefail
+          : "${AWS_ACCESS_KEY_ID:?}" "${R2_ACCOUNT_ID:?}" "${R2_BUCKET:?}" "${DOWNLOADS_URL:?}"
+          pins=apps/desktop/src-tauri/src/headless/browser-pack.json
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          # Up, or a 404. Anything else stops the run rather than reading as
+          # absent and writing over a key.
+          up() {
+            local err
+            if err=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$1" --endpoint-url "$endpoint" 2>&1 >/dev/null); then
+              return 0
+            fi
+            if grep -q '(404)' <<<"$err"; then
+              return 1
+            fi
+            echo "::error::could not look up $1 on R2: $err"
+            exit 1
+          }
+          put() {
+            if up "$2"; then
+              echo "$2 is already up"
+            else
+              aws s3 cp "$1" "s3://${R2_BUCKET}/$2" --endpoint-url "$endpoint" --no-progress \
+                --cache-control "public, max-age=31536000, immutable"
+            fi
+          }
+
+          version=$(jq -r .version "$pins")
+          for file in "$RUNNER_TEMP"/out/sources/*; do
+            put "$file" "browser-pack/$version/sources/$(basename "$file")"
+          done
+          jq -r '.libs[], .fonts | "\(.url) \(.sha256)"' "$pins" | while read -r url sha; do
+            key=${url#"${DOWNLOADS_URL%/}/"}
+            if [ "$key" = "$url" ]; then
+              echo "::error::$url is not under $DOWNLOADS_URL"
+              exit 1
+            fi
+            file=$(find "$RUNNER_TEMP/built" -name "${url##*/}" | head -1)
+            if [ -z "$file" ] || ! sha256sum -c --status <<<"$sha  $file"; then
+              echo "::error::this run built no ${url##*/} matching its pin"
+              exit 1
+            fi
+            put "$file" "$key"
+          done
+
+          # What a server fetches, from where it fetches it.
+          jq -r '.libs[], .fonts | "\(.url) \(.size) \(.sha256)"' "$pins" | while read -r url size sha; do
+            curl -fsSL --retry 5 -o "$RUNNER_TEMP/served" "$url"
+            if [ "$(stat -c %s "$RUNNER_TEMP/served")" != "$size" ] || ! sha256sum -c --status <<<"$sha  $RUNNER_TEMP/served"; then
+              echo "::error::$url does not serve its pinned bytes; a pack version is published once, so bump \"version\""
+              exit 1
+            fi
+            echo "$url: $size bytes, sha256 $sha"
+          done
