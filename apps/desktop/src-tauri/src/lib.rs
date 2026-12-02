@@ -52,6 +52,10 @@ pub mod headless;
 // Without a browser too, for the same reason: its tests need no Chromium.
 #[cfg_attr(not(any(feature = "cef", feature = "serve")), allow(dead_code))]
 pub mod recording;
+// The ffmpeg a Linux server downloads for itself when it has none (#169).
+#[cfg(all(target_os = "linux", any(feature = "serve", feature = "desktop")))]
+#[cfg_attr(not(any(feature = "cef", feature = "serve")), allow(dead_code))]
+pub mod ffmpeg;
 mod local_servers;
 pub mod platform;
 pub mod docs;

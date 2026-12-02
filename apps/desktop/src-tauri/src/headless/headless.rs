@@ -15,15 +15,26 @@
 //! its own CDP session, a popup included, and each is paused until its
 //! domains are enabled — or its first load's events go by unseen.
 //!
-//! **Nothing is emitted.** A `browser_tabs` from here would reach the Mac's
-//! frontend under the remote session's id, which is the key the Mac's *own*
-//! tabs for that session are held under: the server's list would replace the
-//! reader's strip.
+//! **Its own events, never the Mac's.** A `browser_tabs` from here would
+//! reach the Mac's frontend under the remote session's id, which is the key
+//! the Mac's *own* tabs for that session are held under: the server's list
+//! would replace the reader's strip. So the tab list goes out as
+//! `server_browser_tabs` (`tabs_changed`) and the agent's marks as
+//! `server_browser_driven`; the rest of what `automation.rs` emits is the
+//! Mac pane's and goes nowhere. Watching and driving a tab is `live.rs`.
 
 #[path = "../browser/automation.rs"]
 pub mod automation;
 #[path = "download.rs"]
 mod download;
+#[path = "live.rs"]
+pub mod live;
+#[path = "logins.rs"]
+mod logins;
+#[path = "pack.rs"]
+mod pack;
+
+pub use download::prefetch;
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -57,6 +68,9 @@ struct Tab {
     url: String,
     title: String,
     loading: bool,
+    /// The tab a popup was opened from, which takes the active tab back when
+    /// the popup closes: an OAuth window done with its work.
+    opener: Option<i32>,
 }
 
 /// One session's Chromium.
@@ -91,12 +105,15 @@ static CALLS: LazyLock<Mutex<HashMap<i32, (u64, oneshot::Sender<Result<Value, St
     LazyLock::new(Default::default);
 /// One launch at a time, so two verbs arriving together start one Chromium.
 static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The server is shutting down: a watched tab whose Chromium closes is not
+/// woken again (`live::restart`).
+static CLOSING: AtomicBool = AtomicBool::new(false);
 /// This machine's Chromium answered "No usable sandbox" once; see `launch`.
 static NO_SANDBOX: AtomicBool = AtomicBool::new(false);
 
 /// The Mac's `DEFAULT_VIEWPORT`, so `snapshot` and `click` read the laptop
 /// layout a screenshot shows.
-const WINDOW: &str = "--window-size=1440,900";
+const WINDOW: (u32, u32) = (1440, 900);
 /// A session's browser unused this long is closed and its tabs kept by url.
 /// The Mac's reason — one renderer reached 5.7GB in 20h — and a VPS has less.
 const DISCARD_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -186,6 +203,11 @@ fn set_active(session: &str, id: Option<i32>) {
     };
 }
 
+/// The page target a tab shows, while it has one.
+fn target_of(tab: i32) -> Option<String> {
+    TABS.lock().unwrap().iter().find(|t| t.id == tab).and_then(|t| t.target.clone())
+}
+
 fn session_of(tab: i32) -> Option<String> {
     TABS.lock().unwrap().iter().find(|t| t.id == tab).map(|t| t.session.clone())
 }
@@ -224,6 +246,13 @@ async fn awake(tab: i32) -> Result<(), String> {
     let url = if url.is_empty() { "about:blank".to_string() } else { url };
     create_tab(&session, &url, Some(tab)).await?;
     automation::wait_loaded(tab).await
+}
+
+/// A call on one tab whose answer nobody reads, sent at once and in order:
+/// the reader's input, a screencast's start and stop.
+fn fire_tab(tab: i32, method: &str, params: Value) -> Result<(), String> {
+    let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+    send_cdp(tab, id, json!({ "id": id, "method": method, "params": params }))
 }
 
 fn send_cdp(tab: i32, _id: i32, mut message: Value) -> Result<(), String> {
@@ -322,12 +351,73 @@ async fn cover(_session: &str, _tab: i32) -> u64 {
 
 async fn uncover(_session: &str, _shot: u64) {}
 
-fn emit(_event: &str, _payload: Value) {}
+/// Only the agent's marks leave, renamed: the pane they were made for is the
+/// Mac's, keyed by the same session id. A mark is also the agent moving to
+/// another tab, which the tab list says.
+fn emit(event: &str, payload: Value) {
+    if event == "browser_driven" {
+        crate::serve::HUB.publish("server_browser_driven", &payload);
+        if let Some(session) = payload["sessionId"].as_str() {
+            tabs_changed(session);
+        }
+    }
+}
+
+/// A session's server tabs as clients read them, with the agent's tab and who
+/// drives.
+pub(crate) fn tabs_payload(session: &str) -> Value {
+    let tabs: Vec<Value> = TABS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.session == session)
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "url": t.url,
+                "title": t.title,
+                "loading": t.loading,
+                "discarded": t.target.is_none() && !t.loading,
+                "opener": t.opener,
+            })
+        })
+        .collect();
+    json!({
+        "sessionId": session,
+        "tabs": tabs,
+        "agentTab": automation::agent_tab(session),
+        "driver": live::driver_of(session),
+    })
+}
+
+/// Tells every client a session's server tabs moved, where they did.
+fn tabs_changed(session: &str) {
+    static SENT: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+    let payload = tabs_payload(session);
+    let text = payload.to_string();
+    {
+        let mut sent = SENT.lock().unwrap();
+        if sent.get(session) == Some(&text) {
+            return;
+        }
+        if payload["tabs"].as_array().is_some_and(|t| t.is_empty()) && payload["driver"].is_null() {
+            sent.remove(session);
+        } else {
+            sent.insert(session.to_string(), text);
+        }
+    }
+    crate::serve::HUB.publish(live::TABS_EVENT, &payload);
+}
 
 // --- The session's Chromium -------------------------------------------------
 
 fn alive(session: &str) -> bool {
     CHROMES.lock().unwrap().contains_key(session)
+}
+
+/// Every session whose Chromium is running.
+fn running() -> Vec<String> {
+    CHROMES.lock().unwrap().keys().cloned().collect()
 }
 
 fn live(tab: i32) -> bool {
@@ -401,9 +491,11 @@ async fn create_tab(session: &str, url: &str, id: Option<i32>) -> Result<i32, St
                 url: url.to_string(),
                 title: String::new(),
                 loading: true,
+                opener: None,
             }),
         }
     }
+    tabs_changed(session);
     if let Some(chrome) = CHROMES.lock().unwrap().get_mut(session) {
         chrome.creating.push_back(id);
     }
@@ -422,24 +514,30 @@ async fn create_tab(session: &str, url: &str, id: Option<i32>) -> Result<i32, St
             if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == id) {
                 t.loading = false;
             }
+            tabs_changed(session);
             Err(format!("Chromium did not open a tab: {e}"))
         }
     }
 }
 
-/// Takes a tab's entry out. The active tab passes to the last one left, the
-/// Mac's rule.
+/// Takes a tab's entry out. The active tab passes to the popup's opener where
+/// it is still open, else to the last one left, the Mac's rule.
 fn remove_tab(session: &str, id: i32) {
     // Before the entry goes, so it can still read the page the tab ended on.
     automation::forget(id);
+    live::tab_closed(id);
     let remaining = {
         let mut tabs = TABS.lock().unwrap();
+        let opener = tabs.iter().find(|t| t.id == id).and_then(|t| t.opener);
         tabs.retain(|t| t.id != id);
-        tabs.iter().rev().find(|t| t.session == session).map(|t| t.id)
+        opener
+            .filter(|o| tabs.iter().any(|t| t.id == *o))
+            .or_else(|| tabs.iter().rev().find(|t| t.session == session).map(|t| t.id))
     };
     if active_id(session) == Some(id) {
         set_active(session, remaining);
     }
+    tabs_changed(session);
 }
 
 /// The session's Chromium, launched if it is not running.
@@ -455,8 +553,7 @@ async fn chrome_for(session: &str) -> Result<(), String> {
     if alive(session) {
         return Ok(());
     }
-    let exe = download::binary().await?;
-    preflight(&exe).await?;
+    let browser = download::browser().await?;
     start_sweep();
     // Chromium refuses to run as root with its sandbox, and a non-root user on
     // Ubuntu 23.10+ is refused the user namespaces it needs by AppArmor —
@@ -466,11 +563,11 @@ async fn chrome_for(session: &str) -> Result<(), String> {
     // which is what the agent's own shell already is.
     let root = crate::platform::is_root();
     let sandboxed = !root && !NO_SANDBOX.load(Ordering::Relaxed);
-    match launch(session, &exe, sandboxed).await {
+    match launch(session, &browser, sandboxed).await {
         Err(e) if sandboxed && e.contains("No usable sandbox") => {
             eprintln!("[headless] Chromium has no usable sandbox here; running it without one");
             NO_SANDBOX.store(true, Ordering::Relaxed);
-            launch(session, &exe, false).await
+            launch(session, &browser, false).await
         }
         other => other,
     }
@@ -535,14 +632,19 @@ fn spawn_piped(
     Ok((child, to_chrome, from_chrome))
 }
 
-async fn launch(session: &str, exe: &Path, sandboxed: bool) -> Result<(), String> {
+async fn launch(session: &str, browser: &download::Browser, sandboxed: bool) -> Result<(), String> {
     let profile = browser_dir().join(session);
     std::fs::create_dir_all(&profile).map_err(|e| format!("could not create {}: {e}", profile.display()))?;
     clear_stale_lock(&profile);
-    let mut command = tokio::process::Command::new(exe);
+    let mut command = tokio::process::Command::new(&browser.exe);
     command
+        // The browser pack's library path and fonts, on this command alone:
+        // set on the server, every agent's `git` would load them too. Its
+        // zygote and renderers inherit them from here.
+        .envs(browser.env.clone())
         .arg(format!("--user-data-dir={}", profile.display()))
-        .args([WINDOW, "--no-first-run", "--no-default-browser-check", "--mute-audio"])
+        .arg(format!("--window-size={},{}", WINDOW.0, WINDOW.1))
+        .args(["--no-first-run", "--no-default-browser-check", "--mute-audio"])
         // The cookie key in a plain file. Otherwise Chromium asks the keyring
         // for it before any request goes out, and on a server with a session
         // bus that starts gnome-keyring's unlock prompt, which nobody answers:
@@ -648,7 +750,10 @@ async fn launch(session: &str, exe: &Path, sandboxed: bool) -> Result<(), String
             "Target.setAutoAttach",
             json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
         )
-        .await
+        .await?;
+        // Before the first tab, so its first request carries them.
+        logins::restore(session).await;
+        Ok::<_, String>(())
     }
     .await;
     if let Err(e) = ready {
@@ -684,11 +789,14 @@ fn gone(session: &str, generation: u64) {
     if ours {
         eprintln!("[headless] Chromium for {session} exited");
         discard_tabs(session);
+        let ids: Vec<i32> = tabs_of(session).iter().map(|t| t.id).collect();
         // As a tab closing would: a recording stops filming a page that is
         // gone and keeps its frames for `record stop`.
-        for id in tabs_of(session).iter().map(|t| t.id) {
+        for &id in &ids {
             automation::forget(id);
         }
+        // A tab someone watches wakes again, on a Chromium of its own.
+        live::restart(&ids);
     }
     let mut calls = CALLS.lock().unwrap();
     let dead: Vec<i32> = calls.iter().filter(|(_, (g, _))| *g == generation).map(|(id, _)| *id).collect();
@@ -705,6 +813,7 @@ fn discard_tabs(session: &str) {
         t.cdp = None;
         t.loading = false;
     }
+    tabs_changed(session);
 }
 
 /// One message off the pipe. A reply goes to whoever asked; an event updates
@@ -719,8 +828,9 @@ fn dispatch(session: &str, message: &Value) {
         if id >= OWN {
             if let Some((_, tx)) = CALLS.lock().unwrap().remove(&id) {
                 let _ = tx.send(reply);
-            } else if let Ok(result) = reply {
-                retitle(&result["targetInfo"]);
+            } else if let Some(info) = reply.ok().and_then(|r| r.get("targetInfo").cloned()) {
+                retitle(&info);
+                tabs_changed(session);
             }
         } else if let Some(tab) = message["sessionId"].as_str().and_then(tab_by_cdp) {
             automation::answer(tab, id, reply);
@@ -731,7 +841,15 @@ fn dispatch(session: &str, message: &Value) {
     let tab = message["sessionId"].as_str().and_then(tab_by_cdp);
     match message["method"].as_str().unwrap_or_default() {
         "Target.attachedToTarget" => attached(session, params),
-        "Target.targetInfoChanged" => retitle(&params["targetInfo"]),
+        "Target.targetInfoChanged" => {
+            retitle(&params["targetInfo"]);
+            tabs_changed(session);
+        }
+        "Page.screencastFrame" => {
+            if let (Some(tab), Some(cdp)) = (tab, message["sessionId"].as_str()) {
+                live::frame(session, cdp, tab, params);
+            }
+        }
         // The page closed itself: `window.close()`, a popup done with OAuth.
         "Target.targetDestroyed" => {
             let target = params["targetId"].as_str();
@@ -753,6 +871,7 @@ fn dispatch(session: &str, message: &Value) {
                 t.loading = started;
                 t.target.clone()
             };
+            tabs_changed(session);
             // `targetInfoChanged` lands as the navigation commits, before the
             // page has a `<title>`, and nothing announces one later — so it is
             // asked for once the page has loaded, the reply read in the `id`
@@ -831,12 +950,14 @@ fn attached(session: &str, params: &Value) {
         return;
     }
     let target = info["targetId"].as_str().unwrap_or_default().to_string();
-    let popup = info["openerId"].as_str().is_some();
+    let opener_target = info["openerId"].as_str();
+    let popup = opener_target.is_some();
     let id = {
         let mut chromes = CHROMES.lock().unwrap();
         let creating = chromes.get_mut(session).map(|c| &mut c.creating);
         let mut tabs = TABS.lock().unwrap();
         let known = tabs.iter().find(|t| t.target.as_deref() == Some(target.as_str())).map(|t| t.id);
+        let opener = opener_target.and_then(|o| tabs.iter().find(|t| t.target.as_deref() == Some(o)).map(|t| t.id));
         let id = match (known, creating) {
             (Some(id), Some(creating)) => {
                 creating.retain(|&c| c != id);
@@ -856,6 +977,7 @@ fn attached(session: &str, params: &Value) {
                 url: String::new(),
                 title: String::new(),
                 loading: true,
+                opener,
             });
             id
         });
@@ -865,10 +987,10 @@ fn attached(session: &str, params: &Value) {
             t.url = info["url"].as_str().unwrap_or_default().to_string();
             t.title = info["title"].as_str().unwrap_or_default().to_string();
         }
-        popup.then_some(id)
+        id
     };
     // A popup is the tab the page just opened, as on the Mac.
-    if let Some(id) = id {
+    if popup {
         set_active(session, Some(id));
     }
     for (method, params) in [
@@ -879,41 +1001,10 @@ fn attached(session: &str, params: &Value) {
     ] {
         fire(session, cdp, method, params);
     }
-}
-
-/// Before the first launch: whether this machine can run Chromium at all, so
-/// the agent reads which libraries are missing rather than a crash. `ldd`
-/// names every missing library where Chromium's loader names the first; with
-/// no fontconfig config Chromium aborts on its first page instead.
-async fn preflight(exe: &Path) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Ok(());
-    }
-    static PASSED: AtomicBool = AtomicBool::new(false);
-    if PASSED.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let mut missing: Vec<String> = match tokio::process::Command::new("ldd").arg(exe).output().await {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| l.contains("not found"))
-            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
-            .collect(),
-        // No `ldd` to ask: Chromium's own loader error will have to do.
-        Err(_) => Vec::new(),
-    };
-    if !Path::new("/etc/fonts/fonts.conf").exists() {
-        missing.push("fontconfig".into());
-    }
-    if missing.is_empty() {
-        PASSED.store(true, Ordering::Relaxed);
-        return Ok(());
-    }
-    Err(format!(
-        "Chromium needs system libraries this server lacks ({}). Run `wain setup` there and pick \
-         Browser for agents, then try again.",
-        missing.join(", ")
-    ))
+    tabs_changed(session);
+    // A new target has no screencast, so one watched since before it attached
+    // (a wake, a relaunch) starts again.
+    live::restart(&[id]);
 }
 
 /// Every minute, closes the Chromium of each session unused for
@@ -926,6 +1017,7 @@ fn start_sweep() {
     crate::spawn(async {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
+            live::release_orphans().await;
             if automation::capturing() {
                 continue;
             }
@@ -938,15 +1030,53 @@ fn start_sweep() {
                 .collect();
             for session in idle {
                 let recording = tabs_of(&session).iter().any(|t| automation::parked(t.id).is_some());
-                if recording || automation::driving(&session) {
+                if recording || automation::driving(&session) || live::busy(&session) {
                     continue;
                 }
                 eprintln!("[headless] closing Chromium for {session}, unused for {}m", DISCARD_AFTER.as_secs() / 60);
-                CHROMES.lock().unwrap().remove(&session);
-                discard_tabs(&session);
+                close_chrome(&session).await;
             }
         }
     });
+}
+
+/// How long a closing Chromium may take to exit before it is killed.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Closes a session's Chromium cleanly, its tabs kept as discarded: its
+/// cookies saved first, since one with no expiry dies with the process, then
+/// `Browser.close`, waited out, so Chromium flushes its own cookie writes —
+/// a kill can lose them.
+async fn close_chrome(session: &str) {
+    let Some(generation) = CHROMES.lock().unwrap().get(session).map(|c| c.generation) else { return };
+    if let Err(e) = logins::keep_own(session).await {
+        eprintln!("[headless] could not keep {session}'s cookies: {e}");
+    }
+    let _ = tokio::time::timeout(CLOSE_WAIT, call(session, None, "Browser.close", json!({}))).await;
+    let start = Instant::now();
+    let running = || CHROMES.lock().unwrap().get(session).is_some_and(|c| c.generation == generation);
+    while running() && start.elapsed() < CLOSE_WAIT {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Still there: killed, as dropping the entry does.
+    if running() {
+        CHROMES.lock().unwrap().remove(session);
+        discard_tabs(session);
+    }
+}
+
+/// Closes every session's Chromium cleanly, for the server's own shutdown. A
+/// reader driving one has their login kept first, since the drive and what
+/// it began with live only in this process.
+pub async fn close_all() {
+    CLOSING.store(true, Ordering::Relaxed);
+    let closing = running().into_iter().map(|session| async move {
+        if live::driven(&session) {
+            live::save_login(&session).await;
+        }
+        close_chrome(&session).await;
+    });
+    futures_util::future::join_all(closing).await;
 }
 
 /// Closes a session's Chromium and forgets its tabs, for settle and delete.
@@ -955,8 +1085,10 @@ pub fn close_session(session: &str) {
     CHROMES.lock().unwrap().remove(session);
     let ids: Vec<i32> = TABS.lock().unwrap().iter().filter(|t| t.session == session).map(|t| t.id).collect();
     TABS.lock().unwrap().retain(|t| t.session != session);
-    for id in ids {
+    for &id in &ids {
         automation::forget(id);
     }
+    live::forget_session(session, &ids);
     set_active(session, None);
+    tabs_changed(session);
 }

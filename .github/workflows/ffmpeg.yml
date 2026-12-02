@@ -1,0 +1,214 @@
+# Wain's ffmpeg for Linux servers (#169): a server with none on PATH
+# downloads this one by itself, with no root, so `wain browser record` and
+# `wain video add` work. It is BtbN's static GPL build (libx264 for the H.264
+# MP4s), only bin/ffmpeg kept, repacked as a zip by
+# .github/scripts/ffmpeg/ffmpeg.sh and hosted on downloads.wainhq.com with its
+# complete corresponding source beside it.
+# apps/desktop/src-tauri/src/ffmpeg.json pins the upstream build and each zip,
+# which is what a server reads.
+#
+# The zip is reproducible: a pinned upstream archive, a pinned image and
+# snapshot for the zip tool, fixed names, order, modes and times. So its pins
+# are committed before anything is uploaded, and every run proves the recipe
+# still makes exactly those bytes.
+#
+# On a pull request touching the recipe or the pins, and on a push of those to
+# `main`:
+#   - per arch on a native runner, build the zip and drive its ffmpeg in bare
+#     ubuntu 22.04 and 24.04, debian 12 and 13 slim and fedora 41: libx264,
+#     and recording.rs's own conversion of a JPEG recording and of a WebM to
+#     an H.264 MP4; fail where the bytes are not the pinned ones;
+#   - unless they are already published, fetch the sources: FFmpeg at the
+#     commit built, BtbN's scripts at the release's commit, every library at
+#     the commit its script pins (by BtbN's own download.sh), and rav1e's
+#     crates. In its own job, with no secrets, since it runs BtbN's scripts.
+# On `main` alone, publish: the sources first, SHA256SUMS last as the mark
+# that they are complete, then each zip not yet on R2, read back from its
+# public URL. Zip keys are never overwritten, so a new recipe needs a new
+# `version`.
+#
+# Third-party actions are pinned to commit SHAs, as in release.yml.
+name: ffmpeg
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ffmpeg.yml
+      - .github/scripts/ffmpeg/**
+      - .github/scripts/browser-pack/jammy.sh
+      - apps/desktop/src-tauri/src/ffmpeg.json
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ffmpeg.yml
+      - .github/scripts/ffmpeg/**
+      - .github/scripts/browser-pack/jammy.sh
+      - apps/desktop/src-tauri/src/ffmpeg.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request's newest push wins; `main` publishes one run at a time.
+concurrency:
+  group: ffmpeg-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zip:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: aarch64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build the zip
+        id: build
+        run: .github/scripts/ffmpeg/ffmpeg.sh zip "$RUNNER_TEMP/out"
+
+      - name: Check it in bare containers
+        run: .github/scripts/ffmpeg/ffmpeg.sh check "$RUNNER_TEMP/out"
+
+      - name: Compare with the pins
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/scripts/ffmpeg/ffmpeg.sh pins "$RUNNER_TEMP/out"
+
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ffmpeg-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/out/*.zip
+            ${{ runner.temp }}/out/check-*/*/*.mp4
+          if-no-files-found: error
+          retention-days: 14
+          # Already deflated.
+          compression-level: 0
+
+  sources:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    outputs:
+      published: ${{ steps.published.outputs.published }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Look for them on downloads.wainhq.com
+        id: published
+        run: echo "published=$(.github/scripts/ffmpeg/ffmpeg.sh published)" >>"$GITHUB_OUTPUT"
+
+      - name: Fetch the sources
+        if: steps.published.outputs.published == 'false'
+        run: .github/scripts/ffmpeg/ffmpeg.sh sources "$RUNNER_TEMP/out"
+
+      - if: steps.published.outputs.published == 'false' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ffmpeg-sources
+          path: ${{ runner.temp }}/out/sources
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    needs: [zip, sources]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ffmpeg-*
+          path: ${{ runner.temp }}/built
+
+      # Sources first and SHA256SUMS last, so a zip on R2 always has its
+      # sources beside it. Until SHA256SUMS is up nothing reads them, so a
+      # run after a partial upload replaces them all. Zips are written once
+      # and never replaced: a key already up must hold its pinned bytes, which
+      # the read-back checks.
+      - name: Publish to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # R2 refuses the checksum headers newer CLIs send by default.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          DOWNLOADS_URL: ${{ vars.DOWNLOADS_URL }}
+          PUBLISHED: ${{ needs.sources.outputs.published }}
+        run: |
+          set -euo pipefail
+          : "${AWS_ACCESS_KEY_ID:?}" "${R2_ACCOUNT_ID:?}" "${R2_BUCKET:?}" "${DOWNLOADS_URL:?}"
+          pins=apps/desktop/src-tauri/src/ffmpeg.json
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          prefix="${DOWNLOADS_URL%/}/"
+          upload() {
+            aws s3 cp "$1" "s3://${R2_BUCKET}/$2" --endpoint-url "$endpoint" --no-progress \
+              --cache-control "public, max-age=31536000, immutable"
+          }
+          # Up, or a 404. Anything else stops the run rather than reading as
+          # absent and writing over a key.
+          up() {
+            local err
+            if err=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$1" --endpoint-url "$endpoint" 2>&1 >/dev/null); then
+              return 0
+            fi
+            if grep -q '(404)' <<<"$err"; then
+              return 1
+            fi
+            echo "::error::could not look up $1 on R2: $err"
+            exit 1
+          }
+          for url in $(jq -r '.x86_64.url, .aarch64.url' "$pins"); do
+            if [ "${url#"$prefix"}" = "$url" ]; then
+              echo "::error::$url is not under $DOWNLOADS_URL"
+              exit 1
+            fi
+          done
+
+          url=$(jq -r .x86_64.url "$pins")
+          dir=$(dirname "${url#"$prefix"}")
+          if [ "$PUBLISHED" = false ]; then
+            sources=$RUNNER_TEMP/built/ffmpeg-sources
+            (cd "$sources" && sha256sum -c --quiet SHA256SUMS)
+            for file in "$sources"/*; do
+              [ "${file##*/}" = SHA256SUMS ] || upload "$file" "$dir/sources/${file##*/}"
+            done
+            upload "$sources/SHA256SUMS" "$dir/sources/SHA256SUMS"
+          fi
+
+          jq -r '.x86_64, .aarch64 | "\(.url) \(.sha256)"' "$pins" | while read -r url sha; do
+            key=${url#"$prefix"}
+            file=$(find "$RUNNER_TEMP/built" -name "${url##*/}" | head -1)
+            if [ -z "$file" ] || ! sha256sum -c --status <<<"$sha  $file"; then
+              echo "::error::this run built no ${url##*/} matching its pin"
+              exit 1
+            fi
+            if up "$key"; then
+              echo "$key is already up"
+            else
+              upload "$file" "$key"
+            fi
+          done
+
+          # What a server fetches, from where it fetches it.
+          jq -r '.x86_64, .aarch64 | "\(.url) \(.size) \(.sha256)"' "$pins" | while read -r url size sha; do
+            curl -fsSL --retry 5 -o "$RUNNER_TEMP/served" "$url"
+            if [ "$(stat -c %s "$RUNNER_TEMP/served")" != "$size" ] || ! sha256sum -c --status <<<"$sha  $RUNNER_TEMP/served"; then
+              echo "::error::$url does not serve its pinned bytes; a version is published once, so bump \"version\""
+              exit 1
+            fi
+            echo "$url: $size bytes, sha256 $sha"
+          done
+          curl -fsSL --retry 5 "${DOWNLOADS_URL%/}/$dir/sources/SHA256SUMS" | wc -l | xargs echo "sources listed:"

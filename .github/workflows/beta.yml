@@ -28,6 +28,12 @@ on:
       - "apps/android/**"
       - "apps/upload-worker/**"
       - "charts/**"
+      # browser-pack.yml builds and publishes it; no binary reads the recipe.
+      - ".github/workflows/browser-pack.yml"
+      - ".github/scripts/browser-pack/**"
+      # ffmpeg.yml likewise; the server reads only ffmpeg.json.
+      - ".github/workflows/ffmpeg.yml"
+      - ".github/scripts/ffmpeg/**"
 
 concurrency:
   group: beta

@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- check.mjs's page: one line per script the pack's fonts must draw, and an
+     input that Wain's own `wain browser type` and `press` events reach. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wain browser pack</title>
+<style>
+  body { margin: 24px; font: 28px sans-serif; color: #000; background: #fff; }
+  p { margin: 0 0 12px; width: max-content; }
+  code { font-family: monospace; }
+</style>
+</head>
+<body>
+<p id="latin">The quick brown fox jumps over the lazy dog</p>
+<p id="azerbaijani" lang="az">Ağ şəhər, çöl, ıldırım, üzüm</p>
+<p id="cyrillic" lang="ru">Съешь же ещё этих мягких булок</p>
+<p id="greek" lang="el">Ξεσκεπάζω την ψυχοφθόρα βδελυγμία</p>
+<p id="chinese" lang="zh-CN">我能吞下玻璃而不伤身体</p>
+<p id="japanese" lang="ja">私はガラスを食べられます</p>
+<p id="korean" lang="ko">나는 유리를 먹을 수 있어요</p>
+<p id="emoji">😀🎉👍🚀</p>
+<p id="mono"><code>fn main() { 0 }</code></p>
+<form id="form"><input id="box" autocomplete="off"></form>
+<script>
+  window.keys = [];
+  window.submitted = false;
+  document.getElementById("box").addEventListener("keydown", (e) => keys.push(e.key + "/" + e.code));
+  document.getElementById("form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitted = true;
+  });
+</script>
+</body>
+</html>
