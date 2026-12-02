@@ -5,6 +5,7 @@ import DiffPane from "@/components/changes/DiffPane";
 import FileList from "@/components/changes/FileList";
 import HistoryList from "@/components/changes/HistoryList";
 import ShortcutKeys from "@/components/ShortcutKeys";
+import { HintBlock } from "@/components/ui/kbd";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useChanges } from "@/hooks/useChanges";
 import { useHotkey } from "@/hooks/useHotkey";
@@ -247,9 +248,11 @@ export default function ChangesView({
                   different things about one binding, so a reader hovering two
                   tabs had to work out they were the same shortcut. It names the
                   chord, not the trip from the tab under the cursor. */}
-              <TooltipContent side="bottom" className="px-1.5">
-                <ShortcutKeys ids={["subtab.prev", "subtab.next"]} />
-              </TooltipContent>
+              <HintBlock>
+                <TooltipContent side="bottom" className="px-1.5">
+                  <ShortcutKeys ids={["subtab.prev", "subtab.next"]} />
+                </TooltipContent>
+              </HintBlock>
             </Tooltip>
           ))}
         </div>

@@ -2,6 +2,7 @@ import * as React from "react"
 import { ContextMenu as ContextMenuPrimitive } from "radix-ui"
 import { ChevronRightIcon } from "lucide-react"
 
+import { HintSurface } from "@/components/ui/kbd"
 import { cn } from "@/lib/utils"
 
 function ContextMenu({
@@ -46,6 +47,7 @@ function ContextMenuItem({
   variant?: "default" | "destructive"
 }) {
   return (
+    <HintSurface>
     <ContextMenuPrimitive.Item
       data-slot="context-menu-item"
       data-variant={variant}
@@ -55,6 +57,7 @@ function ContextMenuItem({
       )}
       {...props}
     />
+    </HintSurface>
   )
 }
 

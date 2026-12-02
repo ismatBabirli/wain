@@ -5,6 +5,7 @@ import { Check } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import ShortcutKeys from "@/components/ShortcutKeys";
+import { HintBlock } from "@/components/ui/kbd";
 import { useHotkey } from "@/hooks/useHotkey";
 import {
   dismissNotice,
@@ -118,14 +119,17 @@ function WithShortcut({
 }) {
   if (ids.length === 0) return children;
 
+  // Keys are all it says, so with hints off there is no tooltip at all.
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>{children}</TooltipTrigger>
-      {/* One line, so it stays a tooltip rather than a menu of shortcuts. */}
-      <TooltipContent side="bottom" className="max-w-none whitespace-nowrap">
-        <ShortcutKeys ids={ids} />
-      </TooltipContent>
-    </Tooltip>
+    <HintBlock fallback={children}>
+      <Tooltip>
+        <TooltipTrigger asChild>{children}</TooltipTrigger>
+        {/* One line, so it stays a tooltip rather than a menu of shortcuts. */}
+        <TooltipContent side="bottom" className="max-w-none whitespace-nowrap">
+          <ShortcutKeys ids={ids} />
+        </TooltipContent>
+      </Tooltip>
+    </HintBlock>
   );
 }
 

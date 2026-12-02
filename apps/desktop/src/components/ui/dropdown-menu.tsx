@@ -1,6 +1,7 @@
 import * as React from "react"
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 
+import { HintSurface } from "@/components/ui/kbd"
 import { cn } from "@/lib/utils"
 import { CheckIcon, ChevronRightIcon } from "lucide-react"
 
@@ -53,6 +54,7 @@ function DropdownMenuItem({
   variant?: "default" | "destructive"
 }) {
   return (
+    <HintSurface>
     <DropdownMenuPrimitive.Item
       data-slot="dropdown-menu-item"
       data-variant={variant}
@@ -62,6 +64,7 @@ function DropdownMenuItem({
       )}
       {...props}
     />
+    </HintSurface>
   )
 }
 
@@ -72,6 +75,7 @@ function DropdownMenuCheckboxItem({
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.CheckboxItem>) {
   return (
+    <HintSurface>
     <DropdownMenuPrimitive.CheckboxItem
       data-slot="dropdown-menu-checkbox-item"
       className={cn(
@@ -92,6 +96,7 @@ function DropdownMenuCheckboxItem({
       </span>
       {children}
     </DropdownMenuPrimitive.CheckboxItem>
+    </HintSurface>
   )
 }
 
@@ -112,6 +117,7 @@ function DropdownMenuRadioItem({
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.RadioItem>) {
   return (
+    <HintSurface>
     <DropdownMenuPrimitive.RadioItem
       data-slot="dropdown-menu-radio-item"
       className={cn(
@@ -131,6 +137,7 @@ function DropdownMenuRadioItem({
       </span>
       {children}
     </DropdownMenuPrimitive.RadioItem>
+    </HintSurface>
   )
 }
 

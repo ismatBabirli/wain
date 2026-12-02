@@ -48,7 +48,7 @@ import {
 import ShortcutKeys, { DigitKeys } from "@/components/ShortcutKeys";
 import { HAS_SWIPE, useSwipe } from "@/lib/swipe";
 import { playSwipeTick } from "@/lib/tick";
-import { Kbd } from "@/components/ui/kbd";
+import { HintBlock, HintSurface, Kbd } from "@/components/ui/kbd";
 import {
   Tooltip,
   TooltipContent,
@@ -1416,6 +1416,7 @@ export default function Sidebar({
           `hover:` and `tailwind-merge` cannot fold the two together. */}
       {/* Kept to the aside's width through a snap, unlike the list below: its
           icons and highlights track the moving edge rather than being cut off. */}
+      <HintSurface>
       <div data-rail-keep className="flex flex-col gap-px px-2 pt-3">
         <RailTip on={iconOnly} label="New Task" keys={["session.new"]}>
           <Button
@@ -1500,6 +1501,7 @@ export default function Sidebar({
           </Button>
         </RailTip>
       </div>
+      </HintSurface>
 
       {/* Above the project filter: a bot belongs to no project, it hands work
           to any of them. No heading — the face on a row is what says it is a
@@ -1916,7 +1918,7 @@ function ShortcutHint({
   splittable: boolean;
 }) {
   return (
-    <>
+    <HintBlock>
       {/* Both ways to move between tasks on one row, at its two ends. No
           label: beside both sets of keys there was room for one word, and the
           keys say it. */}
@@ -1942,7 +1944,7 @@ function ShortcutHint({
         // of something already learned, this is an invitation to try a thing.
         <HintRow label="Drag a task onto the chat to open in split view" className="text-muted-foreground" />
       )}
-    </>
+    </HintBlock>
   );
 }
 
@@ -2766,13 +2768,16 @@ function ProjectFilter({
     ) : entries.length < 2 ? (
       trigger
     ) : (
-      <Tooltip delayDuration={400}>
-        <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-        <TooltipContent side="bottom" align="start" className="flex items-center gap-1.5 px-1.5">
-          <ShortcutKeys ids={["filter.prev", "filter.next"]} />
-          {HAS_SWIPE && "or swipe anywhere on the sidebar"}
-        </TooltipContent>
-      </Tooltip>
+      // Whole, since "or swipe…" read alone is half a sentence.
+      <HintBlock fallback={trigger}>
+        <Tooltip delayDuration={400}>
+          <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+          <TooltipContent side="bottom" align="start" className="flex items-center gap-1.5 px-1.5">
+            <ShortcutKeys ids={["filter.prev", "filter.next"]} />
+            {HAS_SWIPE && "or swipe anywhere on the sidebar"}
+          </TooltipContent>
+        </Tooltip>
+      </HintBlock>
     );
 
   const menu = useHoverMenu();
@@ -2824,11 +2829,13 @@ function ProjectFilter({
         </DropdownMenuRadioGroup>
         {/* The tooltip's hint, moved in here: the menu opens where the tooltip
             would, so the two drawn together covered each other. */}
-        <DropdownMenuSeparator />
-        <div className="flex flex-col items-start gap-1 px-2 py-1 text-xs text-muted-foreground">
-          <ShortcutKeys ids={["filter.prev", "filter.next"]} />
-          {HAS_SWIPE && <span>or swipe the sidebar</span>}
-        </div>
+        <HintBlock>
+          <DropdownMenuSeparator />
+          <div className="flex flex-col items-start gap-1 px-2 py-1 text-xs text-muted-foreground">
+            <ShortcutKeys ids={["filter.prev", "filter.next"]} />
+            {HAS_SWIPE && <span>or swipe the sidebar</span>}
+          </div>
+        </HintBlock>
       </DropdownMenuContent>
     </DropdownMenu>
   );
