@@ -8,6 +8,10 @@ import { resetTime } from "@/lib/format";
 /// the switch for it: Cancel turns it off, and the row stays as the way back on
 /// until the time passes.
 ///
+/// `cut` is a server restart's resume instead (#165), whose time is a slot in
+/// the restart's stagger and not worth naming. Cancelled, or never sent for a
+/// reason the transcript's line gives, it stays as Resume until any send.
+///
 /// Never blocks sending: a prompt typed now goes out (and is refused until the
 /// reset), and any send drops the schedule anyway.
 ///
@@ -18,10 +22,12 @@ import { resetTime } from "@/lib/format";
 export default function AutoContinueNotice({
   at,
   off,
+  cut = false,
   onToggle,
 }: {
   at: string;
   off: boolean;
+  cut?: boolean;
   onToggle: (on: boolean) => void;
 }) {
   if (off) {
@@ -31,7 +37,7 @@ export default function AutoContinueNotice({
             the composer's text does. */}
         <Button variant="ghost" size="sm" className="-ml-2.5" onClick={() => onToggle(true)}>
           <Play />
-          Continue when limit resets
+          {cut ? "Resume" : "Continue when limit resets"}
         </Button>
       </div>
     );
@@ -42,7 +48,7 @@ export default function AutoContinueNotice({
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <Orb state="waiting" className="shrink-0" />
         <p className="truncate text-ui text-foreground">
-          Continues automatically at {resetTime(at)}
+          {cut ? "Resuming after a restart…" : `Continues automatically at ${resetTime(at)}`}
         </p>
       </div>
       <Button variant="ghost" size="sm" className="shrink-0" onClick={() => onToggle(false)}>

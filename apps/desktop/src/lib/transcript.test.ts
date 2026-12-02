@@ -964,6 +964,20 @@ describe("a secret card", () => {
   });
 });
 
+describe("a restart's line", () => {
+  // The cut turn never closes: the line lands in its work, then the hidden
+  // resume prompt opens the next turn.
+  const cut = event(3, { type: "restart_cut", outcome: "resumed", cause: "restart", subagents: [] });
+  const resume = { ...prompt(4, "[Wain: …]", false), payload: { ...prompt(4, "", false).payload, kickoff: true } } as AgentEvent;
+
+  it("sits under the cut turn, out of its fold, ahead of the resumed turn", () => {
+    const { turns } = buildTranscript([prompt(0, "push it", false), callStarted(1, "a"), callStarted(2, "b"), cut, resume], false);
+    expect(turns.map((t) => t.cards.map((c) => c.payload.type))).toEqual([["restart_cut"], []]);
+    expect(turns[0].work.some((w) => !isToolGroup(w) && w.payload.type === "restart_cut")).toBe(false);
+    expect(rendersRow(cut)).toBe(true);
+  });
+});
+
 describe("drawsSameTurn", () => {
   const result = (seq: number, callId: string) =>
     event(seq, {

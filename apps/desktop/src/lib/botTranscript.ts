@@ -363,7 +363,7 @@ export function botItems(events: readonly AgentEvent[]): BotItem[] {
       else if (!p.kickoff) items.push({ kind: "user", event, reaction: reactions.get(event.id) });
     } else if (p.type === "assistant_text") {
       if (hasText(p.text) && !review) items.push({ kind: "assistant", event });
-    } else if (p.type === "error" || p.type === "notice") {
+    } else if (p.type === "error" || p.type === "notice" || p.type === "restart_cut") {
       items.push({ kind: "notice", event });
     } else if (p.type === "merge_card" || p.type === "issue_card") {
       items.push({ kind: "card", event });
