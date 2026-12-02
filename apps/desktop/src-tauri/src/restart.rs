@@ -67,6 +67,33 @@ pub async fn note_exit(cause: CutCause) {
     }
 }
 
+/// At start, before any send: puts back the prompts the last server held
+/// queued, for every session still here and not settled, so its next child
+/// sends them. Answers the ids of the questions from other machines they
+/// carry, which [`crate::remote_asks::forget_unanswered`] must keep.
+pub async fn restore_held(sink: &Sink) -> Vec<String> {
+    let Ok(home) = store::get_home_app_dir().await else { return Vec::new() };
+    let items = match store::read_index().await {
+        Ok(items) => items,
+        Err(e) => {
+            // Unread, nothing can be judged gone, so nothing is kept from now on either.
+            eprintln!("[restart] could not restore what was held: {e:#}");
+            return Vec::new();
+        }
+    };
+    let live: HashSet<String> = items.into_iter().filter(|i| !i.archived).map(|i| i.session_id).collect();
+    crate::session::restore_queues(&home, &live, sink)
+}
+
+/// After [`sweep`]: the asks the last server left armed, kept for the sessions
+/// this start resumes. Any other has no turn left to answer it, and its next
+/// turn, whenever the reader starts one, would answer something else. The far
+/// questions they hold come back, for `remote_asks::forget_unanswered`.
+pub async fn restore_asks() -> Vec<String> {
+    let Ok(home) = store::get_home_app_dir().await else { return Vec::new() };
+    crate::bots::talk::restore(home.join("asks.json"), resumes)
+}
+
 /// The sessions this start resumes, for routines: a run resumed in its own
 /// session is not also run again.
 static RESUMING: OnceLock<HashSet<String>> = OnceLock::new();
@@ -303,12 +330,24 @@ pub async fn note(item: &SessionIndexItem, cut: &Cut) -> String {
 }
 
 async fn told(item: &SessionIndexItem, cut: &Cut) -> String {
-    let (call, asked) = last_turn(item, cut).await;
-    words(item.harness, cut, call.as_deref(), asked.as_deref())
+    let turn = last_turn(item, cut).await;
+    words(item.harness, cut, &turn)
+}
+
+/// What the log says the cut turn was doing.
+#[derive(Debug, Default, PartialEq)]
+struct CutTurn {
+    /// The tool call it left open, as one line.
+    call: Option<String>,
+    /// The newest prompt, where the reader or a relay wrote it.
+    asked: Option<String>,
+    /// Prompts it was handed mid-turn and never read (#165).
+    unread: Vec<String>,
 }
 
 /// [`told`]'s text, given what the log says the cut turn was doing.
-fn words(harness: Harness, cut: &Cut, call: Option<&str>, asked: Option<&str>) -> String {
+fn words(harness: Harness, cut: &Cut, turn: &CutTurn) -> String {
+    let (call, asked) = (turn.call.as_deref(), turn.asked.as_deref());
     let went = match cut.cause {
         CutCause::Update => "restarted for an update",
         CutCause::Quit | CutCause::ServerStop | CutCause::SandboxStop => "stopped",
@@ -329,6 +368,13 @@ fn words(harness: Harness, cut: &Cut, call: Option<&str>, asked: Option<&str>) -
     if let (Harness::Fx, Some(asked)) = (harness, asked) {
         text += &format!("In case your history lost it, the message you were working on was:\n\n<message>\n{asked}\n</message>\n\n");
     }
+    // fx takes none mid-turn: its prompts wait in Wain's queue for the turn's end.
+    if !matches!(harness, Harness::Fx) && !turn.unread.is_empty() {
+        text += "These messages reached you during that turn after the last tool result you saw, so you never read them:\n\n";
+        for message in &turn.unread {
+            text += &format!("<message>\n{message}\n</message>\n\n");
+        }
+    }
     text += "Before you redo anything, check whether it already happened: a push, deploy, merge, migration, sent message or posted comment. Don't repeat one that took effect. ";
     if !cut.subagents.is_empty() {
         text += "Restart the subagents you still need. ";
@@ -336,24 +382,30 @@ fn words(harness: Harness, cut: &Cut, call: Option<&str>, asked: Option<&str>) -
     text
 }
 
-/// The tool call the newest turn left open, as one line, and the newest
-/// prompt where the reader or a relay wrote it.
-async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> (Option<String>, Option<String>) {
+/// What the newest turn was doing when it was cut.
+async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> CutTurn {
     let at = parse(&cut.at);
     let found = store::find_newest(&item.session_id, |events| cut_turn(events, &item.cwd, at));
     found.await.ok().flatten().unwrap_or_default()
 }
 
 /// [`last_turn`] over one page of the log, oldest first; `None` where the page
-/// holds no prompt, so the caller reads further back. Only calls since the
-/// newest prompt or turn end count: one an earlier turn left open was not cut.
-/// A result or turn end logged from `cut` on is the exit's own doing: a
-/// graceful one kills the running call before its agent goes.
-fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Option<(Option<String>, Option<String>)> {
+/// holds no prompt, so the caller reads further back. The cut turn starts at
+/// the newest prompt sent with no turn running, or the newest turn end where
+/// later: a prompt sent mid-turn opens nothing, and a call an earlier turn left
+/// open was not cut. A result or turn end logged from `cut` on is the exit's
+/// own doing: a graceful one kills the running call before its agent goes.
+fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Option<CutTurn> {
     use AgentEventPayload as P;
     let main = |e: &&AgentEvent| e.subagent.is_none();
     let before = |e: &AgentEvent| cut.zip(parse(&e.ts)).is_none_or(|(cut, ts)| ts < cut);
-    let at = events.iter().rposition(|e| e.subagent.is_none() && matches!(e.payload, P::UserMessage { .. }))?;
+    let prompt = |e: &AgentEvent| e.subagent.is_none() && matches!(e.payload, P::UserMessage { .. });
+    let newest = events.iter().rposition(prompt)?;
+    // A page holding mid-turn prompts alone starts its turn at its first.
+    let at = events
+        .iter()
+        .rposition(|e| prompt(e) && matches!(e.payload, P::UserMessage { queued: false, .. }))
+        .or_else(|| events.iter().position(prompt))?;
     let from = events
         .iter()
         .rposition(|e| e.subagent.is_none() && before(e) && matches!(e.payload, P::TurnCompleted { .. }))
@@ -375,11 +427,25 @@ fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Opt
         }
         _ => None,
     });
-    let asked = match &events[at].payload {
+    let asked = match &events[newest].payload {
         P::UserMessage { text, kickoff: false, .. } => Some(text.clone()),
         _ => None,
     };
-    Some((call, asked))
+    // An agent takes a prompt sent mid-turn in at its next tool result, so one
+    // sent after the last result the cut let through was never read. A turn
+    // the flush opened after a turn end was opened by the first it sent.
+    let read = after.iter().rposition(|e| main(&e) && before(e) && matches!(e.payload, P::ToolCallCompleted { .. }));
+    let opener = (from != at).then(|| after.iter().position(prompt)).flatten();
+    let unread = after
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| read.is_none_or(|r| *i > r) && opener != Some(*i) && before(e))
+        .filter_map(|(_, e)| match &e.payload {
+            P::UserMessage { text, kickoff: false, .. } if e.subagent.is_none() => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    Some(CutTurn { call, asked, unread })
 }
 
 /// The subagents a crash left out, off the newest task set the log holds:
@@ -570,6 +636,25 @@ mod tests {
         }))
     }
 
+    /// A prompt sent while a turn ran, or handed over by a flush.
+    fn queued_event(seq: u64, text: &str) -> AgentEvent {
+        event(seq, json!({
+            "type": "user_message", "text": text, "images": [], "issues": [], "baseline": null,
+            "queued": true, "from": null, "cwd": null, "kickoff": false,
+        }))
+    }
+
+    fn turn_end(seq: u64) -> AgentEvent {
+        event(seq, json!({
+            "type": "turn_completed", "status": "success", "stopReason": null, "finalText": null,
+            "usage": null, "durationMs": null, "head": null, "authFailed": false,
+        }))
+    }
+
+    fn call_of(turn: Option<CutTurn>) -> Option<String> {
+        turn.unwrap().call
+    }
+
     fn started(seq: u64, id: &str, command: &str) -> AgentEvent {
         event(seq, json!({
             "type": "tool_call_started", "callId": id, "name": "Bash", "toolType": "shell",
@@ -592,19 +677,21 @@ mod tests {
             done(2, "a"),
             started(3, "b", "git push origin main"),
         ];
-        let (call, asked) = cut_turn(&events, "/p", None).unwrap();
-        assert_eq!(call.as_deref(), Some("ran git push origin main"));
-        assert_eq!(asked.as_deref(), Some("ship it"));
+        let turn = cut_turn(&events, "/p", None).unwrap();
+        assert_eq!(turn.call.as_deref(), Some("ran git push origin main"));
+        assert_eq!(turn.asked.as_deref(), Some("ship it"));
+        assert!(turn.unread.is_empty());
 
         let mut ended = events.to_vec();
-        ended.push(event(4, json!({
-            "type": "turn_completed", "status": "success", "stopReason": null, "finalText": null,
-            "usage": null, "durationMs": null, "head": null, "authFailed": false,
-        })));
-        assert_eq!(cut_turn(&ended, "/p", None).unwrap().0, None, "a call left open before the turn ended was not cut");
+        ended.push(turn_end(4));
+        assert_eq!(call_of(cut_turn(&ended, "/p", None)), None, "a call left open before the turn ended was not cut");
 
         let resumed = [prompt_event(0, "[Wain: …]", true), started(1, "c", "ls")];
-        assert_eq!(cut_turn(&resumed, "/p", None).unwrap(), (Some("ran ls".into()), None), "Wain's own prompt is not restated");
+        assert_eq!(
+            cut_turn(&resumed, "/p", None).unwrap(),
+            CutTurn { call: Some("ran ls".into()), ..Default::default() },
+            "Wain's own prompt is not restated",
+        );
         assert_eq!(cut_turn(&[started(0, "d", "ls")], "/p", None), None, "no prompt on the page: read further back");
 
         let mut killed = ended.clone();
@@ -613,18 +700,55 @@ mod tests {
             e.ts = format!("2026-12-02T{ts}.000Z");
         }
         let exit = parse("2026-12-02T12:00:05+00:00");
-        assert_eq!(cut_turn(&killed, "/p", None).unwrap().0, None);
+        assert_eq!(call_of(cut_turn(&killed, "/p", None)), None);
         assert_eq!(
-            cut_turn(&killed, "/p", exit).unwrap().0.as_deref(),
+            call_of(cut_turn(&killed, "/p", exit)).as_deref(),
             Some("ran git push origin main"),
             "a result and a turn end the exit's own kill logged leave the call cut",
         );
     }
 
+    /// A prompt sent while a tool ran is taken in at that tool's result, so
+    /// one the cut beat was never read, and the call it arrived during is
+    /// still the cut call (#165).
+    #[test]
+    fn a_prompt_sent_mid_tool_is_unread_and_opens_no_turn() {
+        let events = [
+            prompt_event(0, "ship it", false),
+            started(1, "a", "cargo test"),
+            queued_event(2, "also bump the version"),
+            done(3, "a"),
+            started(4, "b", "git push origin main"),
+            queued_event(5, "and tag it"),
+        ];
+        let turn = cut_turn(&events, "/p", None).unwrap();
+        assert_eq!(turn.call.as_deref(), Some("ran git push origin main"));
+        assert_eq!(turn.asked.as_deref(), Some("and tag it"));
+        assert_eq!(turn.unread, ["and tag it"], "the first was read at cargo test's result");
+
+        // A turn a flush opened after a turn end: its first prompt opened it.
+        let flushed = [
+            prompt_event(0, "ship it", false),
+            turn_end(1),
+            queued_event(2, "first"),
+            queued_event(3, "second"),
+            started(4, "c", "ls"),
+        ];
+        let turn = cut_turn(&flushed, "/p", None).unwrap();
+        assert_eq!(turn.call.as_deref(), Some("ran ls"));
+        assert_eq!(turn.unread, ["second"]);
+
+        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now() };
+        let text = words(Harness::ClaudeCode, &plain, &turn);
+        assert!(text.contains("so you never read them:\n\n<message>\nsecond\n</message>"));
+        assert!(!words(Harness::Fx, &plain, &turn).contains("never read"), "fx's wait in Wain's queue");
+    }
+
     #[test]
     fn the_resume_names_the_call_the_subagents_and_restates_for_fx() {
         let cut = Cut { cause: CutCause::Update, subagents: vec!["Review the diff".into()], at: now() };
-        let text = words(Harness::Fx, &cut, Some("ran git push"), Some("ship it"));
+        let turn = CutTurn { call: Some("ran git push".into()), asked: Some("ship it".into()), unread: vec![] };
+        let text = words(Harness::Fx, &cut, &turn);
         assert!(text.starts_with("[Wain: Wain's server restarted for an update and cut your last turn off."));
         assert!(text.contains("The call running at the cut was `ran git push`, and the restart stopped it."));
         assert!(text.contains(r#"Background subagents that were stopped: "Review the diff"."#));
@@ -632,7 +756,7 @@ mod tests {
         assert!(text.contains("Restart the subagents you still need."));
 
         let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now() };
-        let text = words(Harness::ClaudeCode, &plain, None, Some("ship it"));
+        let text = words(Harness::ClaudeCode, &plain, &CutTurn { asked: Some("ship it".into()), ..Default::default() });
         assert!(!text.contains("<message>"), "only fx is told its prompt again");
         assert!(!text.contains("subagents"));
         assert!(text.contains("check whether it already happened"));

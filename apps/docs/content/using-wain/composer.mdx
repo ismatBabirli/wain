@@ -143,6 +143,8 @@ You do not have to wait. Type and press `⏎` during a turn, and the prompt is q
 
 **Esc** takes back the newest queued prompt and puts its text back in the box. The hint "Esc to cancel" sits under it.
 
+Queued prompts survive a server restart. If the restart cuts the turn off, they show as queued again and go after the session resumes. A session that does not resume keeps them until you send it something, and then they go first.
+
 ## Stop a turn
 
 While a turn runs and the box is empty, the send button turns into a square **Stop** button. It stops the turn. Background tasks the agent started, such as a dev server, keep running. While any run, the transcript shows a count like "2 Background Tasks". Click it to open them in the right panel's [More tab](#the-more-tab). Settling the session stops them all.

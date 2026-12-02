@@ -1673,6 +1673,7 @@ pub async fn unlink_session_issue(session_id: &str, key: &str) -> Result<Vec<Iss
 /// back as a session with no events. Only one of those is a lie the UI shows.
 pub async fn delete_session(session_id: &str) -> Result<bool> {
     crate::secrets::forget(session_id).await;
+    crate::session::forget_queue(session_id);
     let existed = {
         let _guard = INDEX_LOCK.lock().await;
 
