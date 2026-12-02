@@ -9,8 +9,8 @@
     },
     "aarch64": {
       "url": "https://downloads.wainhq.com/browser-pack/1/wain-browser-libs-1-aarch64.zip",
-      "size": 0,
-      "sha256": ""
+      "size": 5784130,
+      "sha256": "1a28b25a02324e4aabf088a4f5d19d9b4e0da7449cf649453cea79e87a6390b9"
     }
   },
   "fonts": {
