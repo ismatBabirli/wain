@@ -201,7 +201,9 @@ async fn sweep_in(reset: Vec<String>, sink: &Sink) -> Result<HashSet<String>> {
 
     // After the resumes, so a report never wakes a bot chat ahead of them.
     // A task that resumes reports when its resumed turn ends, as any does.
-    if !reports.is_empty() {
+    // None after a deliberate stop or in a loop: a report is a send, which
+    // wakes the bot chat, and that is the very model call both hold back.
+    if !reports.is_empty() && stopped.is_none() && !looping {
         let wait = (FIRST + GAP * (resume.len() / 2 + 1) as i32).to_std().unwrap_or_default();
         let sink = sink.clone();
         tokio::spawn(async move {

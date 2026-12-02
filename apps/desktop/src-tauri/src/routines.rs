@@ -455,7 +455,8 @@ pub async fn run(sink: Sink) {
     let interrupted = edit(|list| {
         let mut any = false;
         for r in list.iter_mut().filter(|r| r.run_session.is_some()) {
-            if let Some(session) = r.run_session.clone().filter(|s| crate::restart::resumes(s)) {
+            // A retry cut again is given up on, though its session still resumes.
+            if let Some(session) = r.run_session.clone().filter(|s| !r.run_is_retry && crate::restart::resumes(s)) {
                 r.run_is_retry = true;
                 resumed.push((session, r.id.clone(), run_cap(&r.schedule)));
                 any = true;
