@@ -1409,8 +1409,8 @@ mod tests {
 
     /// Closing the last tab ends the drive, so the agent is not left behind a
     /// Done nothing can show.
-    #[test]
-    fn the_last_tab_closing_hands_the_browser_back() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_tab_closing_hands_the_browser_back() {
         let session = "live-test-last-tab";
         let tab = |id| super::super::Tab {
             id,
@@ -1426,12 +1426,12 @@ mod tests {
         super::super::TABS.lock().unwrap().extend([tab(-4444), tab(-4445)]);
         take(51, session, "Mac".into(), None);
         super::super::remove_tab(session, -4444);
-        std::thread::sleep(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(driven(session), "another tab is left to drive");
         super::super::remove_tab(session, -4445);
         let deadline = Instant::now() + Duration::from_secs(5);
         while driven(session) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!driven(session), "handed back with its last tab");
     }
