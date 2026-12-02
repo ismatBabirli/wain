@@ -90,20 +90,30 @@ pub async fn download_verified(
     Ok(())
 }
 
-/// Free space a server's start-up download must leave, or it waits for first use.
+/// Free space under which a server fetches nothing ahead of its use (#169):
+/// a prefetch is a guess at a tool the server may never need, and the disk is
+/// the agents' first. Chromium alone lands about 600MB, zip and copy at once.
 pub const PREFETCH_MIN_FREE: u64 = 2 << 30;
 
-/// Bytes free to this user on the filesystem holding `path`.
+/// Bytes this user may still write on the filesystem holding `path`, or
+/// `None` where that cannot be read.
 #[cfg(unix)]
 pub fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: a NUL-terminated path and a struct statvfs fills.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a NUL-terminated path, and a buffer statvfs fills on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
         return None;
     }
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    // SAFETY: filled, since it answered 0.
+    let stat = unsafe { stat.assume_init() };
+    Some(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+}
+
+#[cfg(not(unix))]
+pub fn free_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// Lowercase, zero-padded hex: the spelling every pinned hash is written in.
@@ -127,5 +137,12 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(digest.len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_free_space() {
+        assert!(free_bytes(&std::env::temp_dir()).is_some_and(|free| free > 0));
+        assert!(free_bytes(Path::new("/no/such/place")).is_none());
     }
 }

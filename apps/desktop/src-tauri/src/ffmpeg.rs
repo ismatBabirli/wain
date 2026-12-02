@@ -119,8 +119,9 @@ pub async fn prefetch() {
         return;
     }
     let home = dir.parent().unwrap_or(&dir);
-    if crate::download::free_bytes(home).is_some_and(|free| free < crate::download::PREFETCH_MIN_FREE) {
-        eprintln!("[ffmpeg] little disk left on {}; fetched on first use instead", home.display());
+    let low = |free: &u64| *free < crate::download::PREFETCH_MIN_FREE;
+    if let Some(free) = crate::download::free_bytes(home).filter(low) {
+        eprintln!("[ffmpeg] {}MB free, so ffmpeg waits for its first use", free >> 20);
         return;
     }
     run(dir, pin).await;

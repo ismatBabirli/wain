@@ -695,19 +695,21 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     tokio::spawn(crate::routines::run(sink.clone()));
     tokio::spawn(crate::bots::compact::run(sink.clone()));
     tokio::spawn(crate::harness::opencode::service::run());
+    // A Linux `wain-serve` fetches its own browser and ffmpeg (#169), so a
+    // first install and every update, both a start, have them before an agent
+    // asks. One task, so one download at a time. The Linux app's server has
+    // the app's CEF and leaves both to first use.
+    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+    tokio::spawn(async {
+        crate::headless::prefetch().await;
+        crate::ffmpeg::prefetch().await;
+    });
     // Agents this server spawns reach it through `wain`, so it serves the
     // socket the desktop app does — under `WAIN_HOME` where that is set.
     tokio::spawn(async move {
         if let Err(e) = crate::orchestration::serve(sink).await {
             eprintln!("[orchestration err] {e:#}");
         }
-    });
-    // What a Linux server's recordings need, fetched after the rest of
-    // start-up so a first recording never waits. wain-serve only: the Linux
-    // app records in its own CEF.
-    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
-    tokio::spawn(async {
-        crate::ffmpeg::prefetch().await;
     });
     Ok(home)
 }
