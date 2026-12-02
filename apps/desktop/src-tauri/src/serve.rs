@@ -407,16 +407,22 @@ fn stale() -> bool {
 /// any exit.
 const RESTART_CODE: i32 = if cfg!(feature = "desktop") { 0 } else { 75 };
 
-/// Exits once no turn is running, for launchd or systemd to start the binary
-/// now on disk. Asked by the app when the server it met is older than its
-/// binary, and by an update. Twice is once.
+/// How long a restart waits on background subagents before it stops caring
+/// about them, so a stuck one cannot hold an update off for good. Turns end on
+/// their own, so they get no cap.
+const SUBAGENT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Exits once no turn and no background subagent is running, for launchd or
+/// systemd to start the binary now on disk. Asked by the app when the server
+/// it met is older than its binary, and by an update. Twice is once.
 async fn restart_when_idle() {
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     tokio::spawn(async {
-        while !crate::session::manager().close_if_idle().await {
+        let asked = std::time::Instant::now();
+        while !crate::session::manager().close_if_idle(asked.elapsed() < SUBAGENT_WAIT).await {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         eprintln!("[serve] restarting onto the binary now on disk");

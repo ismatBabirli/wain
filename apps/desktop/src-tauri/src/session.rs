@@ -399,9 +399,10 @@ async fn move_agent(
 ///
 /// Two axes, deliberately kept apart. The status follows the *turn*: a `result`
 /// completes it, whatever background tasks are outstanding. The task set is
-/// recorded beside it and answers one question only — whether the child can be
-/// replaced — because a subagent that reports back later opens its own turn
-/// (a promptless `init`) to do so, while a `local_bash` task may never end.
+/// recorded beside it and answers two questions only — whether the child can
+/// be replaced, and whether a restart waits on a subagent — because a subagent
+/// that reports back later opens its own turn (a promptless `init`) to do so,
+/// while a `local_bash` task may never end.
 #[derive(Debug, Default)]
 pub struct StatusTracker {
     status: SessionStatus,
@@ -412,15 +413,19 @@ pub struct StatusTracker {
     /// two kinds of turn apart.
     prompt_waiting: bool,
     /// The outstanding background tasks. Only whether the set is empty is read
-    /// in anger — by `has_outstanding_work` and by the stranded-task sweep a
-    /// dying child runs — and the ids are kept rather than a count because the
-    /// set arrives whole on every `background_tasks_changed` and the tests pin
-    /// that it is recorded as sent. The panel's per-task stop names an id off
+    /// in anger — by `has_outstanding_work`, `holds_restart` and the
+    /// stranded-task sweep a dying child runs — and the ids are kept rather
+    /// than a count because the set arrives whole on every
+    /// `background_tasks_changed` and the tests pin that it is recorded as
+    /// sent. The panel's per-task stop names an id off
     /// those same events, not off here.
     background_tasks: Vec<String>,
     /// Every outstanding task is a shell, not a subagent: the precondition for
     /// [`Self::serving_question`].
     shells_only: bool,
+    /// When the last subagent left the task set. Its report-back turn opens a
+    /// moment later, and a restart landing between the two would cut it.
+    subagent_ended: Option<Instant>,
     /// The serving sweep's last published verdict for this task set.
     serving: Vec<u16>,
     /// Moves on every task set, so a sweep can tell the set it scanned for
@@ -496,8 +501,12 @@ impl StatusTracker {
             // Recorded, never a status input. The set has its own indicator
             // and its own per-task Stop.
             AgentEventPayload::BackgroundTasksChanged { tasks } => {
+                let had_subagent = self.subagent_running();
                 self.background_tasks = tasks.iter().map(|t| t.task_id.clone()).collect();
                 self.shells_only = tasks.iter().all(|t| SHELL_TASKS.contains(&t.task_type.as_str()));
+                if had_subagent && !self.subagent_running() {
+                    self.subagent_ended = Some(Instant::now());
+                }
                 // Clients drop theirs on the same event, so the two never differ.
                 self.serving.clear();
                 self.tasks_gen += 1;
@@ -536,6 +545,24 @@ impl StatusTracker {
     /// whole wait.
     pub fn turn_in_flight(&self) -> bool {
         self.model_call_open
+    }
+
+    /// Whether a background task that is not a shell is running: a subagent,
+    /// or a kind first seen tomorrow, read the way [`SHELL_TASKS`] reads it.
+    fn subagent_running(&self) -> bool {
+        !self.background_tasks.is_empty() && !self.shells_only
+    }
+
+    /// Whether a server restart must wait on this session: a turn running, or,
+    /// while `subagents`, a background subagent, which a restart would kill
+    /// before it reports back. One that left the set under
+    /// [`REPORT_BACK_GRACE`] ago still holds, for the turn its report opens.
+    /// Shells never hold it, since a dev server or a `Monitor` never ends.
+    pub fn holds_restart(&self, subagents: bool, now: Instant) -> bool {
+        self.model_call_open
+            || subagents
+                && (self.subagent_running()
+                    || self.subagent_ended.is_some_and(|at| now.saturating_duration_since(at) < REPORT_BACK_GRACE))
     }
 
     /// Whether a prompt sent to the child is still waiting for the turn that
@@ -959,6 +986,11 @@ pub async fn settle_dead_child(
     }
 }
 
+/// How long a subagent that just finished holds a restart. Claude Code drops
+/// it from the task set a few lines before the `init` of the turn it reports
+/// in (`multi_turn.jsonl`), and the restart's poll could land between them.
+const REPORT_BACK_GRACE: Duration = Duration::from_secs(10);
+
 /// Task kinds that are a shell: Claude Code's `local_bash`, grok's `bash`.
 /// Named rather than "anything but a subagent", so a kind first seen tomorrow
 /// keeps its task working, which is today's reading.
@@ -1119,14 +1151,15 @@ impl SessionManager {
         slot.try_lock().map_or(true, |guard| guard.is_some())
     }
 
-    /// Commits the server to exiting if nothing is running, and holds every
-    /// send from then on — the process is about to end under it. Counted from
-    /// a send's start, since a new session joins the map only once its prompt
-    /// is out. `SENDS` goes up before `CLOSING` is read and the reverse here,
-    /// so one of the two always sees the other.
-    pub async fn close_if_idle(&self) -> bool {
+    /// Commits the server to exiting if nothing holds a restart, background
+    /// subagents included while `subagents`, and holds every send from then on
+    /// — the process is about to end under it. Counted from a send's start,
+    /// since a new session joins the map only once its prompt is out. `SENDS`
+    /// goes up before `CLOSING` is read and the reverse here, so one of the two
+    /// always sees the other.
+    pub async fn close_if_idle(&self, subagents: bool) -> bool {
         CLOSING.store(true, SeqCst);
-        if SENDS.load(SeqCst) == 0 && !self.any_turn_in_flight().await {
+        if SENDS.load(SeqCst) == 0 && !self.any_restart_hold(subagents).await {
             return true;
         }
         CLOSING.store(false, SeqCst);
@@ -1146,15 +1179,17 @@ impl SessionManager {
         .await;
     }
 
-    /// Whether any session has a turn running, which is what a server restart
-    /// waits out. A slot locked by a send or a respawn counts as running.
-    async fn any_turn_in_flight(&self) -> bool {
+    /// Whether any session holds a restart off, by
+    /// [`StatusTracker::holds_restart`]. A slot locked by a send or a respawn
+    /// counts as running.
+    async fn any_restart_hold(&self, subagents: bool) -> bool {
+        let now = Instant::now();
         let slots: Vec<Slot> = self.sessions.lock().await.values().cloned().collect();
         for slot in slots {
             let Ok(guard) = slot.try_lock() else { return true };
             if let Some(session) = guard.as_ref() {
                 let Ok(tracker) = session.status.try_lock() else { return true };
-                if tracker.turn_in_flight() {
+                if tracker.holds_restart(subagents, now) {
                     return true;
                 }
             }
@@ -1164,7 +1199,7 @@ impl SessionManager {
 
     /// Whether anything is working here, background tasks included: what Wain
     /// Cloud's heartbeat reports. A slot locked by a send or a respawn counts,
-    /// as in [`Self::any_turn_in_flight`]. A new session's first send joins the
+    /// as in [`Self::any_restart_hold`]. A new session's first send joins the
     /// map only once its prompt is out, so `SENDS` is what makes it busy before.
     pub async fn busy(&self) -> bool {
         if SENDS.load(SeqCst) > 0 {
@@ -5971,6 +6006,111 @@ mod tests {
                 Completed,  // its result
             ]
         );
+    }
+
+    /// The real capture of a background subagent outliving its turn, through
+    /// what an update restart waits on. Its turn ends with the subagent still
+    /// out, which holds the restart where the turn alone did not; the set
+    /// draining keeps holding it for the report-back turn opening lines later;
+    /// past the cap only the turn counts.
+    #[test]
+    fn a_running_subagent_holds_a_restart_until_its_report_is_in() {
+        let mut mapper = Mapper::default();
+        let mut tracker = StatusTracker::default();
+        tracker.on_send();
+
+        let mut held = Vec::new();
+        for line in include_str!("harness/claude_code/fixtures/multi_turn.jsonl")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+        {
+            let Ok(Some(event)) = mapper.map(parser::parse_line(line).unwrap()) else {
+                continue;
+            };
+            let edge = match &event.payload {
+                AgentEventPayload::TurnCompleted { .. } => "result",
+                AgentEventPayload::TurnStarted(_) => "init",
+                AgentEventPayload::BackgroundTasksChanged { tasks } if tasks.is_empty() => "drained",
+                AgentEventPayload::BackgroundTasksChanged { .. } => "tasks",
+                _ => continue,
+            };
+            tracker.on_event(&event.payload);
+            let now = Instant::now();
+            held.push((
+                edge,
+                tracker.holds_restart(true, now),
+                tracker.holds_restart(true, now + REPORT_BACK_GRACE),
+                tracker.holds_restart(false, now),
+            ));
+        }
+
+        assert_eq!(
+            held,
+            vec![
+                ("init", true, true, true),
+                ("result", false, false, false), // turn 1, nothing outstanding
+                ("init", true, true, true),
+                ("tasks", true, true, true),
+                ("result", true, true, false), // the subagent outlives its turn
+                ("drained", true, false, false), // its report-back is about to open
+                ("init", true, true, true),
+                ("result", true, false, false), // the grace runs out, then nothing
+            ]
+        );
+    }
+
+    /// A dev server or a `Monitor` never ends, so a shell holds no restart,
+    /// and a shell beside a subagent does not stop the subagent holding one.
+    #[test]
+    fn a_shell_holds_no_restart() {
+        let task = |id: &str, kind: &str| crate::events::BackgroundTask {
+            task_id: id.to_string(),
+            task_type: kind.to_string(),
+            description: String::new(),
+        };
+        let mut tracker = StatusTracker::default();
+        tracker.on_send();
+        tracker.on_event(&AgentEventPayload::BackgroundTasksChanged { tasks: vec![task("b1", "local_bash")] });
+        tracker.on_event(&turn_completed());
+        assert!(!tracker.holds_restart(true, Instant::now()));
+
+        tracker.on_event(&AgentEventPayload::BackgroundTasksChanged {
+            tasks: vec![task("b1", "local_bash"), task("a1", "local_agent")],
+        });
+        assert!(tracker.holds_restart(true, Instant::now()));
+        tracker.on_event(&AgentEventPayload::BackgroundTasksChanged { tasks: vec![task("b1", "bash")] });
+        assert!(!tracker.holds_restart(true, Instant::now() + REPORT_BACK_GRACE), "the shell left behind holds nothing");
+    }
+
+    /// Across sessions: one subagent anywhere holds the restart until the cap
+    /// drops subagents, and a slot a send holds always does.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_restart_waits_on_a_subagent_in_any_session() {
+        let manager = SessionManager::default();
+        let with = |kind: &str| {
+            let mut tracker = StatusTracker::default();
+            tracker.on_send();
+            tracker.on_event(&AgentEventPayload::BackgroundTasksChanged {
+                tasks: vec![crate::events::BackgroundTask {
+                    task_id: kind.to_string(),
+                    task_type: kind.to_string(),
+                    description: String::new(),
+                }],
+            });
+            tracker.on_event(&turn_completed());
+            tracker
+        };
+        let _shell = child_with(&manager, "shell", with("local_bash")).await;
+        assert!(!manager.any_restart_hold(true).await, "a dev server holds nothing");
+
+        let _agent = child_with(&manager, "agent", with("local_agent")).await;
+        assert!(manager.any_restart_hold(true).await);
+        assert!(!manager.any_restart_hold(false).await, "past the cap only turns count");
+
+        let sending = child_with(&manager, "sending", StatusTracker::default()).await;
+        let _held = sending.try_lock().unwrap();
+        assert!(manager.any_restart_hold(false).await, "a send under way may be opening a turn");
     }
 
     /// The capture that settled the rule. Background Bash and Monitor both
