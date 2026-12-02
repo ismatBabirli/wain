@@ -82,6 +82,7 @@ pub mod secrets;
 pub mod held_flags;
 pub mod library;
 pub mod routines;
+pub mod restart;
 #[cfg(feature = "desktop")]
 pub mod quit;
 #[cfg(feature = "desktop")]

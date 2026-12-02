@@ -118,7 +118,10 @@ export function stalledTasks(
       if (was === undefined) readySince.set(prKey, 0);
       else if (was === -1) readySince.set(prKey, now);
     }
-    if (row.busy || row.background || row.asking || item.aside || item.continueAt) continue;
+    // A restart cut left for the reader to resume waits on them, as the
+    // server's `continue_pending` reads it.
+    const continuing = item.continueAt && !(item.continueOff && item.cut);
+    if (row.busy || row.background || row.asking || item.aside || continuing) continue;
     // A merge elsewhere drops every open PR there to unknown for a poll. One
     // last seen ready keeps its row, under the same key, so the card neither
     // empties nor raises a notice again; anything else waits it out, since a

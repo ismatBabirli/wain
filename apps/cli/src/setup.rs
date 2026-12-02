@@ -793,9 +793,13 @@ pub fn service(command: ServiceCommand) -> Result<(), String> {
         }
         ServiceCommand::Uninstall => {
             remove_tunnel_unit()?;
+            let mark = systemctl(true, &["is-active", "--quiet", UNIT]).then(StopMark::new);
             // `stop`, not `disable --now`: a unit stays loaded after its file
             // moved or went, and `disable` refuses one with no file.
             let stopped = systemctl(true, &["stop", UNIT]);
+            if stopped {
+                mark.map(StopMark::keep);
+            }
             // Where systemd loaded it from, which is not necessarily where
             // this environment's XDG_CONFIG_HOME would put it.
             let file = output("systemctl", &["--user", "show", UNIT, "--property=FragmentPath", "--value"])
@@ -916,6 +920,34 @@ fn remove_tunnel_unit() -> Result<(), String> {
         let _ = systemctl(true, &["daemon-reload"]);
     }
     Ok(())
+}
+
+/// `wain server stop`'s word to the server's next start, written ahead of the
+/// signal, which cannot tell a stop from a restart: resume nothing it cut off
+/// (#165). Taken back on drop unless [`Self::keep`] says the server stopped,
+/// so a stop that stopped nothing never leaves it for the next crash.
+struct StopMark(Option<PathBuf>);
+
+impl StopMark {
+    fn new() -> Self {
+        let path = wain_home().ok().map(|home| home.join(wain_proto::STOP_FILE));
+        if let Some(path) = &path {
+            let _ = std::fs::write(path, "server_stop");
+        }
+        StopMark(path)
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopMark {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// The Wain directory, `WAIN_HOME` where set, as the server reads it.
@@ -1078,7 +1110,14 @@ fn windows_service(command: ServiceCommand) -> Result<(), String> {
             let installed = false;
             // The tree, so the agents go with it, as systemd's stop takes them.
             let stopped = windows_server_pid()
-                .map(|pid| Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).output().is_ok_and(|o| o.status.success()))
+                .map(|pid| {
+                    let mark = StopMark::new();
+                    let killed = Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).output().is_ok_and(|o| o.status.success());
+                    if killed {
+                        mark.keep();
+                    }
+                    killed
+                })
                 .unwrap_or(false);
             #[cfg(windows)]
             wain_proto::login::remove(wain_proto::login::CLI_VALUE)
@@ -1379,8 +1418,12 @@ fn agent_service(command: ServiceCommand) -> Result<(), String> {
         ServiceCommand::Uninstall => {
             let path = agent_plist_path()?;
             let loaded = launchctl(&["print", &agent_target()]).0;
-            if loaded && !launchctl(&["bootout", &agent_target()]).0 {
-                return Err("launchd would not stop the server; it is still installed".into());
+            if loaded {
+                let mark = StopMark::new();
+                if !launchctl(&["bootout", &agent_target()]).0 {
+                    return Err("launchd would not stop the server; it is still installed".into());
+                }
+                mark.keep();
             }
             if !path.exists() {
                 println!("{}", if loaded { "Stopped the background server." } else { "No background server is installed." });
@@ -1520,6 +1563,7 @@ fn detached_service(command: ServiceCommand) -> Result<(), String> {
                 println!("No background server is running.");
                 return Ok(());
             };
+            let mark = StopMark::new();
             let stopped = Command::new("kill").args(["-TERM", &pid.to_string()]).status().is_ok_and(|s| s.success());
             // It gives its agents 3s to exit before it does, and a `start`
             // meanwhile would find it still running.
@@ -1531,6 +1575,7 @@ fn detached_service(command: ServiceCommand) -> Result<(), String> {
             if !gone {
                 return Err(format!("could not stop the server, pid {pid}"));
             }
+            mark.keep();
             println!("Stopped the background server.");
         }
     }

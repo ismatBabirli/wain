@@ -366,7 +366,16 @@ automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUse
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, } | { "type": "agent_switched", from: Harness, to: Harness, 
+model: ModelId | null, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+/**
+ * What the stopped background subagents were doing, as their spawn
+ * described it. Shells are left out: a restart takes them by design.
+ */
+subagents: Array<string>, 
+/**
+ * The host name of the machine that restarted, where it has one.
+ */
+machine?: string, } | { "type": "agent_switched", from: Harness, to: Harness, 
 /**
  * `to` picks its own earlier conversation in this session back up,
  * so it is handed only what happened since it left.
@@ -863,6 +872,32 @@ authorEmail: string,
 authoredAt: string, };
 
 export type ContextWindow = { usedTokens: number, maxTokens: number, };
+
+/**
+ * See [`SessionIndexItem::cut`].
+ */
+export type Cut = { cause: CutCause, 
+/**
+ * The background subagents the restart stopped, by description.
+ */
+subagents?: Array<string>, 
+/**
+ * RFC3339, when the turn was cut, as near as the next start can tell.
+ */
+at: string, };
+
+/**
+ * Why the server went down, as far as the next start can tell.
+ *
+ * Also kept on the index while a resume waits, where a variant a newer build
+ * writes must not fail the entry: an unknown one reads as [`Self::Restart`].
+ */
+export type CutCause = "update" | "crash" | "quit" | "server_stop" | "sandbox_stop" | "restart";
+
+/**
+ * What became of a session a server restart cut off (#165).
+ */
+export type CutOutcome = "resumed" | "cut_again" | "stopped" | "too_old" | "crash_loop";
 
 /**
  * Incremental content for a block.
@@ -2417,6 +2452,13 @@ continueAt?: string,
  */
 continueOff: boolean, 
 /**
+ * A server restart cut this session off (#165), and `continue_at` is its
+ * resume rather than a usage limit's `continue`. With `continue_off` set
+ * it waits on the reader: cancelled, or never resumed (the log's newest
+ * `restart_cut` says why). Cleared with `continue_at`, by any send.
+ */
+cut?: Cut, 
+/**
  * What a bot's stalled task needs from the reader, one line the bot wrote
  * with `wain session need`. Drawn only while `at` is no older than
  * `modified`, so the task moving clears it without a write.
@@ -2612,6 +2654,13 @@ continueAt?: string,
  * clearing it, so they can turn it back on until the time passes.
  */
 continueOff: boolean, 
+/**
+ * A server restart cut this session off (#165), and `continue_at` is its
+ * resume rather than a usage limit's `continue`. With `continue_off` set
+ * it waits on the reader: cancelled, or never resumed (the log's newest
+ * `restart_cut` says why). Cleared with `continue_at`, by any send.
+ */
+cut?: Cut, 
 /**
  * What a bot's stalled task needs from the reader, one line the bot wrote
  * with `wain session need`. Drawn only while `at` is no older than

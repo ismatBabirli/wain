@@ -152,8 +152,22 @@ pub fn request<R: Runtime>(app: &AppHandle<R>) {
 #[tauri::command]
 pub async fn confirm_quit<R: Runtime>(app: AppHandle<R>, stop_sessions: bool) {
     if stop_sessions {
+        // Ahead of the signal, which cannot tell this stop from a restart, so
+        // the next start resumes nothing it cut off (#165). Windows' stop is
+        // a kill no handler sees, which is why the server cannot write it.
+        let mark = match crate::store::get_home_app_dir().await {
+            Ok(home) => Some(home.join(wain_proto::STOP_FILE)),
+            Err(_) => None,
+        };
+        if let Some(mark) = &mark {
+            let _ = tokio::fs::write(mark, "quit").await;
+        }
         if let Err(e) = crate::launchd::stop().await {
             eprintln!("[quit] could not stop the server: {e:#}");
+            // Left, it would read the server's next crash as this stop.
+            if let Some(mark) = &mark {
+                let _ = tokio::fs::remove_file(mark).await;
+            }
         }
     }
     app.exit(0);

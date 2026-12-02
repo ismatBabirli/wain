@@ -1262,7 +1262,7 @@ async fn task_handover_prompt(item: &SessionIndexItem, events: &[crate::events::
 }
 
 /// One tool call as a hand-over line: what it did, never what it returned.
-fn tool_line(name: &str, kind: crate::events::ToolType, input: &serde_json::Value, title: Option<&str>, cwd: &str) -> String {
+pub(crate) fn tool_line(name: &str, kind: crate::events::ToolType, input: &serde_json::Value, title: Option<&str>, cwd: &str) -> String {
     use crate::events::ToolType as T;
     let field = |keys: &[&str]| keys.iter().find_map(|k| input.get(*k).and_then(serde_json::Value::as_str));
     let path = field(&["file_path", "path", "notebook_path"]).map(|p| {

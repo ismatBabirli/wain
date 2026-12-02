@@ -420,6 +420,9 @@ pub struct StatusTracker {
     /// sent. The panel's per-task stop names an id off
     /// those same events, not off here.
     background_tasks: Vec<String>,
+    /// What each outstanding task that is not a shell is doing: the subagents
+    /// a server exit would stop, named in the resume that follows (#165).
+    subagents: Vec<String>,
     /// Every outstanding task is a shell, not a subagent: the precondition for
     /// [`Self::serving_question`].
     shells_only: bool,
@@ -503,7 +506,8 @@ impl StatusTracker {
             AgentEventPayload::BackgroundTasksChanged { tasks } => {
                 let had_subagent = self.subagent_running();
                 self.background_tasks = tasks.iter().map(|t| t.task_id.clone()).collect();
-                self.shells_only = tasks.iter().all(|t| SHELL_TASKS.contains(&t.task_type.as_str()));
+                self.subagents = subagents_of(tasks);
+                self.shells_only = self.subagents.is_empty();
                 if had_subagent && !self.subagent_running() {
                     self.subagent_ended = Some(Instant::now());
                 }
@@ -634,6 +638,11 @@ impl StatusTracker {
     /// republished whole on every change rather than accumulated here.
     pub fn background_task_ids(&self) -> Vec<String> {
         self.background_tasks.clone()
+    }
+
+    /// What the outstanding subagents are doing, shells left out.
+    pub fn subagents(&self) -> &[String] {
+        &self.subagents
     }
 
     /// Counts main-thread tool calls in and out. Fed separately from
@@ -974,14 +983,19 @@ pub async fn settle_dead_child(
         (next, died_mid_turn)
     };
     let (next, died_mid_turn) = next;
-    if let Some(next) = next {
+    // A server on its way out leaves the cut turn `in_progress` on the index,
+    // which is how the next start knows to resume it (#165); that resume, or
+    // a report saying why there is none, stands in for the one below.
+    if let Some(next) = next.filter(|_| !exiting()) {
         publish_status(session_id, next, app).await;
     }
     // This close never passes through `ingest_event`, where a bot's child
     // reports; without this the bot would wait on a turn that is over.
     if died_mid_turn {
         forget_turn(session_id);
-        report(session_id, format!("(the session's process exited mid-turn: {why})"), app);
+        if !exiting() {
+            report(session_id, format!("(the session's process exited mid-turn: {why})"), app);
+        }
         crate::routines::turn_ended(session_id, None, false, app).await;
     }
 }
@@ -995,6 +1009,11 @@ const REPORT_BACK_GRACE: Duration = Duration::from_secs(10);
 /// Named rather than "anything but a subagent", so a kind first seen tomorrow
 /// keeps its task working, which is today's reading.
 const SHELL_TASKS: &[&str] = &["local_bash", "bash", "shell"];
+
+/// The descriptions of the tasks in `tasks` that are not shells.
+pub fn subagents_of(tasks: &[crate::events::BackgroundTask]) -> Vec<String> {
+    tasks.iter().filter(|t| !SHELL_TASKS.contains(&t.task_type.as_str())).map(|t| t.description.clone()).collect()
+}
 
 /// One question the serving sweep asks: how many background shells must be
 /// found listening, and which turn and task set that was asked of.
@@ -1177,6 +1196,25 @@ impl SessionManager {
             }
         }))
         .await;
+    }
+
+    /// Each session an exit now would cut off, with its subagents: a turn
+    /// running, or a subagent still out after its turn ended. A slot or tracker
+    /// held right now is a send or a stop mid-way, passed over: a turn it
+    /// opened is `in_progress` on the index, which the next start reads too.
+    pub async fn cut_by_exit(&self) -> Vec<(String, Vec<String>)> {
+        let slots: Vec<(String, Slot)> =
+            self.sessions.lock().await.iter().map(|(id, slot)| (id.clone(), slot.clone())).collect();
+        let mut cut = Vec::new();
+        for (id, slot) in slots {
+            let Ok(guard) = slot.try_lock() else { continue };
+            let Some(session) = guard.as_ref() else { continue };
+            let Ok(tracker) = session.status.try_lock() else { continue };
+            if tracker.turn_in_flight() || !tracker.subagents().is_empty() {
+                cut.push((id, tracker.subagents().to_vec()));
+            }
+        }
+        cut
     }
 
     /// Whether any session holds a restart off, by
@@ -1748,12 +1786,23 @@ impl SessionManager {
         }
 
         if let Some(at) = claim_continue {
-            let Some((item, send)) = crate::store::take_continue_at(session_id, at).await? else {
+            let Some((item, send, cut)) = crate::store::take_continue_at(session_id, at).await? else {
                 return Ok(SendOutcome::default());
             };
             app.emit(crate::orchestration::SESSION_CHANGED, &item).ok();
             if !send {
                 return Ok(SendOutcome::default());
+            }
+            // The line goes in under this lock, after the claim, so it never
+            // names a resume a send of the reader's beat. The prompt is
+            // Wain's own, which no client draws.
+            if let Some(cut) = cut {
+                crate::bots::mark_wain_prompt(session_id, prompt);
+                let seq = match slot_guard.as_ref() {
+                    Some(s) => s.seq.fetch_add(1, Relaxed),
+                    None => next_seq_by_session_id(session_id).await?,
+                };
+                crate::restart::log_line(session_id, harness, seq, crate::events::CutOutcome::Resumed, &cut, app).await;
             }
         }
 
@@ -4932,8 +4981,14 @@ async fn record_picks(
     fast: bool,
     app: &Sink,
 ) -> Result<()> {
-    if let Some(item) = touch_session_index_item(session_id, model, effort, permission_mode, fast).await? {
+    let (item, cut) = touch_session_index_item(session_id, model, effort, permission_mode, fast).await?;
+    if let Some(item) = item {
         app.emit(crate::orchestration::SESSION_CHANGED, &item).ok();
+    }
+    // A send beating a restart's resume still tells the agent its turn was
+    // cut, ahead of the send's own words and never logged (#165).
+    if let (Some(cut), Some(item)) = (cut, get_session_index_item(session_id).await?) {
+        crate::bots::lead_in(session_id, crate::restart::note(&item, &cut).await);
     }
     Ok(())
 }
@@ -6273,6 +6328,24 @@ mod tests {
         assert!(tracker.set_serving(ask, vec![1420]), "the moved set dropped the old answer");
         tracker.on_event(&AgentEventPayload::BackgroundTasksChanged { tasks: vec![] });
         assert_eq!(tracker.serving_question(), None);
+    }
+
+    /// What an exit names in the resume: subagents by description, never the
+    /// shells, which a restart takes by design (#165).
+    #[test]
+    fn the_subagents_an_exit_stops_leave_shells_out() {
+        let task = |kind: &str, description: &str| crate::events::BackgroundTask {
+            task_id: description.to_string(),
+            task_type: kind.to_string(),
+            description: description.to_string(),
+        };
+        let mut tracker = StatusTracker::default();
+        tracker.on_event(&AgentEventPayload::BackgroundTasksChanged {
+            tasks: vec![task("local_bash", "pnpm dev"), task("local_agent", "Review the diff"), task("bash", "watch")],
+        });
+        assert_eq!(tracker.subagents(), ["Review the diff"]);
+        tracker.on_event(&AgentEventPayload::BackgroundTasksChanged { tasks: vec![task("local_bash", "pnpm dev")] });
+        assert!(tracker.subagents().is_empty());
     }
 
     /// A scan answers the set it was asked of. A turn that adds a build and

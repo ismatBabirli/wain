@@ -418,6 +418,21 @@ pub enum AgentEventPayload {
         model: Option<crate::models::ModelId>,
     },
 
+    /// A server restart cut this session's turn off (#165), logged by the next
+    /// start: just before the hidden prompt that resumes it, or at once where
+    /// it does not resume. One per cut.
+    RestartCut {
+        outcome: CutOutcome,
+        cause: CutCause,
+        /// What the stopped background subagents were doing, as their spawn
+        /// described it. Shells are left out: a restart takes them by design.
+        subagents: Vec<String>,
+        /// The host name of the machine that restarted, where it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        machine: Option<String>,
+    },
+
     /// The reader moved this task to another agent (#1414), logged ahead of the
     /// first prompt the new one answers. Draws nothing, since the reader just
     /// picked the agent; read back at the next spawn, an unanswered one is
@@ -794,6 +809,48 @@ pub struct BackgroundTask {
     /// Free-form kind string — `local_agent` observed, set undocumented.
     pub task_type: String,
     pub description: String,
+}
+
+/// What became of a session a server restart cut off (#165).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum CutOutcome {
+    /// It carries on: a hidden prompt follows this line.
+    Resumed,
+    /// Cut again within ten minutes of its last resume, so not resumed, to
+    /// avoid a crash loop.
+    CutAgain,
+    /// The stop was deliberate; [`CutCause`] says which.
+    Stopped,
+    /// Cut more than a day ago.
+    TooOld,
+    /// The server started three times in fifteen minutes, so nothing resumed.
+    CrashLoop,
+}
+
+/// Why the server went down, as far as the next start can tell.
+///
+/// Also kept on the index while a resume waits, where a variant a newer build
+/// writes must not fail the entry: an unknown one reads as [`Self::Restart`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum CutCause {
+    /// Wain restarted it onto a new binary: an update, or Restart now.
+    Update,
+    /// It ended with no word: a crash, a kill, an OOM, a power cut.
+    Crash,
+    /// "Quit completely" in the app.
+    Quit,
+    /// `wain server stop`.
+    ServerStop,
+    /// Its boat sandbox stopped on its timer.
+    SandboxStop,
+    /// It was asked to stop (SIGTERM, systemd, launchd) and came back. Last,
+    /// as serde's catch-all must be.
+    #[serde(other)]
+    Restart,
 }
 
 /// How a turn ended. Claude Code reports this as `is_error` on its result

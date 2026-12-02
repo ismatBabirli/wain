@@ -1547,6 +1547,12 @@ pub const SERVE_PORT: u16 = 7417;
 /// server lets through besides its own.
 pub const TUNNEL_URL_FILE: &str = "tunnel-url";
 
+/// The file in the Wain directory a deliberate stop writes before it signals
+/// the server: `quit` from the app's Quit completely, `server_stop` from
+/// `wain server stop`. The next start reads it and resumes nothing the stop
+/// cut off (#165); a signal alone cannot tell a stop from a restart.
+pub const STOP_FILE: &str = "serve-stopped";
+
 /// Set on a `wain-serve` that `wain server start` ran detached, where no
 /// systemd runs: nothing brings it back after a restart for an update, so it
 /// starts its own successor, as a Windows one does.

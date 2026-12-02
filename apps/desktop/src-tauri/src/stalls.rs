@@ -362,7 +362,7 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
         }
         // Not judged until its repo has been read: unread, a ready PR looks
         // like a task idle on the reader.
-        if !facts.pr_known || facts.busy || facts.background || facts.asking || item.aside || item.continue_at.is_some() {
+        if !facts.pr_known || facts.busy || facts.background || facts.asking || item.aside || item.continue_pending() {
             continue;
         }
         // A merge elsewhere drops every open PR there to unknown for a poll.
@@ -887,7 +887,7 @@ async fn pass(sink: &Sink) {
     let mut repos: HashSet<String> = HashSet::new();
     for item in &ours {
         let f = facts_of(item, &live, &state.marks, &state.moved_at);
-        if !(f.busy || f.background || f.asking || item.aside || item.continue_at.is_some()) {
+        if !(f.busy || f.background || f.asking || item.aside || item.continue_pending()) {
             repos.insert(item.project_path.clone());
         }
     }

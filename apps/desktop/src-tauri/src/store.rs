@@ -178,6 +178,18 @@ pub struct SessionIndexItem {
     /// clearing it, so they can turn it back on until the time passes.
     #[serde(default)]
     pub continue_off: bool,
+    /// A server restart cut this session off (#165), and `continue_at` is its
+    /// resume rather than a usage limit's `continue`. With `continue_off` set
+    /// it waits on the reader: cancelled, or never resumed (the log's newest
+    /// `restart_cut` says why). Cleared with `continue_at`, by any send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cut: Option<Cut>,
+    /// When a restart last resumed this session: a cut landing within ten
+    /// minutes of it is a crash loop, and does not resume again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub resumed_at: Option<String>,
     /// What a bot's stalled task needs from the reader, one line the bot wrote
     /// with `wain session need`. Drawn only while `at` is no older than
     /// `modified`, so the task moving clears it without a write.
@@ -241,6 +253,27 @@ pub struct TaskNeed {
     pub text: String,
     /// RFC3339, when the bot wrote it.
     pub at: String,
+}
+
+/// See [`SessionIndexItem::cut`].
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, TS)]
+#[ts(export, export_to = "events.ts")]
+pub struct Cut {
+    pub cause: crate::events::CutCause,
+    /// The background subagents the restart stopped, by description.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<String>,
+    /// RFC3339, when the turn was cut, as near as the next start can tell.
+    pub at: String,
+}
+
+impl SessionIndexItem {
+    /// Whether a continue is due to go out: a usage limit's, or a restart's
+    /// resume nobody cancelled. A restart cut left for the reader to resume
+    /// is not one, and the stall judge reads it as waiting on them.
+    pub fn continue_pending(&self) -> bool {
+        self.continue_at.is_some() && !(self.continue_off && self.cut.is_some())
+    }
 }
 
 /// Writes or clears a task's need line. `None` where the session is unknown.
@@ -762,6 +795,8 @@ impl SessionIndexItem {
             aside: false,
             continue_at: None,
             continue_off: false,
+            cut: None,
+            resumed_at: None,
             need: None,
             adopted_by: None,
             routine_run: None,
@@ -860,6 +895,8 @@ impl SessionIndexItem {
             aside: false,
             continue_at: None,
             continue_off: false,
+            cut: None,
+            resumed_at: None,
             need: None,
             adopted_by: None,
             routine_run: None,
@@ -1081,14 +1118,15 @@ pub async fn append_session_index_item(session: SessionIndexItem) -> Result<()> 
 /// Records the settable per-session fields, writing only when one changed —
 /// the whole index is serialized on every write, and an unchanged send is the
 /// ordinary case. `modified` is left to the `InProgress` the send publishes.
-/// Answers the entry only where it changed, for the caller to announce.
+/// Answers the entry only where it changed, for the caller to announce, and
+/// the restart cut the send took over, whose note it carries to the agent.
 pub async fn touch_session_index_item(
     session_id: &str,
     model: ModelId,
     effort: Option<Effort>,
     permission_mode: ApprovalPolicy,
     fast: bool,
-) -> Result<Option<SessionIndexItem>> {
+) -> Result<(Option<SessionIndexItem>, Option<Cut>)> {
     let item = edit_item(session_id, |item| {
         // An unset pick means "no explicit model" — the truth for a new session,
         // but touching an existing one it must not *erase* a model already recorded.
@@ -1109,14 +1147,15 @@ pub async fn touch_session_index_item(
         item.aside = false;
         item.continue_at = None;
         item.continue_off = false;
+        let cut = item.cut.take();
         item.model = model;
         item.effort = effort;
         item.permission_mode = permission_mode;
         item.fast = fast;
-        (changed.then(|| item.clone()), changed)
+        ((changed.then(|| item.clone()), cut), changed)
     })
     .await?;
-    Ok(item.flatten())
+    Ok(item.unwrap_or_default())
 }
 
 /// Brings a set-aside session back, for a queued prompt reaching the child:
@@ -1129,6 +1168,7 @@ pub async fn clear_on_delivery(session_id: &str) -> Result<()> {
         item.aside = false;
         item.continue_at = None;
         item.continue_off = false;
+        item.cut = None;
         ((), changed)
     })
     .await?;
@@ -1139,9 +1179,10 @@ pub async fn clear_on_delivery(session_id: &str) -> Result<()> {
 /// changed, so the caller announces only a real change.
 pub async fn set_continue_at(session_id: &str, at: &str) -> Result<Option<SessionIndexItem>> {
     let written = edit_item(session_id, |item| {
-        let changed = item.continue_at.as_deref() != Some(at) || item.continue_off;
+        let changed = item.continue_at.as_deref() != Some(at) || item.continue_off || item.cut.is_some();
         item.continue_at = Some(at.to_string());
         item.continue_off = false;
+        item.cut = None;
         (changed.then(|| item.clone()), changed)
     })
     .await?;
@@ -1164,20 +1205,58 @@ pub async fn set_continue_off(session_id: &str, off: bool) -> Result<Option<Sess
 
 /// Claims a due continue for its timer: clears it only where it still names
 /// `at`, so a send or a newer schedule landing first wins. Answers the entry
-/// as written and whether to send — not where the reader cancelled it or
-/// settled the session.
-pub async fn take_continue_at(session_id: &str, at: &str) -> Result<Option<(SessionIndexItem, bool)>> {
+/// as written, whether to send — not where the reader cancelled it or settled
+/// the session — and the restart cut being resumed, if that is what it is.
+///
+/// A cancelled restart resume is left standing rather than cleared: it is the
+/// reader's Resume, which [`set_continue_off`] turns back on at any time.
+pub async fn take_continue_at(
+    session_id: &str,
+    at: &str,
+) -> Result<Option<(SessionIndexItem, bool, Option<Cut>)>> {
     let written = edit_item(session_id, |item| {
-        let ours = item.continue_at.as_deref() == Some(at);
-        let send = ours && !item.continue_off && !item.archived;
-        if ours {
-            item.continue_at = None;
-            item.continue_off = false;
-        }
-        (ours.then(|| (item.clone(), send)), ours)
+        let claimed = claim_continue(item, at, &now_rfc3339());
+        // Cleared, it is written; a cancelled restart resume is left as it was.
+        let write = claimed.is_some() && item.continue_at.is_none();
+        (claimed.map(|(send, cut)| (item.clone(), send, cut)), write)
     })
     .await?;
     Ok(written.flatten())
+}
+
+/// [`take_continue_at`]'s edit, `None` where the schedule is not `at`'s: whether
+/// to send, and the restart cut being resumed. A restart cut whose resume is
+/// sent stamps `resumed_at` with `now`.
+fn claim_continue(item: &mut SessionIndexItem, at: &str, now: &str) -> Option<(bool, Option<Cut>)> {
+    if item.continue_at.as_deref() != Some(at) {
+        return None;
+    }
+    let send = !item.continue_off && !item.archived;
+    if !send && item.cut.is_some() {
+        return Some((false, None));
+    }
+    item.continue_at = None;
+    item.continue_off = false;
+    let cut = item.cut.take().filter(|_| send);
+    if cut.is_some() {
+        item.resumed_at = Some(now.to_string());
+    }
+    Some((send, cut))
+}
+
+/// Puts a restart cut on a session's entry: a resume at `at`, or with `off`
+/// one waiting on the reader, the row then marked unread so it surfaces.
+pub async fn set_cut(session_id: &str, at: &str, off: bool, cut: Cut) -> Result<Option<SessionIndexItem>> {
+    update_item(session_id, |item| {
+        item.continue_at = Some(at.to_string());
+        item.continue_off = off;
+        item.cut = Some(cut);
+        if off {
+            item.status = SessionStatus::Completed;
+        }
+        item.clone()
+    })
+    .await
 }
 
 /// Cuts a session loose from the parent that spawned it, so the sidebar draws
@@ -1798,24 +1877,25 @@ fn mark_relocated(items: &mut [SessionIndexItem], dir_exists: impl Fn(&str) -> b
 
 /// A persisted `in_progress` is a lie after a restart — no child survives the
 /// process — so every one resets to `idle` at startup. `completed` survives:
-/// unread is still unread.
-pub async fn reset_in_progress_sessions() -> Result<()> {
+/// unread is still unread. Answers the ids reset: the turns the restart cut,
+/// which [`crate::restart::sweep`] resumes.
+pub async fn reset_in_progress_sessions() -> Result<Vec<String>> {
     let _guard = INDEX_LOCK.lock().await;
 
     let mut sessions = read_index().await?;
-    let mut changed = false;
+    let mut reset = Vec::new();
     for item in sessions.iter_mut() {
         if item.status == SessionStatus::InProgress {
             item.status = SessionStatus::Idle;
-            changed = true;
+            reset.push(item.session_id.clone());
         }
     }
 
-    if changed {
+    if !reset.is_empty() {
         write_session_index(sessions).await?;
     }
 
-    Ok(())
+    Ok(reset)
 }
 
 /// Replaces one entry's generated title. Returns the entry as written, or
@@ -3817,6 +3897,39 @@ mod tests {
         .unwrap();
         item.effort = effort;
         item
+    }
+
+    /// A restart's resume goes out once and stamps the resume; cancelled, it
+    /// stays as the reader's Resume, where a usage limit's is dropped.
+    #[test]
+    fn a_cancelled_restart_resume_waits_for_the_reader() {
+        let cut = Cut { cause: crate::events::CutCause::Crash, subagents: vec!["x".into()], at: "t".into() };
+        let scheduled = |off: bool, cut: Option<Cut>| {
+            let mut item = item_on(None);
+            item.continue_at = Some("at".into());
+            item.continue_off = off;
+            item.cut = cut;
+            item
+        };
+
+        let mut item = scheduled(false, Some(cut.clone()));
+        assert_eq!(claim_continue(&mut item, "other", "now"), None, "a newer schedule wins");
+        assert_eq!(claim_continue(&mut item, "at", "now"), Some((true, Some(cut.clone()))));
+        assert_eq!((item.continue_at, item.cut, item.resumed_at.as_deref()), (None, None, Some("now")));
+
+        let mut item = scheduled(true, Some(cut.clone()));
+        assert_eq!(claim_continue(&mut item, "at", "now"), Some((false, None)));
+        assert_eq!((item.continue_at.as_deref(), item.continue_off), (Some("at"), true), "left for Resume");
+        assert!(!item.continue_pending(), "the stall judge reads it as waiting on the reader");
+        assert_eq!(item.resumed_at, None);
+
+        let mut item = scheduled(true, None);
+        assert_eq!(claim_continue(&mut item, "at", "now"), Some((false, None)));
+        assert_eq!(item.continue_at, None, "a cancelled usage-limit continue is dropped once due");
+
+        let mut item = scheduled(false, None);
+        assert_eq!(claim_continue(&mut item, "at", "now"), Some((true, None)));
+        assert_eq!(item.resumed_at, None, "a usage limit's continue is no resume");
     }
 
     /// The whole reason `ultra` is not written as itself. Serde tolerates an
