@@ -35,7 +35,8 @@ The folder is readable by your user alone, and Wain does not upload it. For what
 | `browser/<session-id>/` | Each session's browser profile: cookies, cache, history. |
 | `browser/recordings/<session-id>/` | Videos an agent recorded of a session's browser, or filed with `wain video add`, and screenshots filed with `wain image add`. |
 | `cef/<version>/` | The Chromium framework Wain's browser runs on, downloaded after the first launch. |
-| `chromium/` | The headless browser `wain browser` drives where the app's own browser is not open, such as on a Linux server. |
+| `chromium/` | The headless browser `wain browser` drives where the app's own browser is not open, such as on a Linux server. There it also holds the libraries and fonts the server lacked. |
+| `ffmpeg/` | On a Linux server with no ffmpeg of its own, the one `wain browser record` and `wain video add` use. |
 | `pi-sessions/` | pi's own transcript of each pi session, which is how pi resumes it. |
 | `opencode-rules/` | The instructions Wain gives each OpenCode session, written again each time it starts. |
 | `opentunnel/`, `tunnel-url` | The identity behind your Remote access and share addresses, and the current address. Deleting `opentunnel/` gives you new addresses. |

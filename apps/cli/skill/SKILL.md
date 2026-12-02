@@ -610,8 +610,9 @@ wain video add ~/Desktop/run.mov "login flow"  # prints the path to put in your 
 
 It works out the folder and the session itself, keeps an MP4 as it is and
 converts anything else: with `avconvert` on a Mac, `ffmpeg` where that cannot read
-it and on Linux. A machine with no way to convert it says so; `wain server
-install` offers ffmpeg on a server. **It runs on the machine serving this session**,
+it and on Linux. A machine with no way to convert it says so. A Linux server
+downloads its own ffmpeg, so there it may say to try again in a minute.
+**It runs on the machine serving this session**,
 so a video made on another machine, a VM or a remote box has to be copied here
 first. Name no environment variable to find any of this, and don't build the path
 by hand: the home moves. It is deleted with the session.
