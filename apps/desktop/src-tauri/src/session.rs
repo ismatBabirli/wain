@@ -2748,6 +2748,10 @@ impl SessionManager {
     }
 }
 
+/// Claude Code's stdin, shared by the session and its read loop. `None` once
+/// [`Session::kill`] has closed it, which is the CLI's cue to exit.
+pub type LinePipe = Arc<Mutex<Option<ChildStdin>>>;
+
 /// How a session writes to its child.
 ///
 /// The two harnesses do not merely encode differently — they have different
@@ -2760,7 +2764,7 @@ impl SessionManager {
 /// one way to write, and the compiler should say so.
 #[derive(Clone, Debug)]
 pub enum Transport {
-    Lines(Arc<Mutex<ChildStdin>>),
+    Lines(LinePipe),
     /// The conversation every Codex write is addressed to, and the settings
     /// each one restates. See [`Thread`](crate::harness::codex::Thread).
     Rpc(crate::harness::codex::Thread),
@@ -2844,7 +2848,7 @@ impl Transport {
     /// session that writes some other way is a wiring mistake, and a control
     /// that quietly does nothing is the failure mode `control.rs` exists to
     /// warn about.
-    pub fn lines(&self) -> Result<&Arc<Mutex<ChildStdin>>> {
+    pub fn lines(&self) -> Result<&LinePipe> {
         match self {
             Transport::Lines(stdin) => Ok(stdin),
             Transport::Rpc(_) | Transport::Pi(_) | Transport::Fx(_) | Transport::Grok(_) | Transport::OpenCode(_) => {
@@ -3825,7 +3829,27 @@ impl Session {
     /// waits that stale lock out for ~30s before answering anything. Every
     /// caller here is one where another pi follows — a respawn for an effort
     /// change, an update install, a delete and retry.
+    ///
+    /// Claude Code is never killed outright either (#161): one cut off while
+    /// refreshing its login leaves a spent refresh token on disk, and every
+    /// session on the machine is logged out. Its stdin is closed and it exits
+    /// by itself. A turn still running would carry on past that, so it is sent
+    /// `SIGTERM` at once instead, which the CLI handles by stopping; so is one
+    /// whose pipe a write holds, since that write may be stuck on a child no
+    /// longer reading. Awaited, since a respawn must not resume the
+    /// conversation beside the old child.
     pub async fn kill(mut self) -> Result<()> {
+        if let Transport::Lines(stdin) = &self.stdin {
+            let running = self.status.try_lock().map_or(true, |t| t.turn_in_flight());
+            let closed = stdin.try_lock().map(|mut pipe| drop(pipe.take())).is_ok();
+            let exit = match running || !closed {
+                true => Duration::ZERO,
+                false => crate::harness::wind_down::EXIT_GRACE,
+            };
+            crate::harness::wind_down::wind_down(self.child, exit).await;
+            return Ok(());
+        }
+
         if let Transport::Pi(client) = &self.stdin {
             // The desk is deliberately *not* closed here. Its reader owns that,
             // and closing ahead of the shutdown meant every explicit kill — a
@@ -3923,13 +3947,14 @@ pub fn dialog_decided(
 ///
 /// Takes anything serializable rather than a built [`Value`](serde_json::Value),
 /// so a typed line goes out without being rendered into one first.
-pub async fn write_line(stdin: &Arc<Mutex<ChildStdin>>, value: &impl Serialize) -> Result<()> {
+pub async fn write_line(stdin: &LinePipe, value: &impl Serialize) -> Result<()> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
 
     let mut guard = stdin.lock().await;
-    guard.write_all(line.as_bytes()).await?;
-    guard.flush().await?;
+    let pipe = guard.as_mut().context("the agent is shutting down")?;
+    pipe.write_all(line.as_bytes()).await?;
+    pipe.flush().await?;
     Ok(())
 }
 
@@ -5519,17 +5544,24 @@ mod tests {
     /// A live child over `cat`, its tracker as given.
     #[cfg(unix)]
     async fn child_with(manager: &SessionManager, id: &str, tracker: StatusTracker) -> Slot {
-        let mut child = tokio::process::Command::new("cat")
+        let child = tokio::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
         let slot = manager.slot(id).await;
-        *slot.lock().await = Some(Session {
+        *slot.lock().await = Some(lines_session(id, child, tracker));
+        slot
+    }
+
+    /// A Claude Code session over `child`, whose stdin it takes.
+    #[cfg(unix)]
+    fn lines_session(id: &str, mut child: Child, tracker: StatusTracker) -> Session {
+        let stdin = child.stdin.take().unwrap();
+        Session {
             id: id.to_string(),
             child,
-            stdin: Transport::Lines(Arc::new(Mutex::new(stdin))),
+            stdin: Transport::Lines(Arc::new(Mutex::new(Some(stdin)))),
             harness: Harness::ClaudeCode,
             model: ModelId::new("m"),
             effort: None,
@@ -5539,8 +5571,49 @@ mod tests {
             status: Arc::new(Mutex::new(tracker)),
             pending_permissions: Default::default(),
             queued: Default::default(),
-        });
-        slot
+        }
+    }
+
+    /// A Claude Code child is let go, never killed (#161). Idle, its stdin is
+    /// closed and it exits by itself; mid-turn it is sent `SIGTERM` at once,
+    /// which it can handle. Each child writes down which it saw, and neither
+    /// waits out a grace.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_claude_child_is_let_go_rather_than_killed() {
+        let cases = [
+            (false, "cat >/dev/null; echo eof > \"$1\"", "eof"),
+            (true, "while :; do sleep 0.05; done", "term"),
+        ];
+        for (running, body, saw) in cases {
+            let note = std::env::temp_dir().join(format!("wain-kill-{}-{running}", std::process::id()));
+            let script = format!("trap 'echo term > \"$1\"; exit 0' TERM; {body}");
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &script, "sh", &note.to_string_lossy()])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut tracker = StatusTracker::default();
+            if running {
+                tracker.on_send();
+            }
+
+            let started = Instant::now();
+            lines_session("s", child, tracker).kill().await.unwrap();
+
+            assert!(started.elapsed() < Duration::from_secs(2), "{saw}: {:?}", started.elapsed());
+            assert_eq!(std::fs::read_to_string(&note).unwrap().trim(), saw);
+            std::fs::remove_file(&note).unwrap();
+        }
+    }
+
+    /// A write to a pipe the kill has closed says so, rather than reaching a
+    /// child on its way out.
+    #[tokio::test]
+    async fn a_closed_pipe_refuses_the_write() {
+        let pipe: LinePipe = Arc::new(Mutex::new(None));
+        let err = write_line(&pipe, &json!({"type": "user"})).await.unwrap_err();
+        assert!(err.to_string().contains("shutting down"), "{err:#}");
     }
 
     /// The device tag reaches the agent after the prompt and never the logged
@@ -5555,7 +5628,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let transport = Transport::Lines(Arc::new(Mutex::new(child.stdin.take().unwrap())));
+        let transport = Transport::Lines(Arc::new(Mutex::new(Some(child.stdin.take().unwrap()))));
         let mut echoed = BufReader::new(child.stdout.take().unwrap()).lines();
         let logged = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = {

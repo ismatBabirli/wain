@@ -569,8 +569,8 @@ async fn run(harness: Harness, args: &[&str], cwd: &str) -> anyhow::Result<Said>
         .args(args)
         .env("PATH", agent_path(&bin))
         .stdin(Stdio::null())
-        // A timeout drops the future, and without this the child outlives it.
-        .kill_on_drop(true);
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     // Only where it is still there. A session whose worktree was removed keeps
     // its recorded `cwd`, and spawning into a directory that no longer exists
@@ -580,7 +580,12 @@ async fn run(harness: Harness, args: &[&str], cwd: &str) -> anyhow::Result<Said>
         command.current_dir(cwd);
     }
 
-    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output())
+    // Wound down past the timeout, never killed: `claude auth status` may be
+    // refreshing the login it reports on, and a kill then logs it out (#161).
+    let child = command
+        .spawn()
+        .map_err(|err| anyhow::anyhow!("couldn't run {}: {err}", harness.label()))?;
+    let output = crate::harness::wind_down::output_within(child, PROBE_TIMEOUT)
         .await
         .map_err(|_| anyhow::anyhow!("{} took too long to answer", harness.label()))?
         .map_err(|err| anyhow::anyhow!("couldn't run {}: {err}", harness.label()))?;

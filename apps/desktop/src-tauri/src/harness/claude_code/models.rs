@@ -13,7 +13,7 @@
 //! probe (0.84s measured) and falls back to the table past that; a probe landing
 //! later still emits `models_changed`, fx's bargain.
 
-use super::commands::initialize;
+use super::commands::{initialize, LoginDueRefresh};
 use crate::models::{claude_models, Effort, Model, ModelId};
 use crate::sink::Sink;
 use serde::Deserialize;
@@ -59,6 +59,11 @@ pub async fn list(sink: &Sink) -> Vec<Model> {
                 }
                 Err(err) => {
                     eprintln!("[claude models] {err:#}");
+                    // A probe held back for the login is not a failure: the
+                    // next read asks again.
+                    if err.is::<LoginDueRefresh>() {
+                        forget();
+                    }
                     // A refresh's failure keeps the list it already had.
                     STATE.send_if_modified(|state| {
                         let pending = matches!(state, Probe::Pending);

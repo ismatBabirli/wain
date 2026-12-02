@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::sink::Sink;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::Mutex,
 };
 pub mod parser;
@@ -185,7 +185,7 @@ pub async fn init(
         .spawn()
         .context("couldn't start claude")?;
 
-    let stdin = Arc::new(Mutex::new(child.stdin.take().context("failed to take stdin")?));
+    let stdin = Arc::new(Mutex::new(Some(child.stdin.take().context("failed to take stdin")?)));
     let stdout = child.stdout.take().context("failed to take stdout")?;
     let stderr = child.stderr.take().context("failed to take stderr")?;
 
@@ -261,7 +261,7 @@ async fn read_stdout(
     seq: Arc<AtomicU64>,
     status: Arc<Mutex<StatusTracker>>,
     pending_permissions: PendingPermissions,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: crate::session::LinePipe,
     queued: QueuedMessages,
     app: &Sink,
 ) -> Result<()> {
