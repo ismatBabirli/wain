@@ -590,6 +590,8 @@ fn release(session: &str) {
 /// drive's cookie changes into the jar and every other running browser, then
 /// the agent let go. Answers how many cookies the jar keeps.
 async fn hand_back(session: &str) -> usize {
+    // First: a held dialog blocks the page's `Runtime.evaluate`, which `unfit` runs.
+    super::release_dialogs(session);
     let placed: Vec<i32> = DRIVES.lock().unwrap().get(session).map(|d| d.placed.iter().copied().collect()).unwrap_or_default();
     for tab in placed {
         unfit(session, tab).await;
