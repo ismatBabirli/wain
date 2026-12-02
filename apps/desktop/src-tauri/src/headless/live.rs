@@ -406,6 +406,9 @@ struct Drive {
     /// Minted per take, so a device that was taken from reads it is no longer
     /// the driver.
     id: u64,
+    /// Minted when the drive began and kept as it moves between devices, so a
+    /// take's setup finishing late can tell its drive still stands.
+    began: u64,
     /// `None` once its connection closed; `left` says when.
     connection: Option<u64>,
     left: Option<Instant>,
@@ -463,10 +466,10 @@ fn check_driver(session: &str, connection: u64) -> Result<(), String> {
 /// Takes the session's browser for the reader on `connection`: the agent's
 /// verbs wait from this moment. The last take wins, and a drive moving to
 /// another device keeps what it began with, so its login is still the
-/// difference since the first take.
-fn take(connection: u64, session: &str, device: String, metrics: Option<Metrics>) -> (u64, bool) {
+/// difference since the first take. Answers this take's id and its drive's.
+fn take(connection: u64, session: &str, device: String, metrics: Option<Metrics>) -> (u64, u64) {
     let id = NEXT_DRIVE.fetch_add(1, Ordering::Relaxed);
-    let fresh = {
+    let began = {
         let mut drives = DRIVES.lock().unwrap();
         match drives.get_mut(session) {
             Some(drive) => {
@@ -478,11 +481,12 @@ fn take(connection: u64, session: &str, device: String, metrics: Option<Metrics>
                     drive.metrics = metrics;
                     drive.fitted.clear();
                 }
-                false
+                drive.began
             }
             None => {
                 let drive = Drive {
                     id,
+                    began: id,
                     connection: Some(connection),
                     left: None,
                     device,
@@ -492,12 +496,56 @@ fn take(connection: u64, session: &str, device: String, metrics: Option<Metrics>
                     before: None,
                 };
                 drives.insert(session.to_string(), drive);
-                true
+                id
             }
         }
     };
     DRIVE_MOVED.notify_waiters();
-    (id, fresh)
+    (id, began)
+}
+
+/// A take's setup: the tab woken, and the cookies the drive starts from read
+/// once, its recording held from then. Undone where it fails before the drive
+/// had its cookies: nothing could save a login from that drive, and the agent
+/// would sit behind it until the orphan sweep.
+async fn set_up(session: &str, tab: i32, id: u64, began: u64) -> Result<(), String> {
+    let setup = async {
+        super::awake(tab).await?;
+        let unread = DRIVES.lock().unwrap().get(session).is_some_and(|d| d.began == began && d.before.is_none());
+        if unread {
+            let before = logins::all(session).await?;
+            let mut drives = DRIVES.lock().unwrap();
+            if let Some(drive) = drives.get_mut(session).filter(|d| d.began == began) {
+                drive.before.get_or_insert(before);
+                // Under the lock a Done releases it under, so one landing
+                // meanwhile never leaves it held. Nothing of the login is filmed.
+                automation::hold_recording(session, true);
+            }
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    if setup.is_err() {
+        let unusable = DRIVES.lock().unwrap().get(session).is_some_and(|d| d.id == id && d.before.is_none());
+        if unusable {
+            release(session);
+        }
+        super::tabs_changed(session);
+    }
+    setup
+}
+
+/// Ends the session's drive and lets the agent go. The recording is released
+/// under the same lock its take holds it under.
+fn release(session: &str) {
+    {
+        let mut drives = DRIVES.lock().unwrap();
+        if drives.remove(session).is_none() {
+            return;
+        }
+        automation::hold_recording(session, false);
+    }
+    DRIVE_MOVED.notify_waiters();
 }
 
 /// Hands the browser back: the reader's size off every tab it was set on, the
@@ -509,9 +557,7 @@ async fn hand_back(session: &str) -> usize {
         unfit(session, tab).await;
     }
     let kept = save_login(session).await;
-    automation::hold_recording(session, false);
-    DRIVES.lock().unwrap().remove(session);
-    DRIVE_MOVED.notify_waiters();
+    release(session);
     super::tabs_changed(session);
     kept
 }
@@ -584,10 +630,7 @@ pub(super) fn forget_session(session: &str, tabs: &[i32]) {
     for &tab in tabs {
         tab_closed(tab);
     }
-    if DRIVES.lock().unwrap().remove(session).is_some() {
-        automation::hold_recording(session, false);
-        DRIVE_MOVED.notify_waiters();
-    }
+    release(session);
 }
 
 /// The `driver` a tab list carries.
@@ -947,17 +990,9 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let device = device.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| "another device".into());
             // The flag goes up here, before anything awaits: from this moment
             // the agent's next verb waits.
-            let (id, fresh) = take(connection, &session_id, device, metrics);
+            let (id, began) = take(connection, &session_id, device, metrics);
             later(async move {
-                super::awake(tab).await?;
-                if fresh {
-                    let before = logins::all(&session_id).await?;
-                    if let Some(drive) = DRIVES.lock().unwrap().get_mut(&session_id) {
-                        drive.before.get_or_insert(before);
-                    }
-                    // Nothing of the reader's login is filmed.
-                    automation::hold_recording(&session_id, true);
-                }
+                set_up(&session_id, tab, id, began).await?;
                 fit(&session_id, tab).await;
                 super::tabs_changed(&session_id);
                 Ok(json!({ "driver": id }))
@@ -1172,6 +1207,33 @@ mod tests {
         DRIVES.lock().unwrap().remove(session);
         DRIVE_MOVED.notify_waiters();
         assert_eq!(waiting.await.unwrap().unwrap_err(), USER_DROVE);
+    }
+
+    /// A take whose tab cannot be woken must not leave the agent held behind
+    /// a drive no client holds.
+    #[tokio::test]
+    async fn a_take_that_fails_lets_the_agent_go() {
+        // Not a session id, so waking its tab fails before any Chromium starts.
+        let session = "live-test-failed-take";
+        super::super::TABS.lock().unwrap().push(super::super::Tab {
+            id: -4242,
+            session: session.into(),
+            target: None,
+            cdp: None,
+            url: "https://example.com/".into(),
+            title: String::new(),
+            loading: false,
+            opener: None,
+        });
+        let frames = Arc::new(Frames::default());
+        let Answer::Later(setup) = call(31, &frames, "server_browser_take", json!({ "sessionId": session, "tab": -4242 })) else {
+            panic!("a take sets up in a task of its own");
+        };
+        assert!(driven(session), "the flag goes up at once");
+        assert!(setup.await.is_err());
+        assert!(!driven(session), "and comes down when the take fails");
+        assert!(agent_may_act(session).await.is_ok());
+        super::super::TABS.lock().unwrap().retain(|t| t.id != -4242);
     }
 
     #[test]
