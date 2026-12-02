@@ -587,6 +587,12 @@ region. Only `http(s)` pages open here. Read a screenshot
 with your image tooling only when the layout itself is the question; the
 snapshot is cheaper and names what to act on.
 
+**On a server, the user can take the browser over**, to log in for you. While
+they drive, every `wain browser` verb waits; when they are done it fails with
+"The user drove this browser" and does nothing, so take a fresh `snapshot`
+before acting again. A login they make there is kept on that server for every
+session on it.
+
 **Record a video when you have built something the user will want to see
 working.** `record start`, walk through the feature the way a person would,
 `record stop` with a name for the feature, since the file travels by it. Put

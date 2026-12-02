@@ -1,0 +1,88 @@
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!--
+  Wain's fontconfig for chrome-headless-shell, for a server with none of its
+  own. Chromium builds fontconfig in, so this file is all it needs: a copy
+  with @WAIN_FONTS@ and @WAIN_FONT_CACHE@ replaced by absolute paths, named by
+  FONTCONFIG_FILE on Chromium's command alone.
+-->
+<fontconfig>
+  <dir>@WAIN_FONTS@</dir>
+  <!-- Fonts the machine has still count. -->
+  <dir>/usr/share/fonts</dir>
+  <dir>/usr/local/share/fonts</dir>
+  <dir prefix="xdg">fonts</dir>
+  <cachedir>@WAIN_FONT_CACHE@</cachedir>
+
+  <!-- Metric-compatible stand-ins, so a page set in these keeps its line breaks. -->
+  <alias binding="same"><family>Arial</family><accept><family>Liberation Sans</family></accept></alias>
+  <alias binding="same"><family>Helvetica</family><accept><family>Liberation Sans</family></accept></alias>
+  <alias binding="same"><family>Times New Roman</family><accept><family>Liberation Serif</family></accept></alias>
+  <alias binding="same"><family>Times</family><accept><family>Liberation Serif</family></accept></alias>
+  <alias binding="same"><family>Courier New</family><accept><family>Liberation Mono</family></accept></alias>
+  <alias binding="same"><family>Courier</family><accept><family>Liberation Mono</family></accept></alias>
+
+  <!-- CJK and emoji last, so Latin text never lands in them. -->
+  <alias>
+    <family>sans-serif</family>
+    <prefer>
+      <family>Liberation Sans</family>
+      <family>DejaVu Sans</family>
+      <family>Noto Sans CJK SC</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+  <alias>
+    <family>serif</family>
+    <prefer>
+      <family>Liberation Serif</family>
+      <family>DejaVu Serif</family>
+      <family>Noto Sans CJK SC</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+  <alias>
+    <family>monospace</family>
+    <prefer>
+      <family>Liberation Mono</family>
+      <family>DejaVu Sans Mono</family>
+      <family>Noto Sans Mono CJK SC</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+
+  <!-- A family named nowhere falls back to sans-serif, as fontconfig's own 49-sansserif.conf does. -->
+  <match target="pattern">
+    <test qual="all" name="family" compare="not_eq"><string>sans-serif</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>serif</string></test>
+    <test qual="all" name="family" compare="not_eq"><string>monospace</string></test>
+    <edit name="family" mode="append_last"><string>sans-serif</string></edit>
+  </match>
+
+  <!--
+    Every face of the CJK TTC covers Chinese, Japanese and Korean alike, so
+    without these a page's lang picks nothing and all three draw in the
+    Japanese face. Ubuntu's own 70-fonts-noto-cjk.conf, for the one TTC.
+  -->
+  <match target="pattern"><test name="lang"><string>ja</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK JP</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ko</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK KR</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-cn</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-sg</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-tw</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK TC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-hk</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK HK</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-mo</string></test><test name="family"><string>sans-serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK HK</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ja</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK JP</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ko</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK KR</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-cn</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-sg</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-tw</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK TC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-hk</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK HK</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-mo</string></test><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Noto Sans CJK HK</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ja</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend"><string>Noto Sans Mono CJK JP</string></edit></match>
+  <match target="pattern"><test name="lang"><string>ko</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend"><string>Noto Sans Mono CJK KR</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-cn</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend"><string>Noto Sans Mono CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-sg</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend"><string>Noto Sans Mono CJK SC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-tw</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend"><string>Noto Sans Mono CJK TC</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-hk</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend"><string>Noto Sans Mono CJK HK</string></edit></match>
+  <match target="pattern"><test name="lang"><string>zh-mo</string></test><test name="family"><string>monospace</string></test><edit name="family" mode="prepend"><string>Noto Sans Mono CJK HK</string></edit></match>
+</fontconfig>
