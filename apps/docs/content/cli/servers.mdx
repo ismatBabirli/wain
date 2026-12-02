@@ -67,6 +67,8 @@ On a Mac with no Wain app, `start` installs a login agent. Its log is `~/.wain/s
 
 A server that restarts mid-turn (a crash, a reboot, an update, `systemctl --user restart wain`) picks every cut session back up on its own when it starts. Each one is told its last turn was cut off, so it checks what already happened, a push or a sent message, before it redoes anything. They resume two at a time, a few seconds apart, with bot chats after their tasks.
 
+Messages queued behind a cut turn are kept too. They show as queued again and go once the session resumes, in the order they were sent. A bot asked with `wain bot send --ask` still answers when its resumed turn ends.
+
 A session does not resume when its cut is more than a day old, when it was cut again within ten minutes of resuming, or when the server started three times in fifteen minutes. `wain server stop`, the app's **Quit completely**, and a boat sandbox stopping on its timer count as deliberate stops, so nothing resumes after them either. A bot's task that does not resume tells its bot so, unless the server was stopped on purpose or kept restarting.
 
 ### Public address

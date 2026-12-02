@@ -669,13 +669,15 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
         eprintln!("[worktree backfill err] {e}");
     }
     sweep_browser_profiles().await;
+    // Before the rearm, whose resumes take what it puts back.
+    let held = crate::restart::restore_held(&sink).await;
     // Before the rearm, which arms what this schedules, and before the stall
     // judge and the routines, which read it.
     crate::restart::sweep(cut, &sink).await;
     crate::auto_continue::rearm(&sink).await;
     crate::usage::load().await;
 
-    crate::remote_asks::forget_unanswered().await;
+    crate::remote_asks::forget_unanswered(&held).await;
     crate::secrets::start().await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));

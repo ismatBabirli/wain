@@ -17,6 +17,8 @@ The folder is readable by your user alone, and Wain does not upload it. For what
 | `sessions/index.json` | The session list: each session's title, project, working directory, agent, model and flags. |
 | `attachments/<session-id>/` | A copy of every image you sent in that session, so the transcript still shows it after you delete the original. Other files are not copied; the prompt names them by path. |
 | `drafts.json` | Tasks you saved with `⌘S` and have not started. |
+| `queued/<session-id>.json` | Prompts queued behind a running turn, kept until they are sent so a restart does not lose them (`0600`). |
+| `asks.json` | Which bots are waiting on an answer from a session's running turn, so a restart still sends it (`0600`). |
 | `projects.json` | Attached projects, and which one was last selected. |
 | `bots/<id>/` | One folder per bot, where its chat runs: its instructions in `AGENTS.md`, its skills under `.claude/skills`, its memories in `memory/`, the documents it writes for you in `docs/`, and a git history of every change. Deleting the bot deletes the folder. See [Bots](/using-wain/bots). |
 | `bots.json` | The list of bots: each one's name, face and folder. |
@@ -56,6 +58,7 @@ Outside `~/.wain`, Wain also writes:
 Deleting a session removes, from this machine:
 
 - its transcript and its row in the session list,
+- any prompts still queued for it,
 - its attachments,
 - its browser profile and any browser recordings,
 - pi's copy of the conversation, for a pi session,

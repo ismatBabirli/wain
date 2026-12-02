@@ -2099,12 +2099,13 @@ export type QueueChangedEvent = { sessionId: string, queued: Array<QueuedMessage
  * A prompt typed while a turn was running, held here until the turn reaches a
  * point where handing it to the CLI costs nothing.
  *
- * It is *not* persisted while it waits, and that is what makes cancelling it
+ * It is *not* logged while it waits, and that is what makes cancelling it
  * clean: the log is append-only, so a queued message written on arrival could
  * only be retracted with a tombstone event. Held here instead, a cancel leaves
- * no trace at all. Nothing is lost by waiting — the flush persists it, and the
- * only window where it exists solely in memory is one the user is still
- * allowed to take it back from.
+ * no trace at all; the flush logs it. It is kept beside the log, in
+ * `queued/<session-id>.json`, rewritten whole as the queue moves
+ * ([`save_queue`]), so a restart that cuts the turn it waits behind still
+ * sends it after the resume (#165).
  */
 export type QueuedMessage = { id: string, sessionId: string, 
 /**
