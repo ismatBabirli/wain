@@ -1,8 +1,12 @@
 //! Sends `continue` to a session whose turn died on the usage limit, shortly
-//! after the limit resets (#477).
+//! after the limit resets (#477), and resumes one a server restart cut off
+//! (#165).
 //!
-//! Claude Code only, and not by a check here: it is the one harness that says
-//! when its limit resets, so it is the only one that ever reaches [`schedule`].
+//! The usage limit is Claude Code's alone, and not by a check here: it is the
+//! one harness that says when its limit resets, so it is the only one that
+//! ever reaches [`schedule`]. A restart's resume is any harness's, scheduled by
+//! [`crate::restart::sweep`] with the entry's `cut` beside `continue_at`, and
+//! sends a hidden prompt saying what the restart cut instead of `continue`.
 //!
 //! The schedule lives on the index entry, not in a timer's memory. The server
 //! restarts itself whenever it is idle and out of date, and a limited session
@@ -43,13 +47,18 @@ pub async fn schedule(session_id: &str, resets_at: &str, sink: &Sink) {
     }
 }
 
-/// The reader's Cancel, and turning it back on. No timer to touch either way:
-/// the one armed with the schedule reads the flag when it wakes. Sending a
-/// prompt drops the schedule outright, inside the send itself.
+/// The reader's Cancel, and turning it back on. The timer armed with the
+/// schedule reads the flag when it wakes. A restart's resume outlives its time
+/// cancelled, as the reader's Resume, so turning it on arms a timer again: one
+/// already due fires now, and of two waking for one schedule only the first
+/// sends. Sending a prompt drops the schedule outright, inside the send itself.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn set_auto_continue(session_id: String, on: bool, sink: Sink) -> Result<(), crate::Fail> {
     if let Some(item) = store::set_continue_off(&session_id, !on).await? {
         sink.emit(SESSION_CHANGED, &item).ok();
+        if let (true, Some(_), Some(at)) = (on, &item.cut, item.continue_at) {
+            arm(session_id, at, sink);
+        }
     }
     Ok(())
 }
@@ -87,11 +96,16 @@ fn arm(session_id: String, at: String, sink: Sink) {
             Ok(None) => return,
             Err(e) => return eprintln!("[auto-continue] {session_id}: {e:#}"),
         };
+        let prompt = match &item.cut {
+            Some(cut) => crate::restart::prompt(&item, cut).await,
+            None => PROMPT.to_string(),
+        };
         // The session's own recorded settings, like a relayed message: the
-        // continue must not move the session onto anything it was not on.
+        // continue must not move the session onto anything it was not on,
+        // and a resume never raises its stance.
         let sent = manager()
             .send_msg(
-                &item.session_id, PROMPT, &[], &[], item.harness, item.model, item.effort,
+                &item.session_id, &prompt, &[], &[], item.harness, item.model, item.effort,
                 item.permission_mode, item.fast, &item.cwd, None, false, None, None, false,
                 None, false, None, None, None, Some(&at), &sink,
             )

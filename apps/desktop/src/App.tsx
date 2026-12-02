@@ -4939,7 +4939,8 @@ function App() {
                   Your next message goes to {AGENT_LABELS[harness]}
                 </p>
               </div>
-            ) : selectedItem?.continueAt && (
+            ) : selectedItem?.continueAt && !selectedItem.cut && (
+              // A restart's resume (`cut`) gets a notice of its own (#165).
               <AutoContinueNotice
                 at={selectedItem.continueAt}
                 off={selectedItem.continueOff}

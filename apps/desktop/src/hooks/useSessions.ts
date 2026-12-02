@@ -2654,7 +2654,7 @@ useEffect(() => {
               setSessionIndexItems((prev) =>
                 prev.map((i) =>
                   i.sessionId === agentEvent.sessionId
-                    ? { ...i, aside: false, continueAt: undefined, continueOff: false, modified }
+                    ? { ...i, aside: false, continueAt: undefined, continueOff: false, cut: undefined, modified }
                     : i,
                 ),
               );
