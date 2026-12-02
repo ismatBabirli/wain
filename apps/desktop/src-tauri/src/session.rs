@@ -5860,18 +5860,25 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn a_claude_child_is_let_go_rather_than_killed() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let cases = [
             (false, "cat >/dev/null; echo eof > \"$1\"", "eof"),
             (true, "while :; do sleep 0.05; done", "term"),
         ];
         for (running, body, saw) in cases {
             let note = std::env::temp_dir().join(format!("wain-kill-{}-{running}", std::process::id()));
-            let script = format!("trap 'echo term > \"$1\"; exit 0' TERM; {body}");
-            let child = tokio::process::Command::new("/bin/sh")
+            let script = format!("trap 'echo term > \"$1\"; exit 0' TERM; echo ready; {body}");
+            let mut child = tokio::process::Command::new("/bin/sh")
                 .args(["-c", &script, "sh", &note.to_string_lossy()])
                 .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
+            // A `SIGTERM` landing before the trap is set kills `sh` outright
+            // and leaves no note, so nothing is sent until it says it is set.
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).await.unwrap();
+            assert_eq!(ready.trim(), "ready");
             let mut tracker = StatusTracker::default();
             if running {
                 tracker.on_send();
