@@ -13,8 +13,11 @@
 //! copy of it.
 //!
 //! **Merged, never replaced.** Every vendor with saved profiles warns that
-//! the last writer wins; here a drive changes the cookies it changed, and a
-//! cookie it removed — a sign-out — leaves the jar too.
+//! the last writer wins; here a drive changes the cookies it changed. A
+//! cookie it removed — a sign-out — stays in the jar as a dated tombstone,
+//! holding no value: a session closed before the sign-out still has the
+//! cookie in its own file, and only something newer saying "gone" keeps it
+//! from coming back signed in.
 //!
 //! Page storage (localStorage, IndexedDB) is not carried, so a site keeping
 //! its login there is signed out in every other session.
@@ -57,6 +60,23 @@ pub(super) fn param(cookie: &Value) -> Value {
 
 fn expired(cookie: &Value, now_secs: f64) -> bool {
     cookie["expires"].as_f64().is_some_and(|e| e > 0.0 && e < now_secs)
+}
+
+/// A removed cookie as the jar keeps it: its key and expiry, never its value.
+/// It lasts as long as the cookie would have; a login on the site again
+/// replaces it, so the jar never holds more than one entry per cookie.
+fn tombstone(cookie: &Value) -> Value {
+    let mut gone = json!({ "removed": true });
+    for name in ["name", "domain", "path", "partitionKey", "expires"] {
+        if let Some(value) = cookie.get(name) {
+            gone[name] = value.clone();
+        }
+    }
+    gone
+}
+
+fn removed(cookie: &Value) -> bool {
+    cookie["removed"] == true
 }
 
 fn now_ms() -> u64 {
@@ -122,7 +142,7 @@ pub(super) fn keep(changes: &Changes) -> std::io::Result<usize> {
     let now = now_ms();
     let mut jar: HashMap<Key, (u64, Value)> = read_jar().into_iter().map(|(at, c)| (key(&c), (at, c))).collect();
     for cookie in &changes.removed {
-        jar.remove(&key(cookie));
+        jar.insert(key(cookie), (now, tombstone(cookie)));
     }
     for cookie in &changes.set {
         jar.insert(key(cookie), (now, cookie.clone()));
@@ -130,7 +150,7 @@ pub(super) fn keep(changes: &Changes) -> std::io::Result<usize> {
     let now_secs = now as f64 / 1000.0;
     let mut cookies: Vec<(u64, Value)> = jar.into_values().filter(|(_, c)| !expired(c, now_secs)).collect();
     cookies.sort_by_key(|(_, c)| key(c));
-    let count = cookies.len();
+    let count = cookies.iter().filter(|(_, c)| !removed(c)).count();
     let file = json!({ "cookies": cookies.into_iter().map(|(saved, cookie)| json!({ "saved": saved, "cookie": cookie })).collect::<Vec<_>>() });
     let dir = jar_path().parent().map(PathBuf::from).unwrap_or_default();
     std::fs::create_dir_all(&dir)?;
@@ -172,7 +192,7 @@ fn to_restore(session: &str) -> Vec<Value> {
     newest(own.into_iter().chain(jar), now_ms() as f64 / 1000.0)
 }
 
-/// The newest saved copy of each cookie, the expired left out.
+/// The newest saved copy of each cookie, the expired and the removed left out.
 fn newest(cookies: impl Iterator<Item = (u64, Value)>, now_secs: f64) -> Vec<Value> {
     let mut by_key: HashMap<Key, (u64, Value)> = HashMap::new();
     for (saved, cookie) in cookies {
@@ -181,7 +201,8 @@ fn newest(cookies: impl Iterator<Item = (u64, Value)>, now_secs: f64) -> Vec<Val
             by_key.insert(k, (saved, cookie));
         }
     }
-    let mut out: Vec<Value> = by_key.into_values().map(|(_, c)| c).filter(|c| !expired(c, now_secs)).collect();
+    let mut out: Vec<Value> =
+        by_key.into_values().map(|(_, c)| c).filter(|c| !expired(c, now_secs) && !removed(c)).collect();
     out.sort_by_key(key);
     out
 }
@@ -263,6 +284,17 @@ mod tests {
         assert_eq!(restored.iter().find(|c| c["name"] == "sid").unwrap()["value"], "login");
         let restored = newest([(30, cookie("sid", "rotated")), (20, cookie("sid", "login"))].into_iter(), 0.0);
         assert_eq!(restored[0]["value"], "rotated");
+    }
+
+    #[test]
+    fn a_sign_out_outranks_an_older_saved_login_and_a_newer_login_outranks_it() {
+        let gone = tombstone(&param(&cookie("sid", "secret")));
+        assert!(gone.get("value").is_none(), "a tombstone keeps no value");
+        // A session closed before the sign-out still has the login in its file.
+        assert!(newest([(10, cookie("sid", "old")), (20, gone.clone())].into_iter(), 0.0).is_empty());
+        // One that signed in again afterwards keeps its new login.
+        let back = newest([(30, cookie("sid", "new")), (20, gone)].into_iter(), 0.0);
+        assert_eq!(back[0]["value"], "new");
     }
 
     #[test]

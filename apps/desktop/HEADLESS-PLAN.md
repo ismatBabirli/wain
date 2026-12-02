@@ -297,8 +297,10 @@ nobody. A frame never enters the event broadcast; it goes to its watchers alone.
   decision, as Grok Bot shares one per account. Anyone holding the server's
   token can already run shells there.
 - **Only what the drive changed.** Done diffs the browser's cookies against
-  the ones read at the take: set or changed cookies go into the jar, removed
-  ones — a sign-out — leave it. Merged by name, domain, path and partition,
+  the ones read at the take: set or changed cookies go into the jar, and a
+  removed one — a sign-out — stays as a dated tombstone with no value, since a
+  session closed before the sign-out still holds the cookie in its own file
+  and would come back signed in. Merged by name, domain, path and partition,
   never replaced, since every vendor with saved profiles warns the last writer
   wins.
 - **Pushed into every running browser** on the server with
