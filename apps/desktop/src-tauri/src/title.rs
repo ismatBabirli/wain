@@ -25,14 +25,14 @@
 //! written from the prompt at index time stands until — and unless — this
 //! lands.
 
-use crate::harness::Harness;
+use crate::harness::{wind_down::output_within, Harness};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
 use crate::sink::Sink;
 use tokio::process::Command;
-use tokio::time::{timeout, Duration};
+use tokio::time::Duration;
 use ts_rs::TS;
 
 /// Emitted as `session_title` once a generated title lands, so the sidebar row
@@ -350,7 +350,7 @@ pub(crate) struct Ran {
     pub stderr: Vec<u8>,
 }
 
-/// Runs a [`cheap_command`] to its end, or kills it at `deadline`. `Err` on a
+/// Runs a [`cheap_command`] to its end, or winds it down at `deadline`. `Err` on a
 /// failed spawn, a timeout, a non-zero exit or non-UTF-8 stdout, naming `what`.
 pub(crate) async fn run_cheap(mut cmd: Command, harness: Harness, deadline: Duration, what: &str) -> Result<Ran> {
     let child = cmd
@@ -367,25 +367,19 @@ pub(crate) async fn run_cheap(mut cmd: Command, harness: Harness, deadline: Dura
         // sentence explaining a refusal, and closing it threw that away at the
         // moment it was written. A title failing is already silent twice over
         // (nothing waits on it, and the log line is an `eprintln` a bundle
-        // shows nobody), so the reason was unrecoverable. `wait_with_output`
+        // shows nobody), so the reason was unrecoverable. `output_within`
         // drains both pipes, so this cannot deadlock the way a hand-rolled wait
         // would.
         .stderr(Stdio::piped())
-        // Tokio leaves a child running when its handle drops, so without this
-        // the deadline below *abandons* a wedged child rather than ending it —
-        // and a Codex turn that called a tool is exactly the one with something
-        // left to be doing. `wait_with_output` moves the handle into its
-        // future, so timing that future out drops the handle, and this is what
-        // turns that drop into a kill and a reap.
-        //
-        // Paired with `wait_with_output` rather than a hand-rolled wait: it
-        // drains stdout while it waits, where waiting first deadlocks the
-        // moment a chatty model fills the pipe buffer.
-        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("couldn't start {} {what}", harness.label()))?;
 
-    let output = match timeout(deadline, child.wait_with_output()).await {
+    // A wedged child is ended past the deadline, never abandoned — a Codex turn
+    // that called a tool is exactly the one with something left to be doing —
+    // and never killed outright either: a `claude` cut off mid-refresh leaves a
+    // spent refresh token that logs the machine out (#161). So it is wound
+    // down, in the background.
+    let output = match output_within(child, deadline).await {
         Ok(res) => res.with_context(|| format!("{} failed {what}", harness.label()))?,
         Err(_) => bail!("{} timed out {what}", harness.label()),
     };
@@ -911,38 +905,32 @@ mod command_tests {
         );
     }
 
-    /// The deadline only ends a wedged child because `kill_on_drop` is set —
-    /// tokio's default leaves one running, which is what made the timeout an
-    /// abandonment rather than a stop. Pinned with `sleep` rather than a CLI,
-    /// since the behaviour being relied on is the runtime's.
+    /// Past the deadline the child is neither killed where it stands (#161)
+    /// nor abandoned: it is still alive just after, then ends and is reaped.
+    /// The child writes its own pid, since `run_cheap` spawns it.
     #[tokio::test]
     #[cfg(unix)]
-    async fn timing_out_kills_the_child_rather_than_abandoning_it() {
-        let child = Command::new("/bin/sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap() as i32;
+    async fn timing_out_winds_the_child_down_rather_than_killing_it() {
+        let pidfile = std::env::temp_dir().join(format!("wain-title-deadline-{}", std::process::id()));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &format!("echo $$ > '{}'; exec sleep 0.8", pidfile.display())]);
 
-        assert!(
-            timeout(Duration::from_millis(100), child.wait_with_output())
-                .await
-                .is_err(),
-            "sleep 30 should outlast a 100ms deadline"
-        );
+        let err = run_cheap(cmd, Harness::ClaudeCode, Duration::from_millis(300), "testing")
+            .await
+            .err()
+            .expect("sleep outlasts the deadline");
+        assert!(err.to_string().contains("timed out"), "{err:#}");
 
-        // The kill and reap are asynchronous, so give the runtime a moment
-        // before asking whether the process is gone.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .unwrap()
-            .success();
+        let pid: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        std::fs::remove_file(&pidfile).unwrap();
+        assert!(crate::platform::pid_alive(pid), "killed at the deadline");
 
-        assert!(!alive, "pid {pid} outlived the deadline");
+        let gone = async {
+            while crate::platform::pid_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), gone).await.expect("never reaped");
     }
 
     /// The fenced prompt has to travel as one argv element. Split across two,
