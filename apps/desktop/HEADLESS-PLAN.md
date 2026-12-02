@@ -316,7 +316,7 @@ waits on it:
   the next poll shows it.
 
 A server from before them answers `unknown command`, and the client draws no
-setup state.
+setup state. The Mac draws them in log-in-ahead.
 
 **A drive outlives its tab, not its last one.** It belongs to the session, so a
 closed popup leaves the reader driving its opener. Closing the session's last

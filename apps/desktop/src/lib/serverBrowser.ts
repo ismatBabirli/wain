@@ -1,5 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import { DOING, selectServerTab, serverPick } from "@/lib/browser";
 import { channel } from "@/lib/channel";
@@ -293,13 +293,20 @@ export function setupView(browser: unknown): SetupView | null {
 const SETUP_POLL = 1000;
 const SETUP_POLL_UNANSWERED = 5000;
 
-/// `server`'s browser setup while `on`, polled until it is ready. Null once
-/// ready, and from a server older than the command.
-export function useServerSetup(server: ServerId | null, on = true): SetupView | null {
+/// `server`'s browser setup while `on`, polled until it is ready; its Retry;
+/// and a read now, for a caller whose open was just refused. The view is null
+/// once ready, and from a server older than the command.
+export function useServerSetup(
+  server: ServerId | null,
+  on = true,
+): { view: SetupView | null; retry: () => void; check: () => Promise<SetupView | null> } {
   const [view, setView] = useState<SetupView | null>(null);
+  const [round, setRound] = useState(0);
   useEffect(() => {
-    setView(null);
-    if (!server || !on) return;
+    if (!server || !on) {
+      setView(null);
+      return;
+    }
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
@@ -322,8 +329,28 @@ export function useServerSetup(server: ServerId | null, on = true): SetupView | 
       live = false;
       clearTimeout(timer);
     };
-  }, [server, on]);
-  return view;
+  }, [server, on, round]);
+  const retry = useCallback(() => {
+    if (!server) return;
+    void retrySetup(server)
+      .then(() => {
+        // Drawn at once: the server starts in a task of its own, so a read
+        // straight after can still say it failed.
+        setView({ kind: "setting_up", percent: 0 });
+        setTimeout(() => setRound((r) => r + 1), SETUP_POLL);
+      })
+      .catch(() => setRound((r) => r + 1));
+  }, [server]);
+  const check = useCallback(async () => {
+    if (!server) return null;
+    const answer = await invoke<{ browser?: unknown }>("server_browser_setup", {}, server).catch(() => null);
+    const next = setupView(answer?.browser);
+    setView(next);
+    // The poll may have stopped at ready; a browser gone since starts it again.
+    if (next) setRound((r) => r + 1);
+    return next;
+  }, [server]);
+  return { view, retry, check };
 }
 
 /// The server's prefetch again, Chromium then ffmpeg; the next poll shows it.

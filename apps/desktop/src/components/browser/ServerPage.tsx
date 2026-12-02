@@ -29,11 +29,14 @@ import {
   useDrivingHere,
   useLag,
   useServerBrowser,
+  useServerSetup,
   watch,
   type FrameHeader,
   type Input,
   type Metrics,
   type ServerTab,
+  type SetupFailure,
+  type SetupView,
 } from "@/lib/serverBrowser";
 import { invoke, LOCAL, serverOfSession } from "@/lib/transport";
 import { cn } from "@/lib/utils";
@@ -555,9 +558,67 @@ function PageDialog({ sessionId, tab, dialog }: { sessionId: string; tab: number
   );
 }
 
+const SETUP_REASONS: Record<SetupFailure, string> = {
+  disk: "Its disk is full.",
+  network: "It couldn't reach its download server.",
+  unsupported: "This server's system isn't supported yet.",
+  other: "Something went wrong while setting up.",
+};
+
+/// A server still fetching its browser (#169), or one that could not, in the
+/// server's own name. `waiting` is a site the reader asked for meanwhile.
+function SetupState({
+  name,
+  view,
+  waiting,
+  onRetry,
+}: {
+  name: string;
+  view: SetupView;
+  waiting: boolean;
+  onRetry: () => void;
+}) {
+  if (view.kind === "setting_up") {
+    return (
+      <div role="status" className="flex flex-col gap-2 p-2">
+        <div className="font-medium">
+          {name} is setting up its browser ({view.percent}%)
+        </div>
+        <div className="h-1 w-full overflow-hidden rounded-full bg-foreground/20">
+          <div className="h-full bg-primary transition-[width]" style={{ width: `${view.percent}%` }} />
+        </div>
+        <p className="text-muted-foreground">
+          This happens once.{waiting && " Your login will open when it's done."}
+        </p>
+      </div>
+    );
+  }
+  const reason = view.reason === "network" && view.host ? `It couldn't reach ${view.host}.` : SETUP_REASONS[view.reason];
+  return (
+    <div role="alert" className="flex flex-col gap-2 p-2 [overflow-wrap:anywhere]">
+      <div className="text-chat/[22px] font-medium">{name} couldn't set up its browser</div>
+      <p className="text-muted-foreground">{reason}</p>
+      {view.reason === "unsupported" && (
+        <p className="text-muted-foreground">The server browser runs on Linux, x86_64 or arm64.</p>
+      )}
+      {view.retry && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="min-w-11 self-start text-ui text-accent-command hover:text-accent-command"
+          onClick={onRetry}
+        >
+          Retry
+        </Button>
+      )}
+    </div>
+  );
+}
+
 /// The new tab's way into a server session's own browser: a site opened
 /// there with the reader already driving, to log in before the agent needs
-/// it. An older server says what it lacks instead.
+/// it. While the server sets its browser up, the site waits and opens once it
+/// is ready. An older server says what it lacks instead.
 export function LoginAhead({ sessionId }: { sessionId: string }) {
   const serverId = serverOfSession(sessionId);
   const server = useServers().find((s) => s.id === serverId);
@@ -565,18 +626,19 @@ export function LoginAhead({ sessionId }: { sessionId: string }) {
   const [site, setSite] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
+  const [waiting, setWaiting] = useState<string | null>(null);
   const blank = useBlankTabs(sessionId).active;
-  if (serverId === LOCAL || !server || server.status !== "connected") return null;
-  const name = serverName(serverId);
-  if (!server.liveBrowser) {
-    return <p className="px-2 text-muted-foreground">Update {name} to watch and drive its browser here.</p>;
-  }
-  const submit = () => {
-    if (!site.trim() || opening) return;
+  const live = serverId !== LOCAL && server?.status === "connected" && !!server.liveBrowser;
+  const setup = useServerSetup(live ? serverId : null);
+  const settingUp = setup.view !== null;
+
+  const openSite = (url: string) => {
     setOpening(true);
     setError(null);
-    void openServerTab(sessionId, site.trim())
+    setWaiting(url);
+    void openServerTab(sessionId, url)
       .then(async ({ tab }) => {
+        setWaiting(null);
         // Sized once the pane is up; the take is what matters first.
         await take(sessionId, tab, metricsOf(window.innerWidth * 0.6, window.innerHeight * 0.7));
         selectServerTab(sessionId, tab);
@@ -586,8 +648,35 @@ export function LoginAhead({ sessionId }: { sessionId: string }) {
         setOpen(false);
         setSite("");
       })
-      .catch((e: unknown) => setError(String(e)))
+      .catch(async (e: unknown) => {
+        // Refused for want of a browser: the setup state says so, and the
+        // site waits for it. Anything else is the reader's to read.
+        if (await setup.check()) return;
+        setWaiting(null);
+        setError(String(e));
+      })
       .finally(() => setOpening(false));
+  };
+  // A site refused because the browser was not there yet opens once it is.
+  const held = useRef(false);
+  useEffect(() => {
+    if (settingUp) held.current = true;
+    else if (held.current && waiting && !opening) {
+      held.current = false;
+      openSite(waiting);
+    }
+  });
+
+  if (!live) {
+    if (server?.status === "connected" && serverId !== LOCAL) {
+      return <p className="px-2 text-muted-foreground">Update {serverName(serverId)} to watch and drive its browser here.</p>;
+    }
+    return null;
+  }
+  const name = serverName(serverId);
+  const submit = () => {
+    if (!site.trim() || opening) return;
+    openSite(site.trim());
   };
   return (
     <section className="flex flex-col gap-0.5">
@@ -595,7 +684,9 @@ export function LoginAhead({ sessionId }: { sessionId: string }) {
         <Server className="size-3.5 shrink-0" />
         {name}'s browser
       </h3>
-      {open ? (
+      {setup.view ? (
+        <SetupState name={name} view={setup.view} waiting={!!waiting} onRetry={setup.retry} />
+      ) : open ? (
         <form
           className="flex items-center gap-1.5"
           onSubmit={(e) => {
