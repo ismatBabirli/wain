@@ -172,7 +172,7 @@ Remote servers update from the app. Each one has its own release channel, separa
 **On a server's row** in Settings → Servers:
 
 - When a newer release is out on that server's channel, the row says `Update available · v<version>`. **Update** installs it. **Ignore** hides that one release; a newer one is offered again.
-- After an update, the row says "Updated. Restarts once its agents finish." The server restarts by itself once no agent is mid-turn. **Restart now** restarts it at once, after you confirm, and stops running agents.
+- After an update, the row says "Updated. Restarts once its agents finish." The server restarts by itself once no agent is mid-turn and no background subagent is running. It waits up to 30 minutes for subagents, then restarts anyway; background shells such as a dev server never hold it. **Restart now** restarts it at once, after you confirm, and stops running agents.
 - `⋯` → **Check for updates** checks now. It answers "Up to date." when there is nothing newer.
 
 **With the app.** When you press **Restart to update** for a new version of Wain, the app also checks your servers. If any are behind, it asks first:

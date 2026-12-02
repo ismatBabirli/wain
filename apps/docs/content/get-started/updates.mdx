@@ -17,7 +17,7 @@ While any session is mid-turn, the button waits. It is dimmed, and hovering it s
 
 On Linux, a `.deb` install asks for your password once, the same prompt the system's own updater shows. An AppImage replaces its own file and asks nothing.
 
-Sessions survive the restart. The background process that runs them moves onto the new version on its own, once no turn is running. A session it cuts off anyway, such as with **Restart now**, picks up where it stopped once the new version starts.
+Sessions survive the restart. The background process that runs them moves onto the new version on its own, once no turn and no background subagent is running. It waits up to 30 minutes for subagents, then restarts anyway. Background shells, such as a dev server, don't hold it. A session it cuts off anyway, such as with **Restart now**, picks up where it stopped once the new version starts.
 
 If the install fails, the sidebar says "Couldn't install the update." If the update installed but Wain could not reopen itself, it says "Update installed. Quit and open Wain again."
 
