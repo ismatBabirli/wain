@@ -25,6 +25,7 @@ import {
   toolSummary,
 } from "@/lib/tools";
 import FileLink from "@/components/chat/FileLink";
+import { useDriverHeld } from "@/lib/serverBrowser";
 import type { FileEdit, ToolResult, ToolType } from "@/types/events";
 import FileEdits from "@/components/chat/FileEdits";
 import type { JsonValue } from "@/types/serde_json/JsonValue";
@@ -164,6 +165,10 @@ export default function ToolCall({
       : (title ?? toolSummary(name, toolType, input));
   const pending = result === undefined;
   const failed = result?.isError ?? false;
+  // A browser verb held while the reader drives the session's server browser.
+  const driverHeld = useDriverHeld(source?.sessionId);
+  const heldForReader =
+    pending && driverHeld && toolType === "shell" && /^\s*wain browser\b/.test(summary ?? "");
 
   // Failed and worth interrupting the reader over are different questions. Most
   // errors here are the agent probing a path or a binary and moving on, so red
@@ -380,6 +385,7 @@ export default function ToolCall({
         {pending && toolType === "subagent_spawn" && (
           <Orb state="working" variant="gyro" />
         )}
+        {heldForReader && <Orb state="waiting" size={14} label="Waiting for you" />}
 
         {/* One inline flow for a delegated run, three flex items for everything
             else. A brief runs past the row, and as a flex item of its own its
@@ -404,11 +410,15 @@ export default function ToolCall({
                 // reading the text rather than the pixels — and this makes up
                 // the difference.
                 delegated && "mr-1",
-                alarming ? "text-destructive" : "text-foreground/80",
-                pending && "shimmer-text",
+                alarming ? "text-destructive" : heldForReader ? "text-muted-foreground" : "text-foreground/80",
+                pending && !heldForReader && "shimmer-text",
               )}
             >
-              {mcp ? "MCP" : toolLabel(verbName(name, toolType, input), pending)}
+              {heldForReader
+                ? "Waiting for you to finish driving"
+                : mcp
+                  ? "MCP"
+                  : toolLabel(verbName(name, toolType, input), pending)}
             </span>
           )}
 

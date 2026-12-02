@@ -261,6 +261,28 @@ pixel size: `deviceWidth`×`deviceHeight` is the viewport in CSS pixels.
   selection reads as empty.
 - `server_browser_done {sessionId}`, from the driver, answers `{kept: n}`, the
   cookies the login jar holds.
+- `server_browser_nav {sessionId, tab, verb, url?}`, from the driver: `verb` is
+  `go` (with `url`, read as `server_browser_open` reads one), `back`,
+  `forward`, `reload` or `stop`. The pane's own toolbar and address bar.
+- `server_browser_dialog {sessionId, tab, accept, text?}`, from the driver,
+  answers the page's open `alert`, `confirm`, `prompt` or leave-page dialog.
+  While a reader drives, a dialog is held rather than accepted, and the tab
+  list carries it as `dialog: {type, message, defaultPrompt}` (`null`
+  otherwise) for the client to draw; a drive ending accepts any still open, as
+  the agent's browser always has.
+
+**A drive outlives its tab, not its last one.** It belongs to the session, so a
+closed popup leaves the reader driving its opener. Closing the session's last
+tab hands the browser back as Done does, login kept: no client could show a Done
+for it, and the agent would wait behind it.
+
+**A `<select>` opens inside the page while a reader drives.** Its native popup
+is a window of its own: measured on Chromium 158, it is in no screencast frame,
+and while open it takes every key, so the page seemed to ignore the reader.
+Each tab a drive places gets `select, ::picker(select) { appearance:
+base-select }` as a constructed stylesheet (`Page.addScriptToEvaluateOnNewDocument`,
+so a page it loads gets it too), and Done takes it off. The picker is then part
+of the page, filmed and driven like the rest of it.
 
 **The stage is a screen, not a metrics override.** A screencast frame is drawn
 at the pixel ratio of the screen the tab's window sits on, whatever
@@ -312,16 +334,16 @@ nobody. A frame never enters the event broadcast; it goes to its watchers alone.
   hold the site's rotated copy. Expired cookies are dropped.
 - **Known gaps.** A login kept in localStorage or IndexedDB does not travel. A
   Google sign-in may refuse an automated browser ("This browser or app may not
-  be secure"). A JavaScript dialog is still accepted on its own while a reader
-  drives, and a native `<select>` popup is not in the screencast; both are the
-  pane's to draw.
+  be secure"). A `<select>` inside a shadow root keeps its native popup, out
+  of reach of the document's stylesheet.
 
 **The Mac's own server** answers these only while the app is closed: with it
 open, its sessions browse in the app's CEF under the same profile directories,
 and a second Chromium on one would fight it for the profile lock.
 
 **Logging in ahead** is `server_browser_open {sessionId, url}` (`https://` added
-to a bare host), which opens a tab — launching Chromium if needed — that is not
+to a bare host, `http://` to localhost or a bare address, as the Mac's URL bar
+reads them), which opens a tab — launching Chromium if needed — that is not
 made the agent's, then a take on it. `server_browser_close {sessionId, tab}`
 closes a tab from the row.
 

@@ -44,6 +44,8 @@ pub const COMMANDS: &[&str] = &[
     "server_browser_input",
     "server_browser_selection",
     "server_browser_done",
+    "server_browser_nav",
+    "server_browser_dialog",
 ];
 
 /// The event every client hears when a session's server tabs or driver
@@ -332,7 +334,7 @@ async fn fit(session: &str, tab: i32) {
     // stage, never on whichever window move landed last.
     static FITTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = FITTING.lock().await;
-    let metrics = {
+    let (metrics, first) = {
         let mut drives = DRIVES.lock().unwrap();
         let Some(drive) = drives.get_mut(session) else { return };
         let Some(metrics) = drive.metrics else { return };
@@ -341,9 +343,11 @@ async fn fit(session: &str, tab: i32) {
         if automation::parked(tab).is_some() || !drive.fitted.insert(tab) {
             return;
         }
-        drive.placed.insert(tab);
-        metrics
+        (metrics, drive.placed.insert(tab))
     };
+    if first {
+        in_page_selects(session, tab).await;
+    }
     let (width, height) = metrics.size();
     let Ok(left) = screen_for(tab, metrics.ratio()).await else { return };
     place(session, tab, json!({ "left": left, "top": 0, "width": width, "height": height })).await;
@@ -390,9 +394,36 @@ async fn screen_for(tab: i32, ratio: u32) -> Result<i64, String> {
     Ok(left)
 }
 
+/// A `<select>`'s picker drawn inside the page while a reader drives. Its
+/// native popup is a window of its own: measured on Chromium 158, it is in no
+/// screencast frame, and while open it takes every key, so the reader saw a
+/// page that ignored them.
+const IN_PAGE_SELECTS: &str = r#"(() => {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync("select, ::picker(select) { appearance: base-select; }");
+  sheet.wainDrive = true;
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+})()"#;
+const NATIVE_SELECTS: &str = "document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => !s.wainDrive)";
+
+/// Puts `IN_PAGE_SELECTS` on the tab's page and every page it loads this drive.
+async fn in_page_selects(session: &str, tab: i32) {
+    let params = json!({ "source": IN_PAGE_SELECTS, "runImmediately": true });
+    let Ok(reply) = automation::cdp(tab, "Page.addScriptToEvaluateOnNewDocument", params).await else { return };
+    let Some(id) = reply["identifier"].as_str() else { return };
+    if let Some(drive) = DRIVES.lock().unwrap().get_mut(session) {
+        drive.selects.insert(tab, id.to_string());
+    }
+}
+
 /// Puts a tab back where the agent had it: the server's own screen, at the
-/// launch size.
+/// launch size, its selects native again.
 async fn unfit(session: &str, tab: i32) {
+    let script = DRIVES.lock().unwrap().get_mut(session).and_then(|d| d.selects.remove(&tab));
+    if let Some(identifier) = script {
+        let _ = automation::cdp(tab, "Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": identifier })).await;
+        let _ = automation::cdp(tab, "Runtime.evaluate", json!({ "expression": NATIVE_SELECTS })).await;
+    }
     if automation::parked(tab).is_some() {
         return;
     }
@@ -418,6 +449,8 @@ struct Drive {
     metrics: Option<Metrics>,
     fitted: HashSet<i32>,
     placed: HashSet<i32>,
+    /// Each placed tab's `IN_PAGE_SELECTS` script, which Done takes off.
+    selects: HashMap<i32, String>,
     /// The cookies when the drive began, read once; what changed since is the
     /// login the jar keeps.
     before: Option<Vec<Value>>,
@@ -493,6 +526,7 @@ fn take(connection: u64, session: &str, device: String, metrics: Option<Metrics>
                     metrics,
                     fitted: HashSet::new(),
                     placed: HashSet::new(),
+                    selects: HashMap::new(),
                     before: None,
                 };
                 drives.insert(session.to_string(), drive);
@@ -545,6 +579,8 @@ fn release(session: &str) {
         }
         automation::hold_recording(session, false);
     }
+    // Outside the lock: answering one lists the tabs, which reads the driver.
+    super::release_dialogs(session);
     DRIVE_MOVED.notify_waiters();
 }
 
@@ -585,6 +621,15 @@ pub(super) async fn save_login(session: &str) -> usize {
         drive.before = Some(after);
     }
     kept
+}
+
+/// The session's last tab closed. A drive is handed back, login kept: with no
+/// tab left no client can show its Done, and the agent would wait behind it.
+pub(super) fn no_tabs_left(session: &str) {
+    if driven(session) {
+        let session = session.to_string();
+        crate::spawn(async move { hand_back(&session).await });
+    }
 }
 
 /// Drives whose device left and never came back, handed back. From the
@@ -851,7 +896,19 @@ fn may_launch() -> Result<(), String> {
 /// `https://` before a site typed with no scheme; only web pages after.
 fn site_url(site: &str) -> Result<String, String> {
     let site = site.trim();
-    let url = if site.contains("://") { site.to_string() } else { format!("https://{site}") };
+    // As the Mac's URL bar reads it: localhost or a bare address is a dev
+    // server, which speaks http; anything else is a site, on https.
+    let dev = || {
+        let host = reqwest::Url::parse(&format!("http://{site}")).ok().and_then(|u| u.host_str().map(str::to_string));
+        host.is_some_and(|h| h == "localhost" || h == "[::1]" || h.parse::<std::net::Ipv4Addr>().is_ok())
+    };
+    let url = if site.contains("://") {
+        site.to_string()
+    } else if dev() {
+        format!("http://{site}")
+    } else {
+        format!("https://{site}")
+    };
     match reqwest::Url::parse(&url) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some() => Ok(parsed.to_string()),
         _ => Err(format!("{site:?} is not a web address")),
@@ -937,6 +994,9 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
                 list.retain(|w| w.connection != connection);
                 list.push(watch);
             }
+            // A watch again starts over: a frame sent to a window since
+            // reloaded is never acked, and would hold the tab's stream.
+            frames.drop_tab(tab);
             if let Some(last) = CASTS.lock().unwrap().get(&tab).and_then(|c| c.last.clone()) {
                 frames.offer(tab, last);
             }
@@ -1058,6 +1118,45 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let Session { session_id } = args(cmd, raw)?;
             check_driver(&session_id, connection)?;
             later(async move { Ok(json!({ "kept": hand_back(&session_id).await })) })
+        }
+        "server_browser_nav" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Nav {
+                session_id: String,
+                tab: i32,
+                verb: String,
+                #[serde(default)]
+                url: Option<String>,
+            }
+            let Nav { session_id, tab, verb, url } = args(cmd, raw)?;
+            let tab = tab_of(&session_id, tab)?;
+            check_driver(&session_id, connection)?;
+            super::touch(tab);
+            match verb.as_str() {
+                "go" => {
+                    let url = site_url(url.as_deref().unwrap_or_default())?;
+                    later(async move { automation::cdp(tab, "Page.navigate", json!({ "url": url })).await.map(|_| Value::Null) })
+                }
+                "back" | "forward" | "reload" | "stop" => later(async move { super::nav(tab, &verb).await.map(|()| Value::Null) }),
+                other => return Err(format!("unknown verb {other}")),
+            }
+        }
+        "server_browser_dialog" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Dialog {
+                session_id: String,
+                tab: i32,
+                accept: bool,
+                #[serde(default)]
+                text: Option<String>,
+            }
+            let Dialog { session_id, tab, accept, text } = args(cmd, raw)?;
+            let tab = tab_of(&session_id, tab)?;
+            check_driver(&session_id, connection)?;
+            super::answer_dialog(tab, accept, text)?;
+            Answer::Now(Ok(Value::Null))
         }
         other => return Err(format!("unknown command {other}")),
     })
@@ -1187,6 +1286,10 @@ mod tests {
     fn a_site_gets_https_and_nothing_else_opens() {
         assert_eq!(site_url("linear.app").unwrap(), "https://linear.app/");
         assert_eq!(site_url(" http://localhost:3000/login ").unwrap(), "http://localhost:3000/login");
+        assert_eq!(site_url("localhost:3000/login").unwrap(), "http://localhost:3000/login");
+        assert_eq!(site_url("192.168.1.20:8080").unwrap(), "http://192.168.1.20:8080/");
+        assert_eq!(site_url("[::1]:5173").unwrap(), "http://[::1]:5173/");
+        assert_eq!(site_url("app.localhost.dev").unwrap(), "https://app.localhost.dev/");
         assert!(site_url("file:///etc/passwd").is_err());
         assert!(site_url("javascript:alert(1)").is_err());
         assert!(site_url("").is_err());
@@ -1224,6 +1327,7 @@ mod tests {
             title: String::new(),
             loading: false,
             opener: None,
+            dialog: None,
         });
         let frames = Arc::new(Frames::default());
         let Answer::Later(setup) = call(31, &frames, "server_browser_take", json!({ "sessionId": session, "tab": -4242 })) else {
@@ -1234,6 +1338,82 @@ mod tests {
         assert!(!driven(session), "and comes down when the take fails");
         assert!(agent_may_act(session).await.is_ok());
         super::super::TABS.lock().unwrap().retain(|t| t.id != -4242);
+    }
+
+    /// A dialog held for the reader is answered when their drive ends, so the
+    /// agent's next look is not blocked behind it; and only the driver may
+    /// answer one or move the page.
+    #[test]
+    fn a_held_dialog_goes_with_the_drive() {
+        let session = "live-test-dialog";
+        super::super::TABS.lock().unwrap().push(super::super::Tab {
+            id: -4343,
+            session: session.into(),
+            target: None,
+            cdp: None,
+            url: "https://example.com/".into(),
+            title: String::new(),
+            loading: false,
+            opener: None,
+            dialog: Some(json!({ "type": "confirm", "message": "Sure?" })),
+        });
+        let frames = Arc::new(Frames::default());
+        let refused = |cmd: &str, args: Value| match call(41, &frames, cmd, args) {
+            Answer::Now(Err(e)) => e,
+            _ => panic!("{cmd} answered a reader who is not driving"),
+        };
+        let on_tab = json!({ "sessionId": session, "tab": -4343, "accept": true, "verb": "back" });
+        assert_eq!(refused("server_browser_dialog", on_tab.clone()), "Take over first.");
+        assert_eq!(refused("server_browser_nav", on_tab), "Take over first.");
+        take(41, session, "Mac".into(), None);
+        release(session);
+        let held = super::super::TABS.lock().unwrap().iter().find(|t| t.id == -4343).map(|t| t.dialog.clone());
+        assert_eq!(held, Some(None), "released with the drive");
+        super::super::TABS.lock().unwrap().retain(|t| t.id != -4343);
+    }
+
+    /// Closing the last tab ends the drive, so the agent is not left behind a
+    /// Done nothing can show.
+    #[test]
+    fn the_last_tab_closing_hands_the_browser_back() {
+        let session = "live-test-last-tab";
+        let tab = |id| super::super::Tab {
+            id,
+            session: session.into(),
+            target: None,
+            cdp: None,
+            url: "https://example.com/".into(),
+            title: String::new(),
+            loading: false,
+            opener: None,
+            dialog: None,
+        };
+        super::super::TABS.lock().unwrap().extend([tab(-4444), tab(-4445)]);
+        take(51, session, "Mac".into(), None);
+        super::super::remove_tab(session, -4444);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(driven(session), "another tab is left to drive");
+        super::super::remove_tab(session, -4445);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while driven(session) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!driven(session), "handed back with its last tab");
+    }
+
+    /// A watch again starts the tab's stream over, so a frame a reloaded
+    /// window never acked cannot hold it.
+    #[test]
+    fn dropping_a_tab_frees_its_unacked_frame() {
+        let frames = Frames::default();
+        let frame = |seq| Arc::new(Frame { seq, bytes: Bytes::from_static(b"x") });
+        frames.offer(7, frame(1));
+        assert_eq!(frames.take().len(), 1);
+        frames.offer(7, frame(2));
+        assert!(frames.take().is_empty(), "held behind the unacked frame");
+        frames.drop_tab(7);
+        frames.offer(7, frame(3));
+        assert_eq!(frames.take().len(), 1);
     }
 
     #[test]

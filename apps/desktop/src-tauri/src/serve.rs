@@ -2402,7 +2402,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         move_project(path: String, delta: isize) => crate::projects::move_project(&path, delta).await;
         retag_space(from: String, to: Option<String>) => crate::projects::retag_space(&from, to).await;
         analytics_identity() => ok(crate::analytics::analytics_identity().await);
-        track_feature(feature: String, target: Option<crate::BrowserTarget>) => ok(crate::track_feature(feature, target));
+        track_feature(feature: String, target: Option<crate::BrowserTarget>, via: Option<crate::TakeoverVia>) => ok(crate::track_feature(feature, target, via));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
         privacy_settings() => ok(crate::analytics::privacy_settings().await);

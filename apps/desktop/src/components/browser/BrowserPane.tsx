@@ -25,6 +25,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import BotAvatar from "@/components/BotAvatar";
 import Favicon, { hostOf } from "@/components/browser/Favicon";
 import RecordingNotice from "@/components/browser/RecordingNotice";
+import ServerPage, { LoginAhead } from "@/components/browser/ServerPage";
 import { useTurnNewTab, type TurnKind } from "@/components/layout/ViewTabs";
 import Spinner from "@/components/ui/spinner";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -72,6 +73,7 @@ import {
   usePicking,
   useRecordedTab,
   recordingStart,
+  useServerPick,
   useViewport,
   VIEWPORT_PRESETS,
   type Snapshot as BrowserSnapshot,
@@ -87,6 +89,7 @@ import { chromiumBusy, chromiumPercent, describeChromium } from "@/lib/chromium"
 import { bareUrl, matchHistory, type BrowserVisit } from "@/lib/history";
 import { useWindowFocused } from "@/lib/focus";
 import { sendToTask } from "@/lib/sendToTask";
+import { useServerTabs } from "@/lib/serverBrowser";
 import { serverName, useServers } from "@/lib/servers";
 import { LOCAL, serverOfPath, serverOfSession } from "@/lib/transport";
 import { zoomLevel } from "@/lib/zoom";
@@ -153,6 +156,9 @@ export default function BrowserPane({
 }) {
   const pinned = tab !== undefined;
   const tabs = useBrowserTabs(sessionId) ?? [];
+  // A server tab on screen stands in for the Mac's own (#168).
+  const serverPick = useServerPick(sessionId);
+  const serverTab = useServerTabs(sessionId).find((t) => !pinned && t.id === serverPick) ?? null;
   const pending = usePendingTab(sessionId) && !pinned;
   const current = pinned
     ? (tabs.find((t) => t.id === tab) ?? null)
@@ -182,7 +188,7 @@ export default function BrowserPane({
   const empty = !current;
   // A dev server gone from under the tab: our page stands in for Chromium's.
   const stopped = current ? stoppedServer(current, sessionId) : null;
-  const hidden = empty || stopped !== null;
+  const hidden = empty || stopped !== null || serverTab !== null;
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -231,7 +237,12 @@ export default function BrowserPane({
     const observer = new ResizeObserver(read);
     observer.observe(stage);
     return () => observer.disconnect();
-  }, []);
+    // The stage is not mounted while a server tab stands in for it.
+  }, [serverTab === null]);
+
+  if (serverTab) {
+    return <ServerPage sessionId={sessionId} tab={serverTab} active={active} busy={own?.status === "in_progress"} />;
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -333,7 +344,7 @@ function Snapshot({ of, onPainted }: { of: BrowserSnapshot | null; onPainted: (o
 /// loading and not how far along it is, so the bar crawls toward 90% and
 /// snaps to the end when the load stops. Transitions rather than keyframes,
 /// since the finish has to start from wherever the crawl had got to.
-function LoadBar({ loading }: { loading: boolean }) {
+export function LoadBar({ loading }: { loading: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const bar = ref.current;
@@ -903,7 +914,17 @@ function EmptyState({
   // Nothing to open pages with yet: the download stands where the page would.
   // Diff and Files need no Chromium, so the cards stay above it.
   if (chromium && chromium.state !== "ready") {
-    return <ChromiumState status={chromium} cards={<TurnCards sessionId={sessionId} />} />;
+    return (
+      <ChromiumState
+        status={chromium}
+        cards={
+          <>
+            <TurnCards sessionId={sessionId} />
+            <LoginAhead sessionId={sessionId} />
+          </>
+        }
+      />
+    );
   }
   // Keyed, so one session's servers and its share in flight are never drawn
   // under another: the list is read on a timer and a failed read keeps the old.
@@ -1046,6 +1067,7 @@ function Servers({
     <div className="flex h-full overflow-y-auto p-8 text-ui">
       <div className="m-auto flex w-full max-w-sm flex-col gap-4">
         <TurnCards sessionId={sessionId} />
+        <LoginAhead sessionId={sessionId} />
         <ServerGroups sessionId={sessionId} owners={owners} servers={servers} reread={reread} />
         {recent.length > 0 && (
           <section className="flex flex-col gap-0.5">

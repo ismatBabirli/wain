@@ -42,6 +42,7 @@ import {
   describePick,
   recordedTab,
   navigate,
+  serverPick,
   openInBrowser,
   reachableUrl,
   setPendingTab,
@@ -51,6 +52,7 @@ import {
   setPickHandler,
   useBrowserTabs,
 } from "@/lib/browser";
+import { drivingHere, navServer, startServerBrowsers } from "@/lib/serverBrowser";
 import { openLink, setLinkOpener } from "@/lib/openLink";
 import { repoChanged } from "@/lib/prSync";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -381,6 +383,9 @@ function App() {
     tasksBySession,
     servingBySession,
   } = useSessions();
+  // Listening before `useSessions` reconnects every server, whose `live_state`
+  // is the only list of tabs a server already had.
+  useEffect(() => startServerBrowsers(), []);
 
   // Tasks saved to start later. One is open while the new-task composer shows
   // it: its text sits under `draftKey(id)` rather than the new-task key, and
@@ -3614,6 +3619,13 @@ function App() {
     }
     if (pullsOpen) return pickedRow ? refreshPickedPr() : refreshPulls();
     if (fullBrowserOpen && browserSession) {
+      // A server tab reloads only for the reader driving it; watching, the
+      // page is the agent's.
+      const serverTab = serverPick(browserSession);
+      if (serverTab !== null) {
+        if (drivingHere(browserSession)) void navServer(browserSession, serverTab, "reload").catch(() => undefined);
+        return;
+      }
       if (!pendingBrowserTab && browserTabs?.some((tab) => tab.active)) {
         void navigate(browserSession, "reload");
       }

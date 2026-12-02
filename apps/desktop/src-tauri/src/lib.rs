@@ -617,16 +617,30 @@ async fn set_fx_provider(provider: String) -> Result<(), String> {
 ///
 /// Takes the feature as a `String` and does not validate it. The only caller is
 /// this app's own frontend, and a list of permitted names here would be a
-/// second copy of one the call sites already are. `target` is the one property
-/// it carries, and it is an enum so the webview can only ever send its two
-/// words — never a URL or a host.
+/// second copy of one the call sites already are. `target` and `via` are the
+/// properties it carries, each an enum so the webview can only ever send their
+/// few words — never a URL or a host. The client's platform is the `os` every
+/// event has.
 #[cfg_attr(feature = "desktop", tauri::command)]
-fn track_feature(feature: String, target: Option<BrowserTarget>) {
+fn track_feature(feature: String, target: Option<BrowserTarget>, via: Option<TakeoverVia>) {
     let mut props = serde_json::json!({ "feature": feature });
     if let Some(target) = target {
         props["target"] = serde_json::json!(target);
     }
+    if let Some(via) = via {
+        props["via"] = serde_json::json!(via);
+    }
     analytics::track("feature_used", props);
+}
+
+/// Where the reader took over a server session's browser from (#168): the
+/// agent's ask, the pane's strip, or logging in ahead from a new tab.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum TakeoverVia {
+    Ask,
+    Strip,
+    Ahead,
 }
 
 /// What a page the reader opened in Wain's browser was, as `browser_open`
@@ -1264,6 +1278,8 @@ pub fn run() {
             servers::reconnect_servers,
             servers::server_invoke,
             servers::server_cancel,
+            servers::server_browser_frames,
+            servers::server_frame_ack,
             servers::update_server,
             servers::restart_server_now,
             servers::servers_behind,

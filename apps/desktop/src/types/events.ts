@@ -2307,7 +2307,12 @@ cloud: boolean,
  * The server this machine is reached through (#53), which lists it: no
  * row in Settings, since it is that server's to add and remove.
  */
-via: string | null, };
+via: string | null, 
+/**
+ * The server streams its sessions' browsers and lets the reader drive
+ * them (#168). False until it first connects, and from one older.
+ */
+liveBrowser: boolean, };
 
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 

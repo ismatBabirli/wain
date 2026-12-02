@@ -18,8 +18,10 @@ import { useDriven } from "@/lib/browser";
 /// `top` flips it onto the top edge for the titlebar strip, whose lit tab runs
 /// into the sheet — `line` has no top preset, and a vertical flip keeps the beam
 /// travelling the same way. The mask is written pre-flip, so `to top`.
-export default function AgentBeam({ tab, top = false }: { tab: number; top?: boolean }) {
-  const driven = useDriven(tab) !== null;
+/// `driven` stands in for the Mac tab `tab` a server tab has none of.
+export default function AgentBeam({ tab, driven: given, top = false }: { tab?: number; driven?: boolean; top?: boolean }) {
+  const mac = useDriven(tab) !== null;
+  const driven = given ?? mac;
   const { resolvedMode } = useTheme();
   return (
     <BorderBeam
