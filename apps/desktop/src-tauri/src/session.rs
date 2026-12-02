@@ -2347,8 +2347,9 @@ impl SessionManager {
                     publish_status(session_id, next, app).await;
                 }
             }
-            flush_queued(session_id, harness, &session.queued, &session.seq, &session.stdin, &session.status, app)
-                .await;
+            // A fresh turn on a new child, so its first prompt takes the send's baseline.
+            let (queued, seq, stdin, status) = (&session.queued, &session.seq, &session.stdin, &session.status);
+            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, app).await;
             Ok(())
         } else {
             session.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app).await
@@ -3575,6 +3576,7 @@ impl Session {
             &self.seq,
             &self.stdin,
             &self.status,
+            None,
             app,
         )
         .await;
@@ -4997,7 +4999,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
 
         tokio::spawn(async move {
             flush_queued(
-                &session_id, harness, &queued, &seq, &transport, &status, &app,
+                &session_id, harness, &queued, &seq, &transport, &status, None, &app,
             )
             .await;
         });
@@ -5011,6 +5013,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         ctx.flush_seq,
         ctx.flush_transport,
         ctx.status,
+        None,
         app,
     )
     .await;
@@ -5219,6 +5222,10 @@ async fn apply_deferred(
 ///
 /// Failures are logged, not propagated — the stdout loop must survive anything,
 /// and a prompt that cannot be written is one the user can retype.
+///
+/// `baseline` goes on the first prompt, and only a batch that opens a fresh
+/// turn has one: a send behind a restored queue (#165). At a boundary it is
+/// `None`, for [`deliver_batch`]'s reason.
 pub async fn flush_queued(
     session_id: &str,
     harness: Harness,
@@ -5226,6 +5233,7 @@ pub async fn flush_queued(
     seq: &Arc<AtomicU64>,
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
+    baseline: Option<String>,
     app: &Sink,
 ) {
     // A server on its way out hands nothing to a child it is about to stop:
@@ -5238,7 +5246,7 @@ pub async fn flush_queued(
     // release is a two-lock affair the batch model has no answer to. Its own
     // path.
     if transport.one_prompt_per_turn() {
-        flush_one_per_turn(session_id, harness, queued, seq, transport, status, app).await;
+        flush_one_per_turn(session_id, harness, queued, seq, transport, status, baseline, app).await;
         return;
     }
 
@@ -5256,7 +5264,7 @@ pub async fn flush_queued(
 
     let mut delivered = 0;
     deliver_batch(
-        batch, session_id, harness, seq, transport, app, &mut delivered,
+        batch, session_id, harness, seq, transport, baseline, app, &mut delivered,
     )
     .await;
     // After delivery, so the pending row goes as its bubble lands.
@@ -5311,6 +5319,7 @@ async fn flush_one_per_turn(
     seq: &Arc<AtomicU64>,
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
+    mut baseline: Option<String>,
     app: &Sink,
 ) {
     loop {
@@ -5360,8 +5369,8 @@ async fn flush_one_per_turn(
                 &message.text,
                 &message.attachment_paths,
                 &message.issues,
-                // No baseline, for `deliver_batch`'s reason.
-                None,
+                // None past the first, for `deliver_batch`'s reason.
+                baseline.take(),
                 true,
                 crate::harness::pi::Delivery::WhenIdle,
                 false,
@@ -5423,13 +5432,15 @@ async fn deliver_batch(
     harness: Harness,
     seq: &Arc<AtomicU64>,
     transport: &Transport,
+    mut baseline: Option<String>,
     app: &Sink,
     delivered: &mut usize,
 ) {
     for message in batch {
-        // No baseline, and this is the load-bearing half of the queued case:
-        // the changes panel pairs the newest baseline with the newest head
-        // after it, so a snapshot taken here would cut the running turn's
+        // Only a fresh turn's first prompt takes a baseline. A boundary's
+        // batch takes none, and this is the load-bearing half of the queued
+        // case: the changes panel pairs the newest baseline with the newest
+        // head after it, so a snapshot taken here would cut the running turn's
         // range in two and credit it with only the work that came after this
         // prompt. `None` makes `changeRange` walk past it to the real prompt.
         match deliver_prompt(
@@ -5438,7 +5449,7 @@ async fn deliver_batch(
             &message.text,
             &message.attachment_paths,
             &message.issues,
-            None,
+            baseline.take(),
             true,
             // A flush runs at a boundary, so there is no turn to steer into.
             crate::harness::pi::Delivery::WhenIdle,
@@ -6059,7 +6070,7 @@ mod tests {
         let queued: QueuedMessages = Arc::new(Mutex::new(restored));
         let status = Arc::new(Mutex::new(StatusTracker::default()));
         let seq = Arc::new(AtomicU64::new(0));
-        flush_queued(&id, Harness::ClaudeCode, &queued, &seq, &transport, &status, &sink).await;
+        flush_queued(&id, Harness::ClaudeCode, &queued, &seq, &transport, &status, Some("tree".into()), &sink).await;
         assert!(!file(&id).exists());
         for text in ["first", "asked", "[Wain: x]"] {
             let line: serde_json::Value = serde_json::from_str(&echoed.next_line().await.unwrap().unwrap()).unwrap();
@@ -6070,6 +6081,11 @@ mod tests {
         let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
         let logged = std::fs::read_to_string(&log).unwrap();
         assert_eq!(logged.lines().filter(|l| l.contains("\"kickoff\":true")).count(), 1);
+        let baselines: Vec<serde_json::Value> = logged
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["payload"]["baseline"].clone())
+            .collect();
+        assert_eq!(baselines, [serde_json::json!("tree"), serde_json::Value::Null, serde_json::Value::Null], "a fresh turn's first prompt alone");
         let _ = std::fs::remove_file(log);
         let _ = std::fs::remove_dir_all(home);
     }

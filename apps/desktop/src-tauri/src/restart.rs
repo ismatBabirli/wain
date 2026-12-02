@@ -68,10 +68,9 @@ pub async fn note_exit(cause: CutCause) {
 }
 
 /// At start, before any send: puts back the prompts the last server held
-/// queued and the `--ask`s its turns had yet to answer, for every session
-/// still here and not settled, so a resume sends the one and answers the other.
-/// Answers the ids of the questions from other machines they hold, which
-/// [`crate::remote_asks::forget_unanswered`] must keep.
+/// queued, for every session still here and not settled, so its next child
+/// sends them. Answers the ids of the questions from other machines they
+/// carry, which [`crate::remote_asks::forget_unanswered`] must keep.
 pub async fn restore_held(sink: &Sink) -> Vec<String> {
     let Ok(home) = store::get_home_app_dir().await else { return Vec::new() };
     let items = match store::read_index().await {
@@ -83,9 +82,16 @@ pub async fn restore_held(sink: &Sink) -> Vec<String> {
         }
     };
     let live: HashSet<String> = items.into_iter().filter(|i| !i.archived).map(|i| i.session_id).collect();
-    let mut held = crate::session::restore_queues(&home, &live, sink);
-    held.extend(crate::bots::talk::restore(home.join("asks.json"), |id| live.contains(id)));
-    held
+    crate::session::restore_queues(&home, &live, sink)
+}
+
+/// After [`sweep`]: the asks the last server left armed, kept for the sessions
+/// this start resumes. Any other has no turn left to answer it, and its next
+/// turn, whenever the reader starts one, would answer something else. The far
+/// questions they hold come back, for `remote_asks::forget_unanswered`.
+pub async fn restore_asks() -> Vec<String> {
+    let Ok(home) = store::get_home_app_dir().await else { return Vec::new() };
+    crate::bots::talk::restore(home.join("asks.json"), resumes)
 }
 
 /// The sessions this start resumes, for routines: a run resumed in its own

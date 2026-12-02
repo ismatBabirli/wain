@@ -681,10 +681,12 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     }
     sweep_browser_profiles().await;
     // Before the rearm, whose resumes take what it puts back.
-    let held = crate::restart::restore_held(&sink).await;
+    let mut held = crate::restart::restore_held(&sink).await;
     // Before the rearm, which arms what this schedules, and before the stall
     // judge and the routines, which read it.
     crate::restart::sweep(cut, &sink).await;
+    // After the sweep, which says which sessions resume to answer them.
+    held.extend(crate::restart::restore_asks().await);
     crate::auto_continue::rearm(&sink).await;
     crate::usage::load().await;
 
