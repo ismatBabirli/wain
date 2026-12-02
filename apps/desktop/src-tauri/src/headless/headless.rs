@@ -24,6 +24,10 @@
 pub mod automation;
 #[path = "download.rs"]
 mod download;
+#[path = "pack.rs"]
+mod pack;
+
+pub use download::prefetch;
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -455,8 +459,7 @@ async fn chrome_for(session: &str) -> Result<(), String> {
     if alive(session) {
         return Ok(());
     }
-    let exe = download::binary().await?;
-    preflight(&exe).await?;
+    let browser = download::browser().await?;
     start_sweep();
     // Chromium refuses to run as root with its sandbox, and a non-root user on
     // Ubuntu 23.10+ is refused the user namespaces it needs by AppArmor —
@@ -466,11 +469,11 @@ async fn chrome_for(session: &str) -> Result<(), String> {
     // which is what the agent's own shell already is.
     let root = crate::platform::is_root();
     let sandboxed = !root && !NO_SANDBOX.load(Ordering::Relaxed);
-    match launch(session, &exe, sandboxed).await {
+    match launch(session, &browser, sandboxed).await {
         Err(e) if sandboxed && e.contains("No usable sandbox") => {
             eprintln!("[headless] Chromium has no usable sandbox here; running it without one");
             NO_SANDBOX.store(true, Ordering::Relaxed);
-            launch(session, &exe, false).await
+            launch(session, &browser, false).await
         }
         other => other,
     }
@@ -535,12 +538,16 @@ fn spawn_piped(
     Ok((child, to_chrome, from_chrome))
 }
 
-async fn launch(session: &str, exe: &Path, sandboxed: bool) -> Result<(), String> {
+async fn launch(session: &str, browser: &download::Browser, sandboxed: bool) -> Result<(), String> {
     let profile = browser_dir().join(session);
     std::fs::create_dir_all(&profile).map_err(|e| format!("could not create {}: {e}", profile.display()))?;
     clear_stale_lock(&profile);
-    let mut command = tokio::process::Command::new(exe);
+    let mut command = tokio::process::Command::new(&browser.exe);
     command
+        // The browser pack's library path and fonts, on this command alone:
+        // set on the server, every agent's `git` would load them too. Its
+        // zygote and renderers inherit them from here.
+        .envs(browser.env.clone())
         .arg(format!("--user-data-dir={}", profile.display()))
         .args([WINDOW, "--no-first-run", "--no-default-browser-check", "--mute-audio"])
         // The cookie key in a plain file. Otherwise Chromium asks the keyring
@@ -879,41 +886,6 @@ fn attached(session: &str, params: &Value) {
     ] {
         fire(session, cdp, method, params);
     }
-}
-
-/// Before the first launch: whether this machine can run Chromium at all, so
-/// the agent reads which libraries are missing rather than a crash. `ldd`
-/// names every missing library where Chromium's loader names the first; with
-/// no fontconfig config Chromium aborts on its first page instead.
-async fn preflight(exe: &Path) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Ok(());
-    }
-    static PASSED: AtomicBool = AtomicBool::new(false);
-    if PASSED.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let mut missing: Vec<String> = match tokio::process::Command::new("ldd").arg(exe).output().await {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| l.contains("not found"))
-            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
-            .collect(),
-        // No `ldd` to ask: Chromium's own loader error will have to do.
-        Err(_) => Vec::new(),
-    };
-    if !Path::new("/etc/fonts/fonts.conf").exists() {
-        missing.push("fontconfig".into());
-    }
-    if missing.is_empty() {
-        PASSED.store(true, Ordering::Relaxed);
-        return Ok(());
-    }
-    Err(format!(
-        "Chromium needs system libraries this server lacks ({}). Run `wain setup` there and pick \
-         Browser for agents, then try again.",
-        missing.join(", ")
-    ))
 }
 
 /// Every minute, closes the Chromium of each session unused for
