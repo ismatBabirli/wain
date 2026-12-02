@@ -93,6 +93,9 @@ struct Recording {
     layout: u64,
     /// The tab closed. The recording stays for `record stop`; `film` quits.
     closed: bool,
+    /// A reader is driving the page, so nothing is filmed: their login is not
+    /// the agent's to keep.
+    held: bool,
     recorder: crate::recording::Recorder,
 }
 /// One repaint's worth of time, spent at all three edges of a shot, each
@@ -274,6 +277,14 @@ fn recording_of(session: &str) -> Option<(i32, (u32, u32))> {
     RECORDING.lock().unwrap().get(session).map(|r| (r.tab, r.size))
 }
 
+/// Stops or restarts filming a session's recording while a reader drives.
+#[allow(dead_code)] // Only a server's browser is driven by a reader.
+pub(super) fn hold_recording(session: &str, held: bool) {
+    if let Some(rec) = RECORDING.lock().unwrap().get_mut(session) {
+        rec.held = held;
+    }
+}
+
 fn set_paused(session: &str, paused: bool) {
     if let Some(rec) = RECORDING.lock().unwrap().get_mut(session) {
         rec.paused = paused;
@@ -319,7 +330,7 @@ fn film(session: String, tab: i32, shot: u64, mut last: u64) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The layout generation a frame may be filed under; `None` while paused.
         let state = || match RECORDING.lock().unwrap().get(&session) {
-            Some(r) if r.shot == shot && !r.closed => Some((!r.paused).then_some(r.layout)),
+            Some(r) if r.shot == shot && !r.closed => Some((!r.paused && !r.held).then_some(r.layout)),
             _ => None,
         };
         loop {
@@ -650,6 +661,12 @@ fn current(session: &str) -> Option<i32> {
     } else {
         active_id(session)
     }
+}
+
+/// The tab the agent's next verb acts on, for the server's tab list.
+#[allow(dead_code)] // The Mac's pane marks it from `browser_driven`.
+pub(super) fn agent_tab(session: &str) -> Option<i32> {
+    current(session)
 }
 
 fn driven_tab(session: &str) -> Result<i32, String> {
@@ -1313,7 +1330,7 @@ async fn perform(session: &str, action: BrowserAction) -> Answer {
             // up rather than show that layout squeezed into itself. Its number
             // is also the recording's own, which `film` checks it is still for.
             let shot = cover(session, tab).await;
-            let rec = Recording { tab, size: (w, h), shot, paused: false, layout: 0, closed: false, recorder };
+            let rec = Recording { tab, size: (w, h), shot, paused: false, layout: 0, closed: false, held: false, recorder };
             RECORDING.lock().unwrap().insert(session.into(), rec);
             RECORDED.lock().unwrap().get_or_insert_with(HashSet::new).insert(tab);
             emit_recording(session, Some(tab));

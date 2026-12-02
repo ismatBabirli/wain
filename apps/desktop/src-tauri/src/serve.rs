@@ -9,7 +9,13 @@
 //! ← {"id":1,"ok":…}  or  {"id":1,"err":…}       err as a rejected `invoke` carries it
 //! ← {"event":"agent_event","payload":{…}}       every event, to every client
 //! → {"cancel":1}                                drop call 1 unanswered; reads only
+//! ← <binary 0xFE …>                             a watched browser tab's frame
+//! → {"ack":7}                                   frame 7 painted; the next may come
 //! ```
+//!
+//! A frame goes only to a client that asked to watch a tab
+//! (`server_browser_watch`), and its first byte is never a deflate stream's:
+//! see `headless::live`.
 //!
 //! A hello carrying `"deflate":true` gets every frame from [`DEFLATE_FLOOR`]
 //! up as a binary frame of raw-deflated JSON — see [`frame_out`]. A server
@@ -512,7 +518,12 @@ async fn shut_down(code: i32) -> ! {
     let me = std::process::id();
     let walk = move || tokio::task::spawn_blocking(move || crate::local_servers::descendants(me));
     let mut tree = walk().await.unwrap_or_default();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), crate::session::manager().stop_all()).await;
+    // Each browser closed cleanly beside the agents, so its cookies are kept.
+    let browsers = crate::headless::close_all();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(crate::session::manager().stop_all(), browsers)
+    })
+    .await;
     // Again, for whatever a send already under way started meanwhile.
     tree.extend(walk().await.unwrap_or_default());
     // ponytail: a pid that exited in those 3s could be reused; a process
@@ -1047,6 +1058,8 @@ struct Live {
     boat: Value,
     /// Each bot's "Waiting on you" card, by bot id, as last judged here.
     stalls: std::collections::BTreeMap<String, Value>,
+    /// Each session's server browser tabs and who drives them, as last sent.
+    browsers: HashMap<String, Value>,
 }
 
 impl Live {
@@ -1086,6 +1099,13 @@ impl Live {
                 }
             }
             ("boat_alerts", _) => self.boat = payload["alerts"].clone(),
+            (crate::headless::live::TABS_EVENT, _) => {
+                if payload["tabs"].as_array().is_some_and(|t| t.is_empty()) && payload["driver"].is_null() {
+                    self.browsers.remove(&session);
+                } else {
+                    self.browsers.insert(session, payload.clone());
+                }
+            }
             ("bot_stalls_changed", _) => {
                 let bot = payload["botId"].as_str().unwrap_or_default().to_string();
                 if payload["rows"].as_array().is_some_and(|r| r.is_empty()) && payload["tasks"] == 0 {
@@ -1131,7 +1151,8 @@ impl Live {
         // Logged cards, so apart from `asks`, which a client merges into the
         // transcript: these are already there, and only mark who is waiting.
         let secrets = crate::secrets::open_cards();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets })
+        let browsers: Vec<&Value> = self.browsers.values().collect();
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "browsers": browsers })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -1785,6 +1806,9 @@ async fn connection(
         "stalls": true,
         // Never `id`: every client reads a frame's `id` as a call's, and a phone's fails on a string.
         "identity": server_id(token),
+        // Its sessions' browsers can be watched and driven (`headless::live`),
+        // so a client tells this server from one to update.
+        "liveBrowser": 1,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -1795,12 +1819,24 @@ async fn connection(
 
     // Replies come back from concurrent tasks, so one writer owns the socket.
     let (replies, mut outgoing) = mpsc::unbounded_channel::<String>();
+    // The browser frames this client watches, newest per tab.
+    let frames = Arc::new(crate::headless::live::Frames::default());
+    let ready = frames.clone();
     let writer = tokio::spawn(async move {
-        loop {
+        'writing: loop {
             let frame: String = tokio::select! {
                 reply = outgoing.recv() => match reply {
                     Some(reply) => reply,
                     None => break,
+                },
+                // JPEG as it is: deflating it gains nothing.
+                () = ready.ready.notified() => {
+                    for frame in ready.take() {
+                        if write.send(Message::binary(frame)).await.is_err() {
+                            break 'writing;
+                        }
+                    }
+                    continue;
                 },
                 event = events.recv() => match event {
                     Ok(event) => event.to_string(),
@@ -1864,6 +1900,10 @@ async fn connection(
             }
             continue;
         }
+        if let Some(seq) = frame.get("ack").and_then(Value::as_u64) {
+            frames.ack(seq);
+            continue;
+        }
         let call: Call = match serde_json::from_value(frame) {
             Ok(call) => call,
             Err(e) => {
@@ -1879,6 +1919,20 @@ async fn connection(
         }
         if call.cmd == "set_present" {
             let _ = replies.send(reply(&call.id, set_present(connection, call.args)));
+            continue;
+        }
+        // In the loop too: the reader's keys and clicks must reach the page in
+        // the order they were typed, and a watch must never land after its
+        // own unwatch. The slow ones answer from a task of their own.
+        if crate::headless::live::COMMANDS.contains(&call.cmd.as_str()) {
+            use crate::headless::live::Answer as LiveAnswer;
+            match crate::headless::live::call(connection, &frames, &call.cmd, call.args) {
+                LiveAnswer::Now(answer) => drop(replies.send(reply(&call.id, answer.into_reply()))),
+                LiveAnswer::Later(answer) => {
+                    let replies = replies.clone();
+                    tokio::spawn(async move { replies.send(reply(&call.id, answer.await.into_reply())) });
+                }
+            }
             continue;
         }
         // Concurrently, as Tauri runs async commands: a send that spawns a
@@ -1916,6 +1970,7 @@ async fn connection(
     }
 
     crate::push::connection_closed(connection);
+    crate::headless::live::connection_closed(connection);
     let left = host_list().leave(connection);
     if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.
@@ -2766,6 +2821,20 @@ mod tests {
         assert_eq!(live.payload()["queued"][0]["queued"].as_array().unwrap().len(), 2);
         live.note("queue_changed", &json!({ "sessionId": "s", "queued": [] }));
         assert!(live.queued.is_empty());
+    }
+
+    /// A reconnecting client must learn who drives a server browser, which no
+    /// log holds.
+    #[test]
+    fn live_state_holds_server_browsers_while_they_have_tabs_or_a_driver() {
+        let mut live = Live::default();
+        let tabs = |tabs: Value, driver: Value| json!({ "sessionId": "s", "tabs": tabs, "agentTab": null, "driver": driver });
+        live.note("server_browser_tabs", &tabs(json!([{ "id": 1 }]), Value::Null));
+        assert_eq!(live.payload()["browsers"][0]["tabs"][0]["id"], 1);
+        live.note("server_browser_tabs", &tabs(json!([]), json!({ "id": 2, "device": "Mac" })));
+        assert_eq!(live.payload()["browsers"][0]["driver"]["id"], 2, "no tabs, but still driven");
+        live.note("server_browser_tabs", &tabs(json!([]), Value::Null));
+        assert!(live.browsers.is_empty());
     }
 
     #[test]

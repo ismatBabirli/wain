@@ -107,10 +107,13 @@ screen   reveal_for_input  relayout  cover  uncover  emit  browser_dir
 its still, `reveal`, the pump, popups as native views, the element picker,
 DevTools windows, focus refusal. None of it is reachable from headless.
 
-**No events leave a headless server's browser.** `browser_tabs` from a server
-would reach the Mac's frontend keyed by the remote session's id, which is the
-key the Mac's own tabs for that session use — the server's list would replace
-the reader's strip. So headless `emit` does nothing.
+**A headless browser's events have names of their own.** `browser_tabs` from a
+server would reach the Mac's frontend keyed by the remote session's id, which is
+the key the Mac's own tabs for that session use — the server's list would
+replace the reader's strip. So the server's tab list goes out as
+`server_browser_tabs` and the agent's marks as `server_browser_driven`
+([The live view](#the-live-view-168)); everything else `automation.rs` emits is
+the Mac pane's and goes nowhere.
 
 ## The headless backend
 
@@ -133,10 +136,15 @@ the reader's strip. So headless `emit` does nothing.
   is accepted and logged, since an open one blocks every `Runtime.evaluate`.
 - **Default window 1440×900**, the Mac's `DEFAULT_VIEWPORT`, so `snapshot` and
   `click` see the laptop layout a screenshot shows.
-- **Discard**: a session's browser unused for 5 minutes is killed and its tabs
+- **Discard**: a session's browser unused for 5 minutes is closed and its tabs
   kept with url and title; the next verb on one relaunches and reopens it under
-  the same id. Not while recording or driven. The Mac's reason, worse on a
-  small VPS.
+  the same id. Not while recording, driven by the agent or a reader, or
+  watched. The Mac's reason, worse on a small VPS. **Closed, never killed**
+  (#168): the session's cookies are written to `wain-cookies.json` in its
+  profile, then `Browser.close`, waited out up to 5s, so Chromium flushes its
+  own cookie writes. A launch sets them back before its first tab, so a cookie
+  with no expiry — most logins — outlives the process. The server's own
+  shutdown closes every browser the same way.
 - **Zoom** is CSS `zoom` on the document. ponytail: resets on navigation, unlike
   the Mac's per-host level; CDP exposes no browser zoom.
 - **Before launching**, `ldd` on the binary and a look for
@@ -172,6 +180,148 @@ fetches it on first use.
   `ffmpeg -c:v libx264 -pix_fmt yuv420p -movflags +faststart` where the Mac
   runs `avconvert`. A server with no `ffmpeg` refuses `record start` in one
   sentence naming `wain setup`. A Mac `wain-serve` keeps `avconvert`.
+
+## The live view (#168)
+
+A reader watches a server session's browser and drives it, so they can log in
+for the agent. All of it rides the authenticated serve connection; no debugging
+port is opened. [live.rs](src-tauri/src/headless/live.rs) is the module,
+[logins.rs](src-tauri/src/headless/logins.rs) the cookies.
+
+**A server that has it says `"liveBrowser": 1` in its welcome.** An older one
+does not, and a client tells it to update. An older client never asks to watch,
+so it is never sent a frame it cannot read.
+
+**The tab list.** `server_browser_tabs` is an event to every client whenever a
+session's server tabs or driver change, and the same payload is a command
+(`{sessionId}`) and a `live_state` key (`browsers`, one per session with tabs or
+a driver), so a reconnect is caught up:
+
+```json
+{"sessionId":"…","agentTab":1,"driver":{"id":3,"device":"Ismat's MacBook","connected":true},
+ "tabs":[{"id":1,"url":"https://linear.app/login","title":"Linear","loading":false,"discarded":false,"opener":null}]}
+```
+
+`agentTab` is where the agent's next verb lands. `opener` names the tab a popup
+came from; when the popup closes the opener becomes active again, so a client
+following an OAuth window goes back with it. `driver` is `null` while nobody
+drives. `server_browser_driven` (`{sessionId, run, tab, verb}`, `verb: null`
+closing the run) is the agent acting, the Mac's `browser_driven` under its own
+name. The session id is the browser's owner, which for a bot chat that switched
+agent is its oldest session (`bots::browser_owner`).
+
+**Frames.** `server_browser_watch {sessionId, tab, maxWidth?, maxHeight?,
+quality?}` streams the tab to this connection; `server_browser_unwatch {tab?}`
+stops one tab or all. A frame is a binary WebSocket message:
+
+```text
+0xFE | header length (u32, big-endian) | header JSON | JPEG
+header: {"sessionId","tab","seq","metadata":{deviceWidth,deviceHeight,pageScaleFactor,offsetTop,scrollOffsetX,scrollOffsetY,timestamp}}
+```
+
+`0xFE` can never start a raw deflate stream (its block-type bits read `11`,
+which deflate reserves), so it tells a frame from the deflated JSON the same
+socket sends as binary. The client answers `{"ack":<seq>}` once it has painted
+a frame. The server keeps one slot per client and tab, overwritten by each new
+frame, and sends the newest only after the last one is acked: a slow client
+drops frames, never queues them, and never holds back Chromium or another
+watcher. One `Page.startScreencast` per tab feeds every watcher, acked to
+Chromium on arrival, at the largest `maxWidth`/`maxHeight` and best `quality`
+any watcher asked for (default 75; ask for less on mobile data). A still page
+sends nothing; a late watcher gets the last frame at once. Watch only while the
+tab is on screen. Map a pointer from the frame's `metadata`, never the JPEG's
+pixel size: `deviceWidth`×`deviceHeight` is the viewport in CSS pixels.
+
+**Driving.** One driver per session, the last take winning:
+
+- `server_browser_take {sessionId, tab, device, width?, height?, scale?,
+  mobile?}` answers `{driver: id}`. The flag is up before anything awaits, so
+  the agent's next verb waits from that moment; a verb already running
+  finishes. A take from another device moves the drive there and the first
+  device's input is refused with "Driving on <device>". A take also wakes a
+  discarded tab and reads the cookies the drive starts from.
+- `server_browser_resize {sessionId, tab, width, height, scale, mobile}`, from
+  the driver, debounced by the client.
+- `server_browser_input {sessionId, tab, mac?, events}`, from the driver, each
+  event one of `{"type":"mouse","action":"down|up|move","x","y","button","buttons","clickCount","modifiers"}`,
+  `{"type":"wheel","x","y","deltaX","deltaY"}`,
+  `{"type":"key","action":"down|up","key","code","keyCode","text?","modifiers"}`,
+  `{"type":"text","text"}` (a paste, a phone keyboard, committed IME text) and
+  `{"type":"compose","text","selectionStart","selectionEnd"}`. Coordinates are
+  CSS pixels; modifiers are CDP's (Alt 1, Ctrl 2, Meta 4, Shift 8). Handled in
+  the connection's own loop, so they reach the page in the order sent. A key
+  with `text` types it as a real keyboard does, so a code box that jumps to its
+  next digit on keydown works; Enter gets its `\r`. With `mac: true`, ⌘A/C/X/V/Z/⇧Z/Y
+  become Ctrl and ⌘/⌥ arrows and ⌥⌫ become line and word moves on a server
+  that is not a Mac. Paste is the client reading its own clipboard and sending
+  `text` — the server's clipboard is empty, so never send ⌘V.
+- `server_browser_selection {sessionId, tab}` answers `{text, editable}`: the
+  selection, for the client's clipboard on copy, and whether the focused
+  element takes text, for raising a phone's keyboard. A password field's
+  selection reads as empty.
+- `server_browser_done {sessionId}`, from the driver, answers `{kept: n}`, the
+  cookies the login jar holds.
+
+**The stage is a screen, not a metrics override.** A screencast frame is drawn
+at the pixel ratio of the screen the tab's window sits on, whatever
+`Emulation.setDeviceMetricsOverride` says: measured, a 2x override on the
+server's 1x screen laid the page out at 2x and still sent 1000×700 frames.
+`--force-device-scale-factor=2` sends 2x frames, but rasters every page the
+agent loads at 4× the pixels. Each tab is its own window, so a take moves the
+tab's window onto a screen added at the reader's ratio (`Emulation.addScreen`,
+1, 2 or 3) at the reader's size; the agent's other tabs stay at 1x. A phone
+(`mobile: true`) also gets the override, since a page reads its viewport meta
+only then. Done moves the window back to 1440×900 on the server's own screen. A
+moved window sends no frame until its page changes, so the screencast is
+started again after each move. A recorded tab is left at the recording's size.
+
+**The agent waits.** `orchestration::browse` asks `live::agent_may_act` before
+every `wain browser` verb. While a reader drives it waits, up to 90s (under a
+harness's two-minute default for one command), and then answers an error
+without acting: "The user drove this browser and is done…" once Done comes, or
+"The user is driving this browser…" if it does not. A verb that waited never
+acts, since the page is not the one the agent read. Nothing is filmed while a
+reader drives: a recording holds its frames until Done. A drive whose
+connection closed waits for a device to take it again, and is handed back
+after 10 minutes, or one closed lid would hold the agent's browser for good.
+
+**Never logged.** Input carries passwords, so nothing writes it to stderr, the
+session log or `parse_failures.jsonl`, and the CDP replies to input are read by
+nobody. A frame never enters the event broadcast; it goes to its watchers alone.
+
+**Keeping the login** ([logins.rs](src-tauri/src/headless/logins.rs)):
+
+- **One jar per server**, `<home>/browser/logins/cookies.json`, `0600` in a
+  `0700` folder, which neither settle nor the launch sweep touches (they judge
+  uuid-named profiles only). Every session on the server shares it — Ismat's
+  decision, as Grok Bot shares one per account. Anyone holding the server's
+  token can already run shells there.
+- **Only what the drive changed.** Done diffs the browser's cookies against
+  the ones read at the take: set or changed cookies go into the jar, removed
+  ones — a sign-out — leave it. Merged by name, domain, path and partition,
+  never replaced, since every vendor with saved profiles warns the last writer
+  wins.
+- **Pushed into every running browser** on the server with
+  `Storage.setCookies`; a removed one is set again already expired, which
+  deletes it. A browser launched later reads the jar.
+- **A launch loads both** the jar and the session's own `wain-cookies.json`,
+  and where both hold one cookie, the one saved later wins: a jar written after
+  the session closed is a newer login, a session closed after the login may
+  hold the site's rotated copy. Expired cookies are dropped.
+- **Known gaps.** A login kept in localStorage or IndexedDB does not travel. A
+  Google sign-in may refuse an automated browser ("This browser or app may not
+  be secure"). A JavaScript dialog is still accepted on its own while a reader
+  drives, and a native `<select>` popup is not in the screencast; both are the
+  pane's to draw.
+
+**The Mac's own server** answers these only while the app is closed: with it
+open, its sessions browse in the app's CEF under the same profile directories,
+and a second Chromium on one would fight it for the profile lock.
+
+**Logging in ahead** is `server_browser_open {sessionId, url}` (`https://` added
+to a bare host), which opens a tab — launching Chromium if needed — that is not
+made the agent's, then a take on it. `server_browser_close {sessionId, tab}`
+closes a tab from the row.
 
 ## Forwarding ports
 
