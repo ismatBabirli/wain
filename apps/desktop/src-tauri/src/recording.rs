@@ -9,7 +9,7 @@
 //! and how long it shows, so recording costs a file append per frame and no
 //! encoder. `avconvert` is AVFoundation behind a command line and ships with
 //! every Mac, which is what keeps the app free of ffmpeg and of new crates; a
-//! server asks for ffmpeg in `wain setup` instead.
+//! Linux server with none downloads its own (`ffmpeg.rs`).
 
 use base64::Engine;
 use std::fs::File;
@@ -65,11 +65,7 @@ impl Recorder {
         // Refused before anything is filmed: a recording that cannot be
         // converted is one the agent would only find out about at the end.
         if !cfg!(target_os = "macos") && ffmpeg().is_none() {
-            return Err(if cfg!(windows) {
-                "recording needs ffmpeg on this machine; install it with `winget install Gyan.FFmpeg`".into()
-            } else {
-                "recording needs ffmpeg on this server; run `wain setup` and pick it".into()
-            });
+            return Err(format!("recording needs ffmpeg, and {}.", missing()));
         }
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         let mov = dir.join(format!("{stem}.mov"));
@@ -291,6 +287,9 @@ fn to_mp4(source: &Path, mp4: &Path) -> Result<(), String> {
     let refused = format!("{} is not an MP4", source.display());
     match ffmpeg() {
         Some(ffmpeg) => ffmpeg_convert(&ffmpeg, source, mp4),
+        None if cfg!(target_os = "linux") => {
+            Err(format!("{refused}. Converting it needs ffmpeg, and {}. Or send an H.264 MP4.", missing()))
+        }
         None => Err(format!(
             "{refused}. Converting it needs ffmpeg on this machine and there is none: \
              install ffmpeg (on a server, `wain setup` offers it), or send an H.264 MP4."
@@ -320,7 +319,7 @@ fn avconvert(mov: &Path, mp4: &Path) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn convert(mov: &Path, mp4: &Path) -> Result<(), String> {
-    let ffmpeg = ffmpeg().ok_or("ffmpeg is gone; run `wain setup` and pick it")?;
+    let ffmpeg = ffmpeg().ok_or_else(|| format!("ffmpeg is gone, and {}.", missing()))?;
     ffmpeg_convert(&ffmpeg, mov, mp4)
 }
 
@@ -349,9 +348,33 @@ fn run(name: &str, mut command: std::process::Command) -> Result<(), String> {
     Ok(())
 }
 
+/// The system's ffmpeg, or else, on Linux, the one a server downloads for
+/// itself.
+fn ffmpeg() -> Option<PathBuf> {
+    let found = on_system();
+    #[cfg(all(target_os = "linux", any(feature = "serve", feature = "desktop")))]
+    let found = found.or_else(crate::ffmpeg::installed);
+    found
+}
+
+/// Why there is no ffmpeg, as the clause a refusal ends with. On a Linux
+/// server, asking starts its download.
+fn missing() -> String {
+    #[cfg(all(target_os = "linux", any(feature = "serve", feature = "desktop")))]
+    let said = crate::ffmpeg::missing();
+    #[cfg(not(all(target_os = "linux", any(feature = "serve", feature = "desktop"))))]
+    let said = if cfg!(windows) {
+        "there is none on this machine; install it with `winget install Gyan.FFmpeg`"
+    } else {
+        "there is none on this machine; install it with your package manager"
+    }
+    .to_string();
+    said
+}
+
 /// `ffmpeg` on `PATH`, or where a package manager puts it — a server started
 /// by systemd or launchd has a short `PATH`.
-fn ffmpeg() -> Option<PathBuf> {
+pub(crate) fn on_system() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     // winget's links, which a process started before the install has no
     // `PATH` entry for.
@@ -667,7 +690,8 @@ mod tests {
         match Recorder::start(dir, stem) {
             Ok(recorder) => Some(recorder),
             Err(e) if !cfg!(target_os = "macos") && ffmpeg().is_none() => {
-                assert!(e.contains("wain setup"), "{e}");
+                assert!(e.starts_with("recording needs ffmpeg"), "{e}");
+                assert!(!e.contains("wain setup") && !e.contains("sudo"), "{e}");
                 None
             }
             Err(e) => panic!("{e}"),

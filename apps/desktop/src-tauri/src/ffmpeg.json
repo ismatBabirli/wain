@@ -1,0 +1,30 @@
+{
+  "version": "n9.1-7-gb19b76de55",
+  "commit": "b19b76de5528db185d0887a931957afbb16d3194",
+  "btbn": {
+    "release": "autobuild-2026-11-30-12-45",
+    "commit": "c749f2e6531ef8ff4b83c5babe7af739d5243aa6",
+    "base": "ghcr.io/ffmpeg-builds/ffmpeg-builds/base@sha256:8c91bfbbd362248fe4cf24d02cac0ff50066ca591bdf1f2609fc9e9d2515793d"
+  },
+  "snapshot": "20261201T000000Z",
+  "x86_64": {
+    "upstream": {
+      "name": "ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz",
+      "size": 64532092,
+      "sha256": "1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173"
+    },
+    "url": "https://downloads.wainhq.com/ffmpeg/n9.1-7-gb19b76de55/wain-ffmpeg-n9.1-7-gb19b76de55-x86_64.zip",
+    "size": 71116543,
+    "sha256": "f383d22e09854cf05bd8163d1fbc48904859bbf53b4b54de3d464667ffb4e2e8"
+  },
+  "aarch64": {
+    "upstream": {
+      "name": "ffmpeg-n9.1-7-gb19b76de55-linuxarm64-gpl-9.1.tar.xz",
+      "size": 54513760,
+      "sha256": "4d1269102e02fc809d6564c8c914b955e8210c7cda4a0ae6abaa8601a6388c0f"
+    },
+    "url": "https://downloads.wainhq.com/ffmpeg/n9.1-7-gb19b76de55/wain-ffmpeg-n9.1-7-gb19b76de55-aarch64.zip",
+    "size": 63958689,
+    "sha256": "3df6aaac98a400b1c5740ef14d144b9db389ebc5f0d42663417231f8fff93bf1"
+  }
+}

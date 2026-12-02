@@ -90,6 +90,22 @@ pub async fn download_verified(
     Ok(())
 }
 
+/// Free space a server's start-up download must leave, or it waits for first use.
+pub const PREFETCH_MIN_FREE: u64 = 2 << 30;
+
+/// Bytes free to this user on the filesystem holding `path`.
+#[cfg(unix)]
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a struct statvfs fills.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
 /// Lowercase, zero-padded hex: the spelling every pinned hash is written in.
 /// sha2 0.11's digest no longer formats with `{:x}`.
 fn hex(digest: &[u8]) -> String {

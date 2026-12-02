@@ -702,6 +702,13 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
             eprintln!("[orchestration err] {e:#}");
         }
     });
+    // What a Linux server's recordings need, fetched after the rest of
+    // start-up so a first recording never waits. wain-serve only: the Linux
+    // app records in its own CEF.
+    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+    tokio::spawn(async {
+        crate::ffmpeg::prefetch().await;
+    });
     Ok(home)
 }
 
