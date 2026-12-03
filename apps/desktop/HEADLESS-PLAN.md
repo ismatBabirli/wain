@@ -425,6 +425,21 @@ reads them), which opens a tab — launching Chromium if needed — that is not
 made the agent's, then a take on it. `server_browser_close {sessionId, tab}`
 closes a tab from the row.
 
+**The phones** (iPhone `ServerBrowser.swift`, Android `StoreBrowser.kt`) draw
+the same wire from the Local servers sheet: a row per tab, Log in to a site…
+on any server but This Mac with its app open, and the setup state while #169's
+download runs. A tab opens full screen; driving sends `mobile: true` at the
+screen's own ratio (Android's fractional density as it is) and resizes with
+the keyboard and rotation. A tap is a press and a release, a swipe one wheel
+per input call, coalesced. One printable ASCII character goes as a key
+carrying its text, so a code box that jumps on keydown still does; anything
+longer, a paste, is `text`; Return and Backspace are keys. Android's keyboard
+is asked for incognito, and a word it is still composing goes as `compose`.
+Watching asks for quality 50 on mobile data or a hotspot, 75 otherwise. A phone
+sends no `deflate`, so every binary frame it gets is a browser's, acked once
+drawn. No analytics on phones: their store privacy answers name app opens and
+active days alone.
+
 ## Forwarding ports
 
 - **The list.** `list_local_servers` already routes to the session's server

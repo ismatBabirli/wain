@@ -25,6 +25,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import java.util.concurrent.TimeUnit
 
 /** One HTTP client for every socket and file read, so connections and their pools are shared. */
@@ -98,6 +99,8 @@ class Connection(
         private set
     var onEvent: (name: String, frame: JsonObject) -> Unit = { _, _ -> }
     var onState: (ConnState) -> Unit = {}
+    /** A server browser's frame (#168): `0xFE`, then its header and JPEG, on the main thread. */
+    var onFrame: (ByteArray) -> Unit = {}
 
     var connected = false
         private set
@@ -194,6 +197,15 @@ class Connection(
             }
         }
 
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            // The phone sends no `deflate` in its hello, so a binary frame is only ever a browser's.
+            if (bytes.size == 0 || bytes[0] != 0xFE.toByte()) return
+            val data = bytes.toByteArray()
+            scope.launch(Dispatchers.Main.immediate) {
+                if (gen == generation && welcomed) onFrame(data)
+            }
+        }
+
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             webSocket.close(1000, null)
         }
@@ -270,6 +282,11 @@ class Connection(
             return
         }
         frame["event"].str?.let { onEvent(it, frame) }
+    }
+
+    /** Says a browser frame was painted, so the server sends the next. */
+    fun ack(seq: Long) {
+        if (connected) socket?.send("{\"ack\":$seq}")
     }
 
     /** Fails every call waiting on a socket that is gone, so nothing hangs. */

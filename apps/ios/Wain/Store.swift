@@ -118,6 +118,8 @@ final class Store {
     private(set) var stallCards: [UUID: [String: BotStalls]] = [:]
     /// Each server's usage readings, one per agent (`live_state.usage`, `usage_changed`).
     private(set) var usage: [UUID: [UsageReading]] = [:]
+    /// Server sessions' own browsers, watched and driven (#168).
+    let browsers = ServerBrowsers()
     /// Each server's bots: any server can hold them (#887).
     private(set) var bots: [UUID: [Bot]] = [:] { didSet { keepList() } }
     /// Servers whose index was read since this launch: before that, an empty list
@@ -460,6 +462,9 @@ final class Store {
 
     func connection(_ server: UUID) -> Connection? { connections[server] }
 
+    /// Mobile data or a hotspot, where a server browser's frames go at lower quality.
+    var expensiveNetwork: Bool { path.currentPath.isExpensive }
+
     func name(of server: UUID) -> String {
         servers.first { $0.id == server }?.name ?? "Server"
     }
@@ -643,6 +648,7 @@ final class Store {
             if state == .connected { Task { await self.connected(s.id) } }
         }
         c.onEvent = { [weak self] name, data in self?.handle(s.id, name, data) }
+        c.onFrame = { [weak self, weak c] data in self?.browsers.frame(s.id, data, connection: c) }
         connections[s.id] = c
         if s.via == nil { awaitingShares.insert(s.id) }
         restoreList(s.id)
@@ -1463,6 +1469,7 @@ final class Store {
     // MARK: Events
 
     private func handle(_ server: UUID, _ name: String, _ data: Data) {
+        browsers.handle(server, name, data, connection: connections[server])
         let decoder = JSONDecoder()
         switch name {
         case "agent_event":

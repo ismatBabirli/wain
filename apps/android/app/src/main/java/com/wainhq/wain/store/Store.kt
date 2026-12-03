@@ -179,6 +179,8 @@ class Store(private val context: Context) {
 
     /** Bot chats' previews, stall cards and pending agent picks: StoreBots.kt. */
     val botState = BotState()
+    /** Server sessions' own browsers, watched and driven (#168): StoreBrowser.kt. */
+    val browserState = BrowserState()
 
     /** Each server's newest usage reading per agent, from `live_state` and `usage_changed`. */
     val usage = mutableStateMapOf<String, List<UsageReading>>()
@@ -486,6 +488,7 @@ class Store(private val context: Context) {
             if (state == ConnState.Connected) scope.launch { connected(s.id) }
         }
         c.onEvent = { name, frame -> handle(s.id, name, frame) }
+        c.onFrame = { browserFrame(s.id, it) }
         connections[s.id] = c
         restoreList(s.id)
         c.resume()
@@ -1077,6 +1080,7 @@ class Store(private val context: Context) {
     private fun handle(server: String, name: String, frame: JsonObject) {
         val payload = frame["payload"]
         botFrame(server, name, payload)
+        browserEvent(server, name, payload)
         when (name) {
             "agent_event" -> AgentEvent.decode(payload)?.let { apply(SessionKey(server, it.sessionId), it) }
             "live_state" -> {

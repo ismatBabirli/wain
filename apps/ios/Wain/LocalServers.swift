@@ -60,15 +60,31 @@ struct LocalServersView: View {
         }
     }
 
+    /// A server session's own browser gets a section of its own (#168). This
+    /// Mac's sessions browse in the app's browser while it is open, so its
+    /// server shows one only once it holds tabs of its own.
+    private var browserShown: Bool {
+        guard let welcome = store.connection(key.server)?.welcome else { return false }
+        return !welcome.isApp || store.browsers.list(key)?.tabs.isEmpty == false
+    }
+
     @ViewBuilder private var content: some View {
-        if let servers, !servers.isEmpty {
+        if servers?.isEmpty == false || browserShown {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
-                    ForEach(servers, id: \.port) { row($0) }
-                    Text("A public link is one anyone can open, until you stop it.")
-                        .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
-                        .padding(.horizontal, Theme.Space.l)
-                        .padding(.top, Theme.Space.xs)
+                    if let servers, !servers.isEmpty {
+                        if browserShown { SectionLabel(text: "Running on \(store.name(of: key.server))") }
+                        ForEach(servers, id: \.port) { row($0) }
+                    }
+                    if browserShown {
+                        ServerBrowserSection(key: key).padding(.top, servers?.isEmpty == false ? Theme.Space.m : 0)
+                    }
+                    if servers?.isEmpty == false {
+                        Text("A public link is one anyone can open, until you stop it.")
+                            .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                            .padding(.horizontal, Theme.Space.l)
+                            .padding(.top, Theme.Space.xs)
+                    }
                 }
                 .padding(.horizontal, Theme.Space.l)
                 // The side inset again, so the first row clears the header's border.
@@ -239,6 +255,223 @@ struct LocalServersView: View {
 private struct GapLabel: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 6) { configuration.icon; configuration.title }
+    }
+}
+
+/// A section's small heading, with the server mark where it names the browser.
+private struct SectionLabel: View {
+    let text: String
+    var glyph = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if glyph { ServerGlyph().fill(Theme.secondary, style: FillStyle(eoFill: true)).frame(width: 14, height: 14) }
+            Text(text).font(Theme.Font.footnoteStrong).foregroundStyle(Theme.secondary)
+        }
+        .padding(.horizontal, Theme.Space.xs)
+    }
+}
+
+/// The session's own browser on its server (#168): a row per tab, each opening
+/// it live, and the way to log in to a site before any agent asks. While the
+/// server still fetches its browser (#169) that says so instead, and a site
+/// asked for meanwhile opens once it is ready.
+private struct ServerBrowserSection: View {
+    @Environment(Store.self) private var store
+    let key: SessionKey
+
+    @State private var showing: Shown?
+    @State private var logging = false
+    @State private var site = ""
+    @State private var opening = false
+    /// A site asked for while the browser was not there yet.
+    @State private var waiting: String?
+    @State private var error: String?
+    @State private var setup: BrowserSetup?
+    @State private var round = 0
+    @FocusState private var focused: Bool
+
+    struct Shown: Identifiable {
+        let tab: Int
+        var id: Int { tab }
+    }
+
+    private var name: String { store.name(of: key.server) }
+    private var welcome: Welcome? { store.connection(key.server)?.welcome }
+    private var live: Bool { welcome?.liveBrowser != nil }
+    private var connected: Bool { store.serverState[key.server] == .connected }
+    private var list: ServerBrowserList? { store.browsers.list(key) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            SectionLabel(text: "\(name)'s browser", glyph: true)
+            if !live {
+                Text("Update \(name) to watch and drive its browser here.")
+                    .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                    .padding(.horizontal, Theme.Space.xs)
+            } else if let setup {
+                BrowserSetupBlock(name: name, setup: setup, waiting: waiting != nil, retry: retry)
+                    .padding(Theme.Space.l)
+                    .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+            } else {
+                rows
+            }
+            if let error {
+                Text(error).font(Theme.Font.subhead).foregroundStyle(Theme.destructive).textSelection(.enabled)
+                    .padding(.horizontal, Theme.Space.xs)
+            }
+        }
+        .task(id: "\(round)/\(live && connected)") { await pollSetup() }
+        .onChange(of: setup) { was, now in
+            if was != nil, now == nil, let waiting, !opening { open(waiting) }
+        }
+        .fullScreenCover(item: $showing) { ServerBrowserPage(key: key, tab: $0.tab) }
+    }
+
+    private var rows: some View {
+        VStack(spacing: 0) {
+            ForEach(list?.tabs ?? []) { tab in
+                if tab.id != list?.tabs.first?.id { divider }
+                Button { showing = Shown(tab: tab.id) } label: { row(tab) }
+                    .buttonStyle(RowButtonStyle())
+            }
+            // This Mac's sessions browse in its app while it is open.
+            if welcome?.isApp != true {
+                if list?.tabs.isEmpty == false { divider }
+                login
+            }
+        }
+        .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+    }
+
+    private var divider: some View { Theme.hairline.frame(height: 0.5).padding(.leading, 48) }
+
+    private func row(_ tab: ServerBrowserList.Tab) -> some View {
+        let agent = store.browsers.doing(key, tab: tab.id) != nil && list?.driver == nil
+        let host = URL(string: tab.url)?.host() ?? bareURL(tab.url)
+        let who = list?.driver.map { store.browsers.drivingHere(key) ? "you're driving" : "driving on \($0.device)" }
+            ?? (agent ? "agent is driving" : nil)
+        return HStack(spacing: Theme.Space.m) {
+            Image(systemName: "globe").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                .frame(width: 20, height: 20)
+                .background(Theme.tile, in: .rect(cornerRadius: 5, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tab.title.isEmpty ? host : tab.title).font(Theme.Font.body).foregroundStyle(Theme.text).lineLimit(1)
+                Text(who.map { "\(host) · \($0)" } ?? bareURL(tab.url))
+                    .font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Circle().fill(Theme.text).frame(width: 7, height: 7).opacity(agent ? 1 : 0)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder private var login: some View {
+        if logging {
+            HStack(spacing: Theme.Space.s) {
+                TextField("Site", text: $site, prompt: Text("Site, e.g. linear.app").foregroundStyle(Theme.tertiary))
+                    .focused($focused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .onSubmit(submit)
+                    .font(Theme.Font.body).foregroundStyle(Theme.text)
+                    .padding(.horizontal, Theme.Space.m)
+                    .frame(height: 40)
+                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.border))
+                Button("Open", action: submit)
+                    .buttonStyle(PrimaryButtonStyle(height: 40))
+                    .disabled(site.trimmingCharacters(in: .whitespaces).isEmpty || opening || !connected)
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.vertical, 10)
+            .onAppear { focused = true }
+        } else {
+            Button { logging = true } label: {
+                HStack(spacing: Theme.Space.m) {
+                    Image(systemName: "rectangle.portrait.and.arrow.right").font(.system(size: 16))
+                        .foregroundStyle(Theme.secondary).frame(width: 20)
+                    Text("Log in to a site…").font(Theme.Font.body).foregroundStyle(Theme.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, Theme.Space.l)
+                .frame(minHeight: 52)
+            }
+            .buttonStyle(RowButtonStyle())
+        }
+    }
+
+    private func submit() {
+        let s = site.trimmingCharacters(in: .whitespaces)
+        if !s.isEmpty, !opening { open(s) }
+    }
+
+    /// Opens the site on the server with this phone already driving, then shows it.
+    private func open(_ url: String) {
+        guard let c = store.connection(key.server) else { return }
+        opening = true
+        error = nil
+        waiting = url
+        Task {
+            defer { opening = false }
+            do {
+                let tab = try await store.browsers.open(c, key, site: url)
+                waiting = nil
+                // Sized once the page is up; the take is what matters first.
+                let screen = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds.size ?? CGSize(width: 390, height: 844)
+                let scale = Int(UITraitCollection.current.displayScale.rounded())
+                try await store.browsers.take(c, key, tab: tab,
+                    metrics: .init(width: Int(screen.width), height: Int(screen.height) - 220, scale: min(3, max(1, scale))),
+                    device: UIDevice.current.model)
+                logging = false
+                site = ""
+                showing = Shown(tab: tab)
+            } catch {
+                // Refused for want of a browser: the setup state says so, and the site waits for it.
+                if await readSetup() != nil { return round += 1 }
+                waiting = nil
+                self.error = sentence(error)
+            }
+        }
+    }
+
+    private struct SetupAnswer: Decodable { let browser: JSON? }
+
+    private func readSetup() async -> BrowserSetup? {
+        guard let c = store.connection(key.server),
+              let answer: SetupAnswer = try? await c.call("server_browser_setup") else { return nil }
+        setup = BrowserSetup(answer.browser)
+        return setup
+    }
+
+    /// Until the browser is ready; a server older than the command draws no setup state.
+    private func pollSetup() async {
+        guard live, connected, let c = store.connection(key.server) else { return setup = nil }
+        while !Task.isCancelled {
+            do {
+                let answer: SetupAnswer = try await c.call("server_browser_setup")
+                setup = BrowserSetup(answer.browser)
+                if answer.browser?["state"]?.string == "ready" { return }
+                try? await Task.sleep(for: .seconds(1))
+            } catch {
+                setup = nil
+                if error.localizedDescription.contains("unknown command") { return }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private func retry() {
+        guard let c = store.connection(key.server) else { return }
+        Task {
+            let _: JSON? = try? await c.call("server_browser_setup_retry")
+            // Drawn at once: the server starts in a task of its own, so a read straight after can still say it failed.
+            setup = .settingUp(percent: 0)
+            try? await Task.sleep(for: .seconds(1))
+            round += 1
+        }
     }
 }
 
