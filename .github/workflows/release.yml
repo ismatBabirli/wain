@@ -415,10 +415,11 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         # The Tauri CLI the aarch64 leg carried over; see there. On the release
         # Mac the certificate is unset so the bundler signs from the login
-        # keychain instead of making one of its own.
+        # keychain instead of making one of its own. bundle-retry.sh runs it
+        # again when the DMG's scratch image was too busy to eject (#207).
         run: |
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD; fi
-          node src-tauri/target/tauri-cli/node_modules/@tauri-apps/cli/tauri.js bundle --target universal-apple-darwin --features cef --config src-tauri/tauri.cef.conf.json --config src-tauri/tauri.island.conf.json --config src-tauri/tauri.cli.conf.json
+          "$GITHUB_WORKSPACE"/.github/scripts/bundle-retry.sh node src-tauri/target/tauri-cli/node_modules/@tauri-apps/cli/tauri.js bundle --target universal-apple-darwin --features cef --config src-tauri/tauri.cef.conf.json --config src-tauri/tauri.island.conf.json --config src-tauri/tauri.cli.conf.json
 
       # The bundler *warns* and carries on when notarization credentials are
       # missing or rejected — only an absent team id is fatal. So a release
