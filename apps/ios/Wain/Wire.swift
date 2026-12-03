@@ -167,6 +167,8 @@ struct Welcome: Decodable {
     let identity: String?
     /// Wain.app's own server, not a `wain-serve`. Absent before #137, when `dictation` alone said so.
     let app: Bool?
+    /// Its sessions' browsers can be watched and driven (#168); absent from a server to update.
+    let liveBrowser: Int?
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }
@@ -469,6 +471,74 @@ struct TitleEvent: Decodable {
 /// `session_deleted`: another client deleted a session.
 struct DeletedEvent: Decodable {
     let sessionId: String
+}
+
+// MARK: Server browser (#168)
+
+/// A session's own browser on its server: `server_browser_tabs` the event, the
+/// command's answer, and each of `live_state.browsers`. HEADLESS-PLAN.md's "The live view".
+struct ServerBrowserList: Decodable, Hashable {
+    struct Tab: Decodable, Hashable, Identifiable {
+        let id: Int
+        let url: String
+        let title: String
+        let loading: Bool?
+        /// The tab a popup came from.
+        let opener: Int?
+        /// A page's `alert`, `confirm`, `prompt` or leave-page, held for the reader driving it.
+        let dialog: PageDialog?
+    }
+    struct PageDialog: Decodable, Hashable {
+        /// `alert`, `confirm`, `prompt` or `beforeunload`.
+        let type: String
+        let message: String
+        let defaultPrompt: String?
+    }
+    struct Driver: Decodable, Hashable {
+        let id: Int
+        let device: String
+        let connected: Bool?
+    }
+    let sessionId: String
+    let tabs: [Tab]
+    /// Where the agent's next verb lands.
+    let agentTab: Int?
+    let driver: Driver?
+}
+
+/// `server_browser_driven`: the agent acting in its browser, `verb: nil` ending the run.
+struct ServerBrowserDriven: Decodable {
+    let sessionId: String
+    let tab: Int?
+    let verb: String?
+}
+
+/// A frame's header. `deviceWidth`×`deviceHeight` is the viewport in CSS pixels,
+/// what a point maps through, never the JPEG's own size.
+struct BrowserFrameHeader: Decodable, Equatable {
+    struct Metadata: Decodable, Equatable {
+        let deviceWidth: Double
+        let deviceHeight: Double
+        let pageScaleFactor: Double?
+        let offsetTop: Double?
+    }
+    let sessionId: String
+    let tab: Int
+    let seq: Int
+    let metadata: Metadata
+}
+
+/// A watched tab's frame: `0xFE`, the header's length as a big-endian `u32`, the
+/// header JSON, then the JPEG. `0xFE` never starts the deflated JSON a socket may also send.
+func parseBrowserFrame(_ data: Data) -> (header: BrowserFrameHeader, jpeg: Data)? {
+    let bytes = [UInt8](data.prefix(5))
+    guard bytes.count == 5, bytes[0] == 0xFE else { return nil }
+    let length = bytes[1...4].reduce(0) { $0 << 8 | Int($1) }
+    let start = data.startIndex + 5
+    guard data.count >= 5 + length,
+          let header = try? JSONDecoder().decode(BrowserFrameHeader.self, from: data[start..<start + length])
+    else { return nil }
+    return (header, data[(start + length)...])
 }
 
 struct SendOutcome: Decodable {

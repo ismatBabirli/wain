@@ -68,6 +68,8 @@ final class Connection {
     /// Every event frame, whole, with its name. Decoded by the store, which knows the type.
     var onEvent: (String, Data) -> Void = { _, _ in }
     var onState: (State) -> Void = { _ in }
+    /// A watched browser tab's frame (`server_browser_watch`), whole; its watcher acks it.
+    var onFrame: (Data) -> Void = { _ in }
 
     private var task: URLSessionWebSocketTask?
     private var connected = false
@@ -224,6 +226,7 @@ final class Connection {
     }
 
     private func route(_ data: Data) {
+        if data.first == 0xFE { return onFrame(data) }
         guard let head = try? JSONDecoder().decode(Head.self, from: data) else { return }
         if let id = head.id {
             waiting.removeValue(forKey: id)?.resume(returning: data)
@@ -265,6 +268,12 @@ final class Connection {
             }
         }
         return data
+    }
+
+    /// Frame `seq` is painted, so the server may send that tab's next one.
+    func ack(_ seq: Int) {
+        guard connected else { return }
+        task?.send(.string("{\"ack\":\(seq)}")) { _ in }
     }
 }
 

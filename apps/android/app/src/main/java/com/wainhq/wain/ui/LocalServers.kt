@@ -126,18 +126,25 @@ fun LocalServersSheet(key: SessionKey, dismiss: () -> Unit) {
         read()
     }
 
+    // A server's own browser (#168), bar This Mac's while its app is open, where sessions browse in the app.
+    val welcome = store.connection(key.server)?.welcome
+    val browserShown = welcome != null && (!welcome.isApp || store.browserState.lists[key]?.tabs.orEmpty().isNotEmpty())
+    val name = store.name(key.server)
+
     ModalBottomSheet(dismiss, containerColor = Wain.card) {
         Column(Modifier.fillMaxWidth().heightIn(min = 320.dp).padding(bottom = 24.dp)) {
             Text("Local servers", Modifier.padding(horizontal = 20.dp).padding(bottom = 12.dp), style = Wain.Font.headline)
             val list = servers
             when {
-                !list.isNullOrEmpty() -> Column(
+                !list.isNullOrEmpty() || browserShown -> Column(
                     Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    for (s in list) ServerRow(s, sharing, settingUp, failures[s.port], { share(s.port) }, { stop(s.port) })
-                    Text("A public link is one anyone can open, until you stop it.", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                        style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                    if (browserShown && !list.isNullOrEmpty()) SectionLabel("Running on $name")
+                    for (s in list.orEmpty()) ServerRow(s, sharing, settingUp, failures[s.port], { share(s.port) }, { stop(s.port) })
+                    if (browserShown) ServerBrowserSection(key, Modifier.padding(top = if (list.isNullOrEmpty()) 0.dp else 8.dp))
+                    if (!list.isNullOrEmpty()) Text("A public link is one anyone can open, until you stop it.",
+                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary))
                 }
                 list != null -> Empty(Icons.Outlined.Language, "No servers running",
                     "Dev servers this task starts, or ones started in its checkout, show here.")
