@@ -222,10 +222,10 @@ async fn context(session: &str) -> Result<RequestContext, String> {
 }
 
 /// Log in on a card in this app's browser (#215): the session's cookies as
-/// they stand, so its Done keeps only what the login changed.
+/// they stand, so its Done keeps only what the login changed. Read at once,
+/// never behind the seed, or a login finished meanwhile would be in it.
 #[tauri::command]
 pub async fn browser_login_begin(session_id: String) -> Result<(), String> {
-    seeded().await;
     let before = all(context(&session_id).await?).await?;
     BEFORE.lock().unwrap().insert(session_id, before);
     Ok(())
@@ -243,6 +243,8 @@ pub async fn browser_login_done(session_id: String) -> Result<(), String> {
     if changes.is_empty() {
         return Ok(());
     }
+    // After the seed, which skips a jar already on disk.
+    seeded().await;
     let (_, at) = jar::keep_in(&jar::app_jar_path(), &changes).map_err(|e| format!("could not keep the login: {e}"))?;
     spread(Some(session_id), changes, at)
 }
