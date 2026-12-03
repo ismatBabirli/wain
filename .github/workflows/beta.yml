@@ -26,6 +26,14 @@ on:
       - "apps/web/**"
       - "apps/docs/**"
       - "apps/android/**"
+      # The iPhone app, bar apps/ios/Wain: Wain Island, shipped inside the
+      # Mac app, compiles Swift from there by path (apps/island/project.yml).
+      - "apps/ios/*"
+      - "apps/ios/fastlane/**"
+      - "apps/ios/scripts/**"
+      - "apps/ios/WainNotify/**"
+      - "apps/ios/WainTests/**"
+      - "apps/ios/WainUITests/**"
       - "apps/upload-worker/**"
       - "charts/**"
       # browser-pack.yml builds and publishes it; no binary reads the recipe.
