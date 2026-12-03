@@ -21,6 +21,7 @@ import {
   onFrame,
   openServerTab,
   pageChord,
+  refusalHide,
   resize,
   selection,
   sendInput,
@@ -37,6 +38,7 @@ import {
   type FrameHeader,
   type Input,
   type Metrics,
+  type RefusalHide,
   type ServerTab,
   type SetupFailure,
   type SetupView,
@@ -103,15 +105,13 @@ export default function ServerPage({
   const [kept, setKept] = useState(false);
   const [hint, setHint] = useState(() => readLocalStorage<boolean>(HINT_KEY, true));
   const [error, setError] = useState<string | null>(null);
-  // Google refused the server's browser (#209). Hidden for now by ×, and
-  // shown again the next time it refuses: the server forgets it at a take.
+  // Google refused the server's browser (#209). Moved during render, so a Done
+  // still on the refusal draws the line on its first frame.
   const refused = !!tab.googleRefused;
-  const [refusalHidden, setRefusalHidden] = useState(false);
-  useEffect(() => {
-    if (!refused) setRefusalHidden(false);
-  }, [refused]);
+  const [hide, setHide] = useState<RefusalHide>({ hidden: false, refused, driving });
+  if (hide.refused !== refused || hide.driving !== driving) setHide(refusalHide(hide, refused, driving));
   const mac = useServers().find((s) => s.app && s.id !== serverId);
-  const refusal = refused && !refusalHidden ? googleRefusedLine(name, mac ? serverName(mac.id) : null, IS_MAC) : null;
+  const refusal = refused && !hide.hidden ? googleRefusedLine(name, mac ? serverName(mac.id) : null, IS_MAC) : null;
 
   // The stage's room in CSS pixels, read before paint so the first frame
   // lands at its size.
@@ -246,7 +246,7 @@ export default function ServerPage({
             size="icon-xs"
             className={TOOL_BTN}
             aria-label="Dismiss"
-            onClick={() => setRefusalHidden(true)}
+            onClick={() => setHide({ ...hide, hidden: true })}
           >
             <X className="size-3.5 text-muted-foreground" />
           </Button>

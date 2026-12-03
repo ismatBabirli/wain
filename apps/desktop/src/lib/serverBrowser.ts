@@ -43,6 +43,16 @@ export function googleRefusedLine(server: string, mac: string | null, onMac: boo
   return `Google won't sign you in on ${server}. Use a task on ${where} instead.`;
 }
 
+/// The × on the Google-refused line, with the tab and drive it was last read against.
+export type RefusalHide = { hidden: boolean; refused: boolean; driving: boolean };
+
+/// × hides the line for now, never for good (#217): only until Google stops
+/// refusing or a drive starts or ends, so a Done still on the refusal shows it
+/// again, as the phones do.
+export function refusalHide(was: RefusalHide, refused: boolean, driving: boolean): RefusalHide {
+  return { hidden: was.hidden && refused && driving === was.driving, refused, driving };
+}
+
 export type Driver = { id: number; device: string; connected: boolean };
 
 export type ServerBrowser = {

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { RefusalHide } from "@/lib/serverBrowser";
+
 type Handler = (e: { server: string; payload: unknown }) => void;
 const handlers = new Map<string, Handler>();
 const invoke = vi.fn(async (cmd: string, _args?: unknown): Promise<unknown> => (cmd === "server_browser_take" ? { driver: 9 } : null));
@@ -289,5 +291,26 @@ describe("googleRefusedLine", () => {
     expect(sb.googleRefusedLine("worker-ai", null, false)).toBe(
       "Google won't sign you in on worker-ai. Use a task on a Mac instead.",
     );
+  });
+});
+
+describe("refusalHide", () => {
+  /// The pane's × as it moves through a drive: each step the tab and drive the pane reads.
+  const walk = (steps: ([boolean, boolean] | "×")[]) =>
+    steps.reduce<RefusalHide>(
+      (hide, step) => (step === "×" ? { ...hide, hidden: true } : sb.refusalHide(hide, ...step)),
+      { hidden: false, refused: false, driving: false },
+    );
+
+  it("shows the line again at Done where Google still refuses", () => {
+    const dismissed = walk([[false, true], [true, true], "×"]);
+    expect(dismissed.hidden).toBe(true);
+    expect(sb.refusalHide(dismissed, true, true).hidden).toBe(true);
+    expect(sb.refusalHide(dismissed, true, false).hidden).toBe(false);
+  });
+
+  it("forgets × at a take, and once Google stops refusing", () => {
+    expect(walk([[true, false], "×", [true, true]]).hidden).toBe(false);
+    expect(walk([[false, true], [true, true], "×", [false, true], [true, true]]).hidden).toBe(false);
   });
 });
