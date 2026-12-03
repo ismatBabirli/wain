@@ -27,6 +27,9 @@
 pub mod automation;
 #[path = "download.rs"]
 mod download;
+#[cfg(target_os = "linux")]
+#[path = "human.rs"]
+mod human;
 #[path = "live.rs"]
 pub mod live;
 #[path = "logins.rs"]
@@ -35,6 +38,57 @@ mod logins;
 mod pack;
 
 pub use download::prefetch;
+
+/// Off Linux the reader drives the agent's own Chromium, as before #209: no
+/// server there draws a display of its own.
+#[cfg(not(target_os = "linux"))]
+mod human {
+    pub(super) enum Act {
+        Move { x: f64, y: f64 },
+        Button { down: bool, button: String, x: f64, y: f64, modifiers: u32 },
+        Wheel { x: f64, y: f64, dx: f64, dy: f64 },
+        Key { down: bool, key: String, physical: String, text: Option<String>, modifiers: u32 },
+        Text(String),
+    }
+
+    pub(super) struct Left {
+        pub cookies: Vec<serde_json::Value>,
+    }
+
+    pub(super) fn holds(_: &str) -> bool {
+        false
+    }
+
+    pub(super) fn shows(_: i32) -> bool {
+        false
+    }
+
+    pub(super) async fn open(_: &str, _: i32, _: &str, _: (u32, u32), _: u32, _: bool) -> Result<(), String> {
+        Err("this server has no browser of its own for the reader".into())
+    }
+
+    pub(super) fn resize(_: &str, _: (u32, u32)) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub(super) fn input(_: &str, _: Vec<Act>) -> Result<(), String> {
+        Err("that browser is gone".into())
+    }
+
+    pub(super) async fn nav(_: &str, _: &str, _: Option<String>) -> Result<(), String> {
+        Err("that browser is gone".into())
+    }
+
+    pub(super) async fn close(_: &str) -> Option<Result<Left, String>> {
+        None
+    }
+
+    pub(super) fn discard(_: &str) {}
+
+    pub(super) fn sessions() -> Vec<String> {
+        Vec::new()
+    }
+}
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -74,6 +128,9 @@ struct Tab {
     /// A page's `alert`, `confirm` or `prompt`, held for the reader driving it:
     /// `{type, message, defaultPrompt}`. Never held while the agent drives.
     dialog: Option<Value>,
+    /// The reader's drive here is on, or ended on, Google's refusal page
+    /// (#209): the pane says so until the next take.
+    refused: bool,
 }
 
 /// One session's Chromium.
@@ -90,6 +147,9 @@ struct Chrome {
     /// Tabs asked for and not yet attached, oldest first: an attach with no
     /// opener is the oldest of them.
     creating: VecDeque<i32>,
+    /// Asked to close: the pages it destroys on the way out are kept as
+    /// discarded tabs, not taken for pages that closed themselves.
+    closing: bool,
 }
 
 static TABS: Mutex<Vec<Tab>> = Mutex::new(Vec::new());
@@ -209,6 +269,59 @@ fn set_active(session: &str, id: Option<i32>) {
 /// The page target a tab shows, while it has one.
 fn target_of(tab: i32) -> Option<String> {
     TABS.lock().unwrap().iter().find(|t| t.id == tab).and_then(|t| t.target.clone())
+}
+
+/// The url the reader asked their own browser for, as the tab's.
+fn moved_to(tab: i32, url: &str) {
+    let session = {
+        let mut tabs = TABS.lock().unwrap();
+        let Some(t) = tabs.iter_mut().find(|t| t.id == tab) else { return };
+        t.url = url.to_string();
+        t.session.clone()
+    };
+    tabs_changed(&session);
+}
+
+/// The title the reader's own browser shows a tab under, from its window.
+fn retitle_tab(tab: i32, title: &str) {
+    // Only a title reads off the reader's own browser, which has no DevTools.
+    // Judged each time, never only on a change: the agent's browser may have
+    // read the same title before the take forgot the last refusal.
+    let refused = google_refused_title(title);
+    let session = {
+        let mut tabs = TABS.lock().unwrap();
+        let Some(t) = tabs.iter_mut().find(|t| t.id == tab && (t.title != title || t.refused != refused)) else { return };
+        t.title = title.to_string();
+        t.refused = refused;
+        t.session.clone()
+    };
+    tabs_changed(&session);
+}
+
+/// Google's refusal page by its title, "Couldn't sign you in", with either
+/// apostrophe. In English, the language this server's Chrome asks for; a page
+/// in another loses the line, never the sign-in.
+fn google_refused_title(title: &str) -> bool {
+    title.trim().replace('\u{2019}', "'").eq_ignore_ascii_case("couldn't sign you in")
+}
+
+/// Google's refusal page by its url, where the agent's Chromium drew it: a
+/// drive before the reader's own browser is on disk.
+fn google_refused_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|u| u.host_str() == Some("accounts.google.com") && u.path().contains("/signin/rejected"))
+}
+
+/// A take starts a drive afresh: a refusal from the last one is not this one's.
+fn forget_refusal(tab: i32) {
+    if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == tab) {
+        t.refused = false;
+    }
+}
+
+/// Whether the session's drive ended on Google's refusal page.
+pub(super) fn refused(session: &str) -> bool {
+    TABS.lock().unwrap().iter().any(|t| t.session == session && t.refused)
 }
 
 fn session_of(tab: i32) -> Option<String> {
@@ -402,9 +515,10 @@ pub(crate) fn tabs_payload(session: &str) -> Value {
                 "url": t.url,
                 "title": t.title,
                 "loading": t.loading,
-                "discarded": t.target.is_none() && !t.loading,
+                "discarded": t.target.is_none() && !t.loading && !human::shows(t.id),
                 "opener": t.opener,
                 "dialog": t.dialog,
+                "googleRefused": t.refused,
             })
         })
         .collect();
@@ -519,6 +633,7 @@ async fn create_tab(session: &str, url: &str, id: Option<i32>) -> Result<i32, St
                 loading: true,
                 opener: None,
                 dialog: None,
+                refused: false,
             }),
         }
     }
@@ -582,6 +697,10 @@ async fn chrome_for(session: &str) -> Result<(), String> {
     let _held = LAUNCH.lock().await;
     if alive(session) {
         return Ok(());
+    }
+    // One profile, one Chromium: the reader's own holds it until they are done.
+    if human::holds(session) {
+        return Err(live::STILL_DRIVING.into());
     }
     let browser = download::browser().await?;
     start_sweep();
@@ -762,7 +881,7 @@ async fn launch(session: &str, browser: &download::Browser, sandboxed: bool) -> 
     }
     CHROMES.lock().unwrap().insert(
         session.to_string(),
-        Chrome { generation, out, _kill: kill, seen: Instant::now(), creating: VecDeque::new() },
+        Chrome { generation, out, _kill: kill, seen: Instant::now(), creating: VecDeque::new(), closing: false },
     );
 
     let ready = async {
@@ -859,7 +978,7 @@ fn dispatch(session: &str, message: &Value) {
             if let Some((_, tx)) = CALLS.lock().unwrap().remove(&id) {
                 let _ = tx.send(reply);
             } else if let Some(info) = reply.ok().and_then(|r| r.get("targetInfo").cloned()) {
-                retitle(&info);
+                retitle(&info, live::driven(session));
                 tabs_changed(session);
             }
         } else if let Some(tab) = message["sessionId"].as_str().and_then(tab_by_cdp) {
@@ -872,7 +991,7 @@ fn dispatch(session: &str, message: &Value) {
     match message["method"].as_str().unwrap_or_default() {
         "Target.attachedToTarget" => attached(session, params),
         "Target.targetInfoChanged" => {
-            retitle(&params["targetInfo"]);
+            retitle(&params["targetInfo"], live::driven(session));
             tabs_changed(session);
         }
         "Page.screencastFrame" => {
@@ -882,6 +1001,9 @@ fn dispatch(session: &str, message: &Value) {
         }
         // The page closed itself: `window.close()`, a popup done with OAuth.
         "Target.targetDestroyed" => {
+            if CHROMES.lock().unwrap().get(session).is_none_or(|c| c.closing) {
+                return;
+            }
             let target = params["targetId"].as_str();
             let id = TABS.lock().unwrap().iter().find(|t| t.target.as_deref() == target && t.cdp.is_some()).map(|t| t.id);
             if let Some(id) = id {
@@ -975,11 +1097,14 @@ fn dispatch(session: &str, message: &Value) {
 }
 
 /// A target's url and title onto the tab showing it.
-fn retitle(info: &Value) {
+fn retitle(info: &Value, driven: bool) {
     let Some(target) = info["targetId"].as_str() else { return };
     if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.target.as_deref() == Some(target)) {
         t.url = info["url"].as_str().unwrap_or_default().to_string();
         t.title = info["title"].as_str().unwrap_or_default().to_string();
+        if driven {
+            t.refused = google_refused_url(&t.url);
+        }
     }
 }
 
@@ -1026,6 +1151,7 @@ fn attached(session: &str, params: &Value) {
                 loading: true,
                 opener,
                 dialog: None,
+                refused: false,
             });
             id
         });
@@ -1096,7 +1222,12 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// `Browser.close`, waited out, so Chromium flushes its own cookie writes —
 /// a kill can lose them.
 async fn close_chrome(session: &str) {
-    let Some(generation) = CHROMES.lock().unwrap().get(session).map(|c| c.generation) else { return };
+    let Some(generation) = CHROMES.lock().unwrap().get_mut(session).map(|c| {
+        c.closing = true;
+        c.generation
+    }) else {
+        return;
+    };
     if let Err(e) = logins::keep_own(session).await {
         eprintln!("[headless] could not keep {session}'s cookies: {e}");
     }
@@ -1118,7 +1249,14 @@ async fn close_chrome(session: &str) {
 /// it began with live only in this process.
 pub async fn close_all() {
     CLOSING.store(true, Ordering::Relaxed);
-    let closing = running().into_iter().map(|session| async move {
+    let mut sessions = running();
+    // A reader signing in has no agent's Chromium running, only their own.
+    for session in human::sessions() {
+        if !sessions.contains(&session) {
+            sessions.push(session);
+        }
+    }
+    let closing = sessions.into_iter().map(|session| async move {
         if live::driven(&session) {
             live::save_login(&session).await;
         }
@@ -1130,6 +1268,7 @@ pub async fn close_all() {
 /// Closes a session's Chromium and forgets its tabs, for settle and delete.
 pub fn close_session(session: &str) {
     automation::drop_recording(session);
+    human::discard(session);
     CHROMES.lock().unwrap().remove(session);
     let ids: Vec<i32> = TABS.lock().unwrap().iter().filter(|t| t.session == session).map(|t| t.id).collect();
     TABS.lock().unwrap().retain(|t| t.session != session);
@@ -1139,4 +1278,23 @@ pub fn close_session(session: &str) {
     live::forget_session(session, &ids);
     set_active(session, None);
     tabs_changed(session);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Google's refusal page, by the title the reader's own browser shows and
+    /// the url the agent's Chromium reads, as seen in #209's repro.
+    #[test]
+    fn google_s_refusal_page_is_known_by_title_and_url() {
+        assert!(google_refused_title("Couldn\u{2019}t sign you in"));
+        assert!(google_refused_title("Couldn't sign you in"));
+        assert!(!google_refused_title("Sign in - Google Accounts"));
+        assert!(google_refused_url(
+            "https://accounts.google.com/v3/signin/rejected?continue=https%3A%2F%2Faccounts.google.com%2F&dsh=S1&epd=Ae"
+        ));
+        assert!(!google_refused_url("https://accounts.google.com/v3/signin/identifier?continue=x"));
+        assert!(!google_refused_url("https://evil.example/accounts.google.com/v3/signin/rejected"));
+    }
 }
