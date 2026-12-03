@@ -125,9 +125,11 @@ pub async fn forget(session_id: &str) {
 /// `wain browser ask`: posts the card in the calling chat and answers at once.
 /// The chat's open card is closed as replaced, so a retry never leaves two.
 pub async fn request(ask: AskLogin, app: &Sink) -> Result<Response> {
-    // The Mac's sessions browse in the app's own browser, on the reader's
-    // screen: there is no server browser to hand over.
-    if cfg!(all(feature = "desktop", target_os = "macos")) {
+    // The Mac's sessions, and those of an app on Linux or Windows hosting the
+    // browser, browse in the app's own browser on the reader's screen: there
+    // is no server browser to hand over.
+    #[cfg(feature = "desktop")]
+    if cfg!(target_os = "macos") || crate::serve::host_browser() {
         bail!("this session's browser is Wain's own, on the user's screen, not a server's. Ask them in chat to log in there, then end your turn.");
     }
     let what = ask.what.trim().to_string();
@@ -140,7 +142,7 @@ pub async fn request(ask: AskLogin, app: &Sink) -> Result<Response> {
         .with_context(|| format!("no session {}", ask.session_id))?;
     let url = match ask.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
         Some(url) => crate::headless::live::site_url(&url).map_err(anyhow::Error::msg)?,
-        None => agent_page(&chat.session_id).context(
+        None => agent_page(&crate::bots::browser_owner(&chat.session_id).await).context(
             "this session's browser has no page open. Open the login page first with `wain browser open <url>`, or pass --url.",
         )?,
     };
@@ -219,13 +221,21 @@ fn declined_prompt(site: &str) -> String {
     )
 }
 
-/// The reader clicked Done on this session's server browser. Answers the
-/// session's open card, if any, as done: the agent is told, and the card
-/// closes. Done with no card open, an unasked take-over, says nothing.
+/// The reader clicked Done on this session's server browser. Answers the open
+/// card of every session browsing in it, as done: the agent is told, and the
+/// card closes. Done with no card open, an unasked take-over, says nothing.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub async fn handed_back(session_id: &str, app: &Sink) {
-    if let Err(e) = close_own(session_id, None, LoginOutcome::Done, app).await {
-        eprintln!("[browser ask] Done on {session_id}: {e:#}");
+    // After an agent switch a bot chat asks from its newest session, while
+    // its pages, and so the Done, are on its oldest (`bots::browser_owner`).
+    let asking: Vec<String> = OPEN.lock().unwrap().iter().filter(|e| own_card(e, &e.session_id)).map(|e| e.session_id.clone()).collect();
+    for asker in asking {
+        if asker != session_id && crate::bots::browser_owner(&asker).await != session_id {
+            continue;
+        }
+        if let Err(e) = close_own(&asker, None, LoginOutcome::Done, app).await {
+            eprintln!("[browser ask] Done on {session_id}: {e:#}");
+        }
     }
 }
 
