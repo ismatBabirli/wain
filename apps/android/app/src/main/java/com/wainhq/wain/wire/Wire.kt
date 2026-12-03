@@ -47,6 +47,8 @@ data class Welcome(
     val app: Boolean? = null,
     /** Its sessions' browsers can be watched and driven (#168); absent from a server to update. */
     val liveBrowser: Int? = null,
+    /** Its bots take a group (`set_bot_group`, #183); absent from a server too old to store one. */
+    val botGroups: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)
@@ -109,6 +111,8 @@ data class Bot(
     val greeting: List<String>? = null,
     /** Its place in the bot list, set by dragging on the desktop. None on a new bot or an older server. */
     val order: Long? = null,
+    /** The group it is filed under (#183): trimmed, absent where ungrouped or on an older server. */
+    val group: String? = null,
 )
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */

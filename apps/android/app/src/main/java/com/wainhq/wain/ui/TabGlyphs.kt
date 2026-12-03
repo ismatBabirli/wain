@@ -96,6 +96,9 @@ fun DrawScope.micGlyph(c: Color) {
 
 fun DrawScope.checkGlyph(c: Color, w: Float = 2.6f) = line("M5 12.5l4.5 4.5L19 7.5", c, w)
 
+/** Any Paper icon's stroked path, `d` on the 24-unit grid. */
+fun DrawScope.strokeGlyph(d: String, c: Color, w: Float = 1.8f) = line(d, c, w)
+
 fun DrawScope.crossGlyph(c: Color) = line("M6 6l12 12M18 6 6 18", c, 2.4f)
 
 fun DrawScope.qrGlyph(c: Color) = line("M4 4h5v5H4zM15 4h5v5h-5zM4 15h5v5H4zM15 15h2v2h-2zM19 19h1v1h-1zM15 20h1M20 15v1", c)

@@ -6,6 +6,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -61,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -117,8 +119,21 @@ import kotlinx.coroutines.launch
  * last spoke, and one line of its newest reply — typing dots while it works. The face carries the
  * state: yellow while it waits on the reader, the unread count once a reply lands.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun BotListRow(server: String, bot: Bot, chat: SessionKey?, onClick: () -> Unit) {
+fun BotListRow(
+    server: String,
+    bot: Bot,
+    chat: SessionKey?,
+    /** The name drawn: inside a group, without the group's own. */
+    label: String = bot.name,
+    /** Held while its menu is open, as the Move a bot board fills it. */
+    pressed: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    actions: List<androidx.compose.ui.semantics.CustomAccessibilityAction> = emptyList(),
+    onClick: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
     val store = LocalStore.current
     val item = chat?.let { store.items[it] }
     // A task's card is drawn in this chat, so the bot waits on the reader too.
@@ -128,7 +143,14 @@ fun BotListRow(server: String, bot: Bot, chat: SessionKey?, onClick: () -> Unit)
     // Faded while its machine is out of reach: the row is the last thing it said.
     val away = server in store.lost
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(Wain.Radius.md)).clickable(onClick = onClick)
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(Wain.Radius.md))
+            .background(if (pressed) Wain.raised else Color.Transparent)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClickLabel = onLongClick?.let { "Bot actions" },
+                onLongClick = onLongClick?.let { open -> { haptics.performHapticFeedback(HapticFeedbackType.LongPress); open() } },
+            )
+            .semantics { if (actions.isNotEmpty()) customActions = actions }
             .alpha(if (away) 0.5f else 1f).padding(start = 8.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -140,7 +162,7 @@ fun BotListRow(server: String, bot: Bot, chat: SessionKey?, onClick: () -> Unit)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    bot.name, Modifier.weight(1f),
+                    label, Modifier.weight(1f),
                     style = Wain.Font.body.copy(fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal),
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )

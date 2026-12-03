@@ -54,6 +54,7 @@ import com.wainhq.wain.model.BotItem
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.Shot
 import com.wainhq.wain.model.botItems
+import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.model.botRows
 import com.wainhq.wain.model.botShots
 import com.wainhq.wain.model.currentTool
@@ -119,6 +120,8 @@ fun BotChatScreen(
     var openedUnread by remember { mutableStateOf(false) }
     var upTo by remember { mutableStateOf<String?>(null) }
     var newFrom by remember { mutableStateOf<com.wainhq.wain.model.Unread?>(null) }
+    // Opened from a push or anywhere else outside the list, so back finds its group open.
+    LaunchedEffect(bot.id) { groupKey(bot.group)?.let { store.collapseGroup(it, false) } }
     LaunchedEffect(key) {
         val unread = store.items[key]?.status == "completed"
         store.open(key)
@@ -175,6 +178,8 @@ fun BotChatScreen(
                         Text("$machine · ${if (taskCount == 0) "No tasks" else plural(taskCount, "task")}",
                             style = Wain.Font.footnote.copy(fontSize = 12.sp, lineHeight = 16.sp, color = Wain.secondary), maxLines = 1)
                     }
+                    // The list's long press, here too (#196's A1): a bot moves to a group from its chat.
+                    BotGroupButton(key.server, bot)
                     // Yellow while one of its tasks waits on the reader, as the stall card below says.
                     val waiting = taskAsks.isNotEmpty() ||
                         (store.judgedStalls(key.server, bot.id, tasks, System.currentTimeMillis()) ?: store.stalls(tasks)).isNotEmpty()

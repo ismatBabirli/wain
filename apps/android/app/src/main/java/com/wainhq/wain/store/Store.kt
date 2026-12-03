@@ -159,7 +159,7 @@ class Store(private val context: Context) {
     val serving = mutableStateMapOf<SessionKey, List<Int>>()
     /** Each server's bots: their chats are theirs, never task rows. */
     var bots by mutableStateOf(mapOf<String, List<Bot>>())
-        private set
+        internal set
     /** Servers whose index and bots were read this launch: before that, an empty list is one not read yet. */
     var listed by mutableStateOf(setOf<String>())
         private set
@@ -195,6 +195,16 @@ class Store(private val context: Context) {
      */
     var machine by mutableStateOf(prefs.getString("machine", null))
         private set
+
+    /** The Bots tab's collapsed groups by `groupKey`: kept on this phone alone, so every other device keeps its own. */
+    var collapsedGroups by mutableStateOf(prefs.getStringSet("collapsedBotGroups", null).orEmpty().toSet())
+        private set
+
+    fun collapseGroup(key: String, collapsed: Boolean) {
+        if (collapsed == key in collapsedGroups) return
+        collapsedGroups = if (collapsed) collapsedGroups + key else collapsedGroups - key
+        prefs.edit().putStringSet("collapsedBotGroups", collapsedGroups).apply()
+    }
 
     fun showMachine(id: String?) {
         machine = id
