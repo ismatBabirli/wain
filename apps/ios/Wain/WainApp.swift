@@ -34,6 +34,8 @@ struct WainApp: App {
                 .tint(Theme.text)
                 // Before the composers decide whether to offer the mic.
                 .task { await AppleSpeech.shared.refresh() }
+                // The Linear workspace a chat's bare `PLO-637` links into, read as its server comes up (#191).
+                .task(id: store.trackerServer) { await store.readIssueLinkWorkspace() }
                 // Off, a server's kept issues and PRs go, so none draws and it is read afresh once back on.
                 .onChange(of: store.servers.filter { !$0.on }.map(\.id), initial: true) { _, off in
                     IssuesModel.shared.forget(Set(off))
