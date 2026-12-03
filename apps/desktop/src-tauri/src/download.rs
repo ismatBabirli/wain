@@ -8,7 +8,8 @@
 
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
@@ -28,6 +29,67 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// A download that never got its bytes: no answer, a refusal, or a cut
+/// stream. Carries the host, since that is what a reader can go and check.
+#[derive(Debug)]
+pub struct Unreached {
+    pub host: String,
+    said: String,
+}
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+/// How far a server is with a tool it fetches for itself (#169), as its
+/// clients read it.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Setup {
+    /// Nothing on disk and nothing fetching: the first use starts it.
+    Absent,
+    /// Never 100 until it is [`Setup::Ready`]: unpacking follows the last byte.
+    SettingUp { percent: u64 },
+    Ready,
+    Failed(Failure),
+}
+
+/// Why a fetch failed, in the terms a reader can act on.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Failure {
+    Disk,
+    Network { host: String },
+    /// No build for this machine's OS or architecture.
+    Unsupported,
+    Other { detail: String },
+}
+
+impl Setup {
+    /// `received` of `total` bytes, as a percentage held under 100.
+    pub fn setting_up(received: u64, total: u64) -> Setup {
+        Setup::SettingUp { percent: (received * 100).checked_div(total).unwrap_or(0).min(99) }
+    }
+}
+
+/// The reader's reason for `e`: a full disk wherever in the chain it was
+/// met, the host for a download that never arrived, otherwise the sentence.
+pub fn failure(e: &anyhow::Error) -> Failure {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    let full = e.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(io.kind(), StorageFull | QuotaExceeded))
+    });
+    if full {
+        return Failure::Disk;
+    }
+    match e.downcast_ref::<Unreached>() {
+        Some(unreached) => Failure::Network { host: unreached.host.clone() },
+        None => Failure::Other { detail: format!("{e:#}") },
+    }
+}
+
 /// Streams `url` into `part`, refusing the result unless it is exactly `size`
 /// bytes hashing to `sha256`.
 ///
@@ -44,11 +106,15 @@ pub async fn download_verified(
     mut cancelled: impl FnMut() -> bool,
     mut on_progress: impl FnMut(u64),
 ) -> Result<()> {
-    let mut response = crate::http().get(url).send()
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    let unreached = |said: &str| Unreached { host: host.clone(), said: said.into() };
+    let mut response = crate::http()
+        .get(url)
+        .send()
         .await
-        .context("could not reach the download server")?;
+        .with_context(|| unreached("could not reach the download server"))?;
     if !response.status().is_success() {
-        bail!("download failed with status {}", response.status());
+        return Err(anyhow!(unreached(&format!("download failed with status {}", response.status()))));
     }
 
     let file = fs::File::create(part)
@@ -59,7 +125,7 @@ pub async fn download_verified(
     let mut received = 0u64;
     let mut last_emit = 0u64;
 
-    while let Some(chunk) = response.chunk().await.context("the download was interrupted")? {
+    while let Some(chunk) = response.chunk().await.with_context(|| unreached("the download was interrupted"))? {
         if cancelled() {
             return Err(Cancelled.into());
         }
@@ -137,6 +203,54 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(digest.len(), 64);
+    }
+
+    #[test]
+    fn a_full_disk_is_found_under_any_context() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let e = anyhow::Error::new(full).context("could not unpack the archive").context("could not fetch the fonts");
+        assert_eq!(failure(&e), Failure::Disk);
+        let quota = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::QuotaExceeded));
+        assert_eq!(failure(&quota), Failure::Disk);
+    }
+
+    #[test]
+    fn an_unreached_host_is_named_through_outer_context() {
+        let cut = std::io::Error::other("connection reset");
+        let e = Err::<(), _>(cut)
+            .context(Unreached { host: "downloads.wainhq.com".into(), said: "the download was interrupted".into() })
+            .context("could not fetch the libraries Chromium needs")
+            .unwrap_err();
+        assert_eq!(failure(&e), Failure::Network { host: "downloads.wainhq.com".into() });
+        assert_eq!(
+            format!("{e:#}"),
+            "could not fetch the libraries Chromium needs: the download was interrupted: connection reset"
+        );
+        let refused = anyhow!(Unreached { host: "storage.googleapis.com".into(), said: "status 503".into() });
+        assert_eq!(failure(&refused), Failure::Network { host: "storage.googleapis.com".into() });
+    }
+
+    #[test]
+    fn anything_else_keeps_its_sentence() {
+        let e = anyhow!("the archive did not contain ffmpeg");
+        assert_eq!(failure(&e), Failure::Other { detail: "the archive did not contain ffmpeg".into() });
+    }
+
+    /// The wire shape every client decodes.
+    #[test]
+    fn setup_serializes_flat() {
+        use serde_json::json;
+        let wire = |s: Setup| serde_json::to_value(s).unwrap();
+        assert_eq!(wire(Setup::setting_up(42, 100)), json!({"state": "setting_up", "percent": 42}));
+        assert_eq!(wire(Setup::setting_up(100, 100)), json!({"state": "setting_up", "percent": 99}));
+        assert_eq!(wire(Setup::setting_up(5, 0)), json!({"state": "setting_up", "percent": 0}));
+        assert_eq!(wire(Setup::Ready), json!({"state": "ready"}));
+        assert_eq!(wire(Setup::Failed(Failure::Disk)), json!({"state": "failed", "reason": "disk"}));
+        assert_eq!(
+            wire(Setup::Failed(Failure::Network { host: "downloads.wainhq.com".into() })),
+            json!({"state": "failed", "reason": "network", "host": "downloads.wainhq.com"})
+        );
+        assert_eq!(wire(Setup::Failed(Failure::Unsupported)), json!({"state": "failed", "reason": "unsupported"}));
     }
 
     #[cfg(unix)]

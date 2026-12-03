@@ -57,9 +57,23 @@ import {
   useParkedTabs,
   usePendingTab,
   useRecordedTab,
+  useServerPick,
+  selectServerTab,
   tint,
   type BrowserTab,
 } from "@/lib/browser";
+import { closeServerTab, useAgentDoing, useDrivingHere, useServerTabs, type ServerTab } from "@/lib/serverBrowser";
+
+/// A server tab's mark: the orb while the agent works in it, as a Mac page's
+/// favicon turns into one.
+function ServerTabIcon({ sessionId, tab }: { sessionId: string; tab: ServerTab }) {
+  const doing = useAgentDoing(sessionId, tab.id);
+  return doing ? <Orb state="working" size={14} label="Agent driving" /> : <Favicon tab={{ favicon: "" }} />;
+}
+
+function ServerTabBeam({ sessionId, tab }: { sessionId: string; tab: number }) {
+  return <AgentBeam driven={useAgentDoing(sessionId, tab) !== null} top />;
+}
 
 /// A page's name in the row. A stopped dev server's is its address, as its
 /// page draws it, where Chromium's error page would title it the host alone.
@@ -312,6 +326,10 @@ export default function ViewTabs({
   const server = machine && machine !== LOCAL ? serverName(machine) : null;
   const loadedPages = useBrowserTabs(browserId);
   const pages = loadedPages ?? [];
+  const serverTabs = useServerTabs(browserId);
+  const serverPicked = useServerPick(browserId);
+  // Driving holds the agent, so a turn running reads as waiting on the reader.
+  const driving = useDrivingHere(browserId);
   const pending = usePendingTab(browserId);
   const blanks = useBlankTabs(browserId);
   const parkedPages = useParkedTabs(browserId);
@@ -349,7 +367,11 @@ export default function ViewTabs({
       key: "chat",
       icon:
         working && own !== "chat" ? (
-          <Orb state="working" label="Working" size={16} />
+          driving ? (
+            <Orb state="waiting" label="Waiting for you to finish driving" size={16} />
+          ) : (
+            <Orb state="working" label="Working" size={16} />
+          )
         ) : (
           <ChatBubbleOvalLeftIcon className={MARK} />
         ),
@@ -377,7 +399,7 @@ export default function ViewTabs({
       key: `page:${page.id}`,
       icon: <Favicon tab={page} />,
       label: pageLabel(page, browserId),
-      active: own === "browser" && page.active && !pending,
+      active: own === "browser" && page.active && !pending && serverPicked === null,
       overlay: <AgentBeam tab={page.id} top />,
       fill: pageColour(page, browserId) ?? undefined,
       locked: page.id === recorded,
@@ -397,6 +419,20 @@ export default function ViewTabs({
             void openInBrowser(browserId, page.url, true).catch(() => undefined);
           }
         : undefined,
+    })),
+    // The session's server's own browser, its tabs beside the Mac's (#168).
+    ...serverTabs.map((t) => ({
+      key: `server:${t.id}`,
+      icon: <ServerTabIcon sessionId={browserId} tab={t} />,
+      label: t.title || hostOf(t.url),
+      active: own === "browser" && serverPicked === t.id,
+      overlay: <ServerTabBeam sessionId={browserId} tab={t.id} />,
+      machine: server ?? undefined,
+      pick: () => {
+        onChange("browser");
+        selectServerTab(browserId, t.id);
+      },
+      close: () => void closeServerTab(browserId, t.id).catch(() => undefined),
     })),
     ...blanks.ids.map((id) => ({
       key: `blank:${id}`,

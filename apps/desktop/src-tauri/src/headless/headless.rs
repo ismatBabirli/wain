@@ -71,6 +71,9 @@ struct Tab {
     /// The tab a popup was opened from, which takes the active tab back when
     /// the popup closes: an OAuth window done with its work.
     opener: Option<i32>,
+    /// A page's `alert`, `confirm` or `prompt`, held for the reader driving it:
+    /// `{type, message, defaultPrompt}`. Never held while the agent drives.
+    dialog: Option<Value>,
 }
 
 /// One session's Chromium.
@@ -280,7 +283,7 @@ async fn open_url(session: &str, url: String, tab: Option<i32>) -> Result<(), St
 }
 
 /// Back, forward, reload or stop.
-async fn nav(tab: i32, verb: &str) -> Result<(), String> {
+pub(super) async fn nav(tab: i32, verb: &str) -> Result<(), String> {
     match verb {
         "back" | "forward" => {
             let history = automation::cdp(tab, "Page.getNavigationHistory", json!({})).await?;
@@ -300,6 +303,28 @@ async fn nav(tab: i32, verb: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Answers the dialog a tab holds for its driver: OK or Cancel, and a
+/// prompt's text.
+pub(super) fn answer_dialog(tab: i32, accept: bool, text: Option<String>) -> Result<(), String> {
+    let held = TABS.lock().unwrap().iter_mut().find(|t| t.id == tab).and_then(|t| t.dialog.take());
+    let Some(dialog) = held else { return Err("No dialog is open.".into()) };
+    let text = text.or_else(|| dialog["defaultPrompt"].as_str().map(str::to_string)).unwrap_or_default();
+    let answered = fire_tab(tab, "Page.handleJavaScriptDialog", json!({ "accept": accept, "promptText": text }));
+    if let Some(session) = session_of(tab) {
+        tabs_changed(&session);
+    }
+    answered
+}
+
+/// Every dialog a session holds, accepted as the agent's are, once its drive
+/// ends: a page left on one would block the agent's next look.
+pub(super) fn release_dialogs(session: &str) {
+    let held: Vec<i32> = TABS.lock().unwrap().iter().filter(|t| t.session == session && t.dialog.is_some()).map(|t| t.id).collect();
+    for tab in held {
+        let _ = answer_dialog(tab, true, None);
+    }
 }
 
 async fn close_tab(session: &str, id: i32) -> Result<(), String> {
@@ -379,6 +404,7 @@ pub(crate) fn tabs_payload(session: &str) -> Value {
                 "loading": t.loading,
                 "discarded": t.target.is_none() && !t.loading,
                 "opener": t.opener,
+                "dialog": t.dialog,
             })
         })
         .collect();
@@ -492,6 +518,7 @@ async fn create_tab(session: &str, url: &str, id: Option<i32>) -> Result<i32, St
                 title: String::new(),
                 loading: true,
                 opener: None,
+                dialog: None,
             }),
         }
     }
@@ -538,6 +565,9 @@ fn remove_tab(session: &str, id: i32) {
         set_active(session, remaining);
     }
     tabs_changed(session);
+    if remaining.is_none() {
+        live::no_tabs_left(session);
+    }
 }
 
 /// The session's Chromium, launched if it is not running.
@@ -915,13 +945,30 @@ fn dispatch(session: &str, message: &Value) {
                 .unwrap_or("uncaught exception");
             automation::log(tab, true, text.to_string());
         }
-        // An open dialog blocks every `Runtime.evaluate` until answered, and
-        // nobody is there to answer it.
+        // An open dialog blocks every `Runtime.evaluate` until answered. A
+        // reader driving answers it; otherwise nobody is there to.
         "Page.javascriptDialogOpening" => {
             let (Some(tab), Some(cdp)) = (tab, message["sessionId"].as_str()) else { return };
             let kind = params["type"].as_str().unwrap_or("dialog");
-            automation::log(tab, false, format!("[{kind}] {} (accepted)", params["message"].as_str().unwrap_or("")));
-            fire(session, cdp, "Page.handleJavaScriptDialog", json!({ "accept": true, "promptText": params["defaultPrompt"] }));
+            let text = params["message"].as_str().unwrap_or("");
+            if live::driven(session) {
+                automation::log(tab, false, format!("[{kind}] {text} (shown to the user)"));
+                let dialog = json!({ "type": kind, "message": text, "defaultPrompt": params["defaultPrompt"] });
+                if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == tab) {
+                    t.dialog = Some(dialog);
+                }
+                tabs_changed(session);
+            } else {
+                automation::log(tab, false, format!("[{kind}] {text} (accepted)"));
+                fire(session, cdp, "Page.handleJavaScriptDialog", json!({ "accept": true, "promptText": params["defaultPrompt"] }));
+            }
+        }
+        "Page.javascriptDialogClosed" => {
+            let Some(tab) = tab else { return };
+            let held = TABS.lock().unwrap().iter_mut().find(|t| t.id == tab).and_then(|t| t.dialog.take()).is_some();
+            if held {
+                tabs_changed(session);
+            }
         }
         _ => {}
     }
@@ -978,6 +1025,7 @@ fn attached(session: &str, params: &Value) {
                 title: String::new(),
                 loading: true,
                 opener,
+                dialog: None,
             });
             id
         });

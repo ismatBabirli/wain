@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use tokio::{fs, sync::Notify};
 
 use super::pack;
+use crate::download::{Failure, Setup};
 
 /// Chrome for Testing's version. Every hash below is of that version's zip as
 /// downloaded and checked by hand; Google publishes md5 and crc32c only.
@@ -111,9 +112,10 @@ pub struct Browser {
 enum Status {
     Absent,
     Downloading { received: u64, total: u64 },
-    Extracting,
+    /// Bytes as they stood at the zip's last byte, so the percentage holds.
+    Extracting { received: u64, total: u64 },
     Ready,
-    Failed(String),
+    Failed(anyhow::Error),
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status::Absent);
@@ -126,7 +128,7 @@ fn set(status: Status) {
 }
 
 fn busy() -> bool {
-    matches!(*STATUS.lock().unwrap(), Status::Downloading { .. } | Status::Extracting)
+    matches!(*STATUS.lock().unwrap(), Status::Downloading { .. } | Status::Extracting { .. })
 }
 
 /// `<home>/chromium`, under `WAIN_HOME` where that is set.
@@ -182,9 +184,9 @@ fn not_ready_reason() -> String {
         Status::Downloading { received, total } => {
             format!("Chromium is still downloading ({}%)", (received * 100).checked_div(*total).unwrap_or(0))
         }
-        Status::Extracting => "Chromium is still downloading (unpacking)".into(),
-        Status::Failed(message) => {
-            format!("Chromium could not be downloaded: {message}. Trying again; ask in a minute.")
+        Status::Extracting { .. } => "Chromium is still downloading (unpacking)".into(),
+        Status::Failed(e) => {
+            format!("Chromium could not be downloaded: {e:#}. Trying again; ask in a minute.")
         }
         Status::Absent | Status::Ready => "Chromium is still downloading (0%)".into(),
     }
@@ -195,20 +197,46 @@ fn not_ready_reason() -> String {
 /// agent asks for one. Returns once it is ready, the retries gave up, or the
 /// disk is too full to try, which leaves the first `wain browser` to start it.
 pub async fn prefetch() {
-    let (Some(zip), Ok(dir)) = (zip(), dir().await) else { return };
+    let (Some(_), Ok(dir)) = (zip(), dir().await) else { return };
     let home = dir.parent().unwrap_or(&dir);
     let low = |free: &u64| *free < crate::download::PREFETCH_MIN_FREE;
     if let Some(free) = crate::download::free_bytes(home).filter(low) {
         eprintln!("[headless] {}MB free, so Chromium waits for its first use", free >> 20);
         return;
     }
+    retry().await;
+    match browser().await {
+        Ok(_) => eprintln!("[headless] Chromium is ready"),
+        Err(e) => eprintln!("[headless] Chromium is not ready: {e}"),
+    }
+}
+
+/// The prefetch again, at once and whatever the disk says: a reader's Retry.
+/// Wakes a loop waiting out its backoff, or starts one that gave up.
+pub async fn retry() {
+    let (Some(zip), Ok(dir)) = (zip(), dir().await) else { return };
     if !busy() {
         set(Status::Downloading { received: 0, total: zip.size });
         run(dir, zip).await;
     }
-    match browser().await {
-        Ok(_) => eprintln!("[headless] Chromium is ready"),
-        Err(e) => eprintln!("[headless] Chromium is not ready: {e}"),
+}
+
+/// Chromium and its pack's state, for a client's pane (#168).
+pub async fn setup() -> Setup {
+    let Some(zip) = zip() else { return Setup::Failed(Failure::Unsupported) };
+    match &*STATUS.lock().unwrap() {
+        Status::Downloading { received, total } | Status::Extracting { received, total } => {
+            return Setup::setting_up(*received, *total)
+        }
+        Status::Failed(e) => return Setup::Failed(crate::download::failure(e)),
+        Status::Ready => return Setup::Ready,
+        Status::Absent => {}
+    }
+    // Absent until something fetches, which a server that is not Linux's
+    // never does at start: a Chromium already on disk is ready.
+    match dir().await {
+        Ok(dir) if binary_in(&dir.join(VERSION), zip).is_file() => Setup::Ready,
+        _ => Setup::Absent,
     }
 }
 
@@ -228,7 +256,7 @@ async fn run(dir: PathBuf, zip: &'static Zip) {
             Ok(()) => break,
             Err(e) => {
                 eprintln!("[headless chromium download err] {e:#}");
-                set(Status::Failed(format!("{e:#}")));
+                set(Status::Failed(e));
                 let Some(secs) = backoff.get(attempt) else { break };
                 attempt += 1;
                 tokio::select! {
@@ -308,7 +336,7 @@ async fn get(item: &Item, progress: &mut Progress) -> Result<()> {
         return Err(e);
     }
 
-    set(Status::Extracting);
+    set(Status::Extracting { received: done + item.size, total });
     let stage = dir.join(format!("{leaf}.part"));
     let _ = fs::remove_dir_all(&stage).await;
     let (from, into) = (part.clone(), stage.clone());
@@ -363,6 +391,22 @@ mod tests {
             assert_eq!(z.sha256.len(), 64);
             assert!(z.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
         }
+    }
+
+    /// A pane reads one percentage across every zip, held through unpacking,
+    /// and a failure with the reason the fetch met.
+    #[tokio::test]
+    async fn setup_reads_the_download_s_status() {
+        set(Status::Downloading { received: 21, total: 50 });
+        assert_eq!(setup().await, Setup::SettingUp { percent: 42 });
+        set(Status::Extracting { received: 50, total: 50 });
+        assert_eq!(setup().await, Setup::SettingUp { percent: 99 });
+        let full = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        set(Status::Failed(full.context("could not unpack the archive")));
+        assert_eq!(setup().await, Setup::Failed(Failure::Disk));
+        set(Status::Ready);
+        assert_eq!(setup().await, Setup::Ready);
+        set(Status::Absent);
     }
 
     /// The pack's folders live beside Chromium's versions, so Chromium's own

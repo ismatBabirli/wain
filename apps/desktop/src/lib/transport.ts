@@ -195,6 +195,8 @@ export const APP_COMMANDS = new Set([
   "reconnect_servers",
   "server_invoke",
   "server_cancel",
+  "server_browser_frames",
+  "server_frame_ack",
   "update_server",
   "restart_server_now",
   "servers_behind",

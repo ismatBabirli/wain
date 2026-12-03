@@ -296,6 +296,10 @@ pub struct Welcome {
     pub app: Option<bool>,
     #[serde(default)]
     pub dev: bool,
+    /// The server streams its session browsers and lets a reader drive them
+    /// (#168); its version of that wire. Absent from one older.
+    #[serde(default, rename = "liveBrowser")]
+    pub live_browser: Option<u32>,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]

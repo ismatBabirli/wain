@@ -119,6 +119,9 @@ pub struct ServerInfo {
     /// The server this machine is reached through (#53), which lists it: no
     /// row in Settings, since it is that server's to add and remove.
     pub via: Option<String>,
+    /// The server streams its sessions' browsers and lets the reader drive
+    /// them (#168). False until it first connects, and from one older.
+    pub live_browser: bool,
 }
 
 type Reply = Result<Value, Value>;
@@ -333,6 +336,7 @@ fn info(conn: &Conn) -> ServerInfo {
         }),
         cloud: conn.saved.cloud.is_some(),
         via: conn.via.as_ref().map(|v| v.parent.clone()),
+        live_browser: conn.met.as_ref().is_some_and(|w| w.live_browser.is_some()),
     }
 }
 
@@ -1977,6 +1981,12 @@ async fn serve(id: &str, ws: Socket) {
         if matches!(message, Message::Close(_)) {
             break;
         }
+        if let Message::Binary(bytes) = &message {
+            if bytes.first() == Some(&crate::headless::live::FRAME_TAG) {
+                browser_frame(id, bytes);
+                continue;
+            }
+        }
         let binary = matches!(message, Message::Binary(_));
         let Some(text) = crate::serve::frame_in(message) else {
             // A frame that will not inflate within the cap is a broken or
@@ -2028,6 +2038,37 @@ async fn serve(id: &str, ws: Socket) {
         }
     }
     writer.abort();
+}
+
+/// Where a server browser's frames reach the window: raw, since a frame is a
+/// JPEG an event would base64 into JSON. One window watches at a time.
+static FRAMES: Mutex<Option<tauri::ipc::Channel>> = Mutex::new(None);
+
+/// A server browser's frame, to the window as the server sent it, the server's
+/// id first: `u16` BE length, then the id. The window acks it once painted.
+fn browser_frame(server: &str, bytes: &[u8]) {
+    // Unacked where no window took it; its next watch starts the tab over.
+    let Some(channel) = FRAMES.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let mut out = Vec::with_capacity(2 + server.len() + bytes.len());
+    out.extend_from_slice(&(server.len() as u16).to_be_bytes());
+    out.extend_from_slice(server.as_bytes());
+    out.extend_from_slice(bytes);
+    let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(out));
+}
+
+/// Opens the channel server browsers' frames reach this window by.
+#[tauri::command]
+pub fn server_browser_frames(channel: tauri::ipc::Channel) {
+    *FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(channel);
+}
+
+/// The window painted `server`'s frame `seq`, so that tab's next may come.
+#[tauri::command]
+pub fn server_frame_ack(server: String, seq: u64) {
+    let outgoing = conns().iter().find(|c| c.saved.id == server).and_then(|c| c.outgoing.clone());
+    if let Some(outgoing) = outgoing {
+        let _ = outgoing.send(json!({ "ack": seq }).to_string());
+    }
 }
 
 /// Every other machine's server connected now, by id, with the channel its

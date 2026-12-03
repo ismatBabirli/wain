@@ -280,6 +280,7 @@ export function openInBrowser(
   tab?: number,
 ) {
   openErrors.delete(sessionId);
+  serverPicks.delete(sessionId);
   if (tab !== undefined) {
     notify();
     return invoke("browser_open", { sessionId, url, newTab: false, tab }).catch((e: unknown) => {
@@ -309,6 +310,7 @@ export function openInBrowser(
 /// second ⌘⇧→ pressed before it lands steps from the tab it just left.
 export function activateTab(sessionId: string, id: number) {
   const held = tabsBySession.get(sessionId);
+  if (serverPicks.delete(sessionId)) notify();
   if (held?.some((t) => t.id === id)) {
     tabsBySession.set(sessionId, held.map((t) => ({ ...t, active: t.id === id })));
     notify();
@@ -410,7 +412,7 @@ const RUNNING_CAP = 60_000;
 
 /// What the agent is doing, by `wain browser` verb. A verb missing here, and
 /// the gap between verbs, read as "using this tab".
-const DOING: Record<string, string> = {
+export const DOING: Record<string, string> = {
   open: "opening a page",
   back: "going back",
   forward: "going forward",
@@ -540,6 +542,7 @@ export function usePendingTab(sessionId: string): boolean {
 /// they are, for a page to be shown instead.
 export function setPendingTab(sessionId: string, on: boolean) {
   const b = blanks.get(sessionId) ?? NO_BLANKS;
+  if (on) serverPicks.delete(sessionId);
   if (on) return putBlanks(sessionId, { ids: [...b.ids, nextBlank], active: nextBlank++ });
   openErrors.delete(sessionId);
   putBlanks(sessionId, { ...b, active: null });
@@ -577,6 +580,7 @@ export function useParkedTabs(sessionId: string): Record<number, ParkedPage> {
 export function activateBlankTab(sessionId: string, id: number) {
   const b = blanks.get(sessionId) ?? NO_BLANKS;
   openErrors.delete(sessionId);
+  serverPicks.delete(sessionId);
   putBlanks(sessionId, { ...b, active: id });
   // Picking a parked page is what loads it, into the blank it sits in.
   const page = parked.get(sessionId)?.[id];
@@ -584,6 +588,27 @@ export function activateBlankTab(sessionId: string, id: number) {
     setParked(sessionId, id, null);
     void openInBrowser(sessionId, page.url, true, id).catch(() => undefined);
   }
+}
+
+/// The server tab on screen per session (#168), in place of the Mac's own
+/// active tab or blank. Here, since picking either of those puts it away.
+const serverPicks = new Map<string, number>();
+
+/// Shows the session's server tab `tab`, or none.
+export function selectServerTab(sessionId: string, tab: number | null) {
+  if (tab === null) serverPicks.delete(sessionId);
+  else {
+    serverPicks.set(sessionId, tab);
+    const b = blanks.get(sessionId);
+    if (b && b.active !== null) blanks.set(sessionId, { ...b, active: null });
+  }
+  notify();
+}
+
+export const serverPick = (sessionId: string): number | null => serverPicks.get(sessionId) ?? null;
+
+export function useServerPick(sessionId: string | null): number | null {
+  return useSyncExternalStore(subscribe, () => (sessionId ? (serverPicks.get(sessionId) ?? null) : null));
 }
 
 /// `remember: false` is a blank turned into another view: it was never

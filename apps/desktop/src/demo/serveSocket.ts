@@ -11,6 +11,8 @@ export function connect(
   token: string,
   onEvent: (event: string, payload: unknown) => void,
   onStatus: (s: ServerInfo["status"], error?: string, welcome?: Record<string, unknown>) => void,
+  /// A binary message: a server browser's frame (#168).
+  onBinary?: (data: ArrayBuffer) => void,
 ) {
   let ws: WebSocket | null = null;
   let admitted = false;
@@ -25,8 +27,10 @@ export function connect(
     onStatus("connecting");
     admitted = false;
     ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
     ws.onopen = () => ws!.send(JSON.stringify({ v: 1, token }));
     ws.onmessage = ({ data }) => {
+      if (data instanceof ArrayBuffer) return onBinary?.(data);
       const frame = JSON.parse(data);
       if (!admitted) {
         if ("err" in frame) return onStatus("disconnected", frame.err);
@@ -58,6 +62,8 @@ export function connect(
         ws!.send(JSON.stringify({ id, cmd, args }));
       });
     },
+    /// A frame no reply answers: a server browser frame's ack.
+    send: (frame: unknown) => admitted && ws?.send(JSON.stringify(frame)),
     reconnect: () => ws?.close(),
     /// `set_server_on`: off closes for good, on reopens — or, for a socket
     /// still open, cycles it, which is what Try again asks for.

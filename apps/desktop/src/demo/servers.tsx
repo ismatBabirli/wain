@@ -10,6 +10,7 @@
 // `&localUrl=` and `&remoteUrl=` move them; put a TCP proxy in front of the
 // remote and kill it to watch the app lose and regain a server mid-turn.
 
+import type { Channel } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
 import React from "react";
@@ -33,7 +34,7 @@ const remotes: Remote[] = [];
 const announce = () => void emit("servers_changed", remotes.map((r) => r.info));
 
 function addRemote(url: string, token: string, name: string, id = crypto.randomUUID().slice(0, 8)): ServerInfo {
-  const info: ServerInfo = { id, name, named: true, url, ssh: null, on: true, status: "connecting", stage: null, error: null, fix: null, release: null, beta: false, latest: null, app: false, transcription: false, restarting: false, boat: null, cloud: false, via: null };
+  const info: ServerInfo = { id, name, named: true, url, ssh: null, on: true, status: "connecting", stage: null, error: null, fix: null, release: null, beta: false, latest: null, app: false, transcription: false, restarting: false, boat: null, cloud: false, via: null, liveBrowser: false };
   const remote: Remote = {
     info,
     conn: connect(
@@ -44,7 +45,17 @@ function addRemote(url: string, token: string, name: string, id = crypto.randomU
         remote.info = { ...remote.info, status, error: error ?? null };
         // As `servers.rs` reads it: a Mac older than `transcription` says only `dictation`.
         if (welcome) remote.info.transcription = !!(welcome.transcription || welcome.dictation);
+        if (welcome) remote.info.liveBrowser = welcome.liveBrowser != null;
         announce();
+      },
+      // As `servers.rs` hands a server browser's frame on: its server's id first.
+      (data) => {
+        const idBytes = new TextEncoder().encode(id);
+        const out = new Uint8Array(2 + idBytes.length + data.byteLength);
+        new DataView(out.buffer).setUint16(0, idBytes.length);
+        out.set(idBytes, 2);
+        out.set(new Uint8Array(data), 2 + idBytes.length);
+        frames?.onmessage(out.buffer);
       },
     ),
   };
@@ -57,6 +68,8 @@ if (query.get("remote")) {
 }
 
 let transcribeOn: string | null = null;
+/// The window's frame channel, `server_browser_frames`'s argument.
+let frames: Channel<ArrayBuffer> | null = null;
 
 mockConvertFileSrc("macos");
 mockIPC(
@@ -124,6 +137,12 @@ mockIPC(
         return null;
       case "transcription_status":
         return { ...((await local.call(cmd, a)) as object), transcribeOn };
+      case "server_browser_frames":
+        frames = a.channel as Channel<ArrayBuffer>;
+        return null;
+      case "server_frame_ack":
+        remotes.find((r) => r.info.id === a.server)?.conn.send({ ack: a.seq });
+        return null;
       case "servers_behind":
         return remotes.filter((r) => r.info.latest && (r.info.beta || !a.beta)).map((r) => r.info.id);
       case "server_invoke": {
