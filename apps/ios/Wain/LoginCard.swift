@@ -40,6 +40,10 @@ struct LoginCard: View {
     /// The session whose browser to drive: the task's, where a bot's chat relays its card.
     private var target: SessionKey? { request.task == nil ? key : who?.key }
     private var machine: String { request.task?.machine ?? store.name(of: key.server) }
+    /// The browser is the Wain app's on the asker's machine (#210), which no
+    /// phone can show: the card says where to log in instead.
+    private var inApp: Bool { request.app == true || target.map { store.browsers.appHosted.contains($0.server) } == true }
+    private var canLogIn: Bool { openServerBrowser != nil && target != nil && !inApp }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
@@ -53,8 +57,8 @@ struct LoginCard: View {
                         }
                     }
                     .buttonStyle(FilledStyle())
-                    .disabled(openServerBrowser == nil || target == nil)
-                    .opacity(openServerBrowser == nil || target == nil ? 0.5 : 1)
+                    .disabled(!canLogIn)
+                    .opacity(canLogIn ? 1 : 0.5)
                     if let error {
                         Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
                     }
@@ -72,7 +76,7 @@ struct LoginCard: View {
 
     private var head: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
-            if let who {
+            if let who, !inApp {
                 HStack(spacing: Theme.Space.m) {
                     Button { who.key.map { openTask?($0) } } label: {
                         HStack(spacing: 6) {
@@ -98,9 +102,11 @@ struct LoginCard: View {
                     .font(Theme.Font.subhead)
                     .foregroundStyle(Theme.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    if who == nil { decline }
+                    if who == nil || inApp { decline }
                 }
-                if let reason = request.reason {
+                if inApp, let who {
+                    Text("Requested by \(who.title)").font(Theme.Font.subhead).foregroundStyle(Theme.secondary).lineLimit(1)
+                } else if !inApp, let reason = request.reason {
                     Text(reason).font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
                 }
                 HStack(spacing: 6) {
@@ -109,6 +115,11 @@ struct LoginCard: View {
                 }
                 .font(Theme.Font.subhead)
                 .foregroundStyle(Theme.secondary)
+                if inApp {
+                    Text("Open this request in Wain on \(machine). Sign in, then click Done.")
+                        .font(Theme.Font.subhead)
+                        .foregroundStyle(Theme.text)
+                }
             }
         }
     }
@@ -127,12 +138,12 @@ struct LoginCard: View {
     }
 
     private var lifeLine: String {
-        if openServerBrowser == nil { return "Log in from Wain on your computer: this build can't drive \(machine)'s browser yet." }
+        if openServerBrowser == nil && !inApp { return "Log in from Wain on your computer: this build can't drive \(machine)'s browser yet." }
         return "You type into \(machine)'s browser. Your password stays out of chat. Every session on \(machine) can use the login once you're done."
     }
 
     private func logIn() {
-        guard let target, let openServerBrowser, !opening else { return }
+        guard let target, let openServerBrowser, !inApp, !opening else { return }
         opening = true
         error = nil
         Task {

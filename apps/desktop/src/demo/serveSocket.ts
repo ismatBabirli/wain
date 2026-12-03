@@ -13,6 +13,9 @@ export function connect(
   onStatus: (s: ServerInfo["status"], error?: string, welcome?: Record<string, unknown>) => void,
   /// A binary message: a server browser's frame (#168).
   onBinary?: (data: ArrayBuffer) => void,
+  /// Offers this page as the server's host, the way the Mac app offers its
+  /// browser to its own server: `{"call":n}` frames are answered with it.
+  host?: (cmd: string, args: unknown) => unknown,
 ) {
   let ws: WebSocket | null = null;
   let admitted = false;
@@ -28,7 +31,7 @@ export function connect(
     admitted = false;
     ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => ws!.send(JSON.stringify({ v: 1, token }));
+    ws.onopen = () => ws!.send(JSON.stringify({ v: 1, token, ...(host && { host: { browser: true } }) }));
     ws.onmessage = ({ data }) => {
       if (data instanceof ArrayBuffer) return onBinary?.(data);
       const frame = JSON.parse(data);
@@ -36,6 +39,15 @@ export function connect(
         if ("err" in frame) return onStatus("disconnected", frame.err);
         admitted = true;
         return onStatus("connected", undefined, frame);
+      }
+      if ("call" in frame && host) {
+        let reply: Record<string, unknown>;
+        try {
+          reply = { reply: frame.call, ok: host(frame.cmd, frame.args) };
+        } catch (e) {
+          reply = { reply: frame.call, err: String(e) };
+        }
+        return ws!.send(JSON.stringify(reply));
       }
       if ("id" in frame) {
         const call = pending.get(frame.id);

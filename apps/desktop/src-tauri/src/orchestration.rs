@@ -1512,6 +1512,14 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
     }
 }
 
+/// One step in `session_id`'s browser, wherever it runs: the app's while it
+/// hosts browsing, else this server's headless Chromium.
+#[cfg(feature = "desktop")]
+pub async fn browser_step(session_id: &str, action: wain_proto::BrowserAction) -> Result<Response> {
+    let session_id = crate::bots::browser_owner(session_id).await;
+    ask_app(Request::Browser(wain_proto::BrowserRequest { session_id, action })).await
+}
+
 /// The Mac's server hands the app what lives in it: browser steps while the
 /// app runs Chromium, and the machine list while the app is open, since the
 /// app holds that list in memory and rewrites the file whole. See
@@ -1549,6 +1557,22 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
         "reload_servers" => {
             crate::servers::reload().await;
             Ok(serde_json::Value::Null)
+        }
+        // A reader's link from another machine (#210), opened as this app's
+        // URL bar opens one: never made the agent's tab.
+        "open_tab" => {
+            let session = args["sessionId"].as_str().ok_or("open_tab wants a sessionId")?.to_string();
+            let url = args["url"].as_str().ok_or("open_tab wants a url")?.to_string();
+            #[cfg(feature = "cef")]
+            return tokio::task::spawn_blocking(move || crate::cef::browser_open(session, url, true, None))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|()| serde_json::Value::Null);
+            #[cfg(not(feature = "cef"))]
+            {
+                let _ = (session, url);
+                Err("This Wain has no browser.".into())
+            }
         }
         "island_links" => serde_json::to_value(crate::servers::island_links()).map_err(|e| e.to_string()),
         // `wain session new --machine cloud`, which the server cannot start

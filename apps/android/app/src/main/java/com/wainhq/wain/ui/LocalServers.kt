@@ -126,9 +126,10 @@ fun LocalServersSheet(key: SessionKey, dismiss: () -> Unit) {
         read()
     }
 
-    // A server's own browser (#168), bar This Mac's while its app is open, where sessions browse in the app.
+    // A server's own browser (#168). A Mac's sessions browse in its app while it is open, which the section says (#210).
     val welcome = store.connection(key.server)?.welcome
-    val browserShown = welcome != null && (!welcome.isApp || store.browserState.lists[key]?.tabs.orEmpty().isNotEmpty())
+    val browserShown = welcome != null &&
+        (!welcome.isApp || store.browserState.appHosted[key.server] == true || store.browserState.lists[key]?.tabs.orEmpty().isNotEmpty())
     val name = store.name(key.server)
 
     ModalBottomSheet(dismiss, containerColor = Wain.card) {

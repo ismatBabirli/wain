@@ -273,6 +273,8 @@ data class LoginRequest(
     val site: String,
     val url: String,
     val bot: Boolean = false,
+    /** The asker browses in its machine's Wain app (#210), which alone opens it. */
+    val app: Boolean = false,
     val task: SecretTask? = null,
 )
 

@@ -15,6 +15,10 @@ final class ServerBrowsers {
     /// This phone's own drive per session: the id the take answered and what it
     /// took with, so a reconnect can take it back.
     private(set) var mine: [SessionKey: Drive] = [:]
+    /// Servers whose sessions browse in their own Wain app right now (#210),
+    /// from `live_state.appBrowser` and `app_browser`. Nothing here shows that
+    /// browser: only the app on that machine does.
+    private(set) var appHosted: Set<UUID> = []
 
     struct Doing: Equatable {
         let tab: Int?
@@ -69,8 +73,12 @@ final class ServerBrowsers {
         case "server_browser_tabs":
             guard let p = try? decoder.decode(EventFrame<ServerBrowserList>.self, from: data).payload else { return }
             put(SessionKey(server: server, id: p.sessionId), p)
+        case "app_browser":
+            guard let p = try? decoder.decode(EventFrame<AppBrowser>.self, from: data).payload else { return }
+            if p.on { appHosted.insert(server) } else { appHosted.remove(server) }
         case "live_state":
             guard let live = try? decoder.decode(EventFrame<LiveBrowsers>.self, from: data).payload else { return }
+            if live.appBrowser == true { appHosted.insert(server) } else { appHosted.remove(server) }
             let fresh = live.browsers?.compactMap(\.value) ?? []
             let named = Set(fresh.map(\.sessionId))
             for key in lists.keys where key.server == server && !named.contains(key.id) { lists[key] = nil }
@@ -109,6 +117,11 @@ final class ServerBrowsers {
     /// Only the field this file reads; `LiveState` holds the rest.
     private struct LiveBrowsers: Decodable {
         let browsers: [Lenient<ServerBrowserList>]?
+        let appBrowser: Bool?
+    }
+
+    private struct AppBrowser: Decodable {
+        let on: Bool
     }
 
     // MARK: Frames

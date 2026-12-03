@@ -53,6 +53,11 @@ class BrowserState {
     val lists = mutableStateMapOf<SessionKey, ServerBrowserList>()
     val doing = mutableStateMapOf<SessionKey, BrowserDoing>()
     val mine = mutableStateMapOf<SessionKey, BrowserDrive>()
+    /**
+     * Servers whose sessions browse in their own Wain app right now (#210), from
+     * `live_state.appBrowser` and `app_browser`. Only the app on that machine shows that browser.
+     */
+    val appHosted = mutableStateMapOf<String, Boolean>()
     /** Painters by `server/session/tab`, one per page on screen. */
     internal val painters = mutableMapOf<String, (FrameHeader, Bitmap) -> Unit>()
 
@@ -76,7 +81,9 @@ internal fun Store.browserEvent(server: String, name: String, payload: JsonEleme
     val b = browserState
     when (name) {
         "server_browser_tabs" -> decodeOrNull<ServerBrowserList>(payload)?.let { b.put(SessionKey(server, it.sessionId), it) }
+        "app_browser" -> if (payload["on"].bool == true) b.appHosted[server] = true else b.appHosted.remove(server)
         "live_state" -> {
+            if (payload["appBrowser"].bool == true) b.appHosted[server] = true else b.appHosted.remove(server)
             val fresh = decodeList<ServerBrowserList>(payload["browsers"])
             val named = fresh.map { it.sessionId }.toSet()
             b.lists.keys.filter { it.server == server && it.id !in named }.forEach { b.lists.remove(it) }

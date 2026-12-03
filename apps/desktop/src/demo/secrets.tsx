@@ -27,6 +27,7 @@ const parties: SecretParties = {
   open: (party) => console.info("open", party.title),
   browserOf: (sessionId) => sessionId,
   showBrowser: (sessionId) => console.info("browser", sessionId),
+  showChat: (sessionId) => console.info("chat", sessionId),
 };
 
 const SERVERS: ServerInfo[] = [

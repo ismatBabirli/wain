@@ -1,10 +1,12 @@
 import { Channel } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
-import { DOING, selectServerTab, serverPick } from "@/lib/browser";
+import { DOING, openInBrowser, selectServerTab, serverPick } from "@/lib/browser";
 import { channel } from "@/lib/channel";
 import { IS_MAC } from "@/lib/platform";
-import { invoke, listen, type ServerId } from "@/lib/transport";
+import { remoteServers, subscribeServers } from "@/lib/servers";
+import { invoke, listen, LOCAL, onSessionNoted, serverOfSession, type ServerId } from "@/lib/transport";
+import type { AgentEvent } from "@/types/events";
 
 /// A server session's own browser (#168): the headless Chromium its agent
 /// drives on that server, watched here as a stream of frames and driven by
@@ -102,7 +104,22 @@ export function startServerBrowsers() {
   void listen<Payload>("server_browser_tabs", ({ server, payload }) => {
     if (payload?.sessionId) put(payload.sessionId, server, payload);
   });
-  void listen<{ browsers?: Payload[] }>("live_state", ({ server, payload }) => {
+  void listen<{ on: boolean }>("app_browser", ({ server, payload }) => {
+    if (payload.on) appHosts.add(server);
+    else appHosts.delete(server);
+    notify();
+  });
+  // A card answered any other way than the strip's Done (declined,
+  // withdrawn, replaced) takes the strip down with it.
+  void listen<AgentEvent>("agent_event", ({ payload: event }) => {
+    const answered = event.payload;
+    if (answered.type !== "browser_login_answered") return;
+    for (const [browserId, login] of appLogins) if (login.requestId === answered.requestId) appLogins.delete(browserId);
+    notify();
+  });
+  void listen<{ browsers?: Payload[]; appBrowser?: boolean }>("live_state", ({ server, payload }) => {
+    if (payload.appBrowser) appHosts.add(server);
+    else appHosts.delete(server);
     const fresh = new Set((payload.browsers ?? []).map((b) => b.sessionId));
     for (const [sessionId, held] of browsers) {
       if (held.server === server && !fresh.has(sessionId)) {
@@ -142,6 +159,80 @@ export function startServerBrowsers() {
 }
 
 const NONE: ServerTab[] = [];
+
+/// Servers whose sessions browse in their own Wain app's browser right now
+/// (#210), as their `live_state` and `app_browser` say. An older server says
+/// nothing, and reads as browsing in its own.
+const appHosts = new Set<ServerId>();
+
+/// Where the browser a session's agent drives lives (#210): this app's own,
+/// its server's (#168), the Wain app on its machine, or an older server's,
+/// which this app cannot show and so keeps pages of its own for.
+export type BrowserHome = "here" | "server" | "app" | "old";
+
+export function browserHome(sessionId: string): BrowserHome {
+  const server = serverOfSession(sessionId);
+  if (server === LOCAL) return "here";
+  if (appHosts.has(server)) return "app";
+  return remoteServers().find((s) => s.id === server)?.liveBrowser ? "server" : "old";
+}
+
+const subscribeHome = (cb: () => void) => {
+  const off = [subscribe(cb), subscribeServers(cb), onSessionNoted(cb)];
+  return () => off.forEach((f) => f());
+};
+
+export function useBrowserHome(sessionId: string | null): BrowserHome {
+  startServerBrowsers();
+  return useSyncExternalStore(subscribeHome, () => (sessionId ? browserHome(sessionId) : "here"));
+}
+
+/// Opens `url` in the browser `browserId`'s agent drives, as a new tab: a
+/// server's lands as its server tab on screen; another machine's app's opens
+/// there. Only this app's own or an older server's is the caller's to forward
+/// to (`reachableUrl`): the rest browse on the session's own machine.
+export async function openInHome(browserId: string, url: string): Promise<void> {
+  const home = browserHome(browserId);
+  if (home === "here" || home === "old") return void (await openInBrowser(browserId, url, true));
+  const { tab } = await openServerTab(browserId, url);
+  if (home === "server" && tab !== null) selectServerTab(browserId, tab);
+}
+
+/// What a login card's Log in opens (#210): this app's own browser, a take of
+/// the server's, or the pane saying the pages are in the app on that machine.
+/// `app` is the card's word that the asker browses in its machine's app, for
+/// a machine this app holds no live word from.
+export function loginOpens(home: BrowserHome, app: boolean): "here" | "take" | "there" {
+  if (home === "here") return "here";
+  if (home === "server" || (home === "old" && !app)) return "take";
+  return "there";
+}
+
+/// A login card's Log in that opened this app's own browser (#210), by the
+/// browser it opened: the pane's strip names the machine, and its Done
+/// answers the card and goes `back` to it.
+export type AppLogin = { machine: string; requestId: string; back?: () => void };
+const appLogins = new Map<string, AppLogin>();
+
+export function startAppLogin(browserId: string, login: AppLogin) {
+  appLogins.set(browserId, login);
+  notify();
+}
+
+export const appLoginOf = (browserId: string): AppLogin | null => appLogins.get(browserId) ?? null;
+
+export function useAppLogin(browserId: string): AppLogin | null {
+  return useSyncExternalStore(subscribe, () => appLoginOf(browserId));
+}
+
+/// The strip's Done: the session's server tells the agent and closes its card.
+export async function finishAppLogin(browserId: string) {
+  const login = appLogins.get(browserId);
+  await invoke("finish_browser_login", { sessionId: browserId });
+  appLogins.delete(browserId);
+  notify();
+  login?.back?.();
+}
 
 /// A session's server tabs, empty where its server has none or none yet.
 export function useServerTabs(sessionId: string | null): ServerTab[] {
@@ -241,8 +332,10 @@ export function unwatch(sessionId: string, tab: number) {
   return invoke("server_browser_unwatch", { sessionId, tab });
 }
 
+/// `tab` is null where the server's app opened it (#210): no tab of the
+/// server's own holds it.
 export function openServerTab(sessionId: string, url: string) {
-  return invoke<{ tab: number }>("server_browser_open", { sessionId, url });
+  return invoke<{ tab: number | null }>("server_browser_open", { sessionId, url });
 }
 
 /// A page's site as a login card names it: the host without `www.`, as the
@@ -264,6 +357,7 @@ export async function takeForLogin(sessionId: string, site: string, url: string,
     held?.tabs.find((t) => t.id === held.agentTab && onSite(t))?.id ??
     held?.tabs.find(onSite)?.id ??
     (await openServerTab(sessionId, url)).tab;
+  if (tab === null) throw new Error("This session browses in the Wain app on its machine.");
   await take(sessionId, tab, metrics);
   selectServerTab(sessionId, tab);
   return tab;

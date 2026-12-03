@@ -150,6 +150,12 @@ fun ServerBrowserSection(key: SessionKey, modifier: Modifier = Modifier) {
         SectionLabel("$name's browser", glyph = true)
         val s = setup
         when {
+            // Its pages are in the Wain app on that machine (#210), alone.
+            store.browserState.appHosted[key.server] == true -> Text(
+                "Open Wain on $name to see this session's pages.",
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(14.dp),
+                style = Wain.Font.subhead.copy(color = Wain.text),
+            )
             !live -> Text("Update $name to watch and drive its browser here.", Modifier.padding(horizontal = 4.dp),
                 style = Wain.Font.subhead.copy(color = Wain.secondary))
             s != null -> Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(16.dp)) {

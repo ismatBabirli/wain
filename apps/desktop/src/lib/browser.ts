@@ -251,6 +251,9 @@ export function useBrowserTabs(sessionId: string | null): BrowserTab[] | null {
   );
 }
 
+/// Read once, for code outside React.
+export const browserTabsOf = (sessionId: string): BrowserTab[] => tabsBySession.get(sessionId) ?? [];
+
 /// Why the last open in a session failed, or `null`. Held here rather than
 /// in the pane, so every route that opens — the URL bar, a local server
 /// row, a link in the chat — reports through one place, and the next open
@@ -259,6 +262,13 @@ const openErrors = new Map<string, string>();
 
 export function useOpenError(sessionId: string): string | null {
   return useSyncExternalStore(subscribe, () => openErrors.get(sessionId) ?? null);
+}
+
+/// An open that went to another browser (#210) and failed, said where the
+/// pane says every other.
+export function noteOpenError(sessionId: string, error: unknown) {
+  openErrors.set(sessionId, String(error));
+  notify();
 }
 
 /// For a caller that answers a failed open some other way — the link

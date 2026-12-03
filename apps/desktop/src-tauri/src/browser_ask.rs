@@ -81,13 +81,14 @@ fn asks_bot(event: &AgentEvent) -> bool {
 struct Card<'a> {
     request_id: &'a str,
     site: &'a str,
+    app: bool,
     task: Option<&'a SecretTask>,
 }
 
 fn card_of(event: &AgentEvent) -> Option<Card<'_>> {
     match &event.payload {
-        AgentEventPayload::BrowserLoginRequested { request_id, site, task, .. } => {
-            Some(Card { request_id, site, task: task.as_ref() })
+        AgentEventPayload::BrowserLoginRequested { request_id, site, app, task, .. } => {
+            Some(Card { request_id, site, app: *app, task: task.as_ref() })
         }
         _ => None,
     }
@@ -125,13 +126,9 @@ pub async fn forget(session_id: &str) {
 /// `wain browser ask`: posts the card in the calling chat and answers at once.
 /// The chat's open card is closed as replaced, so a retry never leaves two.
 pub async fn request(ask: AskLogin, app: &Sink) -> Result<Response> {
-    // The Mac's sessions, and those of an app on Linux or Windows hosting the
-    // browser, browse in the app's own browser on the reader's screen: there
-    // is no server browser to hand over.
-    #[cfg(feature = "desktop")]
-    if cfg!(target_os = "macos") || crate::serve::host_browser() {
-        bail!("this session's browser is Wain's own, on the user's screen, not a server's. Ask them in chat to log in there, then end your turn.");
-    }
+    // While the app hosts browsing, this machine's sessions browse in its own
+    // browser: the card's Log in opens that one, in that app (#210).
+    let in_app = in_app();
     let what = ask.what.trim().to_string();
     if what.is_empty() {
         bail!("say what to log in to, like `wain browser ask \"Log in to linear.app\"`");
@@ -142,7 +139,7 @@ pub async fn request(ask: AskLogin, app: &Sink) -> Result<Response> {
         .with_context(|| format!("no session {}", ask.session_id))?;
     let url = match ask.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
         Some(url) => crate::headless::live::site_url(&url).map_err(anyhow::Error::msg)?,
-        None => agent_page(&crate::bots::browser_owner(&chat.session_id).await).context(
+        None => agent_page(&chat.session_id, in_app).await.context(
             "this session's browser has no page open. Open the login page first with `wain browser open <url>`, or pass --url.",
         )?,
     };
@@ -171,6 +168,7 @@ pub async fn request(ask: AskLogin, app: &Sink) -> Result<Response> {
         site: site.clone(),
         url,
         bot,
+        app: in_app,
         task: None,
     };
     let event = manager().log_event(&chat.session_id, chat.harness, payload, app).await?;
@@ -179,11 +177,30 @@ pub async fn request(ask: AskLogin, app: &Sink) -> Result<Response> {
     Ok(Response::LoginAsked { request_id, site, replaced, bot })
 }
 
+/// Whether this machine's sessions browse in the app's own browser right now.
+fn in_app() -> bool {
+    #[cfg(feature = "desktop")]
+    return crate::serve::host_browser();
+    #[cfg(not(feature = "desktop"))]
+    false
+}
+
 /// The page the agent's own tab shows, where it has one.
-fn agent_page(session_id: &str) -> Option<String> {
-    let tabs = crate::headless::tabs_payload(session_id);
+async fn agent_page(session_id: &str, in_app: bool) -> Option<String> {
+    let session_id = crate::bots::browser_owner(session_id).await;
+    #[cfg(feature = "desktop")]
+    if in_app {
+        let step = crate::orchestration::browser_step(&session_id, wain_proto::BrowserAction::Tabs).await.ok()?;
+        let Response::Browser { data, .. } = step else { return None };
+        return page_of(data.as_array()?.iter().find(|t| t["active"] == true)?);
+    }
+    let _ = in_app;
+    let tabs = crate::headless::tabs_payload(&session_id);
     let agent = tabs["agentTab"].as_i64()?;
-    let tab = tabs["tabs"].as_array()?.iter().find(|t| t["id"].as_i64() == Some(agent))?;
+    page_of(tabs["tabs"].as_array()?.iter().find(|t| t["id"].as_i64() == Some(agent))?)
+}
+
+fn page_of(tab: &serde_json::Value) -> Option<String> {
     tab["url"].as_str().filter(|u| u.starts_with("http")).map(str::to_string)
 }
 
@@ -206,9 +223,12 @@ pub async fn cancel(session_id: &str, app: &Sink) -> Result<Response> {
     Ok(Response::LoginCancelled { withdrawn: true })
 }
 
-fn done_prompt(site: &str) -> String {
+fn done_prompt(site: &str, in_app: bool) -> String {
+    // shortcut: an app's login stays in its session's own profile until logins
+    // are shared per Mac too; say "every session here" for both once they are.
+    let kept = if in_app { "The login is kept in this session's browser." } else { "The login is kept on this server, for every session here." };
     format!(
-        "The user logged in to {site} in this session's browser and clicked Done. The login is kept on this server, for every session here. \
+        "The user logged in to {site} in this session's browser and clicked Done. {kept} \
          Their Done means only that they think they are done: look at the page again before acting (`wain browser snapshot`), and if it still wants a login, say so and stop. \
          Never ask for their password in chat. Carry on with what you needed it for."
     )
@@ -251,6 +271,15 @@ pub async fn handed_back(session_id: &str, refused: bool, app: &Sink) {
     }
 }
 
+/// The reader's Done in the app's own browser (#210), the one Log in opens
+/// for a card with `app` set. A server browser's Done is `server_browser_done`.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn finish_browser_login(session_id: String, sink: Sink) -> Result<(), Fail> {
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    handed_back(&session_id, false, &sink).await;
+    Ok(())
+}
+
 /// Tells the agent and closes `session_id`'s own card, the one named by
 /// `request_id` where given. Answers whether there was one.
 async fn close_own(
@@ -268,11 +297,12 @@ async fn close_own(
     else {
         return Ok(false);
     };
-    let (id, site) = card_of(&open[at]).map(|c| (c.request_id.to_string(), c.site.to_string())).unwrap_or_default();
+    let (id, site, in_app) =
+        card_of(&open[at]).map(|c| (c.request_id.to_string(), c.site.to_string(), c.app)).unwrap_or_default();
     let item = store::get_session_index_item(session_id).await?.context("no such session")?;
     let prompt = match outcome {
         LoginOutcome::Done if refused => refused_prompt(&site),
-        LoginOutcome::Done => done_prompt(&site),
+        LoginOutcome::Done => done_prompt(&site, in_app),
         _ => declined_prompt(&site),
     };
     // Told before the card closes, so a send that fails leaves it open to retry.
@@ -344,6 +374,9 @@ pub struct BotAsk {
     pub reason: Option<String>,
     pub site: String,
     pub url: String,
+    /// The task browses in its machine's Wain app, which alone opens it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app: bool,
 }
 
 /// A task's ask answered here lately, so the bot's server draws its line.
@@ -359,10 +392,10 @@ pub async fn asks_for(children: &[String]) -> (Vec<BotAsk>, Vec<BotAnswered>) {
     let mut out = Vec::new();
     let cards: Vec<AgentEvent> = OPEN.lock().unwrap().clone();
     for event in cards.into_iter().filter(asks_bot) {
-        let AgentEventPayload::BrowserLoginRequested { request_id, what, reason, site, url, .. } = event.payload else { continue };
+        let AgentEventPayload::BrowserLoginRequested { request_id, what, reason, site, url, app, .. } = event.payload else { continue };
         let Ok(Some(item)) = store::get_session_index_item(&event.session_id).await else { continue };
         let Some(child) = crate::secrets::bot_root(&item).await.filter(|c| children.contains(c)) else { continue };
-        out.push(BotAsk { request_id, session_id: event.session_id, child, title: item.title, what, reason, site, url });
+        out.push(BotAsk { request_id, session_id: event.session_id, child, title: item.title, what, reason, site, url, app });
     }
     let answered = ANSWERED
         .lock()
@@ -411,6 +444,7 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
         site,
         url,
         bot: false,
+        app: ask.app,
         task: Some(task),
     };
     let event = manager().log_event(&chat_item.session_id, chat_item.harness, payload, app).await?;
@@ -502,6 +536,7 @@ mod tests {
                 site: "linear.app".into(),
                 url: "https://linear.app/login".into(),
                 bot,
+                app: false,
                 task,
             },
         }
@@ -522,6 +557,23 @@ mod tests {
         assert!(!own_card(&card("a", Some(task), false), "a"), "a card relayed into a bot's chat is the task's");
     }
 
+    /// The bot's server draws the card with no live word from the task's
+    /// machine, so the ask itself says the browser is that machine's app's.
+    #[test]
+    fn a_task_on_an_app_tells_its_bot_so_and_an_older_one_says_nothing() {
+        let ask = serde_json::json!({
+            "requestId": "t1", "sessionId": "task", "child": "task", "title": "Play Console",
+            "what": "Log in", "site": "play.google.com", "url": "https://play.google.com/console",
+        });
+        let old: BotAsk = serde_json::from_value(ask.clone()).unwrap();
+        assert!(!old.app);
+        let mut new = ask;
+        new["app"] = true.into();
+        let new: BotAsk = serde_json::from_value(new).unwrap();
+        assert!(new.app);
+        assert_eq!(serde_json::to_value(&old).unwrap().get("app"), None, "an older bot server reads the same shape");
+    }
+
     #[test]
     fn a_task_asking_its_bot_is_no_card_here() {
         assert!(asks_bot(&card("a", None, true)));
@@ -538,9 +590,10 @@ mod tests {
 
     #[test]
     fn the_prompts_send_the_agent_back_to_the_page_and_never_to_chat() {
-        let done = done_prompt("linear.app");
+        let done = done_prompt("linear.app", false);
         assert!(done.contains("look at the page again"));
         assert!(done.contains("every session here"));
+        assert!(!done_prompt("linear.app", true).contains("every session here"), "an app's login is not shared yet");
         assert!(done.contains("Never ask for their password in chat"));
         assert!(declined_prompt("linear.app").contains("Never ask for their password in chat"));
     }

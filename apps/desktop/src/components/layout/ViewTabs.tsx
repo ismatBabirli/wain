@@ -62,7 +62,14 @@ import {
   tint,
   type BrowserTab,
 } from "@/lib/browser";
-import { closeServerTab, useAgentDoing, useDrivingHere, useServerTabs, type ServerTab } from "@/lib/serverBrowser";
+import {
+  closeServerTab,
+  useAgentDoing,
+  useBrowserHome,
+  useDrivingHere,
+  useServerTabs,
+  type ServerTab,
+} from "@/lib/serverBrowser";
 
 /// A server tab's mark: the orb while the agent works in it, as a Mac page's
 /// favicon turns into one.
@@ -291,10 +298,14 @@ export default function ViewTabs({
   tasks,
   picks,
   subagents,
+  litPages,
 }: {
   subagents?: SubagentTabsProps;
-  /// Whose browser pages the row lists: a bot's tasks share the bot chat's.
+  /// Whose browser pages the row lists: a bot chat's, or the task lit in it.
   browserId?: string;
+  /// A task lit in a bot's row (#210): the pages are the task's, lit and
+  /// picked on the task's own view rather than the bot's.
+  litPages?: { tab: ViewTab; onChange: (tab: ViewTab) => void };
   /// A bot chat's Diff and Files picks.
   picks?: PickTabsProps;
   /// A bot chat's open tasks, after everything else in its row.
@@ -325,7 +336,10 @@ export default function ViewTabs({
   useServers();
   const server = machine && machine !== LOCAL ? serverName(machine) : null;
   const loadedPages = useBrowserTabs(browserId);
-  const pages = loadedPages ?? [];
+  // Only the browser the agent drives has tabs here (#210): a server's are its
+  // server tabs, another machine's app's are on that machine.
+  const home = useBrowserHome(browserId);
+  const pages = home === "server" || home === "app" ? [] : (loadedPages ?? []);
   const serverTabs = useServerTabs(browserId);
   const serverPicked = useServerPick(browserId);
   // Driving holds the agent, so a turn running reads as waiting on the reader.
@@ -341,6 +355,9 @@ export default function ViewTabs({
   // A task lit in the row puts every view of the bot's own out of it, though
   // `tab` still says which one the bot's chat goes back to.
   const own: ViewTab | null = tasks?.lit ? null : tab;
+  // The view the pages belong to: the lit task's, or the row's own.
+  const pageView: ViewTab | null = litPages ? litPages.tab : own;
+  const pageChange = litPages?.onChange ?? onChange;
 
   // The view on screen always has its tab, however it was reached — the Diff
   // button in the panel, a file link in the chat — so the row never shows a
@@ -356,7 +373,7 @@ export default function ViewTabs({
     bump();
   };
   const newTab = () => {
-    onChange("browser");
+    pageChange("browser");
     setPendingTab(browserId, true);
   };
   // From anywhere, whatever else is open: the chord every browser gives it.
@@ -399,12 +416,12 @@ export default function ViewTabs({
       key: `page:${page.id}`,
       icon: <Favicon tab={page} />,
       label: pageLabel(page, browserId),
-      active: own === "browser" && page.active && !pending && serverPicked === null,
+      active: pageView === "browser" && page.active && !pending && serverPicked === null,
       overlay: <AgentBeam tab={page.id} top />,
       fill: pageColour(page, browserId) ?? undefined,
       locked: page.id === recorded,
       pick: () => {
-        onChange("browser");
+        pageChange("browser");
         setPendingTab(browserId, false);
         if (!page.active) void activateTab(browserId, page.id);
       },
@@ -414,7 +431,7 @@ export default function ViewTabs({
       },
       duplicate: page.url
         ? () => {
-            onChange("browser");
+            pageChange("browser");
             setPendingTab(browserId, false);
             void openInBrowser(browserId, page.url, true).catch(() => undefined);
           }
@@ -425,11 +442,11 @@ export default function ViewTabs({
       key: `server:${t.id}`,
       icon: <ServerTabIcon sessionId={browserId} tab={t} />,
       label: t.title || hostOf(t.url),
-      active: own === "browser" && serverPicked === t.id,
+      active: pageView === "browser" && serverPicked === t.id,
       overlay: <ServerTabBeam sessionId={browserId} tab={t.id} />,
       machine: server ?? undefined,
       pick: () => {
-        onChange("browser");
+        pageChange("browser");
         selectServerTab(browserId, t.id);
       },
       close: () => void closeServerTab(browserId, t.id).catch(() => undefined),
@@ -438,9 +455,9 @@ export default function ViewTabs({
       key: `blank:${id}`,
       icon: parkedPages[id] ? <Favicon tab={parkedPages[id]} /> : <GlobeFilledIcon className={MARK} />,
       label: parkedPages[id] ? parkedPages[id].title || hostOf(parkedPages[id].url) : "New tab",
-      active: own === "browser" && blanks.active === id,
+      active: pageView === "browser" && blanks.active === id,
       pick: () => {
-        onChange("browser");
+        pageChange("browser");
         activateBlankTab(browserId, id);
       },
       close: () => {
@@ -542,7 +559,8 @@ export default function ViewTabs({
         <BotAvatar seed={task.sessionId} avatar={seededAvatar(task.sessionId)} className="block size-4 shrink-0 scale-[1.18]" />
       ),
       label: task.title,
-      active: tasks?.lit === task.sessionId,
+      // Not while one of its pages is: those are its own tabs now.
+      active: tasks?.lit === task.sessionId && !(litPages && pageView === "browser"),
       prefetch: task.sessionId,
       pick: () => tasks?.onPick(task.sessionId),
       close: () => {
@@ -667,7 +685,8 @@ export default function ViewTabs({
   const splittable = (item: Item) =>
     !item.group &&
     /^(page:|changes$|file:|task:|pick:|pickfile:)/.test(item.key) &&
-    (SPLITS_PAGES || !item.key.startsWith("page:"));
+    // A lit task's pages are its own, and a split here is the bot's row's.
+    ((SPLITS_PAGES && !litPages) || !item.key.startsWith("page:"));
 
   const drag = useDragReorder(
     items,

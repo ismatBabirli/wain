@@ -69,12 +69,12 @@ struct LocalServersView: View {
         }
     }
 
-    /// A server session's own browser gets a section of its own (#168). This
-    /// Mac's sessions browse in the app's browser while it is open, so its
-    /// server shows one only once it holds tabs of its own.
+    /// A server session's own browser gets a section of its own (#168). A
+    /// Mac's sessions browse in its app's browser while it is open, which the
+    /// section says (#210); with the app closed it shows once it holds tabs.
     private var browserShown: Bool {
         guard let welcome = store.connection(key.server)?.welcome else { return false }
-        return !welcome.isApp || store.browsers.list(key)?.tabs.isEmpty == false
+        return !welcome.isApp || store.browsers.appHosted.contains(key.server) || store.browsers.list(key)?.tabs.isEmpty == false
     }
 
     @ViewBuilder private var content: some View {
@@ -314,7 +314,14 @@ private struct ServerBrowserSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             SectionLabel(text: "\(name)'s browser", glyph: true)
-            if !live {
+            if store.browsers.appHosted.contains(key.server) {
+                // Its pages are in the Wain app on that machine (#210), alone.
+                Text("Open Wain on \(name) to see this session's pages.")
+                    .font(Theme.Font.subhead).foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+            } else if !live {
                 Text("Update \(name) to watch and drive its browser here.")
                     .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
                     .padding(.horizontal, Theme.Space.xs)
@@ -386,7 +393,7 @@ private struct ServerBrowserSection: View {
                     .keyboardType(.URL)
                     .submitLabel(.go)
                     .onSubmit(submit)
-                    .font(Theme.Font.body).foregroundStyle(Theme.text)
+                    .font(Theme.Font.subhead).foregroundStyle(Theme.text)
                     .padding(.horizontal, Theme.Space.m)
                     .frame(height: 40)
                     .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).strokeBorder(Theme.border))

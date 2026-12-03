@@ -1173,7 +1173,10 @@ impl Live {
         let secrets = crate::secrets::open_cards();
         let logins = crate::browser_ask::open_cards();
         let browsers: Vec<&Value> = self.browsers.values().collect();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers })
+        // Whether this machine's sessions browse in its app's own browser right
+        // now, which no client can see from here (#210); `app_browser` moves it.
+        let app_browser = host_browser();
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers, "appBrowser": app_browser })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -1900,6 +1903,7 @@ async fn connection(
     if let Some(offer) = offer {
         host_list().offer(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
         let _ = sink.emit("host_changed", Value::Null);
+        let _ = sink.emit("app_browser", json!({ "on": host_browser() }));
         // This server writes the machine list itself while no app is
         // connected, so the copy the app read at launch may be stale (#760).
         tokio::spawn(host_call("reload_servers", Value::Null));
@@ -2006,6 +2010,7 @@ async fn connection(
     if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.
         let _ = sink.emit("host_changed", Value::Null);
+        let _ = sink.emit("app_browser", json!({ "on": host_browser() }));
     }
     match left {
         Left::Unseen => {}
@@ -2324,6 +2329,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Log in is the live view's take; Done answers the card there.
         decline_browser_login(session_id: String, request_id: String) =>
             crate::browser_ask::decline_browser_login(session_id, request_id, sink).await;
+        // A card asking for the app's own browser: Done is the app's to send.
+        finish_browser_login(session_id: String) => crate::browser_ask::finish_browser_login(session_id, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
             crate::issues::card::approve_issue(session_id, card_id, number, sink).await;
         send_issue_to_bot(bot_id: String, issue: crate::issues::IssueRef, note: Option<String>) =>
@@ -2589,6 +2596,7 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{json, Value};
         use tokio_tungstenite::tungstenite::Message;
+        let _one = HOSTING.lock().await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -2638,6 +2646,70 @@ mod tests {
         );
         drop(older);
         tokio::time::timeout(wait, host_changed.recv()).await.expect("the last host's leaving is heard");
+    }
+
+    /// Held by each test that offers to host: the host list is the process's.
+    static HOSTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A reader's link from another machine opens in the app as the reader's
+    /// own tab (#210), never as the agent's `tab new`, which claims the tab.
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn a_link_from_elsewhere_opens_in_the_app_as_the_readers_tab() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+        let _one = HOSTING.lock().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (changed, mut host_changed) = tokio::sync::mpsc::unbounded_channel();
+        let sink = crate::sink::Sink::new(move |event, _| {
+            if event == "host_changed" {
+                let _ = changed.send(());
+            }
+        });
+        let file = std::env::temp_dir().join("wain-no-tunnel-url");
+        tokio::spawn(super::listen(listener, Default::default(), sink, "t".into(), file.into(), true));
+        let wait = std::time::Duration::from_secs(10);
+        let host = json!({ "v": super::PROTOCOL, "token": "t", "host": { "browser": true } });
+        let (mut app, _) = crate::machines::admit_with(&url, host).await.unwrap();
+        tokio::time::timeout(wait, host_changed.recv()).await.unwrap();
+        let (mut reader, _) = crate::machines::admit_with(&url, json!({ "v": super::PROTOCOL, "token": "t" })).await.unwrap();
+
+        let open = json!({ "id": 1, "cmd": "server_browser_open", "args": { "sessionId": "s210", "url": "example.com" } });
+        reader.send(Message::text(open.to_string())).await.unwrap();
+        let asked = tokio::time::timeout(wait, async {
+            loop {
+                let Some(text) = super::frame_in(app.next().await.unwrap().unwrap()) else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+                let Some(call) = frame.get("call").and_then(Value::as_u64) else { continue };
+                app.send(Message::text(json!({ "reply": call, "ok": null }).to_string())).await.unwrap();
+                if frame["cmd"] != "reload_servers" {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the app is asked");
+        assert_eq!(asked["cmd"], "open_tab", "{asked}");
+        assert_eq!(asked["args"]["sessionId"], "s210");
+        assert!(asked["args"]["url"].as_str().unwrap().starts_with("https://example.com"), "{asked}");
+
+        let answer = tokio::time::timeout(wait, async {
+            loop {
+                let Some(text) = super::frame_in(reader.next().await.unwrap().unwrap()) else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+                if frame["id"] == 1 {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the reader is answered");
+        assert_eq!(answer["ok"], json!({ "tab": null, "app": true }), "{answer}");
+        drop(app);
+        tokio::time::timeout(wait, host_changed.recv()).await.expect("the host's leaving is heard");
     }
 
     #[test]
@@ -2857,6 +2929,14 @@ mod tests {
         crate::usage::note_for_test(reading);
         let usage = Live::default().payload()["usage"].clone();
         assert!(usage.as_array().unwrap().iter().any(|r| r["harness"] == "codex"), "{usage}");
+    }
+
+    /// A client tells where a session's browser is from this, never from a
+    /// guess: with no app hosting, the sessions here browse in this server's.
+    #[tokio::test]
+    async fn live_state_says_whether_the_app_hosts_browsing() {
+        let _one = HOSTING.lock().await;
+        assert_eq!(Live::default().payload()["appBrowser"], false);
     }
 
     #[test]

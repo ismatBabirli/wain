@@ -71,7 +71,9 @@ fun LoginCard(key: SessionKey, request: LoginRequest, asker: SecretParty?, modif
     // A relayed card drives its task's browser, where the phone can reach that task.
     val target = if (request.task == null) key else asker?.key
     val machine = request.task?.machine?.ifEmpty { null } ?: store.name(key.server)
-    val canLogIn = openBrowser != null && target != null
+    // The Wain app's own browser on the asker's machine (#210), which no phone shows: the card says where.
+    val inApp = request.app || (target != null && store.browserState.appHosted[target.server] == true)
+    val canLogIn = openBrowser != null && target != null && !inApp
 
     fun decline() {
         if (declining) return
@@ -112,7 +114,7 @@ fun LoginCard(key: SessionKey, request: LoginRequest, asker: SecretParty?, modif
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                asker?.let { party ->
+                asker?.takeIf { !inApp }?.let { party ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val open = LocalOpenSession.current
                         Row(
@@ -134,13 +136,18 @@ fun LoginCard(key: SessionKey, request: LoginRequest, asker: SecretParty?, modif
                             Icon(Icons.Filled.Lock, null, Modifier.size(15.dp), tint = Wain.text)
                             Text(request.what, style = Wain.Font.subhead.copy(fontWeight = FontWeight.SemiBold))
                         }
-                        if (asker == null) declineButton()
+                        if (asker == null || inApp) declineButton()
                     }
-                    request.reason?.takeIf { it.isNotBlank() }?.let { Text(it, style = Wain.Font.subhead.copy(color = Wain.secondary)) }
+                    if (inApp) {
+                        asker?.let { Text("Requested by ${it.title}", style = Wain.Font.subhead.copy(color = Wain.secondary), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    } else {
+                        request.reason?.takeIf { it.isNotBlank() }?.let { Text(it, style = Wain.Font.subhead.copy(color = Wain.secondary)) }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Outlined.Dns, null, Modifier.size(15.dp), tint = Wain.secondary)
                         Text("in $machine's browser", style = Wain.Font.subhead.copy(color = Wain.secondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    if (inApp) Text("Open this request in Wain on $machine. Sign in, then click Done.", style = Wain.Font.subhead.copy(color = Wain.text))
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -169,7 +176,7 @@ fun LoginCard(key: SessionKey, request: LoginRequest, asker: SecretParty?, modif
             }
         }
         Text(
-            if (openBrowser == null) "Log in from Wain on your computer: this build can't drive $machine's browser yet."
+            if (openBrowser == null && !inApp) "Log in from Wain on your computer: this build can't drive $machine's browser yet."
             else "You type into $machine's browser. Your password stays out of chat. Every session on $machine can use the login once you're done.",
             Modifier.padding(horizontal = 16.dp),
             style = Wain.Font.footnote.copy(color = Wain.tertiary),

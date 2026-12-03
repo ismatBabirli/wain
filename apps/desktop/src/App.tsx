@@ -52,7 +52,7 @@ import {
   setPickHandler,
   useBrowserTabs,
 } from "@/lib/browser";
-import { drivingHere, navServer, startServerBrowsers } from "@/lib/serverBrowser";
+import { browserHome, drivingHere, navServer, openInHome, startServerBrowsers } from "@/lib/serverBrowser";
 import { openLink, setLinkOpener } from "@/lib/openLink";
 import { repoChanged } from "@/lib/prSync";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -2144,10 +2144,12 @@ function App() {
   useEffect(() => {
     if (!browserWanted) return;
     if (browserWanted !== selectedSessionId) return setBrowserWanted(null);
-    if (!browserTabs?.some((tab) => tab.active)) return;
+    // A browser on another machine (#210) shows its own tab, or says where it is.
+    const elsewhere = !!browserSession && ["server", "app"].includes(browserHome(browserSession));
+    if (!elsewhere && !browserTabs?.some((tab) => tab.active)) return;
     setViewTabs((prev) => ({ ...prev, [browserWanted]: "browser" }));
     setBrowserWanted(null);
-  }, [browserWanted, browserTabs, selectedSessionId]);
+  }, [browserWanted, browserTabs, selectedSessionId, browserSession]);
   // The main column's Browser view is the panel's browser expanded. Arriving
   // on it closes the pane, whatever tab the pane was on: the reader came for
   // the full width. ⌘E brings it back beside the page, and leaving gives back
@@ -2897,8 +2899,8 @@ function App() {
 
   // A link in the transcript opens as a new tab in the titlebar's row and
   // flips the main column to the Browser view, leaving the side panel alone.
-  // A task lit in a bot's row is no exception: the row is the bot's, so the
-  // page lands in the bot's browser and the bot's chat is lit to show it.
+  // A task lit in a bot's row is no exception (#210): the page lands in the
+  // task's own browser, on its own machine, and the row shows its pages.
   // ⌘-click, or no session to hold one, goes to the system browser.
   useEffect(() => {
     setLinkOpener((url, { external }) => {
@@ -2909,21 +2911,28 @@ function App() {
       // The session is named outright: the read lands after an await, and by
       // then the reader may be on another session whose pane must stay put.
       const sessionId = selectedSessionId;
-      const row = rowOf(sessionId);
-      const browser = row === sessionId ? browserSession : (botBrowser(bots, sessionIndexItems, row) ?? row);
+      const browser = browserSession;
+      // A browser on the session's own machine needs no forward: its
+      // localhost is the session's.
+      if (!external && (browserHome(browser) === "server" || browserHome(browser) === "app")) {
+        void openInHome(browser, url).then(
+          () => {
+            trackBrowserOpen(url);
+            setBrowserWanted(sessionId);
+          },
+          () => void openUrl(url).catch(console.error),
+        );
+        return;
+      }
       const gen = navGen.current;
-      // Forwarded off the clicked session's machine, which a bot's task need
-      // not share with the bot.
+      // Forwarded off the clicked session's machine.
       void reachableUrl(sessionId, url).then(
         (reached) => {
           if (external) return void openUrl(reached).catch(console.error);
           void openInBrowser(browser, reached, true)
             .then(() => {
               trackBrowserOpen(reached);
-              if (row === sessionId) return setBrowserWanted(sessionId);
-              if (gen !== navGen.current) return;
-              setBrowserWanted(row);
-              void handleSelectSessionIndexItem(row);
+              if (gen === navGen.current) setBrowserWanted(sessionId);
             })
             .catch(() => {
               // Answered by the system browser, so the pane has nothing to say.
@@ -2939,7 +2948,7 @@ function App() {
       );
     });
     return () => setLinkOpener(null);
-  }, [selectedSessionId, browserSession, rowOf, bots, sessionIndexItems, handleSelectSessionIndexItem, navGen, setError]);
+  }, [selectedSessionId, browserSession, navGen, setError]);
 
   // An element picked in the page lands in that session's draft, and the
   // composer is brought on screen to show it — off the full view and onto
@@ -4097,6 +4106,12 @@ function App() {
       if (id === selectedSessionId) return flip();
       void (selectedBot ? openTask(id) : handleSelectSessionIndexItem(id)).then(flip);
     },
+    // Always selects: a pane's Done calls this long after the click that kept
+    // it, when the selection it would compare against is stale.
+    showChat: (id) => {
+      setViewTabs((prev) => ({ ...prev, [id]: "chat" }));
+      void handleSelectSessionIndexItem(id);
+    },
   };
 
   const paneChat: PaneChat = {
@@ -4443,10 +4458,12 @@ function App() {
           )}
           {!pageOpen && shownSession && rowSession && (
             <ViewTabs
-              // With a task tab lit, still the bot's row: its chat, pages and
-              // files, the task tabs after them.
+              // With a task tab lit, still the bot's row: its chat and files,
+              // the task tabs after them. Its pages follow the lit session
+              // (#210): a task's are its own, on its own machine.
               sessionId={rowSession.sessionId}
-              browserId={browserOf(rowSession.sessionId)}
+              browserId={stripOwner && browserSession ? browserSession : browserOf(rowSession.sessionId)}
+              litPages={stripOwner ? { tab: viewTab, onChange: setViewTab } : undefined}
               // The group's name over a grid, for the reason the header gave:
               // each pane already names its own session. The project is left
               // off where the sidebar is already filtered down to it.

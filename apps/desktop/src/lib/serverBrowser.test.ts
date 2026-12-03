@@ -10,8 +10,12 @@ vi.mock("@/lib/transport", () => ({
     handlers.set(event, handler);
     return Promise.resolve(() => undefined);
   },
-  serverOfSession: () => "vps",
+  // "here" is a session on this app's own server; every other is on vps.
+  serverOfSession: (id: string) => (id === "here" ? "local" : "vps"),
+  onSessionNoted: () => () => undefined,
 }));
+const servers: { id: string; liveBrowser: boolean }[] = [];
+vi.mock("@/lib/servers", () => ({ remoteServers: () => servers, subscribeServers: () => () => undefined }));
 
 const sb = await import("@/lib/serverBrowser");
 const browser = await import("@/lib/browser");
@@ -195,6 +199,82 @@ describe("setupView", () => {
     invoke.mockClear();
     await sb.retrySetup("vps");
     expect(invoke).toHaveBeenCalledWith("server_browser_setup_retry", {});
+  });
+});
+
+describe("where a session's browser lives (#210)", () => {
+  it("is this app's own here, a server's with live view, an older server's without, and its app's while it hosts", () => {
+    sb.startServerBrowsers();
+    servers.splice(0, servers.length, { id: "vps", liveBrowser: false });
+    expect(sb.browserHome("here")).toBe("here");
+    expect(sb.browserHome("t1")).toBe("old");
+    servers[0].liveBrowser = true;
+    expect(sb.browserHome("t1")).toBe("server");
+    handlers.get("app_browser")!({ server: "vps", payload: { on: true } });
+    expect(sb.browserHome("t1")).toBe("app");
+    // An app on this machine's own server is this app: its pages are here.
+    handlers.get("app_browser")!({ server: "local", payload: { on: true } });
+    expect(sb.browserHome("here")).toBe("here");
+    handlers.get("live_state")!({ server: "vps", payload: { browsers: [] } });
+    expect(sb.browserHome("t1")).toBe("server");
+    handlers.get("live_state")!({ server: "vps", payload: { browsers: [], appBrowser: true } });
+    expect(sb.browserHome("t1")).toBe("app");
+    handlers.get("app_browser")!({ server: "vps", payload: { on: false } });
+  });
+
+  it("opens a link in the browser its agent drives", async () => {
+    servers.splice(0, servers.length, { id: "vps", liveBrowser: true });
+    invoke.mockClear();
+    invoke.mockImplementation(async (cmd: string) => (cmd === "server_browser_open" ? { tab: 4 } : null));
+    await sb.openInHome("t2", "http://localhost:5173/");
+    expect(invoke).toHaveBeenCalledWith("server_browser_open", { sessionId: "t2", url: "http://localhost:5173/" });
+    expect(browser.serverPick("t2")).toBe(4);
+
+    handlers.get("app_browser")!({ server: "vps", payload: { on: true } });
+    invoke.mockImplementation(async (cmd: string) => (cmd === "server_browser_open" ? { tab: null, app: true } : null));
+    await sb.openInHome("t3", "https://example.com/");
+    expect(invoke).toHaveBeenCalledWith("server_browser_open", { sessionId: "t3", url: "https://example.com/" });
+    expect(browser.serverPick("t3")).toBe(null);
+    handlers.get("app_browser")!({ server: "vps", payload: { on: false } });
+
+    invoke.mockClear();
+    await sb.openInHome("here", "https://example.com/");
+    expect(invoke).toHaveBeenCalledWith("browser_open", { sessionId: "here", url: "https://example.com/", newTab: true });
+  });
+
+  it("sends a login card's Log in to the browser the asker drives", () => {
+    expect(sb.loginOpens("here", true)).toBe("here");
+    expect(sb.loginOpens("server", false)).toBe("take");
+    // The app it asked from has quit since: its server's own browser took over.
+    expect(sb.loginOpens("server", true)).toBe("take");
+    expect(sb.loginOpens("app", false)).toBe("there");
+    expect(sb.loginOpens("old", false)).toBe("take");
+    // A machine this app holds no live word from, which said its app hosts.
+    expect(sb.loginOpens("old", true)).toBe("there");
+  });
+
+  it("answers an app browser's login with its Done, then goes back to the card", async () => {
+    const back = vi.fn();
+    sb.startAppLogin("here", { machine: "macbook", requestId: "r1", back });
+    invoke.mockClear();
+    invoke.mockImplementation(async () => null);
+    await sb.finishAppLogin("here");
+    expect(invoke).toHaveBeenCalledWith("finish_browser_login", { sessionId: "here" });
+    expect(back).toHaveBeenCalled();
+  });
+
+  it("takes the strip down when its card is answered any other way", () => {
+    sb.startServerBrowsers();
+    sb.startAppLogin("here", { machine: "macbook", requestId: "r2" });
+    const answered = (requestId: string) =>
+      handlers.get("agent_event")!({
+        server: "local",
+        payload: { sessionId: "bot", payload: { type: "browser_login_answered", requestId, site: "x", outcome: "declined" } },
+      });
+    answered("other");
+    expect(sb.appLoginOf("here")).not.toBe(null);
+    answered("r2");
+    expect(sb.appLoginOf("here")).toBe(null);
   });
 });
 

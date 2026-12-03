@@ -17,6 +17,9 @@ export type SecretParties = {
   /// Opens a session on its Browser view, as a login card's Log in does; a
   /// bot's task opens in its row.
   showBrowser: (sessionId: string) => void;
+  /// Back to a session's chat, where a login card's Done in the app's own
+  /// browser returns the reader to the card (#210).
+  showChat: (sessionId: string) => void;
 };
 
 export const SecretPartiesContext = createContext<SecretParties>({
@@ -24,6 +27,7 @@ export const SecretPartiesContext = createContext<SecretParties>({
   open: () => {},
   browserOf: (sessionId) => sessionId,
   showBrowser: () => {},
+  showChat: () => {},
 });
 
 export function useSecretParties(): SecretParties {
