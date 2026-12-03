@@ -255,11 +255,25 @@ describe("where a session's browser lives (#210)", () => {
 
   it("answers an app browser's login with its Done, then goes back to the card", async () => {
     const back = vi.fn();
-    sb.startAppLogin("here", { machine: "macbook", back });
+    sb.startAppLogin("here", { machine: "macbook", requestId: "r1", back });
     invoke.mockClear();
     invoke.mockImplementation(async () => null);
     await sb.finishAppLogin("here");
     expect(invoke).toHaveBeenCalledWith("finish_browser_login", { sessionId: "here" });
     expect(back).toHaveBeenCalled();
+  });
+
+  it("takes the strip down when its card is answered any other way", () => {
+    sb.startServerBrowsers();
+    sb.startAppLogin("here", { machine: "macbook", requestId: "r2" });
+    const answered = (requestId: string) =>
+      handlers.get("agent_event")!({
+        server: "local",
+        payload: { sessionId: "bot", payload: { type: "browser_login_answered", requestId, site: "x", outcome: "declined" } },
+      });
+    answered("other");
+    expect(sb.appLoginOf("here")).not.toBe(null);
+    answered("r2");
+    expect(sb.appLoginOf("here")).toBe(null);
   });
 });

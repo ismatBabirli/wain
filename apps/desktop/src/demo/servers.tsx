@@ -33,6 +33,7 @@ const local = connect(
   // browser, as the Mac's server hands them to the app's CEF.
   (cmd, args) => {
     if (cmd === "request" && (args as { cmd?: string }).cmd === "browser") return answerStep(args as never);
+    if (cmd === "open_tab") return answerPane("browser_open", { ...(args as object), newTab: true }).value;
     throw `the demo answers no ${cmd}`;
   },
 );

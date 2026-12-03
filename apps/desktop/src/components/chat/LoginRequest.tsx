@@ -65,7 +65,7 @@ export default function LoginRequest({
         const tabs = browserTabsOf(browser);
         const onSite = tabs.find((t) => t.active && siteOf(t.url) === site) ?? tabs.find((t) => siteOf(t.url) === site);
         await (onSite ? activateTab(browser, onSite.id) : openInBrowser(browser, url, true));
-        startAppLogin(browser, { machine, back: () => parties.showChat(sessionId) });
+        startAppLogin(browser, { machine, requestId, back: () => parties.showChat(sessionId) });
       } else if (opens === "take") {
         // Sized once the pane is up, as logging in ahead is; the take is what matters first.
         await takeForLogin(browser, site, url, metricsOf(window.innerWidth * 0.6, window.innerHeight * 0.7));

@@ -2596,6 +2596,7 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{json, Value};
         use tokio_tungstenite::tungstenite::Message;
+        let _one = HOSTING.lock().await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -2645,6 +2646,70 @@ mod tests {
         );
         drop(older);
         tokio::time::timeout(wait, host_changed.recv()).await.expect("the last host's leaving is heard");
+    }
+
+    /// Held by each test that offers to host: the host list is the process's.
+    static HOSTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A reader's link from another machine opens in the app as the reader's
+    /// own tab (#210), never as the agent's `tab new`, which claims the tab.
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn a_link_from_elsewhere_opens_in_the_app_as_the_readers_tab() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+        let _one = HOSTING.lock().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (changed, mut host_changed) = tokio::sync::mpsc::unbounded_channel();
+        let sink = crate::sink::Sink::new(move |event, _| {
+            if event == "host_changed" {
+                let _ = changed.send(());
+            }
+        });
+        let file = std::env::temp_dir().join("wain-no-tunnel-url");
+        tokio::spawn(super::listen(listener, Default::default(), sink, "t".into(), file.into(), true));
+        let wait = std::time::Duration::from_secs(10);
+        let host = json!({ "v": super::PROTOCOL, "token": "t", "host": { "browser": true } });
+        let (mut app, _) = crate::machines::admit_with(&url, host).await.unwrap();
+        tokio::time::timeout(wait, host_changed.recv()).await.unwrap();
+        let (mut reader, _) = crate::machines::admit_with(&url, json!({ "v": super::PROTOCOL, "token": "t" })).await.unwrap();
+
+        let open = json!({ "id": 1, "cmd": "server_browser_open", "args": { "sessionId": "s210", "url": "example.com" } });
+        reader.send(Message::text(open.to_string())).await.unwrap();
+        let asked = tokio::time::timeout(wait, async {
+            loop {
+                let Some(text) = super::frame_in(app.next().await.unwrap().unwrap()) else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+                let Some(call) = frame.get("call").and_then(Value::as_u64) else { continue };
+                app.send(Message::text(json!({ "reply": call, "ok": null }).to_string())).await.unwrap();
+                if frame["cmd"] != "reload_servers" {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the app is asked");
+        assert_eq!(asked["cmd"], "open_tab", "{asked}");
+        assert_eq!(asked["args"]["sessionId"], "s210");
+        assert!(asked["args"]["url"].as_str().unwrap().starts_with("https://example.com"), "{asked}");
+
+        let answer = tokio::time::timeout(wait, async {
+            loop {
+                let Some(text) = super::frame_in(reader.next().await.unwrap().unwrap()) else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap_or_default();
+                if frame["id"] == 1 {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the reader is answered");
+        assert_eq!(answer["ok"], json!({ "tab": null, "app": true }), "{answer}");
+        drop(app);
+        tokio::time::timeout(wait, host_changed.recv()).await.expect("the host's leaving is heard");
     }
 
     #[test]

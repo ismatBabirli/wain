@@ -433,9 +433,11 @@ nobody. A frame never enters the event broadcast; it goes to its watchers alone.
 **The Mac's own server** answers these only while the app is closed: with it
 open, its sessions browse in the app's CEF under the same profile directories,
 and a second Chromium on one would fight it for the profile lock. The one
-exception is `server_browser_open`, which hands the URL to the app as a new tab
-(#210) and answers `{"tab": null, "app": true}`, so a link opened from another
-machine lands in the browser the agent drives.
+exception is `server_browser_open`, which hands the URL to the app (#210) and
+answers `{"tab": null, "app": true}`, so a link opened from another machine
+lands in the browser the agent drives. It goes as the host call `open_tab`, the
+reader's tab as the app's URL bar opens one, never the agent's `tab new`, which
+would make it the tab the agent's next verb lands on.
 
 **Logging in ahead** is `server_browser_open {sessionId, url}` (`https://` added
 to a bare host, `http://` to localhost or a bare address, as the Mac's URL bar

@@ -6,6 +6,7 @@ import { channel } from "@/lib/channel";
 import { IS_MAC } from "@/lib/platform";
 import { remoteServers, subscribeServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, onSessionNoted, serverOfSession, type ServerId } from "@/lib/transport";
+import type { AgentEvent } from "@/types/events";
 
 /// A server session's own browser (#168): the headless Chromium its agent
 /// drives on that server, watched here as a stream of frames and driven by
@@ -94,6 +95,14 @@ export function startServerBrowsers() {
   void listen<{ on: boolean }>("app_browser", ({ server, payload }) => {
     if (payload.on) appHosts.add(server);
     else appHosts.delete(server);
+    notify();
+  });
+  // A card answered any other way than the strip's Done (declined,
+  // withdrawn, replaced) takes the strip down with it.
+  void listen<AgentEvent>("agent_event", ({ payload: event }) => {
+    const answered = event.payload;
+    if (answered.type !== "browser_login_answered") return;
+    for (const [browserId, login] of appLogins) if (login.requestId === answered.requestId) appLogins.delete(browserId);
     notify();
   });
   void listen<{ browsers?: Payload[]; appBrowser?: boolean }>("live_state", ({ server, payload }) => {
@@ -190,7 +199,7 @@ export function loginOpens(home: BrowserHome, app: boolean): "here" | "take" | "
 /// A login card's Log in that opened this app's own browser (#210), by the
 /// browser it opened: the pane's strip names the machine, and its Done
 /// answers the card and goes `back` to it.
-export type AppLogin = { machine: string; back?: () => void };
+export type AppLogin = { machine: string; requestId: string; back?: () => void };
 const appLogins = new Map<string, AppLogin>();
 
 export function startAppLogin(browserId: string, login: AppLogin) {
@@ -198,8 +207,10 @@ export function startAppLogin(browserId: string, login: AppLogin) {
   notify();
 }
 
+export const appLoginOf = (browserId: string): AppLogin | null => appLogins.get(browserId) ?? null;
+
 export function useAppLogin(browserId: string): AppLogin | null {
-  return useSyncExternalStore(subscribe, () => appLogins.get(browserId) ?? null);
+  return useSyncExternalStore(subscribe, () => appLoginOf(browserId));
 }
 
 /// The strip's Done: the session's server tells the agent and closes its card.

@@ -958,13 +958,16 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let url = site_url(&url)?;
             // The app's browser is the session's while it hosts (#210): a link
             // opened from another machine lands where the agent will see it.
+            // The reader's tab, never the agent's: `wain browser tab new` would
+            // make it the one the agent's next verb lands on.
             #[cfg(feature = "desktop")]
             if crate::serve::host_browser() {
                 return Ok(later(async move {
-                    let step = wain_proto::BrowserAction::TabNew { url: Some(url) };
-                    match crate::orchestration::browser_step(&session_id, step).await.map_err(|e| format!("{e:#}"))? {
-                        wain_proto::Response::Error { message } => Err(message),
-                        _ => Ok(json!({ "tab": null, "app": true })),
+                    let session_id = crate::bots::browser_owner(&session_id).await;
+                    match crate::serve::host_call("open_tab", json!({ "sessionId": session_id, "url": url })).await {
+                        Some(Ok(_)) => Ok(json!({ "tab": null, "app": true })),
+                        Some(Err(e)) => Err(e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())),
+                        None => Err("Wain isn't running.".into()),
                     }
                 }));
             }

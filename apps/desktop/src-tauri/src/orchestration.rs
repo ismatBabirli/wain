@@ -1558,6 +1558,22 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
             crate::servers::reload().await;
             Ok(serde_json::Value::Null)
         }
+        // A reader's link from another machine (#210), opened as this app's
+        // URL bar opens one: never made the agent's tab.
+        "open_tab" => {
+            let session = args["sessionId"].as_str().ok_or("open_tab wants a sessionId")?.to_string();
+            let url = args["url"].as_str().ok_or("open_tab wants a url")?.to_string();
+            #[cfg(feature = "cef")]
+            return tokio::task::spawn_blocking(move || crate::cef::browser_open(session, url, true, None))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|()| serde_json::Value::Null);
+            #[cfg(not(feature = "cef"))]
+            {
+                let _ = (session, url);
+                Err("This Wain has no browser.".into())
+            }
+        }
         "island_links" => serde_json::to_value(crate::servers::island_links()).map_err(|e| e.to_string()),
         // `wain session new --machine cloud`, which the server cannot start
         // itself: the cloud connections and their `servers.json` rows are the app's.
