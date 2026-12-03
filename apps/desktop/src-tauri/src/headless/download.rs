@@ -238,9 +238,11 @@ impl Which {
     }
 }
 
-/// `<home>/chromium`, under `WAIN_HOME` where that is set.
+/// `<home>/chromium`, under `WAIN_HOME` where that is set. Absolute, since
+/// a relative `WAIN_HOME` would leave every path below it to resolve against
+/// whichever folder a child runs in: the reader's Xvfb runs in its own.
 async fn dir() -> Result<PathBuf> {
-    Ok(crate::store::get_home_app_dir().await?.join("chromium"))
+    Ok(std::path::absolute(crate::store::get_home_app_dir().await?)?.join("chromium"))
 }
 
 fn binary_in(version_dir: &Path, zip: &Zip) -> PathBuf {

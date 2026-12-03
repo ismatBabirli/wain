@@ -57,6 +57,10 @@ case $cmd in
       done
     done
     apt update
+    # The image's own packages up to the snapshot's, so every library the pack
+    # takes is the snapshot's and its source is there: the image's libkrb5-3
+    # was a version the snapshot's sources no longer carry.
+    apt upgrade -y >/dev/null
     ;;
 
   install)
@@ -144,7 +148,7 @@ case $cmd in
       fi
     done
     perl -0777 -pi -e '
-      s|\x00/usr/bin\x00/usr/share/X11/xkb\x00|"\x00.".("\x00" x 7)."\x00/usr/share/X11/xkb\x00"|e or die "no xkbcomp folder\n";
+      s|\x00/usr/bin\x00|"\x00.".("\x00" x 7)."\x00"|e or die "no xkbcomp folder\n";
       s|\x00/var/lib/xkb/\x00|"\x00./".("\x00" x 11)."\x00"|e or die "no keymap folder\n";
     ' "$xvfb"
     ;;

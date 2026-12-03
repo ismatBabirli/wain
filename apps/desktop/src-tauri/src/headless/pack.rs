@@ -559,6 +559,7 @@ mod tests {
             assert!(pin.url.starts_with("https://downloads.wainhq.com/"));
             assert_eq!(pin.sha256.len(), 64);
             assert!(pin.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(pin.size > 1 && pin.sha256.bytes().any(|b| b != b'0'), "{} is a placeholder pin", pin.url);
         }
     }
 
