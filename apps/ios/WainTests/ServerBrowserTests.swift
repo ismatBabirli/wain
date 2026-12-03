@@ -112,5 +112,20 @@ final class ServerBrowserTests: XCTestCase {
         XCTAssertEqual(bareURL(list.tabs[0].url), "linear.app/login")
         XCTAssertEqual(bareURL("http://localhost:8765/"), "localhost:8765")
         XCTAssertEqual(bareURL("https://www.example.com/a/"), "example.com/a/")
+        XCTAssertNil(list.tabs[0].googleRefused)
+    }
+
+    func testReadsGoogleRefusingATab() throws {
+        let list = try JSONDecoder().decode(ServerBrowserList.self, from: Data(#"""
+        {"sessionId":"s","tabs":[{"id":1,"url":"https://accounts.google.com/v3/signin/rejected","title":"Couldn't sign you in","googleRefused":true}]}
+        """#.utf8))
+        XCTAssertEqual(list.tabs[0].googleRefused, true)
+    }
+
+    func testPointsTheReaderAtAMacByTheNameMachinesLists() {
+        XCTAssertEqual(googleRefusedLine(server: "worker-ai", mac: "Ismats-MacBook-Pro"),
+                       "Google won't sign you in on worker-ai. Use a task on Ismats\u{2011}MacBook\u{2011}Pro instead.")
+        XCTAssertEqual(googleRefusedLine(server: "worker-ai", mac: nil),
+                       "Google won't sign you in on worker-ai. Use a task on a Mac instead.")
     }
 }

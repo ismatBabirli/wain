@@ -18,6 +18,8 @@ struct ServerBrowserPage: View {
     @State private var inputs = InputQueue()
     @State private var known: [Int: ServerBrowserList.Tab] = [:]
     @AppStorage("wain.serverBrowserHint") private var hint = true
+    /// × on the Google-refused line: hidden until the next refusal or a Done, never for good.
+    @State private var refusalHidden = false
 
     private var browsers: ServerBrowsers { store.browsers }
     private var list: ServerBrowserList? { browsers.list(key) }
@@ -27,11 +29,21 @@ struct ServerBrowserPage: View {
     private var state: Connection.State? { store.serverState[key.server] }
     private var connected: Bool { state == .connected }
     private var name: String { store.name(of: key.server) }
+    private var refused: Bool { page?.googleRefused == true }
+    /// A Mac among the machines, by the name Machines lists it under.
+    private var mac: String? {
+        store.servers.first { $0.id != key.server && store.connection($0.id)?.welcome?.app == true }.map { store.name(of: $0.id) }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             top
-            if driving && hint { hintBar }
+            // The Google-refused line takes the passkey hint's slot, so the two never show at once.
+            if refused && !refusalHidden {
+                hintBar(googleRefusedLine(server: name, mac: mac)) { refusalHidden = true }
+            } else if driving && hint {
+                hintBar("Passkeys don't work here. Use a password and a code.") { hint = false }
+            }
             ZStack {
                 (driving ? Theme.page : Theme.well)
                 LiveStage(browsers: browsers, key: key, tab: tab, driving: driving && connected, raise: raise,
@@ -74,6 +86,9 @@ struct ServerBrowserPage: View {
             await browsers.resize(c, key, tab: tab, metrics: metrics)
         }
         .onChange(of: list?.tabs) { follow($1 ?? []) }
+        // The server forgets a refusal at a take; a Done still on it shows the line again.
+        .onChange(of: refused) { if !$1 { refusalHidden = false } }
+        .onChange(of: driving) { refusalHidden = false }
         .alert(dialogTitle, isPresented: dialogShown, presenting: driving ? page?.dialog : nil) { d in
             dialogActions(d)
         } message: { d in
@@ -110,12 +125,12 @@ struct ServerBrowserPage: View {
         return bareURL(page?.url ?? "")
     }
 
-    private var hintBar: some View {
+    private func hintBar(_ text: String, dismiss: @escaping () -> Void) -> some View {
         HStack(spacing: 10) {
-            Text("Passkeys don't work here. Use a password and a code.")
+            Text(text)
                 .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Button { hint = false } label: {
+            Button(action: dismiss) {
                 Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.tertiary)
                     .frame(width: 28, height: 28)
             }

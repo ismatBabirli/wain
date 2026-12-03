@@ -89,6 +89,7 @@ import com.wainhq.wain.wire.FrameMeta
 import com.wainhq.wain.wire.PageDialog
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.bareUrl
+import com.wainhq.wain.wire.googleRefusedLine
 import com.wainhq.wain.wire.pagePoint
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -124,6 +125,8 @@ private fun BrowserPage(key: SessionKey, startTab: Int, close: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val prefs = remember { context.getSharedPreferences("browser", Context.MODE_PRIVATE) }
     var hint by remember { mutableStateOf(prefs.getBoolean("hint", true)) }
+    // × on the Google-refused line: hidden until the next refusal or a Done, never for good.
+    var refusalHidden by remember { mutableStateOf(false) }
 
     val b = store.browserState
     val list = b.lists[key]
@@ -132,6 +135,10 @@ private fun BrowserPage(key: SessionKey, startTab: Int, close: () -> Unit) {
     val connected = store.serverState[key.server] == ConnState.Connected
     val name = store.name(key.server)
     val connection = store.connection(key.server)
+    val refused = page?.googleRefused == true
+    // The server forgets a refusal at a take; a Done still on it shows the line again.
+    LaunchedEffect(refused) { if (!refused) refusalHidden = false }
+    LaunchedEffect(driving) { refusalHidden = false }
     val inputs = remember { InputQueue(scope) }
     inputs.flush = { events -> store.connection(key.server)?.let { runCatching { store.browserInput(it, key, tab, events) } } }
     var known by remember { mutableStateOf(list?.tabs.orEmpty().associateBy { it.id }) }
@@ -217,15 +224,13 @@ private fun BrowserPage(key: SessionKey, startTab: Int, close: () -> Unit) {
                 }
             }
         }
-        if (driving && hint) Row(
-            Modifier.fillMaxWidth().background(Wain.well).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("Passkeys don't work here. Use a password and a code.", Modifier.weight(1f),
-                style = Wain.Font.footnote.copy(color = Wain.secondary))
-            Box(Modifier.size(32.dp).clip(CircleShape).clickable { hint = false; prefs.edit().putBoolean("hint", false).apply() }, Alignment.Center) {
-                Icon(Icons.Filled.Close, "Dismiss", Modifier.size(16.dp), tint = Wain.tertiary)
-            }
+        // The Google-refused line takes the passkey hint's slot, so the two never show at once.
+        if (refused && !refusalHidden) {
+            val mac = store.servers.firstOrNull { it.id != key.server && store.connection(it.id)?.welcome?.app == true }
+            HintBar(googleRefusedLine(name, mac?.let { store.name(it.id) })) { refusalHidden = true }
+        } else if (driving && hint) HintBar("Passkeys don't work here. Use a password and a code.") {
+            hint = false
+            prefs.edit().putBoolean("hint", false).apply()
         }
         Box(Modifier.weight(1f).fillMaxWidth().background(if (driving) Wain.page else Wain.well).onSizeChanged { stage = it }) {
             LiveStage(store, key, tab, driving && connected, raise, { inputs.push(it) }, ::checkField)
@@ -264,6 +269,19 @@ private fun BrowserPage(key: SessionKey, startTab: Int, close: () -> Unit) {
     val dialog = page?.dialog
     if (driving && page != null && dialog != null) PageDialogCard(page, dialog) { accept, text ->
         connection?.let { c -> scope.launch { store.answerBrowserDialog(c, key, tab, accept, text) } }
+    }
+}
+
+@Composable
+private fun HintBar(text: String, dismiss: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Wain.well).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, Modifier.weight(1f), style = Wain.Font.footnote.copy(color = Wain.secondary))
+        Box(Modifier.size(32.dp).clip(CircleShape).clickable(onClick = dismiss), Alignment.Center) {
+            Icon(Icons.Filled.Close, "Dismiss", Modifier.size(16.dp), tint = Wain.tertiary)
+        }
     }
 }
 

@@ -5,6 +5,7 @@ import com.wainhq.wain.wire.BrowserSetup
 import com.wainhq.wain.wire.FrameMeta
 import com.wainhq.wain.wire.ServerBrowserList
 import com.wainhq.wain.wire.bareUrl
+import com.wainhq.wain.wire.googleRefusedLine
 import com.wainhq.wain.wire.pagePoint
 import com.wainhq.wain.wire.parseBrowserFrame
 import com.wainhq.wain.wire.wireJson
@@ -122,5 +123,21 @@ class BrowserTest {
         assertEquals("linear.app/login", bareUrl(list.tabs[0].url))
         assertEquals("localhost:8765", bareUrl("http://localhost:8765/"))
         assertEquals("example.com/a/", bareUrl("https://www.example.com/a/"))
+        assertFalse(list.tabs[0].googleRefused)
+    }
+
+    @Test
+    fun readsGoogleRefusingATab() {
+        val list = wireJson.decodeFromString(ServerBrowserList.serializer(), """
+            {"sessionId":"s","tabs":[{"id":1,"url":"https://accounts.google.com/v3/signin/rejected","title":"Couldn't sign you in","googleRefused":true}]}
+        """)
+        assertTrue(list.tabs[0].googleRefused)
+    }
+
+    @Test
+    fun pointsTheReaderAtAMacByTheNameMachinesLists() {
+        assertEquals("Google won't sign you in on worker-ai. Use a task on Ismats\u2011MacBook\u2011Pro instead.",
+            googleRefusedLine("worker-ai", "Ismats-MacBook-Pro"))
+        assertEquals("Google won't sign you in on worker-ai. Use a task on a Mac instead.", googleRefusedLine("worker-ai", null))
     }
 }
