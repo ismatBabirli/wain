@@ -1,11 +1,11 @@
 ---
 title: Bots
-description: Make, list, message, rename and delete bots with wain bot, ask a bot a question and get its answer back, and schedule a bot's routines with wain bot routine.
+description: Make, list, message, rename, group and delete bots with wain bot, ask a bot a question and get its answer back, and schedule a bot's routines with wain bot routine.
 sidebar:
   order: 3
 ---
 
-`wain bot` does from a terminal what the sidebar's bot rows do: make a bot, list them, message one, rename or delete it. `wain bot routine` manages a bot's scheduled checks. Bots themselves use these to talk to each other and to schedule their own work. For what a bot is and does, see [Bots](/using-wain/bots).
+`wain bot` does from a terminal what the sidebar's bot rows do: make a bot, list them, message one, rename, group or delete it. `wain bot routine` manages a bot's scheduled checks. Bots themselves use these to talk to each other and to schedule their own work. For what a bot is and does, see [Bots](/using-wain/bots).
 
 A bot is named by its name, in any case, or by its id. Two bots cannot share a name.
 
@@ -21,6 +21,7 @@ Prints the new bot's id, then a line saying how to start its chat. It shows in t
 |---|---|
 | `--shape <shape>` | Its face: `round`, `organic`, `boxy`, `capsule`, `nub`, `cloud`, `hexagon`, `sun` or `triangle`. Random without it. |
 | `--colour <colour>` | `red`, `orange`, `amber`, `green`, `teal`, `blue`, `purple`, `pink`, or a hue in degrees. `--color` works too. Random without it. |
+| `--group <group>` | The group it goes in. See [Groups](#groups). In no group without it. |
 
 A bot made here has no chat until its first message, and does not greet you: whoever made it is about to tell it its job. Its chat starts on the agent of the session that sends that message, or on Claude Code when you send it from your own terminal.
 
@@ -31,7 +32,7 @@ wain bot ls
 wain bot ls --json
 ```
 
-One line per bot: its id, its chat's session id (a dash before it has one), its name, and `(working)` while its chat is mid-turn. Indented under it, its role, the first line of its `AGENTS.md`, and one line per open task, with the task's title, id, project, branch and whether it is working.
+One line per bot: its id, its chat's session id (a dash before it has one), its name, and `(working)` while its chat is mid-turn. Indented under it, its group if it is in one, its role, the first line of its `AGENTS.md`, and one line per open task, with the task's title, id, project, branch and whether it is working.
 
 ## Message a bot
 
@@ -47,6 +48,18 @@ Without `--ask`, nothing comes back on its own. The bot answers only if it choos
 With `--ask`, Wain passes the bot's answer, the last words of the turn your message started, back to the chat that asked: a bot's chat, or the task or routine run that asked. `--ask` needs a calling session, so it is refused from your own terminal.
 
 Between bots, Wain stops a runaway exchange: after 4 messages back and forth in one exchange, the same message sent twice in one, or 20 messages between two bots in 5 minutes. The refused send fails with the reason. See [Bots working together](/using-wain/bots#bots-working-together).
+
+## Groups
+
+```bash
+wain bot new "Wain: QA" --group Wain
+wain bot group "Wain: QA" Wain
+wain bot group "Wain: QA" --none
+```
+
+A group is a name bots share, such as the product they work on. It exists while a bot is in it: there is nothing to make or delete. Case does not matter, so a bot filed under `wain` joins `Wain`, spelled the way that group already is. `wain bot group` files a bot under a group, or moves it from the one it was in; `--none` takes it out of its group. The bot and its chat are not changed otherwise.
+
+A machine's bots keep their groups on that machine, beside their order. A machine on a release from before groups refuses `wain bot group`.
 
 ## Rename and delete
 

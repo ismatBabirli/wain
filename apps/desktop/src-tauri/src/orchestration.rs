@@ -1333,7 +1333,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         },
         Request::CreateBot(create) => {
             let avatar = bots::face(create.shape.as_deref(), create.hue)?;
-            let bot = bots::create_bot(create.name, Some(avatar)).await?;
+            let bot = bots::create_bot(create.name, Some(avatar), create.group).await?;
             crate::analytics::bot_created(None, "cli");
             app.emit(bots::BOTS_CHANGED, ()).ok();
             Ok(Response::Bot { bot: bots::summary(bot).await })
@@ -1350,6 +1350,11 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             let bot = bots::rename_bot(&rename.bot, &rename.name, app).await?;
             app.emit(bots::BOTS_CHANGED, ()).ok();
             Ok(Response::Bot { bot: bots::summary(bot).await })
+        }
+        Request::SetBotGroup(set) => {
+            let bot = bots::find_bot(&set.bot).await?;
+            bots::set_bot_group(vec![bot.id.clone()], set.group, app.clone()).await?;
+            Ok(Response::Bot { bot: bots::summary(bots::find_bot(&bot.id).await?).await })
         }
         Request::RemoveBot(remove) => {
             let bot = bots::find_bot(&remove.bot).await?;

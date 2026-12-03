@@ -736,7 +736,13 @@ greeting?: Array<string>,
  * own server so a phone reads the order the desktop wrote (#63). `None`
  * sorts after every placed bot, in the order it was listed.
  */
-order?: number | null, };
+order?: number | null, 
+/**
+ * The group the sidebar files it under (#183), trimmed and never empty.
+ * A group is only the name its bots share, matched in any case, so no
+ * list of groups exists to drift from them. `None` is ungrouped.
+ */
+group?: string | null, };
 
 /**
  * A Blobatar face: which silhouette and which hue. Strings and degrees rather
@@ -2345,7 +2351,12 @@ via: string | null,
  * The server streams its sessions' browsers and lets the reader drive
  * them (#168). False until it first connects, and from one older.
  */
-liveBrowser: boolean, };
+liveBrowser: boolean, 
+/**
+ * The server files its bots under groups (#183). False until it first
+ * connects, and from one older, whose bots read ungrouped.
+ */
+botGroups: boolean, };
 
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 

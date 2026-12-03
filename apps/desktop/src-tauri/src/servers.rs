@@ -122,6 +122,9 @@ pub struct ServerInfo {
     /// The server streams its sessions' browsers and lets the reader drive
     /// them (#168). False until it first connects, and from one older.
     pub live_browser: bool,
+    /// The server files its bots under groups (#183). False until it first
+    /// connects, and from one older, whose bots read ungrouped.
+    pub bot_groups: bool,
 }
 
 type Reply = Result<Value, Value>;
@@ -337,6 +340,7 @@ fn info(conn: &Conn) -> ServerInfo {
         cloud: conn.saved.cloud.is_some(),
         via: conn.via.as_ref().map(|v| v.parent.clone()),
         live_browser: conn.met.as_ref().is_some_and(|w| w.live_browser.is_some()),
+        bot_groups: conn.met.as_ref().is_some_and(|w| w.bot_groups.is_some()),
     }
 }
 

@@ -57,6 +57,11 @@ pub struct Bot {
     /// sorts after every placed bot, in the order it was listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i64>,
+    /// The group the sidebar files it under (#183), trimmed and never empty.
+    /// A group is only the name its bots share, matched in any case, so no
+    /// list of groups exists to drift from them. `None` is ungrouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// A Blobatar face: which silhouette and which hue. Strings and degrees rather
@@ -306,7 +311,7 @@ async fn ensure_wain_bot() -> Result<()> {
         // The nub in blue (#1076). What is stored as the welcome only marks
         // the bot as one: `greeting` rebuilds the words on every read.
         let avatar = BotAvatar { shape: "nub".into(), hue: 250.0 };
-        make_bot(WAIN_BOT.into(), Some(avatar), Some(welcome_text(WAIN_BOT, None))).await?;
+        make_bot(WAIN_BOT.into(), Some(avatar), Some(welcome_text(WAIN_BOT, None)), None).await?;
     }
     tokio::fs::create_dir_all(bots_dir().await?).await?;
     write_atomic(&marker, "").await?;
@@ -1326,15 +1331,17 @@ fn head_and_newest_within(entries: &[String], head: usize, cap: usize) -> (Vec<S
 /// Makes the folder, both files and the list entry. Both files start empty: the
 /// bot is told its job in its first message and writes it down itself.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn create_bot(name: String, avatar: Option<BotAvatar>) -> Result<Bot, Fail> {
+pub async fn create_bot(name: String, avatar: Option<BotAvatar>, group: Option<String>) -> Result<Bot, Fail> {
     // Wain Bot first, so a new bot taking its name is refused here rather
     // than Wain Bot being made beside it on the next read.
     if let Err(e) = ensure_wain_bot().await {
         eprintln!("[wain bot] {e:#}");
     }
     let _guard = BOTS_LOCK.lock().await;
-    name_free(&read_list().await?, &name, None)?;
-    make_bot(name, avatar, None).await
+    let bots = read_list().await?;
+    name_free(&bots, &name, None)?;
+    let group = spelled(&bots, group.as_deref(), &[]);
+    make_bot(name, avatar, None, group).await
 }
 
 /// Told to the app whenever the list changes from outside it: `wain bot`.
@@ -1403,21 +1410,23 @@ fn named(bots: &[Bot], key: &str) -> Result<Bot> {
 
 /// Renames a bot, and its open chat with it so `wain session ls` agrees.
 pub async fn rename_bot(key: &str, name: &str, sink: &Sink) -> Result<Bot> {
-    update_bot(key, name, None, sink).await
+    update_bot(key, name, None, None, sink).await
 }
 
 /// Edit in the sidebar: the New bot dialog's name, face and stance, on a bot
 /// already made. `permission_mode` comes only when the reader moved it, so a
-/// phone's rename, which sends none, leaves the stance alone.
+/// phone's rename, which sends none, leaves the stance alone. `group` is the
+/// same: absent leaves it, empty takes the bot out of its group.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn edit_bot(
     id: String,
     name: String,
     avatar: BotAvatar,
     permission_mode: Option<ApprovalPolicy>,
+    group: Option<String>,
     sink: Sink,
 ) -> Result<Bot, Fail> {
-    let bot = update_bot(&id, &name, Some(avatar), &sink).await?;
+    let bot = update_bot(&id, &name, Some(avatar), group, &sink).await?;
     sink.emit(BOTS_CHANGED, ()).ok();
     if let Some(mode) = permission_mode {
         // Written now rather than on the next send, so it survives a restart
@@ -1462,6 +1471,49 @@ pub async fn set_bot_order(places: std::collections::HashMap<String, i64>, sink:
     Ok(())
 }
 
+/// Files each bot `ids` names under `group`, or takes it out of its group
+/// where `group` is absent or blank: Move to group, and a group's rename,
+/// which names every bot in it. A bot this server does not hold is skipped,
+/// as `set_bot_order` skips one.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn set_bot_group(ids: Vec<String>, group: Option<String>, sink: Sink) -> Result<(), Fail> {
+    {
+        let _guard = BOTS_LOCK.lock().await;
+        let mut bots = read_list().await?;
+        if !group_bots(&mut bots, &ids, group.as_deref()) {
+            return Ok(());
+        }
+        save_list(&bots).await?;
+    }
+    sink.emit(BOTS_CHANGED, ()).ok();
+    Ok(())
+}
+
+/// Writes `group` onto the bots `ids` names, answering whether any moved.
+fn group_bots(bots: &mut [Bot], ids: &[String], group: Option<&str>) -> bool {
+    let group = spelled(bots, group, ids);
+    let mut moved = false;
+    for bot in bots.iter_mut().filter(|b| ids.contains(&b.id)) {
+        moved |= bot.group != group;
+        bot.group = group.clone();
+    }
+    moved
+}
+
+/// `group` trimmed, `None` where blank, and spelled the way another bot here
+/// already spells it, so "wain" joins "Wain" rather than drawing a second
+/// header. Bots in `moving` are left out, which lets a rename change a
+/// group's case: every bot in it is moving.
+fn spelled(bots: &[Bot], group: Option<&str>, moving: &[String]) -> Option<String> {
+    let group = group.map(str::trim).filter(|g| !g.is_empty())?;
+    let held = bots
+        .iter()
+        .filter(|b| !moving.contains(&b.id))
+        .filter_map(|b| b.group.as_deref())
+        .find(|g| g.to_lowercase() == group.to_lowercase());
+    Some(held.unwrap_or(group).to_string())
+}
+
 /// Writes `places` onto `bots`, answering whether any moved.
 fn place_bots(bots: &mut [Bot], places: &std::collections::HashMap<String, i64>) -> bool {
     let mut moved = false;
@@ -1473,9 +1525,16 @@ fn place_bots(bots: &mut [Bot], places: &std::collections::HashMap<String, i64>)
     moved
 }
 
-/// Renames the bot `key` names and, given one, changes its face. A rename
-/// reaches its open chat's title, and the bot itself before its next prompt.
-async fn update_bot(key: &str, name: &str, avatar: Option<BotAvatar>, sink: &Sink) -> Result<Bot> {
+/// Renames the bot `key` names and, given one, changes its face, and its group
+/// as `edit_bot` reads `group`. A rename reaches its open chat's title, and the
+/// bot itself before its next prompt.
+async fn update_bot(
+    key: &str,
+    name: &str,
+    avatar: Option<BotAvatar>,
+    group: Option<String>,
+    sink: &Sink,
+) -> Result<Bot> {
     let name = name.trim().to_string();
     if name.is_empty() {
         anyhow::bail!("a bot needs a name");
@@ -1485,6 +1544,9 @@ async fn update_bot(key: &str, name: &str, avatar: Option<BotAvatar>, sink: &Sin
         let mut bots = read_list().await?;
         let id = named(&bots, key)?.id;
         name_free(&bots, &name, Some(&id))?;
+        if let Some(group) = group {
+            group_bots(&mut bots, std::slice::from_ref(&id), Some(&group));
+        }
         let Some(bot) = bots.iter_mut().find(|b| b.id == id) else { unreachable!() };
         let old = std::mem::replace(&mut bot.name, name.clone());
         if let Some(avatar) = avatar {
@@ -1541,6 +1603,7 @@ pub async fn summary(bot: Bot) -> wain_proto::BotSummary {
         session_id,
         shape: bot.avatar.as_ref().map(|a| a.shape.clone()),
         hue: bot.avatar.as_ref().map(|a| a.hue),
+        group: bot.group,
         id: bot.id,
         name: bot.name,
         path: bot.path,
@@ -1668,7 +1731,12 @@ async fn roster_note(session_id: &str, cwd: &str) -> Option<String> {
 }
 
 /// The folder, both files and the list entry. Takes no lock: callers hold it.
-async fn make_bot(name: String, avatar: Option<BotAvatar>, welcome: Option<String>) -> Result<Bot, Fail> {
+async fn make_bot(
+    name: String,
+    avatar: Option<BotAvatar>,
+    welcome: Option<String>,
+    group: Option<String>,
+) -> Result<Bot, Fail> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err(anyhow::anyhow!("a bot needs a name").into());
@@ -1691,6 +1759,7 @@ async fn make_bot(name: String, avatar: Option<BotAvatar>, welcome: Option<Strin
         welcome,
         greeting: Vec::new(),
         order: None,
+        group,
     };
     let mut bots = read_list().await?;
     bots.push(bot.clone());
@@ -2552,7 +2621,7 @@ mod tests {
     use super::*;
 
     fn bot() -> Bot {
-        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None }
+        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None }
     }
 
     /// The real file passes over a log in memory, at chunk sizes that cut
@@ -2724,6 +2793,52 @@ mod tests {
         assert_eq!(old.order, None);
         let placed = Bot { order: Some(3), ..bot() };
         assert!(serde_json::to_string(&placed).unwrap().contains(r#""order":3"#));
+    }
+
+    #[test]
+    fn an_ungrouped_bot_writes_no_group_and_an_old_list_reads() {
+        assert!(!serde_json::to_string(&bot()).unwrap().contains("group"));
+        let old: Bot = serde_json::from_str(r#"{"id":"b","name":"Ops","path":"/p","created":"","order":2}"#).unwrap();
+        assert_eq!((old.group, old.order), (None, Some(2)));
+        let grouped = Bot { group: Some("Wain".into()), ..bot() };
+        assert!(serde_json::to_string(&grouped).unwrap().contains(r#""group":"Wain""#));
+    }
+
+    fn groups(bots: &[Bot]) -> Vec<Option<&str>> {
+        bots.iter().map(|b| b.group.as_deref()).collect()
+    }
+
+    #[test]
+    fn groups_only_the_bots_named_and_says_when_one_moved() {
+        let mut bots = vec![named_bot("a", "A"), named_bot("b", "B")];
+        let ids = ["b".to_string(), "elsewhere".to_string()];
+        assert!(group_bots(&mut bots, &ids, Some("  Wain ")));
+        assert_eq!(groups(&bots), [None, Some("Wain")]);
+        assert!(!group_bots(&mut bots, &ids, Some("Wain")));
+        assert!(group_bots(&mut bots, &ids, Some(" ")));
+        assert_eq!(groups(&bots), [None, None]);
+        assert!(!group_bots(&mut bots, &ids, None));
+    }
+
+    #[test]
+    fn a_group_is_matched_in_any_case_and_keeps_its_spelling() {
+        let mut bots = vec![named_bot("a", "A"), named_bot("b", "B")];
+        group_bots(&mut bots, &["a".to_string()], Some("Chatale AI"));
+        assert!(group_bots(&mut bots, &["b".to_string()], Some("chatale ai")));
+        assert_eq!(groups(&bots), [Some("Chatale AI"), Some("Chatale AI")]);
+    }
+
+    #[test]
+    fn renaming_a_group_names_every_bot_in_it() {
+        let mut bots = vec![named_bot("a", "A"), named_bot("b", "B"), named_bot("c", "C")];
+        let wain = ["a".to_string(), "b".to_string()];
+        group_bots(&mut bots, &wain, Some("Wain"));
+        group_bots(&mut bots, &["c".to_string()], Some("Jango"));
+        // Every bot in it moving is what lets a rename change only the case.
+        assert!(group_bots(&mut bots, &wain, Some("WAIN")));
+        assert_eq!(groups(&bots), [Some("WAIN"), Some("WAIN"), Some("Jango")]);
+        assert!(group_bots(&mut bots, &wain, Some("Wain Labs")));
+        assert_eq!(groups(&bots), [Some("Wain Labs"), Some("Wain Labs"), Some("Jango")]);
     }
 
     #[test]

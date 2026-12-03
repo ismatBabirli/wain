@@ -34,7 +34,7 @@ const remotes: Remote[] = [];
 const announce = () => void emit("servers_changed", remotes.map((r) => r.info));
 
 function addRemote(url: string, token: string, name: string, id = crypto.randomUUID().slice(0, 8)): ServerInfo {
-  const info: ServerInfo = { id, name, named: true, url, ssh: null, on: true, status: "connecting", stage: null, error: null, fix: null, release: null, beta: false, latest: null, app: false, transcription: false, restarting: false, boat: null, cloud: false, via: null, liveBrowser: false };
+  const info: ServerInfo = { id, name, named: true, url, ssh: null, on: true, status: "connecting", stage: null, error: null, fix: null, release: null, beta: false, latest: null, app: false, transcription: false, restarting: false, boat: null, cloud: false, via: null, liveBrowser: false, botGroups: false };
   const remote: Remote = {
     info,
     conn: connect(
@@ -45,7 +45,10 @@ function addRemote(url: string, token: string, name: string, id = crypto.randomU
         remote.info = { ...remote.info, status, error: error ?? null };
         // As `servers.rs` reads it: a Mac older than `transcription` says only `dictation`.
         if (welcome) remote.info.transcription = !!(welcome.transcription || welcome.dictation);
-        if (welcome) remote.info.liveBrowser = welcome.liveBrowser != null;
+        if (welcome) {
+          remote.info.liveBrowser = welcome.liveBrowser != null;
+          remote.info.botGroups = welcome.botGroups != null;
+        }
         announce();
       },
       // As `servers.rs` hands a server browser's frame on: its server's id first.
