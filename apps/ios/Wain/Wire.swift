@@ -495,6 +495,8 @@ struct ServerBrowserList: Decodable, Hashable {
         let opener: Int?
         /// A page's `alert`, `confirm`, `prompt` or leave-page, held for the reader driving it.
         let dialog: PageDialog?
+        /// The drive here is on, or ended on, Google's refusal page (#209), until the next take.
+        let googleRefused: Bool?
     }
     struct PageDialog: Decodable, Hashable {
         /// `alert`, `confirm`, `prompt` or `beforeunload`.

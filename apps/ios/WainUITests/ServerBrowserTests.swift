@@ -79,6 +79,58 @@ final class ServerBrowserTests: XCTestCase {
         XCTAssertTrue(take.waitForExistence(timeout: 10))
     }
 
+    /// Google's refusal line (#209), through `scripts/google_refused_proxy.py`: `WAIN_URL` is the
+    /// proxy before the server, `WAIN_MAC_URL`/`_MAC_TOKEN` a second one calling its server the Mac
+    /// app's, and `WAIN_SITE` the proxy's stand-in page. It shows while driving and again after Done.
+    func testGoogleRefusedLine() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let url = env["WAIN_URL"], let token = env["WAIN_TOKEN"], let mac = env["WAIN_MAC_URL"],
+              let macToken = env["WAIN_MAC_TOKEN"], let task = env["WAIN_TASK"], let site = env["WAIN_SITE"] else {
+            throw XCTSkip("set TEST_RUNNER_WAIN_URL, _TOKEN, _MAC_URL, _MAC_TOKEN, _TASK and _SITE")
+        }
+        shots = env["WAIN_SHOTS"]
+        // No `-servers ""`: opening the second link relaunches the app, which would hide the first.
+        // Start it with no servers: `plutil -remove servers <data container>/Library/Preferences/com.plorigo.wain.ios.plist`.
+        let app = XCUIApplication()
+        app.launch()
+        for (url, token, name) in [(url, token, "worker-ai"), (mac, macToken, "Ismats-MacBook-Pro")] {
+            var link = URLComponents(string: "wain://connect")!
+            link.queryItems = [.init(name: "url", value: url), .init(name: "token", value: token), .init(name: "name", value: name)]
+            app.open(link.url!)
+            XCTAssertTrue(app.buttons["Add"].waitForExistence(timeout: 10), "the link opened no add sheet")
+            sleep(1)
+            app.buttons["Add"].tap()
+            XCTAssertTrue(app.buttons["Add"].waitForNonExistence(timeout: 10), "\(name) was never added")
+        }
+
+        app.buttons["Tasks"].tap()
+        let row = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", task)).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 20), "\(task) is not listed")
+        row.tap()
+        app.buttons["Local servers"].tap()
+        app.buttons["Log in to a site…"].tap()
+        let field = app.textFields["Site, e.g. linear.app"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.typeText(site)
+        app.buttons["Open"].tap()
+
+        XCTAssertTrue(app.staticTexts["You're driving"].waitForExistence(timeout: 420), "the site never opened to drive")
+        let line = app.staticTexts["Google won't sign you in on worker-ai. Use a task on Ismats\u{2011}MacBook\u{2011}Pro instead."]
+        XCTAssertTrue(line.waitForExistence(timeout: 20), "no Google-refused line while driving")
+        XCTAssertFalse(app.staticTexts["Passkeys don't work here. Use a password and a code."].exists, "both lines at once")
+        sleep(2)
+        snap(app, "refused-driving")
+
+        app.buttons["handBack"].tap()
+        XCTAssertTrue(app.buttons["Take over"].waitForExistence(timeout: 10), "Done left no Take over")
+        XCTAssertTrue(line.waitForExistence(timeout: 10), "no Google-refused line after Done")
+        sleep(2)
+        snap(app, "refused-done")
+
+        app.buttons["Dismiss"].tap()
+        XCTAssertFalse(line.waitForExistence(timeout: 2), "× left the line up")
+    }
+
     private func snap(_ app: XCUIApplication, _ name: String) {
         let shot = app.screenshot()
         let attachment = XCTAttachment(screenshot: shot)

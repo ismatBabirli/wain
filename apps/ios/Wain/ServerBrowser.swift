@@ -366,3 +366,11 @@ func bareURL(_ url: String) -> String {
     if s.hasSuffix("/"), s.firstIndex(of: "/") == s.index(before: s.endIndex) { s.removeLast() }
     return s
 }
+
+/// The line the browser shows where Google refused the server's browser (#209):
+/// a task on a Mac signs in. `mac` is a Mac among the machines, as they are
+/// listed; its name never breaks at a hyphen. The desktop's is `googleRefusedLine`.
+func googleRefusedLine(server: String, mac: String?) -> String {
+    let place = mac.map { $0.replacingOccurrences(of: "-", with: "\u{2011}") } ?? "a Mac"
+    return "Google won't sign you in on \(server). Use a task on \(place) instead."
+}

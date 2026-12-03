@@ -24,6 +24,8 @@ data class BrowserTab(
     val loading: Boolean? = null,
     val opener: Int? = null,
     val dialog: PageDialog? = null,
+    /** The drive here is on, or ended on, Google's refusal page (#209), until the next take. */
+    val googleRefused: Boolean = false,
 )
 
 /** An `alert`, `confirm`, `prompt` or `beforeunload` the page holds open. */
@@ -186,6 +188,14 @@ val AGENT_DOING = mapOf(
     "console" to "reading the console", "errors" to "reading the page's errors", "set_viewport" to "resizing the page",
     "set_device" to "resizing the page", "zoom" to "zooming", "record_start" to "recording", "record_stop" to "saving a recording",
 )
+
+/**
+ * The line the browser shows where Google refused the server's browser (#209): a task on a Mac
+ * signs in. [mac] is a Mac among the machines, as they are listed; its name never breaks at a
+ * hyphen. The desktop's is `googleRefusedLine`.
+ */
+fun googleRefusedLine(server: String, mac: String?): String =
+    "Google won't sign you in on $server. Use a task on ${mac?.replace('-', '\u2011') ?: "a Mac"} instead."
 
 /** The address without its scheme, `www.` or a bare root's slash, what a reader types. */
 fun bareUrl(url: String): String = url.removePrefix("https://").removePrefix("http://").removePrefix("www.")
