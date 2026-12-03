@@ -26,6 +26,8 @@ final class ServerBrowsers {
         let id: Int
         var tab: Int
         var metrics: Metrics
+        /// The name it was taken under, so a retake keeps it.
+        let device: String
     }
 
     /// A drive's stage: its size in CSS pixels, the screen's scale, and whether
@@ -77,7 +79,7 @@ final class ServerBrowsers {
             // another device took it meanwhile, which the list says by its id.
             for (key, own) in mine where key.server == server {
                 if lists[key]?.driver?.id == own.id, let connection {
-                    Task { try? await take(connection, key, tab: own.tab, metrics: own.metrics) }
+                    Task { try? await take(connection, key, tab: own.tab, metrics: own.metrics, device: own.device) }
                 } else {
                     mine[key] = nil
                 }
@@ -140,12 +142,12 @@ final class ServerBrowsers {
     }
 
     /// Takes the browser for this phone: the agent's next verb waits from here.
-    func take(_ c: Connection, _ key: SessionKey, tab: Int, metrics: Metrics, device: String = "phone") async throws {
+    func take(_ c: Connection, _ key: SessionKey, tab: Int, metrics: Metrics, device: String) async throws {
         struct Taken: Decodable { let driver: Int }
         let taken: Taken = try await c.call("server_browser_take", [
             "sessionId": .string(key.id), "tab": JSON(tab), "device": .string(device),
         ].merging(metrics.args) { a, _ in a })
-        mine[key] = Drive(id: taken.driver, tab: tab, metrics: metrics)
+        mine[key] = Drive(id: taken.driver, tab: tab, metrics: metrics, device: device)
         // The list saying so is on its way; drawn as driving from the answer.
         if let held = lists[key] {
             lists[key] = ServerBrowserList(sessionId: held.sessionId, tabs: held.tabs, agentTab: held.agentTab,

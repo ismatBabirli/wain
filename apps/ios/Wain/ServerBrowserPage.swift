@@ -64,6 +64,8 @@ struct ServerBrowserPage: View {
                                       quality: store.expensiveNetwork ? 50 : 75)
         }
         .onDisappear { if let c = connection { Task { await browsers.unwatch(c, key, tab: tab) } } }
+        // A popup followed leaves its opener, which a watch would keep streaming and never discarded.
+        .onChange(of: tab) { old, _ in if let c = connection { Task { await browsers.unwatch(c, key, tab: old) } } }
         // A drive's page follows the stage, keyboard and rotation included, once it settles.
         .task(id: driving ? WatchKey(tab: tab, width: Int(stage.width), height: Int(stage.height), on: connected) : nil) {
             guard driving, connected, stage.width > 0, let c = connection else { return }
