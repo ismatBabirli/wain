@@ -1833,6 +1833,11 @@ async fn connection(
         "liveBrowser": 1,
         // Its bots take a group (`set_bot_group`, #183).
         "botGroups": 1,
+        // `get_integrations` names the Linear workspace and its team keys, and a
+        // phone may route an issue link to its own issue screen through
+        // `get_issue` (#191). Without it, bare IDs stay plain and links open
+        // in the browser.
+        "issueLinks": 1,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -2421,6 +2426,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         retag_space(from: String, to: Option<String>) => crate::projects::retag_space(&from, to).await;
         analytics_identity() => ok(crate::analytics::analytics_identity().await);
         track_feature(feature: String, target: Option<crate::BrowserTarget>, via: Option<crate::TakeoverVia>) => ok(crate::track_feature(feature, target, via));
+        track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
+            ok(crate::track_issue_link(kind, bare, destination));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
         privacy_settings() => ok(crate::analytics::privacy_settings().await);
@@ -2533,6 +2540,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         github_repo(cwd: String) => ok(issues::github_repo(cwd).await);
         connect_linear(key: String) => issues::connect_linear(key).await;
         disconnect_linear() => issues::disconnect_linear().await;
+        refresh_linear_workspace() => ok(issues::refresh_linear_workspace().await);
         list_issues(query: IssueQuery, limit: usize) => issues::list_issues(query, limit).await;
         get_issue(identifier: String, id: Option<String>) => issues::get_issue(identifier, id).await;
         update_issue(identifier: String, id: String, state_id: Option<String>, priority: Option<IssuePriority>) =>
@@ -2997,6 +3005,38 @@ mod tests {
             assert_eq!(matches!(frame, Message::Binary(_)), deflate);
             assert_eq!(frame_in(frame).as_deref(), Some(big.as_str()));
         }
+    }
+
+    /// #191's click event takes its three closed words and nothing else, so a
+    /// URL or an ID sent in their place is refused rather than reported.
+    #[tokio::test]
+    async fn an_issue_link_click_reports_closed_words_alone() {
+        let sink = Sink::new(|_, _| {});
+        let args = json!({ "kind": "github_pr", "bare": true, "destination": "browser" });
+        assert!(dispatch("track_issue_link", args, sink.clone()).await.is_ok());
+        let args = json!({ "kind": "https://github.com/a/b/pull/1", "bare": false, "destination": "browser" });
+        let err = dispatch("track_issue_link", args, sink).await.unwrap_err();
+        let err: Value = serde_json::from_str(&err.0).unwrap();
+        assert!(err.as_str().unwrap().starts_with("invalid arguments to track_issue_link"));
+    }
+
+    /// A phone routes issue links to its own issue screen only where the
+    /// welcome says this server names the Linear workspace (#191).
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn the_welcome_says_issue_links_are_served() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let sink = Sink::new(|_, _| {});
+            connection(tcp, sink, Hub::default(), "tok", Path::new("/nonexistent"), false).await.ok();
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        ws.send(Message::text(json!({ "v": PROTOCOL, "token": "tok" }).to_string())).await.unwrap();
+        let Some(Ok(Message::Text(welcome))) = ws.next().await else { panic!("no welcome") };
+        let welcome: Value = serde_json::from_str(&welcome).unwrap();
+        assert_eq!(welcome["issueLinks"], 1);
     }
 
     #[tokio::test]

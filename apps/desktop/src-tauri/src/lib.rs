@@ -634,6 +634,32 @@ fn track_feature(feature: String, target: Option<BrowserTarget>, via: Option<Tak
     analytics::track("feature_used", props);
 }
 
+/// Reports a click on an issue, pull request or ticket link in a chat (#191):
+/// what it was, whether the app linked it from a bare ID, and where it opened.
+/// Enums alone, so no URL or identifier can ride along.
+#[cfg_attr(feature = "desktop", tauri::command)]
+fn track_issue_link(kind: IssueLinkKind, bare: bool, destination: IssueLinkDestination) {
+    analytics::track(
+        "feature_used",
+        serde_json::json!({ "feature": "issue_link", "kind": kind, "bare": bare, "destination": destination }),
+    );
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum IssueLinkKind {
+    LinearTicket,
+    GithubIssue,
+    GithubPr,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum IssueLinkDestination {
+    IssuesPanel,
+    Browser,
+}
+
 /// Where the reader took over a server session's browser from (#168): the
 /// agent's ask, the pane's strip, or logging in ahead from a new tab.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Copy)]

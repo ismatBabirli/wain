@@ -1,6 +1,6 @@
 ---
 title: Issues
-description: "Connect Linear with an API key or GitHub through gh, browse and filter issues on the Issues page, start a task on an issue or send it to a bot, see which tasks work on each issue, change status and priority, tag issues in prompts with #, and see the issues linked to a session."
+description: "Connect Linear with an API key or GitHub through gh, browse and filter issues on the Issues page, start a task on an issue or send it to a bot, see which tasks work on each issue, change status and priority, tag issues in prompts with #, open issues an agent names in a chat, and see the issues linked to a session."
 sidebar:
   order: 2
 ---
@@ -111,6 +111,21 @@ In the sent message the tag is a button. Click it to open the issue on the Issue
 
 A tag is a mention. It does not link the issue to the session.
 
+## Issues named in a chat
+
+When an agent names an issue, a pull request or a Linear ticket in its reply, Wain makes it a link: a full URL, `owner/repo#84`, or a bare `PLO-637` when PLO is one of your Linear workspace's teams, retired ones included. Wain reads the workspace's address and its team keys when you connect the key, and again when you press Refresh here. See [Links in a chat](/using-wain/sessions#links-in-a-chat) for what stays plain.
+
+A click opens it here when Wain can read it:
+
+| Link | Opens |
+|---|---|
+| A Linear ticket in your connected workspace | This page, on that ticket |
+| A GitHub issue in an attached project's repository, with `gh` signed in | This page, switched to that repository |
+| Any pull request | Your browser |
+| A ticket from another workspace, an issue elsewhere, or one Wain cannot read within about a second | Your browser |
+
+The chat stays selected, so going back lands where you were. ⌘-click opens your browser every time.
+
 ## Issues linked to a session
 
 When a session is linked to one or more issues, its right panel gets an **Issue** tab. Each row shows the issue with its status, description and labels. The buttons on a row remove the link from the session (the issue itself is untouched) or open the issue in the browser.
@@ -135,4 +150,5 @@ A GitHub issue is always named `owner/repo#123`; a bare `#123` is refused, becau
 - The connection is workspace-wide. There is no mapping from a project to a Linear team.
 - GitHub Projects are not read, and GitHub has no priority.
 - GitHub Enterprise hosts are not supported.
+- In chats, Wain links issues only in the agent's replies, not in your own messages, and never a bare `#84`.
 - Shortcuts here (`⌘I`, `⌘⇧F`, `⌘R`, `⌘E`) can be changed in Settings → Shortcuts.

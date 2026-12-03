@@ -139,7 +139,7 @@ Tasks are ordered by what you act on first:
 6. Working tasks.
 7. Set-aside tasks, faded, last.
 
-Each row shows the task's face, or a spinning orb while it works. Then its title, a server mark if it runs on another machine (its name in the tooltip), the port of a dev server it left running, and its pull request's state and number. Click the number to open the pull request in Wain's browser, or `⌘`-click for your own browser. A task mending its pull request says so under its title, with how long it has been at it: **Fixing merge conflicts**, **Fixing failing checks**, **Updating from base** or **Addressing review**.
+Each row shows the task's face, or a spinning orb while it works. Then its title, a server mark if it runs on another machine (its name in the tooltip), the port of a dev server it left running, and its pull request's state and number. Click the number to open the pull request in your browser. A task mending its pull request says so under its title, with how long it has been at it: **Fixing merge conflicts**, **Fixing failing checks**, **Updating from base** or **Addressing review**.
 
 Click a row to open the task as a tab in the bot's row. `⌘`-click opens it on its own. Hover for **⋯**, which opens the row's menu: **Fork**, **Pin**, **Set aside**, **Settle**, **Detach from bot** and **Delete**, the same as a right-click. On a task another task started, the detach item reads **Detach from parent**.
 
@@ -194,7 +194,7 @@ A task on a machine that is down stays on the card, drawn from what Wain last kn
 
 When a task's pull request is ready to merge and the task's turn has ended, Wain posts a merge card in the chat that started the task. Ready means GitHub says it can land: checks have run and passed, and required reviews are in.
 
-The card shows the task's face and title (click to open the task), the pull request's number (click to open it), its status, and any background work the task still has running. **Merge** names its method, and asks you to confirm. When the pull request conflicts with its base, **Fix conflicts** stands in its place and asks the task to resolve them.
+The card shows the task's face and title (click to open the task), the pull request's number (click to open it in your browser), its status, and any background work the task still has running. **Merge** names its method, and asks you to confirm. When the pull request conflicts with its base, **Fix conflicts** stands in its place and asks the task to resolve them.
 
 In a bot's chat, Merge also settles the task and deletes its worktree. In any other chat it only merges. The card shrinks to one line once the pull request is merged, or after you have sent three more messages.
 

@@ -20,8 +20,11 @@ import { pathServer, useChatSession } from "@/hooks/useChatSession";
 import { absolutePath, isFilePath, isRelativePath } from "@/lib/filePath";
 import { basename } from "@/lib/format";
 import { SEGMENT_COLOR } from "@/lib/highlight";
+import { classifyIssueUrl, openIssueLink, useLinearWorkspace } from "@/lib/issueLinks";
 import { openLink } from "@/lib/openLink";
 import {
+  agentRehypePlugins,
+  BARE_ISSUE_ATTR,
   FILE_CODE_CLASS,
   FILE_LINK_CLASS,
   FILE_PATH_CLASS,
@@ -29,7 +32,6 @@ import {
   LOCAL_IMAGE_CLASS,
   REHYPE_PLUGINS,
   REHYPE_PLUGINS_WITH_FILE_LINKS,
-  REHYPE_PLUGINS_WITH_FILE_PATHS,
 } from "@/lib/markdownPlugins";
 import { cn } from "@/lib/utils";
 
@@ -91,10 +93,17 @@ const CONTROLS = { table: false, code: { copy: true, download: false } };
 
 const RENDERERS = [MERMAID_RENDERER];
 
-// A link opens in Wain's browser; ⌘-click leaves for the system one.
+// A link opens in Wain's browser; ⌘-click leaves for the system one. An issue,
+// PR or ticket goes where `openIssueLink` says instead (#191).
 // Passing `a` replaces Streamdown's renderer and its classes with it, so the
 // look is restated here — the same classes `FileLink` copies for a file link.
-function Anchor({ href, children, className, ...rest }: React.ComponentProps<"a">) {
+function Anchor({
+  href,
+  children,
+  className,
+  [BARE_ISSUE_ATTR]: bare,
+  ...rest
+}: React.ComponentProps<"a"> & { [BARE_ISSUE_ATTR]?: string }) {
   return (
     <a
       {...rest}
@@ -109,7 +118,9 @@ function Anchor({ href, children, className, ...rest }: React.ComponentProps<"a"
       onClick={(e) => {
         if (!href) return;
         e.preventDefault();
-        openLink(href, e);
+        const target = classifyIssueUrl(href);
+        if (target) void openIssueLink(href, target, { bare: !!bare, external: e.metaKey || e.ctrlKey });
+        else openLink(href, e);
       }}
     >
       {children}
@@ -129,6 +140,7 @@ function MarkdownImpl({
   // Shiki takes a [light, dark] pair and picks by the `.dark` class our theme
   // already sets, so this needs no mode of its own — only the user's pick.
   const { pair } = useCodeTheme();
+  const workspace = useLinearWorkspace();
   const shikiTheme = useMemo(
     (): [ThemeInput, ThemeInput] => [pair.light as ThemeInput, pair.dark as ThemeInput],
     [pair.light, pair.dark],
@@ -165,7 +177,7 @@ function MarkdownImpl({
         linkFilePaths === "written"
           ? REHYPE_PLUGINS_WITH_FILE_LINKS
           : linkFilePaths
-            ? REHYPE_PLUGINS_WITH_FILE_PATHS
+            ? agentRehypePlugins(workspace)
             : REHYPE_PLUGINS
       }
       shikiTheme={shikiTheme}

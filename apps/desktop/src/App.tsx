@@ -2882,11 +2882,10 @@ function App() {
       if (prRepoSlug(issue.url)) return openLink(issue.url);
       // A GitHub issue opened from the Linear list would sit beside a list
       // about something else: the page moves to the issue's own repo.
+      // A Linear ticket beside the GitHub list, the same way round.
       const repo = issue.tracker === "github" ? issue.identifier.split("#")[0] : null;
-      if (repo && readIssueTracker() !== "github") {
-        setIssueRepo(repo);
-        setIssueTracker("github");
-      }
+      if (repo) setIssueRepo(repo);
+      if (readIssueTracker() !== issue.tracker) setIssueTracker(issue.tracker);
       setPickedIssue(issue);
       setPage("issues");
     });
@@ -5069,6 +5068,7 @@ function App() {
           connecting={integrations.busy}
           connectError={integrations.error}
           onRecheckGithub={integrations.recheckGithub}
+          onRefreshWorkspace={integrations.refreshWorkspace}
         />
         </MountOnce>
       </TabBody>

@@ -15,7 +15,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::{
-    issues::TrackerAccount,
+    issues::{LinearWorkspace, TrackerAccount},
     store::{config_dir, read_json, write_atomic},
 };
 
@@ -48,6 +48,10 @@ pub struct AppSettings {
     /// reads as disconnected. See [`crate::issues::get_integrations`].
     #[serde(default)]
     pub linear_account: Option<TrackerAccount>,
+    /// That key's workspace address and team keys, read when the key is saved
+    /// and on the Issues page's Refresh. Cleared with the key.
+    #[serde(default)]
+    pub linear_workspace: Option<LinearWorkspace>,
     /// Which speech-to-text model and microphone to use.
     ///
     /// Here rather than in the webview's local storage, unlike every other
@@ -121,6 +125,7 @@ impl Default for AppSettings {
             crash_reports_enabled: enabled_by_default(),
             install_id: None,
             linear_account: None,
+            linear_workspace: None,
             transcription: TranscriptionSettings::default(),
             remote_access: false,
             share_machines: false,
@@ -300,6 +305,7 @@ mod tests {
             crash_reports_enabled: false,
             install_id: Some("2f1c…".into()),
             linear_account: None,
+            linear_workspace: None,
             transcription: TranscriptionSettings::default(),
             remote_access: true,
             share_machines: true,

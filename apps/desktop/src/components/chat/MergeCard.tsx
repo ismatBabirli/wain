@@ -10,7 +10,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useHoverPrefetch } from "@/hooks/useHoverPrefetch";
 import { seededAvatar } from "@/lib/botAvatar";
 import { cardRepo, FULL_FOR, runningLabel, type MergeCardPayload } from "@/lib/mergeCard";
-import { openLink } from "@/lib/openLink";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { noteSession, serverOfSession } from "@/lib/transport";
 import { isModClick } from "@/lib/platform";
 import { mergeVerdict, readyToMerge } from "@/lib/pr";
@@ -128,7 +128,7 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
         <button
           type="button"
           className="shrink-0 cursor-pointer tabular-nums hover:text-foreground"
-          onClick={(e) => openLink(card.url, e)}
+          onClick={() => void openUrl(card.url).catch(console.error)}
         >
           {merged ? `Merged #${card.number}` : `#${card.number}`}
         </button>
@@ -168,11 +168,11 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
           </button>
           <p className="flex items-center gap-1.5 text-ui text-muted-foreground">
             <PrStateIcon pr={pr ?? { state: "OPEN", isDraft: false }} strokeWidth={1.5} />
-            {/* Wain's browser on a click, the system's on ⌘-click. */}
+            {/* The system browser, like every PR link (#191). */}
             <button
               type="button"
               className="shrink-0 cursor-pointer tabular-nums underline-offset-2 hover:text-foreground hover:underline"
-              onClick={(e) => openLink(card.url, e)}
+              onClick={() => void openUrl(card.url).catch(console.error)}
             >
               #{card.number}
             </button>

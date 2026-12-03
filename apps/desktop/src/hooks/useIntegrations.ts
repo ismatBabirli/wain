@@ -2,6 +2,7 @@ import { invoke } from "@/lib/transport";
 import { useCallback, useEffect, useState } from "react";
 
 import { forgetIssues } from "@/hooks/useIssues";
+import { setIssueLinkContext } from "@/lib/issueLinks";
 import { connectedTrackers } from "@/lib/issueTracker";
 import type { IntegrationsView } from "@/types/events";
 
@@ -28,6 +29,20 @@ export function useIntegrations(enabled: boolean) {
       live = false;
     };
   }, [enabled]);
+
+  // Every message on screen links bare `PLO-637`s off this, through a module
+  // store, since none of them is anywhere near here.
+  useEffect(() => {
+    setIssueLinkContext({ workspace: integrations?.linearWorkspace ?? null, github: !!integrations?.github });
+  }, [integrations]);
+
+  /// Reads the Linear workspace's team keys again, for the Issues page's
+  /// Refresh. Silent: a failed read keeps the keys already on file.
+  const refreshWorkspace = useCallback(() => {
+    invoke<IntegrationsView>("refresh_linear_workspace")
+      .then(setIntegrations)
+      .catch((e) => console.error("[integrations]", e));
+  }, []);
 
   /// Saves a key, or reports why it was refused.
   ///
@@ -110,5 +125,6 @@ export function useIntegrations(enabled: boolean) {
     connect,
     disconnect,
     recheckGithub,
+    refreshWorkspace,
   };
 }

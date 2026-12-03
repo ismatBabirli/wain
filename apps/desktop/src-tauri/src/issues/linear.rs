@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use super::{
     Issue, IssueAsset, IssueComment, IssueDetail, IssueFilters, IssueGroup, IssueLabel, IssuePerson,
     IssuePriority, IssueQuery, IssueScope, IssueState, IssueStateKind, IssueTracker,
-    IssueUnavailable, TrackerAccount, optional, pr_numbers, text,
+    IssueUnavailable, LinearWorkspace, TrackerAccount, optional, pr_numbers, text,
 };
 
 const API: &str = "https://api.linear.app/graphql";
@@ -265,6 +265,36 @@ query{
  teams(first:100){nodes{id key name states(first:50){nodes{id name type color position}}}}
  projects(first:100){nodes{id name}}}
 "#;
+
+/// The workspace's address and every team key, archived teams included: a
+/// retired team's tickets still exist and are still named in chats.
+///
+/// shortcut: one page of 250 teams, no cursor; page it if a workspace ever has more.
+const WORKSPACE: &str = r#"
+query{
+ organization{urlKey}
+ teams(first:250,includeArchived:true){nodes{key}}}
+"#;
+
+/// What a chat needs to tell a bare `PLO-637` from `SHA-256`, and to address it.
+pub async fn workspace(key: &str) -> Result<LinearWorkspace, IssueUnavailable> {
+    map_workspace(&query(key, WORKSPACE, json!({})).await?)
+}
+
+fn map_workspace(data: &Value) -> Result<LinearWorkspace, IssueUnavailable> {
+    let url_key = data
+        .get("organization")
+        .and_then(|org| optional(org, "urlKey"))
+        .ok_or_else(|| IssueUnavailable::Other("Linear answered with no workspace".into()))?;
+    let mut team_keys: Vec<String> = nodes(data, "teams")
+        .iter()
+        .filter_map(|team| optional(team, "key"))
+        .collect();
+    team_keys.sort();
+    team_keys.dedup();
+
+    Ok(LinearWorkspace { url_key, team_keys })
+}
 
 /// Validates `key` and answers with whose it is.
 pub async fn verify(key: &str) -> Result<TrackerAccount, IssueUnavailable> {
@@ -765,6 +795,18 @@ fn map_groups(data: &Value, field: &str) -> Vec<IssueGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_the_workspace_with_every_team_key() {
+        let data = json!({
+            "organization": { "urlKey": "acme" },
+            "teams": { "nodes": [{ "key": "PLO" }, { "key": "BIL" }, { "key": "" }, { "key": "PLO" }] }
+        });
+        let workspace = map_workspace(&data).unwrap();
+        assert_eq!(workspace.url_key, "acme");
+        assert_eq!(workspace.team_keys, ["BIL", "PLO"]);
+        assert!(map_workspace(&json!({ "teams": { "nodes": [] } })).is_err());
+    }
 
     /// The shape Linear answers a list query with, cut to one node. Hand-written
     /// rather than captured, because a capture would carry a real workspace's

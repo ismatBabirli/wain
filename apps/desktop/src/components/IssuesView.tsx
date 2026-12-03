@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -140,6 +141,7 @@ export default function IssuesView({
   picked,
   onPick,
   refreshRef,
+  onRefreshWorkspace,
 }: {
   /// The page is the thing on screen. Hidden pages do not read, for the reason
   /// the right panel's own `active` exists.
@@ -164,6 +166,9 @@ export default function IssuesView({
   /// chord — it has to pick between this page and the right panel, and only it
   /// knows which one the reader is looking at.
   refreshRef?: MutableRefObject<(() => void) | null>;
+  /// Reads the Linear workspace's team keys again, which is what links a bare
+  /// `PLO-637` in a chat: a Refresh here is how a new team gets picked up.
+  onRefreshWorkspace?: () => void;
 }) {
   // **The pick is honoured, connected or not**, where this used to be resolved
   // against what was actually behind it. The switch below is drawn either way
@@ -179,8 +184,12 @@ export default function IssuesView({
   /// read, and with one connected this is the ordinary state of the other.
   const needsConnecting = !connected[tracker];
 
-  const { issues, settled, filters, query, setQuery, loading, loaded, unavailable, refresh } =
+  const { issues, settled, filters, query, setQuery, loading, loaded, unavailable, refresh: refreshList } =
     useIssues(active && !needsConnecting, tracker);
+  const refresh = useCallback(() => {
+    refreshList();
+    if (tracker === "linear" && connected.linear) onRefreshWorkspace?.();
+  }, [refreshList, tracker, connected.linear, onRefreshWorkspace]);
 
   // Kept current rather than set once: `refresh` is re-made whenever the hook
   // re-runs, and a handle captured at mount would close over a stale one.
