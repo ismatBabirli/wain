@@ -262,7 +262,7 @@ fun BotChatRow(
 fun ReplyBubble(text: String, reaction: String? = null, modifier: Modifier = Modifier) {
     Box(Modifier.padding(end = 32.dp)) {
         Box(modifier.clip(RoundedCornerShape(Wain.Radius.xl)).background(Wain.card).padding(horizontal = 12.dp, vertical = 10.dp)) {
-            MarkdownText(text)
+            MarkdownText(text, agent = true)
         }
         reaction?.let { Box(Modifier.align(Alignment.BottomEnd).hung(x = (-8).dp, y = (-40).dp)) { ReactionBadge(it, mine = true) } }
     }

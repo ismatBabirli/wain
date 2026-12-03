@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.BotItem
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.classifyIssueUrl
 import com.wainhq.wain.store.approveIssue
 import com.wainhq.wain.wire.IssueCardRow
 import com.wainhq.wain.wire.IssueLabel
@@ -59,12 +60,13 @@ private val tileFill = Wain.raised.copy(alpha = 0.55f)
 
 /**
  * GitHub issues a bot posted with `wain session issue-card`, each on a tile of its own, on the
- * merge card's surface. A tap opens the issue on GitHub, there being no issue view here; an open
- * issue's play button hands it to the agent. `settled`: the chat has no agent left to tell.
+ * merge card's surface. A tap opens the issue's screen where a link to it would (#191), else
+ * GitHub; an open issue's play button hands it to the agent. `settled`: the chat has no agent left to tell.
  */
 @Composable
 fun IssueCardView(server: String, item: BotItem.Issues, settled: Boolean) {
     val uri = LocalUriHandler.current
+    val links = LocalIssueLinks.current
     val shape = RoundedCornerShape(Wain.Radius.group)
     // One width for every action slot on the card, so the titles end in one column: the play button's, which the ✓ fits.
     val slot = 48.dp
@@ -82,7 +84,10 @@ fun IssueCardView(server: String, item: BotItem.Issues, settled: Boolean) {
         }
         for (row in item.card.issues) IssueTile(
             row, slot,
-            open = { runCatching { uri.openUri(row.url) } },
+            open = {
+                val target = classifyIssueUrl(row.url)
+                if (links != null && target != null) links.open(row.url, target, null) else runCatching { uri.openUri(row.url) }
+            },
         ) {
             when {
                 row.number in item.started -> Started()

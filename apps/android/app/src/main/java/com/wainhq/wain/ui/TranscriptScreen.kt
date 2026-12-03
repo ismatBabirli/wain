@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -76,7 +77,9 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
 
     val list = rememberLazyListState()
     // Pinned while within 40dp of the end; only the reader's own scroll moves it.
-    var follow by remember { mutableStateOf(true) }
+    // Saved with the list's place, so coming back from a page opened over the chat lands where it was left.
+    var follow by rememberSaveable { mutableStateOf(true) }
+    var sent by rememberSaveable { mutableStateOf(store.sends[key]) }
     val slack = with(LocalDensity.current) { 40.dp.toPx() }
     LaunchedEffect(list) {
         snapshotFlow { Triple(list.isScrollInProgress, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset) }.collect { (scrolling, i, off) ->
@@ -86,6 +89,8 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     val newest = listOf(turns.lastOrNull()?.id, turns.lastOrNull()?.work?.lastOrNull()?.newestId, turns.lastOrNull()?.completed, asks.size, busy, queued.size, tasks.size)
     LaunchedEffect(newest) { if (follow) list.scrollToItem(0) }
     LaunchedEffect(store.sends[key]) {
+        if (store.sends[key] == sent) return@LaunchedEffect
+        sent = store.sends[key]
         follow = true
         list.scrollToItem(0)
     }
