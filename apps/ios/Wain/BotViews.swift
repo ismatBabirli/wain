@@ -273,7 +273,7 @@ struct ReplyBubble: View {
     @State private var viewing: Gallery?
 
     var body: some View {
-        MarkdownText(text: text, selectable: react == nil)
+        MarkdownText(text: text, selectable: react == nil, issueLinks: true)
             // A picture pages among this reply's own, never the whole chat's.
             .environment(\.openImage) { ref in
                 let shots = messageShots(text)
