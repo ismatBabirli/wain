@@ -6,6 +6,7 @@ import com.wainhq.wain.wire.LoginAnswer
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.RestartCut
 import com.wainhq.wain.wire.SecretAnswer
+import com.wainhq.wain.wire.Snapshot
 import com.wainhq.wain.wire.ToolResult
 import com.wainhq.wain.wire.isCut
 import kotlinx.serialization.json.JsonElement
@@ -188,6 +189,28 @@ fun summaryLabel(items: List<Item>): String {
         if (messages > 0) add(plural(messages, "message"))
     }
     return if (parts.isEmpty()) plural(items.size, "step") else parts.joinToString(" · ")
+}
+
+/** A main-thread prompt that is not queued: where a turn opens. */
+val AgentEvent.opensTurn: Boolean
+    get() = (subagent == null || subagent == JsonNull) && (payload as? Payload.UserMessage)?.queued == false
+
+/**
+ * [snap] read on upward until it opens on a turn's prompt or the log's top. A server bounds each
+ * read by bytes (#204), so a turn larger than one read arrives in several; landed short, its
+ * header would count some of its work under no prompt. [above] reads the page ending at a byte.
+ */
+suspend fun toTurnStart(snap: Snapshot, above: suspend (Int) -> Snapshot): Snapshot {
+    var events = snap.events
+    var olderBefore = snap.olderBefore
+    while (olderBefore != null && events.firstOrNull()?.opensTurn != true) {
+        val older = above(olderBefore)
+        // A read that moved nothing would ask forever.
+        if (older.olderBefore != null && older.olderBefore >= olderBefore) break
+        events = older.events + events
+        olderBefore = older.olderBefore
+    }
+    return Snapshot(events, olderBefore)
 }
 
 /**

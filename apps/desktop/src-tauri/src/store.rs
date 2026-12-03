@@ -2782,7 +2782,7 @@ async fn read_attachments(
 ) -> Result<SessionPage> {
     let cut = |buf: &[u8], at_top: bool| {
         let mut found = 0;
-        newest_line(buf, at_top, |line| {
+        newest_line(buf, at_top, |_, line| {
             found += media_in(line);
             found >= limit.max(1) as usize && opens_turn(line)
         })
@@ -2847,8 +2847,15 @@ async fn read_session_page(session_id: &str, end: Option<u64>, turns: u32) -> Re
     };
     let len = file.metadata().await?.len();
 
-    read_page(session_id, &mut file, end.map_or(len, |end| end.min(len)), turns, 256 * 1024).await
+    read_page(session_id, &mut file, end.map_or(len, |end| end.min(len)), turns, 256 * 1024, PAGE_BYTES).await
 }
+
+/// The most log one transcript read sends, whatever its turn count asks
+/// (#204). Eight turns of a design task were 22.9MB, sent to This Mac's app
+/// as one frame past tungstenite's 16MiB cap, so the app dropped the socket
+/// and asked again on every reconnect. Room to spare under that cap, since
+/// an old client is held to it.
+pub const PAGE_BYTES: usize = 4 << 20;
 
 async fn read_page(
     session_id: &str,
@@ -2856,8 +2863,9 @@ async fn read_page(
     end: u64,
     turns: u32,
     chunk: u64,
+    budget: usize,
 ) -> Result<SessionPage> {
-    let cut = |buf: &[u8], at_top: bool| turn_cut(buf, at_top, turns.max(1)).or(at_top.then_some(0));
+    let cut = |buf: &[u8], at_top: bool| page_cut(buf, at_top, turns.max(1), budget);
     let (events, begins) = read_back(session_id, file, end, chunk, cut).await?.unwrap_or_default();
 
     Ok(SessionPage { events, older_before: (begins > 0).then_some(begins) })
@@ -2948,9 +2956,10 @@ fn parse_line<T: serde::de::DeserializeOwned>(line: &[u8]) -> Option<T> {
 }
 
 /// The newest whole line in `buf` that `matches`, as its start and its end
-/// past the newline, walking from the end. The first line is only known whole
-/// where `at_top` says `buf` starts the file.
-fn newest_line(buf: &[u8], at_top: bool, mut matches: impl FnMut(&[u8]) -> bool) -> Option<(usize, usize)> {
+/// past the newline, walking from the end. `matches` gets each line's start
+/// beside it. The first line is only known whole where `at_top` says `buf`
+/// starts the file.
+fn newest_line(buf: &[u8], at_top: bool, mut matches: impl FnMut(usize, &[u8]) -> bool) -> Option<(usize, usize)> {
     let mut end = buf.len();
     while end > 0 {
         let body_end = if buf[end - 1] == b'\n' { end - 1 } else { end };
@@ -2959,7 +2968,7 @@ fn newest_line(buf: &[u8], at_top: bool, mut matches: impl FnMut(&[u8]) -> bool)
             None if at_top => 0,
             None => return None,
         };
-        if matches(&buf[start..body_end]) {
+        if matches(start, &buf[start..body_end]) {
             return Some((start, end));
         }
         end = start;
@@ -2967,15 +2976,29 @@ fn newest_line(buf: &[u8], at_top: bool, mut matches: impl FnMut(&[u8]) -> bool)
     None
 }
 
-/// Where in `buf` the `turns`-th newest turn opens, walking lines from the end.
-/// `None` until that many are in hand.
-fn turn_cut(buf: &[u8], at_top: bool, turns: u32) -> Option<usize> {
-    let mut found = 0;
-    newest_line(buf, at_top, |line| {
-        found += opens_turn(line) as u32;
+/// Where in `buf` a page ending at its end opens, walking lines from the end:
+/// the `turns`-th newest turn, or as many whole turns as fit in `budget`
+/// bytes. A turn larger than that alone is cut at a line, keeping its newest
+/// lines that fit, one at least, and the page above holds the rest. `None`
+/// until the answer is in hand.
+fn page_cut(buf: &[u8], at_top: bool, turns: u32, budget: usize) -> Option<usize> {
+    let (mut found, mut whole, mut fits) = (0, None, None);
+    let stop = newest_line(buf, at_top, |start, line| {
+        if fits.is_some() && buf.len() - start > budget {
+            return true;
+        }
+        fits = Some(start);
+        if opens_turn(line) {
+            found += 1;
+            whole = Some(start);
+        }
         found == turns
-    })
-    .map(|(start, _)| start)
+    });
+    match stop {
+        Some((start, _)) if fits == Some(start) => Some(start),
+        Some(_) => whole.or(fits),
+        None => at_top.then_some(0),
+    }
 }
 
 /// Just past the newest line whose event id is in `held`.
@@ -2984,7 +3007,7 @@ fn after_held(buf: &[u8], at_top: bool, held: &HashSet<String>) -> Option<usize>
     struct Line {
         id: String,
     }
-    newest_line(buf, at_top, |line| parse_line::<Line>(line).is_some_and(|line| held.contains(&line.id)))
+    newest_line(buf, at_top, |_, line| parse_line::<Line>(line).is_some_and(|line| held.contains(&line.id)))
     .map(|(_, end)| end)
 }
 
@@ -2997,6 +3020,9 @@ fn after_held(buf: &[u8], at_top: bool, held: &HashSet<String>) -> Option<usize>
 /// live events long after the read that gave it an offset, so an offset would
 /// re-send all of those, where the ids the copy ends on say exactly where it
 /// stops. Never `seq`, which a subagent restarts.
+///
+/// `None` too where more than [`PAGE_BYTES`] follow it, so the client pages
+/// the tail back to its copy a bounded read at a time (#204).
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn get_session_since(session_id: &str, after: Vec<String>) -> Result<Option<Vec<AgentEvent>>, Fail> {
     Ok(read_since(session_id, after.into_iter().collect()).await?)
@@ -3010,9 +3036,29 @@ async fn read_since(session_id: &str, held: HashSet<String>) -> Result<Option<Ve
         Err(e) => return Err(e).context("could not open session file"),
     };
     let len = file.metadata().await?.len();
-    let found = read_back(session_id, &mut file, len, 64 * 1024, |buf, at_top| after_held(buf, at_top, &held)).await?;
+    since_in(session_id, &mut file, len, &held, 64 * 1024, PAGE_BYTES).await
+}
 
-    Ok(found.map(|(events, _)| events))
+async fn since_in(
+    session_id: &str,
+    file: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin),
+    end: u64,
+    held: &HashSet<String>,
+    chunk: u64,
+    budget: usize,
+) -> Result<Option<Vec<AgentEvent>>> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let over = AtomicBool::new(false);
+    let found = read_back_bytes(file, end, chunk, |buf, at_top| {
+        let at = after_held(buf, at_top, held);
+        if at.map_or(buf.len(), |at| buf.len() - at) > budget {
+            over.store(true, Relaxed);
+            return Some(buf.len());
+        }
+        at
+    })
+    .await?;
+    Ok(found.filter(|_| !over.load(Relaxed)).map(|(buf, _)| parse_log(session_id, &buf)))
 }
 
 /// A main-thread prompt that is not queued — the cut `buildTranscript` makes,
@@ -4892,11 +4938,12 @@ mod page_tests {
         let buf = lines.concat();
         let at = |i: usize| lines[..i].iter().map(String::len).sum::<usize>();
 
-        assert_eq!(turn_cut(buf.as_bytes(), true, 1), Some(at(4)));
-        assert_eq!(turn_cut(buf.as_bytes(), true, 2), Some(0));
-        assert_eq!(turn_cut(buf.as_bytes(), true, 3), None);
+        let cut = |buf: &[u8], top, turns| page_cut(buf, top, turns, usize::MAX);
+        assert_eq!(cut(buf.as_bytes(), true, 1), Some(at(4)));
+        assert_eq!(cut(buf.as_bytes(), true, 2), Some(0));
+        assert_eq!(cut(buf.as_bytes(), true, 3), Some(0), "fewer turns than asked: the whole file");
         // Not the top of the file, so the first line may be a fragment.
-        assert_eq!(turn_cut(&buf.as_bytes()[1..], false, 2), None);
+        assert_eq!(cut(&buf.as_bytes()[1..], false, 2), None);
     }
 
     /// Load more's pages: newest first, about `limit` pictures each, opening on
@@ -4933,7 +4980,7 @@ mod page_tests {
         let mut end = log.len() as u64;
         let mut pages = 0;
         loop {
-            let page = read_page("s", &mut file, end, 2, 7).await.unwrap();
+            let page = read_page("s", &mut file, end, 2, 7, PAGE_BYTES).await.unwrap();
             pages += 1;
             let mut these: Vec<u64> = page.events.iter().map(|e| e.seq).collect();
             these.extend(seqs);
@@ -4946,6 +4993,67 @@ mod page_tests {
 
         assert_eq!(pages, 3);
         assert_eq!(seqs, (0..10).collect::<Vec<_>>());
+    }
+
+    /// #204: a page holds no more than its byte budget, whatever its turn
+    /// count asks. Whole turns where they fit; a turn larger than a page is
+    /// cut at a line and read on in the page above. Walked back to the top,
+    /// the pages are the log in order, nothing missing and nothing twice.
+    #[tokio::test]
+    async fn pages_stay_within_their_budget() {
+        // A short turn, one forty times its size, and a short newest one.
+        let mut log = vec![prompt(0, false), text(1, false)];
+        log.push(prompt(2, false));
+        log.extend((3..43).map(|seq| text(seq, false)));
+        log.extend([prompt(43, false), text(44, false)]);
+        let log = log.concat();
+        let budget = 10 * text(0, false).len();
+
+        let walk = |budget: usize| {
+            let log = log.clone();
+            async move {
+                let mut file = std::io::Cursor::new(log.clone().into_bytes());
+                let (mut seqs, mut pages, mut end) = (Vec::new(), Vec::new(), log.len() as u64);
+                loop {
+                    let page = read_page("s", &mut file, end, 8, 7, budget).await.unwrap();
+                    let begins = page.older_before.unwrap_or(0);
+                    pages.push((page.events[0].seq, (end - begins) as usize, page.events.len()));
+                    seqs.splice(0..0, page.events.iter().map(|e| e.seq));
+                    match page.older_before {
+                        Some(before) => end = before,
+                        None => break (seqs, pages),
+                    }
+                }
+            }
+        };
+
+        let (seqs, pages) = walk(budget).await;
+        assert_eq!(seqs, (0..45).collect::<Vec<_>>());
+        assert_eq!(pages[0].0, 43, "the newest turn alone: the one above it does not fit");
+        assert!(pages.len() > 4, "the long turn took several pages: {pages:?}");
+        assert!(pages.iter().all(|&(_, bytes, _)| bytes <= budget), "{pages:?}");
+        // A line larger than the budget still goes, alone.
+        let (seqs, pages) = walk(1).await;
+        assert_eq!(seqs, (0..45).collect::<Vec<_>>());
+        assert!(pages.iter().all(|&(_, _, events)| events == 1));
+        // A budget the log fits in reads it as before.
+        assert_eq!(walk(usize::MAX).await.1.len(), 1);
+    }
+
+    /// #204: a catch-up read past its budget answers nothing, and the client
+    /// pages the tail back to its copy instead.
+    #[tokio::test]
+    async fn a_long_catch_up_is_paged_instead() {
+        let log: String = (0..20u64).map(|seq| text(seq, false)).collect();
+        let held = HashSet::from(["e0".to_string()]);
+        let since = |budget| {
+            let mut file = std::io::Cursor::new(log.clone().into_bytes());
+            let held = held.clone();
+            let end = log.len() as u64;
+            async move { since_in("s", &mut file, end, &held, 7, budget).await.unwrap().map(|events| events.len()) }
+        };
+        assert_eq!(since(log.len()).await, Some(19));
+        assert_eq!(since(log.len() / 2).await, None);
     }
 
     /// A kept copy gets back what follows the newest event it holds, whatever
@@ -5010,9 +5118,9 @@ mod page_tests {
         assert_eq!(max_seq_of(&log[..]).unwrap(), Some(7));
 
         let mut file = std::io::Cursor::new(log.clone());
-        let page = read_page("s", &mut file, log.len() as u64, 1, 7).await.unwrap();
+        let page = read_page("s", &mut file, log.len() as u64, 1, 7, PAGE_BYTES).await.unwrap();
         assert_eq!(seqs(&page.events), [6, 7], "the glued prompt opens a turn");
-        let page = read_page("s", &mut file, page.older_before.unwrap(), 2, 7).await.unwrap();
+        let page = read_page("s", &mut file, page.older_before.unwrap(), 2, 7, PAGE_BYTES).await.unwrap();
         assert_eq!((seqs(&page.events), page.older_before), (vec![0, 1, 3, 4], None));
 
         let held = HashSet::from(["e3".to_string()]);

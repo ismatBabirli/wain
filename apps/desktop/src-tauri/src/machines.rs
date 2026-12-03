@@ -19,7 +19,7 @@ use std::{
     sync::{LazyLock, Mutex},
     time::Duration,
 };
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Message};
 
 /// How long a probe or a reconnect may take to be admitted.
 pub const ADMIT: Duration = Duration::from_secs(5);
@@ -208,7 +208,7 @@ pub async fn relay(id: &str, mut hello: Value) -> Result<Socket, String> {
     let (url, token) = reach(&saved).await?;
     hello["token"] = token.into();
     let attempt = async {
-        let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&url, None, true).await.map_err(|e| format!("could not reach {}: {e}", saved.name))?;
+        let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&url, Some(socket_config()), true).await.map_err(|e| format!("could not reach {}: {e}", saved.name))?;
         ws.send(Message::text(hello.to_string())).await.map_err(|e| e.to_string())?;
         Ok(ws)
     };
@@ -260,6 +260,14 @@ pub fn default_name(url: &str) -> String {
         .ok()
         .and_then(|r| r.uri().host().map(str::to_string))
         .unwrap_or_else(|| url.to_string())
+}
+
+/// A frame may run as large as a message. A server from before #204 sends a
+/// whole transcript read as one frame, and past tungstenite's 16MiB frame cap
+/// the socket dropped, and dropped again on every retry.
+fn socket_config() -> WebSocketConfig {
+    let config = WebSocketConfig::default();
+    config.max_frame_size(config.max_message_size)
 }
 
 pub type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -333,7 +341,7 @@ pub async fn admit_with(url: &str, hello: Value) -> Result<(Socket, Welcome), St
     let attempt = async {
         // `true` is TCP_NODELAY: without it a small frame after another waits
         // for the server's delayed ACK, ~40ms.
-        let (mut ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
+        let (mut ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(socket_config()), true)
             .await
             .map_err(|e| format!("could not reach {url}: {e}"))?;
         ws.send(Message::text(hello.to_string()))
@@ -816,6 +824,29 @@ mod tests {
         // A Mac from before `app`, and a `wain-serve` from before transcription.
         assert!(welcome(serde_json::json!({ "dictation": true })).is_mac_app());
         assert!(!welcome(serde_json::json!({ "dictation": false, "release": "0.20.7" })).is_mac_app());
+    }
+
+    /// #204: an older server sends a 22.9MB transcript read as one frame,
+    /// and the socket the app admits must read it rather than drop.
+    #[tokio::test]
+    async fn an_admitted_socket_reads_a_frame_past_16mib() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let big = "x".repeat(20 << 20);
+        let sent = big.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await;
+            ws.send(Message::text(json!({ "v": crate::serve::PROTOCOL }).to_string())).await.unwrap();
+            ws.send(Message::text(sent)).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+        let (mut ws, _) = admit_with(&url, json!({ "v": crate::serve::PROTOCOL })).await.unwrap();
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => assert_eq!(text.len(), big.len()),
+            other => panic!("the frame did not arrive: {other:?}"),
+        }
     }
 
     /// A kept login whose forward went dead — a dropped link, a restart there —

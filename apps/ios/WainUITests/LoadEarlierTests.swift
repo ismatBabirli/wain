@@ -11,7 +11,7 @@ final class LoadEarlierTests: XCTestCase {
 
     func testLoadEarlierHoldsThePlace() throws {
         let app = try connect()
-        try open(app, env["WAIN_TASK"]!)
+        try open(app, env["WAIN_TASK"]!, tab: "Tasks")
         let pages = max(1, Int(env["WAIN_PAGES"] ?? "") ?? 3)
         for page in 1...pages {
             guard let line = try tapEarlier(app, "task page \(page)") else { break }
@@ -20,7 +20,7 @@ final class LoadEarlierTests: XCTestCase {
 
         guard let bot = env["WAIN_BOT"] else { return }
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        try open(app, bot)
+        try open(app, bot, tab: "Bots")
         for page in 1...pages {
             guard let line = try tapEarlier(app, "bot page \(page)") else { break }
             check(app, line, "bot page \(page)")
@@ -40,13 +40,16 @@ final class LoadEarlierTests: XCTestCase {
         let add = app.buttons["Add"]
         XCTAssertTrue(add.waitForExistence(timeout: 10), "the link opened no add sheet")
         add.tap()
+        // A fresh simulator asks for notifications over the list.
+        let deny = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Don’t Allow"]
+        if deny.waitForExistence(timeout: 3) { deny.tap() }
         return app
     }
 
-    private func open(_ app: XCUIApplication, _ title: String) throws {
-        // An iPad in portrait opens on a new task with the list folded away.
+    private func open(_ app: XCUIApplication, _ title: String, tab: String) throws {
+        // An iPad in portrait opens on a new task with the list folded away; an iPhone lists it on a tab.
         let sidebar = app.buttons["Show Sidebar"]
-        if sidebar.waitForExistence(timeout: 3) { sidebar.tap() }
+        if sidebar.waitForExistence(timeout: 3) { sidebar.tap() } else if app.tabBars.buttons[tab].exists { app.tab(tab) }
         let row = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 30), "no row \(title)")
         row.tap()

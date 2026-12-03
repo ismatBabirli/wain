@@ -1,3 +1,24 @@
+import { opensTurn } from "@/lib/botTranscript";
+import type { AgentEvent } from "@/types/events";
+
+type Page = { events: AgentEvent[]; olderBefore: number | null };
+
+/// `page` read on upward until it opens on a turn's prompt or the log's top.
+/// A server bounds each read by bytes (#204), so a turn larger than one read
+/// arrives in several; landed short, its header would count some of its work
+/// under no prompt. `above` reads the page ending at a byte.
+export async function toTurnStart<P extends Page>(page: P, above: (before: number) => Promise<Page>): Promise<P> {
+  let { events, olderBefore } = page;
+  while (olderBefore != null && !opensTurn(events[0])) {
+    const older = await above(olderBefore);
+    // A read that moved nothing would ask forever.
+    if (older.olderBefore != null && older.olderBefore >= olderBefore) break;
+    events = [...older.events, ...events];
+    olderBefore = older.olderBefore;
+  }
+  return { ...page, events, olderBefore };
+}
+
 /// How a transcript asks for the turns above its loaded tail. A module slot,
 /// like `setIssueOpener`, because the transcript is drawn in three places and
 /// the log lives in `useSessions`.

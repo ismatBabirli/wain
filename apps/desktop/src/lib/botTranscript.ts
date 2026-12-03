@@ -49,10 +49,14 @@ export function drawnSegments<T extends { olderBefore?: number | null }>(segment
 /// lands inside a running turn, between a call and its result.
 export function lastTurns(events: readonly AgentEvent[], turns: number): number {
   for (let i = events.length - 1; i > 0; i--) {
-    const { subagent, payload } = events[i];
-    if (!subagent && payload.type === "user_message" && !payload.queued && --turns === 0) return i;
+    if (opensTurn(events[i]) && --turns === 0) return i;
   }
   return 0;
+}
+
+/// A main-thread prompt that is not queued: where a turn opens.
+export function opensTurn(event: AgentEvent | undefined): boolean {
+  return !!event && !event.subagent && event.payload.type === "user_message" && !event.payload.queued;
 }
 
 /// Where a bot chat drawing from `from` draws from once it grows by `turns`
