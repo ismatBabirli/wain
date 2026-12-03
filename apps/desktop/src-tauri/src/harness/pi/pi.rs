@@ -51,7 +51,7 @@ use rpc::{Incoming, PiClient, HANDSHAKE_TIMEOUT};
 /// the Agent tool and pi has neither, which is the same reason Codex needed one
 /// of its own. Applied on every spawn, resume included, because a system prompt
 /// is per-process and no CLI carries one across a resume.
-const APPEND_SYSTEM_PROMPT: &str = include_str!("system_prompt.md");
+pub(super) const APPEND_SYSTEM_PROMPT: &str = concat!(include_str!("system_prompt.md"), "\n", include_str!("../links.md"));
 
 /// pi's own read-only tools, and the whole of what `Plan` means here.
 ///

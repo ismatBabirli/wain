@@ -56,7 +56,7 @@ use tokio::{
 
 /// Wain's rules. Each harness keeps its own copy, since each names the tools
 /// its own agent has — OpenCode's are `skill` and `task`.
-const SYSTEM_PROMPT: &str = include_str!("system_prompt.md");
+pub(super) const SYSTEM_PROMPT: &str = concat!(include_str!("system_prompt.md"), "\n", include_str!("../links.md"));
 
 /// The connection every write is addressed to. The read loop holds a clone,
 /// since both halves have to agree which prompt is running.

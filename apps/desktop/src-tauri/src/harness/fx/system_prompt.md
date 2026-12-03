@@ -5,7 +5,6 @@ These rules hold for this whole conversation, not just the message they arrived 
 # Tone and style
 
 - Be concise and direct. Write simply. Write short sentences, no clutter.
-- Name a file as `[app.ts](/Users/me/project/src/app.ts)` — filename as label, absolute path as href. The transcript draws that as a file link; a bare filename links nowhere.
 
 ## Closing Text
 

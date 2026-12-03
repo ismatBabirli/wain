@@ -54,7 +54,7 @@ const PROTOCOL_VERSION: u64 = 1;
 /// Its own file rather than pi's: pi's names `~/.agents/skills`, and fx reads
 /// `~/.claude/skills` among its global roots, so each has to name the path its
 /// own agent will actually find the skill at.
-const SYSTEM_PROMPT: &str = include_str!("system_prompt.md");
+pub(super) const SYSTEM_PROMPT: &str = concat!(include_str!("system_prompt.md"), "\n", include_str!("../links.md"));
 
 /// fx compacts on request only in its own TUI: over ACP and `fx ask` a
 /// `/compact` is text for the model, and ACP has no method for it (0.0.17,

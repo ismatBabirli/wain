@@ -66,7 +66,7 @@ use tokio::{
 ///
 /// Its own file rather than fx's or pi's, because each has to name the tools its
 /// own agent actually has — grok's are `ask_user_question` and `spawn_subagent`.
-const SYSTEM_PROMPT: &str = include_str!("system_prompt.md");
+pub(super) const SYSTEM_PROMPT: &str = concat!(include_str!("system_prompt.md"), "\n", include_str!("../links.md"));
 
 /// The connection every write is addressed to.
 ///
