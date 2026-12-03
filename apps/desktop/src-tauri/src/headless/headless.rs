@@ -27,6 +27,9 @@
 pub mod automation;
 #[path = "download.rs"]
 mod download;
+#[cfg(target_os = "linux")]
+#[path = "human.rs"]
+mod human;
 #[path = "live.rs"]
 pub mod live;
 #[path = "logins.rs"]
@@ -35,6 +38,57 @@ mod logins;
 mod pack;
 
 pub use download::prefetch;
+
+/// Off Linux the reader drives the agent's own Chromium, as before #209: no
+/// server there draws a display of its own.
+#[cfg(not(target_os = "linux"))]
+mod human {
+    pub(super) enum Act {
+        Move { x: f64, y: f64 },
+        Button { down: bool, button: String, x: f64, y: f64, modifiers: u32 },
+        Wheel { x: f64, y: f64, dx: f64, dy: f64 },
+        Key { down: bool, key: String, text: Option<String>, modifiers: u32 },
+        Text(String),
+    }
+
+    pub(super) struct Left {
+        pub cookies: Vec<serde_json::Value>,
+    }
+
+    pub(super) fn holds(_: &str) -> bool {
+        false
+    }
+
+    pub(super) fn shows(_: i32) -> bool {
+        false
+    }
+
+    pub(super) async fn open(_: &str, _: i32, _: &str, _: (u32, u32), _: u32, _: bool) -> Result<(), String> {
+        Err("this server has no browser of its own for the reader".into())
+    }
+
+    pub(super) fn resize(_: &str, _: (u32, u32)) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub(super) fn input(_: &str, _: &[Act]) -> Result<(), String> {
+        Err("that browser is gone".into())
+    }
+
+    pub(super) async fn nav(_: &str, _: &str, _: Option<String>) -> Result<(), String> {
+        Err("that browser is gone".into())
+    }
+
+    pub(super) async fn close(_: &str) -> Option<Result<Left, String>> {
+        None
+    }
+
+    pub(super) fn discard(_: &str) {}
+
+    pub(super) fn sessions() -> Vec<String> {
+        Vec::new()
+    }
+}
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -90,6 +144,9 @@ struct Chrome {
     /// Tabs asked for and not yet attached, oldest first: an attach with no
     /// opener is the oldest of them.
     creating: VecDeque<i32>,
+    /// Asked to close: the pages it destroys on the way out are kept as
+    /// discarded tabs, not taken for pages that closed themselves.
+    closing: bool,
 }
 
 static TABS: Mutex<Vec<Tab>> = Mutex::new(Vec::new());
@@ -209,6 +266,28 @@ fn set_active(session: &str, id: Option<i32>) {
 /// The page target a tab shows, while it has one.
 fn target_of(tab: i32) -> Option<String> {
     TABS.lock().unwrap().iter().find(|t| t.id == tab).and_then(|t| t.target.clone())
+}
+
+/// The url the reader asked their own browser for, as the tab's.
+fn moved_to(tab: i32, url: &str) {
+    let session = {
+        let mut tabs = TABS.lock().unwrap();
+        let Some(t) = tabs.iter_mut().find(|t| t.id == tab) else { return };
+        t.url = url.to_string();
+        t.session.clone()
+    };
+    tabs_changed(&session);
+}
+
+/// The title the reader's own browser shows a tab under, from its window.
+fn retitle_tab(tab: i32, title: &str) {
+    let session = {
+        let mut tabs = TABS.lock().unwrap();
+        let Some(t) = tabs.iter_mut().find(|t| t.id == tab && t.title != title) else { return };
+        t.title = title.to_string();
+        t.session.clone()
+    };
+    tabs_changed(&session);
 }
 
 fn session_of(tab: i32) -> Option<String> {
@@ -402,7 +481,7 @@ pub(crate) fn tabs_payload(session: &str) -> Value {
                 "url": t.url,
                 "title": t.title,
                 "loading": t.loading,
-                "discarded": t.target.is_none() && !t.loading,
+                "discarded": t.target.is_none() && !t.loading && !human::shows(t.id),
                 "opener": t.opener,
                 "dialog": t.dialog,
             })
@@ -583,6 +662,10 @@ async fn chrome_for(session: &str) -> Result<(), String> {
     if alive(session) {
         return Ok(());
     }
+    // One profile, one Chromium: the reader's own holds it until they are done.
+    if human::holds(session) {
+        return Err(live::STILL_DRIVING.into());
+    }
     let browser = download::browser().await?;
     start_sweep();
     // Chromium refuses to run as root with its sandbox, and a non-root user on
@@ -762,7 +845,7 @@ async fn launch(session: &str, browser: &download::Browser, sandboxed: bool) -> 
     }
     CHROMES.lock().unwrap().insert(
         session.to_string(),
-        Chrome { generation, out, _kill: kill, seen: Instant::now(), creating: VecDeque::new() },
+        Chrome { generation, out, _kill: kill, seen: Instant::now(), creating: VecDeque::new(), closing: false },
     );
 
     let ready = async {
@@ -882,6 +965,9 @@ fn dispatch(session: &str, message: &Value) {
         }
         // The page closed itself: `window.close()`, a popup done with OAuth.
         "Target.targetDestroyed" => {
+            if CHROMES.lock().unwrap().get(session).is_none_or(|c| c.closing) {
+                return;
+            }
             let target = params["targetId"].as_str();
             let id = TABS.lock().unwrap().iter().find(|t| t.target.as_deref() == target && t.cdp.is_some()).map(|t| t.id);
             if let Some(id) = id {
@@ -1096,7 +1182,12 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// `Browser.close`, waited out, so Chromium flushes its own cookie writes —
 /// a kill can lose them.
 async fn close_chrome(session: &str) {
-    let Some(generation) = CHROMES.lock().unwrap().get(session).map(|c| c.generation) else { return };
+    let Some(generation) = CHROMES.lock().unwrap().get_mut(session).map(|c| {
+        c.closing = true;
+        c.generation
+    }) else {
+        return;
+    };
     if let Err(e) = logins::keep_own(session).await {
         eprintln!("[headless] could not keep {session}'s cookies: {e}");
     }
@@ -1118,7 +1209,14 @@ async fn close_chrome(session: &str) {
 /// it began with live only in this process.
 pub async fn close_all() {
     CLOSING.store(true, Ordering::Relaxed);
-    let closing = running().into_iter().map(|session| async move {
+    let mut sessions = running();
+    // A reader signing in has no agent's Chromium running, only their own.
+    for session in human::sessions() {
+        if !sessions.contains(&session) {
+            sessions.push(session);
+        }
+    }
+    let closing = sessions.into_iter().map(|session| async move {
         if live::driven(&session) {
             live::save_login(&session).await;
         }
@@ -1130,6 +1228,7 @@ pub async fn close_all() {
 /// Closes a session's Chromium and forgets its tabs, for settle and delete.
 pub fn close_session(session: &str) {
     automation::drop_recording(session);
+    human::discard(session);
     CHROMES.lock().unwrap().remove(session);
     let ids: Vec<i32> = TABS.lock().unwrap().iter().filter(|t| t.session == session).map(|t| t.id).collect();
     TABS.lock().unwrap().retain(|t| t.session != session);

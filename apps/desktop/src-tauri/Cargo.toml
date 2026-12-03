@@ -153,6 +153,12 @@ transcribe-cpp = { version = "0.4", default-features = false, features = [
 # logind's `PrepareForSleep` and a banner's click, both D-Bus signals. The
 # version and features notify-rust already builds, so this costs no build.
 zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
+# The reader's own browser on a server (#209, headless/human.rs): its
+# display read and the reader's mouse and keys put in over X11's own
+# protocol, and each frame made a JPEG. Both pure Rust, so a bare server
+# needs no libX11 or libjpeg for them.
+x11rb = { version = "0.14", default-features = false, features = ["xtest", "damage", "xfixes"] }
+jpeg-encoder = "0.7"
 
 # Vulkan on x86_64 alone: ggml compiles its shaders with `glslc`, which neither
 # Ubuntu 22.04 nor LunarG's SDK ships for arm64. arm64 dictation runs on the CPU.

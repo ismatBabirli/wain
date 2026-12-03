@@ -510,6 +510,18 @@ SOFTWARE.
 
 ---
 
+## jpeg-encoder
+
+<https://github.com/vstroebel/jpeg-encoder>
+
+Encodes each frame of the reader's own browser on a Linux server (#209),
+compiled into `wain-serve` from crates.io under MIT or Apache-2.0. Its forward
+DCT is ported from the Independent JPEG Group's code, whose licence asks
+binaries to say so: this software is based in part on the work of the
+Independent JPEG Group.
+
+---
+
 ## What a Linux server downloads
 
 None of this is in any download of Wain. A Linux `wain-serve` fetches it from
@@ -520,17 +532,31 @@ texts. The sources sit beside the zips.
 
 **The browser pack's libraries**, `browser-pack/<version>/wain-browser-libs-<version>-<arch>.zip`.
 Shared libraries from Ubuntu 22.04's packages, unmodified, for the headless
-Chromium. NSS and NSPR are MPL-2.0. GLib, ATK, AT-SPI, at-spi2-atk and
-alsa-lib are LGPL, version 2 or 2.1 or any later version, and libdbus is
-AFL-2.1 or GPL-2.0 or later. The
-rest (libX11 and its X extensions, libxcb, libxkbcommon, Mesa's libgbm, libdrm,
-Wayland, expat, libffi, PCRE, SQLite, libbsd, libmd) are MIT, BSD-style or
-public domain. Each package's Debian `copyright` file is in the zip under
-`licenses/`, and `manifest.json` names each package's source and version.
-Ubuntu's source for every one of those packages (`.dsc`, `.orig` and `.debian`
-tarballs, as `apt source` fetches them) is at
-<https://downloads.wainhq.com/browser-pack/1/sources/>, under Ubuntu's own file
-names, such as `nss_3.98-0ubuntu0.22.04.5.dsc`.
+Chromium, the full Chrome a reader signs in with and its display. NSS and NSPR
+are MPL-2.0. GLib, ATK, AT-SPI, at-spi2-atk, alsa-lib, cairo, Pango, FriBidi,
+libthai, libdatrie, Avahi, GnuTLS, libtasn1, libgcrypt, libgpg-error and
+keyutils are LGPL, version 2, 2.1 or 3 or any later version; libidn2 and
+libunistring are LGPL-3.0 or GPL-2.0 or later, graphite2 LGPL-2.1 or MPL or
+GPL, libdbus AFL-2.1 or GPL-2.0 or later, and CUPS's libcups Apache-2.0 with
+its linking exception. FreeType is the FreeType licence or GPL-2.0. The rest
+(libX11 and its X extensions, libxcb, libxkbcommon, libxkbfile, libXfont2,
+libfontenc, pixman, libglvnd's libGL, Mesa's libgbm, libdrm, Wayland, HarfBuzz,
+fontconfig, libpng, brotli, MIT Kerberos, p11-kit, libunwind, expat, libffi,
+PCRE, SQLite, bzip2, libbsd, libmd) are MIT, BSD-style or public domain. Each
+package's Debian `copyright` file is in the zip under `licenses/`, and
+`manifest.json` names each package's source and version. Ubuntu's source for
+every one of those packages (`.dsc`, `.orig` and `.debian` tarballs, as `apt
+source` fetches them) is at
+`https://downloads.wainhq.com/browser-pack/<version>/sources/`, under Ubuntu's
+own file names, such as `nss_3.98-0ubuntu0.22.04.5.dsc`.
+
+**The browser pack's display**, `browser-pack/<version>/wain-browser-display-<version>-<arch>.zip`
+(#209). Xvfb from Ubuntu 22.04's `xvfb`, `xkbcomp` from `x11-xkb-utils` and the
+keymaps from `xkb-data`, all MIT. Xvfb is changed in one way: the two folders
+it finds `xkbcomp` in and writes compiled keymaps to, `/usr/bin` and
+`/var/lib/xkb/`, are patched to its working directory, so it runs with no root.
+Their `copyright` files are in the zip under `licenses/`; the MIT licence asks
+for no source.
 
 **The browser pack's fonts**, `browser-pack/<version>/wain-browser-fonts-<version>.zip`.
 Liberation 2, Noto Sans CJK and Noto Color Emoji under the SIL Open Font

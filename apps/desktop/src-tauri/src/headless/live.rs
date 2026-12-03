@@ -12,8 +12,16 @@
 //! **Input is never logged.** A password rides these messages, so nothing
 //! here writes one to stderr, the session log or `parse_failures.jsonl`, and
 //! the CDP replies to input are read by nobody.
+//!
+//! **A drive on Linux is in the reader's own browser** (#209, `human.rs`):
+//! Google refuses a sign-in from a Chromium under DevTools. A take closes the
+//! agent's and opens a full Chrome with none on the same page and profile;
+//! its frames and the reader's input go through its display instead of CDP,
+//! and Done reads its cookies back for the jar. Where that browser cannot
+//! start (still downloading, not Linux) the drive is the agent's Chromium's,
+//! as before.
 
-use super::{automation, logins};
+use super::{automation, human, logins};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -64,7 +72,7 @@ const DRIVE_WAIT: Duration = Duration::from_secs(90);
 const ORPHANED: Duration = Duration::from_secs(10 * 60);
 
 pub const USER_DROVE: &str = "The user drove this browser and is done. Nothing was done; look at the page again before acting.";
-const STILL_DRIVING: &str = "The user is driving this browser, so nothing was done. Wait for them to finish, then look at the page again.";
+pub(super) const STILL_DRIVING: &str = "The user is driving this browser, so nothing was done. Wait for them to finish, then look at the page again.";
 
 // --- Frames -----------------------------------------------------------------
 
@@ -208,12 +216,41 @@ pub(super) fn frame(session: &str, cdp: &str, tab: i32, params: &Value) {
     super::touch(tab);
 }
 
+/// The newest frame off a reader's own display, per tab, for a watcher
+/// arriving late: a still page sends nothing.
+static SHOWN: LazyLock<Mutex<HashMap<i32, Arc<Frame>>>> = LazyLock::new(Default::default);
+
+/// The JPEG quality a tab's watchers asked for, the best of them.
+pub(super) fn quality(tab: i32) -> u8 {
+    want(WATCHES.lock().unwrap().get(&tab).map(Vec::as_slice).unwrap_or_default()).map_or(75, |w| w.quality)
+}
+
+/// One frame off the reader's own display (`human.rs`), handed to the tab's
+/// watchers as a screencast frame would be. It is the whole page at `size`,
+/// in CSS pixels, so the client maps input as it does for a screencast.
+pub(super) fn display_frame(session: &str, tab: i32, size: (u32, u32), jpeg: Vec<u8>) {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let metadata = json!({ "deviceWidth": size.0, "deviceHeight": size.1, "pageScaleFactor": 1, "offsetTop": 0,
+                           "scrollOffsetX": 0, "scrollOffsetY": 0 });
+    let header = json!({ "sessionId": session, "tab": tab, "seq": seq, "metadata": metadata });
+    let frame = Arc::new(Frame { seq, bytes: frame_bytes(&header, &jpeg) });
+    SHOWN.lock().unwrap().insert(tab, frame.clone());
+    for watch in WATCHES.lock().unwrap().get(&tab).into_iter().flatten() {
+        watch.frames.offer(tab, frame.clone());
+    }
+    super::touch(tab);
+}
+
 /// One at a time per tab, so a watch and an unwatch in quick succession
 /// leave the screencast matching whoever watches last.
 static RECONCILING: LazyLock<Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-/// Starts, restarts or stops a tab's screencast to match its watchers.
+/// Starts, restarts or stops a tab's screencast to match its watchers. Not
+/// while a reader's own display draws the tab: it has no screencast.
 async fn reconcile(tab: i32) {
+    if human::shows(tab) {
+        return;
+    }
     let lock = RECONCILING.lock().unwrap().entry(tab).or_default().clone();
     let _one = lock.lock().await;
     let wanted = want(WATCHES.lock().unwrap().get(&tab).map(Vec::as_slice).unwrap_or_default());
@@ -270,6 +307,7 @@ pub(super) fn restart(tabs: &[i32]) {
 /// A tab closed: its watchers get nothing more for it.
 pub(super) fn tab_closed(tab: i32) {
     CASTS.lock().unwrap().remove(&tab);
+    SHOWN.lock().unwrap().remove(&tab);
     RECONCILING.lock().unwrap().remove(&tab);
     for watch in WATCHES.lock().unwrap().remove(&tab).into_iter().flatten() {
         watch.frames.drop_tab(tab);
@@ -339,6 +377,11 @@ async fn fit(session: &str, tab: i32) {
     let (metrics, first) = {
         let mut drives = DRIVES.lock().unwrap();
         let Some(drive) = drives.get_mut(session) else { return };
+        // The reader's own browser was opened at their size; the agent's
+        // windows are not on screen meanwhile.
+        if drive.human {
+            return;
+        }
         let Some(metrics) = drive.metrics else { return };
         // A recorded tab is laid out at the recording's size; the reader's
         // client scales it instead.
@@ -456,6 +499,8 @@ struct Drive {
     /// The cookies when the drive began, read once; what changed since is the
     /// login the jar keeps.
     before: Option<Vec<Value>>,
+    /// The reader drives a browser of their own (`human.rs`), not the agent's.
+    human: bool,
 }
 
 static DRIVES: LazyLock<Mutex<HashMap<String, Drive>>> = LazyLock::new(Default::default);
@@ -530,6 +575,7 @@ fn take(connection: u64, session: &str, device: String, metrics: Option<Metrics>
                     placed: HashSet::new(),
                     selects: HashMap::new(),
                     before: None,
+                    human: false,
                 };
                 drives.insert(session.to_string(), drive);
                 id
@@ -571,6 +617,72 @@ async fn set_up(session: &str, tab: i32, id: u64, began: u64) -> Result<(), Stri
     setup
 }
 
+/// Moves a drive into the reader's own browser (`human.rs`), at their stage,
+/// once its starting cookies are read. Where that browser cannot start, the
+/// drive stays on the agent's Chromium, woken again if the attempt closed it.
+async fn own_browser(session: &str, tab: i32) -> bool {
+    let Some((metrics, already)) = DRIVES.lock().unwrap().get(session).map(|d| (d.metrics, d.human)) else { return false };
+    if already {
+        return true;
+    }
+    let (size, ratio, mobile) = metrics.map_or((super::WINDOW, 1, false), |m| (m.size(), m.ratio(), m.mobile));
+    // A tab opened to log in ahead is taken at once, before its page has
+    // committed, when its url still reads about:blank.
+    let _ = tokio::time::timeout(Duration::from_secs(15), automation::wait_loaded(tab)).await;
+    let Some((url, _, _)) = super::tab_state(tab) else { return false };
+    let url = if url.is_empty() { "about:blank".to_string() } else { url };
+    if let Err(e) = human::open(session, tab, &url, size, ratio, mobile).await {
+        eprintln!("[headless] the reader drives the agent's browser: {e}");
+        let _ = super::awake(tab).await;
+        return false;
+    }
+    let mut drives = DRIVES.lock().unwrap();
+    match drives.get_mut(session) {
+        Some(drive) => {
+            drive.human = true;
+            true
+        }
+        // Done landed while it opened: it closes again, keeping what it can.
+        None => {
+            drop(drives);
+            let session = session.to_string();
+            crate::spawn(async move { human::close(&session).await });
+            false
+        }
+    }
+}
+
+fn human_drive(session: &str) -> bool {
+    DRIVES.lock().unwrap().get(session).is_some_and(|d| d.human)
+}
+
+/// One input as the reader's own display takes it. Keys are the CDP path's,
+/// Mac chords rewritten the same way; a composition still being typed has no
+/// key to press, and lands as text when it commits.
+fn display_act(input: Input, mac: bool) -> Option<human::Act> {
+    Some(match input {
+        Input::Mouse { action: Press::Move, x, y, .. } => human::Act::Move { x, y },
+        Input::Mouse { action, x, y, button, modifiers, .. } => human::Act::Button {
+            down: action == Press::Down,
+            button: button.unwrap_or_else(|| "left".into()),
+            x,
+            y,
+            modifiers,
+        },
+        Input::Wheel { x, y, delta_x, delta_y, .. } => human::Act::Wheel { x, y, dx: delta_x, dy: delta_y },
+        Input::Key { action, key, code, key_code, text, modifiers } => {
+            let (key, _, _, mut modifiers) =
+                if mac { from_mac(&key, &code, key_code, modifiers) } else { (key, code, key_code, modifiers) };
+            if mac && modifiers & ALT != 0 && modifiers & (CTRL | META) == 0 && text.as_deref().is_some_and(|t| !t.is_empty()) {
+                modifiers &= !ALT;
+            }
+            human::Act::Key { down: action == KeyAction::Down, key, text, modifiers }
+        }
+        Input::Text { text } => human::Act::Text(text),
+        Input::Compose { .. } => return None,
+    })
+}
+
 /// Ends the session's drive and lets the agent go. The recording is released
 /// under the same lock its take holds it under.
 fn release(session: &str) {
@@ -605,9 +717,32 @@ async fn hand_back(session: &str) -> usize {
 /// What a drive changed in the cookies, into the jar and every other running
 /// browser. Nothing where the drive's starting cookies were never read, or
 /// every cookie the session had would look like the reader's login.
+///
+/// A drive in the reader's own browser closes it and reads what it left. That
+/// browser opened from the profile, which never holds the agent's session
+/// cookies, so their absence there is no sign-out and the baseline leaves
+/// them out.
 pub(super) async fn save_login(session: &str) -> usize {
-    let before = DRIVES.lock().unwrap().get(session).and_then(|d| d.before.clone());
-    let (Some(before), Ok(after)) = (before, logins::all(session).await) else { return 0 };
+    let Some((before, human)) = DRIVES.lock().unwrap().get(session).map(|d| (d.before.clone(), d.human)) else { return 0 };
+    let Some(before) = before else { return 0 };
+    let (before, after) = if human {
+        let left = human::close(session).await;
+        if let Some(drive) = DRIVES.lock().unwrap().get_mut(session) {
+            drive.human = false;
+        }
+        let left = match left {
+            Some(Ok(left)) => left,
+            Some(Err(e)) => {
+                eprintln!("[headless] could not keep the login from the reader's browser: {e}");
+                return 0;
+            }
+            None => return 0,
+        };
+        (before.into_iter().filter(|c| c["session"] != true).collect(), left.cookies)
+    } else {
+        let Ok(after) = logins::all(session).await else { return 0 };
+        (before, after)
+    };
     let changes = logins::changes(&before, &after);
     if changes.is_empty() {
         return 0;
@@ -1001,7 +1136,8 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             // A watch again starts over: a frame sent to a window since
             // reloaded is never acked, and would hold the tab's stream.
             frames.drop_tab(tab);
-            if let Some(last) = CASTS.lock().unwrap().get(&tab).and_then(|c| c.last.clone()) {
+            let last = CASTS.lock().unwrap().get(&tab).and_then(|c| c.last.clone());
+            if let Some(last) = last.or_else(|| SHOWN.lock().unwrap().get(&tab).cloned()) {
                 frames.offer(tab, last);
             }
             super::touch(tab);
@@ -1057,7 +1193,9 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let (id, began) = take(connection, &session_id, device, metrics);
             later(async move {
                 set_up(&session_id, tab, id, began).await?;
-                fit(&session_id, tab).await;
+                if !own_browser(&session_id, tab).await {
+                    fit(&session_id, tab).await;
+                }
                 super::tabs_changed(&session_id);
                 Ok(json!({ "driver": id }))
             })
@@ -1074,6 +1212,15 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let Resize { session_id, tab, metrics } = args(cmd, raw)?;
             let tab = tab_of(&session_id, tab)?;
             check_driver(&session_id, connection)?;
+            // The reader's own browser's window follows the stage; its pixel
+            // ratio stays what it opened at, and the client scales for that.
+            if human_drive(&session_id) {
+                if let Some(drive) = DRIVES.lock().unwrap().get_mut(&session_id) {
+                    drive.metrics = Some(metrics);
+                }
+                human::resize(&session_id, metrics.size())?;
+                return Ok(Answer::Now(Ok(Value::Null)));
+            }
             if let Some(drive) = DRIVES.lock().unwrap().get_mut(&session_id) {
                 drive.metrics = Some(metrics);
                 drive.fitted.clear();
@@ -1098,6 +1245,11 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let Inputs { session_id, tab, mac, events } = args(cmd, raw)?;
             let tab = tab_of(&session_id, tab)?;
             check_driver(&session_id, connection)?;
+            if human_drive(&session_id) {
+                let acts: Vec<human::Act> = events.into_iter().filter_map(|i| display_act(i, mac)).collect();
+                human::input(&session_id, &acts)?;
+                return Ok(Answer::Now(Ok(Value::Null)));
+            }
             // A tab the reader reaches mid-drive, a popup, takes their stage
             // too; the input does not wait for it.
             let unfitted = DRIVES.lock().unwrap().get(&session_id).is_some_and(|d| d.metrics.is_some() && !d.fitted.contains(&tab));
@@ -1116,6 +1268,11 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let OnTab { session_id, tab } = args(cmd, raw)?;
             let tab = tab_of(&session_id, tab)?;
             check_driver(&session_id, connection)?;
+            // Nothing reads the reader's own page: a phone keeps its keyboard
+            // to hand, and there is no selection to copy out.
+            if human_drive(&session_id) {
+                return Ok(Answer::Now(Ok(json!({ "text": "", "editable": true }))));
+            }
             later(async move { automation::eval(tab, SELECTION_JS).await })
         }
         "server_browser_done" => {
@@ -1142,6 +1299,18 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             let Nav { session_id, tab, verb, url } = args(cmd, raw)?;
             let tab = tab_of(&session_id, tab)?;
             check_driver(&session_id, connection)?;
+            if human_drive(&session_id) {
+                let url = if verb == "go" { Some(site_url(url.as_deref().unwrap_or_default())?) } else { None };
+                return Ok(later(async move {
+                    human::nav(&session_id, &verb, url.clone()).await?;
+                    // Nothing reads the reader's page's url back, so the pane
+                    // shows the one they asked for.
+                    if let Some(url) = url {
+                        super::moved_to(tab, &url);
+                    }
+                    Ok(Value::Null)
+                }));
+            }
             super::touch(tab);
             match verb.as_str() {
                 "go" => {

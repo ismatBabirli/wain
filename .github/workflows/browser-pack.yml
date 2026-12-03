@@ -1,5 +1,6 @@
-# The browser pack (#169): the libraries and fonts a Linux server's headless
-# Chromium needs on a bare system, so a server sets its browser up with no
+# The browser pack (#169): the libraries and fonts a Linux server's Chromiums
+# need on a bare system, and the virtual display the reader's own browser
+# draws on while they sign in (#209), so a server sets its browser up with no
 # root. Built from Ubuntu 22.04 packages, Wain's glibc floor, by
 # .github/scripts/browser-pack/pack.sh, and hosted on downloads.wainhq.com.
 # apps/desktop/src-tauri/src/headless/browser-pack.json pins each zip's URL,
@@ -13,11 +14,13 @@
 #
 # On a pull request touching the recipe, the pins or download.rs (a Chromium
 # bump), and on a push of those to `main`, per arch on a native runner:
-#   - build both packs, growing the library pack until ldd finds nothing
-#     missing for Chromium or the pack itself in bare ubuntu 22.04 and 24.04,
-#     debian 12 and 13 slim and fedora 41;
+#   - build the display, then the libraries and fonts, growing the library
+#     pack until ldd finds nothing missing for either Chromium, the display or
+#     the pack itself in bare ubuntu 22.04 and 24.04, debian 12 and 13 slim
+#     and fedora 41;
 #   - in each of those images, link only what it lacks, as a server does, and
-#     drive Chromium: zero "not found", each script in its font, ink in the
+#     drive the agent's headless Chromium, then the reader's full Chrome on the
+#     pack's Xvfb: zero "not found", each script in its font, ink in the
 #     screenshot, Wain's own key events with no xkb-data, an HTTPS page;
 #   - fail where the bytes are not the pinned ones, printing the pin they want.
 # On `main` alone, publish: each zip not yet on R2 goes up, with the
@@ -81,6 +84,7 @@ jobs:
       - name: Build the packs
         id: build
         run: |
+          .github/scripts/browser-pack/pack.sh display "$RUNNER_TEMP/pack"
           .github/scripts/browser-pack/pack.sh libs "${{ steps.chromium.outputs.dir }}" "$RUNNER_TEMP/pack"
           .github/scripts/browser-pack/pack.sh fonts "$RUNNER_TEMP/pack"
           jq '{libs: .libs, nss: .nss, glibc: .glibc}' "$RUNNER_TEMP/pack/libs-${{ matrix.arch }}/manifest.json"
@@ -102,10 +106,10 @@ jobs:
           name: browser-pack-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/pack/*.zip
-            ${{ runner.temp }}/pack/check-*/*/screenshot.png
-            ${{ runner.temp }}/pack/check-*/*/check.json
-            ${{ runner.temp }}/pack/check-*/*/ldd.txt
-            ${{ runner.temp }}/pack/check-*/*/chromium.log
+            ${{ runner.temp }}/pack/check-*/*/screenshot*.png
+            ${{ runner.temp }}/pack/check-*/*/check*.json
+            ${{ runner.temp }}/pack/check-*/*/ldd*.txt
+            ${{ runner.temp }}/pack/check-*/*/*.log
           if-no-files-found: error
           retention-days: 14
 
@@ -178,7 +182,7 @@ jobs:
           for file in "$RUNNER_TEMP"/out/sources/*; do
             put "$file" "browser-pack/$version/sources/$(basename "$file")"
           done
-          jq -r '.libs[], .fonts | "\(.url) \(.sha256)"' "$pins" | while read -r url sha; do
+          jq -r '.libs[], .display[], .fonts | "\(.url) \(.sha256)"' "$pins" | while read -r url sha; do
             key=${url#"${DOWNLOADS_URL%/}/"}
             if [ "$key" = "$url" ]; then
               echo "::error::$url is not under $DOWNLOADS_URL"
@@ -193,7 +197,7 @@ jobs:
           done
 
           # What a server fetches, from where it fetches it.
-          jq -r '.libs[], .fonts | "\(.url) \(.size) \(.sha256)"' "$pins" | while read -r url size sha; do
+          jq -r '.libs[], .display[], .fonts | "\(.url) \(.size) \(.sha256)"' "$pins" | while read -r url size sha; do
             curl -fsSL --retry 5 -o "$RUNNER_TEMP/served" "$url"
             if [ "$(stat -c %s "$RUNNER_TEMP/served")" != "$size" ] || ! sha256sum -c --status <<<"$sha  $RUNNER_TEMP/served"; then
               echo "::error::$url does not serve its pinned bytes; a pack version is published once, so bump \"version\""

@@ -411,9 +411,51 @@ nobody. A frame never enters the event broadcast; it goes to its watchers alone.
   the session closed is a newer login, a session closed after the login may
   hold the site's rotated copy. Expired cookies are dropped.
 - **Known gaps.** A login kept in localStorage or IndexedDB does not travel. A
-  Google sign-in may refuse an automated browser ("This browser or app may not
-  be secure"). A `<select>` inside a shadow root keeps its native popup, out
-  of reach of the document's stylesheet.
+  `<select>` inside a shadow root keeps its native popup, out of reach of the
+  document's stylesheet.
+
+**On Linux a drive is in the reader's own browser** (#209,
+[human.rs](src-tauri/src/headless/human.rs)). Google refused every sign-in
+from the server's browser ("Couldn't sign you in. This browser or app may not
+be secure"), and the cause, measured one change at a time on one IP and one
+test account, is DevTools itself: `chrome-headless-shell` under the pipe was
+refused, so was the full Chrome for Testing headful on a virtual display with
+its pipe open, even idle and with input coming in through the display, and the
+same Chrome with no DevTools signed in, password and phone prompt included.
+Chrome started with a DevTools pipe or port reports `navigator.webdriver`
+true, the "controlled through software automation" Google's help names. So:
+
+- **A take closes the agent's Chromium and opens a full Chrome for Testing on
+  the same page and profile, with no DevTools at all**, on an Xvfb display of
+  its own. It is Chrome as it ships: its own user agent and client hints,
+  kiosk so only the page is drawn, and `--disable-infobars` for its
+  for-testing notice, which no page can see. Nothing proxies or rewrites its
+  traffic. A page the agent had open reloads at the take.
+- **The live view is a remote desktop of that display.** Frames are read off
+  it (XDamage, at most every 80ms) and sent as screencast frames are; the
+  reader's mouse and keys go in through XTest, a character no key types on a
+  spare key it is lent. The display takes a cookie (`-auth`) only the server
+  and that Chrome hold, since a password is typed into it. A resize moves
+  Chrome's window, as a window manager would, within a display started with
+  room to grow, so nothing reloads. The address bar's url reopens Chrome on
+  it, its cookies kept, since a url handed to a running Chrome opens hidden.
+- **Done closes it through its windows** (a signal skipped its last cookie
+  write, measured) and reads its cookies back with the same Chrome, headless
+  under DevTools with nothing loading, so the session cookies "continue where
+  you left off" keeps come too. They go into the jar as any drive's do. Its
+  page is not read: the tab wakes for the agent where the drive began.
+- **It downloads after the agent's browser**, on a loop of its own: the full
+  Chrome (208MB x86_64) beside the shell, and the pack's display zip (Xvfb,
+  xkbcomp, keymaps; [pack.rs](src-tauri/src/headless/pack.rs)). Until it is
+  on disk, or where it cannot start, a drive is the agent's Chromium's, as
+  before. Not off Linux: the Mac's and Windows' servers keep that.
+- **Its gaps.** The address bar shows the url the drive began on, or the one
+  typed there: nothing reads the page's url without DevTools. The title
+  follows the window's name. Copying the page's selection out is not wired. A
+  session cookie the agent's browser held only in memory is not in the
+  profile, so the reader's browser does not send it (the agent keeps it). An
+  input method's preview is not drawn until it commits. If Google refuses
+  anyway, nothing says so yet: its notice waits on a design.
 
 **The Mac's own server** answers these only while the app is closed: with it
 open, its sessions browse in the app's CEF under the same profile directories,
