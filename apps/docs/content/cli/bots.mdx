@@ -22,8 +22,22 @@ Prints the new bot's id, then a line saying how to start its chat. It shows in t
 | `--shape <shape>` | Its face: `round`, `organic`, `boxy`, `capsule`, `nub`, `cloud`, `hexagon`, `sun` or `triangle`. Random without it. |
 | `--colour <colour>` | `red`, `orange`, `amber`, `green`, `teal`, `blue`, `purple`, `pink`, or a hue in degrees. `--color` works too. Random without it. |
 | `--group <group>` | The group it goes in. See [Groups](#groups). In no group without it. |
+| `--template <template>` | Start from a template: `designer`, `senior-software-engineer` or `product-manager`. See [From a template](#from-a-template). |
 
 A bot made here has no chat until its first message, and does not greet you: whoever made it is about to tell it its job. Its chat starts on the agent of the session that sends that message, or on Claude Code when you send it from your own terminal.
+
+### From a template
+
+```bash
+wain bot new --template designer
+wain bot new "Acme: Designer" --template designer --group Acme
+```
+
+The bot starts with the template's role, rules and three starter skills, and the face on its card. It is named after the template, or the next free number when a bot already has that name: `Designer`, then `Designer 2`. A name you give is used instead.
+
+Like any bot made here, it sends no greeting. Tell it about the project in your first message: it writes the project into its instructions and offers to rename itself after the product. A wrong template name prints the three you can use. `--shape`, `--colour`, `--group` and `--machine` work as they do without a template.
+
+The template is copied into the bot once. A later Wain that changes a template leaves the bots already made from it as they are.
 
 ## List bots
 

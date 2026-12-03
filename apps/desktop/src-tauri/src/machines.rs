@@ -304,6 +304,10 @@ pub struct Welcome {
     /// Absent from one older, which answers that `unknown command`.
     #[serde(default, rename = "botGroups")]
     pub bot_groups: Option<u32>,
+    /// The server makes a bot from a template (`create_template_bot`, #192).
+    /// Absent from one older, which answers that `unknown command`.
+    #[serde(default, rename = "botTemplates")]
+    pub bot_templates: Option<u32>,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]

@@ -469,6 +469,7 @@ Start or remove only drafts the user named. The list is theirs.
 
 ```bash
 wain bot new "Ops" --shape sun --colour teal   # prints the bot id; shape and colour optional
+wain bot new --template designer               # role, rules, 3 skills; named "Designer", "Designer 2"…
 wain bot ls                                    # id, chat, name, group, role, open tasks; --json
 wain bot send "Ops" "<message>"                # by name or id
 wain bot send --ask "Ops" "<question>"         # its answer comes back to you

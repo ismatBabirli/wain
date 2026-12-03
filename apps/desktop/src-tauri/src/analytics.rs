@@ -410,13 +410,29 @@ fn session_properties(item: &SessionIndexItem, role: BotRole, remote: Option<Opt
 /// Reports a bot made: `via` `app` from New bot (desktop or phone), `cli`
 /// from `wain bot new`. The harness rides only where it is known: a bot made
 /// from the CLI gets its agent at its first message, and that chat's
-/// `session_started` (`bot: true`) says which.
-pub fn bot_created(harness: Option<Harness>, via: &'static str) {
-    let mut props = json!({ "via": via });
+/// `session_started` (`bot: true`) says which. `template` is the one it was
+/// made from, as `wain bot new --template` names it, else `scratch`.
+/// `remote` is the reader's app counting a bot made on another server, the
+/// way `session_started` carries `location`.
+pub fn bot_created(harness: Option<Harness>, via: &'static str, template: Option<&str>, remote: bool) {
+    let mut props = json!({
+        "via": via,
+        "template": template.unwrap_or("scratch"),
+        "location": if remote { "remote" } else { "local" },
+    });
     if let Some(harness) = harness {
         props["harness"] = json!(harness);
     }
     track("bot_created", props);
+}
+
+/// Reports a template bot filling in its Project section: the first chat got
+/// a project answer. `within_day` is whether that came in the day after the
+/// bot was made, the measure #192 asked for. Sent by the server running the
+/// turn, so only a server with a key counts it: over `bot_created` that is
+/// `location: local`, never a `wain-serve`'s, which ships with none.
+pub fn bot_project_set(template: &str, within_day: bool) {
+    track("bot_project_set", json!({ "template": template, "within_day": within_day }));
 }
 
 /// Reports `bot_message` where `session_id` is a bot's chat. Called from the

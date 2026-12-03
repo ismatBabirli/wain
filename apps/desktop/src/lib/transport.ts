@@ -136,6 +136,7 @@ const QUALIFIED = new Set([
   "read_file",
   "list_bots",
   "create_bot",
+  "create_template_bot",
   "start_bot",
 ]);
 

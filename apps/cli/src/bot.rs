@@ -6,6 +6,7 @@ use super::{parent_session_id, send, unexpected, MACHINE};
 #[derive(Subcommand)]
 pub enum BotCommand {
     /// Make a bot: one long-lived chat with instructions and memory of its own.
+    /// With --template it starts with a role, rules and three starter skills.
     New(NewBot),
     /// List bots: each one's chat, role, whether it is working, and its open tasks.
     Ls(BotLs),
@@ -39,13 +40,21 @@ const COLOURS: [(&str, f64); 8] = [
 
 #[derive(Args)]
 pub struct NewBot {
-    name: String,
+    /// Its name. With --template, the template's own where left out,
+    /// numbered when a bot already has it: "Designer 2".
+    #[arg(required_unless_present = "template")]
+    name: Option<String>,
+    /// Start from a template: designer, senior-software-engineer or
+    /// product-manager. The bot gets its role, rules, three starter skills
+    /// and face, and sends no greeting: brief it with `wain bot send`.
+    #[arg(long)]
+    template: Option<String>,
     /// Its face: round, organic, boxy, capsule, nub, cloud, hexagon, sun or
-    /// triangle. Picked at random without it.
+    /// triangle. Picked at random without it, or the template's.
     #[arg(long)]
     shape: Option<String>,
     /// Its colour: red, orange, amber, green, teal, blue, purple, pink, or a
-    /// hue in degrees. Picked at random without it.
+    /// hue in degrees. Picked at random without it, or the template's.
     #[arg(long, alias = "color")]
     colour: Option<String>,
     /// The group the sidebar files it under, such as the product it works
@@ -111,7 +120,13 @@ pub fn run(command: BotCommand) -> Result<(), String> {
     match command {
         BotCommand::New(args) => {
             let hue = args.colour.as_deref().map(hue).transpose()?;
-            let request = Request::CreateBot(CreateBot { name: args.name, shape: args.shape, hue, group: args.group });
+            let request = Request::CreateBot(CreateBot {
+                name: args.name.unwrap_or_default(),
+                shape: args.shape,
+                hue,
+                group: args.group,
+                template: args.template,
+            });
             let bot = answered(send(request)?)?;
             println!("{}", bot.id);
             let machine = MACHINE.get().map(|m| format!("--machine {m} ")).unwrap_or_default();
@@ -241,6 +256,27 @@ mod tests {
         assert_eq!(hue("Teal"), Ok(185.0));
         assert_eq!(hue("200"), Ok(200.0));
         assert!(hue("mauve").unwrap_err().contains("teal"));
+    }
+
+    fn new(argv: &[&str]) -> Result<NewBot, clap::error::ErrorKind> {
+        use clap::Parser;
+        match crate::Cli::try_parse_from([&["wain", "bot", "new"][..], argv].concat()) {
+            Ok(crate::Cli { command: crate::Command::Bot(BotCommand::New(new)), .. }) => Ok(new),
+            Ok(_) => panic!("not bot new"),
+            Err(e) => Err(e.kind()),
+        }
+    }
+
+    #[test]
+    fn new_takes_a_name_a_template_or_both() {
+        let named = new(&["Ops"]).unwrap();
+        assert_eq!((named.name.as_deref(), named.template), (Some("Ops"), None));
+        let templated = new(&["--template", "designer", "--group", "Acme"]).unwrap();
+        assert_eq!((templated.name, templated.template.as_deref()), (None, Some("designer")));
+        assert_eq!(templated.group.as_deref(), Some("Acme"));
+        let both = new(&["Acme: Designer", "--template", "designer", "--colour", "teal"]).unwrap();
+        assert_eq!((both.name.as_deref(), both.template.as_deref()), (Some("Acme: Designer"), Some("designer")));
+        assert_eq!(new(&[]).err(), Some(clap::error::ErrorKind::MissingRequiredArgument), "neither");
     }
 
     fn group(argv: &[&str]) -> Result<BotGroup, clap::error::ErrorKind> {

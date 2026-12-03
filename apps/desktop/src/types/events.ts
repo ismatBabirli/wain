@@ -747,7 +747,19 @@ order?: number | null,
  * A group is only the name its bots share, matched in any case, so no
  * list of groups exists to drift from them. `None` is ungrouped.
  */
-group?: string | null, };
+group?: string | null, 
+/**
+ * The template it was made from (#192), as `wain bot new --template`
+ * names it. Its files were copied in once; this only says where from.
+ */
+template?: string | null, 
+/**
+ * The template's first message, copied in when the app made the bot, so
+ * its chat opens on it as Wain Bot's opens on its welcome. `{user}` and
+ * `{name}` are filled on every read. `None` from the CLI: its maker
+ * briefs it.
+ */
+opening?: string | null, };
 
 /**
  * A Blobatar face: which silhouette and which hue. Strings and degrees rather
@@ -2373,7 +2385,12 @@ liveBrowser: boolean,
  * The server files its bots under groups (#183). False until it first
  * connects, and from one older, whose bots read ungrouped.
  */
-botGroups: boolean, };
+botGroups: boolean, 
+/**
+ * The server makes a bot from a template (#192). False until it first
+ * connects, and from one older.
+ */
+botTemplates: boolean, };
 
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 

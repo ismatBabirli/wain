@@ -125,6 +125,9 @@ pub struct ServerInfo {
     /// The server files its bots under groups (#183). False until it first
     /// connects, and from one older, whose bots read ungrouped.
     pub bot_groups: bool,
+    /// The server makes a bot from a template (#192). False until it first
+    /// connects, and from one older.
+    pub bot_templates: bool,
 }
 
 type Reply = Result<Value, Value>;
@@ -341,6 +344,7 @@ fn info(conn: &Conn) -> ServerInfo {
         via: conn.via.as_ref().map(|v| v.parent.clone()),
         live_browser: conn.met.as_ref().is_some_and(|w| w.live_browser.is_some()),
         bot_groups: conn.met.as_ref().is_some_and(|w| w.bot_groups.is_some()),
+        bot_templates: conn.met.as_ref().is_some_and(|w| w.bot_templates.is_some()),
     }
 }
 
@@ -2625,7 +2629,7 @@ pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Opt
     if counts {
         crate::analytics::track_active_day();
     }
-    let counted = (server != LOCAL && (cmd == "send_msg" || cmd == "start_bot"))
+    let counted = (server != LOCAL && matches!(cmd.as_str(), "send_msg" | "start_bot" | "create_template_bot"))
         .then(|| (cmd.clone(), args["cwd"].as_str().map(str::to_string)));
     let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
     let (reply, answer) = oneshot::channel();
@@ -2671,8 +2675,14 @@ async fn count_remote(server: String, cmd: String, cwd: Option<String>, answer: 
     let os = || conns().iter().find(|c| c.saved.id == server).and_then(|c| c.met.as_ref()?.os.clone());
     if cmd == "start_bot" {
         if let Some(item) = answer.ok().and_then(|ok| store::SessionIndexItem::deserialize(&ok).ok()) {
-            crate::analytics::bot_created(Some(item.harness), "app");
+            crate::analytics::bot_created(Some(item.harness), "app", None, true);
             crate::analytics::remote_session_started(&item, os().as_deref(), true);
+        }
+        return;
+    }
+    if cmd == "create_template_bot" {
+        if let Some(bot) = answer.ok().and_then(|ok| crate::bots::Bot::deserialize(&ok).ok()) {
+            crate::analytics::bot_created(None, "app", bot.template.as_deref(), true);
         }
         return;
     }
