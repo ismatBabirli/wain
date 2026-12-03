@@ -1173,7 +1173,10 @@ impl Live {
         let secrets = crate::secrets::open_cards();
         let logins = crate::browser_ask::open_cards();
         let browsers: Vec<&Value> = self.browsers.values().collect();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers })
+        // Whether this machine's sessions browse in its app's own browser right
+        // now, which no client can see from here (#210); `app_browser` moves it.
+        let app_browser = host_browser();
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers, "appBrowser": app_browser })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -1900,6 +1903,7 @@ async fn connection(
     if let Some(offer) = offer {
         host_list().offer(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
         let _ = sink.emit("host_changed", Value::Null);
+        let _ = sink.emit("app_browser", json!({ "on": host_browser() }));
         // This server writes the machine list itself while no app is
         // connected, so the copy the app read at launch may be stale (#760).
         tokio::spawn(host_call("reload_servers", Value::Null));
@@ -2006,6 +2010,7 @@ async fn connection(
     if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.
         let _ = sink.emit("host_changed", Value::Null);
+        let _ = sink.emit("app_browser", json!({ "on": host_browser() }));
     }
     match left {
         Left::Unseen => {}
@@ -2324,6 +2329,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Log in is the live view's take; Done answers the card there.
         decline_browser_login(session_id: String, request_id: String) =>
             crate::browser_ask::decline_browser_login(session_id, request_id, sink).await;
+        // A card asking for the app's own browser: Done is the app's to send.
+        finish_browser_login(session_id: String) => crate::browser_ask::finish_browser_login(session_id, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
             crate::issues::card::approve_issue(session_id, card_id, number, sink).await;
         send_issue_to_bot(bot_id: String, issue: crate::issues::IssueRef, note: Option<String>) =>
@@ -2857,6 +2864,13 @@ mod tests {
         crate::usage::note_for_test(reading);
         let usage = Live::default().payload()["usage"].clone();
         assert!(usage.as_array().unwrap().iter().any(|r| r["harness"] == "codex"), "{usage}");
+    }
+
+    /// A client tells where a session's browser is from this, never from a
+    /// guess: with no app hosting, the sessions here browse in this server's.
+    #[test]
+    fn live_state_says_whether_the_app_hosts_browsing() {
+        assert_eq!(Live::default().payload()["appBrowser"], false);
     }
 
     #[test]

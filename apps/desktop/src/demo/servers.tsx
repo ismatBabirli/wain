@@ -17,6 +17,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "streamdown/styles.css";
 
+import { answerPane, answerStep } from "@/demo/fakeCef";
 import { connect } from "@/demo/serveSocket";
 import type { ServerInfo } from "@/types/events";
 
@@ -27,6 +28,13 @@ const local = connect(
   query.get("local") ?? "",
   (event, payload) => void emit(event, payload),
   () => {},
+  undefined,
+  // The local stand-in hands its sessions' `wain browser` steps to this page's
+  // browser, as the Mac's server hands them to the app's CEF.
+  (cmd, args) => {
+    if (cmd === "request" && (args as { cmd?: string }).cmd === "browser") return answerStep(args as never);
+    throw `the demo answers no ${cmd}`;
+  },
 );
 
 type Remote = { info: ServerInfo; conn: ReturnType<typeof connect> };
@@ -155,8 +163,11 @@ mockIPC(
         if (!remote) throw `no server named ${a.server}`;
         return remote.conn.call(String(a.cmd), a.args);
       }
-      default:
+      default: {
+        const pane = answerPane(cmd, a);
+        if (pane.answered) return pane.value;
         return local.call(cmd, a);
+      }
     }
   },
   { shouldMockEvents: true },

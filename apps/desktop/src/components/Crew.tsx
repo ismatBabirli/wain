@@ -180,6 +180,7 @@ function PendingCard({
           reason={ask.reason}
           site={ask.site}
           url={ask.url}
+          app={ask.app}
           task={ask.task}
         />
       ) : ask.type === "questions_asked" ? (

@@ -651,6 +651,8 @@ export function LoginAhead({ sessionId }: { sessionId: string }) {
     void openServerTab(sessionId, url)
       .then(async ({ tab }) => {
         setWaiting(null);
+        // Opened in the server's app instead (#210), where the pane says so.
+        if (tab === null) return;
         // Sized once the pane is up; the take is what matters first.
         await take(sessionId, tab, metricsOf(window.innerWidth * 0.6, window.innerHeight * 0.7));
         selectServerTab(sessionId, tab);

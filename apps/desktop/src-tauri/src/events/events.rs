@@ -585,6 +585,11 @@ pub enum AgentEventPayload {
         /// chat draws the card. Draws nothing here.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bot: bool,
+        /// The browser to log in with is the Wain app's own on the asker's
+        /// machine, not a server's (#210): only that app can open it, and its
+        /// Done is `finish_browser_login`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        app: bool,
         /// Set on the bot's side: the card is this task's on another machine,
         /// whose browser Log in drives.
         #[serde(default, skip_serializing_if = "Option::is_none")]

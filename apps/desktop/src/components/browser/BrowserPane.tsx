@@ -9,6 +9,7 @@ import {
   Folder,
   ExternalLink,
   Globe,
+  Monitor,
   RotateCcw,
   RotateCw,
   Server,
@@ -75,6 +76,9 @@ import {
   recordingStart,
   useServerPick,
   useViewport,
+  closeBlankTab,
+  noteOpenError,
+  selectServerTab,
   VIEWPORT_PRESETS,
   type Snapshot as BrowserSnapshot,
   type BrowserTab,
@@ -89,7 +93,16 @@ import { chromiumBusy, chromiumPercent, describeChromium } from "@/lib/chromium"
 import { bareUrl, matchHistory, type BrowserVisit } from "@/lib/history";
 import { useWindowFocused } from "@/lib/focus";
 import { sendToTask } from "@/lib/sendToTask";
-import { useServerTabs } from "@/lib/serverBrowser";
+import {
+  browserHome,
+  finishAppLogin,
+  openInHome,
+  useAppLogin,
+  useBrowserHome,
+  useServerBrowser,
+  useServerTabs,
+  type BrowserHome,
+} from "@/lib/serverBrowser";
 import { serverName, useServers } from "@/lib/servers";
 import { LOCAL, serverOfPath, serverOfSession } from "@/lib/transport";
 import { zoomLevel } from "@/lib/zoom";
@@ -155,11 +168,23 @@ export default function BrowserPane({
   onClose?: () => void;
 }) {
   const pinned = tab !== undefined;
-  const tabs = useBrowserTabs(sessionId) ?? [];
+  // The browser the session's agent drives is the only one shown (#210): a
+  // server's lists its own tabs alone, another machine's app's none here.
+  const home = useBrowserHome(sessionId);
+  const elsewhere = home === "server" || home === "app";
+  const localTabs = useBrowserTabs(sessionId) ?? [];
+  const tabs = elsewhere ? NO_TABS : localTabs;
   // A server tab on screen stands in for the Mac's own (#168).
   const serverPick = useServerPick(sessionId);
+  const serverBrowser = useServerBrowser(sessionId);
   const serverTab = useServerTabs(sessionId).find((t) => !pinned && t.id === serverPick) ?? null;
   const pending = usePendingTab(sessionId) && !pinned;
+  // With no page of its own to fall back on, a server's browser shows the
+  // agent's tab until the reader picks one.
+  const serverFirst = serverBrowser?.tabs.find((t) => t.id === serverBrowser.agentTab) ?? serverBrowser?.tabs[0];
+  useEffect(() => {
+    if (home === "server" && !pinned && !pending && serverPick === null && serverFirst) selectServerTab(sessionId, serverFirst.id);
+  }, [home, pinned, pending, serverPick, serverFirst?.id, sessionId]);
   const current = pinned
     ? (tabs.find((t) => t.id === tab) ?? null)
     : pending
@@ -243,16 +268,19 @@ export default function BrowserPane({
   if (serverTab) {
     return <ServerPage sessionId={sessionId} tab={serverTab} active={active} busy={own?.status === "in_progress"} />;
   }
+  if (home === "app") return <ElsewhereState name={serverName(serverOfSession(sessionId))} />;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <Chrome
         sessionId={sessionId}
+        home={home}
         current={current && { ...current, background: pageColour(current, sessionId) }}
         pending={pending}
         tab={tab}
         onClose={onClose}
       />
+      {!pinned && <AppLoginStrip sessionId={sessionId} />}
       {!hidden &&
         (responsive ? (
           <SaveSizeBar key={sessionId} sessionId={sessionId} size={viewport ?? room} />
@@ -310,6 +338,52 @@ export default function BrowserPane({
         {current && current.id === recorded && <RecordingNotice since={recordingStart(sessionId)} />}
       </div>
     </div>
+  );
+}
+
+const NO_TABS: BrowserTab[] = [];
+
+/// A session whose browser is another machine's Wain app's (#210): its pages
+/// are there alone, so nothing here stands in for them.
+function ElsewhereState({ name }: { name: string }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-2 bg-background p-[22px] text-sm leading-5">
+      <h3 className="flex items-center gap-1.5 font-[650]">
+        <Monitor className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+        {name}'s browser
+      </h3>
+      <p className="text-muted-foreground">Open Wain on {name} to see this session's pages.</p>
+    </div>
+  );
+}
+
+/// A login card's Log in that opened this app's own browser (#210): Done
+/// here answers the card, as a server browser's Done does there.
+function AppLoginStrip({ sessionId }: { sessionId: string }) {
+  const login = useAppLogin(sessionId);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!login) return null;
+  const done = () => {
+    setSending(true);
+    setError(null);
+    void finishAppLogin(sessionId)
+      .catch((e: unknown) => setError(String(e)))
+      .finally(() => setSending(false));
+  };
+  return (
+    <>
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-[var(--surface-selected)] px-2.5">
+        <Monitor className="size-3.5 shrink-0 text-accent-command" aria-hidden />
+        <span className="min-w-0 flex-1 truncate text-[13px] leading-[19px] font-medium text-accent-command">
+          {login.machine} · The agent waits for this login. Click Done after signing in.
+        </span>
+        <Button size="xs" className="shrink-0 px-2.5 text-ui font-medium" onClick={done} disabled={sending}>
+          Done
+        </Button>
+      </div>
+      {error && <p className="bg-card px-3 py-1.5 text-ui text-destructive">{error}</p>}
+    </>
   );
 }
 
@@ -380,12 +454,15 @@ export function LoadBar({ loading }: { loading: boolean }) {
 /// all but the same colour in dark, where `--background` is the step.
 function Chrome({
   sessionId,
+  home,
   current,
   pending,
   tab,
   onClose,
 }: {
   sessionId: string;
+  /// A server's browser takes what is typed as a tab of its own.
+  home: BrowserHome;
   current: BrowserTab | null;
   pending: boolean;
   /// A split pane's tab: every control acts on it, and the session-wide ones
@@ -428,6 +505,17 @@ function Chrome({
   const open = (raw: string, newTab: boolean) => {
     const target = normalizeUrl(raw);
     if (!target) return;
+    if (home === "server") {
+      const blank = blanks.active;
+      void openInHome(sessionId, target).then(
+        () => {
+          if (blank !== null) closeBlankTab(sessionId, blank, false);
+          trackBrowserOpen(target);
+        },
+        (e: unknown) => noteOpenError(sessionId, e),
+      );
+      return;
+    }
     void (pinned ? openInBrowser(sessionId, target, false, null, tab) : openInBrowser(sessionId, target, newTab, blanks.active))
       .then(() => trackBrowserOpen(target))
       .catch(() => undefined);
@@ -1057,7 +1145,9 @@ function Servers({
 }) {
   const owners = ownersOf(sessionId, tasks);
   const [servers, reread] = useServerLists(owners, active);
-  const recent = useHistory(sessionId, active).slice(0, RECENT);
+  // This app's own history: a server's browser keeps its own (#210).
+  const local = useBrowserHome(sessionId) !== "server";
+  const recent = useHistory(sessionId, active && local).slice(0, local ? RECENT : 0);
 
   // One column, one left edge: the heading, the rows and the hint all start
   // at the same x, and the column as a whole sits in the middle.
@@ -1138,11 +1228,17 @@ function ServerGroups({
 
   useServers();
   // Forwarded off the owner's machine, opened in this browser: a bot task's
-  // server lands in the bot's row, as its links do.
-  const open = (owner: string, port: number) =>
-    void openServer(owner, port, sessionId)
-      .then(() => trackBrowserOpen("http://localhost"))
-      .catch(() => undefined);
+  // server lands in the bot's row, as its links do. A browser on another
+  // machine (#210) opens it there, where it is already local: this one where
+  // it shares the owner's machine, else the owner's own.
+  const open = (owner: string, port: number) => {
+    const home = browserHome(sessionId);
+    const opened =
+      home === "server" || home === "app"
+        ? openInHome(serverOfSession(owner) === serverOfSession(sessionId) ? sessionId : owner, `http://localhost:${port}`)
+        : openServer(owner, port, sessionId);
+    void opened.then(() => trackBrowserOpen("http://localhost")).catch((e: unknown) => noteOpenError(sessionId, e));
+  };
 
   return owners
     .filter((o) => (servers.get(o.sessionId)?.length ?? 0) > 0)

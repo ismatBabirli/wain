@@ -235,6 +235,15 @@ port is opened. [live.rs](src-tauri/src/headless/live.rs) is the module,
 does not, and a client tells it to update. An older client never asks to watch,
 so it is never sent a frame it cannot read.
 
+**Whether a Mac's app hosts the browser is live state** (#210). With Wain open
+there, every `wain browser` step goes to the app's CEF, so the session's pages
+are on that Mac's screen alone and the server's headless tabs are a second
+browser no agent drives. `live_state` carries `appBrowser`, and
+`app_browser {on}` goes to every client when the app connects or leaves. A
+client then draws "Open Wain on ‹machine› to see this session's pages" in place
+of the tab list; the app on that Mac reads its own server as This Mac and shows
+its pages as ever. An older server says neither and reads as off.
+
 **The tab list.** `server_browser_tabs` is an event to every client whenever a
 session's server tabs or driver change, and the same payload is a command
 (`{sessionId}`) and a `live_state` key (`browsers`, one per session with tabs or
@@ -352,7 +361,13 @@ answer. A bot's task on another machine keeps its card as `bot: true` and the
 bot's server relays it into the bot's chat through `parent_reports`, which asks
 with `logins: true`; a Decline there goes back through `browser_login_deliver`,
 and a Done on the task's machine comes back as `logins_answered` on the next
-collect. Refused on a Mac app's own server, whose browser is the app's CEF.
+collect. **On a Mac app's own server the ask is the app's** (#210): the page is
+the app's active tab (`browser_step(Tabs)`), the card carries `app: true`, and
+the login happens in the Wain app on that machine. Its pane's Done is
+`finish_browser_login {sessionId}`, which closes the card and sends the prompt
+as `server_browser_done` does. `app` rides a relayed `BotAsk` too, so a bot's
+chat elsewhere knows its Log in cannot open that browser. An older client reads
+the card as a server's and its take meets `may_launch`'s refusal, as before.
 
 **A `<select>` opens inside the page while a reader drives.** Its native popup
 is a window of its own: measured on Chromium 158, it is in no screencast frame,
@@ -417,7 +432,10 @@ nobody. A frame never enters the event broadcast; it goes to its watchers alone.
 
 **The Mac's own server** answers these only while the app is closed: with it
 open, its sessions browse in the app's CEF under the same profile directories,
-and a second Chromium on one would fight it for the profile lock.
+and a second Chromium on one would fight it for the profile lock. The one
+exception is `server_browser_open`, which hands the URL to the app as a new tab
+(#210) and answers `{"tab": null, "app": true}`, so a link opened from another
+machine lands in the browser the agent drives.
 
 **Logging in ahead** is `server_browser_open {sessionId, url}` (`https://` added
 to a bare host, `http://` to localhost or a bare address, as the Mac's URL bar

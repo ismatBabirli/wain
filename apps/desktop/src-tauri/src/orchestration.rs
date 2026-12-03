@@ -1512,6 +1512,14 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
     }
 }
 
+/// One step in `session_id`'s browser, wherever it runs: the app's while it
+/// hosts browsing, else this server's headless Chromium.
+#[cfg(feature = "desktop")]
+pub async fn browser_step(session_id: &str, action: wain_proto::BrowserAction) -> Result<Response> {
+    let session_id = crate::bots::browser_owner(session_id).await;
+    ask_app(Request::Browser(wain_proto::BrowserRequest { session_id, action })).await
+}
+
 /// The Mac's server hands the app what lives in it: browser steps while the
 /// app runs Chromium, and the machine list while the app is open, since the
 /// app holds that list in memory and rewrites the file whole. See

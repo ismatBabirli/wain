@@ -956,6 +956,18 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             }
             let Open { session_id, url } = args(cmd, raw)?;
             let url = site_url(&url)?;
+            // The app's browser is the session's while it hosts (#210): a link
+            // opened from another machine lands where the agent will see it.
+            #[cfg(feature = "desktop")]
+            if crate::serve::host_browser() {
+                return Ok(later(async move {
+                    let step = wain_proto::BrowserAction::TabNew { url: Some(url) };
+                    match crate::orchestration::browser_step(&session_id, step).await.map_err(|e| format!("{e:#}"))? {
+                        wain_proto::Response::Error { message } => Err(message),
+                        _ => Ok(json!({ "tab": null, "app": true })),
+                    }
+                }));
+            }
             may_launch()?;
             later(async move {
                 crate::store::get_session_index_item(&session_id)

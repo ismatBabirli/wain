@@ -674,6 +674,8 @@ struct LoginRequest: Decodable, Hashable {
     let url: String
     /// The task's own record of asking its bot on another machine: a line here, never a card.
     let bot: Bool?
+    /// The asker browses in its machine's Wain app (#210), which alone opens it.
+    let app: Bool?
     /// Set in a bot's chat: the task on another machine whose browser to drive.
     let task: SecretTask?
 }

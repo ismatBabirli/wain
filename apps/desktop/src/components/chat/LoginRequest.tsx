@@ -8,17 +8,20 @@ import MachineMark from "@/components/MachineMark";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSecretParties } from "@/hooks/useSecretParties";
+import { activateTab, browserTabsOf, openInBrowser } from "@/lib/browser";
 import { seededAvatar } from "@/lib/botAvatar";
 import { isModClick } from "@/lib/platform";
-import { offerLogin, takeForLogin } from "@/lib/serverBrowser";
+import { browserHome, loginOpens, offerLogin, siteOf, startAppLogin, takeForLogin } from "@/lib/serverBrowser";
 import { serverName } from "@/lib/servers";
 import { invoke, LOCAL, serverOfSession } from "@/lib/transport";
 import type { SecretTask } from "@/types/events";
 
 /// An agent asking the reader to log in to a site with `wain browser ask`
-/// (#168). Log in hands the reader the session's own browser on the server;
-/// what they type goes to the page there and never through the chat. Done in
-/// that pane answers the card, so it has no answer of its own but Decline.
+/// (#168). Log in hands the reader the browser the session's agent drives:
+/// its server's, or this app's own where the session is here (#210); another
+/// machine's app's pane says to go there. What they type goes to the page and
+/// never through the chat. Done in that pane answers the card, so it has no
+/// answer of its own but Decline.
 export default function LoginRequest({
   sessionId,
   requestId,
@@ -26,6 +29,7 @@ export default function LoginRequest({
   reason,
   site,
   url,
+  app,
   task,
 }: {
   sessionId: string;
@@ -34,6 +38,8 @@ export default function LoginRequest({
   reason?: string;
   site: string;
   url: string;
+  /// The asker browses in its machine's Wain app, not a server's.
+  app?: boolean;
   /// A bot's task on another machine asked; its browser is the one to drive.
   task?: SecretTask;
 }) {
@@ -51,8 +57,20 @@ export default function LoginRequest({
     setSending("login");
     setError(null);
     try {
-      // Sized once the pane is up, as logging in ahead is; the take is what matters first.
-      await takeForLogin(parties.browserOf(target), site, url, metricsOf(window.innerWidth * 0.6, window.innerHeight * 0.7));
+      const browser = parties.browserOf(target);
+      const opens = loginOpens(browserHome(browser), !!app);
+      if (opens === "here") {
+        // This app's own browser: the page on the site, the agent's first,
+        // and the strip's Done brings the reader back here.
+        const tabs = browserTabsOf(browser);
+        const onSite = tabs.find((t) => t.active && siteOf(t.url) === site) ?? tabs.find((t) => siteOf(t.url) === site);
+        await (onSite ? activateTab(browser, onSite.id) : openInBrowser(browser, url, true));
+        startAppLogin(browser, { machine, back: () => parties.showChat(sessionId) });
+      } else if (opens === "take") {
+        // Sized once the pane is up, as logging in ahead is; the take is what matters first.
+        await takeForLogin(browser, site, url, metricsOf(window.innerWidth * 0.6, window.innerHeight * 0.7));
+      }
+      // Another machine's app's pane says where its pages are.
       parties.showBrowser(target);
       void invoke("track_feature", { feature: "browser_takeover", via: "ask" }).catch(() => undefined);
     } catch (e) {
