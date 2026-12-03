@@ -110,5 +110,7 @@ final class ServerBrowserTests: XCTestCase {
         XCTAssertEqual(list.tabs.map(\.id), [1, 2])
         XCTAssertEqual(list.driver?.device, "Ismat's Mac")
         XCTAssertEqual(bareURL(list.tabs[0].url), "linear.app/login")
+        XCTAssertEqual(bareURL("http://localhost:8765/"), "localhost:8765")
+        XCTAssertEqual(bareURL("https://www.example.com/a/"), "example.com/a/")
     }
 }

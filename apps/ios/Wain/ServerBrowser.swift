@@ -339,10 +339,11 @@ let agentDoing: [String: String] = [
     "set_device": "resizing the page", "zoom": "zooming", "record_start": "recording", "record_stop": "saving a recording",
 ]
 
-/// The address without its scheme or `www.`, what a reader types.
+/// The address without its scheme, `www.` or a bare root's slash, what a reader types.
 func bareURL(_ url: String) -> String {
     var s = url
     for prefix in ["https://", "http://"] where s.hasPrefix(prefix) { s.removeFirst(prefix.count) }
     if s.hasPrefix("www.") { s.removeFirst(4) }
+    if s.hasSuffix("/"), s.firstIndex(of: "/") == s.index(before: s.endIndex) { s.removeLast() }
     return s
 }

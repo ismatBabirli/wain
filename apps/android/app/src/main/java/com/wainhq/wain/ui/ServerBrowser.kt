@@ -401,6 +401,24 @@ private class StageView(context: Context) : View(context) {
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        contentDescription = "Live page"
+    }
+
+    /** A hardware keyboard's keys, which reach the view rather than the input connection. */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (!driving) return super.onKeyDown(keyCode, event)
+        key(event)
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean = driving || super.onKeyUp(keyCode, event)
+
+    private fun key(event: KeyEvent) {
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DEL -> send(BrowserInput.backspace)
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> send(BrowserInput.typed("\n"))
+            else -> event.unicodeChar.takeIf { it > 0 }?.let { send(BrowserInput.typed(String(Character.toChars(it)))) }
+        }
     }
 
     fun show(b: Bitmap, m: FrameMeta) {
@@ -534,12 +552,7 @@ private class StageView(context: Context) : View(context) {
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action != KeyEvent.ACTION_DOWN) return true
-                when (event.keyCode) {
-                    KeyEvent.KEYCODE_DEL -> send(BrowserInput.backspace)
-                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> send(BrowserInput.typed("\n"))
-                    else -> event.unicodeChar.takeIf { it > 0 }?.let { send(BrowserInput.typed(String(Character.toChars(it)))) }
-                }
+                if (event.action == KeyEvent.ACTION_DOWN) key(event)
                 return true
             }
 

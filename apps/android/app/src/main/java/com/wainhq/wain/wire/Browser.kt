@@ -187,5 +187,6 @@ val AGENT_DOING = mapOf(
     "set_device" to "resizing the page", "zoom" to "zooming", "record_start" to "recording", "record_stop" to "saving a recording",
 )
 
-/** The address without its scheme or `www.`, what a reader types. */
+/** The address without its scheme, `www.` or a bare root's slash, what a reader types. */
 fun bareUrl(url: String): String = url.removePrefix("https://").removePrefix("http://").removePrefix("www.")
+    .let { if (it.indexOf('/') == it.lastIndex) it.dropLast(1) else it }

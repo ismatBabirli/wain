@@ -141,14 +141,14 @@ struct ServerBrowserPage: View {
                 Button("Done", action: handBack)
                     .buttonStyle(PrimaryButtonStyle(height: 40))
                     .disabled(!connected)
+                    .accessibilityIdentifier("handBack")
             }
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, 10)
             .overlay(alignment: .top) { Theme.hairline.frame(height: 0.5) }
         } else {
-            Button("Take over", action: takeOver)
+            Button(action: takeOver) { Text("Take over").frame(maxWidth: .infinity) }
                 .buttonStyle(SecondaryButtonStyle(fill: Theme.raised))
-                .frame(maxWidth: .infinity)
                 .disabled(!connected || page == nil)
                 .padding(.horizontal, Theme.Space.l)
                 .padding(.vertical, Theme.Space.m)
@@ -361,6 +361,9 @@ private final class StageView: UIScrollView, UIScrollViewDelegate {
         showsVerticalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never
         imageView.isUserInteractionEnabled = true
+        imageView.isAccessibilityElement = true
+        imageView.accessibilityLabel = "Live page"
+        imageView.accessibilityTraits = .image
         addSubview(imageView)
         addSubview(keys)
         keys.frame = CGRect(x: 0, y: 0, width: 1, height: 1)

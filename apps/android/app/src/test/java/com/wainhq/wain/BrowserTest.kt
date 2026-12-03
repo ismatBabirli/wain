@@ -120,5 +120,7 @@ class BrowserTest {
         assertEquals(listOf(1, 2), list.tabs.map { it.id })
         assertEquals("Ismat's Mac", list.driver?.device)
         assertEquals("linear.app/login", bareUrl(list.tabs[0].url))
+        assertEquals("localhost:8765", bareUrl("http://localhost:8765/"))
+        assertEquals("example.com/a/", bareUrl("https://www.example.com/a/"))
     }
 }
