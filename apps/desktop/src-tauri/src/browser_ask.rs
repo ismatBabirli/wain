@@ -81,14 +81,13 @@ fn asks_bot(event: &AgentEvent) -> bool {
 struct Card<'a> {
     request_id: &'a str,
     site: &'a str,
-    app: bool,
     task: Option<&'a SecretTask>,
 }
 
 fn card_of(event: &AgentEvent) -> Option<Card<'_>> {
     match &event.payload {
-        AgentEventPayload::BrowserLoginRequested { request_id, site, app, task, .. } => {
-            Some(Card { request_id, site, app: *app, task: task.as_ref() })
+        AgentEventPayload::BrowserLoginRequested { request_id, site, task, .. } => {
+            Some(Card { request_id, site, task: task.as_ref() })
         }
         _ => None,
     }
@@ -223,12 +222,11 @@ pub async fn cancel(session_id: &str, app: &Sink) -> Result<Response> {
     Ok(Response::LoginCancelled { withdrawn: true })
 }
 
-fn done_prompt(site: &str, in_app: bool) -> String {
-    // shortcut: an app's login stays in its session's own profile until logins
-    // are shared per Mac too; say "every session here" for both once they are.
-    let kept = if in_app { "The login is kept in this session's browser." } else { "The login is kept on this server, for every session here." };
+/// A server's jar and an app's (#215) both keep the login for every session
+/// on the machine.
+fn done_prompt(site: &str) -> String {
     format!(
-        "The user logged in to {site} in this session's browser and clicked Done. {kept} \
+        "The user logged in to {site} in this session's browser and clicked Done. The login is kept on this machine, for every session here. \
          Their Done means only that they think they are done: look at the page again before acting (`wain browser snapshot`), and if it still wants a login, say so and stop. \
          Never ask for their password in chat. Carry on with what you needed it for."
     )
@@ -297,12 +295,11 @@ async fn close_own(
     else {
         return Ok(false);
     };
-    let (id, site, in_app) =
-        card_of(&open[at]).map(|c| (c.request_id.to_string(), c.site.to_string(), c.app)).unwrap_or_default();
+    let (id, site) = card_of(&open[at]).map(|c| (c.request_id.to_string(), c.site.to_string())).unwrap_or_default();
     let item = store::get_session_index_item(session_id).await?.context("no such session")?;
     let prompt = match outcome {
         LoginOutcome::Done if refused => refused_prompt(&site),
-        LoginOutcome::Done => done_prompt(&site, in_app),
+        LoginOutcome::Done => done_prompt(&site),
         _ => declined_prompt(&site),
     };
     // Told before the card closes, so a send that fails leaves it open to retry.
@@ -590,10 +587,9 @@ mod tests {
 
     #[test]
     fn the_prompts_send_the_agent_back_to_the_page_and_never_to_chat() {
-        let done = done_prompt("linear.app", false);
+        let done = done_prompt("linear.app");
         assert!(done.contains("look at the page again"));
         assert!(done.contains("every session here"));
-        assert!(!done_prompt("linear.app", true).contains("every session here"), "an app's login is not shared yet");
         assert!(done.contains("Never ask for their password in chat"));
         assert!(declined_prompt("linear.app").contains("Never ask for their password in chat"));
     }

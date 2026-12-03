@@ -1370,6 +1370,10 @@ pub fn run() {
             #[cfg(feature = "cef")]
             cef::browser_snapshot,
             #[cfg(feature = "cef")]
+            cef::logins::browser_login_begin,
+            #[cfg(feature = "cef")]
+            cef::logins::browser_login_done,
+            #[cfg(feature = "cef")]
             chromium::chromium_status,
             #[cfg(feature = "cef")]
             chromium::chromium_download,

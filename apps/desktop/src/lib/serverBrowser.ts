@@ -217,6 +217,9 @@ const appLogins = new Map<string, AppLogin>();
 export function startAppLogin(browserId: string, login: AppLogin) {
   appLogins.set(browserId, login);
   notify();
+  // The cookies before the login, so Done shares what it changed with every
+  // session here (#215). Nothing to share where the read fails.
+  void invoke("browser_login_begin", { sessionId: browserId }).catch(() => undefined);
 }
 
 export const appLoginOf = (browserId: string): AppLogin | null => appLogins.get(browserId) ?? null;
@@ -228,6 +231,8 @@ export function useAppLogin(browserId: string): AppLogin | null {
 /// The strip's Done: the session's server tells the agent and closes its card.
 export async function finishAppLogin(browserId: string) {
   const login = appLogins.get(browserId);
+  // Shared first, so the agent told of the login finds it in every session.
+  await invoke("browser_login_done", { sessionId: browserId }).catch((e: unknown) => console.warn("login not shared:", e));
   await invoke("finish_browser_login", { sessionId: browserId });
   appLogins.delete(browserId);
   notify();
