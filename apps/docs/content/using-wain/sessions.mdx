@@ -1,6 +1,6 @@
 ---
 title: Sessions and the sidebar
-description: Find sessions in the sidebar or its icon rail, read their marks, pin, settle, set aside, fork, rename and delete them, work in a session's tabs, Diff and Files, split tabs and sessions side by side, and move around from the keyboard.
+description: Find sessions in the sidebar or its icon rail, read their marks, pin, settle, set aside, fork, rename and delete them, open links and issues named in a chat, work in a session's tabs, Diff and Files, split tabs and sessions side by side, and move around from the keyboard.
 sidebar:
   order: 5
 ---
@@ -218,6 +218,19 @@ The sessions form a group, listed at the top of the sidebar as **Group 1**, **Gr
 - `⌘⌥1` … `⌘⌥9` focus a pane. Hold `⌘` to see the other panes' numbers.
 - `⌘⌥↑` and `⌘⌥↓` switch between groups.
 - The cross on a pane's header, or `⌘W`, takes that session out of the group.
+
+## Links in a chat
+
+A link in an agent's reply opens in the session's browser tab. ⌘-click opens it in your own browser instead.
+
+Issues, pull requests and Linear tickets are different. Wain links them even where the agent wrote only the ID, and opens them where you can act on them:
+
+- `PLO-637` or `#PLO-637` is a link when PLO is a team in your connected Linear workspace. Retired teams count. It must be in capitals, as Linear writes it.
+- `owner/repo#84` is always a link.
+- A bare `#84` stays plain: a number alone names no repository.
+- An ID inside code, a link, a URL, a file path or a branch name stays plain. So do words like `UTF-8` or `SHA-256`, unless that is really a team key.
+
+A click opens a Linear ticket or a GitHub issue on the [Issues page](/settings/issues#issues-named-in-a-chat), with the chat still selected. Every pull request, and anything Wain cannot open there, opens in your own browser. ⌘-click always opens your own browser.
 
 ## Long chats
 

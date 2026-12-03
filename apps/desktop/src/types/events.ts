@@ -537,6 +537,11 @@ installId: string | null,
  */
 linearAccount: TrackerAccount | null, 
 /**
+ * That key's workspace address and team keys, read when the key is saved
+ * and on the Issues page's Refresh. Cleared with the key.
+ */
+linearWorkspace: LinearWorkspace | null, 
+/**
  * Which speech-to-text model and microphone to use.
  *
  * Here rather than in the webview's local storage, unlike every other
@@ -1160,7 +1165,13 @@ export type InstallError = { "stage": "install", message: string, } | { "stage":
 /**
  * What the settings dialog draws. `None` is a tracker nobody has connected.
  */
-export type IntegrationsView = { linear: TrackerAccount | null, github: TrackerAccount | null, };
+export type IntegrationsView = { linear: TrackerAccount | null, github: TrackerAccount | null, 
+/**
+ * The connected Linear workspace's address and team keys, which is what
+ * links a bare `PLO-637` in a chat. `None` with no key, before the first
+ * read lands, and from a server older than #191: bare IDs then stay plain.
+ */
+linearWorkspace: LinearWorkspace | null, };
 
 /**
  * One row in a list, and everything a row draws.
@@ -1531,6 +1542,12 @@ target: string, title?: string,
  * RFC3339.
  */
 added: string, };
+
+/**
+ * A Linear workspace as a chat needs it: `https://linear.app/<url_key>/issue/…`,
+ * and every team key a ticket there can be named by, retired teams included.
+ */
+export type LinearWorkspace = { urlKey: string, teamKeys: Array<string>, };
 
 /**
  * Where this server stands, as the app and `wain login` read it.

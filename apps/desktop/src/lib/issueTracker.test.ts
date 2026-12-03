@@ -52,7 +52,7 @@ describe("connectedTrackers", () => {
       orgName: "github.com",
     };
 
-    expect(connectedTrackers({ linear: null, github: account })).toEqual({
+    expect(connectedTrackers({ linear: null, github: account, linearWorkspace: null })).toEqual({
       linear: false,
       github: true,
     });

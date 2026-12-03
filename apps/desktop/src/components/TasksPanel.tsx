@@ -20,7 +20,7 @@ import {
 import { seededAvatar } from "@/lib/botAvatar";
 import { burstConfetti } from "@/lib/confetti";
 import type { CrewRow } from "@/lib/crew";
-import { openLink } from "@/lib/openLink";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { isModClick } from "@/lib/platform";
 import { prStatus, readyToMerge, type PrStatusKey } from "@/lib/pr";
 import { serverName, useServers } from "@/lib/servers";
@@ -359,7 +359,7 @@ function TaskRow({
 
         {words && <span className={cn("shrink-0 text-[12px]", TONE_TEXT[words.tone])}>{words.label}</span>}
 
-        {/* Opens the pull request in Wain's browser; ⌘-click, the system's. */}
+        {/* Opens the pull request in the system browser, like every PR link (#191). */}
         {pr && status && (
           <button
             type="button"
@@ -367,7 +367,7 @@ function TaskRow({
             title={`Pull request #${pr.number} · ${status.label.toLowerCase()}`}
             onClick={(e) => {
               e.stopPropagation();
-              if (pr.url) openLink(pr.url, e);
+              if (pr.url) void openUrl(pr.url).catch(console.error);
             }}
           >
             {status.key === "checksRunning" ? <ChecksRunningIcon /> : <PrStateIcon pr={pr} strokeWidth={1.5} />}

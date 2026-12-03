@@ -2,6 +2,8 @@ import { defaultRehypePlugins, type StreamdownProps } from "streamdown";
 
 import { findPromptPaths, isFilePath, isRelativePath, splitLocator } from "@/lib/filePath";
 import { findBareUrls } from "@/lib/highlight";
+import { findIssueRefs } from "@/lib/issueLinks";
+import type { LinearWorkspace } from "@/types/events";
 
 // `rehype-harden` drops the href of any link it cannot resolve, which is right,
 // and then writes " [blocked]" into the prose beside it, which is not: two
@@ -455,24 +457,76 @@ function groupImageRows(node: HastNode) {
   node.children = out;
 }
 
-/// The same pipeline with paths marked, for the one surface where a path names
-/// a file on *this* machine.
+/// The attribute an anchor made from a bare `PLO-637` or `owner/repo#84`
+/// carries, so a click can report that the app linked it rather than the agent.
+export const BARE_ISSUE_ATTR = "data-issue-bare";
+
+/// Turns every bare issue, PR or ticket reference in prose into a link
+/// ([findIssueRefs]). After the URL and path passes, so a reference inside a
+/// link, a URL or a file path is already inside an element this skips.
+export function linkIssueRefs(node: HastNode, workspace: LinearWorkspace | null) {
+  if (!node.children) return;
+  node.children = node.children.flatMap((child): HastNode[] => {
+    if (child.type === "element") {
+      const classes = child.properties?.className;
+      const ours = Array.isArray(classes) && (classes.includes(FILE_PATH_CLASS) || classes.includes(LOCAL_IMAGE_CLASS));
+      if (!NOT_PROSE.has(child.tagName ?? "") && !ours) linkIssueRefs(child, workspace);
+      return [child];
+    }
+    const value = child.type === "text" ? child.value : undefined;
+    const matches = value ? findIssueRefs(value, workspace) : [];
+    if (!value || matches.length === 0) return [child];
+
+    const parts: HastNode[] = [];
+    let at = 0;
+    for (const { start, end, href } of matches) {
+      if (start > at) parts.push({ type: "text", value: value.slice(at, start) });
+      parts.push({
+        type: "element",
+        tagName: "a",
+        properties: { href, dataIssueBare: "true" },
+        children: [{ type: "text", value: value.slice(start, end) }],
+      });
+      at = end;
+    }
+    if (at < value.length) parts.push({ type: "text", value: value.slice(at) });
+    return parts;
+  });
+}
+
+const agentPlugins = new Map<string, StreamdownProps["rehypePlugins"]>();
+
+/// The same pipeline with paths marked and bare issue references linked, for
+/// an agent's own message: the one surface where a path names a file on *this*
+/// machine, and where an agent names the tickets it is reporting on.
 ///
 /// A second list rather than a flag, because which surface gets this is the
 /// part worth being able to read. An issue description or a PR comment names
 /// paths from somebody else's checkout, so linking them there would offer to
-/// open files the reader does not have.
-export const REHYPE_PLUGINS_WITH_FILE_PATHS = [
-  defaultRehypePlugins.raw,
-  rehypeFileImageUrls,
-  defaultRehypePlugins.sanitize,
-  rehypeTableCells,
-  rehypeBareUrls,
-  rehypeFilePaths,
-  rehypeLocalImages,
-  HARDEN,
-  rehypeImageRows,
-] as StreamdownProps["rehypePlugins"];
+/// open files the reader does not have. Cached per workspace, since a new list
+/// re-renders every message.
+export function agentRehypePlugins(workspace: LinearWorkspace | null): StreamdownProps["rehypePlugins"] {
+  const key = workspace ? `${workspace.urlKey}:${workspace.teamKeys.join(",")}` : "";
+  let plugins = agentPlugins.get(key);
+  if (!plugins) {
+    plugins = [
+      defaultRehypePlugins.raw,
+      rehypeFileImageUrls,
+      defaultRehypePlugins.sanitize,
+      rehypeTableCells,
+      rehypeBareUrls,
+      rehypeFilePaths,
+      () => (tree: HastNode) => linkIssueRefs(tree, workspace),
+      rehypeLocalImages,
+      HARDEN,
+      rehypeImageRows,
+    ] as StreamdownProps["rehypePlugins"];
+    agentPlugins.set(key, plugins);
+  }
+  return plugins;
+}
+
+export const REHYPE_PLUGINS_WITH_FILE_PATHS = agentRehypePlugins(null);
 
 /// For a markdown file read in the Files view: the links its author wrote to
 /// files and its local images resolve, and its prose stays as written.

@@ -10,7 +10,7 @@ import {
   subscribeIssueGeneration,
   trackerOf,
 } from "@/lib/issue";
-import { readIssueRepo, setIssueRepo } from "@/lib/issueTracker";
+import { readIssueRepo, setIssueRepo, subscribeIssueTracker } from "@/lib/issueTracker";
 
 import type {
   Issue,
@@ -613,6 +613,13 @@ export function useIssues(active: boolean, tracker: IssueQuery["tracker"] = "lin
   if (query.tracker !== tracker) {
     setQuery(defaultQuery(tracker));
     setFilters(null);
+  }
+  // A GitHub issue opened from a chat moves the stored repo from outside the
+  // page, and the page follows it there.
+  const storedRepo = useSyncExternalStore(subscribeIssueTracker, readIssueRepo);
+  if (query.tracker === "github" && tracker === "github" && storedRepo && storedRepo !== query.teamId) {
+    heldQuery = { ...query, teamId: storedRepo, label: null, issueType: null };
+    setQuery(heldQuery);
   }
   /// Bumped to force a read the query alone would not trigger — the refresh
   /// button, and a connection that just changed under the page. It is what

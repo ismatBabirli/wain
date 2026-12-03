@@ -1,0 +1,149 @@
+{
+  "about": "Which issue, PR and ticket references in an agent's message become links (#191), shared by the desktop, iPhone and Android tests. Each case is a markdown message and every issue, PR or ticket link it renders with, in order: text is the linked words, url where it points, bare whether the app linked it from a bare ID rather than the agent writing a link or URL. Other links are not listed. workspace is null where no Linear workspace is known. urls is what a link's href names, for routing.",
+  "workspace": { "urlKey": "acme", "teamKeys": ["BIL", "DRM", "ISM", "MEM", "PLO"] },
+  "cases": [
+    {
+      "name": "the message that started it",
+      "markdown": "Two Dependabot updates, Android #84 and iOS #109, are blocked by the AI review. Two of your Linear issues are overdue: PLO-637 App Attest and PLO-671 checkout/RevenueCat check.",
+      "links": [
+        { "text": "PLO-637", "url": "https://linear.app/acme/issue/PLO-637", "kind": "linear_ticket", "identifier": "PLO-637", "bare": true },
+        { "text": "PLO-671", "url": "https://linear.app/acme/issue/PLO-671", "kind": "linear_ticket", "identifier": "PLO-671", "bare": true }
+      ]
+    },
+    {
+      "name": "a hash before a Linear ID",
+      "markdown": "#PLO-637 is next.",
+      "links": [
+        { "text": "#PLO-637", "url": "https://linear.app/acme/issue/PLO-637", "kind": "linear_ticket", "identifier": "PLO-637", "bare": true }
+      ]
+    },
+    {
+      "name": "punctuation around IDs",
+      "markdown": "Blocked (PLO-637), then PLO-638, MEM-12 and PLO-639's review. Last: **PLO-640**.",
+      "links": [
+        { "text": "PLO-637", "url": "https://linear.app/acme/issue/PLO-637", "kind": "linear_ticket", "identifier": "PLO-637", "bare": true },
+        { "text": "PLO-638", "url": "https://linear.app/acme/issue/PLO-638", "kind": "linear_ticket", "identifier": "PLO-638", "bare": true },
+        { "text": "MEM-12", "url": "https://linear.app/acme/issue/MEM-12", "kind": "linear_ticket", "identifier": "MEM-12", "bare": true },
+        { "text": "PLO-639", "url": "https://linear.app/acme/issue/PLO-639", "kind": "linear_ticket", "identifier": "PLO-639", "bare": true },
+        { "text": "PLO-640", "url": "https://linear.app/acme/issue/PLO-640", "kind": "linear_ticket", "identifier": "PLO-640", "bare": true }
+      ]
+    },
+    {
+      "name": "a retired team's ID",
+      "markdown": "BIL-4 is still open.",
+      "links": [
+        { "text": "BIL-4", "url": "https://linear.app/acme/issue/BIL-4", "kind": "linear_ticket", "identifier": "BIL-4", "bare": true }
+      ]
+    },
+    {
+      "name": "a team key the workspace has not got",
+      "markdown": "ABC-12 is someone else's.",
+      "links": []
+    },
+    {
+      "name": "words shaped like an ID",
+      "markdown": "Encode as UTF-8, hash with SHA-256, ask GPT-5. PLO-5 is ours.",
+      "links": [
+        { "text": "PLO-5", "url": "https://linear.app/acme/issue/PLO-5", "kind": "linear_ticket", "identifier": "PLO-5", "bare": true }
+      ]
+    },
+    {
+      "name": "lower case",
+      "markdown": "plo-637 and Plo-637 stay plain.",
+      "links": []
+    },
+    {
+      "name": "inline code",
+      "markdown": "Run `git log --grep PLO-637` first.",
+      "links": []
+    },
+    {
+      "name": "a code block",
+      "markdown": "```\nPLO-637\nacme/app#12\n```",
+      "links": []
+    },
+    {
+      "name": "inside a URL",
+      "markdown": "See https://example.com/tickets/PLO-637 and https://example.com/?id=PLO-637.",
+      "links": []
+    },
+    {
+      "name": "file paths",
+      "markdown": "Notes are in /Users/me/notes/PLO-637.md and docs/PLO-637.md, plus PLO-637.md.",
+      "links": []
+    },
+    {
+      "name": "branch names",
+      "markdown": "Branches plo-637-app-attest, PLO-637-app-attest and feature/PLO-637 stay plain.",
+      "links": []
+    },
+    {
+      "name": "inside an existing link",
+      "markdown": "[the PLO-637 notes](https://example.com/notes)",
+      "links": []
+    },
+    {
+      "name": "a key, a value and a locator",
+      "markdown": "Set key=PLO-637 and open PLO-637:12.",
+      "links": []
+    },
+    {
+      "name": "owner/repo#N",
+      "markdown": "ismatbabirli/wain#190 landed; the fix is in acme/app#12.",
+      "links": [
+        { "text": "ismatbabirli/wain#190", "url": "https://github.com/ismatbabirli/wain/issues/190", "kind": "github_issue", "identifier": "ismatbabirli/wain#190", "bare": true },
+        { "text": "acme/app#12", "url": "https://github.com/acme/app/issues/12", "kind": "github_issue", "identifier": "acme/app#12", "bare": true }
+      ]
+    },
+    {
+      "name": "a bare #N",
+      "markdown": "Android #84 and #109 stay plain.",
+      "links": []
+    },
+    {
+      "name": "full URLs",
+      "markdown": "See https://github.com/acme/app/pull/84 and https://linear.app/acme/issue/PLO-637/app-attest and https://github.com/acme/app/issues/7#issuecomment-1",
+      "links": [
+        { "text": "https://github.com/acme/app/pull/84", "url": "https://github.com/acme/app/pull/84", "kind": "github_pr", "identifier": "acme/app#84", "bare": false },
+        { "text": "https://linear.app/acme/issue/PLO-637/app-attest", "url": "https://linear.app/acme/issue/PLO-637/app-attest", "kind": "linear_ticket", "identifier": "PLO-637", "bare": false },
+        { "text": "https://github.com/acme/app/issues/7#issuecomment-1", "url": "https://github.com/acme/app/issues/7#issuecomment-1", "kind": "github_issue", "identifier": "acme/app#7", "bare": false }
+      ]
+    },
+    {
+      "name": "markdown links the agent wrote",
+      "markdown": "[Android #84](https://github.com/acme/android/pull/84) and [PLO-637 App Attest](https://linear.app/acme/issue/PLO-637).",
+      "links": [
+        { "text": "Android #84", "url": "https://github.com/acme/android/pull/84", "kind": "github_pr", "identifier": "acme/android#84", "bare": false },
+        { "text": "PLO-637 App Attest", "url": "https://linear.app/acme/issue/PLO-637", "kind": "linear_ticket", "identifier": "PLO-637", "bare": false }
+      ]
+    },
+    {
+      "name": "another workspace's URL",
+      "markdown": "https://linear.app/other/issue/ENG-1",
+      "links": [
+        { "text": "https://linear.app/other/issue/ENG-1", "url": "https://linear.app/other/issue/ENG-1", "kind": "linear_ticket", "identifier": "ENG-1", "bare": false }
+      ]
+    },
+    {
+      "name": "no workspace known",
+      "markdown": "PLO-637 waits on acme/app#3.",
+      "workspace": null,
+      "links": [
+        { "text": "acme/app#3", "url": "https://github.com/acme/app/issues/3", "kind": "github_issue", "identifier": "acme/app#3", "bare": true }
+      ]
+    }
+  ],
+  "urls": [
+    { "url": "https://linear.app/acme/issue/PLO-637/app-attest", "target": { "kind": "linear_ticket", "workspace": "acme", "identifier": "PLO-637" } },
+    { "url": "https://linear.app/acme/issue/plo-637", "target": { "kind": "linear_ticket", "workspace": "acme", "identifier": "PLO-637" } },
+    { "url": "https://linear.app/acme/project/app-attest", "target": null },
+    { "url": "https://github.com/acme/app/issues/84", "target": { "kind": "github_issue", "repo": "acme/app", "identifier": "acme/app#84" } },
+    { "url": "https://www.github.com/acme/app/issues/84?x=1", "target": { "kind": "github_issue", "repo": "acme/app", "identifier": "acme/app#84" } },
+    { "url": "https://github.com/acme/app/pull/84/files", "target": { "kind": "github_pr", "repo": "acme/app", "identifier": "acme/app#84" } },
+    { "url": "https://github.com/acme/app/issues", "target": null },
+    { "url": "https://github.com/acme/app", "target": null },
+    { "url": "https://gitlab.com/acme/app/issues/3", "target": null },
+    { "url": "mailto:me@acme.dev", "target": null },
+    { "url": "not a url", "target": null }
+  ]
+}

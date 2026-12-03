@@ -921,6 +921,37 @@ fn apply_tags(
 pub struct IntegrationsView {
     pub linear: Option<TrackerAccount>,
     pub github: Option<TrackerAccount>,
+    /// The connected Linear workspace's address and team keys, which is what
+    /// links a bare `PLO-637` in a chat. `None` with no key, before the first
+    /// read lands, and from a server older than #191: bare IDs then stay plain.
+    pub linear_workspace: Option<LinearWorkspace>,
+}
+
+/// A Linear workspace as a chat needs it: `https://linear.app/<url_key>/issue/…`,
+/// and every team key a ticket there can be named by, retired teams included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct LinearWorkspace {
+    pub url_key: String,
+    pub team_keys: Vec<String>,
+}
+
+/// When [`get_integrations`] last tried to fill a missing workspace, so a key
+/// that cannot read one (offline, revoked) costs one request a minute, not one
+/// per call.
+static WORKSPACE_TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Reads the workspace with `key` and files it beside the account. A failed read
+/// keeps whatever was on file, since team keys rarely change and a stale list
+/// links the same words it did yesterday.
+async fn store_workspace(key: &str) -> Option<LinearWorkspace> {
+    let workspace = linear::workspace(key).await.ok()?;
+    let filed = workspace.clone();
+    settings::update(move |next| next.linear_workspace = Some(filed))
+        .await
+        .ok()?;
+    Some(workspace)
 }
 
 /// The connected accounts.
@@ -937,8 +968,26 @@ pub struct IntegrationsView {
 /// spawns nothing to find out it has not.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn get_integrations() -> IntegrationsView {
-    let cached = settings::read().await.linear_account;
-    let connected = read_key().await.is_some();
+    let settings = settings::read().await;
+    let key = read_key().await;
+    let connected = key.is_some();
+
+    // A key saved before Wain read workspaces has none on file, and neither has
+    // one whose first read failed: filled here, at most once a minute.
+    let mut workspace = settings.linear_workspace;
+    if let (Some(key), None) = (key.as_deref(), &workspace) {
+        let due = {
+            let mut tried = WORKSPACE_TRIED.lock().unwrap_or_else(|e| e.into_inner());
+            let due = tried.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(60));
+            if due {
+                *tried = Some(std::time::Instant::now());
+            }
+            due
+        };
+        if due {
+            workspace = store_workspace(key).await;
+        }
+    }
 
     let github = match crate::binpath::gh().await {
         Some(_) => github::account().await.ok(),
@@ -946,9 +995,20 @@ pub async fn get_integrations() -> IntegrationsView {
     };
 
     IntegrationsView {
-        linear: connected.then_some(cached).flatten(),
+        linear: connected.then_some(settings.linear_account).flatten(),
         github,
+        linear_workspace: connected.then_some(workspace).flatten(),
     }
+}
+
+/// Reads the Linear workspace's address and team keys again, for the Issues
+/// page's Refresh: a team added or renamed since the key was saved.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn refresh_linear_workspace() -> IntegrationsView {
+    if let Some(key) = read_key().await {
+        store_workspace(&key).await;
+    }
+    get_integrations().await
 }
 
 /// `owner/repo` for the session's own checkout, or `None`.
@@ -987,9 +1047,15 @@ pub async fn connect_linear(key: String) -> Result<IntegrationsView, String> {
 
     write_key(&key).await?;
 
-    settings::update(|next| next.linear_account = Some(account))
-        .await
-        .map_err(|e| e.to_string())?;
+    // Best effort: a key that verified but could not read its teams still
+    // connects, and `get_integrations` tries the read again.
+    let workspace = linear::workspace(&key).await.ok();
+    settings::update(|next| {
+        next.linear_account = Some(account);
+        next.linear_workspace = workspace;
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     // After the key and the account are both down, so this reports a connection
     // that exists rather than an attempt. The account itself is never sent —
@@ -1006,9 +1072,12 @@ pub async fn connect_linear(key: String) -> Result<IntegrationsView, String> {
 pub async fn disconnect_linear() -> Result<IntegrationsView, String> {
     delete_key().await?;
 
-    settings::update(|next| next.linear_account = None)
-        .await
-        .map_err(|e| e.to_string())?;
+    settings::update(|next| {
+        next.linear_account = None;
+        next.linear_workspace = None;
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(get_integrations().await)
 }
@@ -1177,6 +1246,23 @@ pub async fn unlink_issue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a phone decodes (#191): the workspace beside the accounts, and
+    /// nothing in its place for a server with no key or an older build.
+    #[test]
+    fn integrations_name_the_linear_workspace_on_the_wire() {
+        let view = IntegrationsView {
+            linear: None,
+            github: None,
+            linear_workspace: Some(LinearWorkspace { url_key: "acme".into(), team_keys: vec!["PLO".into()] }),
+        };
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["linearWorkspace"],
+            serde_json::json!({ "urlKey": "acme", "teamKeys": ["PLO"] }),
+        );
+        let old: crate::settings::AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.linear_workspace, None);
+    }
 
     fn issue_ref(identifier: &str, title: &str) -> IssueRef {
         IssueRef {
