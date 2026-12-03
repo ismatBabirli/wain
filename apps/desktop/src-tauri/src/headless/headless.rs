@@ -47,7 +47,7 @@ mod human {
         Move { x: f64, y: f64 },
         Button { down: bool, button: String, x: f64, y: f64, modifiers: u32 },
         Wheel { x: f64, y: f64, dx: f64, dy: f64 },
-        Key { down: bool, key: String, text: Option<String>, modifiers: u32 },
+        Key { down: bool, key: String, physical: String, text: Option<String>, modifiers: u32 },
         Text(String),
     }
 
@@ -71,7 +71,7 @@ mod human {
         Ok(())
     }
 
-    pub(super) fn input(_: &str, _: &[Act]) -> Result<(), String> {
+    pub(super) fn input(_: &str, _: Vec<Act>) -> Result<(), String> {
         Err("that browser is gone".into())
     }
 

@@ -75,6 +75,12 @@ struct Seat {
     keys: Mutex<Keys>,
     /// The modifiers each key or button still down was pressed with.
     held: Mutex<Held>,
+    /// The keycode each physical key still down pressed, for its up.
+    pressed: Mutex<HashMap<String, Keycode>>,
+    clip: Arc<Clip>,
+    /// The reader's input, in order, for the seat's own thread: a paste waits
+    /// on Chrome, and the serve connection must not wait with it.
+    inputs: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<Act>>>,
     /// Wheel travel not yet a whole notch, per axis.
     wheel: Mutex<(f64, f64)>,
     closing: AtomicBool,
@@ -140,6 +146,10 @@ pub(super) async fn open(session: &str, tab: i32, url: &str, size: (u32, u32), r
         }
         seats.insert(session.to_string(), seat.clone());
     }
+    let (inputs, queue) = std::sync::mpsc::channel();
+    let _ = seat.inputs.set(inputs);
+    let typing = seat.clone();
+    std::thread::spawn(move || type_in(&typing, &queue));
     std::thread::spawn(move || capture(&seat));
     Ok(())
 }
@@ -202,6 +212,7 @@ async fn launch(
     continue_where_left_off(profile).map_err(|e| format!("could not prepare the profile: {e}"))?;
     let chrome = start_chrome(&desktop, profile, &display, &xauth, url, size, ratio).await?;
     let keys = Keys::read(&conn).map_err(|e| format!("could not read the display's keyboard: {e}"))?;
+    let clip = Clip::start(number, &cookie)?;
     Ok(Seat {
         session: session.to_string(),
         tab,
@@ -213,11 +224,14 @@ async fn launch(
         display,
         desktop,
         conn: Arc::new(conn),
+        clip,
+        inputs: std::sync::OnceLock::new(),
         root,
         chrome: Mutex::new(Some(chrome)),
         xvfb: Mutex::new(Some(xvfb)),
         keys: Mutex::new(keys),
         held: Mutex::new(Held::default()),
+        pressed: Mutex::new(HashMap::new()),
         wheel: Mutex::new((0.0, 0.0)),
         closing: AtomicBool::new(false),
     })
@@ -564,18 +578,33 @@ pub(super) enum Act {
     Button { down: bool, button: String, x: f64, y: f64, modifiers: u32 },
     Wheel { x: f64, y: f64, dx: f64, dy: f64 },
     /// A key with text types it; one without is pressed or let go, with the
-    /// modifiers held around it.
-    Key { down: bool, key: String, text: Option<String>, modifiers: u32 },
+    /// modifiers held around it. `physical` is the key the reader pressed
+    /// (the DOM `code`), which a Mac chord's renaming never changes.
+    Key { down: bool, key: String, physical: String, text: Option<String>, modifiers: u32 },
     Text(String),
 }
 
 /// The reader's inputs onto the display, in order.
-pub(super) fn input(session: &str, acts: &[Act]) -> Result<(), String> {
+pub(super) fn input(session: &str, acts: Vec<Act>) -> Result<(), String> {
     let seat = seat(session).ok_or("that browser is gone")?;
-    for act in acts {
-        seat.act(act).map_err(|e| format!("the display took no input: {e}"))?;
+    let queue = seat.inputs.get().ok_or("that browser is gone")?;
+    queue.send(acts).map_err(|_| "that browser is gone".to_string())
+}
+
+/// The seat's input thread: each batch onto the display in order, until the
+/// seat closes.
+fn type_in(seat: &Seat, queue: &std::sync::mpsc::Receiver<Vec<Act>>) {
+    while !seat.closing.load(Ordering::Relaxed) {
+        let Ok(acts) = queue.recv_timeout(Duration::from_secs(1)) else { continue };
+        for act in &acts {
+            if seat.act(act).is_err() {
+                return;
+            }
+        }
+        if seat.conn.flush().is_err() {
+            return;
+        }
     }
-    seat.conn.flush().map_err(|e| e.to_string())
 }
 
 const ALT: u32 = 1;
@@ -664,10 +693,17 @@ impl Seat {
                 }
                 Ok(())
             }
-            Act::Key { down, ref key, ref text, modifiers } => {
+            Act::Key { down, ref key, ref physical, ref text, modifiers } => {
                 let key = key.as_str();
+                // An up lets go of what its down pressed, whatever it is named
+                // now: ⌘← goes down as Home and, ⌘ let go first, comes up as
+                // ArrowLeft. A key that only typed pressed nothing.
+                if !down {
+                    let Some(code) = self.pressed.lock().unwrap().remove(physical) else { return Ok(()) };
+                    return self.press(false, xproto::KEY_PRESS_EVENT, code, 0);
+                }
                 if let Some(text) = text.as_deref().filter(|t| !t.is_empty() && modifiers & (CTRL | META | ALT) == 0) {
-                    return if down { self.type_text(text) } else { Ok(()) };
+                    return self.type_text(text);
                 }
                 // A modifier on its own: every other key holds the ones it
                 // names, and a character's text carries its own case.
@@ -675,8 +711,9 @@ impl Seat {
                     return Ok(());
                 }
                 let Some(keysym) = named_keysym(key) else { return Ok(()) };
-                let Some((code, _)) = self.keycode(keysym)? else { return Ok(()) };
-                self.press(down, xproto::KEY_PRESS_EVENT, code, modifiers)
+                let Some((code, _)) = self.keycode(keysym) else { return Ok(()) };
+                self.pressed.lock().unwrap().insert(physical.clone(), code);
+                self.press(true, xproto::KEY_PRESS_EVENT, code, modifiers)
             }
             Act::Text(ref text) => self.type_text(text),
         }
@@ -706,7 +743,7 @@ impl Seat {
             if bits & bit == 0 {
                 continue;
             }
-            if let Some((code, _)) = self.keycode(keysym)? {
+            if let Some((code, _)) = self.keycode(keysym) {
                 let kind = if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT };
                 self.fake(kind, code, (0, 0))?;
             }
@@ -715,43 +752,53 @@ impl Seat {
     }
 
     /// Each character typed as the keyboard would: its key, with Shift where
-    /// the keymap puts it there, or a spare key given that character.
+    /// the keymap puts it there. A run no key types is pasted, as a remote
+    /// desktop types it.
     fn type_text(&self, text: &str) -> XResult<()> {
-        let shift = self.keycode(0xffe1)?.map(|(c, _)| c);
-        for ch in text.chars() {
-            let Some((code, shifted)) = self.keycode(char_keysym(ch))? else { continue };
-            let shift = shift.filter(|_| shifted);
-            if let Some(s) = shift {
-                self.fake(xproto::KEY_PRESS_EVENT, s, (0, 0))?;
-            }
-            self.fake(xproto::KEY_PRESS_EVENT, code, (0, 0))?;
-            self.fake(xproto::KEY_RELEASE_EVENT, code, (0, 0))?;
-            if let Some(s) = shift {
-                self.fake(xproto::KEY_RELEASE_EVENT, s, (0, 0))?;
+        let shift = self.keycode(0xffe1).map(|(c, _)| c);
+        let control = self.keycode(0xffe3).map(|(c, _)| c);
+        let v = self.keycode(0x76).map(|(c, _)| c);
+        let typed = runs(text, |k| self.keycode(k));
+        for run in typed {
+            match run {
+                Run::Key(code, shifted) => {
+                    let shift = shift.filter(|_| shifted);
+                    if let Some(s) = shift {
+                        self.fake(xproto::KEY_PRESS_EVENT, s, (0, 0))?;
+                    }
+                    self.fake(xproto::KEY_PRESS_EVENT, code, (0, 0))?;
+                    self.fake(xproto::KEY_RELEASE_EVENT, code, (0, 0))?;
+                    if let Some(s) = shift {
+                        self.fake(xproto::KEY_RELEASE_EVENT, s, (0, 0))?;
+                    }
+                }
+                Run::Paste(run) => {
+                    let (Some(control), Some(v)) = (control, v) else { continue };
+                    let since = self.clip.hold(&run)?;
+                    // Chrome reads a new clipboard as it notes the change; a
+                    // paste sent before that pastes its old copy.
+                    self.clip.settle(since, Duration::from_millis(600));
+                    for (kind, code) in [
+                        (xproto::KEY_PRESS_EVENT, control),
+                        (xproto::KEY_PRESS_EVENT, v),
+                        (xproto::KEY_RELEASE_EVENT, v),
+                        (xproto::KEY_RELEASE_EVENT, control),
+                    ] {
+                        self.fake(kind, code, (0, 0))?;
+                    }
+                    self.conn.flush()?;
+                    // Its paste reads it again, after the run that follows
+                    // could replace it unless waited out.
+                    let noted = self.clip.reads();
+                    self.clip.settle(noted, Duration::from_millis(1500));
+                }
             }
         }
         Ok(())
     }
 
-    fn keycode(&self, keysym: Keysym) -> XResult<Option<(Keycode, bool)>> {
-        let mut keys = self.keys.lock().unwrap();
-        if let Some(found) = keys.find(keysym) {
-            return Ok(Some(found));
-        }
-        let Some(code) = keys.borrow_spare(keysym) else { return Ok(None) };
-        let per = keys.per;
-        let mut syms = vec![0; per as usize];
-        syms[0] = keysym;
-        if per > 1 {
-            syms[1] = keysym;
-        }
-        self.conn.change_keyboard_mapping(1, code, per, &syms)?;
-        // Chrome reads the new mapping off the notify this sends; a key
-        // pressed before it lands would type the spare's old character.
-        // Read errors here leave the key typing its old character, no worse.
-        let _ = self.conn.sync();
-        std::thread::sleep(Duration::from_millis(15));
-        Ok(Some((code, false)))
+    fn keycode(&self, keysym: Keysym) -> Option<(Keycode, bool)> {
+        self.keys.lock().unwrap().find(keysym)
     }
 }
 
@@ -873,13 +920,13 @@ fn named_keysym(key: &str) -> Option<Keysym> {
 }
 
 /// The display's keymap: which keycode, and whether with Shift, types each
-/// keysym, and the keycodes with nothing on them to lend a character.
+/// keysym. Read once: Chrome reads it once too, so a key remapped later types
+/// its old character there (measured, and xdotool's remapping fails the same
+/// way). A character no key types is pasted instead (`Clip`).
 struct Keys {
     min: Keycode,
     per: u8,
     syms: Vec<Keysym>,
-    spare: Vec<Keycode>,
-    next_spare: usize,
 }
 
 impl Keys {
@@ -891,18 +938,7 @@ impl Keys {
             .map_err(|e| e.to_string())?
             .reply()
             .map_err(|e| e.to_string())?;
-        Ok(Keys::from_map(min, reply.keysyms_per_keycode, reply.keysyms))
-    }
-
-    fn from_map(min: Keycode, per: u8, syms: Vec<Keysym>) -> Keys {
-        let spare = syms
-            .chunks(per.max(1) as usize)
-            .enumerate()
-            .filter(|(_, k)| k.iter().all(|s| *s == 0))
-            .map(|(i, _)| min + i as u8)
-            .rev()
-            .collect();
-        Keys { min, per, syms, spare, next_spare: 0 }
+        Ok(Keys { min, per: reply.keysyms_per_keycode, syms: reply.keysyms })
     }
 
     fn find(&self, keysym: Keysym) -> Option<(Keycode, bool)> {
@@ -917,18 +953,147 @@ impl Keys {
         }
         None
     }
+}
 
-    /// A spare key for `keysym`, recorded as holding it; they are lent round
-    /// in turn, so a long run of unusual characters reuses the oldest.
-    fn borrow_spare(&mut self, keysym: Keysym) -> Option<Keycode> {
-        let code = *self.spare.get(self.next_spare % self.spare.len().max(1))?;
-        self.next_spare += 1;
-        let per = self.per.max(1) as usize;
-        let at = (code - self.min) as usize * per;
-        for (j, slot) in self.syms[at..at + per].iter_mut().enumerate() {
-            *slot = if j < 2 { keysym } else { 0 };
+/// Text split into what keys type and what is pasted: each run of characters
+/// no key types goes in as one paste.
+#[derive(Debug, PartialEq)]
+enum Run {
+    Key(Keycode, bool),
+    Paste(String),
+}
+
+fn runs(text: &str, find: impl Fn(Keysym) -> Option<(Keycode, bool)>) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for ch in text.chars() {
+        match find(char_keysym(ch)) {
+            Some((code, shifted)) => out.push(Run::Key(code, shifted)),
+            None => match out.last_mut() {
+                Some(Run::Paste(run)) => run.push(ch),
+                _ => out.push(Run::Paste(ch.to_string())),
+            },
         }
-        Some(code)
+    }
+    out
+}
+
+/// How long Chrome's reads of the clipboard must pause before a paste counts
+/// as read.
+const QUIET: Duration = Duration::from_millis(250);
+
+/// The display's clipboard, owned by the server for pasting text no key
+/// types, on a connection and thread of its own, which answer Chrome's
+/// requests for it. Its text is the reader's, so it is never logged.
+struct Clip {
+    conn: RustConnection,
+    window: Window,
+    clipboard: xproto::Atom,
+    text: Mutex<Option<String>>,
+    /// Reads answered, for `read_after` to wait on.
+    served: Mutex<u64>,
+    answered: std::sync::Condvar,
+}
+
+impl Clip {
+    fn start(number: u32, cookie: &[u8; 16]) -> Result<Arc<Clip>, String> {
+        let (conn, root) = connect(number, cookie)?;
+        let e = |e: &dyn std::fmt::Display| e.to_string();
+        let window = conn.generate_id().map_err(|x| e(&x))?;
+        let aux = xproto::CreateWindowAux::new();
+        conn.create_window(0, window, root, 0, 0, 1, 1, 0, xproto::WindowClass::INPUT_ONLY, 0, &aux)
+            .map_err(|x| e(&x))?;
+        let clipboard = conn.intern_atom(false, b"CLIPBOARD").map_err(|x| e(&x))?.reply().map_err(|x| e(&x))?.atom;
+        let clip = Arc::new(Clip {
+            conn,
+            window,
+            clipboard,
+            text: Mutex::new(None),
+            served: Mutex::new(0),
+            answered: std::sync::Condvar::new(),
+        });
+        let answering = clip.clone();
+        std::thread::spawn(move || answering.answer());
+        Ok(clip)
+    }
+
+    /// Answers each request for the clipboard until the display closes.
+    fn answer(&self) {
+        let atom = |name: &[u8]| self.conn.intern_atom(false, name).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+        let (Some(targets), Some(utf8), Some(text_atom)) = (atom(b"TARGETS"), atom(b"UTF8_STRING"), atom(b"TEXT")) else {
+            return;
+        };
+        let string: xproto::Atom = AtomEnum::STRING.into();
+        while let Ok(event) = self.conn.wait_for_event() {
+            let Event::SelectionRequest(request) = event else { continue };
+            // An old client names no property: the target is the property.
+            let property = if request.property == x11rb::NONE { request.target } else { request.property };
+            let held = self.text.lock().unwrap().clone();
+            let answered = match held {
+                _ if request.target == targets => {
+                    let list = [targets, utf8, string, text_atom];
+                    self.conn
+                        .change_property32(xproto::PropMode::REPLACE, request.requestor, property, AtomEnum::ATOM, &list)
+                        .is_ok()
+                }
+                Some(text) if [utf8, string, text_atom].contains(&request.target) => {
+                    let sent = self
+                        .conn
+                        .change_property8(xproto::PropMode::REPLACE, request.requestor, property, utf8, text.as_bytes())
+                        .is_ok();
+                    *self.served.lock().unwrap() += 1;
+                    self.answered.notify_all();
+                    sent
+                }
+                _ => false,
+            };
+            let notify = xproto::SelectionNotifyEvent {
+                response_type: xproto::SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: request.time,
+                requestor: request.requestor,
+                selection: request.selection,
+                target: request.target,
+                property: if answered { property } else { x11rb::NONE },
+            };
+            let _ = self.conn.send_event(false, request.requestor, EventMask::NO_EVENT, notify);
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// Offers `text` as the clipboard, answering how many reads came before.
+    fn hold(&self, text: &str) -> XResult<u64> {
+        *self.text.lock().unwrap() = Some(text.to_string());
+        self.conn.set_selection_owner(self.window, self.clipboard, x11rb::CURRENT_TIME)?;
+        self.conn.flush()?;
+        Ok(*self.served.lock().unwrap())
+    }
+
+    fn reads(&self) -> u64 {
+        *self.served.lock().unwrap()
+    }
+
+    /// Waits for Chrome to read the clipboard after `since` and then go
+    /// quiet for a moment, at most `most`. It reads a new one more than once,
+    /// measured: as it notes the change, then for the paste, sometimes again.
+    /// The text stays until the next paste replaces it, and goes with the
+    /// display at Done: taken back sooner, a late read found nothing.
+    fn settle(&self, since: u64, most: Duration) {
+        let end = Instant::now() + most;
+        let mut served = self.served.lock().unwrap();
+        let mut last = *served;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let wait = if last > since { left.min(QUIET) } else { left };
+            let (next, timeout) = self.answered.wait_timeout(served, wait).unwrap();
+            served = next;
+            if *served == last && timeout.timed_out() && last > since {
+                return;
+            }
+            last = *served;
+        }
     }
 }
 
@@ -940,7 +1105,7 @@ impl Keys {
 pub(super) async fn nav(session: &str, verb: &str, url: Option<String>) -> Result<(), String> {
     let seat = seat(session).ok_or("that browser is gone")?;
     let chord = |key: &str, modifiers: u32| {
-        [true, false].map(|down| Act::Key { down, key: key.to_string(), text: None, modifiers })
+        [true, false].map(|down| Act::Key { down, key: key.to_string(), physical: key.to_string(), text: None, modifiers })
     };
     let acts = match verb {
         "back" => chord("ArrowLeft", ALT),
@@ -951,7 +1116,7 @@ pub(super) async fn nav(session: &str, verb: &str, url: Option<String>) -> Resul
         "go" => return reopen(&seat, url.as_deref().unwrap_or_default()).await,
         other => return Err(format!("unknown verb {other}")),
     };
-    input(session, &acts)
+    input(session, acts.into())
 }
 
 /// The address bar's url, opened as the reader's browser's only page. A url
@@ -1225,19 +1390,25 @@ mod tests {
     /// where only its second column has the character, and a character on
     /// no key borrows a spare one.
     #[test]
-    fn the_keymap_answers_plain_shifted_and_spare() {
+    fn the_keymap_answers_plain_and_shifted() {
         // Keycodes 8..=11: 'a'/'A', '2'/'@', nothing, nothing.
-        let mut keys = Keys::from_map(8, 2, vec![0x61, 0x41, 0x32, 0x40, 0, 0, 0, 0]);
+        let keys = Keys { min: 8, per: 2, syms: vec![0x61, 0x41, 0x32, 0x40, 0, 0, 0, 0] };
         assert_eq!(keys.find(0x61), Some((8, false)));
         assert_eq!(keys.find(0x41), Some((8, true)));
         assert_eq!(keys.find(0x40), Some((9, true)));
         assert_eq!(keys.find(0x0100_0259), None);
-        let first = keys.borrow_spare(0x0100_0259).unwrap();
-        assert_eq!(keys.find(0x0100_0259), Some((first, false)));
-        let second = keys.borrow_spare(0x0100_4e2d).unwrap();
-        assert_ne!(first, second, "lent in turn");
-        assert_eq!(keys.borrow_spare(0x0100_6587), Some(first), "and round again");
-        assert_eq!(keys.find(0x0100_0259), None, "the oldest loan is taken back");
+    }
+
+    /// Keys type what they can; each run of what none types is one paste.
+    #[test]
+    fn text_no_key_types_is_pasted_in_runs() {
+        let keys = Keys { min: 8, per: 2, syms: vec![0x61, 0x41, 0x21, 0x21] };
+        let find = |k| keys.find(k);
+        assert_eq!(
+            runs("aəş!中A", find),
+            [Run::Key(8, false), Run::Paste("əş".into()), Run::Key(9, false), Run::Paste("中".into()), Run::Key(8, true)]
+        );
+        assert_eq!(runs("", find), []);
     }
 
     #[test]

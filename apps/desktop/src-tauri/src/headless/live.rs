@@ -671,12 +671,15 @@ fn display_act(input: Input, mac: bool) -> Option<human::Act> {
         },
         Input::Wheel { x, y, delta_x, delta_y, .. } => human::Act::Wheel { x, y, dx: delta_x, dy: delta_y },
         Input::Key { action, key, code, key_code, text, modifiers } => {
+            // The key pressed, before a Mac chord renames it; a client that
+            // sends no code names it by its key.
+            let physical = if code.is_empty() { key.clone() } else { code.clone() };
             let (key, _, _, mut modifiers) =
                 if mac { from_mac(&key, &code, key_code, modifiers) } else { (key, code, key_code, modifiers) };
             if mac && modifiers & ALT != 0 && modifiers & (CTRL | META) == 0 && text.as_deref().is_some_and(|t| !t.is_empty()) {
                 modifiers &= !ALT;
             }
-            human::Act::Key { down: action == KeyAction::Down, key, text, modifiers }
+            human::Act::Key { down: action == KeyAction::Down, key, physical, text, modifiers }
         }
         Input::Text { text } => human::Act::Text(text),
         Input::Compose { .. } => return None,
@@ -1247,7 +1250,7 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             check_driver(&session_id, connection)?;
             if human_drive(&session_id) {
                 let acts: Vec<human::Act> = events.into_iter().filter_map(|i| display_act(i, mac)).collect();
-                human::input(&session_id, &acts)?;
+                human::input(&session_id, acts)?;
                 return Ok(Answer::Now(Ok(Value::Null)));
             }
             // A tab the reader reaches mid-drive, a popup, takes their stage
@@ -1429,6 +1432,27 @@ mod tests {
         let both = want(&[w(Some((800, 600)), 60), w(Some((1200, 400)), 80)]).unwrap();
         assert_eq!(both, Want { max: Some((1200, 600)), quality: 80 });
         assert_eq!(want(&[w(Some((800, 600)), 60), w(None, 60)]).unwrap().max, None, "one watcher at full size");
+    }
+
+    /// ⌘← goes to the reader's display as Home, and keeps the key the reader
+    /// pressed, so an up arriving as ArrowLeft once ⌘ is let go finds it.
+    #[test]
+    fn a_renamed_chord_keeps_the_key_pressed() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let key = |action, modifiers| Input::Key {
+            action,
+            key: "ArrowLeft".into(),
+            code: "ArrowLeft".into(),
+            key_code: 37,
+            text: None,
+            modifiers,
+        };
+        let Some(human::Act::Key { key: down, physical, .. }) = display_act(key(KeyAction::Down, META), true) else { panic!() };
+        assert_eq!((down.as_str(), physical.as_str()), ("Home", "ArrowLeft"));
+        let Some(human::Act::Key { key: up, physical, .. }) = display_act(key(KeyAction::Up, 0), true) else { panic!() };
+        assert_eq!((up.as_str(), physical.as_str()), ("ArrowLeft", "ArrowLeft"));
     }
 
     #[test]
