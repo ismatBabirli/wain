@@ -185,7 +185,13 @@ struct TranscriptView: View {
         .modifier(BareTopEdge(on: bot != nil))
         .toolbar {
             ToolbarItem(placement: .principal) { title }
-            if bot != nil {
+            if let bot {
+                // Move to group from inside the chat, as well as from its row's long press (#196).
+                ToolbarItem(placement: .primaryAction) {
+                    Menu { MoveToGroupMenu(server: key.server, bot: bot, removable: false) } label: { Image(systemName: "ellipsis") }
+                        .accessibilityLabel("More")
+                }
+                if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
                 // The PR button's place: a bot has no PR, and its tasks are what the list leaves out.
                 ToolbarItem(placement: .primaryAction) {
                     Button { showingTasks = true } label: {

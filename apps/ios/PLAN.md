@@ -23,6 +23,19 @@ phone reads and drives it over the same WebSocket the desktop uses
   one to edit its name and instructions (`RoutineDetails`, `update_routine`). The
   tab bar hides inside a chat (`setTabBarHidden`, driven from the root: the
   adaptable tab view read SwiftUI's per-view setting from tabs not on screen).
+- **Bot groups** (#196, the desktop's #183): once any bot has a group, the Bots
+  tab draws the ungrouped bots first, then each group under its name where its
+  first bot sits, in the server's order, a row dropping the group's name
+  (`botSections`, `shortNames` in `TabsLogic.swift`, the desktop's cases). The
+  header pins while its bots scroll by. A tap collapses it, kept on the phone
+  (`bots.collapsedGroups`), and a collapsed one says "Needs you" in yellow and
+  "Unread" in green; a long press renames, collapses or ungroups it. A bot's
+  long press holds Move to group (each group, New group…) and Remove from
+  group; its chat's ··· menu holds Move to group. Every write is
+  `set_bot_group`. A move into a collapsed group, or a bot's chat opening, opens
+  its group. A server whose welcome lacks `botGroups` draws its bots as before,
+  and Move to group says why. `BotGroupsTests` drives it all against
+  `scripts/bot_groups_seed.py`.
 - **Machines** leads every tab's bar, its dot the worst state of the shown
   machines: green all fine, yellow one needs the reader, grey one out of
   reach. Its sheet shows all machines or one (kept on the phone, cleared when
