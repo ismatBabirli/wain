@@ -34,15 +34,112 @@ export function inOrder(list: readonly Bot[]): Bot[] {
   return [...list].sort((a, b) => at(a) - at(b));
 }
 
-/// Every bot's place once `bot` sits at `to` in `list`.
-export function placesAfterMove(list: readonly Bot[], bot: Bot, to: number): Map<string, number> {
-  const next = list.filter((b) => b.id !== bot.id);
-  next.splice(to, 0, bot);
-  return new Map(next.map((b, i) => [b.id, i]));
+/// A group's identity: its name trimmed and in any case, as the server matches
+/// it. `null` is ungrouped, a blank name included.
+export const groupKey = (group: string | null | undefined): string | null =>
+  group?.trim().toLowerCase() || null;
+
+/// One run of the sidebar's bots: the ungrouped ones, under no header, or a
+/// group. `name` is spelled as its first bot spells it.
+export type BotSection<T> = { key: string | null; name: string | null; items: T[] };
+
+/// The bots as the sidebar draws them (#183): the ungrouped run first, as
+/// before groups, then each group where its first bot sits. The same name on
+/// two servers is one group. A run with no bots is left out.
+export function botSections<T>(list: readonly T[], botOf: (item: T) => Bot): BotSection<T>[] {
+  const ungrouped: BotSection<T> = { key: null, name: null, items: [] };
+  const groups = new Map<string, BotSection<T>>();
+  for (const item of list) {
+    const { group } = botOf(item);
+    const key = groupKey(group);
+    if (!key) {
+      ungrouped.items.push(item);
+      continue;
+    }
+    if (!groups.has(key)) groups.set(key, { key, name: group!.trim(), items: [] });
+    groups.get(key)!.items.push(item);
+  }
+  return [...(ungrouped.items.length ? [ungrouped] : []), ...groups.values()];
 }
 
-/// The sidebar's drag: moves `bot` to `to` and tells each server whose bots
-/// moved where they sit now. The order lives on the bots' own servers, which
+/// Why `name` cannot name a new group, or a renamed one whose key is `own`:
+/// it is blank, or another group's in any case.
+export function groupNameProblem(name: string, groups: readonly string[], own: string | null = null): string | null {
+  const key = groupKey(name);
+  if (!key) return "A group needs a name.";
+  const taken = key !== own && groups.find((g) => groupKey(g) === key);
+  return taken ? `${taken} is already a group.` : null;
+}
+
+/// What ⌥ digits and ⌘⇧↑/↓ step through: the bots in drawn order, less a
+/// collapsed group's.
+export function drawnBots<T>(list: readonly T[], botOf: (item: T) => Bot, collapsed: readonly string[]): T[] {
+  return botSections(list, botOf).flatMap((s) => (s.key && collapsed.includes(s.key) ? [] : s.items));
+}
+
+/// A grouped bot's name with its group's name, and a separator after it, off
+/// the front (#183's R1): in Wain, "Wain: Senior Engineer" reads "Senior
+/// Engineer" and "Wain Manager" reads "Manager". The whole name where it does
+/// not start with the group's, or nothing would be left.
+export function shortName(name: string, group: string): string {
+  const head = name.trim();
+  const lead = group.trim();
+  if (!lead || head.slice(0, lead.length).toLowerCase() !== lead.toLowerCase()) return name;
+  return /^(?:\s*[:\-·]\s*|\s+)(\S.*)$/su.exec(head.slice(lead.length))?.[1] ?? name;
+}
+
+/// One group's names, short where that leaves no two alike: two that would
+/// read the same keep their whole names.
+export function shortNames(names: readonly string[], group: string): string[] {
+  const short = names.map((n) => shortName(n, group).toLowerCase());
+  return names.map((n, i) =>
+    short.indexOf(short[i]) === short.lastIndexOf(short[i]) ? shortName(n, group) : n,
+  );
+}
+
+/// Every bot's place once `bot` sits at `to` among its own group's bots, read
+/// in drawn order, so a group whose first bot moves keeps its place. With no
+/// groups, `to` is its place in the whole list.
+export function placesAfterMove(list: readonly Bot[], bot: Bot, to: number): Map<string, number> {
+  const sections = botSections(list, (b) => b);
+  const own = sections.find((s) => s.items.some((b) => b.id === bot.id));
+  if (own) {
+    own.items = own.items.filter((b) => b.id !== bot.id);
+    own.items.splice(to, 0, bot);
+  }
+  return new Map(sections.flatMap((s) => s.items).map((b, i) => [b.id, i]));
+}
+
+/// Whether `server` stores groups. A remote before #183 answers
+/// `set_bot_group` with `unknown command`, and one not yet met says nothing.
+export const groupsOn = (server: ServerId): boolean =>
+  server === LOCAL || remoteServers().some((s) => s.id === server && s.botGroups);
+
+/// Files `list` under `group`, or takes them out of theirs where it is null:
+/// Move to group, Ungroup, and a rename, which names every bot in the group.
+/// Drawn at once; each server is sent its own bots, and one that refuses is
+/// read again, which puts its bots back. Answers whether every server took it.
+export async function setBotGroup(list: readonly Bot[], group: string | null): Promise<boolean> {
+  const ids = new Map<ServerId, string[]>();
+  for (const bot of list) ids.set(serverOfBot(bot), [...(ids.get(serverOfBot(bot)) ?? []), bot.id]);
+  const name = group?.trim() || undefined;
+  for (const [server, moved] of ids) {
+    byServer.set(server, (byServer.get(server) ?? []).map((b) => (moved.includes(b.id) ? { ...b, group: name } : b)));
+  }
+  rebuild();
+  const took = await Promise.all(
+    [...ids].map(([server, moved]) =>
+      invoke("set_bot_group", { ids: moved, group: name ?? null }, server).then(
+        () => true,
+        () => refreshBots(server).then(() => false),
+      ),
+    ),
+  );
+  return took.every(Boolean);
+}
+
+/// The sidebar's drag: moves `bot` to `to` within its group and tells each
+/// server whose bots moved where they sit now. The order lives on the bots' own servers, which
 /// every client already reads, so a phone shows it too (#63). Drawn at once;
 /// a server that refuses is read again, which puts its bots back.
 export async function moveBot(bot: Bot, to: number): Promise<void> {

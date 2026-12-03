@@ -1,10 +1,11 @@
 import { Cog6ToothIcon, FolderIcon, SignalSlashIcon, Square3Stack3DIcon } from "@heroicons/react/16/solid";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
   Check,
   CheckCheck,
+  ChevronRight,
   Circle,
   CircleDashed,
   Ellipsis,
@@ -19,8 +20,22 @@ import {
 } from "lucide-react";
 import Orb from "@/components/Orb";
 import BotAvatar from "@/components/BotAvatar";
+import { BotGroupHeader, BotGroupTile, MoveToGroup, type RollUp } from "@/components/BotGroups";
+import { trackFeature } from "@/lib/analytics";
 import { TypingDots } from "@/components/chat/BotTranscript";
-import { botAt, greetingOf, moveBot, previewLine, type BotEntry } from "@/lib/bots";
+import {
+  botAt,
+  botSections,
+  greetingOf,
+  groupKey,
+  groupsOn,
+  moveBot,
+  previewLine,
+  serverOfBot,
+  setBotGroup,
+  shortNames,
+  type BotEntry,
+} from "@/lib/bots";
 
 import PrStateIcon, { ChecksRunningIcon, prStateLabel } from "@/components/PrStateIcon";
 import UpdateRow from "@/components/UpdateRow";
@@ -97,7 +112,14 @@ type SidebarProps = {
   onOpenBot?: (bot: Bot) => void;
   onDeleteBot?: (bot: Bot) => void;
   onEditBot?: (bot: Bot) => void;
-  onNewBot?: () => void;
+  /// New bot, from the strip or, given a group, from that group's header.
+  onNewBot?: (group?: string) => void;
+  /// The bot groups collapsed on this device, by `groupKey` (#183).
+  collapsedBotGroups: readonly string[];
+  onCollapsedBotGroupsChange: (next: string[]) => void;
+  /// The task list folded under its header, which only groups draw.
+  tasksCollapsed: boolean;
+  onTasksCollapsedChange: (collapsed: boolean) => void;
   // The live search query. Owned by the caller, because the list it narrows is
   // the caller's — the ⌘⇧↑/↓ walk reads the same array, and a query kept in here
   // would leave the shortcut stepping rows the sidebar no longer draws.
@@ -1106,6 +1128,10 @@ export default function Sidebar({
   onDeleteBot,
   onEditBot,
   onNewBot,
+  collapsedBotGroups,
+  onCollapsedBotGroupsChange,
+  tasksCollapsed: tasksFolded,
+  onTasksCollapsedChange,
   search,
   onSearchChange,
   searchOpen,
@@ -1301,6 +1327,37 @@ export default function Sidebar({
   // needs an observer of its own.
   }, [more, settledLimit, iconOnly]);
 
+  // The task list folds under its header only beside bot groups, which are
+  // what draw that header; an open search shows its rows whatever the fold.
+  const botGrouped = bots.some((b) => groupKey(b.bot.group));
+  const tasksCollapsed = botGrouped && tasksFolded && !searchOpen;
+  const shownRuns = tasksCollapsed ? [] : runs;
+  const taskRollUp = useMemo<RollUp>(() => {
+    const rows = runs.flatMap((r) => (r.kind === "drafts" ? [] : r.rows));
+    const asking = (id: string) => askingSessions.has(id);
+    const status = (item: SessionIndexItem) => statusBySession[item.sessionId] ?? item.status;
+    return {
+      asking: rows.some(({ item }) => asking(item.sessionId)),
+      unread: rows.some(({ item }) => status(item) === "completed" || unreadWorking.has(item.sessionId)),
+      working: rows.some(({ item }) => status(item) === "in_progress" && !asking(item.sessionId)),
+    };
+  }, [runs, askingSessions, statusBySession, unreadWorking]);
+
+  // Opening something folded away — from a notification, a tab, `wain` — opens
+  // its group or the task list. Once per selection, and not for the one held
+  // at mount, so a fold kept across a restart stays folded.
+  const unfoldedFor = useRef(selectedSessionId);
+  useEffect(() => {
+    if (!selectedSessionId || unfoldedFor.current === selectedSessionId) return;
+    const bot = bots.find((b) => b.session?.sessionId === selectedSessionId);
+    const inTasks = !bot && items.some((i) => i.sessionId === selectedSessionId);
+    if (!bot && !inTasks) return;
+    unfoldedFor.current = selectedSessionId;
+    const key = bot && groupKey(bot.bot.group);
+    if (key && collapsedBotGroups.includes(key)) onCollapsedBotGroupsChange(collapsedBotGroups.filter((k) => k !== key));
+    if (inTasks && tasksFolded) onTasksCollapsedChange(false);
+  }, [selectedSessionId, bots, items, collapsedBotGroups, tasksFolded, onCollapsedBotGroupsChange, onTasksCollapsedChange]);
+
   // Keys for a run's own break and heading. Rows are keyed by session id
   // alone, as siblings across every run, so these may change freely.
   const groupKeys = useMemo(
@@ -1391,7 +1448,7 @@ export default function Sidebar({
         // each frame. No edge mask: at rail width it covered the icons, which
         // flashed back to full strength as the fold landed.
         (snap === "toRail" || snap === "fromRail") &&
-          "overflow-hidden [&>:not([role=separator],[data-rail-foot],[data-rail-keep])]:w-60",
+          "overflow-hidden [&>:not([role=separator],[data-rail-foot],[data-rail-keep])]:w-60 [&>[data-bot-scroll]>:not([data-rail-keep])]:w-60",
         // What the rail drops fades before the narrowing edge could show it cut
         // off behind the icons, and back in on the way out.
         snap === "toRail" && "[&_[data-rail-hide]]:opacity-0 [&_[data-rail-hide]]:transition-opacity [&_[data-rail-hide]]:duration-100",
@@ -1492,7 +1549,7 @@ export default function Sidebar({
           <Button
             variant="ghost"
             size="sm"
-            onClick={onNewBot}
+            onClick={() => onNewBot?.()}
             aria-label={iconOnly ? "New bot" : undefined}
             className={STRIP}
           >
@@ -1503,11 +1560,20 @@ export default function Sidebar({
       </div>
       </HintSurface>
 
+      {/* Bots and tasks share one scroll once the bots outgrow the window
+          (#183's Scrolled list board); short of that the task list fills what
+          is left and scrolls under its pinned header, as it always did. */}
+      <div data-rail-keep data-bot-scroll className="scrollbar-none flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
+
       {/* Above the project filter: a bot belongs to no project, it hands work
-          to any of them. No heading — the face on a row is what says it is a
-          bot. New bot sits in the strip above, beside the other ways in. */}
+          to any of them. No heading over the ungrouped run — the face on a row
+          is what says it is a bot; a group's name heads its own. New bot sits
+          in the strip above, beside the other ways in. */}
       {bots.length > 0 && <BotList
         bots={bots}
+        collapsedGroups={collapsedBotGroups}
+        onCollapsedGroupsChange={onCollapsedBotGroupsChange}
+        onNewBot={onNewBot}
         statusBySession={statusBySession}
         unreadWorking={unreadWorking}
         askingSessions={askingSessions}
@@ -1535,9 +1601,9 @@ export default function Sidebar({
         <div
           ref={listRef}
           onScroll={more ? openMore : undefined}
-          className="scrollbar-none flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-1 pb-3"
+          className={cn("scrollbar-none flex flex-1 flex-col gap-px overflow-y-auto px-2 pt-1 pb-3", tasksCollapsed ? "min-h-0" : "min-h-40")}
         >
-          {runs.flatMap((group, index) => [
+          {shownRuns.flatMap((group, index) => [
             index > 0 && <div key={`gap ${groupKeys[index]}`} aria-hidden className="h-4 shrink-0" />,
             ...(group.kind === "drafts"
               ? group.drafts.map((draft) => (
@@ -1589,14 +1655,50 @@ export default function Sidebar({
           ])}
         </div>
       </> : <>
-      {filterShown && <div data-rail-hide className="mt-4 flex items-start justify-between py-1 pr-2 pl-3">
+      {filterShown && <div data-rail-hide className="relative mt-4 flex items-start justify-between py-1 pr-2 pl-3">
+        {/* Beside bot groups the filter is the task list's header, in a group
+            header's type, with its chevron and, folded, its roll-up (#183). */}
+        {botGrouped && tasksCollapsed && (
+          <span className="absolute top-1 left-2 flex h-[1lh] text-ui">
+            <span className="flex w-2 items-center gap-0.5">
+              {taskRollUp.asking && <span className="h-1.5 w-0.5 rounded-[1px] bg-accent-command" />}
+              {taskRollUp.unread && <span className="h-1.5 w-0.5 rounded-[1px] bg-accent-add" />}
+            </span>
+          </span>
+        )}
         <ProjectFilter
           projects={projects}
           value={projectFilter}
           onChange={onProjectFilterChange}
+          heading={botGrouped}
+          after={botGrouped && (
+            <button
+              type="button"
+              aria-label={tasksCollapsed ? "Show tasks" : "Hide tasks"}
+              aria-expanded={!tasksCollapsed}
+              // The band's own press steps the filter; this one folds the list.
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!tasksCollapsed) trackFeature("bot_group_collapsed");
+                onTasksCollapsedChange(!tasksCollapsed);
+              }}
+              className={cn(
+                "flex cursor-pointer items-center self-stretch transition-opacity duration-150 focus-visible:opacity-100 focus-visible:outline-none",
+                !tasksCollapsed && "opacity-0 group-hover/projects:opacity-100",
+              )}
+            >
+              <ChevronRight className={cn("size-3 transition-[rotate] duration-150", !tasksCollapsed && "rotate-90")} />
+            </button>
+          )}
         />
 
         <div className="flex items-center gap-0.5">
+          {tasksCollapsed && taskRollUp.working && (
+            <span className="flex size-6 items-center justify-center">
+              <Orb state="working" label="Working" />
+            </span>
+          )}
           <Button
             variant="ghost"
             size="icon-xs"
@@ -1714,7 +1816,10 @@ export default function Sidebar({
         data-rail-hide
         ref={listRef}
         className={cn(
-          "scrollbar-overlay flex min-h-0 flex-1 flex-col gap-px overflow-y-auto pb-3 pl-2",
+          "scrollbar-overlay flex flex-1 flex-col gap-px overflow-y-auto pb-3 pl-2",
+          // A floor, so bots filling the window push the tasks down to scroll to
+          // rather than squeeze them to nothing.
+          tasksCollapsed ? "min-h-0" : "min-h-40",
           noGutter ? "pr-2" : "pr-0",
         )}
         // Nearing the bottom opens the settled window further. Bound to the
@@ -1722,7 +1827,7 @@ export default function Sidebar({
         // observer, which is one more thing to mount per step.
         onScroll={more ? openMore : undefined}
       >
-        {runs.length === 0 ? (
+        {tasksCollapsed ? null : runs.length === 0 ? (
           // A typed query still gets its answer: silence there reads as broken.
           (filterShown || search.trim()) && <p className="px-2 py-6 text-ui text-muted-foreground">{emptyText}</p>
         ) : (
@@ -1860,6 +1965,7 @@ export default function Sidebar({
         )}
       </div>
       </>}
+      </div>
 
       {/* Outside the scroll container, unlike the shortcut hint above it: that
           is a one-time tip that has earned its way off screen, and this is an
@@ -2078,20 +2184,7 @@ function cutout(width: number, height: number, face = 40, gap = 2): string {
 const DOT_CUTOUT = cutout(10, 10, 32);
 const COUNT_CUTOUT = cutout(16, 16, 32);
 
-/// The bots, in the order the reader dragged them into.
-function BotList({
-  bots,
-  statusBySession,
-  unreadWorking,
-  askingSessions,
-  selectedSessionId,
-  newBotId,
-  onOpenBot,
-  onDeleteBot,
-  onEditBot,
-  iconOnly,
-}: {
-  bots: BotEntry[];
+type BotListProps = {
   statusBySession: Record<string, SessionStatus>;
   unreadWorking: ReadonlySet<string>;
   askingSessions: ReadonlySet<string>;
@@ -2101,32 +2194,159 @@ function BotList({
   onDeleteBot?: (bot: Bot) => void;
   onEditBot?: (bot: Bot) => void;
   iconOnly: boolean;
+};
+
+/// A bot row's signals, which its group's roll-up also reads.
+function botState(
+  { session }: BotEntry,
+  { statusBySession, unreadWorking, askingSessions }: Pick<BotListProps, "statusBySession" | "unreadWorking" | "askingSessions">,
+) {
+  const status = session ? (statusBySession[session.sessionId] ?? session.status) : "idle";
+  const asking = !!session && askingSessions.has(session.sessionId);
+  return {
+    status,
+    asking,
+    unread: status === "completed" || (!!session && unreadWorking.has(session.sessionId)),
+    working: status === "in_progress" && !asking,
+  };
+}
+
+/// The bots, in the order the reader dragged them into: the ungrouped run,
+/// then each group under its header (#183). With no groups it is the one run
+/// it always was.
+function BotList({
+  bots,
+  collapsedGroups,
+  onCollapsedGroupsChange,
+  onNewBot,
+  ...props
+}: BotListProps & {
+  bots: BotEntry[];
+  collapsedGroups: readonly string[];
+  onCollapsedGroupsChange: (next: string[]) => void;
+  onNewBot?: (group?: string) => void;
 }) {
+  const sections = useMemo(() => botSections(bots, (b) => b.bot), [bots]);
+  const groups = sections.flatMap((s) => (s.name ? [s.name] : []));
+  useServers();
+  const blocked = (bot: Bot) => {
+    const server = serverOfBot(bot);
+    return groupsOn(server) ? null : `Update ${serverName(server)} to group its bots`;
+  };
+  const collapse = (key: string, collapsed: boolean) => {
+    if (collapsed) trackFeature("bot_group_collapsed");
+    onCollapsedGroupsChange(collapsed ? [...collapsedGroups, key] : collapsedGroups.filter((k) => k !== key));
+  };
+  const move = (bot: Bot, group: string | null) => {
+    const key = groupKey(group);
+    // Into a collapsed group, which opens so the bot is seen arriving.
+    if (key && collapsedGroups.includes(key)) collapse(key, false);
+    void setBotGroup([bot], group).then((took) => took && group && trackFeature("bot_grouped"));
+  };
+
+  return (
+    <div data-rail-keep className="mt-4 flex flex-col px-2">
+      {sections.map((section, i) => {
+        const collapsed = !!section.key && collapsedGroups.includes(section.key);
+        const states = section.items.map((entry) => botState(entry, props));
+        const rollUp = {
+          asking: states.some((s) => s.asking),
+          unread: states.some((s) => s.unread),
+          working: states.some((s) => s.working),
+        };
+        const members = section.items.map((e) => e.bot);
+        return (
+          <Fragment key={section.key ?? ""}>
+            {i > 0 && <div aria-hidden className="h-4 shrink-0" />}
+            {section.key && section.name && (props.iconOnly ? (
+              collapsed && <BotGroupTile name={section.name} rollUp={rollUp} onOpen={() => collapse(section.key!, false)} />
+            ) : (
+              <BotGroupHeader
+                name={section.name}
+                groups={groups}
+                collapsed={collapsed}
+                rollUp={rollUp}
+                onToggle={() => collapse(section.key!, !collapsed)}
+                onNew={onNewBot && (() => onNewBot(section.name!))}
+                onRename={(name) => {
+                  // The collapse rides the new name, as the group does.
+                  const next = groupKey(name)!;
+                  if (collapsed && next !== section.key)
+                    onCollapsedGroupsChange([...collapsedGroups.filter((k) => k !== section.key), next]);
+                  void setBotGroup(members, name).then((took) => took && trackFeature("bot_group_renamed"));
+                }}
+                onUngroup={() => {
+                  if (collapsed) collapse(section.key!, false);
+                  void setBotGroup(members, null);
+                }}
+              />
+            ))}
+            {!collapsed && (
+              <BotRun
+                {...props}
+                entries={section.items}
+                group={section.name}
+                groups={groups}
+                blocked={blocked}
+                onMove={move}
+              />
+            )}
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
+/// One run of bots, dragged within itself: a drop moves the bot among its
+/// own group's bots alone.
+function BotRun({
+  entries,
+  group,
+  groups,
+  blocked,
+  onMove,
+  ...props
+}: BotListProps & {
+  entries: BotEntry[];
+  group: string | null;
+  groups: readonly string[];
+  blocked: (bot: Bot) => string | null;
+  onMove: (bot: Bot, group: string | null) => void;
+}) {
+  const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, iconOnly } = props;
   const { list, shown, drag, start, offset } = useDragReorder(
-    bots,
+    entries,
     (b) => b.bot.id,
     (b, _delta, to) => moveBot(b.bot, to),
     "y",
     undefined,
     true,
   );
+  // R1: inside a group a row names the role alone.
+  const names = group ? shortNames(shown.map((e) => e.bot.name), group) : undefined;
   return (
-    <div ref={list} data-rail-keep className="mt-4 flex flex-col gap-px px-2">
-      {shown.map(({ bot, session, preview }, i) => {
-        const status = session ? (statusBySession[session.sessionId] ?? session.status) : "idle";
+    <div ref={list} className="flex flex-col gap-px">
+      {shown.map((entry, i) => {
+        const { bot, session, preview } = entry;
+        const { status, unread, asking } = botState(entry, props);
         return <BotRow
           key={bot.id}
           bot={bot}
+          label={names?.[i]}
           preview={preview}
           sessionId={session?.sessionId}
           modified={session?.modified}
           status={status}
-          unread={status === "completed" || (!!session && unreadWorking.has(session.sessionId))}
-          asking={!!session && askingSessions.has(session.sessionId)}
+          unread={unread}
+          asking={asking}
           active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
           onOpen={() => onOpenBot?.(bot)}
           onDelete={() => onDeleteBot?.(bot)}
           onEdit={() => onEditBot?.(bot)}
+          groups={groups}
+          groupBlocked={blocked(bot)}
+          onMoveToGroup={(to) => onMove(bot, to)}
           iconOnly={iconOnly}
           onDragStart={(e) => start(e, i)}
           transform={offset(i)}
@@ -2140,6 +2360,7 @@ function BotList({
 
 function BotRow({
   bot,
+  label = bot.name,
   preview,
   sessionId,
   modified,
@@ -2150,6 +2371,9 @@ function BotRow({
   onOpen,
   onDelete,
   onEdit,
+  groups,
+  groupBlocked,
+  onMoveToGroup,
   iconOnly = false,
   onDragStart,
   transform,
@@ -2157,6 +2381,13 @@ function BotRow({
   gliding = false,
 }: {
   bot: Bot;
+  /// The name the row draws: in a group, without the group's own (R1). The
+  /// tooltip keeps it whole.
+  label?: string;
+  /// Every group, for Move to group, and why this bot's server cannot.
+  groups: readonly string[];
+  groupBlocked: string | null;
+  onMoveToGroup: (group: string | null) => void;
   /// The rail: the face alone, the name in a tooltip.
   iconOnly?: boolean;
   /// The list's reorder: a press dragged past the dead zone.
@@ -2192,14 +2423,18 @@ function BotRow({
   const glimpse = last && (preview?.plain && preview.text ? last : previewLine(last));
   const offline = offlineLine(serverOfPath(bot.path));
   const prefetch = useHoverPrefetch(offline ? null : sessionId);
+  // Radix's context menu takes no `open`, so naming a new group closes it by remounting.
+  const [menuKey, closeMenu] = useReducer((n: number) => n + 1, 0);
+  const shortened = label !== bot.name;
 
   // StalledTasks' row layout, so a bot and its stalled tasks read alike.
   // The tooltip's root sits outside the menu and its trigger inside, since
-  // `asChild` cannot pass a ref through a provider. Held shut off the rail,
-  // and while the row is in hand: the drag's press never closes it.
+  // `asChild` cannot pass a ref through a provider. Held shut off the rail
+  // unless the row shortened the name, and while the row is in hand: the
+  // drag's press never closes it.
   return (
-    <Tooltip open={iconOnly && !held ? undefined : false}>
-    <ContextMenu>
+    <Tooltip open={(iconOnly || shortened) && !held ? undefined : false} delayDuration={iconOnly ? undefined : 700}>
+    <ContextMenu key={menuKey}>
       <ContextMenuTrigger asChild>
         <TooltipTrigger asChild>
         <button
@@ -2276,7 +2511,7 @@ function BotRow({
                   unread && "font-medium",
                 )}
               >
-                {bot.name}
+                {label}
               </span>
               {/* A bot whose server is offline shows the offline mark in the time's place. */}
               {offline ? (
@@ -2312,6 +2547,13 @@ function BotRow({
         <ContextMenuItem className="text-ui" onSelect={onEdit}>
           Edit…
         </ContextMenuItem>
+        <MoveToGroup
+          group={bot.group}
+          groups={groups}
+          blocked={groupBlocked}
+          onMove={onMoveToGroup}
+          onDone={closeMenu}
+        />
         <ContextMenuItem className="text-ui text-destructive" onSelect={onDelete}>
           Delete bot…
         </ContextMenuItem>
@@ -2634,6 +2876,8 @@ function ProjectFilter({
   value,
   onChange,
   iconOnly = false,
+  heading = false,
+  after,
 }: {
   projects: Project[];
   value: string | null;
@@ -2641,6 +2885,10 @@ function ProjectFilter({
   /// The rail's form: a folder for All, the project's initial otherwise, its
   /// name in the tooltip.
   iconOnly?: boolean;
+  /// Drawn as the task list's header beside bot groups: their type and tone.
+  heading?: boolean;
+  /// Beside the label, inside the band: the header's chevron.
+  after?: React.ReactNode;
 }) {
   // "All" is an entry rather than a special case, so the tap, the dots and
   // the menu all walk one list and can't disagree about what's next.
@@ -2727,7 +2975,14 @@ function ProjectFilter({
       <div className="flex max-w-full flex-col items-center gap-1">
         {/* Lit from the band's hover rather than its own, so reaching anywhere
             on the strip says the strip is what answers. */}
-        <span className="flex items-center gap-1 text-ui text-muted-foreground transition-colors group-hover/projects:text-foreground">
+        <span
+          className={cn(
+            "flex items-center gap-1 text-ui transition-colors",
+            heading
+              ? "text-muted-foreground/70 group-hover/projects:text-foreground/75"
+              : "text-muted-foreground group-hover/projects:text-foreground",
+          )}
+        >
           {!iconOnly ? (
             <span className="max-w-40 truncate">{active.name}</span>
           ) : active.path === null ? (
@@ -2735,6 +2990,7 @@ function ProjectFilter({
           ) : (
             <Initial name={active.name} />
           )}
+          {after}
         </span>
 
         <DotTrack

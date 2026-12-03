@@ -229,7 +229,7 @@ import type { PeopleFilter } from "@/lib/prInbox";
 import { holdSettle } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
-import { botAt, botBrowser, botChat, botEntries, botOf, botSession, greetingOf, inBotTree, listenForBots, readPreviews, refreshBots, serverOfBot, useBots } from "@/lib/bots";
+import { botAt, botBrowser, botChat, botEntries, botOf, botSession, drawnBots, greetingOf, inBotTree, listenForBots, readPreviews, refreshBots, serverOfBot, useBots } from "@/lib/bots";
 import NewBotDialog from "@/components/NewBotDialog";
 import AgentIcon from "@/components/AgentIcon";
 import ModelSelector from "@/components/composer/ModelSelector";
@@ -1396,8 +1396,14 @@ function App() {
     [archivedShown, bots, sessionIndexItems, botPreviews],
   );
   const [newBotOpen, setNewBotOpen] = useState(false);
+  // The group a group header's plus opens New bot on.
+  const [newBotGroup, setNewBotGroup] = useState<string | null>(null);
   const [botToDelete, setBotToDelete] = useState<Bot | null>(null);
   const [botToEdit, setBotToEdit] = useState<Bot | null>(null);
+  // Folded on this device alone (#183): bot groups by `groupKey`, and the task
+  // list under its header.
+  const [collapsedBotGroups, setCollapsedBotGroups] = useLocalStorage<string[]>("wain.collapsedBotGroups", []);
+  const [tasksCollapsed, setTasksCollapsed] = useLocalStorage("wain.tasksCollapsed", false);
   // A bot clicked while the settled list was up, opened once the active side lands.
   const [botWaiting, setBotWaiting] = useState<Bot | null>(null);
   const openBot = (bot: Bot) => {
@@ -2625,11 +2631,14 @@ function App() {
     [searchedSessions, projects, archivedShown, statusBySession, sidebarAsking, prMarks.prFor, spaceGroups],
   );
   // What ⌘⇧↑/↓ and the jump digits walk: the bots' chats first, as the sidebar
-  // draws them above every project, then the sidebar's own order.
-  const ordered = useMemo(
-    () => [...botList.flatMap((b) => (b.session ? [b.session] : [])), ...sidebarOrder],
-    [botList, sidebarOrder],
-  );
+  // draws them above every project and in its groups, then the sidebar's own
+  // order. What a fold hides is skipped, as `Sidebar` decides it.
+  const ordered = useMemo(() => {
+    const grouped = botList.some((b) => b.bot.group?.trim());
+    const tasks = grouped && tasksCollapsed && !searchOpen ? [] : sidebarOrder;
+    const chats = drawnBots(botList, (b) => b.bot, collapsedBotGroups).flatMap((b) => (b.session ? [b.session] : []));
+    return [...chats, ...tasks];
+  }, [botList, sidebarOrder, collapsedBotGroups, tasksCollapsed, searchOpen]);
 
   // Wraps downward only. Falling off the bottom returns to the newest session,
   // which is where a walk through the whole list wants to end up; the top holds
@@ -4208,6 +4217,7 @@ function App() {
         goToSession(handleNewSession);
         setBotServer(LOCAL);
         setBotToEdit(null);
+        setNewBotGroup(null);
         setNewBotOpen(true);
       };
     if (target.startsWith("https://")) return () => void openUrl(target).catch(console.error);
@@ -4276,12 +4286,17 @@ function App() {
           onOpenBot={openBot}
           // The new-task composer first: the dialog shares its picker, which on
           // an open chat would change that chat's model instead.
-          onNewBot={() => {
+          onNewBot={(group) => {
             goToSession(handleNewSession);
             setBotServer(LOCAL);
             setBotToEdit(null);
+            setNewBotGroup(group ?? null);
             setNewBotOpen(true);
           }}
+          collapsedBotGroups={collapsedBotGroups}
+          onCollapsedBotGroupsChange={setCollapsedBotGroups}
+          tasksCollapsed={tasksCollapsed}
+          onTasksCollapsedChange={setTasksCollapsed}
           // Left where it is: Edit changes only the name and face, never the
           // picker the composer shares with New bot.
           onEditBot={(bot) => {
@@ -5326,6 +5341,7 @@ function App() {
       open={newBotOpen}
       // Kept through the close, so the title does not flip to New bot as it fades.
       editing={botToEdit}
+      group={newBotGroup}
       // Its chat's stance, not the composer's, which may be on another session.
       chat={botToEdit ? botSession(sessionIndexItems, botToEdit) : undefined}
       onOpenChange={(open) => {
