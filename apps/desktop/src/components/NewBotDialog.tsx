@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
+import { GroupPicker } from "@/components/BotGroups";
 import ServerFilledIcon from "@/components/icons/ServerFilledIcon";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -14,7 +15,8 @@ import {
 import { Input } from "@/components/ui/input";
 import PermissionSelector, { offersPermissionModes } from "@/components/composer/PermissionSelector";
 import { DEFAULT_AVATAR, HUES, SHAPES, swatch } from "@/lib/botAvatar";
-import { refreshBots, serverOfBot } from "@/lib/bots";
+import { trackFeature } from "@/lib/analytics";
+import { botSections, groupsOn, refreshBots, serverOfBot, useBots } from "@/lib/bots";
 import { stanceFor } from "@/lib/permission";
 import { serverName, useServers } from "@/lib/servers";
 import { invoke, LOCAL, type ServerId } from "@/lib/transport";
@@ -49,6 +51,7 @@ export default function NewBotDialog({
   open,
   onOpenChange,
   editing,
+  group: openOn = null,
   chat,
   server,
   onServerChange,
@@ -59,6 +62,8 @@ export default function NewBotDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing?: Bot | null;
+  /// The group a new bot opens on: the one whose header's plus opened it.
+  group?: string | null;
   /// The edited bot's chat, whose stance the dialog shows and saves. A bot
   /// with no chat yet has nowhere to keep one, so it draws no stance picker.
   chat?: SessionIndexItem;
@@ -73,6 +78,9 @@ export default function NewBotDialog({
   const [name, setName] = useState("");
   const [avatar, setAvatar] = useState<Avatar>(DEFAULT_AVATAR);
   const [permissionMode, setPermissionMode] = useState<ApprovalPolicy>("auto");
+  // Picked by the reader alone (#183): nothing files a bot from its name.
+  const [group, setGroup] = useState<string | null>(null);
+  const groups = botSections(useBots(), (b) => b).flatMap((s) => (s.name ? [s.name] : []));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // A bot already made whose first chat failed to start: a retry starts it
@@ -83,6 +91,9 @@ export default function NewBotDialog({
   const seeded = useRef<ApprovalPolicy | null>(null);
 
   const harness = editing ? chat?.harness : pick.harness;
+  // Where the bot lives, which is what says whether it can be grouped.
+  const home = editing ? serverOfBot(editing) : server;
+  useServers();
 
   // Filled in once per opening: refilled on every change, an index update
   // landing mid-edit would put the reader's pick back. One made before there
@@ -97,11 +108,12 @@ export default function NewBotDialog({
     const opening = (editing && chat?.permissionMode) || "auto";
     seeded.current = opening;
     setPermissionMode(opening);
+    setGroup(editing ? (editing.group ?? null) : openOn);
     if (editing) {
       setName(editing.name);
       setAvatar(editing.avatar ?? DEFAULT_AVATAR);
     }
-  }, [open, editing, chat]);
+  }, [open, editing, chat, openOn]);
 
   const shut = () => {
     onOpenChange(false);
@@ -122,16 +134,26 @@ export default function NewBotDialog({
     const at = serverOfBot(bot);
     const stance = harness && stanceFor(harness, permissionMode);
     const moved = harness && seeded.current !== null && stance !== stanceFor(harness, seeded.current);
-    await invoke<Bot>("edit_bot", { id: bot.id, name: name.trim(), avatar, ...(moved && { permissionMode: stance }) }, at);
+    // Sent only when changed, and empty to take it out, as `edit_bot` reads it.
+    const regrouped = (group ?? "") !== (bot.group ?? "");
+    await invoke<Bot>(
+      "edit_bot",
+      { id: bot.id, name: name.trim(), avatar, ...(moved && { permissionMode: stance }), ...(regrouped && { group: group ?? "" }) },
+      at,
+    );
     await refreshBots(at);
+    if (regrouped && group) trackFeature("bot_grouped");
   };
 
   const create = async () => {
     let bot = made;
     if (!bot) {
-      bot = await invoke<Bot>("create_bot", { name: name.trim(), avatar }, server);
+      // An older server would make it ungrouped and answer as if filed.
+      const filed = groupsOn(server) ? group : null;
+      bot = await invoke<Bot>("create_bot", { name: name.trim(), avatar, group: filed }, server);
       setMade(bot);
       await refreshBots(server);
+      if (filed) trackFeature("bot_grouped");
     }
     return invoke<SessionIndexItem>(
       "start_bot",
@@ -219,21 +241,27 @@ export default function NewBotDialog({
           ))}
         </div>
 
-        {(!editing || (harness && offersPermissionModes(harness))) && (
-          <div className="flex flex-wrap items-center justify-center gap-1">
-            {!editing && (
-              <>
-                {/* Locked from Create on: the bot lives on the server it was
-                    made on, and a retry starts that one. */}
-                <ServerPicker value={server} onChange={onServerChange} disabled={busy || !!made} />
-                {picker}
-              </>
-            )}
-            {harness && offersPermissionModes(harness) && (
-              <PermissionSelector harness={harness} value={permissionMode} onChange={setPermissionMode} />
-            )}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center justify-center gap-1">
+          {!editing && (
+            <>
+              {/* Locked from Create on: the bot lives on the server it was
+                  made on, and a retry starts that one. */}
+              <ServerPicker value={server} onChange={onServerChange} disabled={busy || !!made} />
+              {picker}
+            </>
+          )}
+          {harness && offersPermissionModes(harness) && (
+            <PermissionSelector harness={harness} value={permissionMode} onChange={setPermissionMode} />
+          )}
+          {/* Locked from Create on too: a retry starts the bot already made. */}
+          <GroupPicker
+            value={group}
+            groups={groups}
+            blocked={groupsOn(home) ? null : `Update ${serverName(home)} to group its bots`}
+            disabled={busy || (!editing && !!made)}
+            onChange={setGroup}
+          />
+        </div>
 
         {error && <p className="text-ui text-destructive">{error}</p>}
 

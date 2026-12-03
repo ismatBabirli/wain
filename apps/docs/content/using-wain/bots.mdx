@@ -49,6 +49,21 @@ To change its agent or model, use its composer, as in any session. Picking anoth
 
 A bot's chat always runs in Auto permission mode, so its composer has no permission picker. The one exception is an agent with no Auto mode.
 
+### Group your bots
+
+With many bots, file them in groups, such as one per product. Bots in no group stay at the top. Each group follows under its name.
+
+- **Move a bot:** right-click it, pick **Move to group**, then a group, **New group…** or **Remove from group**.
+- **Make a bot in a group:** hover the group's name and click **+**. Or pick the group in **New bot**: its last picker reads **No group** until you choose one. **Edit…** has the same picker.
+- **Collapse a group:** click its name. A collapsed group shows a yellow mark while one of its bots waits on you and a green one while one has replies you have not read. Hover the name to see what each means. A working dot shows while one of them works. Collapsed groups are kept on this Mac only.
+- **Rename or ungroup:** right-click the group's name. **Ungroup** moves its bots back to the top and keeps every one.
+
+Inside a group a row leaves the group's name off, so "Wain: Senior Engineer" shows as "Senior Engineer" under **Wain**. Hover the row for the whole name. Drag a bot to move it up or down inside its group.
+
+Once you have a group, your tasks collapse the same way: hover **All Projects** and click the arrow beside it. `⌥` digits and `⌘⇧↑` / `⌘⇧↓` skip whatever is collapsed. The [icon rail](/using-wain/sessions#the-icon-rail) always shows your tasks.
+
+A bot on a server running a release from before groups cannot be grouped until that server is updated. From a terminal, see [Groups](/cli/bots#groups).
+
 ## Its folder
 
 A bot runs in a folder of its own, not in a repository, under `~/.wain/bots/`. It holds:

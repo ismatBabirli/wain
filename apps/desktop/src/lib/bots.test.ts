@@ -1,6 +1,23 @@
 import { describe, expect, it } from "vitest";
 
-import { botAt, botBrowser, botChat, botNamed, botSession, greetingOf, inBotTree, inOrder, placesAfterMove, previewLine } from "@/lib/bots";
+import {
+  botAt,
+  botBrowser,
+  botChat,
+  botNamed,
+  botSections,
+  botSession,
+  drawnBots,
+  greetingOf,
+  groupKey,
+  groupNameProblem,
+  inBotTree,
+  inOrder,
+  placesAfterMove,
+  previewLine,
+  shortName,
+  shortNames,
+} from "@/lib/bots";
 import type { Bot, SessionIndexItem } from "@/types/events";
 
 const bot: Bot = { id: "b", name: "Ops", path: "/h/bots/b", created: "" };
@@ -135,5 +152,81 @@ describe("inOrder", () => {
     const list = [bot("a"), bot("b"), bot("c")];
     expect([...placesAfterMove(list, list[2], 0)]).toEqual([["c", 0], ["a", 1], ["b", 2]]);
     expect([...placesAfterMove(list, list[0], 2)]).toEqual([["b", 0], ["c", 1], ["a", 2]]);
+  });
+});
+
+describe("bot groups", () => {
+  const bot = (id: string, group?: string): Bot => ({ id, name: id, path: `/b/${id}`, created: "", group });
+  const ids = (list: readonly Bot[]) => list.map((b) => b.id);
+
+  it("draws the ungrouped bots first, then each group where its first bot sits", () => {
+    const list = [bot("w1", "Wain"), bot("u1"), bot("c1", "Chatale AI"), bot("w2", " wain "), bot("u2")];
+    const sections = botSections(list, (b) => b);
+    expect(sections.map((s) => [s.name, ids(s.items)])).toEqual([
+      [null, ["u1", "u2"]],
+      ["Wain", ["w1", "w2"]],
+      ["Chatale AI", ["c1"]],
+    ]);
+    expect(sections.map((s) => s.key)).toEqual([null, "wain", "chatale ai"]);
+  });
+
+  it("leaves out an empty ungrouped run, and reads a blank group as none", () => {
+    expect(botSections([bot("a", "Ops")], (b) => b).map((s) => s.key)).toEqual(["ops"]);
+    expect(groupKey("  ")).toBeNull();
+    expect(groupKey(undefined)).toBeNull();
+  });
+
+  it("walks the drawn order and skips a collapsed group's bots", () => {
+    const list = [bot("w1", "Wain"), bot("u1"), bot("c1", "Chatale AI"), bot("w2", "Wain"), bot("c2", "Chatale AI")];
+    expect(ids(drawnBots(list, (b) => b, []))).toEqual(["u1", "w1", "w2", "c1", "c2"]);
+    expect(ids(drawnBots(list, (b) => b, ["wain"]))).toEqual(["u1", "c1", "c2"]);
+  });
+
+  it("moves a bot within its group and keeps every group where it was", () => {
+    // Drawn: u, then Wain (a1, a2), then Jango (b1, b2).
+    const list = [bot("a1", "Wain"), bot("b1", "Jango"), bot("a2", "Wain"), bot("b2", "Jango"), bot("u")];
+    const places = placesAfterMove(list, list[0], 1);
+    const after = inOrder(list.map((b) => ({ ...b, order: places.get(b.id) })));
+    expect(botSections(after, (b) => b).map((s) => [s.key, ids(s.items)])).toEqual([
+      [null, ["u"]],
+      ["wain", ["a2", "a1"]],
+      ["jango", ["b1", "b2"]],
+    ]);
+  });
+});
+
+describe("groupNameProblem", () => {
+  const groups = ["Wain", "Chatale AI"];
+
+  it("refuses a blank name and another group's in any case", () => {
+    expect(groupNameProblem("  ", groups)).toBe("A group needs a name.");
+    expect(groupNameProblem("chatale ai ", groups)).toBe("Chatale AI is already a group.");
+    expect(groupNameProblem("Jango AI", groups)).toBeNull();
+  });
+
+  it("lets a rename keep its own name in another case", () => {
+    expect(groupNameProblem("WAIN", groups, "wain")).toBeNull();
+    expect(groupNameProblem("Wain", groups, "chatale ai")).toBe("Wain is already a group.");
+  });
+});
+
+describe("shortName", () => {
+  it("takes the group's name and a separator off the front", () => {
+    expect(shortName("Wain: Senior Engineer", "Wain")).toBe("Senior Engineer");
+    expect(shortName("Wain Manager", "Wain")).toBe("Manager");
+    expect(shortName("chatale ai - Engineer", "Chatale AI")).toBe("Engineer");
+    expect(shortName("Jango·QA", "Jango")).toBe("QA");
+  });
+
+  it("keeps the whole name where the group is not a word at its start, or nothing is left", () => {
+    expect(shortName("Wainwright", "Wain")).toBe("Wainwright");
+    expect(shortName("Research", "Wain")).toBe("Research");
+    expect(shortName("Wain", "Wain")).toBe("Wain");
+    expect(shortName("Wain: ", "Wain")).toBe("Wain: ");
+  });
+
+  it("keeps the whole names of two that would read alike", () => {
+    expect(shortNames(["Wain: QA", "QA", "Wain Manager"], "Wain")).toEqual(["Wain: QA", "QA", "Manager"]);
+    expect(shortNames(["Wain: Designer", "Wain: Engineer"], "Wain")).toEqual(["Designer", "Engineer"]);
   });
 });
