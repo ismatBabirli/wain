@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.botChat
 import com.wainhq.wain.wire.Bot
@@ -73,6 +76,8 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
     var failed by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
     val connected = store.serverState[server] == ConnState.Connected
+    // Opened from anywhere outside the list, so back finds its group open.
+    LaunchedEffect(bot.id) { groupKey(bot.group)?.let { store.collapseGroup(it, false) } }
 
     // A chat that opened meanwhile (another client wrote first) takes this page's place.
     val chat = store.botChat(server, bot).lastOrNull()
@@ -114,7 +119,10 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
     Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
-            BotTitle(bot) { editing = true }
+            BotTitle(bot, Modifier.weight(1f, fill = false)) { editing = true }
+            Spacer(Modifier.weight(1f))
+            BotGroupButton(server, bot)
+            Spacer(Modifier.width(4.dp))
         }
         Column(
             Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState(), reverseScrolling = true).padding(16.dp),

@@ -4,6 +4,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.ProjectKey
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.botSections
+import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.model.prStatus
 import com.wainhq.wain.model.sessionBranch
 import com.wainhq.wain.net.ConnState
@@ -137,6 +139,41 @@ fun orderBots(bots: List<Pair<String, Bot>>): List<Pair<String, Bot>> = bots.sor
 
 /** The bots on the machines the Machines pick shows, in the reader's order: what the tabs list. */
 val Store.shownBots: List<Pair<String, Bot>> get() = orderBots(shown.flatMap { s -> bots[s.id].orEmpty().map { s.id to it } })
+
+/** Every live machine's groups, in the list's order: what Move to group offers and a new name is checked against. */
+val Store.botGroupNames: List<String> get() = botSections(allBots) { it.second.group }.mapNotNull { it.name }
+
+/** Why `server` cannot file its bots in a group, the desktop's words; null where it can. Its welcome says `botGroups` (#183). */
+fun Store.groupsBlocked(server: String): String? =
+    if (connection(server)?.welcome?.botGroups != null) null else "Update ${name(server)} to group its bots"
+
+/** Move to group for one bot, or Remove from group where `group` is null. Into a collapsed group, which opens so the bot is seen arriving. */
+fun Store.moveBot(server: String, bot: Bot, group: String?) {
+    val key = groupKey(group)
+    if (key == groupKey(bot.group)) return
+    key?.let { collapseGroup(it, false) }
+    scope.launch { setBotGroup(listOf(server to bot), group) }
+}
+
+/**
+ * Files `list` under `group`, or takes them out of theirs where it is null: Move to group,
+ * Ungroup, and a rename, which names every bot in the group. Drawn at once; each server is sent
+ * its own bots, and one that refuses is read again, which puts its bots back. `bots_changed`
+ * carries it to every other device.
+ */
+suspend fun Store.setBotGroup(list: List<Pair<String, Bot>>, group: String?) {
+    val name = group?.trim()?.ifEmpty { null }
+    val by = list.groupBy({ it.first }, { it.second.id })
+    for ((server, ids) in by) bots = bots + (server to bots[server].orEmpty().map { if (it.id in ids) it.copy(group = name) else it })
+    for ((server, ids) in by) {
+        try {
+            call(server, "set_bot_group", jsonOf("ids" to ids, "group" to name))
+        } catch (e: Exception) {
+            lastError = e.message
+            loadBots(server)
+        }
+    }
+}
 
 /** A bot's chat: every unsettled session in its folder, oldest first. The newest is the one a reply goes to. */
 fun Store.botChat(server: String, bot: Bot): List<SessionKey> =
