@@ -23,11 +23,19 @@
 //! `FONTCONFIG_FILE` go on that `Command`, never on the server's environment,
 //! or every agent's shell and `git` would load the pack's libraries too.
 //!
+//! **The display is the reader's alone** (#209): Xvfb, xkbcomp and keymaps, on
+//! Linux, for the full Chrome the reader signs in with. Its libraries are in
+//! the same library zip, and gaps are filled for that Chrome and the display
+//! apart from the agent's, into a folder of their own, so the agent's
+//! Chromium never loads printing or Xvfb's libraries it has no use for.
+//!
 //! ```text
-//! <home>/chromium/libs/<pack>/   lib/, licenses/, manifest.json
-//! <home>/chromium/libs/active/   links to what this machine lacks
-//! <home>/chromium/fonts/<pack>/  fonts/, fonts.conf.in, licenses/, manifest.json,
-//!                                and the fonts.conf, gaps.conf and cache/ written from it
+//! <home>/chromium/libs/<pack>/           lib/, licenses/, manifest.json
+//! <home>/chromium/libs/active/           links to what the agent's Chromium lacks here
+//! <home>/chromium/libs/active-desktop/   and the reader's Chrome and display
+//! <home>/chromium/fonts/<pack>/          fonts/, fonts.conf.in, licenses/, manifest.json,
+//!                                        and the fonts.conf, gaps.conf and cache/ written from it
+//! <home>/chromium/display/<pack>/        bin/Xvfb, bin/xkbcomp, xkb/, licenses/, manifest.json
 //! ```
 
 use std::collections::{BTreeSet, HashMap};
@@ -45,6 +53,9 @@ use super::download::Item;
 struct Pins {
     version: String,
     libs: HashMap<String, Pin>,
+    /// Xvfb, xkbcomp and their keymaps, per arch: the display the reader's
+    /// own browser draws on (#209).
+    display: HashMap<String, Pin>,
     fonts: Pin,
 }
 
@@ -86,6 +97,40 @@ fn fonts_dir(dir: &Path) -> PathBuf {
 
 fn active_dir(dir: &Path) -> PathBuf {
     dir.join("libs").join("active")
+}
+
+fn desktop_active_dir(dir: &Path) -> PathBuf {
+    dir.join("libs").join("active-desktop")
+}
+
+fn display_dir(dir: &Path) -> PathBuf {
+    dir.join("display").join(&PINS.version)
+}
+
+/// The display's programs and keymaps, unpacked.
+#[derive(Clone, Debug)]
+pub struct Display {
+    pub xvfb: PathBuf,
+    /// Run by Xvfb from its working directory, through a wrapper there (`human.rs`).
+    pub xkbcomp: PathBuf,
+    pub xkb: PathBuf,
+}
+
+impl Display {
+    fn of(dir: &Path) -> Display {
+        let at = display_dir(dir);
+        Display { xvfb: at.join("bin/Xvfb"), xkbcomp: at.join("bin/xkbcomp"), xkb: at.join("xkb") }
+    }
+}
+
+/// The display zip, where it is not on disk yet.
+pub(super) fn display(dir: &Path) -> Option<Item> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let into = display_dir(dir);
+    let pin = PINS.display.get(std::env::consts::ARCH)?;
+    (!into.join("manifest.json").is_file()).then(|| pin.item(into, "manifest.json"))
 }
 
 /// The library zip, where this machine might want it and it is not on disk
@@ -193,10 +238,34 @@ pub(super) async fn wanted(dir: &Path, exe: &Path) -> bool {
 /// Whether the machine lacks any library Chromium links, asked with nothing
 /// added to the library path.
 pub(super) async fn gaps(exe: &Path) -> bool {
-    match missing(&chromium_files(exe), None).await {
+    lacks(&chromium_files(exe)).await
+}
+
+/// [`wanted`] for the reader's Chrome and its display.
+pub(super) async fn desktop_wanted(dir: &Path, chrome: &Path) -> bool {
+    display(dir).is_some()
+        || fonts(dir).await.is_some()
+        || (libs(dir).is_some() && desktop_gaps(dir, chrome).await)
+}
+
+/// [`gaps`] for the reader's Chrome and its display.
+pub(super) async fn desktop_gaps(dir: &Path, chrome: &Path) -> bool {
+    lacks(&desktop_files(dir, chrome)).await
+}
+
+async fn lacks(files: &[PathBuf]) -> bool {
+    match missing(files, None).await {
         Some(missing) => !missing.is_empty(),
         None => false,
     }
+}
+
+/// The reader's Chrome, its own libraries and the display's two programs.
+fn desktop_files(dir: &Path, chrome: &Path) -> Vec<PathBuf> {
+    let display = Display::of(dir);
+    let mut files = chromium_files(chrome);
+    files.extend([display.xvfb, display.xkbcomp].into_iter().filter(|p| p.is_file()));
+    files
 }
 
 /// Chromium and its own libraries, which it opens at run time (SwiftShader,
@@ -266,16 +335,30 @@ pub(super) async fn prepare(dir: &Path, exe: &Path) -> Result<Vec<(&'static str,
     // Absolute, since `WAIN_HOME` may not be and Chromium resolves both
     // variables from its own working directory.
     let dir = std::path::absolute(dir).map_err(|e| format!("Chromium could not get ready: {e}"))?;
+    prepare_set(&dir, &chromium_files(exe), &active_dir(&dir)).await
+}
+
+/// [`prepare`] for the reader's Chrome and its display, which also reads its
+/// keymaps from the pack: a box with no xkb-data has none of its own.
+pub(super) async fn prepare_desktop(dir: &Path, chrome: &Path) -> Result<(Vec<(&'static str, OsString)>, Display), String> {
+    let dir = std::path::absolute(dir).map_err(|e| format!("Chromium could not get ready: {e}"))?;
+    let display = Display::of(&dir);
+    let mut env = prepare_set(&dir, &desktop_files(&dir, chrome), &desktop_active_dir(&dir)).await?;
+    env.push(("XKB_CONFIG_ROOT", display.xkb.clone().into_os_string()));
+    Ok((env, display))
+}
+
+/// The gaps `files` leave filled into `active`, and the fonts.
+async fn prepare_set(dir: &Path, files: &[PathBuf], active: &Path) -> Result<Vec<(&'static str, OsString)>, String> {
     let mut env = Vec::new();
-    let active = active_dir(&dir);
-    let filled = gap_fill(&libs_dir(&dir), &active, &chromium_files(exe), missing)
+    let filled = gap_fill(&libs_dir(dir), active, files, missing)
         .await
         .map_err(|e| format!("Chromium could not get ready: {e:#}"))?;
     match filled {
         Fill::Nothing => {}
         Fill::Linked(linked) => {
             eprintln!("[headless] linked {} libraries from the browser pack: {}", linked.len(), linked.join(" "));
-            env.push(("LD_LIBRARY_PATH", library_path(&active)));
+            env.push(("LD_LIBRARY_PATH", library_path(active)));
         }
         Fill::Lacks(lacking) => {
             let lacking = lacking.into_iter().collect::<Vec<_>>().join(", ");
@@ -300,7 +383,7 @@ pub(super) async fn prepare(dir: &Path, exe: &Path) -> Result<Vec<(&'static str,
         }
     };
     let conf =
-        write_fonts_conf(&fonts_dir(&dir), gaps).await.map_err(|e| format!("Chromium could not get ready: {e:#}"))?;
+        write_fonts_conf(&fonts_dir(dir), gaps).await.map_err(|e| format!("Chromium could not get ready: {e:#}"))?;
     env.push(("FONTCONFIG_FILE", conf.into_os_string()));
     Ok(env)
 }
@@ -452,8 +535,9 @@ pub(super) async fn sweep(dir: &Path) {
     if !cfg!(target_os = "linux") {
         return;
     }
-    super::download::sweep(&dir.join("libs"), &[&PINS.version, "active"]).await;
+    super::download::sweep(&dir.join("libs"), &[&PINS.version, "active", "active-desktop"]).await;
     super::download::sweep(&dir.join("fonts"), &[&PINS.version]).await;
+    super::download::sweep(&dir.join("display"), &[&PINS.version]).await;
 }
 
 #[cfg(test)]
@@ -466,12 +550,16 @@ mod tests {
             let pin = &PINS.libs[arch];
             assert!(pin.url.ends_with(&format!("/browser-pack/{0}/wain-browser-libs-{0}-{arch}.zip", PINS.version)));
             assert!(pin.size > 0);
+            let pin = &PINS.display[arch];
+            assert!(pin.url.ends_with(&format!("/browser-pack/{0}/wain-browser-display-{0}-{arch}.zip", PINS.version)));
+            assert!(pin.size > 0);
         }
         assert!(PINS.fonts.url.ends_with(&format!("/wain-browser-fonts-{}.zip", PINS.version)));
-        for pin in PINS.libs.values().chain([&PINS.fonts]) {
+        for pin in PINS.libs.values().chain(PINS.display.values()).chain([&PINS.fonts]) {
             assert!(pin.url.starts_with("https://downloads.wainhq.com/"));
             assert_eq!(pin.sha256.len(), 64);
             assert!(pin.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(pin.size > 1 && pin.sha256.bytes().any(|b| b != b'0'), "{} is a placeholder pin", pin.url);
         }
     }
 

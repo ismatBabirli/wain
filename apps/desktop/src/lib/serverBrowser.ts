@@ -29,7 +29,19 @@ export type ServerTab = {
   opener: number | null;
   /// A page's dialog, held for the reader driving it.
   dialog?: ServerDialog | null;
+  /// The drive here is on, or ended on, Google's refusal page (#209), until
+  /// the next take.
+  googleRefused?: boolean;
 };
+
+/// The line the pane shows where Google refused the server's browser (#209):
+/// a task on a Mac signs in, the reader's own when this app runs on one.
+/// `mac` is a Mac among the machines, as they are listed; its name never
+/// breaks at a hyphen.
+export function googleRefusedLine(server: string, mac: string | null, onMac: boolean): string {
+  const where = onMac ? "This Mac" : mac ? mac.replaceAll("-", "\u2011") : "a Mac";
+  return `Google won't sign you in on ${server}. Use a task on ${where} instead.`;
+}
 
 export type Driver = { id: number; device: string; connected: boolean };
 

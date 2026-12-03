@@ -11,6 +11,8 @@
 #                                               per file, its package's copyright beside
 #   jammy.sh fonts <stage> <list>               the font files and their licences;
 #                                               `package version` lines into <list>
+#   jammy.sh display <stage> <list>             Xvfb, its keymap compiler and keymaps;
+#                                               `package version` lines into <list>
 #   jammy.sh zip <stage> <out.zip> <epoch>      a zip that is the same on every run
 #   jammy.sh sources <dest> [--list] <source=version>...
 #                                               Ubuntu's source packages, or their URLs
@@ -55,6 +57,10 @@ case $cmd in
       done
     done
     apt update
+    # The image's own packages up to the snapshot's, so every library the pack
+    # takes is the snapshot's and its source is there: the image's libkrb5-3
+    # was a version the snapshot's sources no longer carry.
+    apt upgrade -y >/dev/null
     ;;
 
   install)
@@ -111,6 +117,42 @@ case $cmd in
     cp "$fonts/opentype/noto/NotoSansCJK-Regular.ttc" "$fonts/truetype/noto/NotoColorEmoji.ttf" "$stage/fonts/"
     ;;
 
+  display)
+    stage=$1 list=$2
+    debs=$(mktemp -d) root=$(mktemp -d)
+    (cd "$debs" && apt download xvfb x11-xkb-utils xkb-data)
+    mkdir -p "$stage/bin" "$stage/licenses"
+    : >"$list"
+    for deb in "$debs"/*.deb; do
+      dpkg-deb -x "$deb" "$root"
+      pkg=$(dpkg-deb -f "$deb" Package)
+      cp -L "$root/usr/share/doc/$pkg/copyright" "$stage/licenses/$pkg.copyright"
+      echo "$pkg $(dpkg-deb -f "$deb" Version)" >>"$list"
+    done
+    cp "$root/usr/bin/Xvfb" "$root/usr/bin/xkbcomp" "$stage/bin/"
+    # `compiled` is a link to /var/lib/xkb, which the patch below replaces.
+    cp -r "$root/usr/share/X11/xkb" "$stage/xkb"
+    rm -f "$stage/xkb/compiled"
+    # Xvfb runs its keymap compiler from a folder fixed at build time,
+    # /usr/bin, which a server without root cannot fill, and writes the
+    # compiled keymap to /var/lib/xkb/. Each is one string in the binary; both
+    # become the working directory, which wain-serve makes private to each
+    # display and puts an xkbcomp wrapper in (human.rs). The same length,
+    # NUL-padded, so nothing else in the file moves.
+    xvfb=$stage/bin/Xvfb
+    for s in /usr/bin /var/lib/xkb/; do
+      n=$(grep -c -a -o -P "\x00\Q$s\E\x00" "$xvfb" || true)
+      if [ "$n" != 1 ]; then
+        echo "::error::Xvfb holds $s $n times, not once: the patch would miss or hit something else" >&2
+        exit 1
+      fi
+    done
+    perl -0777 -pi -e '
+      s|\x00/usr/bin\x00|"\x00.".("\x00" x 7)."\x00"|e or die "no xkbcomp folder\n";
+      s|\x00/var/lib/xkb/\x00|"\x00./".("\x00" x 11)."\x00"|e or die "no keymap folder\n";
+    ' "$xvfb"
+    ;;
+
   zip)
     stage=$1 out=$2 epoch=$3
     rm -f "$out"
@@ -119,6 +161,10 @@ case $cmd in
     # fields (-X): the archive's bytes depend on its contents alone.
     find . -mindepth 1 -type d -exec chmod 0755 {} +
     find . -type f -exec chmod 0644 {} +
+    # The display's programs run, so they unpack executable.
+    if [ -d bin ]; then
+      chmod 0755 bin/*
+    fi
     find . -mindepth 1 -exec touch -h -d "@$epoch" {} +
     find . -mindepth 1 -printf '%P\n' | sort | TZ=UTC zip -q -X -9 "$out" -@
     ;;

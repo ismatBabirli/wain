@@ -8,11 +8,13 @@ import { Button } from "@/components/ui/button";
 import { readLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import { closeBlankTab, selectServerTab, useBlankTabs } from "@/lib/browser";
 import { bareUrl } from "@/lib/history";
+import { IS_MAC } from "@/lib/platform";
 import { offlineSubject, serverName, useServers } from "@/lib/servers";
 import {
   answerDialog,
   buttonName,
   done,
+  googleRefusedLine,
   keyInput,
   modifiers,
   navServer,
@@ -101,6 +103,15 @@ export default function ServerPage({
   const [kept, setKept] = useState(false);
   const [hint, setHint] = useState(() => readLocalStorage<boolean>(HINT_KEY, true));
   const [error, setError] = useState<string | null>(null);
+  // Google refused the server's browser (#209). Hidden for now by ×, and
+  // shown again the next time it refuses: the server forgets it at a take.
+  const refused = !!tab.googleRefused;
+  const [refusalHidden, setRefusalHidden] = useState(false);
+  useEffect(() => {
+    if (!refused) setRefusalHidden(false);
+  }, [refused]);
+  const mac = useServers().find((s) => s.app && s.id !== serverId);
+  const refusal = refused && !refusalHidden ? googleRefusedLine(name, mac ? serverName(mac.id) : null, IS_MAC) : null;
 
   // The stage's room in CSS pixels, read before paint so the first frame
   // lands at its size.
@@ -204,7 +215,8 @@ export default function ServerPage({
       ) : (
         <div className={BAR}>
           <Server className="size-3.5 shrink-0 text-muted-foreground" />
-          {kept ? (
+          {/* Google's own page set cookies as it refused: nothing worth "Kept on". */}
+          {kept && !refused ? (
             <span className="min-w-0 flex-1 truncate">Kept on {name}</span>
           ) : (
             <>
@@ -226,7 +238,20 @@ export default function ServerPage({
           </Button>
         </div>
       )}
-      {driving && hint && (
+      {refusal ? (
+        <div className={cn(BAR, "pr-1")}>
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">{refusal}</span>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className={TOOL_BTN}
+            aria-label="Dismiss"
+            onClick={() => setRefusalHidden(true)}
+          >
+            <X className="size-3.5 text-muted-foreground" />
+          </Button>
+        </div>
+      ) : driving && hint && (
         <div className={cn(BAR, "pr-1")}>
           <span className="min-w-0 flex-1 truncate text-muted-foreground">
             Passkeys don't work here. Use a password and a code.

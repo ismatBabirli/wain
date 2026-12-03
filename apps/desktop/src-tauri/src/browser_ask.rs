@@ -234,6 +234,16 @@ fn done_prompt(site: &str, in_app: bool) -> String {
     )
 }
 
+/// After a Done on Google's refusal page: the Mac's own browser signs in to
+/// Google where a server's is refused.
+fn refused_prompt(site: &str) -> String {
+    format!(
+        "The user tried to log in to {site} in this session's browser, but Google refused the sign-in on this server's browser, \
+         so nothing was signed in. Ask the user to sign in from a task on their Mac, or carry on without Google. \
+         Never ask for their password in chat."
+    )
+}
+
 fn declined_prompt(site: &str) -> String {
     format!(
         "The user declined to log in to {site}. Never ask for their password in chat. \
@@ -245,7 +255,9 @@ fn declined_prompt(site: &str) -> String {
 /// card of every session browsing in it, as done: the agent is told, and the
 /// card closes. Done with no card open, an unasked take-over, says nothing.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub async fn handed_back(session_id: &str, app: &Sink) {
+/// `refused`: the drive ended on Google's refusal page (#209), so the agent
+/// is told nothing was signed in.
+pub async fn handed_back(session_id: &str, refused: bool, app: &Sink) {
     // After an agent switch a bot chat asks from its newest session, while
     // its pages, and so the Done, are on its oldest (`bots::browser_owner`).
     let asking: Vec<String> = OPEN.lock().unwrap().iter().filter(|e| own_card(e, &e.session_id)).map(|e| e.session_id.clone()).collect();
@@ -253,7 +265,7 @@ pub async fn handed_back(session_id: &str, app: &Sink) {
         if asker != session_id && crate::bots::browser_owner(&asker).await != session_id {
             continue;
         }
-        if let Err(e) = close_own(&asker, None, LoginOutcome::Done, app).await {
+        if let Err(e) = close_own(&asker, None, LoginOutcome::Done, refused, app).await {
             eprintln!("[browser ask] Done on {session_id}: {e:#}");
         }
     }
@@ -264,13 +276,19 @@ pub async fn handed_back(session_id: &str, app: &Sink) {
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn finish_browser_login(session_id: String, sink: Sink) -> Result<(), Fail> {
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    handed_back(&session_id, &sink).await;
+    handed_back(&session_id, false, &sink).await;
     Ok(())
 }
 
 /// Tells the agent and closes `session_id`'s own card, the one named by
 /// `request_id` where given. Answers whether there was one.
-async fn close_own(session_id: &str, request_id: Option<&str>, outcome: LoginOutcome, app: &Sink) -> Result<bool> {
+async fn close_own(
+    session_id: &str,
+    request_id: Option<&str>,
+    outcome: LoginOutcome,
+    refused: bool,
+    app: &Sink,
+) -> Result<bool> {
     let _held = LOCK.lock().await;
     let mut open = read_pending().await?;
     let Some(at) = open
@@ -282,7 +300,11 @@ async fn close_own(session_id: &str, request_id: Option<&str>, outcome: LoginOut
     let (id, site, in_app) =
         card_of(&open[at]).map(|c| (c.request_id.to_string(), c.site.to_string(), c.app)).unwrap_or_default();
     let item = store::get_session_index_item(session_id).await?.context("no such session")?;
-    let prompt = if outcome == LoginOutcome::Done { done_prompt(&site, in_app) } else { declined_prompt(&site) };
+    let prompt = match outcome {
+        LoginOutcome::Done if refused => refused_prompt(&site),
+        LoginOutcome::Done => done_prompt(&site, in_app),
+        _ => declined_prompt(&site),
+    };
     // Told before the card closes, so a send that fails leaves it open to retry.
     crate::orchestration::send_review(session_id.to_string(), prompt, app.clone()).await?;
     if asks_bot(&open[at]) {
@@ -323,7 +345,7 @@ pub async fn decline_browser_login(session_id: String, request_id: String, sink:
             return Ok(());
         }
     }
-    if !close_own(&session_id, Some(&request_id), LoginOutcome::Declined, &sink).await? {
+    if !close_own(&session_id, Some(&request_id), LoginOutcome::Declined, false, &sink).await? {
         return Err(anyhow::anyhow!("this card is already closed").into());
     }
     Ok(())
@@ -332,7 +354,7 @@ pub async fn decline_browser_login(session_id: String, request_id: String, sink:
 /// The bot's server declining its task's ask here. Answers false, changing
 /// nothing, for an ask no longer open: answered, taken back, or settled.
 pub async fn deliver_decline(session_id: String, request_id: String, sink: Sink) -> Result<bool, Fail> {
-    Ok(close_own(&session_id, Some(&request_id), LoginOutcome::Declined, &sink).await?)
+    Ok(close_own(&session_id, Some(&request_id), LoginOutcome::Declined, false, &sink).await?)
 }
 
 // --- A bot's task on another machine ---------------------------------------------
