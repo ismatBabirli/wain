@@ -128,6 +128,9 @@ struct Tab {
     /// A page's `alert`, `confirm` or `prompt`, held for the reader driving it:
     /// `{type, message, defaultPrompt}`. Never held while the agent drives.
     dialog: Option<Value>,
+    /// The reader's drive here is on, or ended on, Google's refusal page
+    /// (#209): the pane says so until the next take.
+    refused: bool,
 }
 
 /// One session's Chromium.
@@ -281,13 +284,44 @@ fn moved_to(tab: i32, url: &str) {
 
 /// The title the reader's own browser shows a tab under, from its window.
 fn retitle_tab(tab: i32, title: &str) {
+    // Only a title reads off the reader's own browser, which has no DevTools.
+    // Judged each time, never only on a change: the agent's browser may have
+    // read the same title before the take forgot the last refusal.
+    let refused = google_refused_title(title);
     let session = {
         let mut tabs = TABS.lock().unwrap();
-        let Some(t) = tabs.iter_mut().find(|t| t.id == tab && t.title != title) else { return };
+        let Some(t) = tabs.iter_mut().find(|t| t.id == tab && (t.title != title || t.refused != refused)) else { return };
         t.title = title.to_string();
+        t.refused = refused;
         t.session.clone()
     };
     tabs_changed(&session);
+}
+
+/// Google's refusal page by its title, "Couldn't sign you in", with either
+/// apostrophe. In English, the language this server's Chrome asks for; a page
+/// in another loses the line, never the sign-in.
+fn google_refused_title(title: &str) -> bool {
+    title.trim().replace('\u{2019}', "'").eq_ignore_ascii_case("couldn't sign you in")
+}
+
+/// Google's refusal page by its url, where the agent's Chromium drew it: a
+/// drive before the reader's own browser is on disk.
+fn google_refused_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|u| u.host_str() == Some("accounts.google.com") && u.path().contains("/signin/rejected"))
+}
+
+/// A take starts a drive afresh: a refusal from the last one is not this one's.
+fn forget_refusal(tab: i32) {
+    if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == tab) {
+        t.refused = false;
+    }
+}
+
+/// Whether the session's drive ended on Google's refusal page.
+pub(super) fn refused(session: &str) -> bool {
+    TABS.lock().unwrap().iter().any(|t| t.session == session && t.refused)
 }
 
 fn session_of(tab: i32) -> Option<String> {
@@ -484,6 +518,7 @@ pub(crate) fn tabs_payload(session: &str) -> Value {
                 "discarded": t.target.is_none() && !t.loading && !human::shows(t.id),
                 "opener": t.opener,
                 "dialog": t.dialog,
+                "googleRefused": t.refused,
             })
         })
         .collect();
@@ -598,6 +633,7 @@ async fn create_tab(session: &str, url: &str, id: Option<i32>) -> Result<i32, St
                 loading: true,
                 opener: None,
                 dialog: None,
+                refused: false,
             }),
         }
     }
@@ -942,7 +978,7 @@ fn dispatch(session: &str, message: &Value) {
             if let Some((_, tx)) = CALLS.lock().unwrap().remove(&id) {
                 let _ = tx.send(reply);
             } else if let Some(info) = reply.ok().and_then(|r| r.get("targetInfo").cloned()) {
-                retitle(&info);
+                retitle(&info, live::driven(session));
                 tabs_changed(session);
             }
         } else if let Some(tab) = message["sessionId"].as_str().and_then(tab_by_cdp) {
@@ -955,7 +991,7 @@ fn dispatch(session: &str, message: &Value) {
     match message["method"].as_str().unwrap_or_default() {
         "Target.attachedToTarget" => attached(session, params),
         "Target.targetInfoChanged" => {
-            retitle(&params["targetInfo"]);
+            retitle(&params["targetInfo"], live::driven(session));
             tabs_changed(session);
         }
         "Page.screencastFrame" => {
@@ -1061,11 +1097,14 @@ fn dispatch(session: &str, message: &Value) {
 }
 
 /// A target's url and title onto the tab showing it.
-fn retitle(info: &Value) {
+fn retitle(info: &Value, driven: bool) {
     let Some(target) = info["targetId"].as_str() else { return };
     if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.target.as_deref() == Some(target)) {
         t.url = info["url"].as_str().unwrap_or_default().to_string();
         t.title = info["title"].as_str().unwrap_or_default().to_string();
+        if driven {
+            t.refused = google_refused_url(&t.url);
+        }
     }
 }
 
@@ -1112,6 +1151,7 @@ fn attached(session: &str, params: &Value) {
                 loading: true,
                 opener,
                 dialog: None,
+                refused: false,
             });
             id
         });
@@ -1238,4 +1278,23 @@ pub fn close_session(session: &str) {
     live::forget_session(session, &ids);
     set_active(session, None);
     tabs_changed(session);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Google's refusal page, by the title the reader's own browser shows and
+    /// the url the agent's Chromium reads, as seen in #209's repro.
+    #[test]
+    fn google_s_refusal_page_is_known_by_title_and_url() {
+        assert!(google_refused_title("Couldn\u{2019}t sign you in"));
+        assert!(google_refused_title("Couldn't sign you in"));
+        assert!(!google_refused_title("Sign in - Google Accounts"));
+        assert!(google_refused_url(
+            "https://accounts.google.com/v3/signin/rejected?continue=https%3A%2F%2Faccounts.google.com%2F&dsh=S1&epd=Ae"
+        ));
+        assert!(!google_refused_url("https://accounts.google.com/v3/signin/identifier?continue=x"));
+        assert!(!google_refused_url("https://evil.example/accounts.google.com/v3/signin/rejected"));
+    }
 }

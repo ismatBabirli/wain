@@ -197,3 +197,17 @@ describe("setupView", () => {
     expect(invoke).toHaveBeenCalledWith("server_browser_setup_retry", {});
   });
 });
+
+describe("googleRefusedLine", () => {
+  it("points the reader at a Mac by the name they know it by", () => {
+    expect(sb.googleRefusedLine("worker-ai", null, true)).toBe(
+      "Google won't sign you in on worker-ai. Use a task on This Mac instead.",
+    );
+    expect(sb.googleRefusedLine("worker-ai", "Ismats-MacBook-Pro", false)).toBe(
+      "Google won't sign you in on worker-ai. Use a task on Ismats‑MacBook‑Pro instead.",
+    );
+    expect(sb.googleRefusedLine("worker-ai", null, false)).toBe(
+      "Google won't sign you in on worker-ai. Use a task on a Mac instead.",
+    );
+  });
+});

@@ -433,8 +433,12 @@ true, the "controlled through software automation" Google's help names. So:
   traffic. A page the agent had open reloads at the take.
 - **The live view is a remote desktop of that display.** Frames are read off
   it (XDamage, at most every 80ms) and sent as screencast frames are; the
-  reader's mouse and keys go in through XTest, a character no key types on a
-  spare key it is lent. The display takes a cookie (`-auth`) only the server
+  reader's mouse and keys go in through XTest, on a thread of the seat's own,
+  so the connection never waits. A key goes up by the physical key that went
+  down, and lets go of the modifiers its press held: X keeps them held where
+  CDP does not. A character no key types is pasted from a clipboard the server
+  owns on the display: Chrome reads the keymap once, so a remapped spare key
+  types nothing there. The display takes a cookie (`-auth`) only the server
   and that Chrome hold, since a password is typed into it. A resize moves
   Chrome's window, as a window manager would, within a display started with
   room to grow, so nothing reloads. The address bar's url reopens Chrome on
@@ -454,8 +458,16 @@ true, the "controlled through software automation" Google's help names. So:
   follows the window's name. Copying the page's selection out is not wired. A
   session cookie the agent's browser held only in memory is not in the
   profile, so the reader's browser does not send it (the agent keeps it). An
-  input method's preview is not drawn until it commits. If Google refuses
-  anyway, nothing says so yet: its notice waits on a design.
+  input method's preview is not drawn until it commits.
+- **If Google refuses anyway**, the tab carries `googleRefused` until the
+  next take: read off the window's title ("Couldn't sign you in", English, the
+  language this Chrome asks for) or, on a drive in the agent's Chromium, its
+  url (`accounts.google.com/…/signin/rejected`). The desktop pane draws the
+  line Paper's "Google won't sign in" boards give it, in the passkey hint's
+  slot, again under the watching strip after Done, × hiding it until the next
+  refusal; the strip then names the server alone, never "Kept on". Done's
+  reply carries it too, and an agent that asked for the login is told nothing
+  was signed in. The phones do not draw it yet.
 
 **The Mac's own server** answers these only while the app is closed: with it
 open, its sessions browse in the app's CEF under the same profile directories,

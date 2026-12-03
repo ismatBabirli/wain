@@ -1194,6 +1194,7 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
             // The flag goes up here, before anything awaits: from this moment
             // the agent's next verb waits.
             let (id, began) = take(connection, &session_id, device, metrics);
+            super::forget_refusal(tab);
             later(async move {
                 set_up(&session_id, tab, id, began).await?;
                 if !own_browser(&session_id, tab).await {
@@ -1285,8 +1286,9 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
                 let kept = hand_back(&session_id).await;
                 // After an ask, the agent hears in a hidden prompt; an unasked take-over says nothing.
                 let sink = crate::sink::Sink::new(|event, payload| crate::serve::HUB.publish(event, &payload));
-                crate::browser_ask::handed_back(&session_id, &sink).await;
-                Ok(json!({ "kept": kept }))
+                let refused = super::refused(&session_id);
+                crate::browser_ask::handed_back(&session_id, refused, &sink).await;
+                Ok(json!({ "kept": kept, "googleRefused": refused }))
             })
         }
         "server_browser_nav" => {
@@ -1549,6 +1551,7 @@ mod tests {
             loading: false,
             opener: None,
             dialog: None,
+            refused: false,
         });
         let frames = Arc::new(Frames::default());
         let Answer::Later(setup) = call(31, &frames, "server_browser_take", json!({ "sessionId": session, "tab": -4242 })) else {
@@ -1577,6 +1580,7 @@ mod tests {
             loading: false,
             opener: None,
             dialog: Some(json!({ "type": "confirm", "message": "Sure?" })),
+            refused: false,
         });
         let frames = Arc::new(Frames::default());
         let refused = |cmd: &str, args: Value| match call(41, &frames, cmd, args) {
@@ -1623,6 +1627,7 @@ mod tests {
             loading: false,
             opener: None,
             dialog: None,
+            refused: false,
         };
         super::super::TABS.lock().unwrap().extend([tab(-4444), tab(-4445)]);
         take(51, session, "Mac".into(), None);
