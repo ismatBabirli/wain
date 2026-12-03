@@ -1376,7 +1376,7 @@ pub async fn create_template_bot(template: String) -> Result<Bot, Fail> {
     let bot = add_bot(None, Some(avatar), None, Some((found, true))).await?;
     // A remote reader's app counts it instead, as it does `start_bot`.
     if !crate::analytics::client_counts() {
-        crate::analytics::bot_created(None, "app", Some(found.id));
+        crate::analytics::bot_created(None, "app", Some(found.id), false);
     }
     Ok(bot)
 }
@@ -2150,7 +2150,7 @@ pub async fn start_bot(
     // Here rather than at `create_bot`, which knows no agent yet: New bot
     // calls the two back to back. A remote reader's app counts it instead.
     if !crate::analytics::client_counts() {
-        crate::analytics::bot_created(Some(item.harness), "app", None);
+        crate::analytics::bot_created(Some(item.harness), "app", None, false);
     }
     Ok(item)
 }

@@ -1339,7 +1339,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             let name = Some(create.name).filter(|n| !n.trim().is_empty());
             // No opening: whoever made it is about to brief it.
             let bot = bots::add_bot(name, Some(avatar), create.group, template.map(|t| (t, false))).await?;
-            crate::analytics::bot_created(None, "cli", template.map(|t| t.id));
+            crate::analytics::bot_created(None, "cli", template.map(|t| t.id), false);
             app.emit(bots::BOTS_CHANGED, ()).ok();
             Ok(Response::Bot { bot: bots::summary(bot).await })
         }
