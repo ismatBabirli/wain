@@ -45,6 +45,8 @@ data class Welcome(
     val identity: String? = null,
     /** Wain.app's own server, not a `wain-serve`. Absent before #137, when `dictation` alone said so. */
     val app: Boolean? = null,
+    /** Its sessions' browsers can be watched and driven (#168); absent from a server to update. */
+    val liveBrowser: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)

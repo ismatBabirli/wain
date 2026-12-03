@@ -21,6 +21,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.ByteString.Companion.toByteString
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -109,6 +110,33 @@ class ConnectionTest {
         Thread.sleep(6_000)
         assertEquals(1, opened.get())
         assertEquals(before, states.toList())
+        withContext(main) { c.stop() }
+    }
+
+    @Test
+    fun aBrowserFrameArrivesWholeAndItsAckGoesBack() = runBlocking {
+        val acks = CopyOnWriteArrayList<String>()
+        val frame = byteArrayOf(0xFE.toByte(), 0, 0, 0, 2, '{'.code.toByte(), '}'.code.toByte(), 0xFF.toByte(), 0xD8.toByte())
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if ("token" in text) {
+                    webSocket.send("""{"version":"test"}""")
+                    // A deflated reply is binary too, but the phone never asks for one: only `0xFE` is a frame.
+                    webSocket.send(byteArrayOf(0x01, 0x02).toByteString())
+                    webSocket.send(frame.toByteString())
+                } else if ("ack" in text) acks += text
+            }
+        }))
+        server.start()
+        val frames = CopyOnWriteArrayList<ByteArray>()
+        val c = Connection("test", "http://127.0.0.1:${server.port}", "t", scope) { true }
+        c.onState = { states += it }
+        c.onFrame = { frames += it; c.ack(7) }
+        withContext(main) { c.resume() }
+        waitFor(5_000) { acks.isNotEmpty() }
+        assertEquals(1, frames.size)
+        assertTrue(frames[0].contentEquals(frame))
+        assertEquals(listOf("""{"ack":7}"""), acks.toList())
         withContext(main) { c.stop() }
     }
 

@@ -331,15 +331,20 @@ private struct ServerBrowserSection: View {
     private var rows: some View {
         VStack(spacing: 0) {
             ForEach(list?.tabs ?? []) { tab in
+                if tab.id != list?.tabs.first?.id { divider }
                 Button { showing = Shown(tab: tab.id) } label: { row(tab) }
                     .buttonStyle(RowButtonStyle())
-                Theme.hairline.frame(height: 0.5).padding(.leading, 48)
             }
             // This Mac's sessions browse in its app while it is open.
-            if welcome?.isApp != true { login }
+            if welcome?.isApp != true {
+                if list?.tabs.isEmpty == false { divider }
+                login
+            }
         }
         .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
     }
+
+    private var divider: some View { Theme.hairline.frame(height: 0.5).padding(.leading, 48) }
 
     private func row(_ tab: ServerBrowserList.Tab) -> some View {
         let agent = store.browsers.doing(key, tab: tab.id) != nil && list?.driver == nil

@@ -192,16 +192,6 @@ final class ServerBrowsers {
         return opened.tab
     }
 
-    func close(_ c: Connection, _ key: SessionKey, tab: Int) async {
-        let _: JSON? = try? await c.call("server_browser_close", ["sessionId": .string(key.id), "tab": JSON(tab)])
-    }
-
-    /// `back`, `forward`, `reload` or `stop`, the driver's own.
-    func nav(_ c: Connection, _ key: SessionKey, tab: Int, _ verb: String) async {
-        let _: JSON? = try? await c.call("server_browser_nav",
-            ["sessionId": .string(key.id), "tab": JSON(tab), "verb": .string(verb)])
-    }
-
     func answerDialog(_ c: Connection, _ key: SessionKey, tab: Int, accept: Bool, text: String?) async {
         let _: JSON? = try? await c.call("server_browser_dialog", [
             "sessionId": .string(key.id), "tab": JSON(tab), "accept": .bool(accept), "text": text.map(JSON.string) ?? .null,
