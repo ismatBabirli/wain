@@ -73,6 +73,8 @@ struct Seat {
     /// Killed with the entry: Xvfb holds nothing worth a clean close.
     xvfb: Mutex<Option<tokio::process::Child>>,
     keys: Mutex<Keys>,
+    /// The modifiers each key or button still down was pressed with.
+    held: Mutex<Held>,
     /// Wheel travel not yet a whole notch, per axis.
     wheel: Mutex<(f64, f64)>,
     closing: AtomicBool,
@@ -128,8 +130,16 @@ pub(super) async fn open(session: &str, tab: i32, url: &str, size: (u32, u32), r
             return Err(e);
         }
     };
-    SEATS.lock().unwrap().insert(session.to_string(), seat.clone());
-    OPENING.lock().unwrap().remove(session);
+    {
+        // Settled or deleted while it opened: nothing tracks the session now.
+        let mut seats = SEATS.lock().unwrap();
+        if OPENING.lock().unwrap().remove(session).is_none() {
+            drop(seats);
+            tear_down(&seat);
+            return Err("the session was closed".into());
+        }
+        seats.insert(session.to_string(), seat.clone());
+    }
     std::thread::spawn(move || capture(&seat));
     Ok(())
 }
@@ -170,6 +180,18 @@ async fn launch(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // Ended with this server, a crash or a kill included: `kill_on_drop` needs
+    // the handle dropped, and an Xvfb left over holds tens of MB for good.
+    // The signal follows the thread that started it, which is one of the
+    // runtime's workers, alive as long as the server.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl only, between fork and exec.
+    unsafe {
+        xvfb.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
     let mut xvfb = xvfb.spawn().map_err(|e| format!("could not start the reader's display: {e}"))?;
     let said = tail(xvfb.stderr.take());
     let number = read_display(&mut xvfb).await.map_err(|e| format!("{e}: {}", last_line(&said)))?;
@@ -195,6 +217,7 @@ async fn launch(
         chrome: Mutex::new(Some(chrome)),
         xvfb: Mutex::new(Some(xvfb)),
         keys: Mutex::new(keys),
+        held: Mutex::new(Held::default()),
         wheel: Mutex::new((0.0, 0.0)),
         closing: AtomicBool::new(false),
     })
@@ -624,13 +647,7 @@ impl Seat {
             Act::Button { down, ref button, x, y, modifiers } => {
                 let Some(button) = button_number(button) else { return Ok(()) };
                 self.fake(xproto::MOTION_NOTIFY_EVENT, 0, self.point(x, y))?;
-                if down {
-                    self.hold(modifiers, true)?;
-                    self.fake(xproto::BUTTON_PRESS_EVENT, button, (0, 0))
-                } else {
-                    self.fake(xproto::BUTTON_RELEASE_EVENT, button, (0, 0))?;
-                    self.hold(modifiers, false)
-                }
+                self.press(down, xproto::BUTTON_PRESS_EVENT, button, modifiers)
             }
             Act::Wheel { x, y, dx, dy } => {
                 self.fake(xproto::MOTION_NOTIFY_EVENT, 0, self.point(x, y))?;
@@ -659,15 +676,27 @@ impl Seat {
                 }
                 let Some(keysym) = named_keysym(key) else { return Ok(()) };
                 let Some((code, _)) = self.keycode(keysym)? else { return Ok(()) };
-                if down {
-                    self.hold(modifiers, true)?;
-                    self.fake(xproto::KEY_PRESS_EVENT, code, (0, 0))
-                } else {
-                    self.fake(xproto::KEY_RELEASE_EVENT, code, (0, 0))?;
-                    self.hold(modifiers, false)
-                }
+                self.press(down, xproto::KEY_PRESS_EVENT, code, modifiers)
             }
             Act::Text(ref text) => self.type_text(text),
+        }
+    }
+
+    /// A key or button down with `modifiers`, or up. X keeps what is held
+    /// between events, unlike CDP, and a reader lets go of ⌘ before the
+    /// letter as often as after, so an up's own bits cannot say what to let
+    /// go of: the press remembers what it held.
+    fn press(&self, down: bool, kind: u8, detail: u8, modifiers: u32) -> XResult<()> {
+        let id = (kind, detail);
+        if down {
+            let added = self.held.lock().unwrap().press(id, modifiers);
+            self.hold(added, true)?;
+            self.fake(kind, detail, (0, 0))
+        } else {
+            let release = if kind == xproto::KEY_PRESS_EVENT { xproto::KEY_RELEASE_EVENT } else { xproto::BUTTON_RELEASE_EVENT };
+            self.fake(release, detail, (0, 0))?;
+            let gone = self.held.lock().unwrap().release(id);
+            self.hold(gone, false)
         }
     }
 
@@ -734,6 +763,53 @@ fn page_title(window: &str) -> Option<String> {
         _ => window,
     };
     (!page.is_empty()).then(|| page.to_string())
+}
+
+/// Which modifiers each key or button still down holds, and how many hold
+/// each, so overlapping chords let go of a modifier with the last of them.
+#[derive(Default)]
+struct Held {
+    by_press: HashMap<(u8, u8), u32>,
+    count: [u32; 4],
+}
+
+impl Held {
+    fn bit(i: usize) -> u32 {
+        MODIFIERS[i].0
+    }
+
+    /// The modifiers to press now. A key repeating is down already and adds none.
+    fn press(&mut self, id: (u8, u8), bits: u32) -> u32 {
+        if self.by_press.contains_key(&id) {
+            return 0;
+        }
+        self.by_press.insert(id, bits);
+        let mut added = 0;
+        for i in 0..MODIFIERS.len() {
+            if bits & Self::bit(i) != 0 {
+                if self.count[i] == 0 {
+                    added |= Self::bit(i);
+                }
+                self.count[i] += 1;
+            }
+        }
+        added
+    }
+
+    /// The modifiers to let go of now: those no other press still holds.
+    fn release(&mut self, id: (u8, u8)) -> u32 {
+        let Some(bits) = self.by_press.remove(&id) else { return 0 };
+        let mut gone = 0;
+        for i in 0..MODIFIERS.len() {
+            if bits & Self::bit(i) != 0 {
+                self.count[i] = self.count[i].saturating_sub(1);
+                if self.count[i] == 0 {
+                    gone |= Self::bit(i);
+                }
+            }
+        }
+        gone
+    }
 }
 
 fn notches(rest: &mut f64, delta: f64) -> i32 {
@@ -938,7 +1014,13 @@ pub(super) async fn close(session: &str) -> Option<Result<Left, String>> {
 
 /// Closes the reader's browser and keeps nothing: settle and delete.
 pub(super) fn discard(session: &str) {
+    OPENING.lock().unwrap().remove(session);
     let Some(seat) = SEATS.lock().unwrap().remove(session) else { return };
+    tear_down(&seat);
+}
+
+/// Kills the reader's browser and its display, keeping nothing.
+fn tear_down(seat: &Seat) {
     seat.closing.store(true, Ordering::Relaxed);
     if let Some(mut chrome) = seat.chrome.lock().unwrap().take() {
         let _ = chrome.start_kill();
@@ -1164,6 +1246,26 @@ mod tests {
         assert_eq!(page_title("Test login - Chromium").as_deref(), Some("Test login"));
         assert_eq!(page_title("A - B").as_deref(), Some("A - B"), "a page's own dash stays");
         assert_eq!(page_title(""), None);
+    }
+
+    /// ⌘ let go before the letter still lets go of Ctrl; two chords
+    /// overlapping let go of it with the last; a repeating key adds nothing.
+    #[test]
+    fn a_modifier_is_let_go_with_the_press_that_held_it() {
+        let (a, c, click) = ((2, 38), (2, 54), (4, 1));
+        let mut held = Held::default();
+        assert_eq!(held.press(a, CTRL), CTRL);
+        assert_eq!(held.release(a), CTRL, "the up said no modifiers, the press held Ctrl");
+        assert_eq!(held.press(a, CTRL), CTRL);
+        assert_eq!(held.press(c, CTRL | SHIFT), SHIFT);
+        assert_eq!(held.release(a), 0, "c still holds Ctrl");
+        assert_eq!(held.release(c), CTRL | SHIFT);
+        assert_eq!(held.press(a, CTRL), CTRL);
+        assert_eq!(held.press(a, CTRL), 0, "a repeat");
+        assert_eq!(held.release(a), CTRL);
+        assert_eq!(held.release(a), 0, "an up with no press");
+        assert_eq!(held.press(click, SHIFT), SHIFT);
+        assert_eq!(held.release(click), SHIFT);
     }
 
     #[test]
