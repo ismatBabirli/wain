@@ -30,7 +30,8 @@ export type Leave<T> = {
 /// drops, so `dragstart` never reaches the page.
 ///
 /// The list's first `items.length` children must be the items, in order —
-/// anything after them (a tab strip's + button) is ignored.
+/// anything after them (a tab strip's + button) is ignored — unless `select`
+/// names them, which finds them anywhere inside it in document order.
 export function useDragReorder<T>(
   items: readonly T[],
   /// What a release compares, to tell whether the list moved under the drag.
@@ -44,6 +45,14 @@ export function useDragReorder<T>(
   /// For items whose press is also a click, the sidebar's bot rows: a drag
   /// swallows the click its release would fire, so dropping a bot opens none.
   clicks?: boolean,
+  where?: {
+    /// The items, for a list that holds them inside other elements: the
+    /// sidebar's bots and group headers sit inside their groups.
+    select?: string;
+    /// The first and last index the item at `from` may land at, where not
+    /// every place is open to it. The item is held inside them too.
+    span?: (from: number) => readonly [number, number];
+  },
 ) {
   // The order after a drop, held until the write answers so the items do not
   // snap back for the frame it takes.
@@ -78,15 +87,20 @@ export function useDragReorder<T>(
       axis === "x" ? ev.clientX : ev.clientY;
     const origin = at(e);
     const before = shown.map(keyOf).join("\n");
-    const rects = [...list.current.children]
-      .slice(0, shown.length)
-      .map((child) => child.getBoundingClientRect());
-    const gap = rects.length > 1 ? rects[1][lo] - rects[0][hi] : 0;
+    const rects = (
+      where?.select
+        ? [...list.current.querySelectorAll(where.select)]
+        : [...list.current.children].slice(0, shown.length)
+    ).map((child) => child.getBoundingClientRect());
+    // The widest gap between neighbours: items of one kind sit that far
+    // apart, and a group header sits flush against its bots.
+    const gap = Math.max(0, ...rects.slice(1).map((r, i) => r[lo] - rects[i][hi]));
     const step = rects[from][hi] - rects[from][lo] + gap;
     const mids = rects.map((r) => (r[lo] + r[hi]) / 2);
+    const [first, last] = where?.span?.(from) ?? [0, rects.length - 1];
     // Held inside the list, so the item cannot be dragged off into nothing.
-    const min = rects[0][lo] - rects[from][lo];
-    const max = rects[rects.length - 1][hi] - rects[from][hi];
+    const min = rects[first][lo] - rects[from][lo];
+    const max = rects[last][hi] - rects[from][hi];
     let to = from;
     let moved = false;
     // A strip that overflows scrolls itself while the pointer holds near an
@@ -147,8 +161,8 @@ export function useDragReorder<T>(
       const lead = rects[from][lo] + d;
       const trail = rects[from][hi] + d;
       to = from;
-      while (to < mids.length - 1 && trail > mids[to + 1]) to++;
-      while (to > 0 && lead < mids[to - 1]) to--;
+      while (to < last && trail > mids[to + 1]) to++;
+      while (to > first && lead < mids[to - 1]) to--;
       setDrag({ from, to, d, step });
     };
 
