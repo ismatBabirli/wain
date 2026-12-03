@@ -599,7 +599,7 @@ function SetupState({
       <div className="text-chat/[22px] font-medium">{name} couldn't set up its browser</div>
       <p className="text-muted-foreground">{reason}</p>
       {view.reason === "unsupported" && (
-        <p className="text-muted-foreground">The server browser runs on Linux, x86_64 or arm64.</p>
+        <p className="text-muted-foreground">The server browser runs on Linux and macOS (x86_64, arm64) and Windows (x86_64).</p>
       )}
       {view.retry && (
         <Button
