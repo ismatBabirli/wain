@@ -1833,6 +1833,8 @@ async fn connection(
         "liveBrowser": 1,
         // Its bots take a group (`set_bot_group`, #183).
         "botGroups": 1,
+        // A bot can be made from a template (`create_template_bot`, #192).
+        "botTemplates": 1,
         // `get_integrations` names the Linear workspace and its team keys, and a
         // phone may route an issue link to its own issue screen through
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
@@ -2473,6 +2475,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         delete_draft(id: String) => crate::drafts::delete_draft(id).await;
         list_bots() => crate::bots::list_bots().await;
         create_bot(name: String, avatar: Option<crate::bots::BotAvatar>, group: Option<String>) => crate::bots::create_bot(name, avatar, group).await;
+        create_template_bot(template: String) => crate::bots::create_template_bot(template).await;
         bot_previews(session_ids: Vec<String>) => crate::bots::bot_previews(session_ids).await;
         bot_task_reply(session_id: String, task_id: String) => crate::bots::bot_task_reply(session_id, task_id).await;
         nudge_bot(session_id: String, problem: Option<String>, ready: Option<u32>, judged: Option<String>) => crate::orchestration::nudge_bot(session_id, problem, ready, judged, sink).await;
@@ -3037,6 +3040,18 @@ mod tests {
         let Some(Ok(Message::Text(welcome))) = ws.next().await else { panic!("no welcome") };
         let welcome: Value = serde_json::from_str(&welcome).unwrap();
         assert_eq!(welcome["issueLinks"], 1);
+        // And that it makes bots from templates, which an older one refuses (#192).
+        assert_eq!(welcome["botTemplates"], 1);
+    }
+
+    /// Add in the template gallery reaches a remote server as a command of
+    /// its own, and a name it holds no template for lists the ones it does.
+    #[tokio::test]
+    async fn a_template_bot_is_made_over_the_wire() {
+        let sink = Sink::new(|_, _| {});
+        let err = dispatch("create_template_bot", json!({ "template": "pm" }), sink).await.unwrap_err();
+        let err: Value = serde_json::from_str(&err.0).unwrap();
+        assert_eq!(err, json!("no template \"pm\" — try designer, senior-software-engineer, product-manager"));
     }
 
     #[tokio::test]

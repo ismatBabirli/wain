@@ -9,6 +9,7 @@ pub mod compact;
 pub mod learn;
 pub mod react;
 pub mod talk;
+pub mod templates;
 pub mod triage;
 
 use crate::{
@@ -62,6 +63,16 @@ pub struct Bot {
     /// list of groups exists to drift from them. `None` is ungrouped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The template it was made from (#192), as `wain bot new --template`
+    /// names it. Its files were copied in once; this only says where from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// The template's first message, copied in when the app made the bot, so
+    /// its chat opens on it as Wain Bot's opens on its welcome. `{user}` and
+    /// `{name}` are filled on every read. `None` from the CLI: its maker
+    /// briefs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
 }
 
 /// A Blobatar face: which silhouette and which hue. Strings and degrees rather
@@ -121,7 +132,7 @@ pub async fn list_bots() -> Result<Vec<Bot>, Fail> {
     }
     let mut bots = read_list().await?;
     for bot in &mut bots {
-        if bot.welcome.is_some() {
+        if greets(bot) {
             bot.greeting = greeting(bot, &name_for(bot).await);
         }
     }
@@ -214,15 +225,32 @@ pub async fn name_for(bot: &Bot) -> UserName {
     }
 }
 
-/// What a bot with a welcome opens on. The stored welcome only marks one:
-/// the words are rebuilt, so the names in them are today's.
+/// Whether `bot`'s chat opens on messages drawn before any session: Wain
+/// Bot's welcome, or a template's first message.
+fn greets(bot: &Bot) -> bool {
+    bot.welcome.is_some() || bot.opening.is_some()
+}
+
+/// What a bot with a welcome or an opening opens on. The stored welcome only
+/// marks one: the words are rebuilt, so the names in them are today's.
 fn greeting(bot: &Bot, user: &UserName) -> Vec<String> {
-    if bot.welcome.is_none() {
-        return Vec::new();
-    }
-    let mut messages = vec![welcome_text(&bot.name, user.known())];
+    let first = match (&bot.welcome, &bot.opening) {
+        (Some(_), _) => welcome_text(&bot.name, user.known()),
+        (None, Some(opening)) => opening_text(opening, &bot.name, user.known()),
+        (None, None) => return Vec::new(),
+    };
+    let mut messages = vec![first];
     messages.extend(user.question());
     messages
+}
+
+/// A template's first message with today's names: "Hi Sam, I'm Designer.",
+/// or "Hi, I'm Designer." while no name is known.
+fn opening_text(opening: &str, name: &str, user: Option<&str>) -> String {
+    match user {
+        Some(user) => fill(opening, &[("user", user), ("name", name)]),
+        None => fill(&opening.replace(" {user}", ""), &[("name", name)]),
+    }
 }
 
 /// A bot writes the name the user wants to be called here, in its own folder,
@@ -311,7 +339,7 @@ async fn ensure_wain_bot() -> Result<()> {
         // The nub in blue (#1076). What is stored as the welcome only marks
         // the bot as one: `greeting` rebuilds the words on every read.
         let avatar = BotAvatar { shape: "nub".into(), hue: 250.0 };
-        make_bot(WAIN_BOT.into(), Some(avatar), Some(welcome_text(WAIN_BOT, None)), None).await?;
+        make_bot(WAIN_BOT.into(), Some(avatar), Some(welcome_text(WAIN_BOT, None)), None, None).await?;
     }
     tokio::fs::create_dir_all(bots_dir().await?).await?;
     write_atomic(&marker, "").await?;
@@ -401,10 +429,10 @@ pub async fn mark_handover_if_unanswered(session_id: &str, cwd: &str, harness: H
 
 /// Marks a chat being resumed whose log holds no prompt yet: its first send
 /// failed before the welcome was written, and a restart lost the mark made at
-/// creation. Reads the log only for a bot that has a welcome.
+/// creation. Reads the log only for a bot that has a welcome or an opening.
 pub async fn mark_welcome_if_unlogged(session_id: &str, cwd: &str) {
     let Some(bot) = bot_at(cwd).await else { return };
-    if bot.welcome.is_none() {
+    if !greets(&bot) {
         return;
     }
     // A chat that took over from an earlier one: the welcome sits at the start
@@ -1332,6 +1360,39 @@ fn head_and_newest_within(entries: &[String], head: usize, cap: usize) -> (Vec<S
 /// bot is told its job in its first message and writes it down itself.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn create_bot(name: String, avatar: Option<BotAvatar>, group: Option<String>) -> Result<Bot, Fail> {
+    add_bot(Some(name), avatar, group, None).await
+}
+
+/// Add in the template gallery (#192): the bot made at once from `template`,
+/// named after it and numbered on a clash, with its card's face and no group.
+/// No session starts here: its chat opens on the template's first message, and
+/// the reader's first send starts the agent, as Wain Bot's welcome does. So an
+/// agent that cannot start fails that send, and the retry is another send to
+/// the same bot, never a second bot.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn create_template_bot(template: String) -> Result<Bot, Fail> {
+    let found = templates::find(&template)?;
+    let avatar = BotAvatar { shape: found.shape.into(), hue: found.hue };
+    let bot = add_bot(None, Some(avatar), None, Some((found, true))).await?;
+    // A remote reader's app counts it instead, as it does `start_bot`.
+    if !crate::analytics::client_counts() {
+        crate::analytics::bot_created(None, "app", Some(found.id));
+    }
+    Ok(bot)
+}
+
+/// A bot made from a template: the template's own files copied in, and
+/// whether its chat opens on the template's first message.
+pub type FromTemplate = (&'static templates::Template, bool);
+
+/// `create_bot`, and a bot from a template, which takes the template's name
+/// where `name` is `None`.
+pub async fn add_bot(
+    name: Option<String>,
+    avatar: Option<BotAvatar>,
+    group: Option<String>,
+    template: Option<FromTemplate>,
+) -> Result<Bot, Fail> {
     // Wain Bot first, so a new bot taking its name is refused here rather
     // than Wain Bot being made beside it on the next read.
     if let Err(e) = ensure_wain_bot().await {
@@ -1339,9 +1400,24 @@ pub async fn create_bot(name: String, avatar: Option<BotAvatar>, group: Option<S
     }
     let _guard = BOTS_LOCK.lock().await;
     let bots = read_list().await?;
-    name_free(&bots, &name, None)?;
+    let name = match (name, template) {
+        (Some(name), _) => {
+            name_free(&bots, &name, None)?;
+            name
+        }
+        (None, Some((template, _))) => free_name(&bots, template.name),
+        (None, None) => return Err(anyhow::anyhow!("a bot needs a name").into()),
+    };
     let group = spelled(&bots, group.as_deref(), &[]);
-    make_bot(name, avatar, None, group).await
+    make_bot(name, avatar, None, group, template).await
+}
+
+/// `base`, or the first of "`base` 2", "`base` 3"… no bot here has.
+fn free_name(bots: &[Bot], base: &str) -> String {
+    std::iter::once(base.to_string())
+        .chain((2..).map(|n| format!("{base} {n}")))
+        .find(|name| name_free(bots, name, None).is_ok())
+        .expect("an endless list holds a free name")
 }
 
 /// Told to the app whenever the list changes from outside it: `wain bot`.
@@ -1731,11 +1807,14 @@ async fn roster_note(session_id: &str, cwd: &str) -> Option<String> {
 }
 
 /// The folder, both files and the list entry. Takes no lock: callers hold it.
+/// A template's files land before the first commit, so its history starts
+/// with them and no "Learned" row ever names them.
 async fn make_bot(
     name: String,
     avatar: Option<BotAvatar>,
     welcome: Option<String>,
     group: Option<String>,
+    template: Option<FromTemplate>,
 ) -> Result<Bot, Fail> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -1744,7 +1823,10 @@ async fn make_bot(
     let id = uuid::Uuid::now_v7().to_string();
     let dir = bots_dir().await?.join(&id);
     tokio::fs::create_dir_all(&dir).await.context("could not make the bot's folder")?;
-    write_atomic(&dir.join(INSTRUCTIONS), "").await?;
+    match template {
+        Some((template, _)) => write_template(&dir, template).await?,
+        None => write_atomic(&dir.join(INSTRUCTIONS), "").await?,
+    }
     // Before the first commit, so the ignore rule is in it and the pointer never is.
     write_pointer(&dir).await;
     tokio::fs::create_dir_all(dir.join(MEMORY)).await.context("could not make the bot's memory folder")?;
@@ -1760,6 +1842,8 @@ async fn make_bot(
         greeting: Vec::new(),
         order: None,
         group,
+        template: template.map(|(t, _)| t.id.to_string()),
+        opening: template.filter(|(_, opens)| *opens).map(|(t, _)| t.opening.to_string()),
     };
     let mut bots = read_list().await?;
     bots.push(bot.clone());
@@ -1769,6 +1853,19 @@ async fn make_bot(
         eprintln!("[bot history] {e:#}");
     }
     Ok(bot)
+}
+
+/// Copies `template`'s instructions and starter skills into a new bot's
+/// folder. The only read of a template's files: after it they are the bot's
+/// own, so an update changing the template changes no bot made before it.
+async fn write_template(dir: &Path, template: &templates::Template) -> Result<()> {
+    write_atomic(&dir.join(INSTRUCTIONS), template.instructions).await?;
+    for (skill, text) in template.skills {
+        let folder = dir.join(learn::SKILLS).join(skill);
+        tokio::fs::create_dir_all(&folder).await.context("could not make the bot's skills folder")?;
+        write_atomic(&folder.join("SKILL.md"), text).await?;
+    }
+    Ok(())
 }
 
 /// Drops the list entry and the folder. The bot's sessions stay in the index,
@@ -2053,7 +2150,7 @@ pub async fn start_bot(
     // Here rather than at `create_bot`, which knows no agent yet: New bot
     // calls the two back to back. A remote reader's app counts it instead.
     if !crate::analytics::client_counts() {
-        crate::analytics::bot_created(Some(item.harness), "app");
+        crate::analytics::bot_created(Some(item.harness), "app", None);
     }
     Ok(item)
 }
@@ -2441,8 +2538,27 @@ pub async fn commit_turn(cwd: &str, notes: learn::TurnNotes, sink: &Sink) -> Opt
     let turn = commit_bot_turn(&bot, notes).await;
     if let Some(commit) = &turn.commit {
         learn_user_name(&bot, commit, sink).await;
+        if turn.files.iter().any(|f| f.path == INSTRUCTIONS) {
+            count_project_set(&bot, commit).await;
+        }
     }
     Some(turn)
+}
+
+/// Counts a template bot's Project section filled in: the commit that took
+/// the template's [`templates::PROJECT_UNSET`] out of its instructions.
+async fn count_project_set(bot: &Bot, commit: &str) {
+    let Some(template) = &bot.template else { return };
+    let dir = Path::new(&bot.path);
+    let read = |rev: String| async move { git(dir, &["show", &format!("{rev}:{INSTRUCTIONS}")]).await.unwrap_or_default() };
+    if read(commit.to_string()).await.contains(templates::PROJECT_UNSET)
+        || !read(format!("{commit}~1")).await.contains(templates::PROJECT_UNSET)
+    {
+        return;
+    }
+    let made = chrono::DateTime::parse_from_rfc3339(&bot.created);
+    let within_day = made.is_ok_and(|made| chrono::Utc::now().signed_duration_since(made) <= chrono::Duration::days(1));
+    crate::analytics::bot_project_set(template, within_day);
 }
 
 async fn commit_bot_turn(bot: &Bot, notes: learn::TurnNotes) -> learn::Turn {
@@ -2621,7 +2737,7 @@ mod tests {
     use super::*;
 
     fn bot() -> Bot {
-        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None }
+        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None, template: None, opening: None }
     }
 
     /// The real file passes over a log in memory, at chunk sizes that cut
@@ -3216,5 +3332,68 @@ mod tests {
     fn dirs_match_with_or_without_a_trailing_slash() {
         assert!(same_dir("/h/bots/b/", "/h/bots/b"));
         assert!(!same_dir("/h/bots/b", "/h/bots/bb"));
+    }
+
+    #[test]
+    fn a_template_name_is_numbered_on_a_clash() {
+        let named = |names: &[&str]| -> Vec<Bot> {
+            names.iter().enumerate().map(|(i, n)| Bot { id: i.to_string(), name: n.to_string(), ..bot() }).collect()
+        };
+        assert_eq!(free_name(&named(&["Ops"]), "Designer"), "Designer");
+        assert_eq!(free_name(&named(&["Designer"]), "Designer"), "Designer 2");
+        // Any case is the same name, and a gap is filled before the end.
+        assert_eq!(free_name(&named(&["designer", "Designer 3"]), "Designer"), "Designer 2");
+        assert_eq!(free_name(&named(&["Designer", "DESIGNER 2"]), "Designer"), "Designer 3");
+    }
+
+    /// The opening is the bot's own copy, worded with today's names, and Wain
+    /// asks the user's name after it as it does after Wain Bot's welcome.
+    #[test]
+    fn a_template_bot_opens_on_its_own_copy_of_the_first_message() {
+        let designer = templates::find("designer").unwrap();
+        let made = Bot { name: "Designer 2".into(), opening: Some(designer.opening.into()), ..bot() };
+        let known = greeting(&made, &UserName::Known("Sam".into()));
+        assert_eq!(known.len(), 1);
+        assert!(known[0].starts_with("Hi Sam, I'm Designer 2. I'll map your flows"), "{}", known[0]);
+        let unknown = greeting(&made, &UserName::Unknown);
+        assert!(unknown[0].starts_with("Hi, I'm Designer 2. I'll map"), "{}", unknown[0]);
+        assert_eq!(unknown[1], ASK_NAME);
+        // A later Wain rewording the template leaves a bot already made alone.
+        let older = Bot { opening: Some("Hi {user}, I'm {name}. Old words.".into()), ..made.clone() };
+        assert_eq!(greeting(&older, &UserName::Known("Sam".into())), ["Hi Sam, I'm Designer 2. Old words."]);
+        // From the CLI: no opening, so no greeting, as `wain bot new`.
+        assert!(greeting(&Bot { opening: None, template: Some("designer".into()), ..made }, &UserName::Unknown).is_empty());
+    }
+
+    /// Every acceptance point on a fresh template bot's folder: the role is
+    /// live before anyone writes, its skills are there, its history starts
+    /// with them, and the first turn's "Learned" rows name only what it changed.
+    #[tokio::test]
+    async fn a_template_bot_starts_its_history_with_the_template() {
+        let dir = std::env::temp_dir().join(format!("wain-bot-{}", uuid::Uuid::now_v7()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let template = templates::find("product-manager").unwrap();
+        let bot = Bot { path: dir.to_string_lossy().into_owned(), template: Some(template.id.into()), ..bot() };
+        write_template(&dir, template).await.unwrap();
+        write_pointer(&dir).await;
+        start_history(&bot).await.unwrap();
+
+        assert_eq!(
+            role(&bot).await.as_deref(),
+            Some("Product manager: I prioritize work, turn goals and feedback into clear specs, and hand approved work to the engineers.")
+        );
+        let tracked = git(&dir, &["ls-files"]).await.unwrap();
+        for skill in ["spec-writing", "prioritization", "feedback-synthesis"] {
+            assert!(tracked.contains(&format!(".claude/skills/{skill}/SKILL.md\n")), "{skill} in {tracked}");
+        }
+        assert_eq!(git(&dir, &["log", "--format=%s"]).await.unwrap(), "Start history\n");
+
+        let path = dir.join(INSTRUCTIONS);
+        let filled = template.instructions.replace(templates::PROJECT_UNSET, "Acme, in github.com/acme/app.");
+        tokio::fs::write(&path, filled).await.unwrap();
+        let turn = commit_bot_turn(&bot, learn::TurnNotes::default()).await;
+        let rows: Vec<&str> = turn.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(rows, [INSTRUCTIONS], "no row for the template's own skills");
+        tokio::fs::remove_dir_all(&dir).await.ok();
     }
 }

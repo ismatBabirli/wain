@@ -1332,9 +1332,14 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             Attached::There(session) => Ok(Response::Session { session }),
         },
         Request::CreateBot(create) => {
-            let avatar = bots::face(create.shape.as_deref(), create.hue)?;
-            let bot = bots::create_bot(create.name, Some(avatar), create.group).await?;
-            crate::analytics::bot_created(None, "cli");
+            let template = create.template.as_deref().map(bots::templates::find).transpose()?;
+            // The template's face, where `--shape` or `--colour` leaves it.
+            let shape = create.shape.as_deref().or(template.map(|t| t.shape));
+            let avatar = bots::face(shape, create.hue.or(template.map(|t| t.hue)))?;
+            let name = Some(create.name).filter(|n| !n.trim().is_empty());
+            // No opening: whoever made it is about to brief it.
+            let bot = bots::add_bot(name, Some(avatar), create.group, template.map(|t| (t, false))).await?;
+            crate::analytics::bot_created(None, "cli", template.map(|t| t.id));
             app.emit(bots::BOTS_CHANGED, ()).ok();
             Ok(Response::Bot { bot: bots::summary(bot).await })
         }

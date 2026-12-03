@@ -60,8 +60,10 @@ pub mod login;
 /// the session on its parent's stance, which answers like success. v33 added
 /// `wain browser ask`, which an older app reads as a broken CLI. v34 added
 /// `wain bot group`, and `group` on a bot made: an older app ignores that
-/// field and makes the bot ungrouped, which answers like success.
-pub const PROTOCOL_VERSION: u32 = 34;
+/// field and makes the bot ungrouped, which answers like success. v35 added
+/// `template` on a bot made: an older app ignores it and makes a blank bot,
+/// which answers like success.
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -111,6 +113,7 @@ impl Request {
     /// as the half to update. No wildcard arm: a new variant has to say which.
     pub fn version(&self) -> u32 {
         match self {
+            Request::CreateBot(create) if create.template.is_some() => 35,
             Request::CreateBot(create) if create.group.is_some() => 34,
             Request::SendToBot(send) if send.ask => 24,
             Request::CreateSession(create) if create.permission_mode.is_some() => 32,
@@ -539,10 +542,14 @@ pub struct React {
     pub emoji: String,
 }
 
-/// A new bot. Shape and hue are picked at random where absent.
+/// A new bot. Shape and hue are picked at random where absent, or taken from
+/// its template.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateBot {
+    /// Empty with a template: the bot takes the template's name, numbered
+    /// on a clash.
+    #[serde(default)]
     pub name: String,
     /// One of the app's Blobatar shape names: `round`, `cloud`, `sun`…
     #[serde(default)]
@@ -553,6 +560,10 @@ pub struct CreateBot {
     /// The group it is filed under in the sidebar; ungrouped where absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The template it starts from (#192): `designer`,
+    /// `senior-software-engineer` or `product-manager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 /// A bot by its name, matched without regard to case, or by its id.
@@ -1879,6 +1890,9 @@ mod tests {
         for request in &grouped {
             assert_eq!(Envelope::new(request.clone()).v, 34, "{request:?}");
         }
+        // A bot made from scratch still reaches an app from before templates.
+        let templated = Request::CreateBot(CreateBot { template: Some("designer".into()), ..Default::default() });
+        assert_eq!(Envelope::new(templated.clone()).v, 35);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1899,6 +1913,7 @@ mod tests {
             .chain(&stanced)
             .chain(&logins)
             .chain(&grouped)
+            .chain([&templated])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

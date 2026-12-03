@@ -553,6 +553,8 @@ mod tests {
             greeting: Vec::new(),
             order: None,
             group: None,
+            template: None,
+            opening: None,
         };
         (bot, dir)
     }
