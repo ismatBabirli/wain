@@ -103,7 +103,8 @@ import BotRuns from "@/components/BotRuns";
 import StalledTasks from "@/components/chat/StalledTasks";
 import { MergeCardHostContext, type MergeCardHost } from "@/components/chat/MergeCard";
 import { cardRepos } from "@/lib/mergeCard";
-import BotWelcome from "@/components/chat/BotWelcome";
+import BotWelcome, { TemplateWelcome } from "@/components/chat/BotWelcome";
+import { templateOf } from "@/lib/botTemplates";
 import { takeWainBotAsk, useWainBotAsk } from "@/components/onboarding/state";
 import SplitView, { DragGhost, DropZone, type PaneChat } from "@/components/SplitView";
 import SplitPanes, { cardOrder, SplitFile } from "@/components/SplitPanes";
@@ -230,6 +231,7 @@ import { holdSettle } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
 import { botAt, botBrowser, botChat, botEntries, botOf, botSession, drawnBots, greetingOf, inBotTree, listenForBots, readPreviews, refreshBots, serverOfBot, useBots } from "@/lib/bots";
+import NewBotChoices from "@/components/NewBotChoices";
 import NewBotDialog from "@/components/NewBotDialog";
 import AgentIcon from "@/components/AgentIcon";
 import ModelSelector from "@/components/composer/ModelSelector";
@@ -1396,8 +1398,8 @@ function App() {
     [archivedShown, bots, sessionIndexItems, botPreviews],
   );
   const [newBotOpen, setNewBotOpen] = useState(false);
-  // The group a group header's plus opens New bot on.
-  const [newBotGroup, setNewBotGroup] = useState<string | null>(null);
+  // New bot's two ways in: the template gallery, or the dialog above.
+  const [botChoicesOpen, setBotChoicesOpen] = useState(false);
   const [botToDelete, setBotToDelete] = useState<Bot | null>(null);
   const [botToEdit, setBotToEdit] = useState<Bot | null>(null);
   // Folded on this device alone (#183): bot groups by `groupKey`, and the task
@@ -1419,7 +1421,8 @@ function App() {
       chat && (statusBySession[chat.sessionId] ?? chat.status) === "completed" ? chat.sessionId : null,
     );
     goToSession(() =>
-      chat ? void handleSelectSessionIndexItem(chat.sessionId) : handleNewBotSession(bot.path),
+      // A template bot starts on Auto, whatever stance the reader's own default.
+      chat ? void handleSelectSessionIndexItem(chat.sessionId) : handleNewBotSession(bot.path, bot.template ? "auto" : undefined),
     );
   };
   const [openedUnread, setOpenedUnread] = useState<string | null>(null);
@@ -4212,14 +4215,7 @@ function App() {
   /// down in CHANGELOG.md's own header. Null draws no button.
   const highlightAction = (target: string): (() => void) | null => {
     if (target === "new-task") return () => goToSession(handleNewSession);
-    if (target === "new-bot")
-      return () => {
-        goToSession(handleNewSession);
-        setBotServer(LOCAL);
-        setBotToEdit(null);
-        setNewBotGroup(null);
-        setNewBotOpen(true);
-      };
+    if (target === "new-bot") return () => setBotChoicesOpen(true);
     if (target.startsWith("https://")) return () => void openUrl(target).catch(console.error);
     const tab = /^settings\/(.+)$/.exec(target)?.[1];
     if (tab && isSettingsTab(tab))
@@ -4284,15 +4280,7 @@ function App() {
           bots={botList}
           newBotId={pageOpen ? undefined : newBot?.id}
           onOpenBot={openBot}
-          // The new-task composer first: the dialog shares its picker, which on
-          // an open chat would change that chat's model instead.
-          onNewBot={(group) => {
-            goToSession(handleNewSession);
-            setBotServer(LOCAL);
-            setBotToEdit(null);
-            setNewBotGroup(group ?? null);
-            setNewBotOpen(true);
-          }}
+          onNewBot={() => setBotChoicesOpen(true)}
           collapsedBotGroups={collapsedBotGroups}
           onCollapsedBotGroupsChange={setCollapsedBotGroups}
           tasksCollapsed={tasksCollapsed}
@@ -5139,7 +5127,11 @@ function App() {
         {offlineServer && !selectedSession ? (
           <TranscriptSkeleton still={offlineServer.status !== "connecting"} sessionId={selectedSessionId} />
         ) : welcomeBot && !selectedSessionId ? (
-          <BotWelcome messages={greetingOf(welcomeBot)} />
+          templateOf(welcomeBot) ? (
+            <TemplateWelcome bot={welcomeBot} template={templateOf(welcomeBot)!} />
+          ) : (
+            <BotWelcome messages={greetingOf(welcomeBot)} />
+          )
         ) : (
           <Chat
             {...paneState(selectedSessionId ?? "")}
@@ -5338,11 +5330,23 @@ function App() {
       onClose={() => setWorktreePrompt(null)}
     />
     {serverUpdateDialog}
+    <NewBotChoices
+      open={botChoicesOpen}
+      onOpenChange={setBotChoicesOpen}
+      // The new-task composer first: the dialog shares its picker, which on
+      // an open chat would change that chat's model instead.
+      onScratch={() => {
+        goToSession(handleNewSession);
+        setBotServer(LOCAL);
+        setBotToEdit(null);
+        setNewBotOpen(true);
+      }}
+      onAdded={openBot}
+    />
     <NewBotDialog
       open={newBotOpen}
       // Kept through the close, so the title does not flip to New bot as it fades.
       editing={botToEdit}
-      group={newBotGroup}
       // Its chat's stance, not the composer's, which may be on another session.
       chat={botToEdit ? botSession(sessionIndexItems, botToEdit) : undefined}
       onOpenChange={(open) => {

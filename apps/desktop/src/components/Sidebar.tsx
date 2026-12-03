@@ -115,8 +115,8 @@ type SidebarProps = {
   onOpenBot?: (bot: Bot) => void;
   onDeleteBot?: (bot: Bot) => void;
   onEditBot?: (bot: Bot) => void;
-  /// New bot, from the strip or, given a group, from that group's header.
-  onNewBot?: (group?: string) => void;
+  /// New bot, from the strip: the only sidebar control that makes one (#192).
+  onNewBot?: () => void;
   /// The bot groups collapsed on this device, by `groupKey` (#183).
   collapsedBotGroups: readonly string[];
   onCollapsedBotGroupsChange: (next: string[]) => void;
@@ -1577,7 +1577,6 @@ export default function Sidebar({
         bots={bots}
         collapsedGroups={collapsedBotGroups}
         onCollapsedGroupsChange={onCollapsedBotGroupsChange}
-        onNewBot={onNewBot}
         statusBySession={statusBySession}
         unreadWorking={unreadWorking}
         askingSessions={askingSessions}
@@ -2223,13 +2222,11 @@ function BotList({
   bots,
   collapsedGroups,
   onCollapsedGroupsChange,
-  onNewBot,
   ...props
 }: BotListProps & {
   bots: BotEntry[];
   collapsedGroups: readonly string[];
   onCollapsedGroupsChange: (next: string[]) => void;
-  onNewBot?: (group?: string) => void;
 }) {
   const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, iconOnly } = props;
   const sections = useMemo(() => botSections(bots, (b) => b.bot), [bots]);
@@ -2337,7 +2334,6 @@ function BotList({
                 rollUp={rollUp}
                 onDragStart={(e) => heads.start(e, i)}
                 onToggle={() => collapse(section.key!, !collapsed)}
-                onNew={onNewBot && (() => onNewBot(section.name!))}
                 onRename={(name) => {
                   // The collapse rides the new name, as the group does.
                   const next = groupKey(name)!;

@@ -1433,9 +1433,11 @@ const handleAnswerQuestions = async (
 // would either be a lie or an unasked-for checkout.
 /// The empty composer pointed at a bot's folder, for a bot with no chat yet.
 /// Not `handleSelectProject`: that remembers the pick, and a bot is no project.
-const handleNewBotSession = (path: string) => {
+/// `stance` is the bot's own, set without becoming the reader's default.
+const handleNewBotSession = (path: string, stance?: ApprovalPolicy) => {
   handleNewSession();
   setProjectPath(path);
+  if (stance) setPermissionModeState(stance);
 };
 
 const handleNewSession = () => {
