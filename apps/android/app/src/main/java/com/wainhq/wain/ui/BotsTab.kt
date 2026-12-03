@@ -23,9 +23,12 @@ import com.wainhq.wain.model.BotSection
 import com.wainhq.wain.model.RollUp
 import com.wainhq.wain.model.botOrder
 import com.wainhq.wain.model.botSections
+import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.model.shortNames
 import com.wainhq.wain.net.ConnState
+import com.wainhq.wain.store.allBots
 import com.wainhq.wain.store.botChat
+import com.wainhq.wain.store.botGroupNames
 import com.wainhq.wain.store.botRank
 import com.wainhq.wain.store.groupsBlocked
 import com.wainhq.wain.store.moveBot
@@ -47,7 +50,7 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
     val grouped = sections.any { it.key != null }
     val runs = if (grouped) sections else listOf(BotSection(null, null, botOrder(shown) { (s, b) -> store.botRank(s, b) }))
     val bots = shown
-    val groups = sections.mapNotNull { it.name }
+    val groups = store.botGroupNames
     // The row whose menu is open, and the bot New group… is naming one for.
     var menuFor by remember { mutableStateOf<String?>(null) }
     var naming by remember { mutableStateOf<Pair<String, Bot>?>(null) }
@@ -71,7 +74,8 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
                 val folded = key != null && key in store.collapsedGroups
                 if (key != null) stickyHeader(key = "group:$key") {
                     val ranks = section.items.map { (s, b) -> store.botRank(s, b) }
-                    BotGroupHeader(section.name!!, folded, RollUp(ranks.any { it.waiting }, ranks.any { it.unread }), section.items, groups)
+                    BotGroupHeader(section.name!!, folded, RollUp(ranks.any { it.waiting }, ranks.any { it.unread }),
+                        store.allBots.filter { groupKey(it.second.group) == key }, groups)
                 }
                 if (folded) continue
                 val names = section.name?.let { group -> shortNames(section.items.map { it.second.name }, group) }

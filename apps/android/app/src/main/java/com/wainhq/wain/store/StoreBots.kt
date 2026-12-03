@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.ProjectKey
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.botSections
 import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.model.prStatus
 import com.wainhq.wain.model.sessionBranch
@@ -138,6 +139,9 @@ fun orderBots(bots: List<Pair<String, Bot>>): List<Pair<String, Bot>> = bots.sor
 
 /** The bots on the machines the Machines pick shows, in the reader's order: what the tabs list. */
 val Store.shownBots: List<Pair<String, Bot>> get() = orderBots(shown.flatMap { s -> bots[s.id].orEmpty().map { s.id to it } })
+
+/** Every live machine's groups, in the list's order: what Move to group offers and a new name is checked against. */
+val Store.botGroupNames: List<String> get() = botSections(allBots) { it.second.group }.mapNotNull { it.name }
 
 /** Why `server` cannot file its bots in a group, the desktop's words; null where it can. Its welcome says `botGroups` (#183). */
 fun Store.groupsBlocked(server: String): String? =

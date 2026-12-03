@@ -65,13 +65,12 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import com.wainhq.wain.model.RollUp
-import com.wainhq.wain.model.botSections
 import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.model.groupNameProblem
 import com.wainhq.wain.store.groupsBlocked
 import com.wainhq.wain.store.moveBot
 import com.wainhq.wain.store.setBotGroup
-import com.wainhq.wain.store.shownBots
+import com.wainhq.wain.store.botGroupNames
 import com.wainhq.wain.wire.Bot
 import kotlinx.coroutines.launch
 
@@ -183,7 +182,7 @@ fun BotGroupButton(server: String, bot: Bot) {
     val store = LocalStore.current
     var menu by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
-    val groups = botSections(store.shownBots) { it.second.group }.mapNotNull { it.name }
+    val groups = store.botGroupNames
     Box {
         IconButton({ menu = true }, Modifier.semantics { contentDescription = "Bot actions" }) { Glyph24(20.dp) { moreGlyph(Wain.text) } }
         // Its right edge on the ⋯'s, the board's place for it.
