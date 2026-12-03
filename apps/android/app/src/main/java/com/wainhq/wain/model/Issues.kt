@@ -86,7 +86,12 @@ data class IssueFilters(
 data class TrackerAccount(val userName: String = "", val orgName: String = "")
 
 @Serializable
-data class Integrations(val linear: TrackerAccount? = null, val github: TrackerAccount? = null)
+data class Integrations(
+    val linear: TrackerAccount? = null,
+    val github: TrackerAccount? = null,
+    /** What links a bare `PLO-637` in a chat (#191): null with no key, and from a server older than that. */
+    val linearWorkspace: LinearWorkspace? = null,
+)
 
 /** Why a tracker read failed: `{"kind":…,"detail":…}`. */
 @Serializable

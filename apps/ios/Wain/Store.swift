@@ -755,6 +755,39 @@ final class Store {
         await loadPreviews(server)
     }
 
+    /// Whether `server` stores bot groups: one from before #183 answers `set_bot_group` with `unknown command`.
+    func groupsOn(_ server: UUID) -> Bool { connections[server]?.welcome?.botGroups != nil }
+
+    /// Files `list` under `group`, or takes them out of theirs where it is nil: Move to group,
+    /// Remove from group, Ungroup, and a rename, which names every bot in the group. Drawn at
+    /// once; each server is sent its own bots, and one that refuses is read again, which puts
+    /// its bots back (the desktop's `setBotGroup`). Answers whether every server took it.
+    @discardableResult
+    func setBotGroup(_ list: [(server: UUID, bot: Bot)], _ group: String?) async -> Bool {
+        let trimmed = group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = trimmed.isEmpty ? nil : trimmed
+        let moved = Dictionary(grouping: list, by: \.server).mapValues { Set($0.map(\.bot.id)) }
+        for (server, ids) in moved {
+            bots[server] = bots[server]?.map { b in
+                guard ids.contains(b.id) else { return b }
+                var b = b
+                b.group = name
+                return b
+            }
+        }
+        var took = true
+        for (server, ids) in moved {
+            do {
+                let _: JSON = try await call(server, "set_bot_group", ["ids": .array(ids.sorted().map(JSON.string)),
+                                                                      "group": name.map(JSON.string) ?? .null])
+            } catch {
+                took = false
+                await loadBots(server)
+            }
+        }
+        return took
+    }
+
     /// The bot whose chat this session is: one running in its folder.
     func bot(_ key: SessionKey) -> Bot? {
         guard let cwd = items[key]?.cwd else { return nil }

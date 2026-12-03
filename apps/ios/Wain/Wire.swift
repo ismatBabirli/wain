@@ -169,6 +169,10 @@ struct Welcome: Decodable {
     let app: Bool?
     /// Its sessions' browsers can be watched and driven (#168); absent from a server to update.
     let liveBrowser: Int?
+    /// Its bots take a group (`set_bot_group`, #183); absent from a server to update.
+    let botGroups: Int?
+    /// `get_integrations` names the Linear workspace and an issue link may open on the issue screen (#191).
+    let issueLinks: Int?
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }
@@ -235,6 +239,8 @@ struct Bot: Codable, Hashable {
     var greeting: [String]? = nil
     /// Its place in the list, set by dragging it in the desktop sidebar; absent while unplaced.
     var order: Int? = nil
+    /// The group it is filed under (#183), matched in any case; absent where ungrouped or from a server before groups.
+    var group: String? = nil
 }
 
 /// `bot_previews`' answer per chat: its row's line, worded by the server ("You: …", "Reacted 👍 to …", or the newest reply), and how many replies came since the reader last wrote.

@@ -144,12 +144,13 @@ fun BotGroupHeader(name: String, collapsed: Boolean, rollUp: RollUp, members: Li
 
 /**
  * A bot's group menu, anchored to what opened it: Move to group, whose list of groups replaces
- * it in place, and Remove from group while the bot is in one. The row's long press and the bot
- * chat's ⋯ share it. A server too old to store a group draws Move to group off, with why.
+ * it in place, and Remove from group while the bot is in one. The row's long press and, without
+ * Remove (`remove`), the bot chat's ⋯ share it, as on iPhone. A server too old to store a group
+ * draws Move to group off, with why.
  * New group… closes it and hands over to `newGroup`, whose prompt outlives the menu.
  */
 @Composable
-fun BotGroupMenu(server: String, bot: Bot, groups: List<String>, place: MenuPlace, newGroup: () -> Unit, close: () -> Unit) {
+fun BotGroupMenu(server: String, bot: Bot, groups: List<String>, place: MenuPlace, newGroup: () -> Unit, remove: Boolean = true, close: () -> Unit) {
     val store = LocalStore.current
     val haptics = LocalHapticFeedback.current
     var moving by remember { mutableStateOf(false) }
@@ -164,7 +165,7 @@ fun BotGroupMenu(server: String, bot: Bot, groups: List<String>, place: MenuPlac
         if (!moving) {
             GroupMenuItem("Move to group", MOVE, enabled = blocked == null, more = true) { moving = true }
             if (blocked != null) Text(blocked, Modifier.padding(start = 46.dp, end = 16.dp, bottom = 8.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
-            if (own != null) GroupMenuItem("Remove from group", MINUS) { move(null) }
+            if (own != null && remove) GroupMenuItem("Remove from group", MINUS) { move(null) }
         } else {
             GroupMenuItem("Move to group", BACK, strong = true) { moving = false }
             for (g in groups) {
@@ -186,7 +187,7 @@ fun BotGroupButton(server: String, bot: Bot) {
     Box {
         IconButton({ menu = true }, Modifier.semantics { contentDescription = "Bot actions" }) { Glyph24(20.dp) { moreGlyph(Wain.text) } }
         // Its right edge on the ⋯'s, the board's place for it.
-        if (menu) BotGroupMenu(server, bot, groups, MenuPlace(above = false, inset = (-208).dp), newGroup = { naming = true }) { menu = false }
+        if (menu) BotGroupMenu(server, bot, groups, MenuPlace(above = false, inset = (-208).dp), newGroup = { naming = true }, remove = false) { menu = false }
     }
     if (naming) GroupNameDialog("New group", "Create", groups, close = { naming = false }) { store.moveBot(server, bot, it) }
 }

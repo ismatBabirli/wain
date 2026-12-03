@@ -86,6 +86,7 @@ struct TrackerAccount: Codable {
 struct Integrations: Codable {
     let linear: TrackerAccount?
     let github: TrackerAccount?
+    var linearWorkspace: LinearWorkspace? = nil
 }
 
 /// Why a tracker read failed: `{"kind":…,"detail":…}`.
@@ -302,7 +303,7 @@ struct IssuesView: View {
             }
         }
         .refreshable {
-            await readIntegrations()
+            await readIntegrations(refresh: true)
             await list(force: true)
         }
         .task(id: "\(server?.uuidString ?? "")|\(online)") { await readIntegrations() }
@@ -523,10 +524,12 @@ struct IssuesView: View {
         "\(server?.uuidString ?? "")|\(tracker)|\(scope)|\(closed)|\(shownRepo)|\(team ?? "")|\(project ?? "")|\(label ?? "")|\(issueType ?? "")|\(text)|\(connected == true)"
     }
 
-    private func readIntegrations() async {
+    private func readIntegrations(refresh: Bool = false) async {
         guard let server, online else { return }
+        // A pull reads the Linear workspace's team keys again too (#191), where the server can.
+        let cmd = refresh && store.connection(server)?.welcome?.issueLinks != nil ? "refresh_linear_workspace" : "get_integrations"
         do {
-            model.integrations[server] = try await store.call(server, "get_integrations")
+            model.integrations[server] = try await store.call(server, cmd)
             integrationsFailed = false
         } catch {
             integrationsFailed = true
@@ -848,7 +851,10 @@ struct IssueDetailView: View {
     var approve: (() -> Void)? = nil
     /// Whether play shows at all; a card's issue already started, or closed, has none.
     var startable = true
-    @State private var detail: IssueDetail?
+    /// The read a chat's link already made (#191), drawn until this screen's own lands.
+    var known: IssueDetail? = nil
+    @State private var fetched: IssueDetail?
+    private var detail: IssueDetail? { fetched ?? known }
     @State private var failure: String?
     @State private var saving = false
     @State private var starting = false
@@ -997,7 +1003,7 @@ struct IssueDetailView: View {
 
     private func read() async {
         do {
-            detail = try await store.call(server, "get_issue", ["identifier": .string(issue.identifier), "id": .string(issue.id)])
+            fetched = try await store.call(server, "get_issue", ["identifier": .string(issue.identifier), "id": .string(issue.id)])
             failure = nil
         } catch {
             failure = IssueUnavailable.from(error).sentence(issue.tracker)
@@ -1012,7 +1018,7 @@ struct IssueDetailView: View {
             let next: IssueDetail = try await store.call(server, "update_issue", [
                 "identifier": .string(i.identifier), "id": .string(i.id), "stateId": JSON(stateId), "priority": JSON(priority),
             ])
-            detail = next
+            fetched = next
             failure = nil
             updated(next.issue)
             Haptic.success()

@@ -185,7 +185,13 @@ struct TranscriptView: View {
         .modifier(BareTopEdge(on: bot != nil))
         .toolbar {
             ToolbarItem(placement: .principal) { title }
-            if bot != nil {
+            if let bot {
+                // Move to group from inside the chat, as well as from its row's long press (#196).
+                ToolbarItem(placement: .primaryAction) {
+                    Menu { MoveToGroupMenu(server: key.server, bot: bot, removable: false) } label: { Image(systemName: "ellipsis") }
+                        .accessibilityLabel("More")
+                }
+                if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
                 // The PR button's place: a bot has no PR, and its tasks are what the list leaves out.
                 ToolbarItem(placement: .primaryAction) {
                     Button { showingTasks = true } label: {
@@ -443,7 +449,7 @@ struct TurnView: View {
             }
             // Collapsed, the last message stands in for the work; open, it already drew in place.
             if let text = turn.finalText, turn.finalLifted || (collapsible && !answerOpen) {
-                MarkdownText(text: text)
+                MarkdownText(text: text, issueLinks: true)
             }
             if let failure = turn.failure { FailureRow(text: failure) }
             ForEach(turn.secrets) { SecretLine(key: key, event: $0) }
@@ -559,7 +565,7 @@ struct ItemView: View {
     var body: some View {
         switch item {
         case .text(_, let text):
-            MarkdownText(text: text)
+            MarkdownText(text: text, issueLinks: true)
         case .tool(let call):
             ToolRow(call: call)
         case .group(_, let name, let calls, let targets, let target):
@@ -882,11 +888,18 @@ struct GroupRow: View {
 /// no blocks; headings, lists, quotes, rules and code fences are split out
 /// here and drawn as the blocks they are.
 struct MarkdownText: View {
+    @Environment(Store.self) private var store: Store?
     let text: String
     /// Off where a long press reacts instead, or the same press raises Copy under the emoji.
     var selectable = true
+    /// An agent's own message: bare issue IDs link, and issue links open in the app (#191).
+    var issueLinks = false
 
     var body: some View {
+        let workspace = issueLinks ? store?.linearWorkspace : nil
+        let inlineMarkdown = { [issueLinks] (s: String) -> AttributedString in
+            issueLinks ? linkingIssueRefs(Wain.inlineMarkdown(s), workspace) : Wain.inlineMarkdown(s)
+        }
         let recordings = recordingPaths(in: text)
         let images = imagePaths(in: text)
         VStack(alignment: .leading, spacing: 10) {
@@ -925,7 +938,7 @@ struct MarkdownText: View {
                 case .rule:
                     Rectangle().fill(Theme.border).frame(height: 1).padding(.vertical, 4)
                 case .table(let rows):
-                    MarkdownTable(rows: rows)
+                    MarkdownTable(rows: rows, inline: inlineMarkdown)
                         .font(Theme.Font.body)
                         .foregroundStyle(Theme.text)
                 case .image(_, let url):
@@ -941,6 +954,7 @@ struct MarkdownText: View {
         }
         .tint(Theme.link)
         .selectable(selectable)
+        .routesIssueLinks(issueLinks)
     }
 }
 

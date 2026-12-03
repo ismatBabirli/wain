@@ -87,7 +87,11 @@ targets:
   WainTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [WainTests]
+    sources:
+      - WainTests
+      # The desktop's issue-link cases (#191), so both are held to the same answers.
+      - path: ../desktop/src/lib/issueLinks.fixture.json
+        buildPhase: resources
     dependencies:
       - target: Wain
     settings:

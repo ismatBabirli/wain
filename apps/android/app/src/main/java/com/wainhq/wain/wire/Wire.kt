@@ -49,6 +49,8 @@ data class Welcome(
     val liveBrowser: Int? = null,
     /** Its bots take a group (`set_bot_group`, #183); absent from a server too old to store one. */
     val botGroups: Int? = null,
+    /** `get_integrations` names the Linear workspace and an issue link may open here (#191); absent, links open in the browser. */
+    val issueLinks: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)

@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -138,7 +139,9 @@ fun BotChatScreen(
     }
 
     val list = rememberLazyListState()
-    var follow by remember { mutableStateOf(true) }
+    // Saved with the list's place, so coming back from a page opened over the chat lands where it was left.
+    var follow by rememberSaveable { mutableStateOf(true) }
+    var sent by rememberSaveable { mutableStateOf(store.sends[key]) }
     val slack = with(LocalDensity.current) { 40.dp.toPx() }
     LaunchedEffect(list) {
         snapshotFlow { Triple(list.isScrollInProgress, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset) }.collect { (scrolling, i, off) ->
@@ -148,6 +151,8 @@ fun BotChatScreen(
     val newest = listOf(transcript?.events?.lastOrNull()?.id, asks.size + taskAsks.size, busy, queued.size)
     LaunchedEffect(newest) { if (follow) list.scrollToItem(0) }
     LaunchedEffect(store.sends[key]) {
+        if (store.sends[key] == sent) return@LaunchedEffect
+        sent = store.sends[key]
         follow = true
         list.scrollToItem(0)
     }
