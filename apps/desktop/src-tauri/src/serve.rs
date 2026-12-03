@@ -2933,8 +2933,9 @@ mod tests {
 
     /// A client tells where a session's browser is from this, never from a
     /// guess: with no app hosting, the sessions here browse in this server's.
-    #[test]
-    fn live_state_says_whether_the_app_hosts_browsing() {
+    #[tokio::test]
+    async fn live_state_says_whether_the_app_hosts_browsing() {
+        let _one = HOSTING.lock().await;
         assert_eq!(Live::default().payload()["appBrowser"], false);
     }
 
