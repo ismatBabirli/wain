@@ -119,6 +119,8 @@ func inlineMarkdown(_ s: String) -> AttributedString {
 /// sideways only when its columns can't shrink that far.
 struct MarkdownTable: View {
     let rows: [[String]]
+    /// A cell's text; the phone's agent messages link issue IDs in it too.
+    var inline: (String) -> AttributedString = inlineMarkdown
     /// The message's width. A sideways ScrollView proposes none, so it is read
     /// off the ScrollView itself.
     @State private var available: CGFloat?
@@ -131,7 +133,7 @@ struct MarkdownTable: View {
             TableLayout(columns: columns, rows: rows.count, width: available) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
                     ForEach(0..<columns, id: \.self) { c in
-                        Text(inlineMarkdown(c < row.count ? row[c] : ""))
+                        Text(inline(c < row.count ? row[c] : ""))
                             .fontWeight(i == 0 ? .semibold : nil)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
