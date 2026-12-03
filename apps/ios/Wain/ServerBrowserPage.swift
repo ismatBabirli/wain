@@ -133,7 +133,8 @@ struct ServerBrowserPage: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("You're driving").font(Theme.Font.pill).foregroundStyle(Theme.text)
-                    Text(store.items[key]?.busy == true ? "The agent is paused" : "No agent is waiting")
+                    Text(store.asksLogin(key) ? "The agent waits for this login"
+                         : store.items[key]?.busy == true ? "The agent is paused" : "No agent is waiting")
                         .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

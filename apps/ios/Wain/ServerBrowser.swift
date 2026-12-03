@@ -194,6 +194,23 @@ final class ServerBrowsers {
         return opened.tab
     }
 
+    /// Takes the browser for a login card (#168; desktop `takeForLogin`): the agent's own tab
+    /// on `site` first, else any tab on it, else `url` opened fresh. Answers the tab.
+    func takeForLogin(_ c: Connection, _ key: SessionKey, site: String, url: String, metrics: Metrics, device: String) async throws -> Int {
+        let held = lists[key]
+        let onSite = { (t: ServerBrowserList.Tab) in Self.site(of: t.url) == site }
+        let found = held?.tabs.first { $0.id == held?.agentTab && onSite($0) } ?? held?.tabs.first(where: onSite)
+        let tab = if let found { found.id } else { try await open(c, key, site: url) }
+        try await take(c, key, tab: tab, metrics: metrics, device: device)
+        return tab
+    }
+
+    /// A page's site as a login card names it: the host without `www.`, as the server reads it.
+    static func site(of url: String) -> String {
+        let host = URLComponents(string: url)?.host ?? ""
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
     func answerDialog(_ c: Connection, _ key: SessionKey, tab: Int, accept: Bool, text: String?) async {
         let _: JSON? = try? await c.call("server_browser_dialog", [
             "sessionId": .string(key.id), "tab": JSON(tab), "accept": .bool(accept), "text": text.map(JSON.string) ?? .null,

@@ -12,6 +12,15 @@ struct LocalServer: Decodable, Hashable {
     let share: String?
 }
 
+extension ServerBrowsers.Metrics {
+    /// The screen less the page's chrome: what a take starts at before the page measures its stage.
+    @MainActor static var screen: Self {
+        let size = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds.size ?? CGSize(width: 390, height: 844)
+        let scale = Int(UITraitCollection.current.displayScale.rounded())
+        return Self(width: Int(size.width), height: Int(size.height) - 220, scale: min(3, max(1, scale)))
+    }
+}
+
 /// The session view's way in: a toolbar button opening the server list.
 struct LocalServersButton: ViewModifier {
     let key: SessionKey
@@ -420,11 +429,7 @@ private struct ServerBrowserSection: View {
                 let tab = try await store.browsers.open(c, key, site: url)
                 waiting = nil
                 // Sized once the page is up; the take is what matters first.
-                let screen = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.bounds.size ?? CGSize(width: 390, height: 844)
-                let scale = Int(UITraitCollection.current.displayScale.rounded())
-                try await store.browsers.take(c, key, tab: tab,
-                    metrics: .init(width: Int(screen.width), height: Int(screen.height) - 220, scale: min(3, max(1, scale))),
-                    device: UIDevice.current.model)
+                try await store.browsers.take(c, key, tab: tab, metrics: .screen, device: UIDevice.current.model)
                 logging = false
                 site = ""
                 showing = Shown(tab: tab)

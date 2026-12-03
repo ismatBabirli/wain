@@ -39,6 +39,13 @@ final class LoginTests: XCTestCase {
         }
     }
 
+    /// A card's Log in finds the agent's tab by the site the server named, `www.` and all.
+    @MainActor func testSiteOfMatchesTheServersHost() {
+        XCTAssertEqual(ServerBrowsers.site(of: "https://www.linear.app/login?next=/"), "linear.app")
+        XCTAssertEqual(ServerBrowsers.site(of: "http://localhost:7563/board.html"), "localhost")
+        XCTAssertEqual(ServerBrowsers.site(of: "about:blank"), "")
+    }
+
     func testAskOfItsBotIsALine() throws {
         let turns = buildTurns(try events([
             ("p", #"{"type":"user_message","text":"read the board"}"#),

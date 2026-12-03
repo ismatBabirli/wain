@@ -87,6 +87,7 @@ import com.wainhq.wain.wire.BrowserInput
 import com.wainhq.wain.wire.BrowserTab
 import com.wainhq.wain.wire.FrameMeta
 import com.wainhq.wain.wire.PageDialog
+import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.bareUrl
 import com.wainhq.wain.wire.pagePoint
 import kotlinx.coroutines.Job
@@ -240,7 +241,8 @@ private fun BrowserPage(key: SessionKey, startTab: Int, close: () -> Unit) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text("You're driving", style = Wain.Font.pill)
-                Text(if (store.items[key]?.busy == true) "The agent is paused" else "No agent is waiting",
+                val asksLogin = store.asks[key].orEmpty().any { it.payload is Payload.LoginRequested }
+                Text(if (asksLogin) "The agent waits for this login" else if (store.items[key]?.busy == true) "The agent is paused" else "No agent is waiting",
                     style = Wain.Font.footnote.copy(color = Wain.secondary))
             }
             Box(Modifier.size(40.dp).clip(CircleShape).background(Wain.tile).clickable { raise++ }, Alignment.Center) {

@@ -5,14 +5,16 @@ import SwiftUI
 // goes to the page there, never through the chat. Done on that page answers the card.
 
 /// Opens a server session's browser for a login card: the tab already on `site`, else
-/// `url` in a new one, taken for this phone. Set by the view that presents the live
-/// browser page; nil where this build has none, and the card says so.
+/// `url` in a new one, taken for this phone, then shown. Set by the stack that presents
+/// the live page (`TabStack`); nil elsewhere, and the card says so.
+typealias OpenServerBrowser = @MainActor (_ key: SessionKey, _ site: String, _ url: String) async throws -> Void
+
 struct OpenServerBrowserKey: EnvironmentKey {
-    static let defaultValue: ((_ key: SessionKey, _ site: String, _ url: String) -> Void)? = nil
+    static let defaultValue: OpenServerBrowser? = nil
 }
 
 extension EnvironmentValues {
-    var openServerBrowser: ((_ key: SessionKey, _ site: String, _ url: String) -> Void)? {
+    var openServerBrowser: OpenServerBrowser? {
         get { self[OpenServerBrowserKey.self] }
         set { self[OpenServerBrowserKey.self] = newValue }
     }
@@ -31,6 +33,7 @@ struct LoginCard: View {
     var bare = false
 
     @State private var declining = false
+    @State private var opening = false
     @State private var error: String?
 
     private var who: SecretParty? { asker ?? request.task.map { store.secretParty($0, chat: key.server) } }
@@ -63,7 +66,7 @@ struct LoginCard: View {
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.group, style: .continuous).strokeBorder(bare ? .clear : Theme.hairline))
             Text(lifeLine).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, bare ? 0 : Theme.Space.l)
         }
-        .disabled(declining)
+        .disabled(declining || opening)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -129,10 +132,18 @@ struct LoginCard: View {
     }
 
     private func logIn() {
-        guard let target, let openServerBrowser else { return }
+        guard let target, let openServerBrowser, !opening else { return }
+        opening = true
         error = nil
-        openServerBrowser(target, request.site, request.url)
-        Analytics.send("feature_used", ["feature": "browser_takeover", "via": "ask"])
+        Task {
+            defer { opening = false }
+            do {
+                try await openServerBrowser(target, request.site, request.url)
+                Analytics.send("feature_used", ["feature": "browser_takeover", "via": "ask"])
+            } catch let e {
+                error = sentence(e.localizedDescription)
+            }
+        }
     }
 
     private func sendDecline() {

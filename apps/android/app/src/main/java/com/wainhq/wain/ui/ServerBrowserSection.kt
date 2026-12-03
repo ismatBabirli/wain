@@ -40,7 +40,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -78,7 +77,6 @@ fun SectionLabel(text: String, glyph: Boolean = false) {
 fun ServerBrowserSection(key: SessionKey, modifier: Modifier = Modifier) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
-    val density = LocalDensity.current.density
     val context = LocalContext.current
     var showing by remember { mutableStateOf<Int?>(null) }
     var logging by remember { mutableStateOf(false) }
@@ -107,10 +105,7 @@ fun ServerBrowserSection(key: SessionKey, modifier: Modifier = Modifier) {
                 val tab = store.openInBrowser(c, key, url)
                 waiting = null
                 // Sized once the page is up; the take is what matters first.
-                val screen = context.resources.displayMetrics
-                val metrics = BrowserMetrics((screen.widthPixels / density).toInt(), (screen.heightPixels / density).toInt() - 200,
-                    density.toDouble().coerceIn(1.0, 4.0))
-                store.takeBrowser(c, key, tab, metrics, BROWSER_DEVICE)
+                store.takeBrowser(c, key, tab, BrowserMetrics.screen(context.resources.displayMetrics), BROWSER_DEVICE)
                 logging = false
                 site = ""
                 showing = tab

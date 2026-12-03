@@ -76,8 +76,17 @@ extension Store {
 /// One tab's stack: its list at the root, chats pushed over it with the tab bar hidden.
 struct TabStack<Root: View>: View {
     @Environment(Nav.self) private var nav
+    @Environment(Store.self) private var store
     let tab: AppTab
     @ViewBuilder let root: Root
+    /// A login card's page, driven by this phone (#168).
+    @State private var login: LoginPage?
+
+    struct LoginPage: Identifiable {
+        let key: SessionKey
+        let tab: Int
+        var id: String { "\(key.server)/\(key.id)/\(tab)" }
+    }
 
     var body: some View {
         NavigationStack(path: Binding(get: { nav.paths[tab] ?? [] }, set: { nav.paths[tab] = $0 })) {
@@ -93,6 +102,12 @@ struct TabStack<Root: View>: View {
         }
         .environment(\.openTask) { nav.push(.session($0), on: tab) }
         .environment(\.openSession) { nav.replaceTop(.session($0), on: tab) }
+        .environment(\.openServerBrowser) { key, site, url in
+            guard let c = store.connection(key.server) else { throw WainError("\(store.name(of: key.server)) isn't connected") }
+            let tab = try await store.browsers.takeForLogin(c, key, site: site, url: url, metrics: .screen, device: UIDevice.current.model)
+            login = LoginPage(key: key, tab: tab)
+        }
+        .fullScreenCover(item: $login) { ServerBrowserPage(key: $0.key, tab: $0.tab) }
     }
 }
 

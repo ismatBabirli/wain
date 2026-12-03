@@ -49,10 +49,10 @@ import kotlinx.coroutines.launch
 
 /**
  * Opens a server session's browser for a login card: the tab already on `site`, else `url` in a new
- * one, taken for this phone. Provided by the screen that presents the live browser page; null where
- * this build has none, and the card says so.
+ * one, taken for this phone, then shown. Provided by `App`, which presents the live page; null
+ * elsewhere, and the card says so.
  */
-val LocalOpenServerBrowser = staticCompositionLocalOf<((key: SessionKey, site: String, url: String) -> Unit)?> { null }
+val LocalOpenServerBrowser = staticCompositionLocalOf<(suspend (key: SessionKey, site: String, url: String) -> Unit)?> { null }
 
 /**
  * An agent asking the reader to log in to a site with `wain browser ask`. Log in hands them the
@@ -66,6 +66,7 @@ fun LoginCard(key: SessionKey, request: LoginRequest, asker: SecretParty?, modif
     val scope = rememberCoroutineScope()
     val openBrowser = LocalOpenServerBrowser.current
     var declining by remember { mutableStateOf(false) }
+    var opening by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     // A relayed card drives its task's browser, where the phone can reach that task.
     val target = if (request.task == null) key else asker?.key
@@ -145,13 +146,24 @@ fun LoginCard(key: SessionKey, request: LoginRequest, asker: SecretParty?, modif
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 FilledButton(
                     "Log in",
-                    enabled = canLogIn && !declining,
+                    enabled = canLogIn && !declining && !opening,
                     modifier = Modifier.alpha(if (canLogIn) 1f else 0.5f),
                     icon = { Icon(Icons.AutoMirrored.Filled.Login, null, Modifier.size(18.dp), tint = Wain.onPrimary) },
                 ) {
                     val open = openBrowser ?: return@FilledButton
-                    open(target ?: return@FilledButton, request.site, request.url)
-                    Analytics.feature("browser_takeover", via = "ask")
+                    val on = target ?: return@FilledButton
+                    opening = true
+                    error = null
+                    scope.launch {
+                        try {
+                            open(on, request.site, request.url)
+                            Analytics.feature("browser_takeover", via = "ask")
+                        } catch (e: Exception) {
+                            error = sentence(e.message ?: "Couldn't open the browser")
+                        } finally {
+                            opening = false
+                        }
+                    }
                 }
                 error?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.destructive)) }
             }

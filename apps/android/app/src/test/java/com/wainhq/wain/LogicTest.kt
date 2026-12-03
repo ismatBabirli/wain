@@ -17,6 +17,7 @@ import com.wainhq.wain.model.stripSender
 import com.wainhq.wain.model.summaryLabel
 import com.wainhq.wain.net.parseConnectLine
 import com.wainhq.wain.store.serverId
+import com.wainhq.wain.store.siteOf
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.SessionItem
@@ -145,6 +146,14 @@ class LogicTest {
         val line = second.segments.single().cards.single()
         assertEquals("used", line.answer?.outcome)
         assertEquals(1, second.rows)
+    }
+
+    /** A card's Log in finds the agent's tab by the site the server named, `www.` and all. */
+    @Test
+    fun siteOfMatchesTheServersHost() {
+        assertEquals("linear.app", siteOf("https://www.linear.app/login?next=/"))
+        assertEquals("localhost", siteOf("http://localhost:7563/board.html"))
+        assertEquals("", siteOf("about:blank"))
     }
 
     @Test

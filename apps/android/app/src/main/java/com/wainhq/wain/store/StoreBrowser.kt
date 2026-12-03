@@ -34,6 +34,12 @@ import kotlinx.serialization.json.JsonElement
 /** A drive's stage: CSS pixels, the screen's density, and whether the page lays out for a phone. */
 data class BrowserMetrics(val width: Int, val height: Int, val scale: Double, val mobile: Boolean = true) {
     val args: Array<Pair<String, Any?>> get() = arrayOf("width" to width, "height" to height, "scale" to scale, "mobile" to mobile)
+
+    companion object {
+        /** The screen less the page's chrome: what a take starts at before the page measures its stage. */
+        fun screen(m: android.util.DisplayMetrics) =
+            BrowserMetrics((m.widthPixels / m.density).toInt(), (m.heightPixels / m.density).toInt() - 200, m.density.toDouble().coerceIn(1.0, 4.0))
+    }
 }
 
 /** This phone's own drive of a session's browser, kept so a reconnect can take it back. */
@@ -165,6 +171,22 @@ suspend fun Store.browserEditable(c: Connection, key: SessionKey, tab: Int): Boo
 suspend fun Store.openInBrowser(c: Connection, key: SessionKey, site: String): Int =
     c.call("server_browser_open", jsonOf("sessionId" to key.id, "url" to site), timeoutMs = 90_000).ok["tab"].int
         ?: throw WainError("The server opened no tab")
+
+/**
+ * Takes the browser for a login card (#168; desktop `takeForLogin`): the agent's own tab on
+ * `site` first, else any tab on it, else `url` opened fresh. Answers the tab.
+ */
+suspend fun Store.takeForLogin(c: Connection, key: SessionKey, site: String, url: String, metrics: BrowserMetrics, device: String): Int {
+    val held = browserState.lists[key]
+    val onSite = held?.tabs.orEmpty().filter { siteOf(it.url) == site }
+    val tab = (onSite.firstOrNull { it.id == held?.agentTab } ?: onSite.firstOrNull())?.id ?: openInBrowser(c, key, url)
+    takeBrowser(c, key, tab, metrics, device)
+    return tab
+}
+
+/** A page's site as a login card names it: the host without `www.`, as the server reads it. */
+fun siteOf(url: String): String =
+    runCatching { java.net.URI(url).host }.getOrNull().orEmpty().removePrefix("www.")
 
 /** `back` or `reload`, the driver's own. */
 suspend fun Store.navBrowser(c: Connection, key: SessionKey, tab: Int, verb: String) {

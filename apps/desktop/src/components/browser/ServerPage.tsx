@@ -180,7 +180,7 @@ export default function ServerPage({
           <span className="font-medium">You're driving</span>
           <span className="text-muted-foreground">·</span>
           <span className="min-w-0 flex-1 truncate text-muted-foreground">
-            {busy ? "The agent is paused" : "No agent is waiting"}
+            {login ? "The agent waits for this login" : busy ? "The agent is paused" : "No agent is waiting"}
           </span>
           {lag !== null && (
             <span className="shrink-0 pr-1.5 text-muted-foreground">

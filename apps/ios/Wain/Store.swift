@@ -829,6 +829,11 @@ final class Store {
     /// Every card a session is stopped on: permission and question cards, then secret ones.
     func cards(_ key: SessionKey) -> [AgentEvent] { (asks[key] ?? []) + (secretAsks[key] ?? []) }
 
+    /// Whether the session's agent waits on a login card of its own (#168).
+    func asksLogin(_ key: SessionKey) -> Bool {
+        secretAsks[key]?.contains { if case .loginRequested = $0.payload { true } else { false } } ?? false
+    }
+
     /// Each bot chat's newest reply and unread count, read off the log's end by its server.
     private(set) var previews: [SessionKey: BotPreview] = [:] { didSet { keepList() } }
 

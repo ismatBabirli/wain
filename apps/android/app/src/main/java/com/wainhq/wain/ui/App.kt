@@ -32,8 +32,11 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.net.PairLink
+import com.wainhq.wain.store.BrowserMetrics
 import com.wainhq.wain.store.NewTask
 import com.wainhq.wain.store.Store
+import com.wainhq.wain.store.takeForLogin
+import com.wainhq.wain.wire.WainError
 import com.wainhq.wain.push.Presence
 import com.wainhq.wain.push.Push
 
@@ -114,6 +117,13 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         }
     }
     val forward = remember { mutableStateOf(true) }
+    // A login card's page, driven by this phone (#168).
+    val login = remember { mutableStateOf<Pair<SessionKey, Int>?>(null) }
+    val screen = LocalContext.current.resources.displayMetrics
+    val openLogin: suspend (SessionKey, String, String) -> Unit = { key, site, url ->
+        val c = store.connection(key.server) ?: throw WainError("${store.name(key.server)} isn't connected")
+        login.value = key to store.takeForLogin(c, key, site, url, BrowserMetrics.screen(screen), BROWSER_DEVICE)
+    }
     fun push(r: Route) { forward.value = true; stack.add(r) }
     fun pop() { if (stack.size > 1) { forward.value = false; stack.removeAt(stack.lastIndex) } }
 
@@ -205,7 +215,12 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         } }
     }
 
-    CompositionLocalProvider(LocalNewTask provides task, LocalOpenSession provides { push(Route.Session(it)) }) { Box(Modifier.fillMaxSize()) {
+    CompositionLocalProvider(
+        LocalNewTask provides task,
+        LocalOpenSession provides { push(Route.Session(it)) },
+        LocalOpenServerBrowser provides openLogin,
+    ) { Box(Modifier.fillMaxSize()) {
+        login.value?.let { (key, tab) -> ServerBrowserPage(key, tab) { login.value = null } }
         AnimatedContent(
             if (paned) Route.List else stack.last(),
             transitionSpec = {
