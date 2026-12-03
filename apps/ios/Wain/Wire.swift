@@ -169,6 +169,8 @@ struct Welcome: Decodable {
     let app: Bool?
     /// Its sessions' browsers can be watched and driven (#168); absent from a server to update.
     let liveBrowser: Int?
+    /// `get_integrations` names the Linear workspace and an issue link may open on the issue screen (#191).
+    let issueLinks: Int?
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }

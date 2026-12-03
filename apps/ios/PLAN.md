@@ -189,6 +189,15 @@ phone reads and drives it over the same WebSocket the desktop uses
     right there (`send_msg` with `issueIds`) on a checkout of the issue's
     repo, cloned if none, any project for Linear's; the task then opens.
     Linear connects by pasting a key.
+  - Issues named in a chat (#191, `IssueLinks.swift`, the desktop's
+    `issueLinks.ts` held to its `issueLinks.fixture.json` by
+    `IssueLinksTests`): in a bot's or a task's reply a bare `PLO-637` links
+    where PLO is a team of the tracker server's Linear workspace
+    (`get_integrations`' `linearWorkspace`, read as that server comes up and
+    on a pull here), and so does `owner/repo#84`. A tap on a readable ticket,
+    or an attached repo's issue, opens the issue screen in a sheet over the
+    chat; every PR, and anything unread within 1.5s, opens Safari. A server
+    whose welcome lacks `issueLinks` sends every link to Safari.
 
 Left out: push, attachments, the Diff/Files/Browser views,
 forks, settle/pin, the settled list, spaces.
