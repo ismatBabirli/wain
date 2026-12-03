@@ -105,6 +105,7 @@ struct RootView: View {
             .onChange(of: width != .regular && !(nav.paths[nav.tab] ?? []).isEmpty, initial: true) { _, hidden in
                 Task { TabBarTint.hide(hidden) }
             }
+            .overlay { if let p = nav.groupPrompt { GroupNamePrompt(prompt: p) { nav.groupPrompt = nil }.id(p.id) } }
             .sheet(item: $nav.sheet) { s in
                 switch s {
                 case .settings(let server): SettingsView(focus: server)
@@ -116,13 +117,18 @@ struct RootView: View {
                 case .newBot: BotSheet(editing: nil) { key in nav.tab = .bots; nav.open(.session(key)) }
                 }
             }
-            .onChange(of: nav.onScreen(store), initial: true) { _, now in Push.shared.viewing = now }
+            .onChange(of: nav.onScreen(store), initial: true) { _, now in
+                Push.shared.viewing = now
+                // A bot opened from outside the list, a push or Home, is seen in its group on the way back.
+                BotFolds.open(now.flatMap(store.bot)?.group)
+            }
             .onChange(of: phase, initial: true) { _, now in Push.shared.active = now == .active }
             .onChange(of: Push.shared.opening, initial: true) { _, key in
                 guard let key else { return }
                 Push.shared.opening = nil
                 nav.sheet = nil
-                if case .bot = nav.tab { nav.tab = .home }
+                // A bot's chat lands on Bots, so Back is its group in the list.
+                if store.bot(key) != nil { nav.tab = .bots } else if case .bot = nav.tab { nav.tab = .home }
                 nav.open(.session(key))
             }
             // Removed, a machine no longer narrows the tabs.

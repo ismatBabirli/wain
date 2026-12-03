@@ -43,6 +43,8 @@ struct BotListRow: View {
     let bot: Bot
     /// None until its first message: Wain Bot opens on its welcome with no session behind it.
     let chat: SessionKey?
+    /// Its name inside a group, the group's name off the front (`shortNames`); the whole name elsewhere.
+    var label: String? = nil
 
     var body: some View {
         let item = chat.flatMap { store.items[$0] }
@@ -55,7 +57,7 @@ struct BotListRow: View {
                 .overlay(alignment: .bottomTrailing) { badge(asking: asking, unread: unread, replies: preview?.replies ?? 0) }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Theme.Space.s) {
-                    Text(bot.name)
+                    Text(label ?? bot.name)
                         .font(unread ? Theme.Font.body.font.weight(.semibold) : Theme.Font.body.font)
                         .foregroundStyle(Theme.text)
                         .lineLimit(1)
