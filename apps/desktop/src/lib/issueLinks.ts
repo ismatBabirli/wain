@@ -149,20 +149,25 @@ export type IssueRoute = { issue: IssueRef | null; kind: IssueLinkKind; url: str
 export async function routeIssueLink(target: IssueTarget, ctx: RouteContext): Promise<IssueRoute> {
   const browser: IssueRoute = { issue: null, kind: target.kind, url: null };
   if (target.kind === "github_pr") return browser;
+  let asked = target.identifier;
   if (target.kind === "linear_ticket") {
     if (ctx.workspace?.urlKey.toLowerCase() !== target.workspace.toLowerCase()) return browser;
   } else {
     if (!ctx.githubConnected) return browser;
     const repo = target.repo.toLowerCase();
     const repos = await ctx.attachedRepos().catch(() => []);
-    if (!repos.some((r) => r.toLowerCase() === repo)) return browser;
+    const attached = repos.find((r) => r.toLowerCase() === repo);
+    if (!attached) return browser;
+    // Read under the attached repo's own spelling: the identifier the read
+    // answers with becomes the page's repo and the key its task links use.
+    asked = `${attached}${asked.slice(asked.lastIndexOf("#"))}`;
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), ctx.timeoutMs);
   });
-  const detail = await Promise.race([ctx.read(target.identifier).catch(() => null), late]);
+  const detail = await Promise.race([ctx.read(asked).catch(() => null), late]);
   clearTimeout(timer);
   if (!detail) return browser;
   // `gh issue view` answers a PR's number too, with its `/pull/` URL.

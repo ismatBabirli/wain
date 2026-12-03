@@ -128,9 +128,12 @@ describe("routeIssueLink", () => {
     expect((await routeIssueLink(ticket, ctx({ read: slow, timeoutMs: 10 }))).issue).toBeNull();
   });
 
-  it("opens a GitHub issue in an attached repo, matched without case", async () => {
-    const read = async () => detail({ tracker: "github", identifier: "acme/app#12", url: "https://github.com/acme/app/issues/12" });
-    expect((await routeIssueLink(issue, ctx({ read }))).issue?.identifier).toBe("acme/app#12");
+  it("opens a GitHub issue in an attached repo, matched without case, read under the repo's own spelling", async () => {
+    const read = vi.fn(async (identifier: string) =>
+      detail({ tracker: "github", identifier, url: "https://github.com/Acme/App/issues/12" }),
+    );
+    expect((await routeIssueLink(issue, ctx({ read }))).issue?.identifier).toBe("Acme/App#12");
+    expect(read).toHaveBeenCalledWith("Acme/App#12");
   });
 
   it("sends a GitHub issue elsewhere, or with GitHub off, to the browser", async () => {
