@@ -4,13 +4,13 @@
   "libs": {
     "x86_64": {
       "url": "https://downloads.wainhq.com/browser-pack/2/wain-browser-libs-2-x86_64.zip",
-      "size": 12496440,
-      "sha256": "2b6af7655679008020c3bb38045cc38baa2dc54976987218bd23485c68ac62c3"
+      "size": 12496766,
+      "sha256": "aded246dd0ff1e4f7768e6e7910914354cdc07cc924bb9dedd172e3b05db54e5"
     },
     "aarch64": {
       "url": "https://downloads.wainhq.com/browser-pack/2/wain-browser-libs-2-aarch64.zip",
-      "size": 1,
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      "size": 12083172,
+      "sha256": "54ca1f9c9dc8ec3630eea17cd705fab941b7b394c24415d7baed7be3bf5152dd"
     }
   },
   "display": {
@@ -21,8 +21,8 @@
     },
     "aarch64": {
       "url": "https://downloads.wainhq.com/browser-pack/2/wain-browser-display-2-aarch64.zip",
-      "size": 1,
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      "size": 1801064,
+      "sha256": "ea9c395d39dfa3b73e1c5e00f5d25ea7ecc2f37425306d512edef76fe42d0d7a"
     }
   },
   "fonts": {
