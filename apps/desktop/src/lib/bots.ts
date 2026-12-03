@@ -97,17 +97,70 @@ export function shortNames(names: readonly string[], group: string): string[] {
   );
 }
 
-/// Every bot's place once `bot` sits at `to` among its own group's bots, read
-/// in drawn order, so a group whose first bot moves keeps its place. With no
+/// Every bot's place once `bot` sits at `to` among `group`'s bots, its own
+/// unless named, read in drawn order. The groups are taken before the bot
+/// leaves its own, so a group whose first bot moves keeps its place. With no
 /// groups, `to` is its place in the whole list.
-export function placesAfterMove(list: readonly Bot[], bot: Bot, to: number): Map<string, number> {
+export function placesAfterMove(
+  list: readonly Bot[],
+  bot: Bot,
+  to: number,
+  group: string | null | undefined = bot.group,
+): Map<string, number> {
   const sections = botSections(list, (b) => b);
-  const own = sections.find((s) => s.items.some((b) => b.id === bot.id));
-  if (own) {
-    own.items = own.items.filter((b) => b.id !== bot.id);
-    own.items.splice(to, 0, bot);
+  for (const s of sections) s.items = s.items.filter((b) => b.id !== bot.id);
+  const key = groupKey(group);
+  let into = sections.find((s) => s.key === key);
+  if (!into) {
+    // The ungrouped run, which is drawn first, had no bots before this one.
+    into = { key, name: group?.trim() || null, items: [] };
+    if (key) sections.push(into);
+    else sections.unshift(into);
   }
+  into.items.splice(to, 0, bot);
   return new Map(sections.flatMap((s) => s.items).map((b, i) => [b.id, i]));
+}
+
+/// Every bot's place once the group `key` names is the `to`th run drawn, its
+/// bots in the order they had. The ungrouped run is always drawn first, so a
+/// group can never be put above it.
+export function placesAfterGroupMove(list: readonly Bot[], key: string, to: number): Map<string, number> {
+  const sections = botSections(list, (b) => b);
+  const from = sections.findIndex((s) => s.key === key);
+  if (from >= 0) sections.splice(to, 0, ...sections.splice(from, 1));
+  return new Map(sections.flatMap((s) => s.items).map((b, i) => [b.id, i]));
+}
+
+/// One thing the sidebar's bot drag passes over, in drawn order: a group's
+/// header where `item` is null, else a bot. A collapsed group is its header
+/// alone, and the ungrouped run has none.
+export type BotSlot<T> = { section: BotSection<T>; item: T | null };
+
+export function botSlots<T>(sections: readonly BotSection<T>[], collapsed: readonly string[]): BotSlot<T>[] {
+  return sections.flatMap((section) => [
+    ...(section.key ? [{ section, item: null }] : []),
+    ...(section.key && collapsed.includes(section.key) ? [] : section.items.map((item) => ({ section, item }))),
+  ]);
+}
+
+/// Where a bot dragged from `from` to `to` among `slots` lands: in the group
+/// whose header is the nearest above it, at the count of bots between, or
+/// ungrouped above every header. Right under a collapsed group's header is
+/// that group's first place.
+export function dropTarget<T>(
+  slots: readonly BotSlot<T>[],
+  from: number,
+  to: number,
+): { group: string | null; place: number } {
+  const next = [...slots];
+  next.splice(to, 0, ...next.splice(from, 1));
+  let group: string | null = null;
+  let place = 0;
+  for (const slot of next.slice(0, to)) {
+    if (slot.item === null) [group, place] = [slot.section.name, 0];
+    else place++;
+  }
+  return { group, place };
 }
 
 /// Whether `server` stores groups. A remote before #183 answers
@@ -138,29 +191,82 @@ export async function setBotGroup(list: readonly Bot[], group: string | null): P
   return took.every(Boolean);
 }
 
-/// The sidebar's drag: moves `bot` to `to` within its group and tells each
-/// server whose bots moved where they sit now. The order lives on the bots' own servers, which
-/// every client already reads, so a phone shows it too (#63). Drawn at once;
-/// a server that refuses is read again, which puts its bots back.
-export async function moveBot(bot: Bot, to: number): Promise<void> {
-  const places = placesAfterMove(bots, bot, to);
-  const writes: [ServerId, Record<string, number>][] = [];
+/// The sidebar's drag: moves `bot` to `to` among `group`'s bots, its own
+/// unless named, and tells each server whose bots moved where they sit now.
+/// The order lives on the bots' own servers, which every client already
+/// reads, so a phone shows it too (#63). Drawn at once; a server that refuses
+/// is read again, which puts its bots back.
+/// Answers whether every server took it.
+export async function moveBot(bot: Bot, to: number, group: string | null | undefined = bot.group): Promise<boolean> {
+  const name = group?.trim() || undefined;
+  const regroup = groupKey(name) !== groupKey(bot.group) ? bot : undefined;
+  return place(placesAfterMove(bots, bot, to, name ?? null), regroup && { bot: regroup, group: name });
+}
+
+/// The drag of a group's header: the group `key` names becomes the `to`th
+/// run drawn, every server told its own bots' places.
+export function moveBotGroup(key: string, to: number): Promise<boolean> {
+  return place(placesAfterGroupMove(bots, key, to));
+}
+
+/// Writes `places`, and `regroup`'s new group first on its own server, drawn
+/// at once.
+async function place(places: Map<string, number>, regroup?: { bot: Bot; group: string | undefined }): Promise<boolean> {
+  const writes: Promise<boolean>[] = [];
   for (const [server, list] of byServer) {
     const moved = list.filter((b) => places.has(b.id) && b.order !== places.get(b.id));
-    if (moved.length === 0) continue;
-    writes.push([server, Object.fromEntries(moved.map((b) => [b.id, places.get(b.id)!]))]);
-    byServer.set(server, list.map((b) => (moved.includes(b) ? { ...b, order: places.get(b.id) } : b)));
+    const filed = regroup && list.find((b) => b.id === regroup.bot.id);
+    if (moved.length === 0 && !filed) continue;
+    const at = Object.fromEntries(moved.map((b) => [b.id, places.get(b.id)!]));
+    byServer.set(
+      server,
+      list.map((b) =>
+        b === filed
+          ? { ...b, order: places.get(b.id), group: regroup!.group }
+          : moved.includes(b)
+            ? { ...b, order: places.get(b.id) }
+            : b,
+      ),
+    );
+    writes.push(
+      writing(server, async () => {
+        // The group goes first: a server refusing it holds the bot where it was.
+        if (filed) await invoke("set_bot_group", { ids: [filed.id], group: regroup!.group ?? null }, server);
+        if (moved.length) await invoke("set_bot_order", { places: at }, server);
+      }),
+    );
   }
   rebuild();
-  await Promise.all(
-    writes.map(([server, at]) =>
-      invoke("set_bot_order", { places: at }, server).catch(() => refreshBots(server)),
-    ),
+  return (await Promise.all(writes)).every(Boolean);
+}
+
+// Writes in flight on each server, and the reads put off behind them. A move
+// into another group is two writes, each announcing `bots_changed`, and a
+// read between them would draw the bot in its new group at its old place.
+const busy = new Map<ServerId, number>();
+const owed = new Set<ServerId>();
+
+/// Runs `write` against `server` with its reads held until the last write
+/// there answers, then reads it once. A refusal reads it again whatever
+/// else was written, which puts its bots back.
+async function writing(server: ServerId, write: () => Promise<unknown>): Promise<boolean> {
+  busy.set(server, (busy.get(server) ?? 0) + 1);
+  const took = await write().then(
+    () => true,
+    () => false,
   );
+  busy.set(server, busy.get(server)! - 1);
+  if (!took) owed.add(server);
+  if (!busy.get(server) && owed.delete(server)) await refreshBots(server);
+  return took;
 }
 
 /// Reads `server`'s list again, after a write or on its connect.
 export async function refreshBots(server: ServerId = LOCAL): Promise<void> {
+  if (busy.get(server)) {
+    owed.add(server);
+    return;
+  }
   try {
     byServer.set(server, await invoke<Bot[]>("list_bots", {}, server));
     answered.add(server);

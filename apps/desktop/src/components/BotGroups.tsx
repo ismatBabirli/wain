@@ -75,12 +75,15 @@ export function BotGroupHeader({
   onNew,
   onRename,
   onUngroup,
+  onDragStart,
 }: {
   name: string;
   /// Every group's name, so a rename onto another is refused.
   groups: readonly string[];
   collapsed: boolean;
   rollUp: RollUp;
+  /// The press that, past the drag's dead zone, carries the whole group.
+  onDragStart?: (e: React.PointerEvent<HTMLElement>) => void;
   onToggle: () => void;
   onNew?: () => void;
   onRename: (name: string) => void;
@@ -98,13 +101,17 @@ export function BotGroupHeader({
         <ContextMenuTrigger asChild>
           <div className="group/heading flex h-6 shrink-0 items-center rounded-md pr-0.5 text-ui text-muted-foreground/70">
             <TooltipTrigger asChild>
+              {/* A press on the name drags the group, a click folds it. The
+                  drag holds the pointer on what was pressed, and a click
+                  only reaches that, so the press is the button's own. */}
               <button
                 type="button"
+                onPointerDown={onDragStart}
                 onClick={onToggle}
                 aria-expanded={!collapsed}
                 aria-label={label}
                 // Hover stops short of `--foreground`, as `HeadingRow`'s does.
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 self-stretch rounded-md text-left transition-colors duration-150 hover:text-foreground/75 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+                className="flex min-w-0 flex-1 cursor-pointer touch-none items-center gap-1 self-stretch rounded-md text-left transition-colors duration-150 hover:text-foreground/75 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
               >
                 <Ticks asking={collapsed && rollUp.asking} unread={collapsed && rollUp.unread} className="-mr-1" />
                 <span className="truncate">{name}</span>

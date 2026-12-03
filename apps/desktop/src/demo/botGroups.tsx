@@ -356,13 +356,15 @@ function openMenu() {
 }
 window.addEventListener("hashchange", openMenu);
 
-// Nor a drag: `#drag=<text>` presses that row and carries it one row down,
-// held for a screenshot, and `#drop` lets go.
+// Nor a drag: `#drag=<text>` presses that row or group header and carries it
+// one row down, `#drag=<text>><target>` carries its middle onto the top of
+// the row or header reading `<target>`, held for a screenshot, and `#drop`
+// lets go.
 let held: { el: Element; x: number; y: number } | null = null;
 const pointer = (x: number, y: number, buttons: number) =>
   ({ pointerId: 1, pointerType: "mouse", isPrimary: true, bubbles: true, button: 0, buttons, clientX: x, clientY: y }) as const;
 window.addEventListener("hashchange", async () => {
-  const text = decodeURIComponent(/^#drag=(.+)$/.exec(location.hash)?.[1] ?? "");
+  const [text, target] = decodeURIComponent(/^#drag=(.+)$/.exec(location.hash)?.[1] ?? "").split(">");
   if (location.hash === "#drop" && held) {
     held.el.dispatchEvent(new PointerEvent("pointerup", pointer(held.x, held.y, 0)));
     held = null;
@@ -372,12 +374,15 @@ window.addEventListener("hashchange", async () => {
   const box = el.getBoundingClientRect();
   const x = box.x + 40;
   const y0 = box.y + box.height / 2;
+  const onto = target ? rowWith(target) : undefined;
+  const dy = onto ? onto.getBoundingClientRect().y - y0 : box.height * 1.2;
+  const steps = onto ? 40 : 10;
   el.dispatchEvent(new PointerEvent("pointerdown", pointer(x, y0, 1)));
-  for (let i = 1; i <= 10; i++) {
-    el.dispatchEvent(new PointerEvent("pointermove", pointer(x, y0 + (box.height * 1.2 * i) / 10, 1)));
+  for (let i = 1; i <= steps; i++) {
+    el.dispatchEvent(new PointerEvent("pointermove", pointer(x, y0 + (dy * i) / steps, 1)));
     await new Promise(requestAnimationFrame);
   }
-  held = { el, x, y: y0 + box.height * 1.2 };
+  held = { el, x, y: y0 + dy };
 });
 
 // The asking bot's card, sent once the app listens, as a live turn's would be.

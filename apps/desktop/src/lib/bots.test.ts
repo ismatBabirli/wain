@@ -7,12 +7,15 @@ import {
   botNamed,
   botSections,
   botSession,
+  botSlots,
   drawnBots,
+  dropTarget,
   greetingOf,
   groupKey,
   groupNameProblem,
   inBotTree,
   inOrder,
+  placesAfterGroupMove,
   placesAfterMove,
   previewLine,
   shortName,
@@ -192,6 +195,79 @@ describe("bot groups", () => {
       ["wain", ["a2", "a1"]],
       ["jango", ["b1", "b2"]],
     ]);
+  });
+
+  const drawn = (list: readonly Bot[], places: Map<string, number>, group?: [string, string | undefined]) =>
+    botSections(
+      inOrder(list.map((b) => ({ ...b, order: places.get(b.id), group: b.id === group?.[0] ? group[1] : b.group }))),
+      (b) => b,
+    ).map((s) => [s.key, ids(s.items)]);
+
+  it("moves a bot into another group at its place, and its old group stays where it was", () => {
+    // Drawn: Wain (a1, a2), then Jango (b1). Wain's first bot leaves it.
+    const list = [bot("a1", "Wain"), bot("b1", "Jango"), bot("a2", "Wain")];
+    expect(drawn(list, placesAfterMove(list, list[0], 1, "Jango"), ["a1", "Jango"])).toEqual([
+      ["wain", ["a2"]],
+      ["jango", ["b1", "a1"]],
+    ]);
+  });
+
+  it("ungroups a bot onto the front of the list, with no ungrouped run before it", () => {
+    const list = [bot("a1", "Wain"), bot("b1", "Jango")];
+    expect(drawn(list, placesAfterMove(list, list[1], 0, null), ["b1", undefined])).toEqual([
+      [null, ["b1"]],
+      ["wain", ["a1"]],
+    ]);
+  });
+
+  it("moves a whole group, its bots kept in order, below the ungrouped run", () => {
+    const list = [bot("u"), bot("a1", "Wain"), bot("a2", "Wain"), bot("b1", "Jango"), bot("c1", "Chatale AI")];
+    expect(drawn(list, placesAfterGroupMove(list, "chatale ai", 1))).toEqual([
+      [null, ["u"]],
+      ["chatale ai", ["c1"]],
+      ["wain", ["a1", "a2"]],
+      ["jango", ["b1"]],
+    ]);
+    expect(drawn(list, placesAfterGroupMove(list, "wain", 3))).toEqual([
+      [null, ["u"]],
+      ["jango", ["b1"]],
+      ["chatale ai", ["c1"]],
+      ["wain", ["a1", "a2"]],
+    ]);
+  });
+});
+
+describe("dropTarget", () => {
+  const bot = (id: string, group?: string): Bot => ({ id, name: id, path: `/b/${id}`, created: "", group });
+  // Drawn: u1; Wain (w1, w2); Chatale AI, collapsed over c1; Jango (j1).
+  const list = [bot("u1"), bot("w1", "Wain"), bot("w2", "Wain"), bot("c1", "Chatale AI"), bot("j1", "Jango")];
+  const slots = botSlots(botSections(list, (b) => b), ["chatale ai"]);
+  const at = (id: string) => slots.findIndex((s) => s.item?.id === id);
+
+  it("passes over every header and the drawn bots, a collapsed group's header alone", () => {
+    expect(slots.map((s) => s.item?.id ?? `[${s.section.name}]`)).toEqual([
+      "u1", "[Wain]", "w1", "w2", "[Chatale AI]", "[Jango]", "j1",
+    ]);
+  });
+
+  it("lands a bot in the group whose header is nearest above it, at the bots between", () => {
+    expect(dropTarget(slots, at("j1"), 3)).toEqual({ group: "Wain", place: 1 });
+    expect(dropTarget(slots, at("w1"), 6)).toEqual({ group: "Jango", place: 1 });
+    expect(dropTarget(slots, at("u1"), 1)).toEqual({ group: "Wain", place: 0 });
+    expect(dropTarget(slots, at("w2"), 2)).toEqual({ group: "Wain", place: 0 });
+  });
+
+  it("ungroups a bot dropped above every header, and files one under a collapsed group's first", () => {
+    expect(dropTarget(slots, at("j1"), 1)).toEqual({ group: null, place: 1 });
+    expect(dropTarget(slots, at("w1"), 4)).toEqual({ group: "Chatale AI", place: 0 });
+    const grouped = botSlots(botSections(list.slice(1), (b) => b), []);
+    expect(dropTarget(grouped, grouped.length - 1, 0)).toEqual({ group: null, place: 0 });
+  });
+
+  it("is the bot's place in the whole list where nothing is grouped", () => {
+    const flat = botSlots(botSections([bot("a"), bot("b"), bot("c")], (b) => b), []);
+    expect(dropTarget(flat, 2, 0)).toEqual({ group: null, place: 0 });
+    expect(dropTarget(flat, 0, 2)).toEqual({ group: null, place: 2 });
   });
 });
 

@@ -1,5 +1,5 @@
 import { Cog6ToothIcon, FolderIcon, SignalSlashIcon, Square3Stack3DIcon } from "@heroicons/react/16/solid";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -26,10 +26,13 @@ import { TypingDots } from "@/components/chat/BotTranscript";
 import {
   botAt,
   botSections,
+  botSlots,
+  dropTarget,
   greetingOf,
   groupKey,
   groupsOn,
   moveBot,
+  moveBotGroup,
   previewLine,
   serverOfBot,
   setBotGroup,
@@ -2214,7 +2217,8 @@ function botState(
 
 /// The bots, in the order the reader dragged them into: the ungrouped run,
 /// then each group under its header (#183). With no groups it is the one run
-/// it always was.
+/// it always was. A bot drags anywhere among them, into another group or out
+/// of every group, and a header drags its whole group.
 function BotList({
   bots,
   collapsedGroups,
@@ -2227,8 +2231,13 @@ function BotList({
   onCollapsedGroupsChange: (next: string[]) => void;
   onNewBot?: (group?: string) => void;
 }) {
+  const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, iconOnly } = props;
   const sections = useMemo(() => botSections(bots, (b) => b.bot), [bots]);
   const groups = sections.flatMap((s) => (s.name ? [s.name] : []));
+  // What a bot's drag passes over, headers included, so a drop reads back as
+  // a group and a place in it.
+  const slots = useMemo(() => botSlots(sections, collapsedGroups), [sections, collapsedGroups]);
+  const slotOf = new Map(slots.map((s, i) => [s.item ?? s.section, i]));
   useServers();
   const blocked = (bot: Bot) => {
     const server = serverOfBot(bot);
@@ -2245,8 +2254,54 @@ function BotList({
     void setBotGroup([bot], group).then((took) => took && group && trackFeature("bot_grouped"));
   };
 
+  const rows = useDragReorder(
+    slots,
+    (s) => s.item?.bot.id ?? `group:${s.section.key}`,
+    (s, delta, to) => {
+      const bot = s.item!.bot;
+      const { group, place } = dropTarget(slots, to - delta, to);
+      const key = groupKey(group);
+      if (key && collapsedGroups.includes(key)) collapse(key, false);
+      const filed = !!key && key !== groupKey(bot.group);
+      return moveBot(bot, place, group).then((took) => took && filed && trackFeature("bot_grouped"));
+    },
+    "y",
+    undefined,
+    true,
+    {
+      select: "[data-bot-slot]",
+      // A bot whose server cannot store a group stays among its own run's bots.
+      span: (from) => {
+        const { section, item } = slots[from];
+        if (!item || groupsOn(serverOfBot(item.bot))) return [0, slots.length - 1];
+        const own = slots.flatMap((s, i) => (s.section === section && s.item ? [i] : []));
+        return [own[0], own[own.length - 1]];
+      },
+    },
+  );
+  // A header carries its group among the groups, never above the ungrouped run.
+  const lead = sections[0]?.key ? 0 : 1;
+  const heads = useDragReorder(
+    sections,
+    (s) => s.key ?? "",
+    (s, _delta, to) => moveBotGroup(s.key!, to),
+    "y",
+    undefined,
+    true,
+    { span: () => [lead, sections.length - 1] },
+  );
+  // Both drags measure the one list: the groups are its children, the
+  // headers and bots its `data-bot-slot`s.
+  const list = (el: HTMLDivElement | null) => {
+    rows.list.current = el;
+    heads.list.current = el;
+  };
+  const glide = "transition-transform duration-150 ease-out";
+
+  // Every group's header leads with the 16px break, so groups are alike to
+  // the header drag; the list's own top margin stands in for the first's.
   return (
-    <div data-rail-keep className="mt-4 flex flex-col px-2">
+    <div ref={list} data-rail-keep className={cn("flex flex-col px-2", !sections[0]?.key && "mt-4")}>
       {sections.map((section, i) => {
         const collapsed = !!section.key && collapsedGroups.includes(section.key);
         const states = section.items.map((entry) => botState(entry, props));
@@ -2256,17 +2311,31 @@ function BotList({
           working: states.some((s) => s.working),
         };
         const members = section.items.map((e) => e.bot);
+        // R1: inside a group a row names the role alone.
+        const names = section.name ? shortNames(members.map((b) => b.name), section.name) : undefined;
+        const head = slotOf.get(section);
+        const lifted = heads.drag?.from === i;
         return (
-          <Fragment key={section.key ?? ""}>
-            {i > 0 && <div aria-hidden className="h-4 shrink-0" />}
-            {section.key && section.name && (props.iconOnly ? (
-              collapsed && <BotGroupTile name={section.name} rollUp={rollUp} onOpen={() => collapse(section.key!, false)} />
-            ) : (
+          <div
+            key={section.key ?? ""}
+            style={{ transform: heads.offset(i) }}
+            className={cn("relative flex flex-col", heads.drag && !lifted && glide, lifted && "z-10")}
+          >
+            {/* A held group floats as a held row does, its break left out. */}
+            {lifted && (
+              <div aria-hidden className="absolute inset-x-0 top-4 bottom-0 rounded-md bg-popover shadow-(--shadow-button) backdrop-blur-xl" />
+            )}
+            {section.key && section.name && head !== undefined && (
+              <div data-bot-slot style={{ transform: rows.offset(head) }} className={cn("relative pt-4", rows.drag && glide)}>
+                {iconOnly ? (
+                  collapsed && <BotGroupTile name={section.name} rollUp={rollUp} onOpen={() => collapse(section.key!, false)} />
+                ) : (
               <BotGroupHeader
                 name={section.name}
                 groups={groups}
                 collapsed={collapsed}
                 rollUp={rollUp}
+                onDragStart={(e) => heads.start(e, i)}
                 onToggle={() => collapse(section.key!, !collapsed)}
                 onNew={onNewBot && (() => onNewBot(section.name!))}
                 onRename={(name) => {
@@ -2281,79 +2350,43 @@ function BotList({
                   void setBotGroup(members, null);
                 }}
               />
-            ))}
-            {!collapsed && (
-              <BotRun
-                {...props}
-                entries={section.items}
-                group={section.name}
-                groups={groups}
-                blocked={blocked}
-                onMove={move}
-              />
+                )}
+              </div>
             )}
-          </Fragment>
+            {!collapsed && (
+              <div className="flex flex-col gap-px">
+                {section.items.map((entry, j) => {
+                  const { bot, session, preview } = entry;
+                  const { status, unread, asking } = botState(entry, props);
+                  const at = slotOf.get(entry)!;
+                  return <BotRow
+                    key={bot.id}
+                    bot={bot}
+                    label={names?.[j]}
+                    preview={preview}
+                    sessionId={session?.sessionId}
+                    modified={session?.modified}
+                    status={status}
+                    unread={unread}
+                    asking={asking}
+                    active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
+                    onOpen={() => onOpenBot?.(bot)}
+                    onDelete={() => onDeleteBot?.(bot)}
+                    onEdit={() => onEditBot?.(bot)}
+                    groups={groups}
+                    groupBlocked={blocked(bot)}
+                    onMoveToGroup={(to) => move(bot, to)}
+                    iconOnly={iconOnly}
+                    onDragStart={(e) => rows.start(e, at)}
+                    transform={rows.offset(at)}
+                    held={rows.drag?.from === at}
+                    gliding={!!rows.drag && rows.drag.from !== at}
+                  />;
+                })}
+              </div>
+            )}
+          </div>
         );
-      })}
-    </div>
-  );
-}
-
-/// One run of bots, dragged within itself: a drop moves the bot among its
-/// own group's bots alone.
-function BotRun({
-  entries,
-  group,
-  groups,
-  blocked,
-  onMove,
-  ...props
-}: BotListProps & {
-  entries: BotEntry[];
-  group: string | null;
-  groups: readonly string[];
-  blocked: (bot: Bot) => string | null;
-  onMove: (bot: Bot, group: string | null) => void;
-}) {
-  const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, iconOnly } = props;
-  const { list, shown, drag, start, offset } = useDragReorder(
-    entries,
-    (b) => b.bot.id,
-    (b, _delta, to) => moveBot(b.bot, to),
-    "y",
-    undefined,
-    true,
-  );
-  // R1: inside a group a row names the role alone.
-  const names = group ? shortNames(shown.map((e) => e.bot.name), group) : undefined;
-  return (
-    <div ref={list} className="flex flex-col gap-px">
-      {shown.map((entry, i) => {
-        const { bot, session, preview } = entry;
-        const { status, unread, asking } = botState(entry, props);
-        return <BotRow
-          key={bot.id}
-          bot={bot}
-          label={names?.[i]}
-          preview={preview}
-          sessionId={session?.sessionId}
-          modified={session?.modified}
-          status={status}
-          unread={unread}
-          asking={asking}
-          active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
-          onOpen={() => onOpenBot?.(bot)}
-          onDelete={() => onDeleteBot?.(bot)}
-          onEdit={() => onEditBot?.(bot)}
-          groups={groups}
-          groupBlocked={blocked(bot)}
-          onMoveToGroup={(to) => onMove(bot, to)}
-          iconOnly={iconOnly}
-          onDragStart={(e) => start(e, i)}
-          transform={offset(i)}
-          held={drag?.from === i}
-          gliding={!!drag && drag.from !== i}
-        />;
       })}
     </div>
   );
@@ -2453,6 +2486,7 @@ function BotRow({
             prefetch.onPointerDown();
             onDragStart?.(e);
           }}
+          data-bot-slot
           style={transform ? { transform } : undefined}
           aria-label={iconOnly ? bot.name : undefined}
           className={cn(
