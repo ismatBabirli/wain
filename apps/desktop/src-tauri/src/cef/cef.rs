@@ -22,7 +22,8 @@
 //! under an id Wain mints, carried on its client, so the id outlives the
 //! browser: a discarded tab (`sweep`) is a browser closed and made again. A
 //! session's tabs share one `RequestContext` with its own cache path, so
-//! cookies are the session's and survive a discard.
+//! cookies are the session's and survive a discard. A login made on an
+//! agent's card is the exception, shared with every session (`logins.rs`).
 
 // Glob import on purpose: the `wrap_*!` macros name the `Impl*`/`Wrap*`
 // traits unqualified, so this is the one place a glob is load-bearing.
@@ -50,6 +51,8 @@ use tauri::Manager;
 pub mod automation;
 #[path = "history.rs"]
 mod history;
+#[path = "logins.rs"]
+pub mod logins;
 #[cfg(target_os = "linux")]
 #[path = "libcef.rs"]
 mod libcef;
@@ -413,6 +416,7 @@ fn start() -> Option<bool> {
         })
         .expect("cef sweep thread");
     eprintln!("cef: initialized");
+    logins::start_seed();
     Some(true)
 }
 
@@ -897,6 +901,7 @@ fn context_for(session: &str) -> Option<RequestContext> {
     let ctx = request_context_create_context(Some(&settings), None)?;
     PURGE_DUE.lock().unwrap().remove(session);
     map.insert(session.to_string(), ctx.clone());
+    logins::load(session, &ctx);
     Some(ctx)
 }
 

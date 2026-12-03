@@ -33,7 +33,7 @@ mod human;
 #[path = "live.rs"]
 pub mod live;
 #[path = "logins.rs"]
-mod logins;
+pub(crate) mod logins;
 #[path = "pack.rs"]
 mod pack;
 

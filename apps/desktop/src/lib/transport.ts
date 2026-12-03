@@ -245,6 +245,8 @@ export const APP_COMMANDS = new Set([
   "browser_devtools",
   "browser_pick",
   "browser_snapshot",
+  "browser_login_begin",
+  "browser_login_done",
   "chromium_status",
   "chromium_download",
   "chromium_remove",

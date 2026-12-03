@@ -21,10 +21,14 @@
 //!
 //! Page storage (localStorage, IndexedDB) is not carried, so a site keeping
 //! its login there is signed out in every other session.
+//!
+//! **The app's own browser keeps a jar of its own** (#215, `cef/logins.rs`):
+//! the same file shape and code, at `browser/logins/app.json`, since the app
+//! and the server are two processes and `JAR` serializes one.
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// What a cookie is known by: two with the same key are one cookie to
@@ -40,7 +44,7 @@ fn key(cookie: &Value) -> Key {
 /// A cookie `Storage.getCookies` answered, as `Storage.setCookies` takes it
 /// back: only `CookieParam`'s fields, and no expiry on a session cookie, or
 /// it would be set to expire at `-1`.
-pub(super) fn param(cookie: &Value) -> Value {
+pub(crate) fn param(cookie: &Value) -> Value {
     const KEPT: &[&str] = &[
         "name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme", "sourcePort",
         "partitionKey",
@@ -85,7 +89,7 @@ fn now_ms() -> u64 {
 
 /// What a drive did to the browser's cookies: set or changed, and removed.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Changes {
+pub(crate) struct Changes {
     pub set: Vec<Value>,
     pub removed: Vec<Value>,
 }
@@ -98,7 +102,7 @@ impl Changes {
 
 /// The cookies `after` holds that `before` did not, or held otherwise, and
 /// the ones it lost. Both as `param` shapes.
-pub(super) fn changes(before: &[Value], after: &[Value]) -> Changes {
+pub(crate) fn changes(before: &[Value], after: &[Value]) -> Changes {
     let before: HashMap<Key, Value> = before.iter().map(|c| (key(c), param(c))).collect();
     let after: HashMap<Key, Value> = after.iter().map(|c| (key(c), param(c))).collect();
     let mut set: Vec<Value> = after.iter().filter(|(k, c)| before.get(*k) != Some(*c)).map(|(_, c)| c.clone()).collect();
@@ -115,6 +119,13 @@ fn jar_path() -> PathBuf {
     super::browser_dir().join("logins").join("cookies.json")
 }
 
+/// The app's jar (#215): logins made in its own browser, for every session
+/// on this machine.
+#[cfg_attr(not(feature = "cef"), allow(dead_code))]
+pub(crate) fn app_jar_path() -> PathBuf {
+    super::browser_dir().join("logins").join("app.json")
+}
+
 fn own_path(session: &str) -> PathBuf {
     super::browser_dir().join(session).join("wain-cookies.json")
 }
@@ -124,8 +135,8 @@ fn own_path(session: &str) -> PathBuf {
 static JAR: Mutex<()> = Mutex::new(());
 
 /// Each cookie in the jar with when it was saved, in ms.
-fn read_jar() -> Vec<(u64, Value)> {
-    let Ok(text) = std::fs::read_to_string(jar_path()) else { return Vec::new() };
+fn read_jar(jar: &Path) -> Vec<(u64, Value)> {
+    let Ok(text) = std::fs::read_to_string(jar) else { return Vec::new() };
     let Ok(jar) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
     jar["cookies"]
         .as_array()
@@ -138,9 +149,14 @@ fn read_jar() -> Vec<(u64, Value)> {
 /// Folds a drive's changes into the jar and answers how many cookies it now
 /// holds. Expired cookies are dropped on the way.
 pub(super) fn keep(changes: &Changes) -> std::io::Result<usize> {
+    keep_in(&jar_path(), changes).map(|(count, _)| count)
+}
+
+/// [`keep`] into the jar at `path`, also answering when it saved them.
+pub(crate) fn keep_in(path: &Path, changes: &Changes) -> std::io::Result<(usize, u64)> {
     let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
-    let mut jar: HashMap<Key, (u64, Value)> = read_jar().into_iter().map(|(at, c)| (key(&c), (at, c))).collect();
+    let mut jar: HashMap<Key, (u64, Value)> = read_jar(path).into_iter().map(|(at, c)| (key(&c), (at, c))).collect();
     for cookie in &changes.removed {
         jar.insert(key(cookie), (now, tombstone(cookie)));
     }
@@ -152,12 +168,56 @@ pub(super) fn keep(changes: &Changes) -> std::io::Result<usize> {
     cookies.sort_by_key(|(_, c)| key(c));
     let count = cookies.iter().filter(|(_, c)| !removed(c)).count();
     let file = json!({ "cookies": cookies.into_iter().map(|(saved, cookie)| json!({ "saved": saved, "cookie": cookie })).collect::<Vec<_>>() });
-    let dir = jar_path().parent().map(PathBuf::from).unwrap_or_default();
+    let dir = path.parent().map(PathBuf::from).unwrap_or_default();
     std::fs::create_dir_all(&dir)?;
     // Logins, readable by this account alone.
     crate::platform::set_mode(&dir, 0o700)?;
-    crate::store::write_private_atomic(&jar_path(), file.to_string().as_bytes())?;
-    Ok(count)
+    crate::store::write_private_atomic(path, file.to_string().as_bytes())?;
+    Ok((count, now))
+}
+
+/// What the jar at `path` learned after `seen` (ms), sign-outs included, and
+/// when it last learned anything. A profile that took the jar up to `seen`
+/// takes these alone, so a cookie it rotated since is never set back.
+#[cfg_attr(not(feature = "cef"), allow(dead_code))]
+pub(crate) fn since(path: &Path, seen: u64) -> (Changes, u64) {
+    let jar = {
+        let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
+        read_jar(path)
+    };
+    let newest = jar.iter().map(|(at, _)| *at).max().unwrap_or(0).max(seen);
+    let now_secs = now_ms() as f64 / 1000.0;
+    let mut changes = Changes::default();
+    for (_, cookie) in jar.into_iter().filter(|(at, _)| *at > seen) {
+        if removed(&cookie) {
+            changes.removed.push(cookie);
+        } else if !expired(&cookie, now_secs) {
+            changes.set.push(cookie);
+        }
+    }
+    (changes, newest)
+}
+
+/// Whether a cookie may go to every session: never one for this machine or
+/// its network, where each session's dev server would read the others'.
+#[cfg_attr(not(feature = "cef"), allow(dead_code))]
+pub(crate) fn shared(cookie: &Value) -> bool {
+    let domain = cookie["domain"].as_str().unwrap_or_default().trim_start_matches('.').to_ascii_lowercase();
+    let host = domain.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let shared_space = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || shared_space)
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            !(ip.is_loopback() || ip.is_unspecified() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80)
+        }
+        Err(_) => true,
+    }
 }
 
 /// Writes a session's own cookies into its profile, as its Chromium closes.
@@ -187,13 +247,13 @@ fn to_restore(session: &str) -> Vec<Value> {
         .collect();
     let jar = {
         let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
-        read_jar()
+        read_jar(&jar_path())
     };
     newest(own.into_iter().chain(jar), now_ms() as f64 / 1000.0)
 }
 
 /// The newest saved copy of each cookie, the expired and the removed left out.
-fn newest(cookies: impl Iterator<Item = (u64, Value)>, now_secs: f64) -> Vec<Value> {
+pub(crate) fn newest(cookies: impl Iterator<Item = (u64, Value)>, now_secs: f64) -> Vec<Value> {
     let mut by_key: HashMap<Key, (u64, Value)> = HashMap::new();
     for (saved, cookie) in cookies {
         let k = key(&cookie);
@@ -313,5 +373,36 @@ mod tests {
         partitioned["partitionKey"] = json!({ "topLevelSite": "https://example.com", "hasCrossSiteAncestor": false });
         let all = newest([(1, cookie("sid", "a")), (1, other_path), (1, partitioned)].into_iter(), 0.0);
         assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn a_profile_takes_only_what_the_jar_learned_since_it_looked() {
+        let dir = std::env::temp_dir().join(format!("wain-jar-{}", uuid::Uuid::new_v4()));
+        let jar = dir.join("app.json");
+        let (_, first) = keep_in(&jar, &Changes { set: vec![param(&cookie("sid", "a"))], removed: vec![] }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (_, second) = keep_in(&jar, &Changes { set: vec![param(&cookie("theme", "dark"))], removed: vec![param(&cookie("csrf", "x"))] }).unwrap();
+        let (all, newest) = since(&jar, 0);
+        assert_eq!(newest, second);
+        assert_eq!(all.set.len(), 2);
+        let (later, _) = since(&jar, first);
+        assert_eq!(later.set.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), ["theme"], "a profile that saw the login keeps its own copy");
+        assert_eq!(later.removed.len(), 1, "a sign-out since reaches it");
+        assert!(later.removed[0].get("value").is_none());
+        assert!(since(&jar, second).0.is_empty());
+        assert_eq!(since(&dir.join("none.json"), 7), (Changes::default(), 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn this_machine_and_its_network_are_never_shared() {
+        let on = |domain: &str| shared(&json!({ "name": "sid", "domain": domain }));
+        for private in ["localhost", "app.localhost", "printer.local", "127.0.0.1", "10.0.0.4", "192.168.1.20", "172.16.3.1",
+            "169.254.1.1", "100.101.2.3", "::1", "[::1]", "fd12::1", "fe80::1", "0.0.0.0", ""] {
+            assert!(!on(private), "{private}");
+        }
+        for public in [".linear.app", "github.com", "8.8.8.8", "172.32.0.1", "2001:db8::1"] {
+            assert!(on(public), "{public}");
+        }
     }
 }
