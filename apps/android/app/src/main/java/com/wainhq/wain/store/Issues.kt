@@ -116,13 +116,15 @@ class IssuesModel(private val store: Store, private val cache: Cache) {
 
     fun filtersKey(server: String, tracker: String, repo: String) = "$server\u0001$tracker\u0001$repo"
 
-    suspend fun readFilters(server: String, tracker: String, repo: String) {
+    /** Whether a read landed: a failed or cut-off one keeps what was there. */
+    suspend fun readFilters(server: String, tracker: String, repo: String): Boolean {
         val read = runCatching {
             decodeOrNull<IssueFilters>(store.call(server, "list_issue_filters",
                 jsonOf("tracker" to tracker, "repo" to if (tracker == "github" && repo.isNotEmpty()) repo else null)))
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
         filters[filtersKey(server, tracker, repo)] = read
         save()
+        return true
     }
 
     /** A failed read keeps what was on screen; the line above it says it is stale. */
@@ -189,8 +191,8 @@ class IssuesModel(private val store: Store, private val cache: Cache) {
     /** The attached projects' GitHub repos, `owner/repo`, as the repo menu lists them: read at most once a minute. */
     suspend fun attachedRepos(server: String): List<String> {
         val key = filtersKey(server, "github", "")
-        if (System.currentTimeMillis() - (readAt[key] ?: 0) > 60_000) {
-            readFilters(server, "github", "")
+        // Stamped only once a read lands, so the next tap after a failed or timed-out one asks again.
+        if (System.currentTimeMillis() - (readAt[key] ?: 0) > 60_000 && readFilters(server, "github", "")) {
             readAt[key] = System.currentTimeMillis()
         }
         return filters[key]?.teams?.map { it.id }.orEmpty()

@@ -168,6 +168,15 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     }
     NotificationAsk()
     val holder = rememberSaveableStateHolder()
+    // A chat's saved place is for coming back to it from a page opened over it. Once it leaves the
+    // stack it is forgotten, so opening it again lands on its newest message.
+    val chats = stack.filterIsInstance<Route.Session>().mapTo(mutableSetOf()) { it.toString() }
+    val keptChats = remember { mutableSetOf<String>() }
+    LaunchedEffect(chats) {
+        (keptChats - chats).forEach(holder::removeState)
+        keptChats.clear()
+        keptChats += chats
+    }
     val context = LocalContext.current
     val task = remember { NewTask(store, context.applicationContext) }
 
