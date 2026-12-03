@@ -1,4 +1,4 @@
-import { ChevronRight, Plus } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { useReducer, useState } from "react";
 
 import Orb from "@/components/Orb";
@@ -63,16 +63,15 @@ const rollUpLabel = ({ asking, unread }: RollUp) =>
   [asking && "needs you", unread && "unread"].filter(Boolean).join(", ");
 
 /// A bot group's header in the full sidebar: `HeadingRow`'s type, a click to
-/// collapse or open, the chevron and the plus under the cursor, and, while
-/// collapsed, the roll-up of what it hides. Right-click renames, collapses or
-/// ungroups it.
+/// collapse or open, the chevron under the cursor, and, while collapsed, the
+/// roll-up of what it hides. Right-click renames, collapses or ungroups it. No
+/// plus: New bot is the one way to make a bot (#192).
 export function BotGroupHeader({
   name,
   groups,
   collapsed,
   rollUp,
   onToggle,
-  onNew,
   onRename,
   onUngroup,
   onDragStart,
@@ -85,7 +84,6 @@ export function BotGroupHeader({
   /// The press that, past the drag's dead zone, carries the whole group.
   onDragStart?: (e: React.PointerEvent<HTMLElement>) => void;
   onToggle: () => void;
-  onNew?: () => void;
   onRename: (name: string) => void;
   onUngroup: () => void;
 }) {
@@ -123,23 +121,11 @@ export function BotGroupHeader({
                 />
               </button>
             </TooltipTrigger>
-            <span className="relative flex shrink-0 items-center">
-              {onNew && (
-                <button
-                  type="button"
-                  onClick={onNew}
-                  aria-label={`New bot in ${name}`}
-                  className="flex h-6 cursor-pointer items-center pl-1 opacity-0 transition-[opacity,color] duration-150 group-hover/heading:opacity-100 hover:text-foreground/75 focus-visible:opacity-100 focus-visible:outline-none"
-                >
-                  <Plus className="size-3.5" />
-                </button>
-              )}
-              {collapsed && rollUp.working && (
-                <span className="pointer-events-none absolute right-0 flex transition-opacity duration-150 group-hover/heading:opacity-0">
-                  <Orb state="working" label="Working" />
-                </span>
-              )}
-            </span>
+            {collapsed && rollUp.working && (
+              <span className="pointer-events-none flex shrink-0 items-center">
+                <Orb state="working" label="Working" />
+              </span>
+            )}
           </div>
         </ContextMenuTrigger>
         <TooltipContent side="right">

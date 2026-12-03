@@ -21,9 +21,33 @@ Wain opens on your first bot each time it starts, unless you have none, then on 
 
 ## Make a bot
 
+**New bot** is in the sidebar's top strip, under **Pull requests**. It offers two ways in: **Browse templates** for a bot that already knows its job, or **Start from scratch** for a blank one.
+
+### Start from a template
+
 <Steps>
-<Step title="Click New bot">
-**New bot** is in the sidebar's top strip, under **Pull requests**.
+<Step title="Click New bot, then Browse templates">
+Three templates are there: **Designer**, **Senior Software Engineer** and **Product Manager**. They come with Wain, so they work offline and signed out.
+</Step>
+<Step title="Click Add">
+The bot is made at once and its chat opens. It is named after the template, or "Designer 2" when you already have a Designer. It has the template's face, its role, its rules and three starter skills.
+</Step>
+<Step title="Answer its questions">
+Its first message asks three or four things about your project. Answer them, or point it at the repo or docs to read. It then does one small piece of real work and shows you, writes your project into its instructions, and offers to rename itself "Product: Role", such as "Acme: Designer".
+</Step>
+</Steps>
+
+A template bot runs on the machine where you made your last bot, with your usual agent and model, in Auto permission mode. It is in no group. You can change all of these later, as for any bot. When that machine is offline, or runs a release from before templates, **Browse templates** says so and stays off until the machine is back or updated.
+
+If its agent cannot start, a line above the composer says why and Send stays off. Fix it and send: you get the same bot, not a second one.
+
+From a terminal, see [`wain bot new --template`](/cli/bots).
+
+### Start from scratch
+
+<Steps>
+<Step title="Click New bot, then Start from scratch">
+The New bot dialog opens.
 </Step>
 <Step title="Name it and give it a face">
 Type a name, then pick one of nine shapes and one of eight colours. Two bots cannot share a name.
@@ -55,7 +79,7 @@ With many bots, file them in groups, such as one per product. Bots in no group s
 
 - **Move a bot:** drag it into another group, or above every group to take it out of its group. Or right-click it, pick **Move to group**, then a group, **New group…** or **Remove from group**.
 - **Reorder groups:** drag a group's name up or down. Its bots move with it.
-- **Make a bot in a group:** hover the group's name and click **+**. Or pick the group in **New bot**: its last picker reads **No group** until you choose one. **Edit…** has the same picker.
+- **Make a bot in a group:** in **Start from scratch**, pick the group in its last picker, which reads **No group** until you choose one. **Edit…** has the same picker. A bot from a template starts in no group: drag it into one.
 - **Collapse a group:** click its name. A collapsed group shows a yellow mark while one of its bots waits on you and a green one while one has replies you have not read. Hover the name to see what each means. A working dot shows while one of them works. Collapsed groups are kept on this Mac only.
 - **Rename or ungroup:** right-click the group's name. **Ungroup** moves its bots back to the top and keeps every one.
 

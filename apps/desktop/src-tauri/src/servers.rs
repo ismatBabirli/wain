@@ -3848,6 +3848,60 @@ mod tests {
         assert!(gone.as_str().unwrap().contains("no server"));
     }
 
+    /// Add in the template gallery, against a running `wain-serve` that cannot
+    /// find `claude` (#192): the bot is made with no session, its first send
+    /// fails in place, and the retry is another send to the same bot, never a
+    /// second bot or a stray chat.
+    ///
+    /// ```text
+    /// env -i HOME=/tmp/h PATH=/usr/bin:/bin SHELL=/bin/sh WAIN_HOME=/tmp/r wain-serve --port 7418 &
+    /// WAIN_TEST_SERVER=127.0.0.1:7418 WAIN_TEST_TOKEN=$(cat /tmp/r/serve-token) \
+    ///   cargo test servers::tests::a_template_bot_retries_without_a_second_bot -- --ignored
+    /// ```
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn a_template_bot_retries_without_a_second_bot() {
+        let url = std::env::var("WAIN_TEST_SERVER").expect("WAIN_TEST_SERVER");
+        let token = std::env::var("WAIN_TEST_TOKEN").expect("WAIN_TEST_TOKEN");
+        let home = std::env::temp_dir().join(format!("wain-template-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("WAIN_HOME", &home);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        start(Sink::new(move |event, payload| {
+            let _ = tx.send((event.to_string(), payload));
+        }))
+        .await;
+        let id = add_server(url, token, Some("box".into()), None).await.unwrap().id;
+        next_event(&mut rx, |e, p| e == "servers_changed" && p[0]["botTemplates"] == true).await;
+        let call = |cmd: &str, args: Value| server_invoke(id.clone(), cmd.into(), args, None);
+        let ids = |bots: Value| bots.as_array().unwrap().iter().map(|b| b["id"].clone()).collect::<Vec<_>>();
+        let chats = || async { call("list_session_index_items", json!({ "archived": false })).await.unwrap() };
+
+        let bot = call("create_template_bot", json!({ "template": "designer" })).await.unwrap();
+        let bots = ids(call("list_bots", json!({})).await.unwrap());
+        let sessions = chats().await;
+        let send = json!({
+            "prompt": "It's for Acme.", "attachmentPaths": [], "harness": "claude_code", "model": "opus",
+            "effort": null, "permissionMode": "auto", "fast": false, "cwd": bot["path"],
+            "branch": null, "useWorktree": false, "worktreeName": null, "baseRef": null,
+            "isNewSession": true, "issueIds": null, "device": null, "sentAt": null,
+        });
+        for _ in 0..2 {
+            let mut send = send.clone();
+            send["sessionId"] = json!(uuid::Uuid::now_v7().to_string());
+            let err = call("send_msg", send).await.unwrap_err();
+            assert!(err.as_str().unwrap().contains("isn't installed"), "{err}");
+        }
+        assert_eq!(ids(call("list_bots", json!({})).await.unwrap()), bots, "a retry made no second bot");
+        assert_eq!(chats().await, sessions, "and no chat that can never start");
+        // The chat still opens on the template's first message, ready for the next send.
+        let listed = call("list_bots", json!({})).await.unwrap();
+        let same = listed.as_array().unwrap().iter().find(|b| b["id"] == bot["id"]).unwrap();
+        assert!(same["greeting"][0].as_str().unwrap().contains(&format!("I'm {}.", bot["name"].as_str().unwrap())));
+        call("delete_bot", json!({ "id": bot["id"] })).await.unwrap();
+        remove_server(id).await.unwrap();
+    }
+
     /// Against a server running `wain server tunnel on`, reached over SSH only
     /// to restart it. A server added by its tunnel address comes back at the
     /// same address after a restart, with nothing asked of the reader; an SSH

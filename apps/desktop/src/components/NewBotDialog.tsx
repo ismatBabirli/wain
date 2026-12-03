@@ -51,7 +51,6 @@ export default function NewBotDialog({
   open,
   onOpenChange,
   editing,
-  group: openOn = null,
   chat,
   server,
   onServerChange,
@@ -62,8 +61,6 @@ export default function NewBotDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing?: Bot | null;
-  /// The group a new bot opens on: the one whose header's plus opened it.
-  group?: string | null;
   /// The edited bot's chat, whose stance the dialog shows and saves. A bot
   /// with no chat yet has nowhere to keep one, so it draws no stance picker.
   chat?: SessionIndexItem;
@@ -108,12 +105,12 @@ export default function NewBotDialog({
     const opening = (editing && chat?.permissionMode) || "auto";
     seeded.current = opening;
     setPermissionMode(opening);
-    setGroup(editing ? (editing.group ?? null) : openOn);
+    setGroup(editing ? (editing.group ?? null) : null);
     if (editing) {
       setName(editing.name);
       setAvatar(editing.avatar ?? DEFAULT_AVATAR);
     }
-  }, [open, editing, chat, openOn]);
+  }, [open, editing, chat]);
 
   const shut = () => {
     onOpenChange(false);
