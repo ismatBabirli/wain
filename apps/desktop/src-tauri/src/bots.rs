@@ -73,6 +73,13 @@ pub struct Bot {
     /// briefs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
+    /// Whether this server reported the bot's `bot_created`, so its
+    /// `bot_project_set` goes out only beside that. An app counting for this
+    /// server reports the create itself, and a project set reported here too
+    /// would land without its create (#192).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(skip)]
+    pub counted_here: bool,
 }
 
 /// A Blobatar face: which silhouette and which hue. Strings and degrees rather
@@ -1844,6 +1851,8 @@ async fn make_bot(
         group,
         template: template.map(|(t, _)| t.id.to_string()),
         opening: template.filter(|(_, opens)| *opens).map(|(t, _)| t.opening.to_string()),
+        // Inside a serve call from a counting app, the app reports the create.
+        counted_here: template.is_some() && !crate::analytics::client_counts(),
     };
     let mut bots = read_list().await?;
     bots.push(bot.clone());
@@ -2548,7 +2557,7 @@ pub async fn commit_turn(cwd: &str, notes: learn::TurnNotes, sink: &Sink) -> Opt
 /// Counts a template bot's Project section filled in: the commit that took
 /// the template's [`templates::PROJECT_UNSET`] out of its instructions.
 async fn count_project_set(bot: &Bot, commit: &str) {
-    let Some(template) = &bot.template else { return };
+    let (Some(template), true) = (&bot.template, bot.counted_here) else { return };
     let dir = Path::new(&bot.path);
     let read = |rev: String| async move { git(dir, &["show", &format!("{rev}:{INSTRUCTIONS}")]).await.unwrap_or_default() };
     if read(commit.to_string()).await.contains(templates::PROJECT_UNSET)
@@ -2737,7 +2746,7 @@ mod tests {
     use super::*;
 
     fn bot() -> Bot {
-        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None, template: None, opening: None }
+        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None, template: None, opening: None, counted_here: false }
     }
 
     /// The real file passes over a log in memory, at chunk sizes that cut

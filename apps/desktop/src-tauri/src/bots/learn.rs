@@ -555,6 +555,7 @@ mod tests {
             group: None,
             template: None,
             opening: None,
+            counted_here: false,
         };
         (bot, dir)
     }
