@@ -133,6 +133,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     }
     fun push(r: Route) { forward.value = true; stack.add(r) }
     fun pop() { if (stack.size > 1) { forward.value = false; stack.removeAt(stack.lastIndex) } }
+    val holder = rememberSaveableStateHolder()
 
     LaunchedEffect(incoming) {
         if (incoming != null) {
@@ -147,9 +148,13 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     LaunchedEffect(Push.opening) {
         val key = Push.opening ?: return@LaunchedEffect
         Push.opening = null
-        stack.removeAll { it != Route.List }
         // Tagged with a copy through a Mac held back since, or the reverse (#1404).
-        push(Route.Session(SessionKey(store.shownAs(key.server), key.id)))
+        val route = Route.Session(SessionKey(store.shownAs(key.server), key.id))
+        // A chat left under a page would come back where it was; an alert opens it on its newest
+        // message. Not the chat on screen, whose state would then not be saved under the next page.
+        if (stack.last() != route) holder.removeState(route.toString())
+        stack.removeAll { it != Route.List }
+        push(route)
     }
     LaunchedEffect(stack.last()) {
         Push.viewing = (stack.last() as? Route.Session)?.key
@@ -167,7 +172,6 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         push(route)
     }
     NotificationAsk()
-    val holder = rememberSaveableStateHolder()
     // A chat's saved place is for coming back to it from a page opened over it. Once it leaves the
     // stack it is forgotten, so opening it again lands on its newest message.
     val chats = stack.filterIsInstance<Route.Session>().mapTo(mutableSetOf()) { it.toString() }
