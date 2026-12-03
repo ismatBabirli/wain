@@ -77,6 +77,14 @@ describe("previewLine", () => {
     expect(previewLine("#917 conflicts with main.")).toBe("#917 conflicts with main.");
     expect(previewLine("Both changed `parse_args`.")).toBe("Both changed parse_args.");
   });
+
+  it("reads an issue link as its label", () => {
+    expect(
+      previewLine(
+        "[#84](https://github.com/acme/android/pull/84) is blocked.\nSo are [Android #84](https://github.com/acme/android/pull/84) and [PLO-637 App Attest](https://linear.app/acme/issue/PLO-637/app-attest).",
+      ),
+    ).toBe("#84 is blocked. So are Android #84 and PLO-637 App Attest.");
+  });
 });
 
 describe("inBotTree", () => {

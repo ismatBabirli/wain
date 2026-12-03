@@ -2,6 +2,10 @@
 //! `parser.rs` (wire format → its own typed events) and `mapper.rs` (those →
 //! [`AgentEvent`](crate::events::AgentEvent)). A wire-format change then touches
 //! only the parser, a vocabulary change only the mapper.
+//!
+//! Each harness keeps its own prompt file, since each names its own agent's
+//! tools; a rule meant for every agent goes in a shared file each one appends,
+//! like `links.md`.
 
 #[path = "claude_code/claude_code.rs"]
 pub mod claude_code;
@@ -97,6 +101,30 @@ fn first_of_its_kind(key: String) -> bool {
     static REPORTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
     REPORTED.lock().is_ok_and(|mut seen| seen.insert(key))
+}
+
+#[cfg(test)]
+mod rules_tests {
+    /// `links.md` is the one copy of the link rules, appended to each harness's
+    /// own prompt. Kept as copies, one was missed: Codex went without the file
+    /// rule from #123 until #191.
+    #[test]
+    fn every_harness_gets_the_link_rules() {
+        let links = include_str!("links.md");
+        for rules in [
+            super::claude_code::APPEND_SYSTEM_PROMPT,
+            super::codex::DEVELOPER_INSTRUCTIONS,
+            super::fx::SYSTEM_PROMPT,
+            super::grok::SYSTEM_PROMPT,
+            super::opencode::SYSTEM_PROMPT,
+            super::pi::APPEND_SYSTEM_PROMPT,
+        ] {
+            assert!(rules.ends_with(links));
+            assert_eq!(rules.matches("Name a file as").count(), 1, "a harness file restates a link rule");
+        }
+        assert!(links.contains("Name an issue, pull request or ticket as a markdown link to its full URL"));
+        assert!(links.contains("never guess one"));
+    }
 }
 
 #[cfg(test)]

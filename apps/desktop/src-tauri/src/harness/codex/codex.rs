@@ -52,7 +52,7 @@ const CLIENT_NAME: &str = "wain";
 /// the second *replaces* the built-in prompt, tool docs and all. Sent on
 /// resume as well as start — the rollout does not carry it. Verified live:
 /// a codeword placed here comes back when asked for.
-const DEVELOPER_INSTRUCTIONS: &str = include_str!("developer_instructions.md");
+pub(super) const DEVELOPER_INSTRUCTIONS: &str = concat!(include_str!("developer_instructions.md"), "\n", include_str!("../links.md"));
 
 /// The conversation every write is addressed to, and what each write restates.
 ///
@@ -1094,6 +1094,19 @@ mod tests {
         assert!(!DEVELOPER_INSTRUCTIONS.contains("Agent tool"));
         assert!(DEVELOPER_INSTRUCTIONS.contains("~/.codex/skills/wain"));
         assert!(DEVELOPER_INSTRUCTIONS.contains("wain issue link"));
+    }
+
+    /// Codex's own prompt has it cite a file as an inline-code path, which is
+    /// why #123 left it without the file rule. Both link rules ride what
+    /// `thread/start` sends now, as on every other harness.
+    #[test]
+    fn a_thread_is_told_to_link_files_and_issues() {
+        let model = crate::models::find_model(&crate::models::ModelId::new("gpt-6.1-sol")).unwrap();
+        let params = TurnSettings::new(&model, None, ApprovalPolicy::Auto, false).thread_params();
+        let sent = params["developerInstructions"].as_str().unwrap();
+
+        assert!(sent.contains("Name a file as `[app.ts](/Users/me/project/src/app.ts)`"));
+        assert!(sent.contains("Name an issue, pull request or ticket as a markdown link to its full URL"));
     }
 
     /// Wain spawns Codex into `workspace-write`, so a `wain` command hitting the

@@ -27,7 +27,7 @@ use permissions::PendingPermissions;
 /// would drop the tool docs and environment preamble the harness depends on.
 /// Applied on every spawn, resume included: a system prompt is per-process and
 /// the CLI does not carry one across `--resume`.
-const APPEND_SYSTEM_PROMPT: &str = include_str!("system_prompt.md");
+pub(super) const APPEND_SYSTEM_PROMPT: &str = concat!(include_str!("system_prompt.md"), "\n", include_str!("../links.md"));
 
 /// Tools the agent may use without being asked. Only `wain`, and only because
 /// orchestration is meant to run unattended — the user approved the fan-out

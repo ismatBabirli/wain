@@ -5085,6 +5085,14 @@ mod inbox_tests {
         assert_eq!(plain("```sh\nmake [all]"), "sh make [all]");
     }
 
+    /// Agents name issues, PRs and tickets as links (`harness/links.md`), so the
+    /// inbox line reads their labels, a label's `#` kept even at a line's start.
+    #[test]
+    fn an_issue_link_reads_as_its_label() {
+        let said = "[#84](https://github.com/acme/android/pull/84) is blocked.\nSo are [Android #84](https://github.com/acme/android/pull/84) and [PLO-637 App Attest](https://linear.app/acme/issue/PLO-637/app-attest).";
+        assert_eq!(plain(said), "#84 is blocked. So are Android #84 and PLO-637 App Attest.");
+    }
+
     #[test]
     fn a_quote_keeps_a_word_that_ends_at_the_cap() {
         let asked = typed("one two three four five six seven eights nine");

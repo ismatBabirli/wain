@@ -522,6 +522,15 @@ mod tests {
         assert_eq!(first_line("[a](x) and [b](y) but [not a link"), "a and b but [not a link");
     }
 
+    /// Agents name issues, PRs and tickets as links (`links.md`), so an alert
+    /// reads their labels, `#` and all.
+    #[test]
+    fn an_issue_link_alerts_as_its_label() {
+        let said = "**[Android #84](https://github.com/acme/android/pull/84)** and [PLO-637 App Attest](https://linear.app/acme/issue/PLO-637/app-attest) are blocked.";
+        assert_eq!(first_line(said), "Android #84 and PLO-637 App Attest are blocked.");
+        assert_eq!(first_line("- [#84](https://github.com/acme/android/pull/84) merged"), "#84 merged");
+    }
+
     #[test]
     fn aborted_turn_raises_nothing() {
         let turn = |stop: Option<&str>| AgentEventPayload::TurnCompleted {
