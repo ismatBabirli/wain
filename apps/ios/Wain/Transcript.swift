@@ -197,6 +197,30 @@ func summaryLabel(_ items: [Item]) -> String {
 
 func plural(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
 
+extension AgentEvent {
+    /// A main-thread prompt that is not queued: where a turn opens.
+    var opensTurn: Bool {
+        if subagent == nil, case .userMessage(_, _, _, let queued, _, _, _) = payload { return !queued }
+        return false
+    }
+}
+
+/// `snap` read on upward until it opens on a turn's prompt or the log's top.
+/// A server bounds each read by bytes (#204), so a turn larger than one read
+/// arrives in several; landed short, its header would count some of its work
+/// under no prompt. `above` reads the page ending at a byte.
+func toTurnStart(_ snap: Snapshot, above: (Int) async throws -> Snapshot) async throws -> Snapshot {
+    var events = snap.events, olderBefore = snap.olderBefore
+    while let before = olderBefore, events.first?.opensTurn != true {
+        let older = try await above(before)
+        // A read that moved nothing would ask forever.
+        if let next = older.olderBefore, next >= before { break }
+        events = older.events + events
+        olderBefore = older.olderBefore
+    }
+    return Snapshot(events: events, olderBefore: olderBefore)
+}
+
 /// The desktop's `buildTranscript`, cut down to what the phone draws:
 /// subagents' own events are skipped, a call joins its result on `callId` and
 /// is pending only while the session is busy, and runs of one tool group.

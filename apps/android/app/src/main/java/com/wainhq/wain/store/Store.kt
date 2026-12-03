@@ -16,6 +16,7 @@ import com.wainhq.wain.model.Transcript
 import com.wainhq.wain.model.pickMark
 import com.wainhq.wain.model.sessionBranch
 import com.wainhq.wain.model.stageRuns
+import com.wainhq.wain.model.toTurnStart
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.net.Connection
 import com.wainhq.wain.net.Network
@@ -843,10 +844,14 @@ class Store(private val context: Context) {
         val before = transcripts[key]?.ids.orEmpty()
         try {
             val reply = c.call("get_session_by_id", readArgs(key, jsonOf("sessionId" to key.id, "turns" to 8)))
-            val snap = withContext(Dispatchers.Default) { Snapshot.decode(reply.ok) }
-            if (snap != null) {
-                val raw = reply.ok.toString()
-                scope.launch(Dispatchers.IO) { cache.writeTranscript(key, raw) }
+            val tail = withContext(Dispatchers.Default) { Snapshot.decode(reply.ok) }
+            val snap = tail?.let { toTurnStart(it) { at -> page(c, key, at, 1) } }
+            if (tail != null && snap != null) {
+                // A read made whole from several is not the reply to keep: drawn from the cache, it would open short.
+                if (snap.events.size == tail.events.size) {
+                    val raw = reply.ok.toString()
+                    scope.launch(Dispatchers.IO) { cache.writeTranscript(key, raw) }
+                }
             } else {
                 // Deleted from another client. Said, or the transcript waits on a read that already answered.
                 transcriptErrors[key] = "Session not found."
@@ -911,6 +916,12 @@ class Store(private val context: Context) {
         }
     }
 
+    /** The [turns] turns written before byte [before], read as this transcript is. */
+    private suspend fun page(c: Connection, key: SessionKey, before: Int, turns: Int): Snapshot {
+        val reply = c.call("get_session_page", readArgs(key, jsonOf("sessionId" to key.id, "before" to before, "turns" to turns)))
+        return withContext(Dispatchers.Default) { Snapshot.decode(reply.ok) } ?: throw WainError("Session not found.")
+    }
+
     fun loadOlder(key: SessionKey) {
         val c = connections[key.server] ?: return
         val before = transcripts[key]?.olderBefore ?: return
@@ -919,8 +930,7 @@ class Store(private val context: Context) {
         olderErrors.remove(key)
         scope.launch {
             try {
-                val reply = c.call("get_session_page", readArgs(key, jsonOf("sessionId" to key.id, "before" to before, "turns" to 16)))
-                val page = withContext(Dispatchers.Default) { Snapshot.decode(reply.ok) } ?: throw WainError("Session not found.")
+                val page = toTurnStart(page(c, key, before, 16)) { at -> page(c, key, at, 1) }
                 val t = transcripts[key] ?: return@launch
                 val older = page.events.filter { it.id !in t.ids }
                 transcripts[key] = Transcript(older + t.events, t.ids + older.map { it.id }, page.olderBefore)

@@ -1240,8 +1240,11 @@ final class Store {
         do {
             let args: [String: JSON] = ["sessionId": .string(key.id), "turns": 8]
             let raw = try await c.callRaw("get_session_by_id", args.merging(readAs(key)) { $1 })
-            let snap = try await decodeReply(raw, as: Snapshot?.self)
-            if snap != nil, home == nil { Cache.write(Cache.transcript(key)) { raw } }
+            let tail = try await decodeReply(raw, as: Snapshot?.self)
+            var snap = tail
+            if let tail { snap = try await toTurnStart(tail) { try await self.page(c, key, before: $0, turns: 1) } }
+            // A read made whole from several is not the reply to keep: drawn from the cache, it would open short.
+            if let tail, home == nil, tail.events.count == snap?.events.count { Cache.write(Cache.transcript(key)) { raw } }
             // Dropped while the read was out: writing it back would hold it, growing, until the next drop.
             guard drop == drops || key == kept else { return }
             // Deleted from another client. Said, or the transcript waits on a read that already answered.
@@ -1317,6 +1320,12 @@ final class Store {
         }
     }
 
+    /// The `turns` turns written before byte `before`, read as this transcript is.
+    private func page(_ c: Connection, _ key: SessionKey, before: Int, turns: Int) async throws -> Snapshot {
+        let args: [String: JSON] = ["sessionId": .string(key.id), "before": JSON(before), "turns": JSON(turns)]
+        return try await c.call("get_session_page", args.merging(readAs(key)) { $1 })
+    }
+
     /// Pages above being read: the button draws a spinner, and a second tap reads nothing.
     private(set) var olderLoading: Set<SessionKey> = []
 
@@ -1327,8 +1336,8 @@ final class Store {
         defer { olderLoading.remove(key) }
         olderErrors[key] = nil
         do {
-            let args: [String: JSON] = ["sessionId": .string(key.id), "before": JSON(before), "turns": 16]
-            let page: Snapshot = try await c.call("get_session_page", args.merging(readAs(key)) { $1 })
+            let read = try await self.page(c, key, before: before, turns: 16)
+            let page = try await toTurnStart(read) { try await self.page(c, key, before: $0, turns: 1) }
             guard var t = transcripts[key] else { return }
             let older = page.events.filter { !t.ids.contains($0.id) }
             t.events.insert(contentsOf: older, at: 0)

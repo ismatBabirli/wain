@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { writingTurns, type WritingRange } from "@/lib/changes";
+import { toTurnStart } from "@/lib/olderPages";
 import { invoke } from "@/lib/transport";
 import type { SessionPage } from "@/types/events";
 
@@ -44,7 +45,10 @@ export function useOlderWrites(
       const ranges: WritingRange[] = [];
       let at: number | null = before;
       for (let page = 0; page < MAX_PAGES && at != null && ranges.length < need; page++) {
-        const read: SessionPage = await invoke<SessionPage>("get_session_page", { sessionId, before: at, turns: PAGE_TURNS });
+        const readPage = (before: number, turns: number) =>
+          invoke<SessionPage>("get_session_page", { sessionId, before, turns });
+        // Whole turns, or a turn split between reads loses its prompt's range.
+        const read: SessionPage = await toTurnStart(await readPage(at, PAGE_TURNS), (before) => readPage(before, 1));
         if (!live) return;
         ranges.push(...writingTurns(read.events, need - ranges.length, false).ranges);
         at = read.olderBefore;

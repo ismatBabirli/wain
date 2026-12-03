@@ -39,7 +39,7 @@ import { AGENT_LABELS, DEFAULT_MODEL_FOR, fxListFor, isUnsetModel, landedFxModel
 import { islandOn } from "@/lib/island";
 import { notifyOS } from "@/lib/notify";
 import { DEVICE, localNow } from "@/lib/platform";
-import { setCallReader, setOlderDropper, setOlderLoader } from "@/lib/olderPages";
+import { setCallReader, setOlderDropper, setOlderLoader, toTurnStart } from "@/lib/olderPages";
 import { EMPTY_TASKS } from "@/lib/transcript";
 import { stanceFor, taskStance } from "@/lib/permission";
 import { carryImages, isProvisional, nextMainSeq, provisionalId, takeOverLogged } from "@/lib/provisional";
@@ -3268,6 +3268,9 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   const server = item ? serverOfPath(item.cwd) : serverOfSession(sessionId);
   const kept = isCloud(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
   const abort = new AbortController();
+  const as = readAs(server, item?.cwd);
+  const above = (before: number) =>
+    invoke<SessionPage>("get_session_page", { sessionId, before, turns: 1, ...as }, undefined, abort.signal);
   const entry: TailRead = { read: Promise.resolve(false), abort, hovers: hover ? 1 : 0, kept: !hover, started: Date.now() };
   entry.read = Promise.resolve(kept)
     .then(
@@ -3275,14 +3278,10 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
         copy ??
         invoke<SessionSnapshot | null>(
           "get_session_by_id",
-          {
-            sessionId,
-            turns: FIRST_MOUNT,
-            ...readAs(server, item?.cwd),
-          },
+          { sessionId, turns: FIRST_MOUNT, ...as },
           undefined,
           abort.signal,
-        ),
+        ).then((snapshot) => snapshot && toTurnStart(snapshot, above)),
     )
     .then((snapshot) => {
       if (!snapshot) return false;
@@ -3393,12 +3392,10 @@ const loadOlder = async (sessionId: string, turns = OLDER_PAGE_TURNS, attempt = 
   }
   pageReads.current.add(sessionId);
   try {
-    const page = await invoke<SessionPage>("get_session_page", {
-      sessionId,
-      before,
-      turns,
-      ...readAs(serverOfSession(sessionId), session?.cwd),
-    });
+    const as = readAs(serverOfSession(sessionId), session?.cwd);
+    const read = (before: number, turns: number) =>
+      invoke<SessionPage>("get_session_page", { sessionId, before, turns, ...as });
+    const page = await toTurnStart(await read(before, turns), (at) => read(at, 1));
     setSessions((prev) =>
       prev.map((s) => {
         if (s.sessionId !== sessionId || s.olderBefore !== before) return s;
