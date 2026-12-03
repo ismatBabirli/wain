@@ -30,7 +30,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import com.wainhq.wain.model.IssueDetail
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.store.Analytics
+import com.wainhq.wain.store.routeIssueLink
+import com.wainhq.wain.store.trackerOr
+import com.wainhq.wain.store.trackerServer
+import kotlinx.coroutines.launch
 import com.wainhq.wain.net.PairLink
 import com.wainhq.wain.store.BrowserMetrics
 import com.wainhq.wain.store.NewTask
@@ -126,6 +133,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     }
     fun push(r: Route) { forward.value = true; stack.add(r) }
     fun pop() { if (stack.size > 1) { forward.value = false; stack.removeAt(stack.lastIndex) } }
+    val holder = rememberSaveableStateHolder()
 
     LaunchedEffect(incoming) {
         if (incoming != null) {
@@ -140,9 +148,13 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     LaunchedEffect(Push.opening) {
         val key = Push.opening ?: return@LaunchedEffect
         Push.opening = null
-        stack.removeAll { it != Route.List }
         // Tagged with a copy through a Mac held back since, or the reverse (#1404).
-        push(Route.Session(SessionKey(store.shownAs(key.server), key.id)))
+        val route = Route.Session(SessionKey(store.shownAs(key.server), key.id))
+        // A chat left under a page would come back where it was; an alert opens it on its newest
+        // message. Not the chat on screen, whose state would then not be saved under the next page.
+        if (stack.last() != route) holder.removeState(route.toString())
+        stack.removeAll { it != Route.List }
+        push(route)
     }
     LaunchedEffect(stack.last()) {
         Push.viewing = (stack.last() as? Route.Session)?.key
@@ -160,7 +172,15 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         push(route)
     }
     NotificationAsk()
-    val holder = rememberSaveableStateHolder()
+    // A chat's saved place is for coming back to it from a page opened over it. Once it leaves the
+    // stack it is forgotten, so opening it again lands on its newest message.
+    val chats = stack.filterIsInstance<Route.Session>().mapTo(mutableSetOf()) { it.toString() }
+    val keptChats = remember { mutableSetOf<String>() }
+    LaunchedEffect(chats) {
+        (keptChats - chats).forEach(holder::removeState)
+        keptChats.clear()
+        keptChats += chats
+    }
     val context = LocalContext.current
     val task = remember { NewTask(store, context.applicationContext) }
 
@@ -215,7 +235,13 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         } }
     }
 
+    val issueLinks = rememberIssueLinks(store) { server, detail ->
+        store.issues.details[detail.issue.id] = detail
+        push(Route.Issue(server, detail.issue.id, detail.issue.identifier))
+    }
+
     CompositionLocalProvider(
+        LocalIssueLinks provides issueLinks,
         LocalNewTask provides task,
         LocalOpenSession provides { push(Route.Session(it)) },
         LocalOpenServerBrowser provides openLogin,
@@ -231,6 +257,32 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         ) { route -> Screen(route) }
         Box(Modifier.align(Alignment.TopCenter).statusBarsPadding()) { ErrorToast() }
     } }
+}
+
+/**
+ * Issue, PR and ticket links (#191), read through the tracker server, the one the issues page
+ * reads: null where it is older than #191, so bare IDs stay plain and links open in the browser.
+ * Its last welcome stands while it is away, so links stay links and a tap goes to the browser.
+ */
+@Composable
+private fun rememberIssueLinks(store: Store, openIssue: (server: String, IssueDetail) -> Unit): IssueLinks? {
+    val live = store.trackerServer
+    val server = store.trackerOr(store.issues.home)
+    val served = server?.let { store.connection(it)?.welcome?.issueLinks } != null
+    // Every connect, so a team added since shows up without the issues page being opened.
+    LaunchedEffect(live, served) { if (live != null && served) store.issues.readIntegrations(live) }
+    val workspace = server?.let { store.issues.integrations[it]?.linearWorkspace }
+    val uri = LocalUriHandler.current
+    if (server == null || !served) return null
+    return remember(server, workspace, uri) {
+        IssueLinks(workspace) { url, target, bare ->
+            store.scope.launch {
+                val route = store.routeIssueLink(server, target)
+                if (bare != null) Analytics.issueLink(route.kind, bare, opened = route.detail != null)
+                route.detail?.let { openIssue(server, it) } ?: runCatching { uri.openUri(route.url ?: url) }
+            }
+        }
+    }
 }
 
 /**

@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.wainhq.wain.BuildConfig
+import com.wainhq.wain.model.IssueKind
 import com.wainhq.wain.net.http
 import com.wainhq.wain.wire.str
 import com.wainhq.wain.wire.toJson
@@ -75,6 +76,18 @@ object Analytics {
     /** `feature_used`, as the desktop names it: never a host or URL. */
     fun feature(feature: String, via: String? = null) {
         send("feature_used", JsonObject(listOfNotNull("feature" to JsonPrimitive(feature), via?.let { "via" to JsonPrimitive(it) }).toMap()))
+    }
+
+    /**
+     * A tap on an issue, PR or ticket link in a message (#191), as the desktop's `track_issue_link`
+     * reports it: its kind, whether the app linked it from a bare ID, and where it opened. Closed
+     * words alone, so no URL or ID can ride along.
+     */
+    fun issueLink(kind: IssueKind, bare: Boolean, opened: Boolean) {
+        send("feature_used", JsonObject(mapOf(
+            "feature" to JsonPrimitive("issue_link"), "kind" to JsonPrimitive(kind.wire), "bare" to JsonPrimitive(bare),
+            "destination" to JsonPrimitive(if (opened) "issues_panel" else "browser"),
+        )))
     }
 
     fun turnUsage(on: Boolean) { usage = on; saved() }

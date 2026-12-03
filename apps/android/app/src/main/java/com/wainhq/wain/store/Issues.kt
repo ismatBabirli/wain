@@ -8,7 +8,12 @@ import com.wainhq.wain.model.Integrations
 import com.wainhq.wain.model.Issue
 import com.wainhq.wain.model.IssueDetail
 import com.wainhq.wain.model.IssueFilters
+import com.wainhq.wain.model.IssueRoute
+import com.wainhq.wain.model.IssueTarget
 import com.wainhq.wain.model.IssueUnavailable
+import com.wainhq.wain.model.RouteContext
+import com.wainhq.wain.model.routeIssueLink
+import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.wire.decodeList
 import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.jsonOf
@@ -111,13 +116,15 @@ class IssuesModel(private val store: Store, private val cache: Cache) {
 
     fun filtersKey(server: String, tracker: String, repo: String) = "$server\u0001$tracker\u0001$repo"
 
-    suspend fun readFilters(server: String, tracker: String, repo: String) {
+    /** Whether a read landed: a failed or cut-off one keeps what was there. */
+    suspend fun readFilters(server: String, tracker: String, repo: String): Boolean {
         val read = runCatching {
             decodeOrNull<IssueFilters>(store.call(server, "list_issue_filters",
                 jsonOf("tracker" to tracker, "repo" to if (tracker == "github" && repo.isNotEmpty()) repo else null)))
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
         filters[filtersKey(server, tracker, repo)] = read
         save()
+        return true
     }
 
     /** A failed read keeps what was on screen; the line above it says it is stale. */
@@ -181,6 +188,16 @@ class IssuesModel(private val store: Store, private val cache: Cache) {
     /** A row any list holds, by its id: what an issue's page opens on before its own read lands. */
     fun issue(id: String): Issue? = (lists.values + settled.values).firstNotNullOfOrNull { l -> l.firstOrNull { it.id == id } }
 
+    /** The attached projects' GitHub repos, `owner/repo`, as the repo menu lists them: read at most once a minute. */
+    suspend fun attachedRepos(server: String): List<String> {
+        val key = filtersKey(server, "github", "")
+        // Stamped only once a read lands, so the next tap after a failed or timed-out one asks again.
+        if (System.currentTimeMillis() - (readAt[key] ?: 0) > 60_000 && readFilters(server, "github", "")) {
+            readAt[key] = System.currentTimeMillis()
+        }
+        return filters[key]?.teams?.map { it.id }.orEmpty()
+    }
+
     /** Opened issues this launch, so going back to one draws it at once. */
     val details = mutableStateMapOf<String, IssueDetail>()
 
@@ -190,4 +207,23 @@ class IssuesModel(private val store: Store, private val cache: Cache) {
         /** Whether [IssueQuery.key] names GitHub's Closed list: `closed` is its fourth field. */
         fun closedList(key: String) = key.split('\u0001').getOrNull(3) == "true"
     }
+}
+
+/**
+ * "About a second" (#191), stretched for the trip to the Mac: a Linear read took 0.3s there, a
+ * `gh issue view` 0.7 to 2.3s, so the desktop's 1.5s sent GitHub issues to the browser at random.
+ */
+private const val READ_TIMEOUT_MS = 2500L
+
+/** Where a tap on [target] goes, read through [server]: its issue screen, or the browser where it is not connected. */
+suspend fun Store.routeIssueLink(server: String, target: IssueTarget): IssueRoute {
+    if (serverState[server] != ConnState.Connected) return IssueRoute(null, target.kind)
+    val integrations = issues.integrations[server]
+    return routeIssueLink(target, RouteContext(
+        workspace = integrations?.linearWorkspace,
+        githubConnected = integrations?.github != null,
+        attachedRepos = { issues.attachedRepos(server) },
+        read = { IssueDetail.decode(call(server, "get_issue", jsonOf("identifier" to it, "id" to null))) },
+        timeoutMs = READ_TIMEOUT_MS,
+    ))
 }

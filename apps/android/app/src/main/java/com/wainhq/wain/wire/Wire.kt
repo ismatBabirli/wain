@@ -47,6 +47,8 @@ data class Welcome(
     val app: Boolean? = null,
     /** Its sessions' browsers can be watched and driven (#168); absent from a server to update. */
     val liveBrowser: Int? = null,
+    /** `get_integrations` names the Linear workspace and an issue link may open here (#191); absent, links open in the browser. */
+    val issueLinks: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)

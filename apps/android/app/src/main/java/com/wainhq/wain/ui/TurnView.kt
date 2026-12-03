@@ -102,7 +102,7 @@ fun TurnView(turn: Turn) {
         } else {
             turn.work.forEach { ItemRow(it) }
         }
-        if (finalShown) turn.finalText?.let { MarkdownText(it) }
+        if (finalShown) turn.finalText?.let { MarkdownText(it, agent = true) }
         turn.failure?.let { FailureRow(it) }
     }
 }
@@ -119,7 +119,7 @@ private fun LiveWork(items: List<Item>, open: Boolean, toggle: () -> Unit) {
 @Composable
 fun ItemRow(item: Item) {
     when (item) {
-        is Item.Text -> MarkdownText(item.text)
+        is Item.Text -> MarkdownText(item.text, agent = true)
         is Item.Tool -> ToolRow(item.call)
         is Item.Group -> GroupRow(item)
         is Item.Prompt -> UserBubble(TurnPrompt(item.text, item.from, item.images))
