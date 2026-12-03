@@ -1041,6 +1041,12 @@ class Store(private val context: Context) {
      * Answers `wain secret request`: a pasted `value`, the saved one named `from`, or neither to
      * decline. The value goes to the session's own server and nowhere else on the phone.
      */
+    /** Declines a login card (#168); a relayed one goes on through the bot's server. Closes on the answer that follows. */
+    suspend fun declineLogin(key: SessionKey, requestId: String) {
+        call(key.server, "decline_browser_login", jsonOf("sessionId" to key.id, "requestId" to requestId))
+        retire(key, requestId)
+    }
+
     suspend fun answerSecret(
         key: SessionKey, requestId: String, value: String?, keep: Boolean, useSaved: Boolean, always: Boolean, from: String?,
     ) {
@@ -1078,8 +1084,8 @@ class Store(private val context: Context) {
                 // Replaces what is held: a card answered while the socket was down goes.
                 asks.keys.filter { it.server == server }.forEach { asks.remove(it) }
                 tasks.keys.filter { it.server == server }.forEach { tasks.remove(it) }
-                // Open secret cards ride apart from `asks`, logged and outliving the turn; absent from an older server.
-                for (a in AgentEvent.list(live["asks"]) + AgentEvent.list(live["secrets"])) {
+                // Open secret and login cards ride apart from `asks`, logged and outliving the turn; absent from an older server.
+                for (a in AgentEvent.list(live["asks"]) + AgentEvent.list(live["secrets"]) + AgentEvent.list(live["logins"])) {
                     val k = SessionKey(server, a.sessionId)
                     if (asks[k].orEmpty().none { it.payload.askId == a.payload.askId }) asks[k] = asks[k].orEmpty() + a
                 }
@@ -1166,6 +1172,9 @@ class Store(private val context: Context) {
             is Payload.SecretRequested ->
                 if (!p.request.bot && asks[key].orEmpty().none { it.payload.askId == p.askId }) asks[key] = asks[key].orEmpty() + e
             is Payload.SecretAnswered -> retire(key, p.answer.requestId)
+            is Payload.LoginRequested ->
+                if (!p.request.bot && asks[key].orEmpty().none { it.payload.askId == p.askId }) asks[key] = asks[key].orEmpty() + e
+            is Payload.LoginAnswered -> retire(key, p.answer.requestId)
             is Payload.BackgroundTasks -> {
                 tasks[key] = p.tasks
                 serving.remove(key)
@@ -1194,8 +1203,8 @@ class Store(private val context: Context) {
     /** Drops a session's cards once nothing could answer them: no turn running and no task left — the server's own rule. */
     private fun strand(key: SessionKey) {
         if (items[key]?.busy == true || !tasks[key].isNullOrEmpty()) return
-        // A secret card stays: its answer goes to a file and a fresh prompt, not the child.
-        val kept = asks[key].orEmpty().filter { it.payload is Payload.SecretRequested }
+        // A secret or login card stays: its answer is a fresh prompt, not the child's.
+        val kept = asks[key].orEmpty().filter { it.payload is Payload.SecretRequested || it.payload is Payload.LoginRequested }
         if (kept.isEmpty()) asks.remove(key) else asks[key] = kept
     }
 

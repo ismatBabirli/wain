@@ -1,0 +1,152 @@
+import SwiftUI
+
+// Agents ask for a login with `wain browser ask` (#168; desktop `LoginRequest.tsx`).
+// Log in hands the reader the session's own browser on its server; what they type
+// goes to the page there, never through the chat. Done on that page answers the card.
+
+/// Opens a server session's browser for a login card: the tab already on `site`, else
+/// `url` in a new one, taken for this phone. Set by the view that presents the live
+/// browser page; nil where this build has none, and the card says so.
+struct OpenServerBrowserKey: EnvironmentKey {
+    static let defaultValue: ((_ key: SessionKey, _ site: String, _ url: String) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var openServerBrowser: ((_ key: SessionKey, _ site: String, _ url: String) -> Void)? {
+        get { self[OpenServerBrowserKey.self] }
+        set { self[OpenServerBrowserKey.self] = newValue }
+    }
+}
+
+/// The card: what to log in to and why, whose browser, Log in, and Decline.
+struct LoginCard: View {
+    @Environment(Store.self) private var store
+    @Environment(\.openTask) private var openTask
+    @Environment(\.openServerBrowser) private var openServerBrowser
+    let key: SessionKey
+    let request: LoginRequest
+    /// Named only where the card sits in someone else's chat: in its own, the chat is the asker.
+    var asker: SecretParty?
+    /// Drawn inside a card of its own, Home's, which carries the fill.
+    var bare = false
+
+    @State private var declining = false
+    @State private var error: String?
+
+    private var who: SecretParty? { asker ?? request.task.map { store.secretParty($0, chat: key.server) } }
+    /// The session whose browser to drive: the task's, where a bot's chat relays its card.
+    private var target: SessionKey? { request.task == nil ? key : who?.key }
+    private var machine: String { request.task?.machine ?? store.name(of: key.server) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            VStack(alignment: .leading, spacing: 18) {
+                head
+                VStack(alignment: .leading, spacing: Theme.Space.m) {
+                    Button(action: logIn) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                            Text("Log in")
+                        }
+                    }
+                    .buttonStyle(FilledStyle())
+                    .disabled(openServerBrowser == nil || target == nil)
+                    .opacity(openServerBrowser == nil || target == nil ? 0.5 : 1)
+                    if let error {
+                        Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
+                    }
+                }
+            }
+            .padding(.top, bare ? 0 : 14)
+            .padding([.horizontal, .bottom], bare ? 0 : Theme.Space.l)
+            .background(bare ? .clear : Theme.well, in: .rect(cornerRadius: Theme.Radius.group, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.group, style: .continuous).strokeBorder(bare ? .clear : Theme.hairline))
+            Text(lifeLine).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, bare ? 0 : Theme.Space.l)
+        }
+        .disabled(declining)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var head: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            if let who {
+                HStack(spacing: Theme.Space.m) {
+                    Button { who.key.map { openTask?($0) } } label: {
+                        HStack(spacing: 6) {
+                            BotFace(seed: who.id, size: 16)
+                            Text(who.title).lineLimit(1)
+                            if let machine = who.machine { MachineMark(machine: machine) }
+                        }
+                        .font(Theme.Font.subhead)
+                        .foregroundStyle(Theme.secondary)
+                    }
+                    .buttonStyle(RowButtonStyle())
+                    .disabled(who.key == nil || openTask == nil)
+                    Spacer(minLength: 0)
+                    decline
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "lock.fill").imageScale(.small)
+                        Text(request.what).fontWeight(.semibold)
+                    }
+                    .font(Theme.Font.subhead)
+                    .foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if who == nil { decline }
+                }
+                if let reason = request.reason {
+                    Text(reason).font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                }
+                HStack(spacing: 6) {
+                    ServerGlyph().fill(Theme.secondary, style: FillStyle(eoFill: true)).frame(width: 13, height: 13)
+                    Text("in \(machine)'s browser").lineLimit(1)
+                }
+                .font(Theme.Font.subhead)
+                .foregroundStyle(Theme.secondary)
+            }
+        }
+    }
+
+    private var decline: some View {
+        Button(action: sendDecline) {
+            Image(systemName: "xmark")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.tertiary)
+                .frame(width: 28, height: 28)
+        }
+        .buttonStyle(RowButtonStyle())
+        // Its 28pt box rides the title's 20pt line, centred on it.
+        .padding(.vertical, -4)
+        .accessibilityLabel("Decline")
+    }
+
+    private var lifeLine: String {
+        if openServerBrowser == nil { return "Log in from Wain on your computer: this build can't drive \(machine)'s browser yet." }
+        return "You type into \(machine)'s browser. Your password stays out of chat. Every session on \(machine) can use the login once you're done."
+    }
+
+    private func logIn() {
+        guard let target, let openServerBrowser else { return }
+        error = nil
+        openServerBrowser(target, request.site, request.url)
+        Analytics.send("feature_used", ["feature": "browser_takeover", "via": "ask"])
+    }
+
+    private func sendDecline() {
+        guard !declining else { return }
+        declining = true
+        error = nil
+        Task {
+            do {
+                try await store.declineLogin(key, requestId: request.requestId)
+                Haptic.tap()
+            } catch let e {
+                error = sentence(e.localizedDescription)
+                declining = false
+            }
+        }
+    }
+}

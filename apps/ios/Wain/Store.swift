@@ -1448,6 +1448,14 @@ final class Store {
         ], as: JSON.self)
     }
 
+    /// Declines a login card (#168): the agent is told and the card closes on the
+    /// `browser_login_answered` that follows. A relayed card goes on through the bot's server.
+    func declineLogin(_ key: SessionKey, requestId: String) async throws {
+        _ = try await call(key.server, "decline_browser_login", [
+            "sessionId": .string(key.id), "requestId": .string(requestId),
+        ], as: JSON.self)
+    }
+
     private func retire(_ key: SessionKey, _ requestId: String) {
         asks[key]?.removeAll { $0.payload.askId == requestId }
     }
@@ -1467,10 +1475,8 @@ final class Store {
             for key in tasks.keys where key.server == server { tasks[key] = nil }
             for a in live.asks { asks[SessionKey(server: server, id: a.sessionId), default: []].append(a) }
             for key in secretAsks.keys where key.server == server { secretAsks[key] = nil }
-            for s in live.secrets ?? [] {
-                if case .secretRequested(let r) = s.payload, r.bot != true {
-                    secretAsks[SessionKey(server: server, id: s.sessionId), default: []].append(s)
-                }
+            for s in (live.secrets ?? []) + (live.logins ?? []) where s.payload.isOwnCard {
+                secretAsks[SessionKey(server: server, id: s.sessionId), default: []].append(s)
             }
             for t in live.tasks {
                 if case .backgroundTasks(let list) = t.payload { tasks[SessionKey(server: server, id: t.sessionId)] = list }
@@ -1587,10 +1593,13 @@ final class Store {
         case .permissionDecided(let id):
             retire(key, id)
         // A task's ask of its bot on another machine is that chat's card, not this one's.
-        case .secretRequested(let r) where r.bot != true:
+        case .secretRequested, .loginRequested:
+            guard e.payload.isOwnCard else { break }
             if !(secretAsks[key]?.contains { $0.id == e.id } ?? false) { secretAsks[key, default: []].append(e) }
         case .secretAnswered(let a):
-            secretAsks[key]?.removeAll { if case .secretRequested(let r) = $0.payload { r.requestId == a.requestId } else { false } }
+            secretAsks[key]?.removeAll { $0.payload.cardId == a.requestId }
+        case .loginAnswered(let a):
+            secretAsks[key]?.removeAll { $0.payload.cardId == a.requestId }
         case .backgroundTasks(let list):
             tasks[key] = list
             serving[key] = nil

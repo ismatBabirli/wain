@@ -337,6 +337,23 @@ closed popup leaves the reader driving its opener. Closing the session's last
 tab hands the browser back as Done does, login kept: no client could show a Done
 for it, and the agent would wait behind it.
 
+**The ask** ([browser_ask.rs](src-tauri/src/browser_ask.rs)). `wain browser ask
+"Log in to <site>"` (protocol v33) logs a `browser_login_requested` card —
+`requestId`, `what`, `reason`, `site` (the host without `www.`), `url` (the
+`--url`, else the agent's page) — and a `browser_login_answered` closes it,
+`outcome` `done`, `declined`, `withdrawn` (`--cancel`) or `replaced` (a newer
+ask). One open card per chat. Open cards sit in `<home>/browser/asks.json`,
+ride `live_state` as `logins`, and count as asking for the stall judge, the way
+a secret's do. **Done answers it**: `server_browser_done` hands back, then
+closes the chat's open card and sends the agent one hidden prompt, so any
+client's Done does, a phone's included; a drive ended any other way leaves it
+open. `decline_browser_login {sessionId, requestId}` is the card's other
+answer. A bot's task on another machine keeps its card as `bot: true` and the
+bot's server relays it into the bot's chat through `parent_reports`, which asks
+with `logins: true`; a Decline there goes back through `browser_login_deliver`,
+and a Done on the task's machine comes back as `logins_answered` on the next
+collect. Refused on a Mac app's own server, whose browser is the app's CEF.
+
 **A `<select>` opens inside the page while a reader drives.** Its native popup
 is a window of its own: measured on Chromium 158, it is in no screencast frame,
 and while open it takes every key, so the page seemed to ignore the reader.

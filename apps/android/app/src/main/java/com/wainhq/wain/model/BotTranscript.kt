@@ -2,6 +2,7 @@ package com.wainhq.wain.model
 
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.ImageRef
+import com.wainhq.wain.wire.LoginAnswer
 import com.wainhq.wain.wire.IssueCard
 import com.wainhq.wain.wire.Lesson
 import com.wainhq.wain.wire.MergeCard
@@ -52,6 +53,8 @@ sealed interface BotItem {
     data class Learned(override val id: String, val lesson: Lesson, val commit: String, val undone: Boolean, override val ts: String?) : BotItem
     /** A closed secret card: "Sent GH_TOKEN to <task>", "Saved…", "Declined…". Never the value. */
     data class Secret(override val id: String, val answer: SecretAnswer, override val ts: String?) : BotItem
+    /** A closed login card: "Logged in to linear.app · kept on worker-ai", "Declined the login". */
+    data class Login(override val id: String, val answer: LoginAnswer, override val ts: String?) : BotItem
     /** What a server restart did to the chat's turn (#165), one muted line. */
     data class Restart(override val id: String, val cut: RestartCut, override val ts: String?) : BotItem
 }
@@ -136,6 +139,7 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
             is Payload.IssueCardPosted -> items += BotItem.Issues(e.id, e.sessionId, p.card, started[e.id].orEmpty(), e.ts)
             is Payload.TaskStarted -> items += BotItem.Task(e.id, p.taskId.lowercase(), p.title, e.ts)
             is Payload.SecretAnswered -> if (p.answer.draws) items += BotItem.Secret(e.id, p.answer, e.ts)
+            is Payload.LoginAnswered -> if (p.answer.draws) items += BotItem.Login(e.id, p.answer, e.ts)
             is Payload.RestartCutLine -> if (p.cut.line() != null) items += BotItem.Restart(e.id, p.cut, e.ts)
             is Payload.Learned -> for (f in p.files) {
                 items += BotItem.Learned("${e.id}:${f.path}", f, p.commit, "${p.commit}\u0000${f.path}" in undone, e.ts)

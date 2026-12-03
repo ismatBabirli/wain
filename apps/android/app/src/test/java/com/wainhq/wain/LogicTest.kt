@@ -148,6 +148,29 @@ class LogicTest {
     }
 
     @Test
+    fun loginCardsDecodeAndOnlyDoneOrDeclinedDrawALine() {
+        val asked = event("2", """{"type":"browser_login_requested","requestId":"l1","what":"Log in to linear.app","site":"linear.app","url":"https://linear.app/login"}""")
+        val request = (asked.payload as Payload.LoginRequested).request
+        assertEquals("l1", asked.payload.askId)
+        assertEquals("linear.app", request.site)
+        assertEquals(false, request.bot)
+        for ((outcome, draws) in listOf("done" to true, "declined" to true, "withdrawn" to false, "replaced" to false)) {
+            val answered = event("4", """{"type":"browser_login_answered","requestId":"l1","site":"linear.app","outcome":"$outcome"}""")
+            val turn = buildTurns(listOf(
+                event("1", """{"type":"user_message","text":"go"}"""), asked,
+                tool("3", "c1"), result("3r", "c1"), answered,
+            ), busy = true).single()
+            val lines = turn.segments.flatMap { it.cards }.mapNotNull { it.login?.outcome }
+            assertEquals(outcome, if (draws) listOf(outcome) else emptyList(), lines)
+            assertEquals(outcome, if (draws) 1 else 0, com.wainhq.wain.model.botItems(listOf(answered)).size)
+        }
+        // A task's ask of its bot on another machine is a line in its own chat, never a card.
+        val relayed = event("5", """{"type":"browser_login_requested","requestId":"l2","what":"Log in","site":"linear.app","url":"https://linear.app","bot":true}""")
+        val turn = buildTurns(listOf(event("1", """{"type":"user_message","text":"go"}"""), tool("3", "c1"), result("3r", "c1"), relayed), busy = true).single()
+        assertEquals(listOf("linear.app"), turn.segments.flatMap { it.cards }.mapNotNull { it.askedSite })
+    }
+
+    @Test
     fun aKickoffQueuedIntoARunningTurnDrawsNothing() {
         val turn = buildTurns(listOf(
             event("1", """{"type":"user_message","text":"go"}"""),
