@@ -15,6 +15,8 @@ struct AskCard: View {
         // A secret card is its own surface, with a line under it.
         if case .secretRequested(let r) = event.payload {
             SecretCard(key: key, request: r, asker: asker, bare: bare).id(event.id).transition(.opacity)
+        } else if case .loginRequested(let r) = event.payload {
+            LoginCard(key: key, request: r, asker: asker, bare: bare).id(event.id).transition(.opacity)
         } else {
             ask
         }

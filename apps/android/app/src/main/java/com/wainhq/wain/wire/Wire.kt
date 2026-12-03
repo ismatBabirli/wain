@@ -255,6 +255,32 @@ data class SecretAnswer(
     val draws: Boolean get() = outcome == "saved" || outcome == "declined" || outcome == "used"
 }
 
+/**
+ * `wain browser ask`'s card (#168): log in to `site` in the session's own browser on its server, on the
+ * tab already there or `url` opened fresh. `bot` and `task` as on a secret's. Closed by its `browser_login_answered`.
+ */
+@Serializable
+data class LoginRequest(
+    val requestId: String,
+    val what: String,
+    val reason: String? = null,
+    val site: String,
+    val url: String,
+    val bot: Boolean = false,
+    val task: SecretTask? = null,
+)
+
+/** How a login card closed: `done` or `declined` draw a line; `withdrawn` and `replaced` nothing. */
+@Serializable
+data class LoginAnswer(
+    val requestId: String,
+    val site: String,
+    val outcome: String,
+    val task: SecretTask? = null,
+) {
+    val draws: Boolean get() = outcome == "done" || outcome == "declined"
+}
+
 /** What a server restart did to a session (#165), logged once per cut. `at`: when the turn was cut. */
 data class RestartCut(val outcome: String, val cause: String, val subagents: Int, val at: String?) {
     /**
@@ -305,6 +331,8 @@ sealed interface Payload {
     data class PermissionDecided(val requestId: String) : Payload
     data class SecretRequested(val request: SecretRequest) : Payload
     data class SecretAnswered(val answer: SecretAnswer) : Payload
+    data class LoginRequested(val request: LoginRequest) : Payload
+    data class LoginAnswered(val answer: LoginAnswer) : Payload
     data class RestartCutLine(val cut: RestartCut) : Payload
     data class BackgroundTasks(val tasks: List<BackgroundTask>) : Payload
     /** A subagent or backgrounded shell's lifecycle; which run is on the event's `subagent`. */
@@ -336,6 +364,7 @@ sealed interface Payload {
             is PermissionRequested -> request.requestId
             is QuestionsAsked -> request.requestId
             is SecretRequested -> request.requestId
+            is LoginRequested -> request.requestId
             else -> null
         }
 
@@ -379,6 +408,8 @@ sealed interface Payload {
             "permission_decided" -> PermissionDecided(o["requestId"].str ?: return null)
             "secret_requested" -> SecretRequested(wireJson.decodeFromJsonElement(SecretRequest.serializer(), o))
             "secret_answered" -> SecretAnswered(wireJson.decodeFromJsonElement(SecretAnswer.serializer(), o))
+            "browser_login_requested" -> LoginRequested(wireJson.decodeFromJsonElement(LoginRequest.serializer(), o))
+            "browser_login_answered" -> LoginAnswered(wireJson.decodeFromJsonElement(LoginAnswer.serializer(), o))
             "restart_cut" -> RestartCutLine(
                 RestartCut(o["outcome"].str ?: return null, o["cause"].str ?: "restart", o["subagents"].arr.size, o["at"].str),
             )

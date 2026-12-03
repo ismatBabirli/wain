@@ -159,6 +159,29 @@ That Chromium closes after 5 minutes with nothing driving it, and keeps the sess
 
 Screenshots and recordings land in the same folders, under `~/.wain/browser` on the server.
 
+## Ask for a login
+
+A page on a server can want a login only you can give: a password, a code, a captcha. The agent asks with `wain browser ask`, and never for the password in chat:
+
+```bash
+wain browser ask "Log in to linear.app" --reason "To read the sprint board."
+```
+
+A card shows in the session's chat, on every device you use: what to log in to, why, and whose browser. The agent ends its turn and waits.
+
+- **Log in** opens the session's browser on that site and hands it to you. You type into the page on the server; nothing you type goes through the chat. Click **Done** when you are logged in. The agent gets one message saying so, and looks at the page again before going on. The chat keeps a line: **Logged in to linear.app · kept on** the server's name.
+- **Decline** (the ×) tells the agent you said no, and the chat reads **Declined the login**.
+
+The login stays on that server for every session there, so you log in to a site once per server.
+
+| Flag | What it does |
+|---|---|
+| `--reason <text>` | A few words under the heading. |
+| `--url <page>` | The login page, when it is not the page already open. Without it, the agent's open page is the one. |
+| `--cancel` | Takes the card back, when the agent found another way in. It goes from the chat, and no answer comes. |
+
+Asking again replaces the open card. In a bot's task on another machine, the card shows in the bot's chat, and Log in opens that task's browser. On your own computer, the session's browser is the app's own, so the agent asks you in the chat instead.
+
 ## The browser in the app
 
 The pages `wain browser` drives are the session's Browser tab in the app, so you can watch and take over.

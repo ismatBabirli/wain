@@ -57,8 +57,9 @@ pub mod login;
 /// transcription verbs. v30 added `wain bot library`, and v31
 /// `cancel_secret`; an older app reads either as a broken CLI. v32 added
 /// `permission_mode` on a create or a draft: an older app ignores it and runs
-/// the session on its parent's stance, which answers like success.
-pub const PROTOCOL_VERSION: u32 = 32;
+/// the session on its parent's stance, which answers like success. v33 added
+/// `wain browser ask`, which an older app reads as a broken CLI.
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -167,6 +168,7 @@ impl Request {
             | Request::SelectTranscription(_) => 29,
             Request::AddLibraryItem(_) | Request::ListLibrary(_) | Request::RemoveLibraryItem(_) => 30,
             Request::CancelSecret(_) => 31,
+            Request::AskLogin(_) | Request::CancelLogin(_) => 33,
         }
     }
 }
@@ -243,6 +245,10 @@ pub enum Request {
     ListLibrary(RoutineScope),
     RemoveLibraryItem(LibraryItemRef),
     CancelSecret(CancelSecret),
+    /// `wain browser ask`: a login card in the calling chat (#168).
+    AskLogin(AskLogin),
+    /// `wain browser ask --cancel`: the calling chat takes its card back.
+    CancelLogin(SessionRef),
 }
 
 /// A catalog model by id, like `parakeet-unified-en-0.6b`.
@@ -478,6 +484,24 @@ pub struct CancelSecret {
     /// The calling session: only its own cards are found.
     pub session_id: String,
     pub name: String,
+}
+
+/// An agent asking the user to log in to a site in its session's server
+/// browser (#168). The user drives that browser and clicks Done; the agent
+/// hears in a later message. No password ever crosses this wire.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskLogin {
+    /// The chat the card goes in: the calling session, whose browser it is.
+    pub session_id: String,
+    /// What the user is asked, the card's heading: "Log in to linear.app".
+    pub what: String,
+    /// Why, in a few words under the heading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The page to log in on. Absent, the agent's own tab is the one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// A secret saved on this machine, by name.
@@ -1294,6 +1318,18 @@ pub enum Response {
     SecretCancelled { name: String, withdrawn: bool },
     /// Where a saved secret's file is on this machine.
     SecretPath { name: String, path: String },
+    /// A login card is up for `site`. `replaced` says it closed the chat's
+    /// open one; `bot` that it went to the bot's chat on another machine.
+    LoginAsked {
+        request_id: String,
+        site: String,
+        #[serde(default)]
+        replaced: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bot: bool,
+    },
+    /// `withdrawn` is false where no login card was open in that chat.
+    LoginCancelled { withdrawn: bool },
     Secrets { secrets: Vec<SecretSummary> },
     /// The model and effort a session runs its next turn on, by label.
     /// `changed` is false for a read, or a pick it already had.
@@ -1810,6 +1846,10 @@ mod tests {
         }
         let cancel = Request::CancelSecret(Default::default());
         assert_eq!(Envelope::new(cancel.clone()).v, 31);
+        let logins = [Request::AskLogin(Default::default()), Request::CancelLogin(Default::default())];
+        for request in &logins {
+            assert_eq!(Envelope::new(request.clone()).v, 33, "{request:?}");
+        }
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1828,6 +1868,7 @@ mod tests {
             .chain(&library)
             .chain([&cancel])
             .chain(&stanced)
+            .chain(&logins)
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

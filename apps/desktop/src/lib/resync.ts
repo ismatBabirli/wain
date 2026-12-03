@@ -17,6 +17,8 @@ export type LiveState = {
   /// Open secret cards. Logged, so already in the transcript: these only say
   /// who is waiting. Absent from a server that predates them.
   secrets?: AgentEvent[];
+  /// Open login cards, the same way. Absent from a server that predates them.
+  logins?: AgentEvent[];
 };
 
 /// The logged events a client missed: everything in `fetched` (a log tail, in

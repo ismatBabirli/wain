@@ -17,6 +17,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Call
 import okhttp3.Callback
@@ -69,6 +70,11 @@ object Analytics {
     fun activeDay() {
         val today = LocalDate.now().toString()
         if (day != today && send("active_day")) day = today
+    }
+
+    /** `feature_used`, as the desktop names it: never a host or URL. */
+    fun feature(feature: String, via: String? = null) {
+        send("feature_used", JsonObject(listOfNotNull("feature" to JsonPrimitive(feature), via?.let { "via" to JsonPrimitive(it) }).toMap()))
     }
 
     fun turnUsage(on: Boolean) { usage = on; saved() }

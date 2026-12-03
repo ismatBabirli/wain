@@ -964,6 +964,42 @@ describe("a secret card", () => {
   });
 });
 
+describe("a login card", () => {
+  const asked = (seq: number, requestId: string, bot = false) =>
+    event(seq, {
+      type: "browser_login_requested",
+      requestId,
+      what: "Log in to linear.app",
+      site: "linear.app",
+      url: "https://linear.app/login",
+      bot,
+    });
+  type Outcome = "done" | "declined" | "withdrawn" | "replaced";
+  const answered = (seq: number, requestId: string, outcome: Outcome) =>
+    event(seq, { type: "browser_login_answered", requestId, site: "linear.app", outcome });
+  const pending = (events: AgentEvent[], live: boolean) =>
+    buildTranscript(events, live).pendingAsks.map((a) => a.requestId);
+
+  it("stays open past its turn and closes on its own answer", () => {
+    expect(pending([prompt(0, "read the board", false), asked(1, "r"), completed(2)], false)).toEqual(["r"]);
+    for (const outcome of ["done", "declined", "withdrawn", "replaced"] as const) {
+      expect(pending([asked(0, "r"), answered(1, "r", outcome)], true)).toEqual([]);
+    }
+  });
+
+  it("is no card in the task's own chat when its bot's chat answers it", () => {
+    expect(pending([asked(0, "r", true)], true)).toEqual([]);
+    expect(rendersRow(asked(0, "r", true))).toBe(true);
+  });
+
+  it("draws a line for done or declined, out of the fold, and none for the rest", () => {
+    const rows = (["done", "declined", "withdrawn", "replaced"] as const).map((o) => rendersRow(answered(0, "r", o)));
+    expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, false, false, false]);
+    const { turns } = buildTranscript([prompt(0, "go", false), asked(1, "r"), answered(2, "r", "done"), completed(3)], false);
+    expect(turns[0].cards.map((c) => c.payload.type)).toEqual(["browser_login_answered"]);
+  });
+});
+
 describe("a restart's line", () => {
   // The cut turn never closes: the line lands in its work, then the hidden
   // resume prompt opens the next turn.

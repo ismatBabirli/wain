@@ -48,8 +48,8 @@ private val itemShape = RoundedCornerShape(Wain.Radius.md)
 private fun itemFill(picked: Boolean) = Wain.text.copy(alpha = if (picked) 0.2f else 0.08f)
 
 /**
- * A card the agent is stopped on, answered in place: a permission, questions, or a secret. `asker`
- * names the task where a secret card sits in its bot's chat rather than its own.
+ * A card the agent is stopped on, answered in place: a permission, questions, a secret or a login.
+ * `asker` names the task where a secret or login card sits in its bot's chat rather than its own.
  */
 @Composable
 fun AskCard(key: SessionKey, event: AgentEvent, modifier: Modifier = Modifier, asker: SecretParty? = null) {
@@ -57,9 +57,13 @@ fun AskCard(key: SessionKey, event: AgentEvent, modifier: Modifier = Modifier, a
     // Keyed by the event, so a card's picks never carry over to the next one.
     key(event.id) {
         val secret = event.payload as? Payload.SecretRequested
+        val login = event.payload as? Payload.LoginRequested
         if (secret != null) {
             val party = asker ?: secret.request.task?.let { store.secretTaskParty(key.server, it) }
             SecretCard(key, secret.request, party, modifier)
+        } else if (login != null) {
+            val party = asker ?: login.request.task?.let { store.secretTaskParty(key.server, it) }
+            LoginCard(key, login.request, party, modifier)
         } else Box(modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.well).padding(12.dp)) {
             when (val p = event.payload) {
                 is Payload.PermissionRequested -> PermissionCard(key, p.request)

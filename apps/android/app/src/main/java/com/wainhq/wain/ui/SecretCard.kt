@@ -386,7 +386,7 @@ private fun lifeLine(keeps: Boolean, task: SecretTask?): String {
 
 /** The card's light button. Disabled, it keeps its strength and only stops answering. */
 @Composable
-private fun FilledButton(
+internal fun FilledButton(
     label: Any,
     enabled: Boolean,
     modifier: Modifier = Modifier,
@@ -423,7 +423,7 @@ private fun SwitchLine(label: String, on: Boolean, enabled: Boolean, set: (Boole
 
 /** The server glyph and name for a task on another machine than the chat's. */
 @Composable
-private fun MachineMark(machine: String) {
+internal fun MachineMark(machine: String) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         Icon(Icons.Outlined.Dns, null, Modifier.size(12.dp), tint = Wain.tertiary)
         Text(machine, style = Wain.Font.footnote.copy(color = Wain.tertiary), maxLines = 1)
@@ -431,7 +431,7 @@ private fun MachineMark(machine: String) {
 }
 
 /** Measures whole but takes `line` of height, centred on it, so a larger target rides a text line. */
-private fun Modifier.rideLine(line: Dp) = layout { measurable, constraints ->
+internal fun Modifier.rideLine(line: Dp) = layout { measurable, constraints ->
     val p = measurable.measure(constraints.copy(minHeight = 0, maxHeight = androidx.compose.ui.unit.Constraints.Infinity))
     val h = line.roundToPx()
     layout(p.width, h) { p.place(0, (h - p.height) / 2) }
@@ -482,7 +482,7 @@ fun Store.secretSessionParty(key: SessionKey): SecretParty =
     SecretParty(key.id, null, items[key]?.title?.ifEmpty { null } ?: "Task", null, key)
 
 /** The bot a task reports to, at any depth, on the task's own server. */
-private fun Store.botAbove(key: SessionKey): SecretParty? {
+internal fun Store.botAbove(key: SessionKey): SecretParty? {
     var at = items[key]?.parentSessionId
     repeat(8) {
         val id = at ?: return null
@@ -499,6 +499,8 @@ fun SecretItemLine(item: Item.Secret) {
     val store = LocalStore.current
     val key = LocalCallSession.current
     item.restart?.let { return RestartLine(it) }
+    item.login?.let { return LoginAnswerLine(it, key?.server) }
+    item.askedSite?.let { return LoginAskedLine(it, key) }
     val answer = item.answer
     if (answer != null) {
         SecretAnswerLine(answer, key?.server)
@@ -543,7 +545,7 @@ fun RestartLine(cut: RestartCut) {
     Text(words, style = lineStyle, maxLines = if (one) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
 }
 
-private val lineStyle get() = Wain.Font.subhead.copy(color = Wain.tertiary)
+internal val lineStyle get() = Wain.Font.subhead.copy(color = Wain.tertiary)
 
 private fun nameWords(before: String, name: String, after: String = "") = buildAnnotatedString {
     append(before)
@@ -562,7 +564,7 @@ private fun SecretLine(content: @Composable RowScope.() -> Unit) {
 
 /** Shrinks to its line rather than push the line's words off it. */
 @Composable
-private fun RowScope.PartyChip(party: SecretParty) {
+internal fun RowScope.PartyChip(party: SecretParty) {
     val open = LocalOpenSession.current
     Box(Modifier.weight(1f, fill = false)) {
         Chip(party.seed, party.bot, party.title, party.key?.takeIf { open != null }?.let { k -> { open!!(k) } })

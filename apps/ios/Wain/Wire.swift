@@ -299,6 +299,8 @@ struct LiveState: Decodable {
     /// Open secret cards, apart from `asks`: logged, so no turn ending strands them.
     /// Absent from a server that predates them.
     let secrets: [AgentEvent]?
+    /// Open login cards, the same way (#168).
+    let logins: [AgentEvent]?
 }
 
 /// `usage_changed`: the server's whole list again, whenever one reading moves.
@@ -653,6 +655,34 @@ struct SecretAnswer: Decodable, Hashable {
     var draws: Bool { ["saved", "declined", "used"].contains(outcome) }
 }
 
+/// `wain browser ask`'s card (#168): log in to a site in the session's own browser on
+/// its server. Logged like a secret's, and closed only by a `browser_login_answered`.
+struct LoginRequest: Decodable, Hashable {
+    let requestId: String
+    /// The heading, as the agent wrote it: "Log in to linear.app".
+    let what: String
+    let reason: String?
+    /// The host the login is for, without `www.`.
+    let site: String
+    /// The login page, for a tab not already on the site.
+    let url: String
+    /// The task's own record of asking its bot on another machine: a line here, never a card.
+    let bot: Bool?
+    /// Set in a bot's chat: the task on another machine whose browser to drive.
+    let task: SecretTask?
+}
+
+/// How a login card closed: `done`, `declined`, `withdrawn` or `replaced`.
+struct LoginAnswer: Decodable, Hashable {
+    let requestId: String
+    let site: String
+    let outcome: String
+    let task: SecretTask?
+
+    /// A card the agent took back, or a newer one replaced, closes silently.
+    var draws: Bool { ["done", "declined"].contains(outcome) }
+}
+
 /// What a server restart did to a session (#165), logged once per cut.
 struct RestartCut: Decodable, Hashable {
     /// `resumed`, `cut_again`, `stopped`, `too_old` or `crash_loop`.
@@ -755,6 +785,8 @@ enum Payload: Decodable {
     case agentSwitched(to: String)
     case secretRequested(SecretRequest)
     case secretAnswered(SecretAnswer)
+    case loginRequested(LoginRequest)
+    case loginAnswered(LoginAnswer)
     case restartCut(RestartCut)
     case error(String)
     case other(String)
@@ -843,6 +875,10 @@ enum Payload: Decodable {
                 self = .secretRequested(try SecretRequest(from: decoder))
             case "secret_answered":
                 self = .secretAnswered(try SecretAnswer(from: decoder))
+            case "browser_login_requested":
+                self = .loginRequested(try LoginRequest(from: decoder))
+            case "browser_login_answered":
+                self = .loginAnswered(try LoginAnswer(from: decoder))
             case "restart_cut":
                 self = .restartCut(try RestartCut(from: decoder))
             default:
@@ -857,6 +893,24 @@ enum Payload: Decodable {
     var isTransient: Bool {
         if case .other(let t) = self { return ["delta", "usage_update", "model_request_started", "repo_changed"].contains(t) }
         return false
+    }
+
+    /// A secret or login card this chat answers: not a task's note that it asked its bot.
+    var isOwnCard: Bool {
+        switch self {
+        case .secretRequested(let r): r.bot != true
+        case .loginRequested(let r): r.bot != true
+        default: false
+        }
+    }
+
+    /// A secret or login card's request id.
+    var cardId: String? {
+        switch self {
+        case .secretRequested(let r): r.requestId
+        case .loginRequested(let r): r.requestId
+        default: nil
+        }
     }
 
     var askId: String? {

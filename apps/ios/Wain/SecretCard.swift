@@ -329,7 +329,7 @@ private struct SecretPicker: View {
 
 /// The card's answer buttons: the filled near-white, 40pt, at full strength even
 /// while it waits on a value. `leading`/`trailing` square the corners where two meet.
-private struct FilledStyle: ButtonStyle {
+struct FilledStyle: ButtonStyle {
     var leading = Theme.Radius.md
     var trailing = Theme.Radius.md
     var width: CGFloat?
@@ -349,7 +349,7 @@ private struct FilledStyle: ButtonStyle {
 }
 
 /// The desktop's server mark beside a task on another machine, with the machine's name.
-private struct MachineMark: View {
+struct MachineMark: View {
     let machine: String
 
     var body: some View {
@@ -384,7 +384,7 @@ struct SecretLine: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             HStack(spacing: 6) {
-                Image(systemName: "key.fill").imageScale(.small)
+                Image(systemName: login ? "rectangle.portrait.and.arrow.right" : "key.fill").imageScale(.small)
                 words
             }
             .font(Theme.Font.subhead)
@@ -393,8 +393,41 @@ struct SecretLine: View {
         }
     }
 
+    private var login: Bool {
+        switch event.payload {
+        case .loginAnswered, .loginRequested: true
+        default: false
+        }
+    }
+
     @ViewBuilder private var words: some View {
         switch event.payload {
+        case .loginAnswered(let a):
+            let chip = a.task.map { store.secretParty($0, chat: key.server) }
+            let machine = a.task?.machine ?? store.name(of: key.server)
+            if a.outcome == "declined" {
+                Text(chip == nil ? "Declined the login" : "Declined the login for")
+            } else {
+                Text("Logged in to \(a.site)" + (chip == nil ? " · kept on \(machine)" : " for"))
+            }
+            if let chip {
+                Button { chip.key.map { openTask?($0) } } label: { Chip(seed: chip.id, title: chip.title) }
+                    .buttonStyle(.plain)
+                    .disabled(chip.key == nil)
+                if a.outcome != "declined" { Text("· kept on \(machine)") }
+            }
+        case .loginRequested(let r):
+            let bot = store.botOf(key)
+            let chat = bot.flatMap { b in store.servers.lazy.compactMap { s in store.botChat(s.id, b).last }.first }
+            Text("Asked")
+            if let bot {
+                Button { chat.map { openSession?($0) } } label: { Chip(seed: bot.id, avatar: bot.avatar, title: bot.name) }
+                    .buttonStyle(.plain)
+                    .disabled(chat == nil)
+            } else {
+                Text("its bot")
+            }
+            Text("to log in to \(r.site)")
         case .secretAnswered(let a):
             let chip = a.task.map { store.secretParty($0, chat: key.server) }
             if a.outcome == "declined" {

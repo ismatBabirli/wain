@@ -10,6 +10,7 @@ import ApiRetryIndicator from "@/components/chat/ApiRetryIndicator";
 import PermissionRequest from "@/components/chat/PermissionRequest";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
+import LoginRequest from "@/components/chat/LoginRequest";
 import SecretRequest from "@/components/chat/SecretRequest";
 import { ReactionsContext, type Reactions } from "@/components/chat/Reactions";
 import Reasoning from "@/components/chat/Reasoning";
@@ -347,10 +348,13 @@ export default function Chat({
   );
 
   const sessionId = session?.sessionId ?? null;
-  // Settling drops a chat's secret cards on its server: nobody waits on them.
+  // Settling drops a chat's secret and login cards on its server: nobody waits on them.
   const archived = !!session?.archived;
   const asks = useMemo(
-    () => (archived ? pendingAsks.filter((a) => a.type !== "secret_requested") : pendingAsks),
+    () =>
+      archived
+        ? pendingAsks.filter((a) => a.type !== "secret_requested" && a.type !== "browser_login_requested")
+        : pendingAsks,
     [archived, pendingAsks],
   );
   const cards = useLingeringCards(sessionId, asks);
@@ -867,6 +871,17 @@ export default function Chat({
                   closest={ask.closest}
                   task={ask.task}
                   autoFocus={active}
+                />
+              ) : ask.type === "browser_login_requested" ? (
+                <LoginRequest
+                  key={ask.requestId}
+                  sessionId={session.sessionId}
+                  requestId={ask.requestId}
+                  what={ask.what}
+                  reason={ask.reason}
+                  site={ask.site}
+                  url={ask.url}
+                  task={ask.task}
                 />
               ) : ask.type === "questions_asked" ? (
                 <QuestionRequest

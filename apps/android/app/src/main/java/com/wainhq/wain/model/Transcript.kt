@@ -2,6 +2,7 @@ package com.wainhq.wain.model
 
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.ImageRef
+import com.wainhq.wain.wire.LoginAnswer
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.RestartCut
 import com.wainhq.wain.wire.SecretAnswer
@@ -71,6 +72,8 @@ sealed interface Item {
      */
     data class Secret(
         override val id: String, val answer: SecretAnswer?, val askedName: String? = null, val restart: RestartCut? = null,
+        /** A closed login card (#168), or with `askedSite` a task's ask of its bot for one. */
+        val login: LoginAnswer? = null, val askedSite: String? = null,
     ) : Item
 
     /** Moves whenever the row grows: a group keeps its first call's id but gains calls. */
@@ -276,6 +279,14 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
             is Payload.SecretRequested -> if (p.request.bot) {
                 ensureTurn(e)
                 secret(Item.Secret(e.id, null, p.request.name))
+            }
+            is Payload.LoginAnswered -> if (p.answer.draws) {
+                ensureTurn(e)
+                secret(Item.Secret(e.id, null, login = p.answer))
+            }
+            is Payload.LoginRequested -> if (p.request.bot) {
+                ensureTurn(e)
+                secret(Item.Secret(e.id, null, askedSite = p.request.site))
             }
             // Under the cut turn, never folded; or leading the resumed one, whose prompt draws nothing.
             is Payload.RestartCutLine -> if (p.cut.line() != null) {

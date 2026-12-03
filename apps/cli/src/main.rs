@@ -16,6 +16,7 @@ mod library;
 mod machine;
 mod routine;
 mod secret;
+mod login;
 mod transcription;
 mod setup;
 mod upload;
@@ -415,6 +416,7 @@ Verbs:
   screenshot [path] [--full] | eval <js> | console | errors
   set viewport <w> <h> | set device <name> | zoom <percent|reset>
   record start | record stop [name]
+  ask <what> [--reason ..] [--url ..] | ask --cancel
 screenshot and record lay the page out at 1440×900, or the last set viewport/device.";
 
 #[derive(Args)]
@@ -453,9 +455,17 @@ struct BrowserCommand {
     #[arg(long)]
     exact: bool,
 
-    /// wait: for the URL to contain this.
+    /// wait: for the URL to contain this. ask: the page to log in on.
     #[arg(long)]
     url: Option<String>,
+
+    /// ask: why, in a few words the user reads under the card's heading.
+    #[arg(long)]
+    reason: Option<String>,
+
+    /// ask: take back this chat's open login card.
+    #[arg(long)]
+    cancel: bool,
 
     /// wait: for this text to be on the page.
     #[arg(long)]
@@ -829,6 +839,13 @@ fn browser(args: BrowserCommand) -> Result<(), String> {
     let session_id = args.session.clone().or_else(parent_session_id).ok_or(
         "which session's browser? Pass --session <id>, or run this from inside a Wain session.",
     )?;
+    if args.words.first().map(String::as_str) == Some("ask") {
+        let what = args.words[1..].join(" ");
+        if !args.cancel && what.trim().is_empty() {
+            usage("ask <what>: say what to log in to, like `wain browser ask \"Log in to linear.app\"`");
+        }
+        return login::run(session_id, what, args.reason.clone(), args.url.clone(), args.cancel);
+    }
     let action = browser_action(&args).unwrap_or_else(|e| usage(&e));
     match send(Request::Browser(BrowserRequest { session_id, action }))? {
         Response::Browser { output, data } => {
@@ -1819,6 +1836,23 @@ mod tests {
     }
 
     const SESSION: &str = "0198f0a2-1c5e-7000-8000-000000000000";
+
+    /// `ask` takes its words as the card's heading, and `--cancel` alone.
+    #[test]
+    fn ask_reads_its_heading_and_flags() {
+        let args = |line: &[&str]| {
+            let cli = Cli::parse_from([&["wain", "browser"][..], line].concat());
+            let Command::Browser(args) = cli.command else { panic!("wrong subcommand") };
+            args
+        };
+        let ask = args(&["ask", "Log in to linear.app", "--reason", "To read the board.", "--url", "https://linear.app/login"]);
+        assert_eq!(ask.words[1..].join(" "), "Log in to linear.app");
+        assert_eq!(ask.reason.as_deref(), Some("To read the board."));
+        assert_eq!(ask.url.as_deref(), Some("https://linear.app/login"));
+        assert!(!ask.cancel);
+        let cancel = args(&["ask", "--cancel"]);
+        assert!(cancel.cancel && cancel.words == ["ask"]);
+    }
 
     /// One parser serves the bare form and `find`'s, so a target read off the
     /// line and a locator `find` built have to land on the same action.

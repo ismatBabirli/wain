@@ -17,6 +17,7 @@ import com.wainhq.wain.model.stripSender
 import com.wainhq.wain.model.summaryLabel
 import com.wainhq.wain.net.parseConnectLine
 import com.wainhq.wain.store.serverId
+import com.wainhq.wain.store.siteOf
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.SessionItem
@@ -145,6 +146,37 @@ class LogicTest {
         val line = second.segments.single().cards.single()
         assertEquals("used", line.answer?.outcome)
         assertEquals(1, second.rows)
+    }
+
+    /** A card's Log in finds the agent's tab by the site the server named, `www.` and all. */
+    @Test
+    fun siteOfMatchesTheServersHost() {
+        assertEquals("linear.app", siteOf("https://www.linear.app/login?next=/"))
+        assertEquals("localhost", siteOf("http://localhost:7563/board.html"))
+        assertEquals("", siteOf("about:blank"))
+    }
+
+    @Test
+    fun loginCardsDecodeAndOnlyDoneOrDeclinedDrawALine() {
+        val asked = event("2", """{"type":"browser_login_requested","requestId":"l1","what":"Log in to linear.app","site":"linear.app","url":"https://linear.app/login"}""")
+        val request = (asked.payload as Payload.LoginRequested).request
+        assertEquals("l1", asked.payload.askId)
+        assertEquals("linear.app", request.site)
+        assertEquals(false, request.bot)
+        for ((outcome, draws) in listOf("done" to true, "declined" to true, "withdrawn" to false, "replaced" to false)) {
+            val answered = event("4", """{"type":"browser_login_answered","requestId":"l1","site":"linear.app","outcome":"$outcome"}""")
+            val turn = buildTurns(listOf(
+                event("1", """{"type":"user_message","text":"go"}"""), asked,
+                tool("3", "c1"), result("3r", "c1"), answered,
+            ), busy = true).single()
+            val lines = turn.segments.flatMap { it.cards }.mapNotNull { it.login?.outcome }
+            assertEquals(outcome, if (draws) listOf(outcome) else emptyList(), lines)
+            assertEquals(outcome, if (draws) 1 else 0, com.wainhq.wain.model.botItems(listOf(answered)).size)
+        }
+        // A task's ask of its bot on another machine is a line in its own chat, never a card.
+        val relayed = event("5", """{"type":"browser_login_requested","requestId":"l2","what":"Log in","site":"linear.app","url":"https://linear.app","bot":true}""")
+        val turn = buildTurns(listOf(event("1", """{"type":"user_message","text":"go"}"""), tool("3", "c1"), result("3r", "c1"), relayed), busy = true).single()
+        assertEquals(listOf("linear.app"), turn.segments.flatMap { it.cards }.mapNotNull { it.askedSite })
     }
 
     @Test

@@ -451,7 +451,29 @@ task?: SecretTask,
 /**
  * The saved secret handed over, where it is saved under another name.
  */
-from?: string, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "reaction", 
+from?: string, } | { "type": "browser_login_requested", requestId: string, 
+/**
+ * The card's heading, as the agent wrote it: "Log in to linear.app".
+ */
+what: string, reason?: string, 
+/**
+ * The host the login is for, which Log in looks for among the tabs.
+ */
+site: string, 
+/**
+ * The page Log in opens where no tab shows `site`.
+ */
+url: string, 
+/**
+ * The task's own record of asking its bot on another machine, whose
+ * chat draws the card. Draws nothing here.
+ */
+bot?: boolean, 
+/**
+ * Set on the bot's side: the card is this task's on another machine,
+ * whose browser Log in drives.
+ */
+task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "reaction", 
 /**
  * The event reacted to, always in this same session: a `user_message`,
  * or with `by_user` an `assistant_text`.
@@ -1527,6 +1549,12 @@ site: string, };
  * The org a server is linked to.
  */
 export type LinkedOrg = { id: string, name: string, slug: string, };
+
+/**
+ * How a login card closed. Only `done` and `declined` draw a line: the
+ * agent says why it took one back, and a newer card is its own row.
+ */
+export type LoginOutcome = "done" | "declined" | "withdrawn" | "replaced" | "other";
 
 /**
  * Shared with the harness parsers rather than duplicated — the wire shape

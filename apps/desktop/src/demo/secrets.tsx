@@ -25,6 +25,8 @@ const BOT = { id: "01a213f2-8a97-775f-b633-8793b2e29311", title: "Wain Bot", ava
 const parties: SecretParties = {
   botOf: () => BOT,
   open: (party) => console.info("open", party.title),
+  browserOf: (sessionId) => sessionId,
+  showBrowser: (sessionId) => console.info("browser", sessionId),
 };
 
 const SERVERS: ServerInfo[] = [

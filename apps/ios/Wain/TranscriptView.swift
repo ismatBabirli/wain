@@ -106,8 +106,8 @@ struct TranscriptView: View {
                     // Answered by the task's own key, so the reply reaches its server, not this chat's.
                     ForEach(taskAsks, id: \.event.id) { t in
                         let title = store.items[t.key]?.title ?? "Task"
-                        // A secret card names its asker inside, beside its Decline.
-                        if case .secretRequested = t.event.payload {
+                        // A secret or login card names its asker inside, beside its Decline.
+                        if t.event.payload.cardId != nil {
                             AskCard(key: t.key, event: t.event, asker: SecretParty(id: t.key.id, title: title, key: t.key))
                         } else {
                             VStack(alignment: .leading, spacing: Theme.Space.xs) {

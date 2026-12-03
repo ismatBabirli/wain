@@ -204,7 +204,7 @@ fun BotChatScreen(
                                 item("task-ask-${e.id}") {
                                     MaxWidth {
                                         // A secret card names its task inside it, on its asker row.
-                                        if (e.payload is Payload.SecretRequested) AskCard(k, e, asker = store.secretSessionParty(k))
+                                        if (e.payload is Payload.SecretRequested || e.payload is Payload.LoginRequested) AskCard(k, e, asker = store.secretSessionParty(k))
                                         else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                             Text(store.items[k]?.title ?: "Task", Modifier.padding(start = 2.dp), style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
                                             AskCard(k, e)

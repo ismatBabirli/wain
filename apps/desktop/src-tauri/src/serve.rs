@@ -692,6 +692,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
 
     crate::remote_asks::forget_unanswered(&held).await;
     crate::secrets::start().await;
+    crate::browser_ask::start().await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
@@ -1170,8 +1171,9 @@ impl Live {
         // Logged cards, so apart from `asks`, which a client merges into the
         // transcript: these are already there, and only mark who is waiting.
         let secrets = crate::secrets::open_cards();
+        let logins = crate::browser_ask::open_cards();
         let browsers: Vec<&Value> = self.browsers.values().collect();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "browsers": browsers })
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -1182,6 +1184,7 @@ impl Live {
                 .iter()
                 .filter_map(|a| a["sessionId"].as_str().map(String::from))
                 .chain(crate::secrets::asking())
+                .chain(crate::browser_ask::asking())
                 .collect(),
             tasks: ids(&self.tasks),
             serving: ids(&self.serving),
@@ -2309,6 +2312,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         list_secrets() => crate::secrets::list_secrets().await;
         save_secret(name: String, value: String) => crate::secrets::save_secret(name, value, sink).await;
         delete_secret(name: String) => crate::secrets::delete_secret(name, sink).await;
+        // Log in is the live view's take; Done answers the card there.
+        decline_browser_login(session_id: String, request_id: String) =>
+            crate::browser_ask::decline_browser_login(session_id, request_id, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
             crate::issues::card::approve_issue(session_id, card_id, number, sink).await;
         send_issue_to_bot(bot_id: String, issue: crate::issues::IssueRef, note: Option<String>) =>
@@ -2350,8 +2356,14 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::orchestration::Forward { line, origin, caller, sender, ask }, sink,
         ).await);
         // A bot's server collecting what its tasks here said (#958).
-        parent_reports(children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>, secrets: Option<bool>) =>
-            crate::remote_reports::take(children, ack, forget.unwrap_or_default(), secrets.unwrap_or(false)).await;
+        parent_reports(
+            children: Vec<String>, ack: Vec<String>, forget: Option<Vec<String>>, secrets: Option<bool>, logins: Option<bool>,
+        ) => crate::remote_reports::take(
+            children, ack, forget.unwrap_or_default(), secrets.unwrap_or(false), logins.unwrap_or(false),
+        ).await;
+        // A bot's server declining its task's ask to log in (#168).
+        browser_login_deliver(session_id: String, request_id: String) =>
+            crate::browser_ask::deliver_decline(session_id, request_id, sink).await;
         // A bot's server answering its task's ask for a secret: the value
         // rides this call alone and goes straight to a one-time file.
         secret_deliver(session_id: String, request_id: String, value: Option<String>) =>

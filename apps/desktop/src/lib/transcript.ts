@@ -93,12 +93,22 @@ export type SecretRequestedPayload = Extract<
   { type: "secret_requested" }
 >;
 
+export type LoginRequestedPayload = Extract<
+  AgentEvent["payload"],
+  { type: "browser_login_requested" }
+>;
+
 /// Something the agent is blocked on until the user answers. The first two
 /// arrive on the same channel, share a `requestId` space, and are retired by
 /// the same `permission_decided`, so splitting them would mean two pending
 /// sets that have to stay ordered against each other. A secret card is
-/// logged and retired by its own `secret_answered`, so it outlives its turn.
-export type PendingAsk = PermissionRequestPayload | QuestionsAskedPayload | SecretRequestedPayload;
+/// logged and retired by its own `secret_answered`, so it outlives its turn,
+/// and a login card by its `browser_login_answered` the same way.
+export type PendingAsk =
+  | PermissionRequestPayload
+  | QuestionsAskedPayload
+  | SecretRequestedPayload
+  | LoginRequestedPayload;
 
 export function isToolGroup(item: WorkItem): item is ToolGroup {
   return "kind" in item && item.kind === "tool_group";
@@ -358,6 +368,7 @@ const RENDERS = new Set([
   "permission_denied",
   "notice",
   "secret_answered",
+  "browser_login_answered",
   "restart_cut",
 ]);
 
@@ -366,11 +377,17 @@ export function drawsSecretAnswer(outcome: string): boolean {
   return outcome === "saved" || outcome === "declined" || outcome === "used";
 }
 
+/// A login taken back or replaced closes silently too.
+export function drawsLoginAnswer(outcome: string): boolean {
+  return outcome === "done" || outcome === "declined";
+}
+
 /// A secret's line: a closed card, or a task's ask its bot's chat on another
 /// machine answers. Never folded behind tool calls.
 function drawsSecretLine(payload: AgentEvent["payload"]): boolean {
   if (payload.type === "secret_answered") return drawsSecretAnswer(payload.outcome);
-  return payload.type === "secret_requested" && !!payload.bot;
+  if (payload.type === "browser_login_answered") return drawsLoginAnswer(payload.outcome);
+  return (payload.type === "secret_requested" || payload.type === "browser_login_requested") && !!payload.bot;
 }
 
 /// Whether an item draws a row. A group always does — it is built from tool
@@ -386,7 +403,13 @@ export function rendersRow(item: WorkItem): boolean {
   // encrypted or empty block — which Claude Code and Codex both send — so by
   // content it is no row: it must not split a tool run or take a live slot.
   if (payload.type === "reasoning") return !payload.encrypted && payload.text.trim() !== "";
-  if (payload.type === "secret_answered" || payload.type === "secret_requested") return drawsSecretLine(payload);
+  if (
+    payload.type === "secret_answered" ||
+    payload.type === "secret_requested" ||
+    payload.type === "browser_login_answered" ||
+    payload.type === "browser_login_requested"
+  )
+    return drawsSecretLine(payload);
   return RENDERS.has(payload.type);
 }
 
@@ -896,11 +919,16 @@ function build(
     ) {
       asks.set(event.payload.requestId, event.payload);
     }
-    if (event.payload.type === "permission_decided" || event.payload.type === "secret_answered") {
+    if (
+      event.payload.type === "permission_decided" ||
+      event.payload.type === "secret_answered" ||
+      event.payload.type === "browser_login_answered"
+    ) {
       asks.delete(event.payload.requestId);
     }
     // A task's ask of its bot on another machine is that chat's card, not this one's.
-    if (event.payload.type === "secret_requested" && !event.payload.bot) asks.set(event.payload.requestId, event.payload);
+    if ((event.payload.type === "secret_requested" || event.payload.type === "browser_login_requested") && !event.payload.bot)
+      asks.set(event.payload.requestId, event.payload);
   }
 
   const pendingAsks = [...asks.values()];
