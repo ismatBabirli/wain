@@ -19,6 +19,8 @@ vi.mock("@/lib/transport", () => ({
 const servers: { id: string; liveBrowser: boolean }[] = [];
 vi.mock("@/lib/servers", () => ({ remoteServers: () => servers, subscribeServers: () => () => undefined }));
 
+// Node's navigator is the host's, so pin the platform these tests mean: a Mac.
+vi.stubGlobal("navigator", { platform: "MacIntel" });
 const sb = await import("@/lib/serverBrowser");
 const browser = await import("@/lib/browser");
 
@@ -312,5 +314,21 @@ describe("refusalHide", () => {
   it("forgets × at a take, and once Google stops refusing", () => {
     expect(walk([[true, false], "×", [true, true]]).hidden).toBe(false);
     expect(walk([[false, true], [true, true], "×", [false, true], [true, true]]).hidden).toBe(false);
+  });
+});
+
+// Last, since each fresh import below loads the store's modules again.
+describe("DEVICE", () => {
+  it("names this window by its machine's kind", async () => {
+    for (const [platform, name] of [
+      ["MacIntel", "Mac"],
+      ["Win32", "Windows"],
+      ["Linux x86_64", "Linux"],
+    ]) {
+      vi.stubGlobal("navigator", { platform });
+      vi.resetModules();
+      const { DEVICE } = await import("@/lib/serverBrowser");
+      expect(DEVICE).toBe(name);
+    }
   });
 });

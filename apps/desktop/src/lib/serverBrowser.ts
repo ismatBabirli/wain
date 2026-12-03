@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import { DOING, openInBrowser, selectServerTab, serverPick } from "@/lib/browser";
 import { channel } from "@/lib/channel";
-import { IS_MAC } from "@/lib/platform";
+import { IS_LINUX, IS_MAC, IS_WINDOWS } from "@/lib/platform";
 import { remoteServers, subscribeServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, onSessionNoted, serverOfSession, type ServerId } from "@/lib/transport";
 import type { AgentEvent } from "@/types/events";
@@ -75,9 +75,9 @@ const lag = new Map<string, number>();
 const { emit: notify, subscribe } = channel<void>();
 let started = false;
 
-/// Where the device driving from here is named: this Mac's own name is not
-/// known to the webview, so its kind is.
-export const DEVICE = IS_MAC ? "Mac" : "Wain";
+/// What this window calls itself on a drive, as the phones do ("Driving on
+/// iPhone"): the machine's own name is not known to the webview, so its kind is.
+export const DEVICE = IS_MAC ? "Mac" : IS_WINDOWS ? "Windows" : IS_LINUX ? "Linux" : "Wain";
 
 const DOING_HOLD = 8000;
 const DOING_CAP = 60_000;
