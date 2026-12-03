@@ -1831,6 +1831,8 @@ async fn connection(
         // Its sessions' browsers can be watched and driven (`headless::live`),
         // so a client tells this server from one to update.
         "liveBrowser": 1,
+        // Its bots take a group (`set_bot_group`, #183).
+        "botGroups": 1,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -2463,7 +2465,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         };
         delete_draft(id: String) => crate::drafts::delete_draft(id).await;
         list_bots() => crate::bots::list_bots().await;
-        create_bot(name: String, avatar: Option<crate::bots::BotAvatar>) => crate::bots::create_bot(name, avatar).await;
+        create_bot(name: String, avatar: Option<crate::bots::BotAvatar>, group: Option<String>) => crate::bots::create_bot(name, avatar, group).await;
         bot_previews(session_ids: Vec<String>) => crate::bots::bot_previews(session_ids).await;
         bot_task_reply(session_id: String, task_id: String) => crate::bots::bot_task_reply(session_id, task_id).await;
         nudge_bot(session_id: String, problem: Option<String>, ready: Option<u32>, judged: Option<String>) => crate::orchestration::nudge_bot(session_id, problem, ready, judged, sink).await;
@@ -2472,8 +2474,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         start_bot(id: String, harness: crate::session::Harness, model: crate::models::ModelId, effort: Option<crate::models::Effort>, permission_mode: crate::events::ApprovalPolicy, fast: bool) =>
             crate::bots::start_bot(id, harness, model, effort, permission_mode, fast, sink).await;
         delete_bot(id: String) => crate::bots::delete_bot(id, sink).await;
-        edit_bot(id: String, name: String, avatar: crate::bots::BotAvatar, permission_mode: Option<crate::events::ApprovalPolicy>) => crate::bots::edit_bot(id, name, avatar, permission_mode, sink).await;
+        edit_bot(id: String, name: String, avatar: crate::bots::BotAvatar, permission_mode: Option<crate::events::ApprovalPolicy>, group: Option<String>) =>
+            crate::bots::edit_bot(id, name, avatar, permission_mode, group, sink).await;
         set_bot_order(places: std::collections::HashMap<String, i64>) => crate::bots::set_bot_order(places, sink).await;
+        set_bot_group(ids: Vec<String>, group: Option<String>) => crate::bots::set_bot_group(ids, group, sink).await;
         bot_learned_diff(session_id: String, commit: String, path: String) => crate::bots::bot_learned_diff(session_id, commit, path).await;
         bot_undo_learned(session_id: String, commit: String, path: String) => crate::bots::bot_undo_learned(session_id, commit, path, sink).await;
         list_routines(bot_id: String) => crate::routines::list_routines(bot_id).await;

@@ -300,6 +300,10 @@ pub struct Welcome {
     /// (#168); its version of that wire. Absent from one older.
     #[serde(default, rename = "liveBrowser")]
     pub live_browser: Option<u32>,
+    /// The server files its bots under groups (`set_bot_group`, #183).
+    /// Absent from one older, which answers that `unknown command`.
+    #[serde(default, rename = "botGroups")]
+    pub bot_groups: Option<u32>,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]

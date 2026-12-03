@@ -469,10 +469,11 @@ Start or remove only drafts the user named. The list is theirs.
 
 ```bash
 wain bot new "Ops" --shape sun --colour teal   # prints the bot id; shape and colour optional
-wain bot ls                                    # id, chat, name, role, open tasks; --json
+wain bot ls                                    # id, chat, name, group, role, open tasks; --json
 wain bot send "Ops" "<message>"                # by name or id
 wain bot send --ask "Ops" "<question>"         # its answer comes back to you
 wain bot rename "Ops" "Release Ops"
+wain bot group "Ops" "Wain"                    # file it under a group; --none takes it out
 wain bot rm "Ops"                              # settles its chat, deletes its folder
 ```
 

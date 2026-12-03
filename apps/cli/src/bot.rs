@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use wain_proto::{BotRef, BotSummary, CreateBot, RenameBot, Request, Response, SendToBot};
+use wain_proto::{BotRef, BotSummary, CreateBot, RenameBot, Request, Response, SendToBot, SetBotGroup};
 
 use super::{parent_session_id, send, unexpected, MACHINE};
 
@@ -13,6 +13,8 @@ pub enum BotCommand {
     Send(BotSend),
     /// Rename a bot.
     Rename(BotRename),
+    /// File a bot under a group in the sidebar, or take it out of one with --none.
+    Group(BotGroup),
     /// Delete a bot: its chat is settled and its folder deleted.
     Rm(BotArg),
     /// Scheduled checks a bot runs on itself, which the user can see and stop.
@@ -46,6 +48,10 @@ pub struct NewBot {
     /// hue in degrees. Picked at random without it.
     #[arg(long, alias = "color")]
     colour: Option<String>,
+    /// The group the sidebar files it under, such as the product it works
+    /// on. One bot naming a group is what makes it; any case matches.
+    #[arg(long)]
+    group: Option<String>,
 }
 
 #[derive(Args)]
@@ -75,6 +81,18 @@ pub struct BotRename {
 }
 
 #[derive(Args)]
+pub struct BotGroup {
+    /// The bot's name or id.
+    bot: String,
+    /// The group's name. Any case matches a group another bot is in.
+    #[arg(required_unless_present = "none", conflicts_with = "none")]
+    group: Option<String>,
+    /// Take the bot out of its group.
+    #[arg(long)]
+    none: bool,
+}
+
+#[derive(Args)]
 pub struct BotArg {
     /// The bot's name or id.
     bot: String,
@@ -93,7 +111,7 @@ pub fn run(command: BotCommand) -> Result<(), String> {
     match command {
         BotCommand::New(args) => {
             let hue = args.colour.as_deref().map(hue).transpose()?;
-            let request = Request::CreateBot(CreateBot { name: args.name, shape: args.shape, hue });
+            let request = Request::CreateBot(CreateBot { name: args.name, shape: args.shape, hue, group: args.group });
             let bot = answered(send(request)?)?;
             println!("{}", bot.id);
             let machine = MACHINE.get().map(|m| format!("--machine {m} ")).unwrap_or_default();
@@ -150,6 +168,14 @@ pub fn run(command: BotCommand) -> Result<(), String> {
             eprintln!("Renamed it \"{}\".", bot.name);
             Ok(())
         }
+        BotCommand::Group(args) => {
+            let bot = answered(send(Request::SetBotGroup(SetBotGroup { bot: args.bot, group: args.group }))?)?;
+            match &bot.group {
+                Some(group) => eprintln!("Filed \"{}\" under {group}.", bot.name),
+                None => eprintln!("\"{}\" is in no group.", bot.name),
+            }
+            Ok(())
+        }
         BotCommand::Rm(args) => {
             let bot = answered(send(Request::RemoveBot(BotRef { bot: args.bot }))?)?;
             eprintln!("Deleted \"{}\".", bot.name);
@@ -193,9 +219,10 @@ fn line(bot: &BotSummary) -> String {
     format!("{}  {:<36}  {}{working}", bot.id, bot.session_id.as_deref().unwrap_or("-"), bot.name)
 }
 
-/// The indented lines under a bot: its role, then one per open task.
+/// The indented lines under a bot: its group, its role, then one per open task.
 fn details(bot: &BotSummary) -> Vec<String> {
-    let mut out = vec![format!("role: {}", bot.role.as_deref().unwrap_or("none written yet"))];
+    let mut out: Vec<String> = bot.group.iter().map(|g| format!("group: {g}")).collect();
+    out.push(format!("role: {}", bot.role.as_deref().unwrap_or("none written yet")));
     for task in &bot.tasks {
         let project = project_name(&task.project_path);
         let branch = task.branch.as_deref().map(|b| format!(", {b}")).unwrap_or_default();
@@ -214,6 +241,44 @@ mod tests {
         assert_eq!(hue("Teal"), Ok(185.0));
         assert_eq!(hue("200"), Ok(200.0));
         assert!(hue("mauve").unwrap_err().contains("teal"));
+    }
+
+    fn group(argv: &[&str]) -> Result<BotGroup, clap::error::ErrorKind> {
+        use clap::Parser;
+        match crate::Cli::try_parse_from([&["wain", "bot", "group"][..], argv].concat()) {
+            Ok(crate::Cli { command: crate::Command::Bot(BotCommand::Group(group)), .. }) => Ok(group),
+            Ok(_) => panic!("not bot group"),
+            Err(e) => Err(e.kind()),
+        }
+    }
+
+    #[test]
+    fn group_takes_a_name_or_none_but_not_both() {
+        let named = group(&["Wain: QA", "Wain"]).unwrap();
+        assert_eq!((named.bot.as_str(), named.group.as_deref(), named.none), ("Wain: QA", Some("Wain"), false));
+        let none = group(&["Wain: QA", "--none"]).unwrap();
+        assert_eq!((none.group, none.none), (None, true));
+        assert!(group(&["Wain: QA"]).is_err(), "neither");
+        assert!(group(&["Wain: QA", "Wain", "--none"]).is_err(), "both");
+    }
+
+    #[test]
+    fn ls_prints_a_group_only_where_there_is_one() {
+        let mut bot = BotSummary {
+            id: "b".into(),
+            name: "Wain: QA".into(),
+            path: "/b".into(),
+            session_id: None,
+            shape: None,
+            hue: None,
+            group: None,
+            role: Some("Tests Wain.".into()),
+            working: false,
+            tasks: Vec::new(),
+        };
+        assert_eq!(details(&bot), ["role: Tests Wain."]);
+        bot.group = Some("Wain".into());
+        assert_eq!(details(&bot), ["group: Wain", "role: Tests Wain."]);
     }
 
     #[test]

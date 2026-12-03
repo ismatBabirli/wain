@@ -58,8 +58,10 @@ pub mod login;
 /// `cancel_secret`; an older app reads either as a broken CLI. v32 added
 /// `permission_mode` on a create or a draft: an older app ignores it and runs
 /// the session on its parent's stance, which answers like success. v33 added
-/// `wain browser ask`, which an older app reads as a broken CLI.
-pub const PROTOCOL_VERSION: u32 = 33;
+/// `wain browser ask`, which an older app reads as a broken CLI. v34 added
+/// `wain bot group`, and `group` on a bot made: an older app ignores that
+/// field and makes the bot ungrouped, which answers like success.
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -109,6 +111,7 @@ impl Request {
     /// as the half to update. No wildcard arm: a new variant has to say which.
     pub fn version(&self) -> u32 {
         match self {
+            Request::CreateBot(create) if create.group.is_some() => 34,
             Request::SendToBot(send) if send.ask => 24,
             Request::CreateSession(create) if create.permission_mode.is_some() => 32,
             Request::CreateDraft(draft) if draft.permission_mode.is_some() => 32,
@@ -169,6 +172,7 @@ impl Request {
             Request::AddLibraryItem(_) | Request::ListLibrary(_) | Request::RemoveLibraryItem(_) => 30,
             Request::CancelSecret(_) => 31,
             Request::AskLogin(_) | Request::CancelLogin(_) => 33,
+            Request::SetBotGroup(_) => 34,
         }
     }
 }
@@ -210,6 +214,7 @@ pub enum Request {
     CreateBot(CreateBot),
     ListBots,
     RenameBot(RenameBot),
+    SetBotGroup(SetBotGroup),
     RemoveBot(BotRef),
     SendToBot(SendToBot),
     MergeCard(MergeCard),
@@ -545,6 +550,9 @@ pub struct CreateBot {
     /// Hue in degrees, 0–360.
     #[serde(default)]
     pub hue: Option<f64>,
+    /// The group it is filed under in the sidebar; ungrouped where absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// A bot by its name, matched without regard to case, or by its id.
@@ -559,6 +567,16 @@ pub struct BotRef {
 pub struct RenameBot {
     pub bot: String,
     pub name: String,
+}
+
+/// `wain bot group`: files a bot under a group, or takes it out of one where
+/// `group` is absent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetBotGroup {
+    pub bot: String,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// A message into a bot's chat, starting one where it has none. Without `ask`
@@ -594,6 +612,9 @@ pub struct BotSummary {
     pub shape: Option<String>,
     #[serde(default)]
     pub hue: Option<f64>,
+    /// The group the sidebar files it under. `None` from an app too old to group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// The first line of its `AGENTS.md`: what it is for, as other bots read it.
     /// Filled by `wain bot ls` alone, like the two below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1850,6 +1871,14 @@ mod tests {
         for request in &logins {
             assert_eq!(Envelope::new(request.clone()).v, 33, "{request:?}");
         }
+        // A bot made with no group still reaches an app from before groups.
+        let grouped = [
+            Request::SetBotGroup(Default::default()),
+            Request::CreateBot(CreateBot { group: Some("Wain".into()), ..Default::default() }),
+        ];
+        for request in &grouped {
+            assert_eq!(Envelope::new(request.clone()).v, 34, "{request:?}");
+        }
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1869,6 +1898,7 @@ mod tests {
             .chain([&cancel])
             .chain(&stanced)
             .chain(&logins)
+            .chain(&grouped)
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

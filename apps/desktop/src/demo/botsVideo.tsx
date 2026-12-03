@@ -181,6 +181,7 @@ const SANDBOX_INFO: ServerInfo = {
   cloud: false,
   via: null,
   liveBrowser: false,
+  botGroups: false,
 };
 
 // ── the chat ──────────────────────────────────────────────────────────────────
