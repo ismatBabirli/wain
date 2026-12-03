@@ -2633,12 +2633,13 @@ function App() {
   // What ⌘⇧↑/↓ and the jump digits walk: the bots' chats first, as the sidebar
   // draws them above every project and in its groups, then the sidebar's own
   // order. What a fold hides is skipped, as `Sidebar` decides it.
+  const onRail = sidebarDrawn === SIDEBAR_RAIL;
   const ordered = useMemo(() => {
     const grouped = botList.some((b) => b.bot.group?.trim());
-    const tasks = grouped && tasksCollapsed && !searchOpen ? [] : sidebarOrder;
+    const tasks = grouped && tasksCollapsed && !searchOpen && !onRail ? [] : sidebarOrder;
     const chats = drawnBots(botList, (b) => b.bot, collapsedBotGroups).flatMap((b) => (b.session ? [b.session] : []));
     return [...chats, ...tasks];
-  }, [botList, sidebarOrder, collapsedBotGroups, tasksCollapsed, searchOpen]);
+  }, [botList, sidebarOrder, collapsedBotGroups, tasksCollapsed, searchOpen, onRail]);
 
   // Wraps downward only. Falling off the bottom returns to the newest session,
   // which is where a walk through the whole list wants to end up; the top holds

@@ -1328,9 +1328,10 @@ export default function Sidebar({
   }, [more, settledLimit, iconOnly]);
 
   // The task list folds under its header only beside bot groups, which are
-  // what draw that header; an open search shows its rows whatever the fold.
+  // what draw that header. An open search shows its rows whatever the fold,
+  // and so does the rail, which draws no header to open it from or mark it.
   const botGrouped = bots.some((b) => groupKey(b.bot.group));
-  const tasksCollapsed = botGrouped && tasksFolded && !searchOpen;
+  const tasksCollapsed = botGrouped && tasksFolded && !searchOpen && !iconOnly;
   const shownRuns = tasksCollapsed ? [] : runs;
   const taskRollUp = useMemo<RollUp>(() => {
     const rows = runs.flatMap((r) => (r.kind === "drafts" ? [] : r.rows));
