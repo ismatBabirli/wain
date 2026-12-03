@@ -28,6 +28,7 @@ import {
   useAgentDoing,
   useDrivingHere,
   useLag,
+  useLoginOffer,
   useServerBrowser,
   useServerSetup,
   watch,
@@ -47,13 +48,13 @@ const TOOL_BTN = "hover:bg-foreground/10 aria-expanded:bg-foreground/10";
 const HINT_KEY = "wain.serverBrowserHint";
 
 /// Every take-over and hand-back, by where it came from. Never a host or URL.
-function track(feature: "browser_takeover" | "browser_handback", via?: "strip" | "ahead") {
+function track(feature: "browser_takeover" | "browser_handback", via?: "strip" | "ahead" | "ask") {
   void invoke("track_feature", { feature, via }).catch(() => undefined);
 }
 
 /// The page size a drive asks for: the stage in window points, at the
 /// screen's own backing scale, so the page is drawn 1:1.
-function metricsOf(width: number, height: number): Metrics {
+export function metricsOf(width: number, height: number): Metrics {
   const zoom = zoomLevel();
   return {
     width: Math.max(64, Math.round(width * zoom)),
@@ -95,6 +96,7 @@ export default function ServerPage({
   const elsewhere = browser?.driver && !driving ? browser.driver : null;
   const doing = useAgentDoing(sessionId, tab.id);
   const lag = useLag(sessionId);
+  const login = useLoginOffer(sessionId);
   const visible = useVisible();
   const [kept, setKept] = useState(false);
   const [hint, setHint] = useState(() => readLocalStorage<boolean>(HINT_KEY, true));
@@ -187,6 +189,16 @@ export default function ServerPage({
           )}
           <Button size="xs" className="shrink-0 px-2.5 text-ui font-medium" onClick={handBack} disabled={!connected}>
             Done
+          </Button>
+        </div>
+      ) : login && !elsewhere ? (
+        <div className={cn(BAR, "pr-1")}>
+          <span className="flex size-3.5 shrink-0 items-center justify-center">
+            <span className="size-2 rounded-full bg-accent-command shadow-[0_0_0_3px_color-mix(in_oklab,var(--accent-command)_22%,transparent)]" />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-accent-command">The agent asks you to log in to {login.site}</span>
+          <Button size="xs" className="shrink-0 px-2.5 text-ui font-medium" onClick={login.logIn} disabled={!connected}>
+            Log in
           </Button>
         </div>
       ) : (

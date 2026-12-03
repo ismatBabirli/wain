@@ -2836,6 +2836,7 @@ impl SessionManager {
     /// page nobody could see.
     pub async fn settle(&self, session_id: &str) -> Result<()> {
         crate::secrets::forget(session_id).await;
+        crate::browser_ask::forget(session_id).await;
         let running = self.take(session_id).await;
         // The tabs close whatever the kill answered: the session is already
         // out of the map, so nothing would come back to close them.

@@ -565,6 +565,42 @@ pub enum AgentEventPayload {
         from: Option<String>,
     },
 
+    /// The agent asked the user to log in to a site in its session's server
+    /// browser with `wain browser ask` (#168). Draws a card with Log in until a
+    /// [`BrowserLoginAnswered`](Self::BrowserLoginAnswered) with the same
+    /// `request_id` retires it. Logged, like a secret's card: the answer is a
+    /// fresh prompt, so the card outlives the turn, the child and a restart.
+    BrowserLoginRequested {
+        request_id: String,
+        /// The card's heading, as the agent wrote it: "Log in to linear.app".
+        what: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+        /// The host the login is for, which Log in looks for among the tabs.
+        site: String,
+        /// The page Log in opens where no tab shows `site`.
+        url: String,
+        /// The task's own record of asking its bot on another machine, whose
+        /// chat draws the card. Draws nothing here.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bot: bool,
+        /// Set on the bot's side: the card is this task's on another machine,
+        /// whose browser Log in drives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task: Option<SecretTask>,
+    },
+    /// How a [`BrowserLoginRequested`](Self::BrowserLoginRequested) card closed.
+    BrowserLoginAnswered {
+        request_id: String,
+        site: String,
+        outcome: LoginOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task: Option<SecretTask>,
+    },
+
     /// What a bot's turn changed in its instructions, skills or memory, read
     /// off the commit Wain made of its folder. Drawn as "Learned" rows with
     /// View diff and Undo, so a lesson the bot gave itself is never silent.
@@ -726,6 +762,23 @@ pub enum SecretOutcome {
     /// The agent took the card back with `wain secret cancel`. Draws no row,
     /// like `Replaced`: the agent says why in its own words.
     Withdrawn,
+    #[serde(other)]
+    Other,
+}
+
+/// How a login card closed. Only `done` and `declined` draw a line: the
+/// agent says why it took one back, and a newer card is its own row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum LoginOutcome {
+    /// The reader drove the browser and clicked Done.
+    Done,
+    Declined,
+    /// The agent took it back with `wain browser ask --cancel`.
+    Withdrawn,
+    /// A newer ask in the same chat, or the ask gone on the task's machine.
+    Replaced,
     #[serde(other)]
     Other,
 }

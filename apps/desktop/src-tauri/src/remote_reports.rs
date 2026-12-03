@@ -59,6 +59,10 @@ struct Outbox {
     /// ask goes there rather than to a card nobody would draw.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     collects_secrets: Vec<String>,
+    /// The same for login asks (#168), said apart: a bot's server that reads
+    /// secret asks but not these would leave the task waiting on nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    collects_logins: Vec<String>,
 }
 
 /// What a collect answers: the reports for the tasks asked about, and which of
@@ -81,6 +85,12 @@ pub struct Taken {
     /// Never a value: what was asked, and by which task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<crate::secrets::BotAsk>,
+    /// Those tasks' open asks to log in, which the bot's chat draws, and the
+    /// ones answered lately, so its card closes with the right line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<crate::browser_ask::BotAsk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins_answered: Vec<crate::browser_ask::BotAnswered>,
 }
 
 /// Both files are rewritten whole by more than one task.
@@ -116,6 +126,13 @@ pub async fn collects_secrets(child: &str) -> bool {
     let Ok(path) = outbox_path().await else { return false };
     let outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
     outbox.collects_secrets.iter().any(|c| c == child)
+}
+
+/// Whether `child`'s bot's server collects its login asks.
+pub async fn collects_logins(child: &str) -> bool {
+    let Ok(path) = outbox_path().await else { return false };
+    let outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
+    outbox.collects_logins.iter().any(|c| c == child)
 }
 
 /// Every task here that reports to a bot on another machine.
@@ -191,8 +208,15 @@ pub async fn drop_act(id: &str) -> anyhow::Result<()> {
 /// The serve command `parent_reports`: drops the reports `ack` names and the
 /// tasks `forget` names, whose bot chat was settled, then answers the reports
 /// waiting for `children`. `secrets` is the asking server saying it collects
-/// secret asks, which a server from before them never says.
-pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>, secrets: bool) -> Result<Taken, String> {
+/// secret asks, which a server from before them never says, and `logins` the
+/// same for login asks.
+pub async fn take(
+    children: Vec<String>,
+    ack: Vec<String>,
+    forget: Vec<String>,
+    secrets: bool,
+    logins: bool,
+) -> Result<Taken, String> {
     let _guard = OUTBOX.lock().await;
     let path = outbox_path().await.map_err(|e| format!("{e:#}"))?;
     let mut outbox: Outbox = store::read_json(&path).await.map_err(|e| format!("{e:#}"))?;
@@ -202,14 +226,16 @@ pub async fn take(children: Vec<String>, ack: Vec<String>, forget: Vec<String>, 
             live.push(child.clone());
         }
     }
-    let before = (outbox.owed.len(), outbox.pending.len(), outbox.acts.len(), outbox.collects_secrets.len());
+    let counts = |o: &Outbox| (o.owed.len(), o.pending.len(), o.acts.len(), o.collects_secrets.len(), o.collects_logins.len());
+    let before = counts(&outbox);
     let mut taken = outbox.take(&children, &ack, &forget, &live);
-    outbox.note_collectors(&live, secrets);
-    if (outbox.owed.len(), outbox.pending.len(), outbox.acts.len(), outbox.collects_secrets.len()) != before {
+    outbox.note_collectors(&live, secrets, logins);
+    if counts(&outbox) != before {
         save_outbox(&outbox).await.map_err(|e| format!("{e:#}"))?;
     }
     drop(_guard);
     taken.secrets = crate::secrets::asks_for(&children).await;
+    (taken.logins, taken.logins_answered) = crate::browser_ask::asks_for(&children).await;
     #[cfg(any(feature = "serve", feature = "desktop"))]
     if !children.is_empty() {
         let owed: Vec<String> = live.into_iter().filter(|c| !taken.gone.contains(c)).collect();
@@ -236,27 +262,31 @@ impl Outbox {
         self.owed.retain(|c| !gone.contains(c));
         self.pending.retain(|r| !gone.contains(&r.child));
         let reports = self.pending.iter().filter(|r| children.contains(&r.child)).cloned().collect();
-        Taken { reports, gone, facts: None, acts, secrets: Vec::new() }
+        Taken { reports, gone, facts: None, acts, ..Default::default() }
     }
 
     /// Records which of `live` an asking server that collects secret asks
-    /// (`on`) tracks, and forgets any task no longer owed.
-    fn note_collectors(&mut self, live: &[String], on: bool) {
-        if on {
-            for child in live {
-                if self.owed.contains(child) && !self.collects_secrets.contains(child) {
-                    self.collects_secrets.push(child.clone());
+    /// (`secrets`) or login asks (`logins`) tracks, and forgets any task no
+    /// longer owed.
+    fn note_collectors(&mut self, live: &[String], secrets: bool, logins: bool) {
+        let owed = &self.owed;
+        for (on, list) in [(secrets, &mut self.collects_secrets), (logins, &mut self.collects_logins)] {
+            if on {
+                for child in live {
+                    if owed.contains(child) && !list.contains(child) {
+                        list.push(child.clone());
+                    }
                 }
             }
+            list.retain(|c| owed.contains(c));
         }
-        let owed = &self.owed;
-        self.collects_secrets.retain(|c| owed.contains(c));
     }
 
     /// Answers whether anything went.
     fn disown(&mut self, child: &str) -> bool {
         let before = (self.owed.len(), self.pending.len(), self.acts.len());
         self.collects_secrets.retain(|c| c != child);
+        self.collects_logins.retain(|c| c != child);
         self.owed.retain(|c| c != child);
         self.pending.retain(|r| r.child != child);
         self.acts.retain(|a| a.child != child);
@@ -550,6 +580,12 @@ mod collect {
             }
         }
         crate::secrets::close_vanished(saved, &taken.secrets, app).await;
+        for ask in &taken.logins {
+            if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.child) {
+                crate::browser_ask::relay(saved, ask.clone(), to, app).await;
+            }
+        }
+        crate::browser_ask::close_vanished(saved, &taken.logins, &taken.logins_answered, app).await;
         untrack(&closed).await;
         // Only this machine's own tasks: an answer naming another
         // machine's is not its to close.
@@ -610,8 +646,9 @@ mod collect {
     }
 
     async fn ask(saved: &machines::Saved, children: &[String], ack: &[String], forget: &[String]) -> Result<Taken, String> {
-        // `secrets`: this server reads `Taken::secrets`, so asks may come here.
-        let args = json!({ "children": children, "ack": ack, "forget": forget, "secrets": true });
+        // `secrets` and `logins`: this server reads `Taken::secrets` and
+        // `Taken::logins`, so asks may come here.
+        let args = json!({ "children": children, "ack": ack, "forget": forget, "secrets": true, "logins": true });
         let answer = tokio::time::timeout(machines::SWEEP, machines::call(saved, "parent_reports", args))
             .await
             .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)))?;
@@ -803,13 +840,26 @@ mod tests {
     #[test]
     fn only_a_collector_that_says_so_takes_secret_asks() {
         let mut outbox = Outbox { owed: vec!["a".into(), "b".into()], ..Default::default() };
-        outbox.note_collectors(&["a".into(), "b".into()], false);
+        outbox.note_collectors(&["a".into(), "b".into()], false, false);
         assert!(outbox.collects_secrets.is_empty());
-        outbox.note_collectors(&["a".into()], true);
+        outbox.note_collectors(&["a".into()], true, false);
         assert_eq!(outbox.collects_secrets, ["a"]);
         outbox.take(&["a".into()], &[], &["a".into()], &["a".into()]);
-        outbox.note_collectors(&[], false);
+        outbox.note_collectors(&[], false, false);
         assert!(outbox.collects_secrets.is_empty(), "a forgotten task is no longer a collector's");
+    }
+
+    /// A bot's server that reads secret asks but not login asks says only the
+    /// one, so a task's login ask stays a card in its own chat there.
+    #[test]
+    fn login_asks_go_only_to_a_collector_that_reads_them() {
+        let mut outbox = Outbox { owed: vec!["a".into()], ..Default::default() };
+        outbox.note_collectors(&["a".into()], true, false);
+        assert!(outbox.collects_logins.is_empty());
+        outbox.note_collectors(&["a".into()], true, true);
+        assert_eq!(outbox.collects_logins, ["a"]);
+        assert!(outbox.disown("a"));
+        assert!(outbox.collects_logins.is_empty());
     }
 
     #[test]

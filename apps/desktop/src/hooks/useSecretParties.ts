@@ -11,11 +11,19 @@ export type SecretParties = {
   botOf: (sessionId: string) => Party | null;
   /// Opens a party's chat, as a task row or a bot's line does.
   open: (party: Party, alone: boolean) => void;
+  /// The session whose browser `sessionId` browses in: a bot chat's pages
+  /// live on its oldest session.
+  browserOf: (sessionId: string) => string;
+  /// Opens a session on its Browser view, as a login card's Log in does; a
+  /// bot's task opens in its row.
+  showBrowser: (sessionId: string) => void;
 };
 
 export const SecretPartiesContext = createContext<SecretParties>({
   botOf: () => null,
   open: () => {},
+  browserOf: (sessionId) => sessionId,
+  showBrowser: () => {},
 });
 
 export function useSecretParties(): SecretParties {

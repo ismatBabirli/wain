@@ -4,6 +4,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import PermissionRequest from "@/components/chat/PermissionRequest";
 import QuestionRequest from "@/components/chat/QuestionRequest";
+import LoginRequest from "@/components/chat/LoginRequest";
 import SecretRequest from "@/components/chat/SecretRequest";
 import type { PaneChat } from "@/components/SplitView";
 import type { PaneState } from "@/hooks/useSessions";
@@ -170,6 +171,16 @@ function PendingCard({
           closest={ask.closest}
           task={ask.task}
           autoFocus={false}
+        />
+      ) : ask.type === "browser_login_requested" ? (
+        <LoginRequest
+          sessionId={sessionId}
+          requestId={ask.requestId}
+          what={ask.what}
+          reason={ask.reason}
+          site={ask.site}
+          url={ask.url}
+          task={ask.task}
         />
       ) : ask.type === "questions_asked" ? (
         // `autoFocus` off: this card arrives in a column the reader was not

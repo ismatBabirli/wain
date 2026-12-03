@@ -593,6 +593,24 @@ they drive, every `wain browser` verb waits; when they are done it fails with
 before acting again. A login they make there is kept on that server for every
 session on it.
 
+**Ask for a login only the user can give** with `wain browser ask`:
+
+```bash
+wain browser ask "Log in to linear.app" --reason "To read the sprint board."
+wain browser ask "Log in to GitHub" --url https://github.com/login
+wain browser ask --cancel          # take the card back: you found another way in
+```
+
+It puts a card in this chat whose Log in hands the user this browser, and
+returns at once: end your turn and say you're waiting on it. Without `--url`
+the card is for the page your own tab shows. A message tells you once they click
+Done, or that they declined. Done means only that they think they are done, so
+take a fresh `snapshot` and check the page before acting. Asking again replaces
+the chat's open card. A bot's task on another machine asks the same way: the
+card shows in the bot's chat and the user logs in in the task's browser. On
+This Mac the browser is the user's own window, so ask in chat there instead.
+Never ask for a password or a code in chat.
+
 **Record a video when you have built something the user will want to see
 working.** `record start`, walk through the feature the way a person would,
 `record stop` with a name for the feature, since the file travels by it. Put

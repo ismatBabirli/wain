@@ -898,7 +898,7 @@ fn may_launch() -> Result<(), String> {
 }
 
 /// `https://` before a site typed with no scheme; only web pages after.
-fn site_url(site: &str) -> Result<String, String> {
+pub(crate) fn site_url(site: &str) -> Result<String, String> {
     let site = site.trim();
     // As the Mac's URL bar reads it: localhost or a bare address is a dev
     // server, which speaks http; anything else is a site, on https.
@@ -1121,7 +1121,13 @@ fn command(connection: u64, frames: &Arc<Frames>, cmd: &str, raw: Value) -> Resu
         "server_browser_done" => {
             let Session { session_id } = args(cmd, raw)?;
             check_driver(&session_id, connection)?;
-            later(async move { Ok(json!({ "kept": hand_back(&session_id).await })) })
+            later(async move {
+                let kept = hand_back(&session_id).await;
+                // After an ask, the agent hears in a hidden prompt; an unasked take-over says nothing.
+                let sink = crate::sink::Sink::new(|event, payload| crate::serve::HUB.publish(event, &payload));
+                crate::browser_ask::handed_back(&session_id, &sink).await;
+                Ok(json!({ "kept": kept }))
+            })
         }
         "server_browser_nav" => {
             #[derive(Deserialize)]

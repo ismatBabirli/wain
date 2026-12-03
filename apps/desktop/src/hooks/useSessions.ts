@@ -444,9 +444,9 @@ export function useSessions() {
     // themselves are: no child survives a restart, so a request that outlived
     // one could never be answered.
     const [asksBySession, setAsksBySession] = useState<Record<string, string[]>>({});
-    // Open secret cards, apart from the asks above: they are logged, outlive
-    // the turn and the child, and close only on their own `secret_answered`,
-    // so no turn ending or task draining may strand them.
+    // Open secret and login cards, apart from the asks above: they are logged,
+    // outlive the turn and the child, and close only on their own answer, so
+    // no turn ending or task draining may strand them.
     const [secretAsks, setSecretAsks] = useState<Record<string, string[]>>({});
     const [error, setShownError] = useState<string | null>(null);
     // A failure being offline explains is said by the offline line already.
@@ -2745,7 +2745,17 @@ useEffect(() => {
               });
               announce(agentEvent.sessionId, "asking", "Needs a secret");
             }
-            if (agentEvent.payload.type === "secret_answered") {
+            if (agentEvent.payload.type === "browser_login_requested" && !agentEvent.payload.bot) {
+              const { requestId } = agentEvent.payload;
+              setSecretAsks((prev) => {
+                const cur = prev[agentEvent.sessionId] ?? [];
+                return cur.includes(requestId) ? prev : { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
+              });
+              announce(agentEvent.sessionId, "asking", "Needs a login");
+              // Counted here because a Linux server sends no analytics of its own.
+              void invoke("track_feature", { feature: "browser_login_asked" }).catch(() => {});
+            }
+            if (agentEvent.payload.type === "secret_answered" || agentEvent.payload.type === "browser_login_answered") {
               const { requestId } = agentEvent.payload;
               setSecretAsks((prev) => {
                 const cur = prev[agentEvent.sessionId];
@@ -3025,7 +3035,7 @@ const missedFromTail = async (sessionId: string, held: AgentEvent[]) => {
 /// statuses are that server's to say, and its socket never dropped.
 useEffect(() => {
   const listenerPromise = listen<LiveState>("live_state", ({ payload, server }) => {
-    const { asks, tasks, secrets = [] } = payload;
+    const { asks, tasks, secrets = [], logins = [] } = payload;
     for (const e of [...asks, ...tasks]) noteSession(e.sessionId, server);
     const ours = (sessionId: string) => serverOfSession(sessionId) === server;
     const without = <T,>(map: Record<string, T>): Record<string, T> =>
@@ -3050,9 +3060,10 @@ useEffect(() => {
       }
     }
     const secretOpen: Record<string, string[]> = {};
-    for (const card of secrets) {
+    for (const card of [...secrets, ...logins]) {
       noteSession(card.sessionId, server);
-      if (card.payload.type === "secret_requested") (secretOpen[card.sessionId] ??= []).push(card.payload.requestId);
+      if (card.payload.type === "secret_requested" || card.payload.type === "browser_login_requested")
+        (secretOpen[card.sessionId] ??= []).push(card.payload.requestId);
     }
     for (const id of new Set([...Object.keys(asksBySessionRef.current), ...Object.keys(secretAsksRef.current)])) {
       if (ours(id) && !open[id] && !secretOpen[id]) dismissNotice(id, "asking");

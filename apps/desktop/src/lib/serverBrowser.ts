@@ -233,6 +233,51 @@ export function openServerTab(sessionId: string, url: string) {
   return invoke<{ tab: number }>("server_browser_open", { sessionId, url });
 }
 
+/// A page's site as a login card names it: the host without `www.`, as the
+/// server reads it.
+export function siteOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+/// Takes the browser for a login card (#168) on the tab already on its site,
+/// the agent's own first, else on the login page opened fresh; answers the tab.
+export async function takeForLogin(sessionId: string, site: string, url: string, metrics: Metrics): Promise<number> {
+  const held = browsers.get(sessionId);
+  const onSite = (t: ServerTab) => siteOf(t.url) === site;
+  const tab =
+    held?.tabs.find((t) => t.id === held.agentTab && onSite(t))?.id ??
+    held?.tabs.find(onSite)?.id ??
+    (await openServerTab(sessionId, url)).tab;
+  await take(sessionId, tab, metrics);
+  selectServerTab(sessionId, tab);
+  return tab;
+}
+
+export type LoginOffer = { requestId: string; site: string; logIn: () => void };
+
+/// Open login cards by the browser they ask for, so its pane can offer the
+/// same Log in; held while a card is drawn, which its chat being mounted is.
+const loginOffers = new Map<string, LoginOffer>();
+
+/// Offers a card's Log in to `browserId`'s pane; answers the withdrawal.
+export function offerLogin(browserId: string, offer: LoginOffer): () => void {
+  loginOffers.set(browserId, offer);
+  notify();
+  return () => {
+    if (loginOffers.get(browserId)?.requestId !== offer.requestId) return;
+    loginOffers.delete(browserId);
+    notify();
+  };
+}
+
+export function useLoginOffer(browserId: string): LoginOffer | null {
+  return useSyncExternalStore(subscribe, () => loginOffers.get(browserId) ?? null);
+}
+
 export function closeServerTab(sessionId: string, tab: number) {
   if (serverPick(sessionId) === tab) selectServerTab(sessionId, null);
   return invoke("server_browser_close", { sessionId, tab });

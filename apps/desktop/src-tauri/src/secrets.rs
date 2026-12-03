@@ -699,7 +699,7 @@ pub async fn list() -> Result<Response> {
 
 /// The bot chat's session on another machine this task reports to, through
 /// itself or a task above it here: whose machine keeps the secrets it uses.
-async fn bot_root(item: &crate::store::SessionIndexItem) -> Option<String> {
+pub(crate) async fn bot_root(item: &crate::store::SessionIndexItem) -> Option<String> {
     let mut at = item.clone();
     for _ in 0..16 {
         if crate::remote_reports::owed(&at.session_id).await {

@@ -4078,6 +4078,13 @@ function App() {
       if (bot) openBot(bot);
       else paneChat.onOpenSession(party.id, alone);
     },
+    browserOf,
+    // Flipped after the open lands, since stepping into a task tab puts it on Chat.
+    showBrowser: (id) => {
+      const flip = () => setViewTabs((prev) => ({ ...prev, [id]: "browser" }));
+      if (id === selectedSessionId) return flip();
+      void (selectedBot ? openTask(id) : handleSelectSessionIndexItem(id)).then(flip);
+    },
   };
 
   const paneChat: PaneChat = {

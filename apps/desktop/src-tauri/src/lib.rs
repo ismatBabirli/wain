@@ -83,6 +83,7 @@ pub mod push;
 pub mod remote_reports;
 pub mod remote_asks;
 pub mod secrets;
+pub mod browser_ask;
 pub mod held_flags;
 pub mod library;
 pub mod routines;

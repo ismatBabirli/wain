@@ -1,4 +1,5 @@
 import { KeyIcon } from "@heroicons/react/16/solid";
+import { LogIn } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
 import Reasoning from "@/components/chat/Reasoning";
@@ -13,7 +14,7 @@ import { compactTokens, resetTime } from "@/lib/format";
 import { isModClick } from "@/lib/platform";
 import { restartLine } from "@/lib/restartCut";
 import { cloudServer, serverName } from "@/lib/servers";
-import { drawsFailure, drawsSecretAnswer } from "@/lib/transcript";
+import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer } from "@/lib/transcript";
 import { LOCAL, serverOfSession } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type { AgentEvent, Bot, FileEdit, SecretTask, ToolResult } from "@/types/events";
@@ -95,6 +96,56 @@ function SecretAsked({ sessionId, name }: { sessionId: string; name: string }) {
       <span className="shrink-0">
         for <span className="font-mono">{name}</span>
       </span>
+    </div>
+  );
+}
+
+/// A closed login card (#168): logged in and where the login is kept, or
+/// declined. Never the page or anything typed into it.
+export function LoginAnswer({
+  sessionId,
+  site,
+  outcome,
+  task,
+}: {
+  sessionId: string;
+  site: string;
+  outcome: string;
+  task?: SecretTask;
+}) {
+  const parties = useSecretParties();
+  const chip = task && (
+    <SecretChip party={{ id: task.sessionId, title: task.title, machine: task.machine }} open={parties.open} />
+  );
+  const server = serverOfSession(sessionId);
+  const machine = task?.machine ?? (server === LOCAL ? "this machine" : serverName(server));
+  return (
+    <div className="flex max-w-full items-center gap-0.5 self-start text-ui text-muted-foreground">
+      <LogIn className="mr-1 size-3.5 shrink-0" aria-hidden />
+      {outcome === "declined" ? (
+        <span className="shrink-0">{chip ? "Declined the login for" : "Declined the login"}</span>
+      ) : (
+        <span className="min-w-0 truncate">
+          Logged in to {site}
+          {chip ? " for" : ` · kept on ${machine}`}
+        </span>
+      )}
+      {chip}
+      {chip && outcome !== "declined" && <span className="shrink-0">· kept on {machine}</span>}
+    </div>
+  );
+}
+
+/// A bot's task on another machine asked its bot for a login: the line in the task's chat.
+function LoginAsked({ sessionId, site }: { sessionId: string; site: string }) {
+  const parties = useSecretParties();
+  const bot = parties.botOf(sessionId);
+  return (
+    <div className="flex max-w-full items-center gap-0.5 self-start text-ui text-muted-foreground">
+      <LogIn className="mr-1 size-3.5 shrink-0" aria-hidden />
+      <span className="shrink-0">Asked</span>
+      {bot ? <SecretChip party={bot} open={parties.open} /> : <span className="shrink-0 px-1">its bot</span>}
+      <span className="shrink-0">to log in to {site}</span>
     </div>
   );
 }
@@ -243,6 +294,14 @@ export default function EventRow({
     case "secret_answered":
       return drawsSecretAnswer(payload.outcome) ? (
         <SecretAnswer name={payload.name} outcome={payload.outcome} task={payload.task} kept={payload.kept} auto={payload.auto} />
+      ) : null;
+
+    case "browser_login_requested":
+      return payload.bot ? <LoginAsked sessionId={event.sessionId} site={payload.site} /> : null;
+
+    case "browser_login_answered":
+      return drawsLoginAnswer(payload.outcome) ? (
+        <LoginAnswer sessionId={event.sessionId} site={payload.site} outcome={payload.outcome} task={payload.task} />
       ) : null;
 
     case "notice":

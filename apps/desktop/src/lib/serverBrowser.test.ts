@@ -128,6 +128,37 @@ describe("the store, through its events", () => {
   });
 });
 
+describe("takeForLogin", () => {
+  const t = (id: number, url: string) => ({ id, url, title: "", loading: false, discarded: false, opener: null });
+  const metrics = { width: 800, height: 600, scale: 2 };
+
+  it("takes the agent's tab where it is on the site, else any tab on it", async () => {
+    sb.startServerBrowsers();
+    const tabsEvent = handlers.get("server_browser_tabs")!;
+    tabsEvent({
+      server: "vps",
+      payload: { sessionId: "l1", tabs: [t(1, "https://linear.app/a"), t(2, "https://www.linear.app/login")], agentTab: 2, driver: null },
+    });
+    expect(await sb.takeForLogin("l1", "linear.app", "https://linear.app/login", metrics)).toBe(2);
+    expect(browser.serverPick("l1")).toBe(2);
+
+    tabsEvent({
+      server: "vps",
+      payload: { sessionId: "l2", tabs: [t(1, "https://example.com"), t(3, "https://linear.app/")], agentTab: 1, driver: null },
+    });
+    expect(await sb.takeForLogin("l2", "linear.app", "https://linear.app/login", metrics)).toBe(3);
+  });
+
+  it("opens the login page where no tab is on the site", async () => {
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === "server_browser_take" ? { driver: 9 } : cmd === "server_browser_open" ? { tab: 7 } : null,
+    );
+    expect(await sb.takeForLogin("l3", "linear.app", "https://linear.app/login", metrics)).toBe(7);
+    expect(invoke).toHaveBeenCalledWith("server_browser_open", { sessionId: "l3", url: "https://linear.app/login" });
+    expect(invoke).toHaveBeenCalledWith("server_browser_take", expect.objectContaining({ sessionId: "l3", tab: 7 }));
+  });
+});
+
 describe("setupView", () => {
   it("shows a percentage while the server fetches, held under 100", () => {
     expect(sb.setupView({ state: "setting_up", percent: 42 })).toEqual({ kind: "setting_up", percent: 42 });
