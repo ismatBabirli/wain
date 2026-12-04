@@ -122,12 +122,14 @@ export function machineRoute(pick: () => Cloud | null, handler: (cloud: Cloud, r
 }
 
 /// Pauses an awake machine and ends its run. A machine already paused, or
-/// deleted meanwhile, is left as it is.
+/// deleted meanwhile, is left as it is. A pause starts the clock to its save
+/// where no idle report did, or a machine last seen busy would never be saved.
 export async function pauseRow(cloud: Cloud, row: Row, why: PausedFor, resumeTurn = false) {
   const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
   if (m) await cloud.provider.pause(m);
   const { rowCount } = await pool.query(
-    `update cloud_machine set state = 'paused', "pausedFor" = $2, "resumeTurn" = $3, "updatedAt" = now() where id = $1 and state = 'awake'`,
+    `update cloud_machine set state = 'paused', "pausedFor" = $2, "resumeTurn" = $3, "idleSince" = coalesce("idleSince", now()), "updatedAt" = now()
+      where id = $1 and state = 'awake'`,
     [row.id, why, resumeTurn],
   );
   if (rowCount) await closeRun(row.id);
@@ -235,7 +237,8 @@ export async function sweep(cloud: Cloud, userId?: string) {
         // Written first and only over the awake row this read: a delete or a
         // pause landing meanwhile wins, and a machine deleting reads stopping.
         const { rowCount } = await pool.query(
-          `update cloud_machine set state = 'paused', "pausedFor" = 'silent', "updatedAt" = now() where id = $1 and state = 'awake'`,
+          `update cloud_machine set state = 'paused', "pausedFor" = 'silent', "idleSince" = coalesce("idleSince", now()), "updatedAt" = now()
+            where id = $1 and state = 'awake'`,
           [row.id],
         );
         if (!rowCount) continue;

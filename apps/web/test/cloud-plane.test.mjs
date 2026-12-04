@@ -355,6 +355,21 @@ describe("cloud plane", { skip }, () => {
     await assert.rejects(plane.resumeMachine(cloud, USER, b.id, SITE), { code: "not_found" });
   });
 
+  test("a machine paused while last seen busy is still saved a day later", async () => {
+    const { id, p } = await running();
+    await beat(p, id, { busy: true });
+    await db.query(`update machine_run set "lastSeenAt" = now() - interval '20 minutes' where "machineId" = $1`, [id]);
+    await cloudMod.sweep(cloud);
+    const r = await row(id);
+    assert.deepEqual([r.state, r.pausedFor], ["paused", "silent"]);
+    assert.ok(r.idleSince, "the pause started the clock");
+    fake.set(p, "stopped");
+    await db.query(`update cloud_machine set "idleSince" = "idleSince" - interval '25 hours' where id = $1`, [id]);
+    await cloudMod.sweep(cloud);
+    await cloudMod.sweep(cloud);
+    assert.equal((await row(id)).state, "saved");
+  });
+
   test("an open run counts to its last heartbeat and five minutes more; a silent machine is paused and closed there", async () => {
     const { id, p } = await running();
     await db.query(`update machine_run set "startedAt" = now() - interval '2 hours', "lastSeenAt" = now() - interval '1 hour' where "machineId" = $1`, [id]);
