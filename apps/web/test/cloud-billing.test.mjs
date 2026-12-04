@@ -207,6 +207,73 @@ describe("cloud billing", { skip }, () => {
     assert.equal((await balance(org)).creditLeftCents, 4000);
   });
 
+  /// Runs `fn` with `console.error` collected rather than printed.
+  async function errors(fn) {
+    const printed = [];
+    const error = console.error;
+    console.error = (...args) => printed.push(args.join(" "));
+    try {
+      await fn();
+    } finally {
+      console.error = error;
+    }
+    return printed;
+  }
+  const payment = async (id) => (await db.query(`select kind, "boughtCents", "totalCents", currency from cloud_payment where id = $1`, [id])).rows[0];
+
+  test("our checkout's pack keeps its rule, by its checkout row or else its metadata, at any amount paid", async () => {
+    const org = await newOrg();
+    // Off a pack's price, as a discount would be: what was paid.
+    const { url } = await buy(org, { credit: 2500 });
+    await deliver("payment.succeeded", fake.pay(url.split("/").pop(), { total_amount: 2399 }));
+    assert.equal((await balance(org)).creditLeftCents, 2399);
+
+    // No checkout row to find: its metadata names the pack, never more than was paid.
+    const more = await buy(org, { credit: 1000 });
+    const over = fake.pay(more.url.split("/").pop(), { checkout_session_id: null, total_amount: 1500 });
+    await deliver("payment.succeeded", over);
+    assert.equal((await balance(org)).creditLeftCents, 3399);
+
+    // Charged in another currency: the checkout's pack, at its price.
+    const euros = await buy(org, { credit: 5000 });
+    const printed = await errors(() => deliver("payment.succeeded", fake.pay(euros.url.split("/").pop(), { total_amount: 4600, currency: "EUR" })));
+    assert.equal((await balance(org)).creditLeftCents, 8399);
+    assert.equal(printed.length, 1);
+    assert.match(printed[0], /charged EUR, credited at its pack's price/);
+  });
+
+  test("a credit payment outside our checkout is credited only at a pack's exact price; any other is recorded, logged and not credited", async () => {
+    const org = await newOrg();
+    await paid(org, { credit: 1000 });
+    const { dodoCustomerId: customer_id } = await account(org);
+
+    // A pack's price before tax, through a link of Dodo's own.
+    const pack = fake.payLink(PRODUCTS.credit, { customer_id, total_amount: 2700, tax: 200 });
+    assert.deepEqual(await errors(() => deliver("payment.succeeded", pack)), []);
+    assert.equal((await balance(org)).creditLeftCents, 3500);
+
+    const odd = [
+      fake.payLink(PRODUCTS.credit, { customer_id, total_amount: 1_000_000 }),
+      fake.payLink(PRODUCTS.credit, { customer_id, total_amount: 2600, tax: 200 }),
+      // Metadata a link can carry: an org but no pack, or a pack that isn't one.
+      fake.payLink(PRODUCTS.credit, { customer_id: "cus_elsewhere", total_amount: 9999, metadata: { wain_org: org } }),
+      fake.payLink(PRODUCTS.credit, { customer_id, total_amount: 123_456, metadata: { wain_kind: "credit", wain_cents: "123456" } }),
+      // Another currency, with no checkout to price it.
+      fake.payLink(PRODUCTS.credit, { customer_id, total_amount: 2500, currency: "EUR" }),
+      fake.payLink(PRODUCTS.credit, { customer_id, total_amount: 100, currency: "INR", metadata: { wain_kind: "credit", wain_cents: "10000" } }),
+    ];
+    for (const p of odd) {
+      const printed = await errors(() => deliver("payment.succeeded", p));
+      assert.equal(printed.length, 1, p.payment_id);
+      assert.match(printed[0], new RegExp(`payment ${p.payment_id} for ${org} is no credit pack .* refund it by hand`));
+      assert.deepEqual(await payment(p.payment_id), { kind: "credit", boughtCents: 0, totalCents: p.total_amount, currency: p.currency });
+    }
+    assert.equal((await balance(org)).creditLeftCents, 3500, "none of them credited");
+    assert.deepEqual(await errors(() => deliver("payment.succeeded", odd[0])), [], "logged once, not on every event");
+    assert.equal(await deliver("refund.succeeded", { payment_id: odd[0].payment_id, refund_id: `ref_${tag}_odd`, amount: odd[0].total_amount }), "applied");
+    assert.equal((await balance(org)).creditLeftCents, 3500, "its refund takes back nothing it never bought");
+  });
+
   test("only an owner or admin buys, with the terms accepted, and a member is told who can", async () => {
     const org = await newOrg();
     await assert.rejects(buy(org, { credit: 1000 }, MEMBER), { status: 403, code: "not_manager", message: "Ask an admin of Plorigo to change the plan." });

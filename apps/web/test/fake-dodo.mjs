@@ -10,8 +10,8 @@ import { createServer } from "node:http";
 /// every call.
 ///
 /// Dodo's side of a purchase is played by the test: `pay` turns a checkout
-/// into the payment Dodo would send, and `subscribe` a plan's checkout into
-/// its subscription.
+/// into the payment Dodo would send, `payLink` makes one with no checkout,
+/// and `subscribe` turns a plan's checkout into its subscription.
 
 export const PRODUCTS = { plus: "pdt_plus", pro: "pdt_pro", credit: "pdt_credit", trial: "pdt_trial" };
 const PRICES = { pdt_plus: 2000, pdt_pro: 10000, pdt_trial: 100 };
@@ -165,6 +165,28 @@ export async function fakeDodo({ key }) {
     return payment;
   }
 
+  /// A payment made through a Dodo link of its own, outside Wain's checkout:
+  /// no session, and whatever amount and metadata the link carried.
+  function payLink(productId, { customer_id, ...extra }) {
+    const payment = {
+      payment_id: next("pay"),
+      status: "succeeded",
+      total_amount: PRICES[productId],
+      tax: 0,
+      currency: "USD",
+      created_at: new Date().toISOString(),
+      customer: { customer_id },
+      subscription_id: null,
+      checkout_session_id: null,
+      metadata: {},
+      product_cart: [{ product_id: productId, quantity: 1 }],
+      refunds: [],
+      ...extra,
+    };
+    payments.set(payment.payment_id, payment);
+    return payment;
+  }
+
   /// The subscription a plan's checkout makes, and its first payment.
   function subscribe(sessionId, { start = new Date(), months = 1 } = {}) {
     const c = checkouts.get(sessionId);
@@ -195,6 +217,7 @@ export async function fakeDodo({ key }) {
     calls,
     state,
     pay,
+    payLink,
     subscribe,
     close: () => new Promise((r) => server.close(r)),
   };

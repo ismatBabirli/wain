@@ -1,5 +1,5 @@
 import { pool } from "../db.ts";
-import { type PlanId, PLANS, TRIAL_CENTS } from "../plans.ts";
+import { CREDIT_PACKS, type PlanId, PLANS, TRIAL_CENTS } from "../plans.ts";
 import type { Dodo, DodoPayment } from "./dodo.ts";
 import { addCredit, type Db, grantTrial, recordPayment, syncPlan, takeBack, withBilling } from "./ledger.ts";
 
@@ -50,17 +50,25 @@ function kindOf(dodo: Dodo, p: DodoPayment, checkout: Checkout | null): "credit"
   return product === dodo.products.credit ? "credit" : product === dodo.products.trial ? "trial" : null;
 }
 
+const isPack = (cents: unknown): cents is number => CREDIT_PACKS.includes(cents as number);
+
 /// Credits a pack by what was paid: the pack's price, never more than what
-/// Dodo charged before tax where it charged dollars. Checkout pins dollars;
-/// a charge in another currency is credited at the pack's price.
-function packCents(p: DodoPayment, checkout: Checkout | null): number {
-  const priced = checkout?.cents ?? Number(p.metadata?.wain_cents);
-  const paid = p.total_amount - (p.tax ?? 0);
+/// Dodo charged before tax. The pack is the checkout's, else the one its
+/// metadata names, else the one whose price was paid exactly. Null where it
+/// is none: the credit product takes any amount through a link of Dodo's
+/// own, so nothing but a pack is ever credited. Checkout pins dollars; a
+/// charge in another currency is credited at the pack's price, and only
+/// with our checkout behind it, since a link's metadata can name any pack.
+function packCents(p: DodoPayment, checkout: Checkout | null): number | null {
   if (p.currency !== "USD") {
+    if (!checkout?.cents) return null;
     console.error(`cloud billing: payment ${p.payment_id} charged ${p.currency}, credited at its pack's price`);
-    return Number.isInteger(priced) && priced > 0 ? priced : 0;
+    return checkout.cents;
   }
-  return Number.isInteger(priced) && priced > 0 ? Math.min(priced, paid) : paid;
+  const paid = p.total_amount - (p.tax ?? 0);
+  const meta = Number(p.metadata?.wain_cents);
+  const pack = checkout?.cents || (isPack(meta) ? meta : isPack(paid) ? paid : null);
+  return pack ? Math.min(pack, paid) : null;
 }
 
 /// The included time a plan payment bought: the plan's month in proportion
@@ -89,8 +97,12 @@ async function applyPayment(dodo: Dodo, db: Db, orgId: string, p: DodoPayment, c
   const kind = kindOf(dodo, p, checkout);
   if (kind === "credit") {
     const cents = packCents(p, checkout);
-    await record("credit", cents);
-    if (cents > 0) await addCredit(db, orgId, cents, "pack", { paymentId: p.payment_id, sourceId: p.payment_id }, now);
+    if ((await record("credit", cents ?? 0)) && cents === null) {
+      console.error(
+        `cloud billing: payment ${p.payment_id} for ${orgId} is no credit pack (${p.total_amount} ${p.currency}, tax ${p.tax ?? 0}, minor units): recorded, not credited; refund it by hand`,
+      );
+    }
+    if (cents) await addCredit(db, orgId, cents, "pack", { paymentId: p.payment_id, sourceId: p.payment_id }, now);
   } else if (kind === "trial") {
     const granted = await grantTrial(db, orgId, userId, p.payment_id, now);
     await record("trial", granted ? TRIAL_CENTS : 0);
