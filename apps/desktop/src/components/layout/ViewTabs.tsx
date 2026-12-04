@@ -7,6 +7,7 @@ import { useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExtern
 
 import AgentBeam from "@/components/browser/AgentBeam";
 import BotAvatar from "@/components/BotAvatar";
+import ChatNotifyMark from "@/components/ChatNotifyMark";
 import MachineMark from "@/components/MachineMark";
 import Favicon, { hostOf } from "@/components/browser/Favicon";
 import FileIcon from "@/components/FileIcon";
@@ -32,7 +33,7 @@ import {
 import { useDragReorder } from "@/hooks/useDragReorder";
 import { useHoverPrefetch } from "@/hooks/useHoverPrefetch";
 import { serverName, useServers } from "@/lib/servers";
-import { LOCAL, type ServerId } from "@/lib/transport";
+import { LOCAL, serverOfSession, type ServerId } from "@/lib/transport";
 import { useDigitHotkey, useHotkey } from "@/hooks/useHotkey";
 import {
   activateFile,
@@ -269,6 +270,8 @@ type Item = {
   group?: Member[];
   /// A browser page's own colour, which its tab wears while lit.
   fill?: string;
+  /// After the label: the bell of a chat with its own notification setting.
+  mark?: React.ReactNode;
 };
 
 /// The titlebar as a browser's tab strip.
@@ -294,6 +297,8 @@ export default function ViewTabs({
   afterToggle = false,
   rename,
   machine,
+  botId,
+  mainGroup = false,
   working = false,
   tasks,
   picks,
@@ -329,6 +334,10 @@ export default function ViewTabs({
   /// Which machine the session runs on. This Mac is never named: no name is
   /// what says local.
   machine?: ServerId;
+  /// The bot whose chat this is, whose notification setting its tab wears.
+  botId?: string;
+  /// A grid of sessions rather than one: no bell on the chat tab.
+  mainGroup?: boolean;
   tab: ViewTab;
   onChange: (tab: ViewTab) => void;
 }) {
@@ -393,6 +402,7 @@ export default function ViewTabs({
           <ChatBubbleOvalLeftIcon className={MARK} />
         ),
       label: title,
+      mark: mainGroup ? undefined : <ChatNotifyMark server={serverOfSession(sessionId)} sessionId={sessionId} botId={botId} />,
       active: own === "chat",
       pick: () => onChange("chat"),
       rename,
@@ -559,6 +569,7 @@ export default function ViewTabs({
         <BotAvatar seed={task.sessionId} avatar={seededAvatar(task.sessionId)} className="block size-4 shrink-0 scale-[1.18]" />
       ),
       label: task.title,
+      mark: <ChatNotifyMark server={task.machine} sessionId={task.sessionId} />,
       // Not while one of its pages is: those are its own tabs now.
       active: tasks?.lit === task.sessionId && !(litPages && pageView === "browser"),
       prefetch: task.sessionId,
@@ -981,6 +992,7 @@ export default function ViewTabs({
           onPick={item.pick}
           rename={item.rename}
           machine={item.machine}
+          mark={item.mark}
           prefetch={item.prefetch}
           onClose={item.close && (() => closeAt(i))}
           onDuplicate={item.duplicate}
@@ -1222,11 +1234,13 @@ export function ItemTab({
   overlay,
   fill,
   machine,
+  mark,
   prefetch,
 }: {
   icon: React.ReactNode;
   /// The remote server the tab's session runs on; absent for This Mac.
   machine?: string;
+  mark?: React.ReactNode;
   /// The session whose transcript a resting pointer reads ahead of the click.
   prefetch?: string;
   /// Drawn over the whole tab, out of the row's flow: the agent's beam.
@@ -1355,6 +1369,7 @@ export function ItemTab({
         {label}
       </span>
       )}
+      {mark && <span className="flex shrink-0 @max-[100px]:hidden">{mark}</span>}
       <MachineMark machine={machine ?? null} className="@max-[100px]:hidden" />
       {/* No tooltip: a cross on a tab says what it does, the way it does in
           every browser. */}

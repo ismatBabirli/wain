@@ -269,42 +269,31 @@ struct Sender {
     name: String,
     /// The bot's face, on its own chat's alerts alone.
     face: Option<Value>,
-    /// The chat a tap opens where it is not the session itself: a bot's task
-    /// opens the bot's chat, where its card waits.
-    open: Option<String>,
 }
 
-/// `None` for a session that stays quiet: a hidden task's Done, which its bot
-/// reports, and any alert from a hidden task outside a bot's tree.
-async fn sender(session_id: &str, kind: &str) -> Option<Sender> {
-    let item = store::get_session_index_item(session_id).await.ok().flatten()?;
+async fn sender(item: &store::SessionIndexItem) -> Sender {
     if let Some(bot) = crate::bots::bot_at(&item.cwd).await {
         let face = json!({ "id": bot.id, "shape": bot.avatar.as_ref().map(|a| &a.shape), "hue": bot.avatar.as_ref().map(|a| a.hue) });
-        return Some(Sender { name: bot.name, face: Some(face), open: None });
+        return Sender { name: bot.name, face: Some(face) };
     }
-    if item.hidden && kind == "done" {
-        return None;
-    }
-    // A bot's task looks like any task, but its chat is the bot's.
-    if let Some(open) = bot_chat_for(&item).await {
-        return Some(Sender { name: item.title, face: None, open: Some(open) });
-    }
-    // A bot on another machine started this one: its chat is in no index here,
-    // so a tap opens the task, on this machine where it runs.
-    if item.hidden && !crate::bots::in_bot_tree(&item).await {
-        return None;
-    }
-    Some(Sender { name: item.title, face: None, open: None })
+    Sender { name: item.title.clone(), face: None }
 }
 
-/// The alert a payload raises, if any, without who it is from.
-fn alert(payload: &AgentEventPayload, said: Option<&str>) -> Option<Value> {
+/// The chat a tap on `item`'s alert opens where it is not the session: a
+/// bot's task opens the bot's chat, where its card waits. A task a bot on
+/// another machine started is in no bot's tree here, so it opens itself.
+pub async fn opens(item: &store::SessionIndexItem) -> Option<String> {
+    if crate::bots::bot_at(&item.cwd).await.is_some() {
+        return None;
+    }
+    bot_chat_for(item).await
+}
+
+/// The alert a payload raises on the phone, if any, without who it is from.
+/// Whether to raise it at all is `notify`'s to say.
+pub fn alert_json(payload: &AgentEventPayload, said: Option<&str>) -> Option<Value> {
     match payload {
-        AgentEventPayload::TurnCompleted { status, stop_reason, .. } => {
-            // The reader's own Stop needs no alert.
-            if stop_reason.as_deref().is_some_and(|r| r.starts_with("aborted")) {
-                return None;
-            }
+        AgentEventPayload::TurnCompleted { status, .. } => {
             let failed = *status == crate::events::TurnStatus::Error;
             let body = said.map(first_line).filter(|l| !l.is_empty());
             Some(json!({ "kind": "done", "body": body.unwrap_or_else(|| if failed { "Turn failed" } else { "Done" }.into()) }))
@@ -344,61 +333,74 @@ fn alert(payload: &AgentEventPayload, said: Option<&str>) -> Option<Value> {
         AgentEventPayload::MergeCard { title, .. } => {
             Some(json!({ "kind": "ready", "title": title, "body": "Ready to merge" }))
         }
+        // `done` rather than a kind of their own: the relay knows four, and the
+        // card is answered in the chat, which the alert opens.
+        AgentEventPayload::SecretRequested { reason, .. } => Some(json!({ "kind": "done", "body": first_line(reason) })),
+        AgentEventPayload::BrowserLoginRequested { what, .. } => Some(json!({ "kind": "done", "body": first_line(what) })),
         _ => None,
     }
 }
 
-/// Sends the alert `payload` raises in `session_id` to every registered
-/// phone that has its kind on. Spawned: the read loop never waits on the relay.
-pub fn notify(session_id: &str, payload: &AgentEventPayload, said: Option<&str>) {
-    let Some(mut alert) = alert(payload, said) else { return };
-    let session_id = session_id.to_string();
-    tokio::spawn(async move {
-        let kind = alert["kind"].as_str().unwrap_or_default().to_string();
-        let wanted = |phones: Vec<Phone>| -> Vec<Phone> { phones.into_iter().filter(|p| !p.off.contains(&kind)).collect() };
-        let phones = wanted(read().await);
-        if phones.is_empty() {
-            return;
-        }
-        let short = short_ids(std::slice::from_ref(&session_id));
-        if at_the_computer() {
-            return eprintln!("[push] {kind} in {short} held: someone is at this computer");
-        }
-        // The reader's desktop draws its own banner for this.
-        if someone_present() {
-            return eprintln!("[push] {kind} in {short} held: a client's reader is at their computer");
-        }
-        let Some(from) = sender(&session_id, &kind).await else { return };
-        // A chat on someone's screen is its own alert. A bot's task's alert
-        // waits as a card in the bot's chat, so that chat counts too.
-        if viewed(&session_id, None) || from.open.as_deref().is_some_and(|chat| viewed(chat, None)) {
-            return eprintln!("[push] {kind} in {short} held: a client shows its chat");
-        }
-        alert["session"] = json!(session_id);
-        alert["open"] = json!(from.open);
-        if alert["title"].is_null() {
-            alert["title"] = json!(from.name);
-            alert["bot"] = json!(from.face);
-        }
-        // A phone held under several handles gets this once, not once per handle.
-        let phones = if phones.iter().any(|p| p.device.is_none()) {
-            tidy().await;
-            wanted(read().await)
-        } else {
-            phones
-        };
-        let round = deliver_round(phones, |phone| {
-            let mut body = alert.clone();
-            body["handle"] = json!(phone.handle);
-            body["server"] = json!(phone.tag);
-            async move { send(&body).await }
-        })
-        .await;
-        eprintln!("[push] {kind} in {short} delivered {} time(s), {} handle(s) dropped", round.delivered, round.dropped.len());
-        if !round.learned.is_empty() || !round.dropped.is_empty() {
-            let _ = update(|phones| settle(phones, &round.learned, &round.dropped)).await;
-        }
-    });
+/// A reply's first line as an alert's body.
+pub fn body_of(said: &str) -> Option<String> {
+    Some(first_line(said)).filter(|l| !l.is_empty())
+}
+
+/// Sends `alert`, which `notify` decided to raise, to every registered phone
+/// with its kind on, unless the reader is at a computer or a client shows the
+/// chat. The relay's kinds are `done`, `permission`, `question` and `ready`;
+/// `group` names the reader's switch it falls under (#224), for a phone to
+/// file it by. `own` is a chat asking for everything, whose alert opens itself.
+pub async fn deliver(item: &store::SessionIndexItem, mut alert: Value, own: bool) {
+    let session_id = item.session_id.clone();
+    let kind = alert["kind"].as_str().unwrap_or_default().to_string();
+    let wanted = |phones: Vec<Phone>| -> Vec<Phone> { phones.into_iter().filter(|p| !p.off.contains(&kind)).collect() };
+    let phones = wanted(read().await);
+    if phones.is_empty() {
+        return;
+    }
+    let short = short_ids(std::slice::from_ref(&session_id));
+    if at_the_computer() {
+        return eprintln!("[push] {kind} in {short} held: someone is at this computer");
+    }
+    // The reader's desktop draws its own banner for this.
+    if someone_present() {
+        return eprintln!("[push] {kind} in {short} held: a client's reader is at their computer");
+    }
+    let from = sender(item).await;
+    let open = if own { None } else { opens(item).await };
+    // A chat on someone's screen is its own alert. A bot's task's alert
+    // waits as a card in the bot's chat, so that chat counts too.
+    if viewed(&session_id, None) || open.as_deref().is_some_and(|chat| viewed(chat, None)) {
+        return eprintln!("[push] {kind} in {short} held: a client shows its chat");
+    }
+    alert["session"] = json!(session_id);
+    alert["open"] = json!(open);
+    if alert["title"].is_null() {
+        alert["title"] = json!(from.name);
+        alert["bot"] = json!(from.face);
+    }
+    // A phone held under several handles gets this once, not once per handle.
+    let phones = if phones.iter().any(|p| p.device.is_none()) {
+        tidy().await;
+        wanted(read().await)
+    } else {
+        phones
+    };
+    let round = deliver_round(phones, |phone| {
+        let mut body = alert.clone();
+        body["handle"] = json!(phone.handle);
+        body["server"] = json!(phone.tag);
+        async move { send(&body).await }
+    })
+    .await;
+    eprintln!("[push] {kind} in {short} delivered {} time(s), {} handle(s) dropped", round.delivered, round.dropped.len());
+    if round.delivered > 0 {
+        crate::analytics::alert_shown(alert["group"].as_str().unwrap_or("messages"), "push", "phone");
+    }
+    if !round.learned.is_empty() || !round.dropped.is_empty() {
+        let _ = update(|phones| settle(phones, &round.learned, &round.dropped)).await;
+    }
 }
 
 /// What one alert's sends taught: each handle's phone, the handles to drop,
@@ -532,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn aborted_turn_raises_nothing() {
+    fn a_turn_end_says_what_it_said() {
         let turn = |stop: Option<&str>| AgentEventPayload::TurnCompleted {
             status: crate::events::TurnStatus::Error,
             stop_reason: stop.map(Into::into),
@@ -542,9 +544,8 @@ mod tests {
             head: None,
             auth_failed: false,
         };
-        assert!(alert(&turn(Some("aborted_streaming")), None).is_none());
-        assert_eq!(alert(&turn(None), None).unwrap()["body"], "Turn failed");
-        assert_eq!(alert(&turn(None), Some("All green.\nDetails")).unwrap()["body"], "All green.");
+        assert_eq!(alert_json(&turn(None), None).unwrap()["body"], "Turn failed");
+        assert_eq!(alert_json(&turn(None), Some("All green.\nDetails")).unwrap()["body"], "All green.");
     }
 
     #[test]
@@ -559,7 +560,7 @@ mod tests {
             machine: None,
             repo: None,
         };
-        let a = alert(&card, None).unwrap();
+        let a = alert_json(&card, None).unwrap();
         assert_eq!((a["kind"].as_str(), a["title"].as_str()), (Some("ready"), Some("Fix login")));
         assert_eq!(a["body"], "Ready to merge");
     }
@@ -577,9 +578,9 @@ mod tests {
                 free_text: true,
             }],
         };
-        assert!(alert(&ask(false, "Green"), None).unwrap()["question"].is_object());
-        assert!(alert(&ask(true, "Green"), None).unwrap()["question"].is_null());
-        assert!(alert(&ask(false, &"g".repeat(61)), None).unwrap()["question"].is_null());
+        assert!(alert_json(&ask(false, "Green"), None).unwrap()["question"].is_object());
+        assert!(alert_json(&ask(true, "Green"), None).unwrap()["question"].is_null());
+        assert!(alert_json(&ask(false, &"g".repeat(61)), None).unwrap()["question"].is_null());
     }
 
     #[test]

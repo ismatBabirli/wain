@@ -77,6 +77,7 @@ pub mod issues;
 pub mod models;
 #[cfg(feature = "desktop")]
 pub mod notifications;
+pub mod notify;
 pub mod orchestration;
 pub mod bots;
 pub mod drafts;
@@ -650,6 +651,14 @@ fn track_side_panel(event: SidePanelEvent) {
     analytics::track("feature_used", props);
 }
 
+/// Counts an alert this app raised (#224), by kind and the surface it took:
+/// `banner`, `island` or `card`. Both are closed sets in
+/// [`analytics::alert_shown`], so the webview can send nothing else.
+#[cfg_attr(feature = "desktop", tauri::command)]
+fn track_alert(kind: String, surface: String) {
+    analytics::alert_shown(&kind, &surface, "desktop");
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum SidePanelEvent {
@@ -889,6 +898,8 @@ async fn set_session_flags(
     orchestration::announce_change(&[settling.as_slice(), adopted.as_slice()].concat(), &sink).await;
     if archived == Some(true) {
         for id in &settling {
+            // A task's own notification setting ends with it (#224).
+            notify::forget_chat(id, &sink).await;
             if let Err(e) = manager().settle(id).await {
                 eprintln!("could not stop settled session {id}: {e}");
             }
@@ -974,6 +985,9 @@ async fn delete_session(
         _ => adopted,
     };
     orchestration::announce_change(&adopted, &sink).await;
+    if deleted.is_ok() {
+        notify::forget_chat(session_id, &sink).await;
+    }
     Ok(deleted?)
 }
 

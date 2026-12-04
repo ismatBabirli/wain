@@ -4528,6 +4528,8 @@ function App() {
               // The lit task's, over a bot's row: a bot's task can run on
               // another machine than the bot.
               machine={mainGroup ? undefined : serverOfPath(shownSession.projectPath)}
+              mainGroup={!!mainGroup}
+              botId={botAt(bots, rowSession.cwd)?.id}
               // A bot chat's header is the bot's name, renamed with the bot.
               rename={
                 mainGroup || botAt(bots, rowSession.cwd)
@@ -5390,6 +5392,7 @@ function App() {
       onInstallUpdate={installUpdate}
       updateChannel={updateChannel}
       onUpdateChannelChange={setUpdateChannel}
+      sessionItems={sessionIndexItems}
       // Where the Accounts tab runs its probes and opens its terminal: the
       // selected session's directory, the picked project otherwise. Empty is
       // ordinary — a new task has no session yet. This Mac's alone: the tab

@@ -64,8 +64,9 @@ pub mod login;
 /// `template` on a bot made: an older app ignores it and makes a blank bot,
 /// which answers like success. v36 added `harness` on `set_model`: an older
 /// app ignores it and moves the session to whichever agent it guesses, which
-/// answers like success.
-pub const PROTOCOL_VERSION: u32 = 36;
+/// answers like success. v37 added `wain notify` and `wain session
+/// for-user`, which an older app reads as a broken CLI.
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -179,6 +180,7 @@ impl Request {
             Request::CancelSecret(_) => 31,
             Request::AskLogin(_) | Request::CancelLogin(_) => 33,
             Request::SetBotGroup(_) => 34,
+            Request::SetChatNotify(_) | Request::ListChatNotify | Request::ForUser(_) => 37,
         }
     }
 }
@@ -260,6 +262,46 @@ pub enum Request {
     AskLogin(AskLogin),
     /// `wain browser ask --cancel`: the calling chat takes its card back.
     CancelLogin(SessionRef),
+    /// `wain notify set`: a chat's own notification setting (#224).
+    SetChatNotify(SetChatNotify),
+    /// `wain notify ls`: the reader's switches and every chat's own setting.
+    ListChatNotify,
+    /// `wain session for-user`: the calling session's turn, which another
+    /// session or bot started, ends in a reply the user should hear about.
+    ForUser(SessionRef),
+}
+
+/// A chat's own notification setting, set on the user's word.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetChatNotify {
+    /// The calling session, whose chat gets a line saying what changed, with
+    /// Undo. Empty from a terminal.
+    #[serde(default)]
+    pub session_id: String,
+    /// A bot by name or id (its chat and every task under it), or a session
+    /// by id or exact title.
+    pub chat: String,
+    /// `everything`, `mute`, `mute-completely`, or `default` to clear it.
+    pub mode: String,
+    /// How long it holds, like `2h`, `30m` or `1d`. Absent: until changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+}
+
+/// One chat's own setting, as `wain notify ls` lists it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatNotifySummary {
+    /// A session id, or `bot:<id>` for a bot.
+    pub chat: String,
+    /// The bot's name or the session's title.
+    pub name: String,
+    /// `everything`, `muted` or `muted completely`.
+    pub mode: String,
+    /// RFC 3339, when it ends. Absent: until changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 /// A catalog model by id, like `parakeet-unified-en-0.6b`.
@@ -1417,6 +1459,11 @@ pub enum Response {
     /// removed.
     LibraryItem { item: LibraryItemSummary },
     LibraryItems { items: Vec<LibraryItemSummary> },
+    /// The reader's switches that are on — `asks`, `messages`, `ready`,
+    /// `failures` — and every chat's own setting, after any change.
+    ChatNotify { on: Vec<String>, chats: Vec<ChatNotifySummary> },
+    /// `for-user` noted on the turn.
+    ForUser,
     Error { message: String },
 }
 
@@ -1903,6 +1950,10 @@ mod tests {
         // A model named with no agent still reaches an app from before `--harness`.
         let routed = Request::SetModel(SetModel { harness: Some("opencode".into()), ..Default::default() });
         assert_eq!(Envelope::new(routed.clone()).v, 36);
+        let notify = [Request::SetChatNotify(Default::default()), Request::ListChatNotify, Request::ForUser(Default::default())];
+        for request in &notify {
+            assert_eq!(Envelope::new(request.clone()).v, 37, "{request:?}");
+        }
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1924,6 +1975,7 @@ mod tests {
             .chain(&logins)
             .chain(&grouped)
             .chain([&templated, &routed])
+            .chain(&notify)
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

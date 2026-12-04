@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import {
+  BellIcon,
   BoltIcon,
   ChatBubbleBottomCenterTextIcon,
   ClockIcon,
@@ -67,6 +68,7 @@ import ServersSettings from "@/components/settings/ServersSettings";
 import SecretsSettings from "@/components/settings/SecretsSettings";
 import HandoffSettings from "@/components/settings/HandoffSettings";
 import SettingRow from "@/components/settings/SettingRow";
+import NotificationsSettings from "@/components/settings/NotificationsSettings";
 import PrivacySettings from "@/components/settings/PrivacySettings";
 import ShortcutsSettings from "@/components/settings/ShortcutsSettings";
 import SpacesSettings from "@/components/settings/SpacesSettings";
@@ -83,6 +85,7 @@ import { cn } from "@/lib/utils";
 import type {
   ExternalApp,
   Project,
+  SessionIndexItem,
   UpdateChannel,
   UpdateStatus,
 } from "@/types/events";
@@ -130,6 +133,7 @@ export default function SettingsPage({
   updateChannel,
   onUpdateChannelChange,
   cwd,
+  sessionItems,
 }: {
   open: boolean;
   onClose: () => void;
@@ -179,6 +183,8 @@ export default function SettingsPage({
   /// login terminal opens here, since a CLI resolves its own config against the
   /// directory it is started in.
   cwd: string;
+  /// Names the chats on Notifications' list.
+  sessionItems: SessionIndexItem[];
 }) {
   const transcription = useTranscriptionSettings(open);
 
@@ -219,6 +225,7 @@ export default function SettingsPage({
           </Section>
         ),
         shortcuts: <ShortcutsSettings onOpenIsland={() => goTo("island")} />,
+        notifications: <NotificationsSettings items={sessionItems} />,
         island: <IslandSettings />,
         spaces: (
           <SpacesSettings
@@ -1468,6 +1475,7 @@ const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaintBrushIco
   transcription: { label: "Transcription", Icon: MicrophoneIcon },
   integrations: { label: "Integrations", Icon: PuzzlePieceIcon },
   shortcuts: { label: "Shortcuts", Icon: BoltIcon },
+  notifications: { label: "Notifications", Icon: BellIcon },
   island: { label: "Island", Icon: ComputerDesktopIcon },
   composer: { label: "Composer", Icon: ChatBubbleBottomCenterTextIcon },
   breaks: { label: "Breaks", Icon: ClockIcon },

@@ -14,6 +14,7 @@ mod bot;
 mod draft;
 mod library;
 mod machine;
+mod notify;
 mod routine;
 mod secret;
 mod login;
@@ -83,6 +84,9 @@ enum Command {
     /// Ask the user for a token or password privately, take a card back, and find saved ones.
     #[command(subcommand, arg_required_else_help = true)]
     Secret(secret::SecretCommand),
+    /// Give a chat its own notification setting on the user's word, or list them.
+    #[command(subcommand, arg_required_else_help = true)]
+    Notify(notify::NotifyCommand),
     /// Drive this session's browser: open pages, read them, click and type.
     Browser(BrowserCommand),
     /// Put a video where this session's chat plays it.
@@ -191,6 +195,10 @@ enum SessionCommand {
     /// replying: 👍 got it, 👀 looking into it, ✅ done, 🎉 celebrate,
     /// ❤️ thanks, 😂 funny, 😢 sorry to hear. End the turn with no text after it.
     React(ReactArgs),
+    /// Mark the turn running now, which another session or a bot started, as
+    /// ending in a reply the user should hear about. Without it, such a turn
+    /// notifies no one.
+    ForUser,
 }
 
 #[derive(Args)]
@@ -583,6 +591,7 @@ fn run() -> Result<(), String> {
         Command::Draft(command) => draft::run(command),
         Command::Bot(command) => bot::run(command),
         Command::Secret(command) => secret::run(command),
+        Command::Notify(command) => notify::run(command),
         Command::Transcription(command) => transcription::run(command),
         Command::Browser(args) => browser(args),
         Command::Video(VideoCommand::Add(args)) => add_media(args.file, args.name, args.session, false),
@@ -636,6 +645,7 @@ fn session(command: SessionCommand) -> Result<(), String> {
         SessionCommand::MergeCard(args) => return merge_card(args),
         SessionCommand::IssueCard(args) => return issue_card(args),
         SessionCommand::React(args) => return react(args),
+        SessionCommand::ForUser => return notify::for_user(),
         SessionCommand::Model(args) => return set_model(args),
         SessionCommand::Rename(args) => (
             Request::RenameSession(RenameSession { session_id: args.session_id, title: args.title }),

@@ -624,6 +624,7 @@ fn session_named(request: &Request) -> Option<&str> {
         Request::CancelLogin(r) => Some(&r.session_id),
         Request::SetNeed(r) => Some(&r.session_id),
         Request::React(r) => Some(&r.session_id),
+        Request::ForUser(r) => Some(&r.session_id),
         Request::SetModel(r) => Some(&r.session_id),
         // Never `AddVideo` or `AddImage`: its path is this machine's, and forwarded it would
         // name a file the other machine does not have, or a different one.
@@ -1295,11 +1296,17 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::CancelSecret(cancel) => crate::secrets::cancel(cancel, app).await,
         Request::AskLogin(ask) => crate::browser_ask::request(ask, app).await,
         Request::CancelLogin(r) => crate::browser_ask::cancel(&r.session_id, app).await,
+        Request::SetChatNotify(set) => set_chat_notify(set, app).await,
+        Request::ListChatNotify => chat_notify_answer(crate::notify::state().await).await,
+        Request::ForUser(r) => {
+            crate::notify::mark_for_user(&r.session_id);
+            Ok(Response::ForUser)
+        }
         Request::React(react) => {
             let chat = store::get_session_index_item(&react.session_id)
                 .await?
                 .with_context(|| format!("no session {}", react.session_id))?;
-            let payload = crate::bots::react::reaction(&chat.session_id, &chat.cwd, &react.emoji).await?;
+            let payload = crate::bots::react::reaction(&chat.session_id, &chat.cwd, &react.emoji, app).await?;
             let emoji = crate::bots::react::emoji(&react.emoji).unwrap_or_default().to_string();
             // Logged, not posted: a reaction is the bot saying nothing, so its
             // turn stays a silent one and raises no Done.
@@ -3297,6 +3304,72 @@ fn resolve_fast(requested: Option<bool>, parent: Option<&SessionIndexItem>, harn
 /// same operation, and naming the relationship would only add a rule to get
 /// wrong — the id is the address.
 /// `carried` is the sender a forwarding Mac looked up, which this index cannot.
+/// `wain notify set`: the chat a bot names gets its own setting, and the
+/// bot's chat a line saying so.
+async fn set_chat_notify(set: wain_proto::SetChatNotify, app: &Sink) -> Result<Response> {
+    use crate::notify::{parse_duration, set_for, ChatMode};
+    let mode = match set.mode.trim().to_lowercase().replace(' ', "-").as_str() {
+        "everything" => Some(ChatMode::Everything),
+        "mute" | "muted" => Some(ChatMode::Muted),
+        "mute-completely" | "muted-completely" => Some(ChatMode::MutedCompletely),
+        "default" => None,
+        other => bail!("no setting {other:?}: everything, mute, mute-completely or default"),
+    };
+    let until = match (&mode, set.duration.as_deref()) {
+        (Some(_), Some(said)) => {
+            let span = parse_duration(said).with_context(|| format!("{said:?} is not a duration: say 30m, 2h or 1d"))?;
+            Some((chrono::Utc::now() + span).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        }
+        _ => None,
+    };
+    let target = notify_target(&set.chat).await?;
+    let caller = Some(set.session_id.as_str()).filter(|id| !id.is_empty());
+    let state = set_for(caller, target, mode, until, app).await.map_err(anyhow::Error::msg)?;
+    chat_notify_answer(state).await
+}
+
+/// The chat `wain notify set` names: a bot, by id or name, for its chat and
+/// every task under it, else a session by id or exact title.
+async fn notify_target(said: &str) -> Result<crate::notify::Target> {
+    if let Ok(bot) = bots::find_bot(said).await {
+        return Ok(crate::notify::Target { chat: crate::notify::bot_key(&bot.id), name: bot.name });
+    }
+    if let Some(item) = store::get_session_index_item(said.trim()).await? {
+        return Ok(crate::notify::Target { chat: item.session_id, name: item.title });
+    }
+    let index = store::read_index().await?;
+    let titled: Vec<_> = index.iter().filter(|i| !i.archived && i.title.trim().eq_ignore_ascii_case(said.trim())).collect();
+    match titled.as_slice() {
+        [one] => Ok(crate::notify::Target { chat: one.session_id.clone(), name: one.title.clone() }),
+        [] => bail!("no bot or session named {said:?}: `wain bot ls` and `wain session ls` list them"),
+        several => bail!("{} sessions are titled {said:?}: name one by id", several.len()),
+    }
+}
+
+/// `wain notify`'s answer: the switches on, and every chat's own setting by name.
+async fn chat_notify_answer(state: crate::notify::NotifyState) -> Result<Response> {
+    let t = &state.toggles;
+    let on = [("asks", t.asks), ("messages", t.messages), ("ready", t.ready), ("failures", t.failures)]
+        .into_iter()
+        .filter_map(|(name, on)| on.then(|| name.to_string()))
+        .collect();
+    let bots = bots::list_bots().await.unwrap_or_default();
+    let mut chats = Vec::new();
+    for c in state.chats {
+        let name = match c.chat.strip_prefix("bot:") {
+            Some(id) => bots.iter().find(|b| b.id == id).map(|b| b.name.clone()),
+            None => store::get_session_index_item(&c.chat).await.ok().flatten().map(|i| i.title),
+        };
+        chats.push(wain_proto::ChatNotifySummary {
+            name: name.unwrap_or_else(|| c.chat.clone()),
+            chat: c.chat,
+            mode: crate::notify::mode_name(Some(c.mode)).into(),
+            until: c.until,
+        });
+    }
+    Ok(Response::ChatNotify { on, chats })
+}
+
 async fn send_message(send: SendMessage, carried: Option<MessageSender>, app: &Sink) -> Result<Response> {
     if send.prompt.trim().is_empty() {
         bail!("a message needs some text");
