@@ -222,14 +222,16 @@ pub async fn restore_from(input: impl Read + Send + 'static, project_path: Optio
     // A restore into a project root checks a branch out there, which must
     // never happen under another session's checkout.
     let item: SessionIndexItem = serde_json::from_value(manifest.session.clone()).context("the archived session")?;
-    let project = project_path.clone().unwrap_or_else(|| item.project_path.clone());
+    // Resolved as `add_project` will attach it, or the row lists under a
+    // project `projects.json` does not hold, and `~/x` clones into a `~` folder.
+    let project = crate::projects::resolve(project_path.as_deref().unwrap_or(&item.project_path)).await?;
     if moved_cwd(&item, &project) == project {
         if let Some(other) = runs_in(&crate::store::read_index().await?, Path::new(&project)) {
             bail!("session {other} runs in {project}; restore into another folder");
         }
     }
     let homes = Homes::here().await?;
-    let (item, undo) = restore_into(manifest, &staging.0, &homes, project_path).await?;
+    let (item, undo) = restore_into(manifest, &staging.0, &homes, Some(project)).await?;
     if let Err(e) = crate::store::append_session_index_item(item.clone()).await {
         undo.run().await;
         return Err(e);

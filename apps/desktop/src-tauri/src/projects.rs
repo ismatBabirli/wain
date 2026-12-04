@@ -60,10 +60,7 @@ const REMOTE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// is the reader's home: typing a path on a server, they rarely know its
 /// absolute spelling.
 async fn canonical(path: &str) -> Result<String> {
-    let expanded = match path.strip_prefix("~/") {
-        Some(rest) => home()?.join(rest),
-        None => PathBuf::from(path),
-    };
+    let expanded = expand(path)?;
     let resolved = crate::platform::canonicalize(&expanded)
         .await
         .with_context(|| format!("no such directory: {path}"))?;
@@ -72,6 +69,42 @@ async fn canonical(path: &str) -> Result<String> {
     }
 
     Ok(resolved.to_string_lossy().into_owned())
+}
+
+/// The path [`canonical`] would attach once a folder exists at `path`, for a
+/// caller about to make it: the nearest existing folder resolved, the rest
+/// joined back on. Refuses a relative path, and `..` in the part not yet there.
+pub(crate) async fn resolve(path: &str) -> Result<String> {
+    let expanded = expand(path)?;
+    if !expanded.is_absolute() {
+        bail!("not an absolute path: {path}");
+    }
+    let mut missing = Vec::new();
+    let mut at = expanded.as_path();
+    loop {
+        match crate::platform::canonicalize(at).await {
+            Ok(mut real) => {
+                real.extend(missing.iter().rev());
+                return Ok(real.to_string_lossy().into_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match (at.file_name(), at.parent()) {
+                (Some(name), Some(parent)) => {
+                    missing.push(name.to_os_string());
+                    at = parent;
+                }
+                _ => bail!("cannot resolve {path}"),
+            },
+            Err(e) => return Err(e).with_context(|| format!("cannot resolve {path}")),
+        }
+    }
+}
+
+fn expand(path: &str) -> Result<PathBuf> {
+    Ok(match path.strip_prefix("~/") {
+        Some(rest) => home()?.join(rest),
+        None if path == "~" => home()?,
+        None => PathBuf::from(path),
+    })
 }
 
 fn home() -> Result<PathBuf> {
@@ -553,6 +586,26 @@ fn basename(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resolve_names_a_folder_not_made_yet_as_canonical_would() {
+        let root = std::env::temp_dir().join(format!("wain-resolve-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        let real = canonical(root.join("real").to_str().unwrap()).await.unwrap();
+        let at = |p: &str| format!("{}/{p}", root.display());
+
+        assert_eq!(resolve(&at("real/")).await.unwrap(), real);
+        assert_eq!(resolve(&at("real/new/deeper/")).await.unwrap(), format!("{real}/new/deeper"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+            assert_eq!(resolve(&at("link/new")).await.unwrap(), format!("{real}/new"));
+        }
+        assert_eq!(resolve("~/wain-no-such-folder").await.unwrap(), canonical("~").await.unwrap() + "/wain-no-such-folder");
+        assert!(resolve("relative/proj").await.is_err());
+        assert!(resolve(&at("real/new/../escape")).await.is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_list_takes_each_projects_remote_and_none_for_a_path_not_read() {
