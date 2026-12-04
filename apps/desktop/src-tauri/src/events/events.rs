@@ -995,7 +995,9 @@ pub enum BlockType {
 }
 
 /// A rendering hint — which icon and component to use. Nothing depends on this
-/// for correctness, and [`ToolType::Other`] must always render acceptably.
+/// for correctness bar [`crate::task_pr`], which reads only `Shell` calls and so
+/// learns nothing from a mislabelled one, and [`ToolType::Other`] must always
+/// render acceptably.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "events.ts")]
 #[serde(rename_all = "snake_case")]

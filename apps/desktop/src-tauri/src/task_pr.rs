@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use crate::events::AgentEventPayload;
+use crate::events::{AgentEventPayload, ToolType};
 use crate::sink::Sink;
 use crate::store;
 
@@ -19,20 +19,21 @@ struct Turn {
     /// Calls running `gh pr create`, and the PR the last one printed.
     creating: HashSet<String>,
     created: Option<String>,
-    /// Calls running `git push`, and whether one succeeded.
+    /// Calls running `git push`, and the branches their output says moved.
     pushing: HashSet<String>,
-    pushed: bool,
+    pushed: HashSet<String>,
 }
 
 static TURNS: Mutex<Option<HashMap<String, Turn>>> = Mutex::new(None);
 
-/// Watches a main-thread event for a `git push` or a `gh pr create` and the
-/// URL it prints. Only a call's own output counts: a `gh pr view` of another
-/// task's PR prints a URL too, and a tree that pulled someone's branch sits on
-/// its tip without having pushed anything.
+/// Watches a main-thread shell call for a `git push` or a `gh pr create` and
+/// what it prints. Only a shell call's own output counts: a `Write` of a doc
+/// naming `git push` runs none, a `gh pr view` of another task's PR prints a
+/// URL too, and a tree that pulled someone's branch sits on its tip without
+/// having pushed anything.
 pub fn note_tool(session_id: &str, payload: &AgentEventPayload) {
     match payload {
-        AgentEventPayload::ToolCallStarted { call_id, input, raw_input, .. } => {
+        AgentEventPayload::ToolCallStarted { call_id, input, raw_input, tool_type: ToolType::Shell, .. } => {
             let said = |needle: &str| {
                 input.to_string().contains(needle) || raw_input.as_deref().is_some_and(|r| r.contains(needle))
             };
@@ -52,7 +53,7 @@ pub fn note_tool(session_id: &str, payload: &AgentEventPayload) {
             let mut turns = TURNS.lock().unwrap();
             let Some(turn) = turns.as_mut().and_then(|t| t.get_mut(session_id)) else { return };
             if turn.pushing.remove(call_id) && !result.is_error {
-                turn.pushed = true;
+                turn.pushed.extend(moved_branches(&result.text));
             }
             if turn.creating.remove(call_id) {
                 if let Some(url) = pr_url(&result.text) {
@@ -62,6 +63,16 @@ pub fn note_tool(session_id: &str, payload: &AgentEventPayload) {
         }
         _ => {}
     }
+}
+
+/// The branches a `git push` printed it moved, off its `HEAD -> my-fix`
+/// lines. A rejected (`!`) or up-to-date (`=`) line moved nothing, and a quiet
+/// push prints none, which leaves the `gh pr create` URL as the only answer.
+fn moved_branches(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with(['!', '=']) && !l.starts_with("remote:"))
+        .filter_map(|l| l.split_once(" -> ")?.1.split_whitespace().next())
+        .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string())
 }
 
 /// The last pull request URL in `text`, which is where `gh pr create` prints it.
@@ -102,8 +113,8 @@ async fn record(session_id: &str, turn: Turn, sink: &Sink) {
     if let Some(url) = &turn.created {
         branch = created_head(&item.cwd, url).await;
     }
-    if branch.is_none() && turn.pushed {
-        branch = crate::git::pushed_head(&item.cwd, &own).await;
+    if branch.is_none() && !turn.pushed.is_empty() {
+        branch = crate::git::pushed_head(&item.cwd, &own, &turn.pushed).await;
     }
     let Some(branch) = branch.filter(|b| item.branch.as_deref() != Some(b.as_str())) else { return };
     if taken_by_another(&item, &branch).await {
@@ -157,11 +168,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_create_call_counts() {
-        let started = |id: &str, cmd: &str| AgentEventPayload::ToolCallStarted {
+    fn reads_the_branches_a_push_moved() {
+        let out = "To github.com:o/r.git\n * [new branch]      HEAD -> my-fix\n   1a2b3c..4d5e6f  main -> refs/heads/main\n \
+                   + 7a8b...9c0d HEAD -> forced (forced update)\n ! [rejected]        HEAD -> taken (fetch first)\n \
+                   = [up to date]      HEAD -> same\nremote: To x -> y\n";
+        let got: HashSet<String> = moved_branches(out).collect();
+        assert_eq!(got, ["my-fix", "main", "forced"].map(String::from).into());
+        assert_eq!(moved_branches("Everything up-to-date\n").count(), 0);
+    }
+
+    #[test]
+    fn only_a_shell_calls_own_output_counts() {
+        let started = |id: &str, cmd: &str, tool_type| AgentEventPayload::ToolCallStarted {
             call_id: id.into(),
             name: "Bash".into(),
-            tool_type: crate::events::ToolType::Shell,
+            tool_type,
             input: serde_json::json!({ "command": cmd }),
             raw_input: None,
             title: None,
@@ -179,16 +200,26 @@ mod tests {
         };
         let s = "task-pr-test";
         let take = || TURNS.lock().unwrap().as_mut().and_then(|t| t.remove(s));
-        note_tool(s, &started("a", "gh pr view 7"));
+        note_tool(s, &started("a", "gh pr view 7", ToolType::Shell));
         note_tool(s, &done("a", "https://github.com/o/r/pull/7"));
-        note_tool(s, &started("p", "git pull origin feature-x"));
+        note_tool(s, &started("p", "git pull origin feature-x", ToolType::Shell));
         note_tool(s, &done("p", "Fast-forward"));
         assert!(take().is_none(), "neither a view nor a pull says where this tree's work went");
 
-        note_tool(s, &started("b", "git push origin HEAD:my-fix && gh pr create --fill"));
-        note_tool(s, &done("b", "https://github.com/o/r/pull/8\n"));
+        // A doc that names a push runs none.
+        note_tool(s, &started("w", "git push origin HEAD:my-fix", ToolType::FileEdit));
+        note_tool(s, &done("w", " * [new branch]      HEAD -> my-fix"));
+        assert!(take().is_none(), "only a shell call pushes");
+
+        note_tool(s, &started("q", "git push -q origin HEAD:quiet", ToolType::Shell));
+        note_tool(s, &done("q", ""));
+        assert!(take().unwrap().pushed.is_empty(), "a quiet push names nothing");
+
+        let cmd = "git push origin HEAD:my-fix && gh pr create --fill";
+        note_tool(s, &started("b", cmd, ToolType::Shell));
+        note_tool(s, &done("b", " * [new branch]      HEAD -> my-fix\nhttps://github.com/o/r/pull/8\n"));
         let turn = take().unwrap();
-        assert!(turn.pushed);
+        assert_eq!(turn.pushed, ["my-fix".to_string()].into());
         assert_eq!(turn.created.as_deref(), Some("https://github.com/o/r/pull/8"));
     }
 }
