@@ -1,220 +1,281 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { after } from "next/server";
-import { boat, BoatError, listByLabel, type Sandbox } from "./boat";
+import { pool } from "../db.ts";
+import type { Billing } from "./billing.ts";
+import { refusalResponse } from "./github.ts";
+import { closeRun, seen, spentOut } from "./meter.ts";
+import { type Machine, type Plan, type Provider, ProviderError } from "./provider.ts";
+import { Refused } from "./refused.ts";
 
-/// Wain Cloud's control plane: one boat sandbox per task, each labelled
-/// `wain=cloud` and listed by label, so nothing here keeps state. The contract
-/// is issue #857.
+/// Wain Cloud's control plane, the machine's side: heartbeats, pauses, disks,
+/// and the sweep that saves a task idle a day (`machines.ts` is the user's
+/// side). One machine per task, owned by the user who started it and billed
+/// to the repo's org. A machine is a `cloud_machine` row whose id outlives the
+/// provider's machine under it: saved, its disk is a snapshot and the
+/// provider's machine is deleted, then made again from the snapshot at the
+/// next message.
 
-const PORT = 7417;
-const TTL_SECONDS = 900;
-const LABEL = { wain: "cloud" };
-const SNAPSHOT = "wain-cloud";
-const SANDBOX_ID = /^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$/;
+/// `WAIN_CLOUD_IMAGE` names another saved image, a staging build of it say.
+export const PLAN: Plan = { image: process.env.WAIN_CLOUD_IMAGE || "wain-cloud", port: 7417, idleSeconds: 900 };
 
-export type State = "starting" | "running" | "stopping" | "stopped" | "error";
-export type Machine = { id: string; state: State; url: string | null };
+/// Idle time, off the machine's own report, before it is paused.
+export const PAUSE_AFTER = 600;
+/// Idle time before a paused task is saved and its machine deleted.
+export const SAVE_AFTER = 86_400;
+/// A machine awake this long with no heartbeat is broken or lost: paused,
+/// its run closed at the last beat.
+const SILENT = 15 * 60;
+/// How long after a wake a provider's "paused" is taken for lag, not a stop.
+const WAKING = 120;
 
-const STATES: Record<string, State> = {
-  init: "starting",
-  provisioning: "starting",
-  provisioned: "starting",
-  cloning: "starting",
-  ready: "running",
-  idle: "running",
-  running: "running",
-  archiving: "stopping",
-  archived: "stopped",
-  error: "error",
-  cancelled: "error",
-};
+export type Cloud = { provider: Provider; secret: string; billing: Billing };
 
-/// An unknown boat state reads as starting: the app keeps waiting on it,
-/// where `error` would make it give up on a machine that may be fine.
-const stateOf = (s: Sandbox): State => STATES[s.state ?? ""] ?? "starting";
+/// Derived, never stored: each machine's serve token and heartbeat secret
+/// come from `WAIN_CLOUD_SECRET` and the row's id, so one machine's token
+/// opens no other, and a restored machine is handed the same two. Rotating
+/// the secret strands every machine.
+const derive = (secret: string, what: string) => createHmac("sha256", secret).update(what).digest("hex");
+export const serveToken = (c: Cloud, id: string) => derive(c.secret, `serve-token:${id}`);
+export const machineSecret = (c: Cloud, id: string) => derive(c.secret, `machine:${id}`);
 
-/// `url` is null until boat assigns the sandbox its subdomain; a fork's first
-/// answer can come before that.
-function machine(s: Sandbox, subdomain = s.subdomain): Machine {
-  return {
-    id: s.id,
-    state: stateOf(s),
-    url: subdomain ? `wss://${subdomain}-${PORT}.on.boat.dev` : null,
-  };
-}
-
-/// Derived, never stored. A machine holds both values from its create on, and
-/// forks and resumes keep them, so changing `WAIN_CLOUD_SECRET` strands the
-/// whole pool: rotating means deleting every `wain=cloud` sandbox with it.
-const derive = (secret: string, what: string) =>
-  createHmac("sha256", secret).update(what).digest("hex");
-
-function same(a: string, b: string) {
+export function same(a: string, b: string) {
   const hash = (s: string) => createHash("sha256").update(s).digest();
   return timingSafeEqual(hash(a), hash(b));
 }
 
-function bearer(req: Request) {
+export function bearer(req: Request) {
   const auth = req.headers.get("authorization") ?? "";
   return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
 }
 
-const error = (status: number, error: string, message?: string) =>
-  Response.json(message ? { error, message } : { error }, { status });
+export const error = (status: number, error: string, message?: string, details: Record<string, unknown> = {}) =>
+  Response.json(message ? { error, message, ...details } : { error, ...details }, { status });
 
-type Secrets = { serveToken: string; machineSecret: string };
-type Who = "client" | "machine";
+/// Why a machine is paused. `no_credit` is the org running out, which the
+/// header says, and which wakes a machine cut off mid-turn by itself once the
+/// org can pay again (`resumeTurn`).
+export type PausedFor = "idle" | "silent" | "no_credit";
 
-/// Wraps a route: 404 while `WAIN_CLOUD_KEY` is unset, 401 for the wrong
-/// bearer, and boat's failures turned into an answer. Env is read per request
-/// so a route never caches a value from build time.
-export function route<C>(
-  who: Who,
-  handler: (req: Request, secrets: Secrets, ctx: C) => Promise<Response>,
-) {
-  return async (req: Request, ctx: C) => {
-    const key = process.env.WAIN_CLOUD_KEY;
-    if (!key) return new Response(null, { status: 404 });
-    const secret = process.env.WAIN_CLOUD_SECRET;
-    if (!secret || !process.env.BOAT_API_KEY) return error(500, "misconfigured");
-    const secrets = { serveToken: derive(secret, "serve-token"), machineSecret: derive(secret, "machine") };
-    if (!same(bearer(req), who === "client" ? key : secrets.machineSecret)) {
-      return error(401, "unauthorized");
-    }
-    try {
-      return await handler(req, secrets, ctx);
-    } catch (e) {
-      if (!(e instanceof BoatError)) throw e;
-      console.error(`boat ${e.status} ${e.code}: ${e.message}`);
-      // A missing sandbox, a state conflict and a start limit mean something
-      // to the client; anything else is boat or this key failing.
-      const status = [404, 409, 429].includes(e.status) ? e.status : 502;
-      return error(status, e.code, e.message);
-    }
+/// A task's disk in the provider's snapshot, by name: asked for at `asked`,
+/// `ready` once a machine can be made from it.
+export type Saved = { snapshot: string; ready?: boolean; asked?: number } | null;
+
+export type Row = {
+  id: string;
+  organizationId: string;
+  userId: string | null;
+  slug: string;
+  size: string;
+  state: "awake" | "paused" | "saved" | "deleted";
+  providerId: string | null;
+  saved: Saved;
+  idleSince: Date | null;
+  pausedFor: PausedFor | null;
+  resumeTurn: boolean;
+};
+
+export const ROW = `id, "organizationId", "userId", slug, size, state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn"`;
+/// `ROW` with every column on `c.`, for a join.
+export const ROW_C = ROW.split(", ")
+  .map((c) => `c.${c}`)
+  .join(", ");
+
+/// The snapshot a task's machine is saved under. One per task: a later one replaces it.
+export const snapshotName = (id: string) => `wain-task-${id}`;
+
+/// Turns a failure into its answer. A refusal keeps its status and line;
+/// GitHub's is answered as the GitHub App's routes answer it; a provider's
+/// start limit is Cloud being busy; a provider's other 404 or 409 passes;
+/// anything else is a 502.
+export async function answer(name: string, work: () => Promise<Response>): Promise<Response> {
+  try {
+    return await work();
+  } catch (e) {
+    if (e instanceof Refused) return error(e.status, e.code, e.message, e.details);
+    const github = refusalResponse(e);
+    if (github) return github;
+    if (!(e instanceof ProviderError)) throw e;
+    console.error(`${name} ${e.status} ${e.code}: ${e.message}`);
+    if (e.status === 429) return error(429, "cloud_busy", "Cloud is busy. Try again in a minute.");
+    return error([404, 409].includes(e.status) ? e.status : 502, e.code, e.message);
+  }
+}
+
+/// The row of the provider machine `sandbox`, where the bearer is its own secret.
+async function machineRow(cloud: Cloud, req: Request, sandbox: string) {
+  const { rows } = await pool.query<Row>(`select ${ROW} from cloud_machine where "providerId" = $1 and state <> 'deleted'`, [sandbox]);
+  const row = rows[0];
+  return row && same(bearer(req), machineSecret(cloud, row.id)) ? row : null;
+}
+
+/// Wraps a route a machine calls: the body's `sandbox` names its provider
+/// machine, and the bearer must be that machine's own secret.
+export function machineRoute(pick: () => Cloud | null, handler: (cloud: Cloud, row: Row, body: Record<string, unknown>) => Promise<Response>) {
+  return async (req: Request) => {
+    const cloud = pick();
+    if (!cloud) return new Response(null, { status: 404 });
+    const body = await req.json().catch(() => null);
+    if (typeof body?.sandbox !== "string") return error(400, "invalid_body");
+    const row = await machineRow(cloud, req, body.sandbox);
+    if (!row) return error(401, "unauthorized");
+    return answer(cloud.provider.name, () => handler(cloud, row, body));
   };
 }
 
-/// Boat reports a cancelled create once and then forgets it, so it is no machine.
-const listMachines = async () =>
-  (await listByLabel("wain=cloud")).filter((s) => s.state !== "cancelled");
-
-/// A labelled sandbox by id, or null. Read off the label list rather than
-/// `GET /sandboxes/{id}`, so a sandbox this key made for anything else is
-/// never touched.
-async function find(id: string) {
-  if (!SANDBOX_ID.test(id)) return null;
-  return (await listMachines()).find((s) => s.id === id) ?? null;
-}
-
-export async function machines(serveToken: string) {
-  const all = await listMachines();
-  return { token: serveToken, machines: all.map((s) => machine(s)) };
-}
-
-/// A new machine for one task, created from the saved snapshot. Never shared,
-/// so a task's checkout, agents and memory are its own.
-export async function startMachine(origin: string, secrets: Secrets): Promise<Response> {
-  return Response.json({ machine: await create(origin, secrets.serveToken, secrets.machineSecret) });
-}
-
-async function create(origin: string, serveToken: string, machineSecret: string) {
-  const res = await boat<{ sandbox: Sandbox; hostedPorts?: { url?: string; error?: string }[] }>(
-    "POST",
-    "/sandboxes",
-    {
-      from: SNAPSHOT,
-      noEnv: true,
-      labels: LABEL,
-      ttlSeconds: TTL_SECONDS,
-      hostedPorts: [{ port: PORT, public: true, localhost: true }],
-      files: [
-        { path: ".wain/serve-token", content: serveToken },
-        {
-          path: ".wain/cloud.json",
-          content: JSON.stringify({ url: `${origin}/api/cloud`, secret: machineSecret }),
-        },
-      ],
-    },
-    true,
+/// Pauses an awake machine and ends its run. A machine already paused, or
+/// deleted meanwhile, is left as it is.
+export async function pauseRow(cloud: Cloud, row: Row, why: PausedFor, resumeTurn = false) {
+  const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
+  if (m) await cloud.provider.pause(m);
+  const { rowCount } = await pool.query(
+    `update cloud_machine set state = 'paused', "pausedFor" = $2, "resumeTurn" = $3, "updatedAt" = now() where id = $1 and state = 'awake'`,
+    [row.id, why, resumeTurn],
   );
-  const hosted = res.hostedPorts?.[0];
-  // Always, not only where hosting failed: a create's `localhost` relay never
-  // starts (the sandbox's relay list stays `[]`), so the URL answers 502 until
-  // the port is hosted again on the running machine (#1003).
-  hostWhenUp(res.sandbox.id);
-  const fromUrl = hosted?.url?.match(/^https:\/\/([a-z0-9-]+)-\d+\.on\.boat\.dev/)?.[1];
-  return machine(res.sandbox, res.sandbox.subdomain ?? fromUrl);
+  if (rowCount) await closeRun(row.id);
 }
 
-async function resume(s: Sandbox) {
-  const res = await boat<{ sandbox?: Sandbox | null }>("POST", `/sandboxes/${s.id}/resume`, {
-    ttlSeconds: TTL_SECONDS,
-  });
-  // Boat keeps a hosted port across a resume, so this is only a repair: a
-  // create whose hosting failed gets a second chance on its next start.
-  hostWhenUp(s.id);
-  return machine({ ...s, state: res.sandbox?.state ?? "provisioning" });
+/// A disk this full is grown.
+const DISK_FULL = 0.9;
+/// The most a disk grows to: Instabox Pro's per-machine cap.
+const MAX_DISK_GB = 200;
+/// A grow asked for, by row, so a heartbeat a minute apart asks once.
+const grown = new Map<string, number>();
+const GROW_GAP = 10 * 60_000;
+
+/// The size a disk this full grows to, half again in whole 5 GB, or null
+/// where it is at the cap.
+export function grownDisk(totalGb: number): number | null {
+  const next = Math.min(MAX_DISK_GB, Math.ceil((totalGb * 1.5) / 5) * 5);
+  return next > totalGb + 0.5 ? next : null;
 }
 
-/// Hosts the serve port once the sandbox has a machine, after the answer has
-/// gone: boat refuses to host a port on a sandbox still provisioning.
-function hostWhenUp(id: string) {
-  after(async () => {
-    try {
-      for (let i = 0; i < 30; i++) {
-        const { sandbox } = await boat<{ sandbox: Sandbox }>("GET", `/sandboxes/${id}`);
-        const state = stateOf(sandbox);
-        if (state === "running") {
-          await boat("POST", `/sandboxes/${id}/host`, { port: PORT, public: true, localhost: true });
-          return;
-        }
-        if (state !== "starting") return;
-        await new Promise((r) => setTimeout(r, 2000));
+/// Grows a machine's disk past `DISK_FULL`, off the heartbeat's report.
+/// Failures are said and left: a plan that sizes no disk refuses every time.
+async function growDisk(cloud: Cloud, row: Row, m: Machine, disk: unknown) {
+  const d = disk as { usedBytes?: unknown; totalBytes?: unknown } | null;
+  const used = Number(d?.usedBytes);
+  const total = Number(d?.totalBytes);
+  if (!(total > 0) || !(used >= 0) || used / total < DISK_FULL) return;
+  if (Date.now() - (grown.get(row.id) ?? 0) < GROW_GAP) return;
+  const target = grownDisk(total / 2 ** 30);
+  if (!target) return;
+  grown.set(row.id, Date.now());
+  await cloud.provider
+    .resizeDisk(m, target)
+    .then(() => console.log(`cloud ${row.id}: disk grown to ${target} GB`))
+    .catch((e) => console.error(`cloud ${row.id}: disk not grown to ${target} GB: ${e instanceof Error ? e.message : e}`));
+}
+
+/// Every minute from a machine: `{sandbox, busy, idle, disk?}`, `idle` being
+/// its own idle report. Busy, or idle under `PAUSE_AFTER`, keeps it awake;
+/// past that it is paused. An org with nothing left to spend has it paused
+/// whatever it is doing, and a busy one is woken again by itself once the org
+/// can pay. A disk past 90% is grown. The first beat from a machine made from
+/// a task's snapshot deletes the snapshot.
+export async function heartbeat(cloud: Cloud, row: Row, body: Record<string, unknown>) {
+  if (typeof body.busy !== "boolean") return error(400, "invalid_body");
+  if (row.state !== "awake") return new Response(null, { status: 204 });
+  const idle = body.idle as { idleSeconds?: unknown } | undefined;
+  const idleSeconds = body.busy ? 0 : Math.max(0, Number(idle?.idleSeconds) || 0);
+  const since = body.busy ? null : new Date(Date.now() - idleSeconds * 1000);
+  await pool.query(`update cloud_machine set "idleSince" = $2, "updatedAt" = now() where id = $1`, [row.id, since]);
+  await seen(row.id);
+  if (await spentOut(cloud.billing, row.organizationId)) {
+    await pauseRow(cloud, row, "no_credit", body.busy);
+    return new Response(null, { status: 204 });
+  }
+  const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
+  if (!m) return new Response(null, { status: 204 });
+  if (row.saved?.ready) {
+    await cloud.provider.deleteSnapshot(row.saved.snapshot);
+    await pool.query(`update cloud_machine set saved = null where id = $1`, [row.id]);
+  }
+  await growDisk(cloud, row, m, body.disk);
+  if (body.busy || idleSeconds < PAUSE_AFTER) {
+    if (m.state === "running" || m.state === "starting") await cloud.provider.keepAwake(m);
+    return new Response(null, { status: 204 });
+  }
+  await pauseRow(cloud, row, "idle");
+  return new Response(null, { status: 204 });
+}
+
+/// Brings rows in line with the provider, for one user's machines or all. A
+/// machine the provider stopped on its own, or one silent past `SILENT`, is
+/// paused and its run ended at its last heartbeat; one gone ends its task,
+/// unless it was saved. A task paused past `SAVE_AFTER` is snapshotted, and
+/// its machine deleted once the snapshot is ready. One paused mid-turn for no
+/// credit is kept as it is, to wake and finish.
+export async function sweep(cloud: Cloud, userId?: string) {
+  const { rows } = await pool.query<Row & { lastSeenAt: Date | null; wokeAt: Date | null }>(
+    `select ${ROW_C}, r."lastSeenAt", r."startedAt" as "wokeAt"
+       from cloud_machine c left join machine_run r on r."machineId" = c.id and r."endedAt" is null
+      where c.state in ('awake', 'paused') and c."providerId" is not null ${userId ? `and c."userId" = $1` : ""}`,
+    userId ? [userId] : [],
+  );
+  if (!rows.length) return;
+  const listed = new Map((await cloud.provider.list()).map((m) => [m.id, m]));
+  const now = Date.now();
+  for (const row of rows) {
+    const m = listed.get(row.providerId!);
+    if (!m) {
+      console.error(`cloud ${row.id}: ${row.providerId} is gone from ${cloud.provider.name}`);
+      await pool.query(`update cloud_machine set state = $2, "providerId" = null, "updatedAt" = now() where id = $1 and state = $3`, [
+        row.id,
+        row.saved?.ready ? "saved" : "deleted",
+        row.state,
+      ]);
+      await closeRun(row.id, true);
+      continue;
+    }
+    if (row.state === "awake") {
+      // Just woken, the provider's list can still say paused for a moment.
+      const waking = !!row.wokeAt && now - row.wokeAt.getTime() < WAKING * 1000;
+      const stopped = !waking && (m.state === "stopped" || m.state === "stopping" || m.state === "error");
+      const silent = !!row.lastSeenAt && (now - row.lastSeenAt.getTime()) / 1000 > SILENT;
+      if (stopped || silent) {
+        // Written first and only over the awake row this read: a delete or a
+        // pause landing meanwhile wins, and a machine deleting reads stopping.
+        const { rowCount } = await pool.query(
+          `update cloud_machine set state = 'paused', "pausedFor" = 'silent', "updatedAt" = now() where id = $1 and state = 'awake'`,
+          [row.id],
+        );
+        if (!rowCount) continue;
+        if (!stopped) await cloud.provider.pause(m);
+        await closeRun(row.id, true);
       }
-      console.error(`boat ${id}: still starting after 60s, port ${PORT} not hosted`);
-    } catch (e) {
-      console.error(`boat ${id}: hosting port ${PORT} failed`, e);
+      continue;
     }
-  });
-}
-
-export async function resumeMachine(id: string): Promise<Response> {
-  const s = await find(id);
-  if (!s) return error(404, "not_found");
-  const state = stateOf(s);
-  if (state === "running" || state === "starting") return Response.json({ machine: machine(s) });
-  return Response.json({ machine: await resume(s) });
-}
-
-export async function stopMachine(id: string): Promise<Response> {
-  const s = await find(id);
-  if (!s) return error(404, "not_found");
-  const res = await boat<{ sandbox?: Sandbox | null }>("POST", `/sandboxes/${s.id}/stop`);
-  return Response.json({ machine: machine({ ...s, state: res.sandbox?.state ?? "archiving" }) });
-}
-
-/// Deletes a settled task's machine for good. One already gone answers the
-/// same, so the app can ask again after a failure without reading the list.
-export async function deleteMachine(id: string): Promise<Response> {
-  const s = await find(id);
-  if (s) {
-    // Boat refuses a delete whose confirm header does not name the sandbox.
-    await boat("DELETE", `/sandboxes/${s.id}`, undefined, false, { "X-Ascii-Confirm-Delete": s.id });
-  }
-  return new Response(null, { status: 204 });
-}
-
-/// A busy machine pushes its auto-stop out again; an idle one lets it run.
-export async function heartbeat(req: Request): Promise<Response> {
-  const body = await req.json().catch(() => null);
-  if (typeof body?.sandbox !== "string" || typeof body?.busy !== "boolean") {
-    return error(400, "invalid_body");
-  }
-  if (body.busy) {
-    const s = await find(body.sandbox);
-    if (s && ["starting", "running"].includes(stateOf(s))) {
-      await boat("PATCH", `/sandboxes/${s.id}`, { ttlSeconds: TTL_SECONDS });
+    const idleFor = row.idleSince ? (now - row.idleSince.getTime()) / 1000 : 0;
+    if (row.resumeTurn || idleFor < SAVE_AFTER) continue;
+    if (!row.saved?.ready) {
+      const name = snapshotName(row.id);
+      const state = row.saved ? await cloud.provider.snapshotState(name) : null;
+      if (state === "saving") continue;
+      if (state !== "ready") {
+        // None yet, or the last failed: save one, and look again next sweep.
+        // Claimed over what this sweep read, so two sweeps at once save one.
+        const { rowCount } = await pool.query(
+          `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and saved is not distinct from $3::jsonb`,
+          [row.id, JSON.stringify({ snapshot: name, asked: now }), row.saved === null ? null : JSON.stringify(row.saved)],
+        );
+        if (!rowCount) continue;
+        if (state === "failed") console.error(`cloud ${row.id}: snapshot ${name} failed; saving again`);
+        await cloud.provider.snapshot(m, name).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
+        continue;
+      }
+      row.saved = { snapshot: name, ready: true };
+      await pool.query(`update cloud_machine set saved = $2 where id = $1 and state = 'paused'`, [row.id, JSON.stringify(row.saved)]);
     }
+    const { rowCount } = await pool.query(
+      `update cloud_machine set state = 'saved', "providerId" = null, "updatedAt" = now() where id = $1 and state = 'paused' and "providerId" = $2`,
+      [row.id, row.providerId],
+    );
+    if (!rowCount) continue;
+    // Claimed first, so a wake landing now finds it saved and restores rather
+    // than resuming a machine about to go; put back if the delete fails, for
+    // the next sweep to try again.
+    await cloud.provider.delete(m).catch(async (e) => {
+      console.error(`cloud ${row.id}: ${row.providerId} not deleted after its save:`, e);
+      await pool.query(`update cloud_machine set state = 'paused', "providerId" = $2 where id = $1 and state = 'saved'`, [row.id, row.providerId]);
+    });
   }
-  return new Response(null, { status: 204 });
 }

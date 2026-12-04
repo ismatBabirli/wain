@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
+import { after, before, describe, test } from "node:test";
+import { promisify } from "node:util";
+import pg from "pg";
+import { instaboxProvider } from "../src/lib/cloud/instabox.ts";
+import { fakeGitHub } from "./fake-github.mjs";
+import { openInstabox } from "./fake-instabox.mjs";
+import { nextDev } from "./next-dev.mjs";
+
+/// Wain Cloud's routes under a real `next dev`, against fake Instabox, fake
+/// GitHub and a real Postgres: who may call each, and that a start or wake
+/// is refused until billing (#255) says an org can pay. The plane's own
+/// behaviour is cloud-plane.test.mjs's. Needs a throwaway database, which it
+/// migrates and writes to:
+///
+///   docker run -d --name wain-test-pg -e POSTGRES_PASSWORD=wain -p 127.0.0.1:55432:5432 postgres:18-alpine
+///   WAIN_TEST_DATABASE_URL=postgres://postgres:wain@127.0.0.1:55432/postgres pnpm test
+///
+/// Skipped without one. Refuses any database not on this machine.
+
+const DB = process.env.WAIN_TEST_DATABASE_URL;
+const local = DB && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(DB).hostname);
+const skip = !DB ? "set WAIN_TEST_DATABASE_URL to a throwaway Postgres" : !local && "WAIN_TEST_DATABASE_URL is not local";
+
+const SECRET = "cloud-routes-secret";
+const CRON = "cron-secret";
+const PLAN = { image: "wain-cloud", port: 7417, idleSeconds: 900 };
+const hmac = (what) => createHmac("sha256", SECRET).update(what).digest("hex");
+const hash = (s) => createHash("sha256").update(s).digest("hex");
+// Never spawnSync while a fake serves from this process: it would stall it.
+const run = promisify(execFile);
+
+describe("cloud routes", { skip }, () => {
+  const tag = randomBytes(4).toString("hex");
+  const USER = `cr-${tag}`;
+  const ORG = `crorg-${tag}`;
+  const OWNER = `routes-${tag}`;
+  const REPO = `${OWNER}/app`;
+  const [OWNER_ID, INSTALL, REPO_ID, OCTO] = [9_200_001, 9_200_002, 9_200_003, 9_200_004];
+  const TOKEN = `app_${randomBytes(16).toString("base64url")}`;
+  let app, db, gh, h;
+
+  const call = (method, path, { token = TOKEN, body } = {}) =>
+    fetch(app.base + path, {
+      method,
+      headers: { ...(token && { Authorization: `Bearer ${token}` }), ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
+    });
+  const row = async (id) => (await db.query(`select * from cloud_machine where id = $1`, [id])).rows[0];
+  const callsTo = (method, path) => h.box.calls.filter((c) => c.method === method && c.path === path);
+
+  /// A machine as a start leaves one, written here since no start passes
+  /// billing yet: awake on Instabox with its run open.
+  async function machine() {
+    const m = await h.provider.create([], undefined, { spec: { vcpus: 2, memMiB: 4096 } });
+    await h.settle();
+    h.setState(m.id, "running");
+    const id = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_machine (id, "organizationId", "userId", slug, size, state, "providerId", "resumeTurn", "createdAt", "updatedAt")
+       values ($1, $2, $3, $4, '2cpu-4gb', 'awake', $5, false, now(), now())`,
+      [id, ORG, USER, REPO, m.id],
+    );
+    await db.query(
+      `insert into machine_run (id, "organizationId", "userId", "machineId", size, "startedAt", "perHourCents")
+       values ($1, $2, $3, $4, '2cpu-4gb', now(), 5)`,
+      [crypto.randomUUID(), ORG, USER, id],
+    );
+    return { id, p: m.id };
+  }
+
+  before(async () => {
+    const env = { DATABASE_URL: DB, BETTER_AUTH_SECRET: "cloud-routes-secret-cloud-routes-secret" };
+    const migrate = spawnSync("node_modules/.bin/auth", ["migrate", "--config", "src/lib/auth.ts", "-y"], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+    });
+    assert.equal(migrate.status, 0, migrate.stdout + migrate.stderr);
+    db = new pg.Client({ connectionString: DB });
+    await db.connect();
+    await db.query(`insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt") values ($1, 'T', $2, true, now(), now())`, [
+      USER,
+      `${USER}@example.com`,
+    ]);
+    await db.query(`insert into "account" (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") values ($1, $2, 'github', $3, now(), now())`, [
+      `${USER}-gh`,
+      String(OCTO),
+      USER,
+    ]);
+    await db.query(`insert into app_session (id, "userId", "tokenHash", name, app) values ($1, $2, $3, 'Test Mac', 'desktop')`, [
+      crypto.randomUUID(),
+      USER,
+      hash(TOKEN),
+    ]);
+    await db.query(`insert into organization (id, name, slug, "createdAt") values ($1, 'Plorigo', $1, now())`, [ORG]);
+    await db.query(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'owner', now())`, [`${ORG}-m`, ORG, USER]);
+    await db.query(
+      `insert into org_github_account (id, "organizationId", "githubAccountId", login, "verifiedAt", "createdAt") values ($1, $2, $3, $4, now(), now())`,
+      [`${ORG}-gh`, ORG, OWNER_ID, OWNER],
+    );
+
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    gh = await fakeGitHub({ appId: "4243", publicKey: publicKey.export({ type: "spki", format: "pem" }) });
+    gh.installations.set(INSTALL, { account: { id: OWNER_ID, login: OWNER, type: "Organization" }, selection: "all" });
+    gh.repos.set(REPO_ID, { name: REPO, installation: INSTALL });
+    gh.users.set(OCTO, { login: `octo-${tag}`, push: new Set([REPO_ID]), admin: new Set() });
+    h = await openInstabox({ instaboxProvider, plan: PLAN });
+
+    app = await nextDev("/api/app/me", {
+      ...env,
+      INSTABOX_API_KEY: "ibk_test",
+      INSTABOX_API_URL: h.box.url,
+      WAIN_CLOUD_SECRET: SECRET,
+      CRON_SECRET: CRON,
+      WAIN_GITHUB_API_URL: gh.url,
+      GITHUB_APP_ID: "4243",
+      // Flattened, as an env store keeps it.
+      GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).replace(/\n/g, "\\n"),
+    });
+  });
+
+  after(async () => {
+    await app?.stop();
+    for (const t of ["machine_run", "cloud_machine"]) await db?.query(`delete from ${t} where "organizationId" = $1`, [ORG]);
+    await db?.query(`delete from organization where id = $1`, [ORG]);
+    await db?.query(`delete from "account" where "userId" = $1`, [USER]);
+    await db?.query(`delete from "user" where id = $1`, [USER]);
+    await db?.end();
+    await gh?.close();
+    await h?.close();
+  });
+
+  test("the app's routes want its sign-in", async () => {
+    assert.equal((await call("GET", "/api/app/cloud/machines", { token: null })).status, 401);
+    assert.equal((await call("GET", "/api/app/cloud/machines", { token: "app_wrong" })).status, 401);
+    const listed = await call("GET", "/api/app/cloud/machines");
+    assert.equal(listed.status, 200);
+    assert.deepEqual(await listed.json(), { machines: [] });
+  });
+
+  test("a start is refused until billing says the org can pay, and makes nothing", async () => {
+    const before = h.box.machines.size;
+    const res = await call("POST", "/api/app/cloud/machines", { body: { repo: REPO, size: "2cpu-4gb" } });
+    assert.equal(res.status, 402);
+    assert.deepEqual(await res.json(), { error: "no_plan", message: "Plorigo has no Cloud plan or credit." });
+    assert.equal(h.box.machines.size, before);
+    const stranger = await call("POST", "/api/app/cloud/machines", { body: { repo: "stranger/app" } });
+    assert.deepEqual([stranger.status, (await stranger.json()).error], [403, "no_org"]);
+  });
+
+  test("a heartbeat wants the machine's own secret; with no billing it pauses the machine to finish later", async () => {
+    const { id, p } = await machine();
+    const beat = (secret, body) =>
+      fetch(`${app.base}/api/cloud/heartbeat`, { method: "POST", headers: { Authorization: `Bearer ${secret}` }, body: JSON.stringify(body) });
+    assert.equal((await beat(hmac("machine:other"), { sandbox: p, busy: true })).status, 401);
+    assert.equal((await beat(hmac(`machine:${id}`), { sandbox: p })).status, 400);
+    assert.equal((await beat(hmac(`machine:${id}`), { sandbox: p, busy: true })).status, 204);
+    const r = await row(id);
+    assert.deepEqual([r.state, r.pausedFor, r.resumeTurn], ["paused", "no_credit", true]);
+    assert.equal(callsTo("POST", `/v1/machines/${p}/suspend`).length, 1);
+
+    const woken = await call("POST", `/api/app/cloud/machines/${id}/resume`);
+    assert.deepEqual([woken.status, (await woken.json()).error], [402, "no_plan"]);
+  });
+
+  const cron = (job, secret) =>
+    run("node", ["scripts/cloud-cron.mjs", job], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, CRON_SECRET: secret, PORT: new URL(app.base).port },
+    });
+
+  test("the scheduled jobs want CRON_SECRET, and the script calls them", async () => {
+    for (const job of ["sweep", "wake"]) {
+      assert.equal((await call("POST", `/api/cloud/${job}`, { token: null })).status, 401);
+      assert.equal((await call("POST", `/api/cloud/${job}`, { token: SECRET })).status, 401);
+      await cron(job, CRON);
+    }
+    await assert.rejects(cron("sweep", "nope"), { code: 1 });
+  });
+
+  test("delete takes the machine off Instabox for good, and again is no error", async () => {
+    const { id, p } = await machine();
+    for (let i = 0; i < 2; i++) {
+      const res = await call("DELETE", `/api/app/cloud/machines/${id}`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), {});
+    }
+    assert.equal(await h.provider.get(p), null);
+    assert.equal(callsTo("DELETE", `/v1/machines/${p}`)[0].headers["x-confirm-delete"], p);
+    assert.equal((await row(id)).state, "deleted");
+    const { machines } = await (await call("GET", "/api/app/cloud/machines")).json();
+    assert.ok(!machines.some((m) => m.id === id), "a deleted task's machine is no longer listed");
+  });
+});
