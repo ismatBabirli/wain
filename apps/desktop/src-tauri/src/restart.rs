@@ -504,11 +504,12 @@ fn note_start(home: &Path, now: DateTime<Utc>) -> bool {
     starts.len() >= LOOP_STARTS
 }
 
-/// A boat sandbox stops on its timer, and the machine it wakes on was booted
-/// since the last server started. Counted as a deliberate stop: a resume on
-/// wake would spend a model call nobody asked for.
+/// A Wain Cloud machine stops on its provider's timer or is rebuilt from a
+/// saved disk, and either way it was booted since the last server started.
+/// Counted as a deliberate stop: a resume on wake would spend a model call
+/// nobody asked for.
 async fn sandbox_stopped(home: &Path) -> bool {
-    booted_since(&home.join(crate::serve::PORT_FILE)) && crate::cloud_machine::boat_id().await.is_some()
+    booted_since(&home.join(crate::serve::PORT_FILE)) && crate::cloud_machine::machine_id().await.is_some()
 }
 
 /// Whether the machine booted after `file` was last written.

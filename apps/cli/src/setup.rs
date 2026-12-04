@@ -1686,6 +1686,22 @@ fn multiselect(tty: &Tty, title: &str, items: &[(String, bool)]) -> Result<Vec<b
 mod tests {
     use super::ssh_line_for;
 
+    /// A Wain Cloud machine can run any agent Wain runs (#256): the image
+    /// installs each one this CLI knows, and checks each one before it is
+    /// saved, so an agent added here fails until the image names it too.
+    #[test]
+    fn the_cloud_image_installs_every_agent() {
+        let script = include_str!("../../desktop/scripts/cloud-image.sh");
+        let words = |prefix: &str, split: char| -> Vec<&str> {
+            let line = script.lines().find_map(|l| l.trim().strip_prefix(prefix)).unwrap_or_default();
+            line.trim_end_matches("; do").trim_matches('"').split(split).collect()
+        };
+        let ids: Vec<&str> = wain_proto::AGENTS.iter().map(|a| a.id).collect();
+        let bins: Vec<&str> = wain_proto::AGENTS.iter().map(|a| a.bin).collect();
+        assert_eq!(words("AGENTS=", ','), ids, "what it installs");
+        assert_eq!(words("for agent in ", ' '), bins, "what it checks before saving");
+    }
+
     /// A script may still name the two rows a Linux server now fetches itself:
     /// taken there, as before, and never offered as rows again.
     #[test]

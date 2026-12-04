@@ -567,8 +567,9 @@ pub struct StatusTracker {
     /// than a count because the set arrives whole on every
     /// `background_tasks_changed` and the tests pin that it is recorded as
     /// sent. The panel's per-task stop names an id off
-    /// those same events, not off here.
-    background_tasks: Vec<String>,
+    /// those same events, not off here. Each id rides with its kind
+    /// (`local_bash`, `local_agent`), which the idle report names.
+    background_tasks: Vec<(String, String)>,
     /// What each outstanding task that is not a shell is doing: the subagents
     /// a server exit would stop, named in the resume that follows (#165).
     subagents: Vec<String>,
@@ -654,7 +655,7 @@ impl StatusTracker {
             // and its own per-task Stop.
             AgentEventPayload::BackgroundTasksChanged { tasks } => {
                 let had_subagent = self.subagent_running();
-                self.background_tasks = tasks.iter().map(|t| t.task_id.clone()).collect();
+                self.background_tasks = tasks.iter().map(|t| (t.task_id.clone(), t.task_type.clone())).collect();
                 self.subagents = subagents_of(tasks);
                 self.shells_only = self.subagents.is_empty();
                 if had_subagent && !self.subagent_running() {
@@ -786,6 +787,11 @@ impl StatusTracker {
     /// The outstanding background tasks — the latest reading, since the set is
     /// republished whole on every change rather than accumulated here.
     pub fn background_task_ids(&self) -> Vec<String> {
+        self.background_tasks.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The outstanding background tasks as `(id, kind)`.
+    pub fn background_tasks(&self) -> Vec<(String, String)> {
         self.background_tasks.clone()
     }
 
@@ -1259,6 +1265,23 @@ static SENDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use std::sync::atomic::Ordering::SeqCst;
 
+/// Whether a send is under way, which a new session's first is before it
+/// joins the map.
+pub fn sends_under_way() -> bool {
+    SENDS.load(SeqCst) > 0
+}
+
+/// One session with something running, as [`SessionManager::activity`] reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionActivity {
+    pub session_id: String,
+    pub turn: bool,
+    /// `(id, kind)` per outstanding background task.
+    pub tasks: Vec<(String, String)>,
+    /// Its slot was locked, so what runs could not be read: counted as busy.
+    pub unknown: bool,
+}
+
 /// Set once the server is exiting for good, never reset.
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1388,20 +1411,24 @@ impl SessionManager {
         false
     }
 
-    /// Whether anything is working here, background tasks included: what Wain
-    /// Cloud's heartbeat reports. A slot locked by a send or a respawn counts,
-    /// as in [`Self::any_restart_hold`]. A new session's first send joins the
-    /// map only once its prompt is out, so `SENDS` is what makes it busy before.
-    pub async fn busy(&self) -> bool {
-        if SENDS.load(SeqCst) > 0 {
-            return true;
-        }
-        let slots: Vec<Slot> = self.sessions.lock().await.values().cloned().collect();
-        slots.iter().any(|slot| {
-            let Ok(guard) = slot.try_lock() else { return true };
-            let Some(session) = guard.as_ref() else { return false };
-            session.status.try_lock().map_or(true, |t| t.turn_in_flight() || t.has_outstanding_work())
-        })
+    /// What every session here has running, for Wain Cloud's idle report: a
+    /// turn, its background tasks, or `unknown` for a slot a send or respawn
+    /// holds now, which may be a turn starting. A new session's first send is
+    /// not in the map yet; [`sends_under_way`] answers for it.
+    pub async fn activity(&self) -> Vec<SessionActivity> {
+        let slots: Vec<(String, Slot)> =
+            self.sessions.lock().await.iter().map(|(id, slot)| (id.clone(), slot.clone())).collect();
+        slots
+            .into_iter()
+            .filter_map(|(session_id, slot)| {
+                let unknown = |session_id| SessionActivity { session_id, turn: false, tasks: Vec::new(), unknown: true };
+                let Ok(guard) = slot.try_lock() else { return Some(unknown(session_id)) };
+                let session = guard.as_ref()?;
+                let Ok(tracker) = session.status.try_lock() else { return Some(unknown(session_id)) };
+                let (turn, tasks) = (tracker.turn_in_flight(), tracker.background_tasks());
+                (turn || !tasks.is_empty()).then_some(SessionActivity { session_id, turn, tasks, unknown: false })
+            })
+            .collect()
     }
 
     /// Whether a `harness` child here is mid-turn, or waits on a card or a
@@ -4733,6 +4760,7 @@ fn report_text(status: TurnStatus, stop_reason: Option<&str>, final_text: Option
 }
 
 async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink, tracked: bool) {
+    crate::idle::touch(crate::idle::Kind::Agent);
     // Never logged or drawn: the `block_stop` behind it retires its preview.
     if agent_event.subagent.is_none() && drops_echo(ctx.session_id, &mut agent_event.payload) {
         return;
@@ -6648,6 +6676,28 @@ mod tests {
     /// seconds).
     /// Serving is asked only of a finished turn with shells alone behind it,
     /// and a moved task set forgets the last answer.
+    /// The idle report names each task's kind, so a dev server reads apart
+    /// from a subagent.
+    #[test]
+    fn background_tasks_keep_their_kind() {
+        let task = |id: &str, kind: &str| crate::events::BackgroundTask {
+            task_id: id.to_string(),
+            task_type: kind.to_string(),
+            description: String::new(),
+        };
+        let mut tracker = StatusTracker::default();
+        tracker.on_event(&AgentEventPayload::BackgroundTasksChanged {
+            tasks: vec![task("b1", "local_bash"), task("a1", "local_agent")],
+        });
+        assert_eq!(
+            tracker.background_tasks(),
+            vec![("b1".to_string(), "local_bash".to_string()), ("a1".to_string(), "local_agent".to_string())]
+        );
+        assert_eq!(tracker.background_task_ids(), ["b1", "a1"]);
+        tracker.on_event(&AgentEventPayload::BackgroundTasksChanged { tasks: vec![] });
+        assert!(tracker.background_tasks().is_empty());
+    }
+
     #[test]
     fn serving_is_asked_of_shells_behind_a_finished_turn() {
         let task = |id: &str, kind: &str| crate::events::BackgroundTask {
