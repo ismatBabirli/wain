@@ -128,6 +128,9 @@ pub struct ServerInfo {
     /// The server makes a bot from a template (#192). False until it first
     /// connects, and from one older.
     pub bot_templates: bool,
+    /// The server sends `alert` and keeps the reader's notification switches
+    /// (#224). False until it first connects, and from one older.
+    pub alerts: bool,
 }
 
 type Reply = Result<Value, Value>;
@@ -345,6 +348,7 @@ fn info(conn: &Conn) -> ServerInfo {
         live_browser: conn.met.as_ref().is_some_and(|w| w.live_browser.is_some()),
         bot_groups: conn.met.as_ref().is_some_and(|w| w.bot_groups.is_some()),
         bot_templates: conn.met.as_ref().is_some_and(|w| w.bot_templates.is_some()),
+        alerts: conn.met.as_ref().is_some_and(|w| w.alerts.is_some()),
     }
 }
 

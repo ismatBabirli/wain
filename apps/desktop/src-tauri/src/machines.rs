@@ -316,6 +316,10 @@ pub struct Welcome {
     /// Absent from one older, which answers that `unknown command`.
     #[serde(default, rename = "botTemplates")]
     pub bot_templates: Option<u32>,
+    /// The server decides what needs the reader and sends `alert` for it
+    /// (#224). Absent from one older, whose clients judge from status.
+    #[serde(default)]
+    pub alerts: Option<u32>,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]

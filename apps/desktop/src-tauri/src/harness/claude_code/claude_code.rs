@@ -450,7 +450,7 @@ fn is_notice_only_result(event: &ClaudeCodeEvent) -> bool {
 /// Puts the bot's `react` call on the user's newest message, through the same
 /// counter and log as the turn it closes. Answers the emoji used, or why not.
 async fn react(ingest: &crate::session::Ingest<'_>, seq: &AtomicU64, said: &str, app: &Sink) -> Result<&'static str, String> {
-    let payload = crate::bots::react::reaction(ingest.session_id, ingest.session_cwd, said)
+    let payload = crate::bots::react::reaction(ingest.session_id, ingest.session_cwd, said, app)
         .await
         .map_err(|e| e.to_string())?;
     let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

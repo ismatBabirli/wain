@@ -11,6 +11,7 @@ export const ALL_SETTINGS_TABS = [
   "transcription",
   "integrations",
   "shortcuts",
+  "notifications",
   "island",
   "composer",
   "breaks",

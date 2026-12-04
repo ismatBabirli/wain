@@ -112,6 +112,11 @@ fn arm(session_id: String, at: String, sink: Sink) {
             .await;
         if let Err(e) = sent {
             eprintln!("[auto-continue] could not continue {session_id}: {e:#}");
+            // The send pinned the turn it carries on; with no turn opened,
+            // the pin would hold the reader's next turn.
+            if !manager().turn_in_flight(&session_id).await {
+                crate::notify::forget_turn(&session_id);
+            }
         }
     });
 }

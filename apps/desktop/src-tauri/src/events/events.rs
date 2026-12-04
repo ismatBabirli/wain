@@ -619,6 +619,25 @@ pub enum AgentEventPayload {
         path: String,
     },
 
+    /// A bot set or cleared a chat's own notification setting on the reader's
+    /// word (#224), logged in the chat where they asked. Drawn as a quiet line
+    /// with Undo, which puts `previous` back.
+    NotifySet {
+        /// A session id, or `bot:<id>`.
+        chat: String,
+        /// The chat's name as the bot was given it.
+        name: String,
+        /// `None` is back on the Settings switches.
+        mode: Option<crate::notify::ChatMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        until: Option<String>,
+        /// What it replaced, for Undo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        previous: Option<crate::notify::ChatSetting>,
+    },
+
     /// A bot's emoji on a message the user typed, in place of a reply, or with
     /// `by_user` the user's on the agent's. Drawn as a badge on that message's
     /// bubble; a later one from the same side replaces it, so 👀 can turn into

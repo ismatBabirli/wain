@@ -1,0 +1,46 @@
+---
+title: Notify
+description: Let a bot give one chat its own notification setting when you ask, and list the settings you have.
+sidebar:
+  order: 11
+---
+
+Wain notifies you only when a session or bot needs you. Four switches in [Settings → Notifications](/settings/notifications) pick which kinds reach you. A single chat can also have its own setting, and only a bot sets one, when you ask it to: "mute Designer for two hours", "tell me everything from the login task".
+
+You rarely run these yourself. Every bot is told how.
+
+## Set a chat's setting
+
+```bash
+wain notify set Designer mute --for 2h
+wain notify set "Fix the login redirect loop" everything
+wain notify set Designer default
+```
+
+Takes a bot by name or id, or a session by id or exact title, then one of:
+
+| Setting | What reaches you from that chat |
+|---|---|
+| `everything` | Every reply and every message it gets, even where your switches are off. |
+| `mute` | Only its questions and approvals, if that switch is on. |
+| `mute-completely` | Nothing at all. |
+| `default` | Back to your switches. |
+
+- `--for` takes `30m`, `2h` or `1d`. Without it, the setting holds until changed.
+- A bot's setting covers its chat and every task it starts. A task's own setting wins over its bot's.
+- A task's setting ends when the task is settled or deleted.
+- The chat where you asked gets a line saying what changed, with **Undo**.
+- Unread marks and **Waiting on you** stay whatever the setting.
+
+## List settings
+
+```bash
+wain notify ls
+```
+
+Prints which switches are on, then each chat with its own setting and when it ends.
+
+## Limits
+
+- Settings live on each machine's server. The switches follow you to every machine you connect, but a chat's setting is on the machine the chat runs on.
+- There is no setting per project or per kind of chat.
