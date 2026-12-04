@@ -320,7 +320,7 @@ window.fetch = (input, init) =>
     : realFetch(input, init);
 
 // The boards' palette, Default light, unless `?theme=` or `?mode=` names
-// another: a dev build would otherwise open on Catppuccin.
+// another: a fresh origin would otherwise open on Default dark.
 localStorage.setItem("ade.theme", params.get("theme") ?? "default");
 localStorage.setItem("ade.mode", params.get("mode") ?? "light");
 // `?rail` folds the sidebar to its 56px rail; the boards' sidebar otherwise.
