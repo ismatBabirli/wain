@@ -5,6 +5,7 @@ import { refusalResponse } from "./github.ts";
 import { closeRun, seen, spentOut } from "./meter.ts";
 import { type Machine, type Plan, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
+import type { Vault } from "./vault.ts";
 
 /// Wain Cloud's control plane, the machine's side: heartbeats, pauses, disks,
 /// and the sweep that saves a task idle a day (`machines.ts` is the user's
@@ -27,7 +28,7 @@ const SILENT = 15 * 60;
 /// How long after a wake a provider's "paused" is taken for lag, not a stop.
 const WAKING = 120;
 
-export type Cloud = { provider: Provider; secret: string; billing: Billing };
+export type Cloud = { provider: Provider; secret: string; billing: Billing; vault: Vault };
 
 /// Derived, never stored: each machine's serve token and heartbeat secret
 /// come from `WAIN_CLOUD_SECRET` and the row's id, so one machine's token

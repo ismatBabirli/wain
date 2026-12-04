@@ -50,6 +50,12 @@ pub async fn machine_id() -> Option<String> {
     }
 }
 
+/// [`machine_id`], asked once for the life of the server.
+pub async fn sandbox() -> Option<String> {
+    static ID: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    ID.get_or_init(machine_id).await.clone()
+}
+
 /// The first of `paths` holding an id alone.
 async fn id_from_files(paths: &[impl AsRef<Path>]) -> Option<String> {
     for path in paths {

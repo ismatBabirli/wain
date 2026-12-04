@@ -534,14 +534,20 @@ fn spellings(path: PathBuf) -> [PathBuf; 3] {
 /// it launches is run directly — its `.exe`, or `node` on its script — since a
 /// `.cmd` runs through cmd.exe, which cannot carry an argument with a newline:
 /// Claude's `--append-system-prompt` failed to spawn or arrived cut.
+///
+/// Every agent spawn starts here, which is why a Wain Cloud machine's API keys
+/// are put in its environment here (#257).
 pub fn command(bin: &Path) -> Command {
     #[cfg(windows)]
     if let Some((program, script)) = shim_target(bin) {
         let mut command = Command::new(program);
         command.args(script);
+        crate::cloud_agents::apply(&mut command);
         return command;
     }
-    Command::new(bin)
+    let mut command = Command::new(bin);
+    crate::cloud_agents::apply(&mut command);
+    command
 }
 
 /// What an npm `.cmd` or `.bat` shim at `shim` launches: the program, and the

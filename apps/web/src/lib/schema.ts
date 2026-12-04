@@ -206,6 +206,32 @@ export const wainTables = {
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
     },
+    // An API key a user brings to Wain Cloud for one model provider (#257),
+    // sealed by `lib/cloud/vault.ts`; written and read by `lib/cloud/accounts.ts`
+    // alone. The user's, never an org's. A subscription sign-in is never
+    // kept here or anywhere else on the site: it lives on the machine.
+    agentKey: {
+      modelName: "agent_key",
+      fields: {
+        // No index of its own: the unique pair below leads with it.
+        userId: {
+          type: "string",
+          required: true,
+          references: { model: "user", field: "id", onDelete: "cascade" },
+        },
+        // `anthropic` or `openai`.
+        provider: { type: "string", required: true },
+        sealed: { type: "string", required: true },
+        // The key's last four characters, the only part ever shown again.
+        last4: { type: "string", required: true },
+        // Whether Cloud tasks sign in with it, or the agent signs in on each machine.
+        useOnCloud: { type: "boolean", required: true, defaultValue: true },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        // When the key was last set.
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+      indexes: [{ fields: ["userId", "provider"], unique: true }],
+    },
     // One Cloud machine's awake period, start to end: the one record usage
     // and billing read. An open run counts to `lastSeenAt` plus a grace, never
     // to now, so a machine that went quiet stops costing. `perHourCents` is
