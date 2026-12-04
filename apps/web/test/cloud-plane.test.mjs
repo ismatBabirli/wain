@@ -355,6 +355,36 @@ describe("cloud plane", { skip }, () => {
     await assert.rejects(plane.resumeMachine(cloud, USER, b.id, SITE), { code: "not_found" });
   });
 
+  test("a beat with no idle report keeps the plane's own idle clock", async () => {
+    const { id, p } = await running();
+    await beat(p, id, { busy: false });
+    const first = (await row(id)).idleSince;
+    assert.ok(first);
+    await db.query(`update cloud_machine set "idleSince" = now() - interval '11 minutes' where id = $1`, [id]);
+    await beat(p, id, { busy: false });
+    assert.deepEqual([(await row(id)).state, (await row(id)).pausedFor], ["paused", "idle"]);
+  });
+
+  test("a pause the provider fails ends the run anyway, and the sweep goes on to the next machine", async () => {
+    const a = await running();
+    const b = await running();
+    await db.query(`update machine_run set "lastSeenAt" = now() - interval '20 minutes' where "machineId" in ($1, $2)`, [a.id, b.id]);
+    const pause = fake.provider.pause;
+    fake.provider.pause = async (m) => {
+      if (m.id === a.p) throw new ProviderError(502, "down", "down");
+      return pause(m);
+    };
+    try {
+      await cloudMod.sweep(cloud);
+    } finally {
+      fake.provider.pause = pause;
+    }
+    for (const { id } of [a, b]) {
+      assert.equal((await row(id)).state, "paused");
+      assert.ok((await runs(id))[0].endedAt, "its run ended");
+    }
+  });
+
   test("a machine paused while last seen busy is still saved a day later", async () => {
     const { id, p } = await running();
     await beat(p, id, { busy: true });
