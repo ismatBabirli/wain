@@ -2084,40 +2084,24 @@ async fn set_model(set: wain_proto::SetModel, app: &Sink) -> Result<Response> {
     let item = store::get_session_index_item(&set.session_id)
         .await?
         .with_context(|| format!("no session {}", set.session_id))?;
-    let mut harness = item.harness;
-    if !harness.names_a_cli() {
-        bail!("this build cannot run that session's agent, {}", harness.label());
+    if !item.harness.names_a_cli() {
+        bail!("this build cannot run that session's agent, {}", item.harness.label());
     }
-    let model = match set.model.as_deref() {
+    let named = set.harness.as_deref().map(|h| resolve_harness(Some(h), None)).transpose()?;
+    let (harness, model, spec) = match set.model.as_deref() {
         Some(alias) => {
-            let here = resolve_model(Some(alias), None, harness).await;
-            let listed = match &here {
-                Ok(model) => matches!(crate::session::model_spec(harness, model).await, Ok(Some(_))),
-                Err(_) => false,
-            };
-            // Another agent's model moves the task there (#1414). pi, grok and
-            // fx take any name, so one only another agent lists is that agent's
-            // — once this agent has said what it lists: a probe not answered
-            // yet lists nothing, and a move would kill the task's dev server
-            // over a name it does serve.
-            match listed || !lists_models(harness).await {
-                true => here?,
-                false => match other_agent_model(alias, harness).await {
-                    Some((other, model)) => {
-                        harness = other;
-                        model
-                    }
-                    None => here?,
-                },
-            }
+            let (harness, spec) = model_home(alias, item.harness, named, app).await?;
+            (harness, spec.id.clone(), Some(spec))
         }
-        None => item.model.clone(),
+        None => match named.filter(|h| *h != item.harness) {
+            Some(other) => bail!("name the model to run on {}", other.label()),
+            None => {
+                let spec = crate::session::model_spec(item.harness, &item.model).await?;
+                (item.harness, item.model.clone(), spec)
+            }
+        },
     };
     let switching = harness != item.harness;
-    let spec = crate::session::model_spec(harness, &model).await?;
-    if set.model.is_some() && harness == Harness::Codex && spec.is_none() {
-        bail!("{model} is not a Codex model");
-    }
     let label = spec.as_ref().map_or_else(|| model.to_string(), |m| m.label.clone());
     // A bare read writes nothing, even where the recorded level is one the
     // model has since dropped: `send_msg` repairs that on its own.
@@ -2184,30 +2168,174 @@ fn stance_on(harness: Harness, mode: ApprovalPolicy) -> ApprovalPolicy {
     }
 }
 
-/// Whether `harness` has said which models it serves: Claude Code's are a
-/// table, the rest a probe that lists nothing until it answers.
-async fn lists_models(harness: Harness) -> bool {
-    use crate::harness::{codex, fx, grok, opencode, pi};
-    match harness {
-        Harness::Pi => !pi::models::list().await.is_empty(),
-        Harness::Fx => !fx::models::list().await.is_empty(),
-        Harness::Grok => !grok::models::list().await.is_empty(),
-        Harness::OpenCode => !opencode::models::list().await.is_empty(),
-        Harness::Codex => !codex::models::list().await.is_empty(),
-        _ => true,
+/// The agent and model `wain session model` puts a session on (#222), judged
+/// by each agent's own list: [`route_model`] decides, this gathers the lists.
+/// Other agents are asked only where the session's own does not list `alias`,
+/// since its own always wins and each ask can spawn a probe.
+async fn model_home(
+    alias: &str,
+    current: Harness,
+    named: Option<Harness>,
+    app: &Sink,
+) -> Result<(Harness, crate::models::Model)> {
+    let asked = named.unwrap_or(current);
+    let mut agents = Vec::new();
+    if asked == current || crate::binpath::agent_available(asked).await {
+        agents.push((asked, offered_models(asked, alias, app).await));
+    }
+    if named.is_none() && agents.first().is_some_and(|(_, models)| matches!(listing(alias, models), Listing::None)) {
+        let others = Harness::ALL.into_iter().filter(|h| *h != current).map(|harness| async move {
+            match crate::binpath::agent_available(harness).await {
+                true => Some((harness, offered_models(harness, alias, app).await)),
+                false => None,
+            }
+        });
+        agents.extend(futures_util::future::join_all(others).await.into_iter().flatten());
+    }
+    route_model(alias, current, named, &agents)
+}
+
+/// What `harness`'s model picker offers, the one list a move is judged by.
+/// Never [`crate::session::model_spec`]: grok, Codex and OpenCode answer that
+/// with a stand-in row for any name they do not know, so asking it whether an
+/// agent serves a model is asking one that says yes to everything — and grok,
+/// asked before OpenCode, took every OpenCode model (#222).
+async fn offered_models(harness: Harness, alias: &str, app: &Sink) -> Vec<crate::models::Model> {
+    let mut models = crate::list_models(app.clone(), Some(harness)).await;
+    // A pinned `claude-*` id runs on Claude Code whether or not it lists it:
+    // that stand-in is scoped to Claude's own names, so it claims no one else's.
+    if harness == Harness::ClaudeCode {
+        let pinned = crate::harness::claude_code::models::find(&ModelId::new(alias));
+        models.extend(pinned.filter(|p| !models.iter().any(|m| m.id == p.id)));
+    }
+    models
+}
+
+/// What one agent's list says to a model name.
+#[derive(Debug)]
+enum Listing {
+    None,
+    One(crate::models::Model),
+    /// Served by more than one of the agent's providers, so the bare name
+    /// picks none of them.
+    Several(Vec<ModelId>),
+}
+
+/// `alias` against `models`: an id outright, else a row's own alias or the
+/// name after its provider, which is how `qwen4-max` finds OpenCode's
+/// `opencode-go/qwen4-max` — the bare name alone is one OpenCode cannot start.
+fn listing(alias: &str, models: &[crate::models::Model]) -> Listing {
+    if let Some(model) = models.iter().find(|m| m.id.as_str() == alias) {
+        return Listing::One(model.clone());
+    }
+    let bare = |name: &str| name.rsplit('/').next() == Some(alias);
+    let mut hits: Vec<&crate::models::Model> = Vec::new();
+    for model in models.iter().filter(|m| m.arg == alias || bare(&m.arg) || bare(m.id.as_str())) {
+        if !hits.iter().any(|hit| hit.id == model.id) {
+            hits.push(model);
+        }
+    }
+    match hits.as_slice() {
+        [] => Listing::None,
+        [model] => Listing::One((*model).clone()),
+        many => Listing::Several(many.iter().map(|m| m.id.clone()).collect()),
     }
 }
 
-/// The first other installed agent whose list holds `alias`, with its model.
-async fn other_agent_model(alias: &str, current: Harness) -> Option<(Harness, ModelId)> {
-    for harness in Harness::ALL.into_iter().filter(|h| *h != current) {
-        let Ok(model) = resolve_model(Some(alias), None, harness).await else { continue };
-        let listed = matches!(crate::session::model_spec(harness, &model).await, Ok(Some(_)));
-        if listed && crate::binpath::agent_available(harness).await {
-            return Some((harness, model));
+/// Where `alias` takes a session on `current`, given each installed agent's
+/// list (`agents`, the session's own included): the agent `named` by
+/// `--harness`, else the session's own, else the one other agent listing it.
+/// Two or more is the caller's choice and none is a refusal, so a session is
+/// never put on a model its agent cannot start, nor on a guess at the agent.
+fn route_model(
+    alias: &str,
+    current: Harness,
+    named: Option<Harness>,
+    agents: &[(Harness, Vec<crate::models::Model>)],
+) -> Result<(Harness, crate::models::Model)> {
+    let asked = named.unwrap_or(current);
+    let Some((_, own)) = agents.iter().find(|(h, _)| *h == asked) else {
+        bail!("{} is not installed on this machine. Nothing changed.", asked.label());
+    };
+    match listing(alias, own) {
+        Listing::One(model) => return Ok((asked, model)),
+        Listing::Several(ids) => bail!(several_providers(asked, alias, &ids)),
+        // Not judged by anyone else's list: a probe that has not answered may
+        // well serve the name, and a move would stop the task's dev server.
+        Listing::None if own.is_empty() => bail!(
+            "{} has not said which models it serves, so Wain cannot tell whether it runs {alias}. \
+             Check it is logged in{}. Nothing changed.",
+            asked.label(),
+            if named.is_some() { "" } else { ", or name the agent with --harness" },
+        ),
+        Listing::None if named.is_some() => {
+            bail!("{} does not list {alias}{}. Nothing changed.", asked.label(), some_of(own))
+        }
+        Listing::None => {}
+    }
+    let others = agents.iter().filter(|(h, _)| *h != current);
+    let serving: Vec<_> = others
+        .clone()
+        .filter_map(|(h, models)| match listing(alias, models) {
+            Listing::None => None,
+            found => Some((*h, found)),
+        })
+        .collect();
+    match serving.as_slice() {
+        [] => {
+            let silent: Vec<_> = others.filter(|(_, m)| m.is_empty()).map(|(h, _)| h.label()).collect();
+            let note = match silent.as_slice() {
+                [] => String::new(),
+                [one] => format!(" {one} has not said which models it serves."),
+                many => format!(" {} have not said which models they serve.", spoken(many, "and")),
+            };
+            bail!("no agent installed here lists {alias}.{note} Nothing changed.")
+        }
+        [(harness, Listing::One(model))] => Ok((*harness, model.clone())),
+        [(harness, Listing::Several(ids))] => bail!(several_providers(*harness, alias, ids)),
+        many => {
+            let labels: Vec<_> = many.iter().map(|(h, _)| h.label()).collect();
+            let flags: Vec<_> = many.iter().map(|(h, _)| format!("--harness {}", h.wire_name())).collect();
+            let both = if many.len() == 2 { "both" } else { "all" };
+            bail!(
+                "{} {both} list {alias}: pick one with {}. Nothing changed.",
+                spoken(&labels, "and"),
+                spoken(&flags, "or"),
+            )
         }
     }
-    None
+}
+
+fn several_providers(harness: Harness, alias: &str, ids: &[ModelId]) -> String {
+    let ids: Vec<_> = ids.iter().map(ModelId::as_str).collect();
+    format!(
+        "{} serves {alias} from more than one provider: name one in full, {}. Nothing changed.",
+        harness.label(),
+        spoken(&ids, "or"),
+    )
+}
+
+/// A short taste of what an agent does list, for a name it does not.
+fn some_of(models: &[crate::models::Model]) -> String {
+    const SHOWN: usize = 8;
+    let names: Vec<_> = models.iter().take(SHOWN).map(|m| m.arg.as_str()).collect();
+    match models.len().saturating_sub(SHOWN) {
+        _ if names.is_empty() => String::new(),
+        0 => format!(": it lists {}", names.join(", ")),
+        more => format!(": it lists {} and {more} more", names.join(", ")),
+    }
+}
+
+/// `a, b and c`.
+fn spoken<S: AsRef<str>>(items: &[S], last: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.as_ref().to_string(),
+        [rest @ .., end] => {
+            let rest: Vec<_> = rest.iter().map(AsRef::as_ref).collect();
+            format!("{} {last} {}", rest.join(", "), end.as_ref())
+        }
+    }
 }
 
 /// The level a session runs at once `spec` replaces its model. A level the
@@ -4094,6 +4222,129 @@ mod tests {
             "{note}"
         );
         assert!(!note.contains("a-name"), "{note}");
+    }
+
+    /// One row of a fake agent's model list, shaped as that agent's probe
+    /// builds it: OpenCode's `arg` is the whole `provider/model`, pi's the
+    /// bare model, Codex's its own alias beside a different id.
+    fn row(id: &str, arg: &str, provider: &str) -> crate::models::Model {
+        crate::models::Model {
+            id: ModelId::new(id),
+            label: arg.to_string(),
+            efforts: Vec::new(),
+            default_effort: None,
+            arg: arg.to_string(),
+            provider: provider.to_string(),
+            accepts_images: true,
+            secondary: false,
+            supports_fast: false,
+        }
+    }
+
+    fn codex() -> (Harness, Vec<crate::models::Model>) {
+        (Harness::Codex, vec![row("gpt6_luna", "gpt-6-luna", ""), row("gpt6_sol", "gpt-6-sol", "")])
+    }
+    fn grok() -> (Harness, Vec<crate::models::Model>) {
+        (Harness::Grok, vec![row("grok-4.7", "grok-4.7", ""), row("grok-4.6", "grok-4.6", "")])
+    }
+    fn pi() -> (Harness, Vec<crate::models::Model>) {
+        (Harness::Pi, vec![row("anthropic/claude-opus-5-5", "claude-opus-5-5", "anthropic")])
+    }
+    fn fx() -> (Harness, Vec<crate::models::Model>) {
+        (Harness::Fx, vec![row("gpt-6-astra", "gpt-6-astra", "codex")])
+    }
+    fn opencode() -> (Harness, Vec<crate::models::Model>) {
+        let rows = ["opencode-go/qwen4-max", "opencode-go/grok-4.7", "opencode/big-pickle"];
+        (Harness::OpenCode, rows.iter().map(|id| row(id, id, id.split('/').next().unwrap())).collect())
+    }
+
+    fn landed(answer: Result<(Harness, crate::models::Model)>) -> (Harness, String) {
+        let (harness, model) = answer.expect("refused");
+        (harness, model.id.to_string())
+    }
+
+    fn refused(answer: Result<(Harness, crate::models::Model)>) -> String {
+        format!("{:#}", answer.expect_err("routed"))
+    }
+
+    /// #222: grok, pi and fx each answered for models they never listed, and
+    /// were asked before OpenCode, so an OpenCode model went to whichever was
+    /// installed. Bare or in full, it lands on OpenCode as OpenCode names it.
+    #[test]
+    fn a_model_only_opencode_lists_lands_there_whatever_else_is_installed() {
+        for others in [vec![grok()], vec![pi()], vec![fx()], vec![pi(), fx(), grok()]] {
+            let mut agents = vec![codex()];
+            agents.extend(others);
+            agents.push(opencode());
+            for alias in ["qwen4-max", "opencode-go/qwen4-max"] {
+                let to = landed(route_model(alias, Harness::Codex, None, &agents));
+                assert_eq!(to, (Harness::OpenCode, "opencode-go/qwen4-max".into()), "{alias} with {agents:?}");
+            }
+        }
+    }
+
+    /// Two agents listing it is the caller's choice, named in the refusal.
+    #[test]
+    fn a_model_two_agents_list_asks_for_harness() {
+        let note = refused(route_model("grok-4.7", Harness::Codex, None, &[codex(), grok(), opencode()]));
+        assert!(note.contains("Grok Build and OpenCode both list grok-4.7"), "{note}");
+        assert!(note.contains("--harness grok or --harness opencode"), "{note}");
+        assert!(note.contains("Nothing changed"), "{note}");
+    }
+
+    #[test]
+    fn a_model_no_agent_lists_is_refused() {
+        let note = refused(route_model("qwen9", Harness::Codex, None, &[codex(), grok(), opencode()]));
+        assert!(note.starts_with("no agent installed here lists qwen9."), "{note}");
+        // An agent whose list never came is named, since it may serve it.
+        let silent = refused(route_model("qwen9", Harness::Codex, None, &[codex(), (Harness::Pi, Vec::new())]));
+        assert!(silent.contains("pi has not said which models it serves."), "{silent}");
+    }
+
+    #[test]
+    fn a_named_agent_takes_the_model_or_refuses_it() {
+        let agents = [codex(), grok(), opencode()];
+        let to = landed(route_model("grok-4.7", Harness::Codex, Some(Harness::OpenCode), &agents));
+        assert_eq!(to, (Harness::OpenCode, "opencode-go/grok-4.7".into()));
+        let to = landed(route_model("grok-4.7", Harness::Codex, Some(Harness::Grok), &agents));
+        assert_eq!(to, (Harness::Grok, "grok-4.7".into()));
+
+        let note = refused(route_model("qwen4-max", Harness::Codex, Some(Harness::Grok), &agents));
+        assert_eq!(note, "Grok Build does not list qwen4-max: it lists grok-4.7, grok-4.6. Nothing changed.");
+        let note = refused(route_model("qwen4-max", Harness::Codex, Some(Harness::Fx), &agents));
+        assert_eq!(note, "fx is not installed on this machine. Nothing changed.");
+    }
+
+    /// The session's own agent wins over another listing the same name, and
+    /// never records a bare name its agent would refuse.
+    #[test]
+    fn the_sessions_own_agent_keeps_a_model_it_lists() {
+        let to = landed(route_model("grok-4.7", Harness::Grok, None, &[grok(), opencode()]));
+        assert_eq!(to, (Harness::Grok, "grok-4.7".into()));
+        let to = landed(route_model("qwen4-max", Harness::OpenCode, None, &[opencode(), grok()]));
+        assert_eq!(to, (Harness::OpenCode, "opencode-go/qwen4-max".into()));
+        let claude = (Harness::ClaudeCode, vec![row("opus", "opus", "")]);
+        let to = landed(route_model("gpt-6-luna", Harness::ClaudeCode, None, &[claude, codex()]));
+        assert_eq!(to.1, "gpt6_luna");
+    }
+
+    /// An agent yet to list anything may serve the name, so its session is
+    /// neither moved off it nor recorded on a guess.
+    #[test]
+    fn an_agent_that_listed_nothing_keeps_its_session_where_it_is() {
+        let note = refused(route_model("qwen4-max", Harness::Pi, None, &[(Harness::Pi, Vec::new()), opencode()]));
+        assert!(note.starts_with("pi has not said which models it serves"), "{note}");
+        assert!(note.contains("--harness"), "{note}");
+    }
+
+    #[test]
+    fn a_bare_name_two_providers_serve_asks_for_the_full_one() {
+        let (_, mut rows) = opencode();
+        rows.push(row("openrouter/qwen/qwen4-max", "openrouter/qwen/qwen4-max", "openrouter"));
+        let note = refused(route_model("qwen4-max", Harness::Codex, None, &[codex(), (Harness::OpenCode, rows.clone())]));
+        assert!(note.contains("name one in full, opencode-go/qwen4-max or openrouter/qwen/qwen4-max"), "{note}");
+        let to = landed(route_model("openrouter/qwen/qwen4-max", Harness::Codex, None, &[codex(), (Harness::OpenCode, rows)]));
+        assert_eq!(to.1, "openrouter/qwen/qwen4-max");
     }
 
     /// A forwarded `'~'` is the home of the machine that runs the task.

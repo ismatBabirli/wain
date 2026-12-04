@@ -240,15 +240,21 @@ struct Need {
 struct ModelArgs {
     /// The session, as printed by `wain session ls`.
     session_id: String,
-    /// A model alias, like fable, opus or sonnet on claude_code. Another
-    /// agent's model moves the session to that agent. Without it the model
-    /// stays and only --effort moves.
+    /// A model alias, like fable, opus or sonnet on claude_code, or a
+    /// provider's model like opencode-go/qwen4-max. A model only another
+    /// installed agent lists moves the session to that agent; one several
+    /// agents list asks for --harness. Without it the model stays and only
+    /// --effort moves.
     model: Option<String>,
     /// low, medium, high, xhigh, max or ultra, where the model has it. Without
     /// it the session keeps its level if the new model has it, else takes the
     /// model's own.
     #[arg(long)]
     effort: Option<String>,
+    /// The agent to run the model on: claude_code, codex, pi, fx, grok or
+    /// opencode. Refused where that agent does not list the model.
+    #[arg(long, requires = "model")]
+    harness: Option<String>,
 }
 
 #[derive(Args)]
@@ -892,7 +898,7 @@ fn issue_card(args: IssueCardArgs) -> Result<(), String> {
 
 fn set_model(args: ModelArgs) -> Result<(), String> {
     let asked = args.model.is_some() || args.effort.is_some();
-    let request = SetModel { session_id: args.session_id, model: args.model, effort: args.effort };
+    let request = SetModel { session_id: args.session_id, model: args.model, effort: args.effort, harness: args.harness };
     match send(Request::SetModel(request))? {
         Response::Model { session, model, effort, changed } => {
             let at = effort.map(|e| format!(" at {e} effort")).unwrap_or_default();
