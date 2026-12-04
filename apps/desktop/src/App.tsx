@@ -1242,7 +1242,7 @@ function App() {
   // not filled yet, or a session reads shut for the commit before it lands.
   const panelOpen = !!panelKey && !panelHidForView.has(panelKey) && openIn(panelOpens, panelKey, selectedSessionId);
   const setPanelOpen = useCallback(
-    (open: boolean | ((prev: boolean) => boolean), id?: string | null) => {
+    (open: boolean, id?: string | null) => {
       // A caller naming a session means that one — it is opening a session and
       // its pane in the same breath, before the selection has moved — where the
       // default is the arrangement already on screen.
@@ -1250,17 +1250,15 @@ function App() {
       if (!key) return;
       const session = id ?? selectedSessionId;
       // A hand on the pane is the reader's, and ends a view's claim on it.
-      const claimed = panelHidForView.has(key);
       claimPanel(key, false);
       setPanelOpens((prev) => {
-        const next = typeof open === "function" ? open(!claimed && openIn(prev, key, session)) : open;
         // Both keys, as the note above promises: written to the group's alone,
         // the pane snapped back to its pre-group state when the group dissolved.
-        const kept = rememberOpen(prev, key, next);
-        return session && session !== key ? rememberOpen(kept, session, next) : kept;
+        const kept = rememberOpen(prev, key, open);
+        return session && session !== key ? rememberOpen(kept, session, open) : kept;
       });
     },
-    [panelKey, openKey, selectedSessionId, panelHidForView, claimPanel, openIn, setPanelOpens],
+    [panelKey, openKey, selectedSessionId, claimPanel, setPanelOpens],
   );
 
   /// Opens the pane onto one tab. The pick moves as well as the pane opening:
@@ -2405,8 +2403,10 @@ function App() {
 
 
   // Drops a view's claim too, as every `setPanelOpen` does, for
-  // `toggleSidebar`'s reason: a pane moved by hand is the reader's.
-  const togglePanel = () => setPanelOpen((prev) => !prev);
+  // `toggleSidebar`'s reason: a pane moved by hand is the reader's. Flips what
+  // is on screen, not what is stored: a pane a narrow window moved aside is
+  // still Shown, and flipping that would save it Hidden with nothing changing.
+  const togglePanel = () => setPanelOpen(!panelShown);
 
   // Moves along the visible row, wrapping. Off `tabs` rather than `PANEL_TABS`,
   // so a session with no PR tab cycles through two and never lands on one that
