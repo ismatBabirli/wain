@@ -184,8 +184,13 @@ async fn recheck(sink: &Sink) -> Option<Held> {
         .await;
     let Ok(answer) = answer else { return Some(held) };
     if answer.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let lapsed = answer.json::<Value>().await.ok().and_then(|body| lapsed_message(&body, &held.org.name));
         // Unlinked on the site. Kept if a write fails, and checked again.
         if write(None).await.is_ok() {
+            if let Some(why) = lapsed {
+                eprintln!("[org link] {why}");
+                memory().error = Some(why);
+            }
             let _ = sink.emit(CHANGED, ());
             return None;
         }
@@ -206,6 +211,28 @@ async fn recheck(sink: &Sink) -> Option<Held> {
         }
     }
     Some(held)
+}
+
+/// What a server says once the site refuses its link for going 90 days
+/// unused, or `None` for any other refusal, which is a plain unlink.
+fn lapsed_message(refusal: &Value, org: &str) -> Option<String> {
+    (refusal["error"] == "link_expired")
+        .then(|| format!("This server's link to {org} expired after 90 days unused. Run `wain login` to link it again."))
+}
+
+/// Checks the link with the site every few hours for as long as the server
+/// runs. The site lapses a link unused for 90 days, and a server driven only
+/// from a phone never asks for its link state, so without this one in use
+/// would lapse. Costs nothing once no link is held.
+pub fn keep_alive(sink: Sink) {
+    const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+    tokio::spawn(async move {
+        loop {
+            memory().checked = None;
+            recheck(&sink).await;
+            tokio::time::sleep(EVERY).await;
+        }
+    });
 }
 
 /// Asks the site for a code and polls it until someone approves, cancels or
@@ -451,4 +478,17 @@ pub async fn unlink(sink: Sink) -> Result<Unlinked, String> {
             format!("Couldn't reach {}, so its Servers page still lists this server. Unlink it there too.", held.site)
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lapsed_link_says_to_log_in_again() {
+        let said = lapsed_message(&json!({ "error": "link_expired" }), "Acme").unwrap();
+        assert!(said.contains("Acme") && said.contains("`wain login`"), "{said}");
+        assert_eq!(lapsed_message(&json!({ "error": "invalid_token" }), "Acme"), None);
+        assert_eq!(lapsed_message(&json!(null), "Acme"), None);
+    }
 }
