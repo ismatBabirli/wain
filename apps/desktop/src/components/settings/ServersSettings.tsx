@@ -539,6 +539,7 @@ function ThisMacRow() {
   const [remote, setRemote] = useState<RemoteAccess>({ on: false, address: null, error: null });
   const [copied, copy] = useCopied<"address" | "token">();
   const [pairing, setPairing] = useState(false);
+  const [pairingPhone, setPairingPhone] = useState(false);
   const connected = server?.status === "connected";
   const link = useOrgLink(LOCAL, connected);
   const [unlinking, setUnlinking] = useState(false);
@@ -559,7 +560,13 @@ function ThisMacRow() {
     };
   }, []);
 
-  const setOn = (on: boolean) => void invoke("set_remote_access", { on }, LOCAL).catch(console.error);
+  // Pairing a phone is what Remote access is mostly turned on for, so the
+  // reader's own turn-on opens the code. Opened on the reply, once the server
+  // reads on, so the dialog never draws its own Turn on for a moment first.
+  const setOn = (on: boolean) =>
+    void invoke("set_remote_access", { on }, LOCAL)
+      .then(() => on && setPairingPhone(true))
+      .catch(console.error);
   const starting = remote.on && !remote.address && !remote.error;
   const down = server?.status === "disconnected";
   const detail = down ? (
@@ -626,8 +633,13 @@ function ThisMacRow() {
             }
           />
           <span aria-hidden className="h-full w-px bg-border dark:bg-input" />
-          <PairButton />
+          <button type="button" aria-label="Pair a phone" onClick={() => setPairingPhone(true)} className={STRIP_ICON}>
+            <QrCode className="size-3.5" />
+          </button>
         </div>
+      )}
+      {pairingPhone && (
+        <PairPhoneDialog server={LOCAL} label={`this ${MACHINE}`} onClose={() => setPairingPhone(false)} />
       )}
       {REMOTE_MCP && !down && <Assistants server={LOCAL} />}
     </Row>
@@ -642,19 +654,6 @@ function CopyIcon({ label, done, onClick }: { label: string; done: boolean; onCl
     <button type="button" aria-label={label} onClick={onClick} className={STRIP_ICON}>
       {done ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
     </button>
-  );
-}
-
-/// This Mac's QR button, at the end of its address strip.
-function PairButton() {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button type="button" aria-label="Pair a phone" onClick={() => setOpen(true)} className={STRIP_ICON}>
-        <QrCode className="size-3.5" />
-      </button>
-      {open && <PairPhoneDialog server={LOCAL} label={`this ${MACHINE}`} onClose={() => setOpen(false)} />}
-    </>
   );
 }
 

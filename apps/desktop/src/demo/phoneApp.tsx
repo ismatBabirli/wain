@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import React, { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
@@ -13,11 +14,26 @@ import "../App.css";
 /// Every place the iPhone app's App Store link shows (#157), the real
 /// components with Rust stubbed: Settings → Servers with its iPhone app row,
 /// the one-time card in the corner, and Pair a phone opened from either.
-/// `?remote=off` opens Pair a phone on a Mac with no public address yet. The
-/// log under the page is every link the page asked to open.
+/// `?remote=off` is a Mac with no public address yet, whose Turn on remote
+/// access starts one the way a first start does and opens Pair a phone over
+/// it. The log under the page is every link the page asked to open.
 
-let remoteOn = new URLSearchParams(location.search).get("remote") !== "off";
-const remote = () => ({ on: remoteOn, address: remoteOn ? "wss://demo-mac.relay.wainhq.com" : null, error: null });
+const ADDRESS = "wss://demo-mac.relay.wainhq.com";
+const startsOn = new URLSearchParams(location.search).get("remote") !== "off";
+let remote = { on: startsOn, address: startsOn ? ADDRESS : null, error: null };
+let switches = 0;
+
+/// The server's side of a switch: on at once, the address a moment later.
+function setRemote(on: boolean) {
+  const at = ++switches;
+  const announce = (next: typeof remote) => {
+    remote = next;
+    void emit("remote_access_changed", remote);
+  };
+  announce({ on, address: null, error: null });
+  if (on) setTimeout(() => at === switches && announce({ ...remote, address: ADDRESS }), 3000);
+  return remote;
+}
 const listeners = new Set<(line: string) => void>();
 const log = (line: string) => listeners.forEach((l) => l(line));
 
@@ -52,10 +68,9 @@ mockIPC(async (cmd, args) => {
     case "mcp_assistants":
       return [];
     case "get_remote_access":
-      return remote();
+      return remote;
     case "set_remote_access":
-      remoteOn = Boolean(call.args.on);
-      return remote();
+      return setRemote(Boolean(call.args.on));
     case "remote_access_qr":
       return fakePairingQr();
     case "plugin:opener|open_url":
@@ -64,7 +79,7 @@ mockIPC(async (cmd, args) => {
     default:
       return null;
   }
-});
+}, { shouldMockEvents: true });
 
 function Demo() {
   const [lines, setLines] = useState<string[]>([]);
