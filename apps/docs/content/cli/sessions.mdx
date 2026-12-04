@@ -141,6 +141,7 @@ wain session model <id> fable
 wain session model <id> opus --effort high
 wain session model <id> --effort low
 wain session model <id>
+wain session model <id> qwen4-max --harness opencode
 ```
 
 Does what the model picker in the session's composer does. The new model and effort apply from the session's next turn, including a message already waiting behind a running turn. The running turn is not stopped.
@@ -151,8 +152,17 @@ Does what the model picker in the session's composer does. The new model and eff
 | `model <id> <alias> --effort <level>` | Switches both. A level the model lacks is refused, and the error lists the ones it has. |
 | `model <id> --effort <level>` | Changes the effort alone. |
 | `model <id>` | Prints the model and effort the session runs on. |
+| `model <id> <alias> --harness <agent>` | Moves the session to that agent and model: `claude_code`, `codex`, `pi`, `fx`, `grok` or `opencode`. Refused if the agent does not list the model. |
 
-An alias the session's own agent does not know, but another installed agent does, moves the session to that agent, like `gpt-6-luna` on a Claude Code session. It keeps its worktree, branch and transcript, and the new agent is handed the conversation so far. A move is refused while a turn runs. See [Switch to another agent](/using-wain/composer#switch-to-another-agent).
+A model the session's own agent does not list, but exactly one other installed agent does, moves the session to that agent, like `gpt-6-luna` on a Claude Code session. It keeps its worktree, branch and transcript, and the new agent is handed the conversation so far. A move is refused while a turn runs. See [Switch to another agent](/using-wain/composer#switch-to-another-agent).
+
+Each agent is judged by the models it lists in its model picker:
+
+- If several installed agents list the model, nothing changes and `wain` names them. Run it again with `--harness`.
+- If no installed agent lists it, nothing changes.
+- A bare name finds a provider's model: `qwen4-max` is OpenCode's `opencode-go/qwen4-max`. If two providers serve the same name, `wain` asks for the full one.
+
+`--harness` needs a Wain from this release on, on the machine that holds the session. An older one refuses it and says to update the app.
 
 ## Rename, stop, settle
 

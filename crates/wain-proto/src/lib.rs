@@ -62,8 +62,10 @@ pub mod login;
 /// `wain bot group`, and `group` on a bot made: an older app ignores that
 /// field and makes the bot ungrouped, which answers like success. v35 added
 /// `template` on a bot made: an older app ignores it and makes a blank bot,
-/// which answers like success.
-pub const PROTOCOL_VERSION: u32 = 35;
+/// which answers like success. v36 added `harness` on `set_model`: an older
+/// app ignores it and moves the session to whichever agent it guesses, which
+/// answers like success.
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -116,6 +118,7 @@ impl Request {
             Request::CreateBot(create) if create.template.is_some() => 35,
             Request::CreateBot(create) if create.group.is_some() => 34,
             Request::SendToBot(send) if send.ask => 24,
+            Request::SetModel(set) if set.harness.is_some() => 36,
             Request::CreateSession(create) if create.permission_mode.is_some() => 32,
             Request::CreateDraft(draft) if draft.permission_mode.is_some() => 32,
             Request::CreateSession(create) if create.base.is_some() => 10,
@@ -307,6 +310,10 @@ pub struct SetModel {
     /// it, else takes the model's own default.
     #[serde(default)]
     pub effort: Option<String>,
+    /// The agent to run `model` on, by wire name. Absent, the server finds the
+    /// one whose own list holds `model`, the session's agent first.
+    #[serde(default)]
+    pub harness: Option<String>,
 }
 
 /// A bot's routine (#972): `prompt` sent into its chat on a schedule. `every`,
@@ -1893,6 +1900,9 @@ mod tests {
         // A bot made from scratch still reaches an app from before templates.
         let templated = Request::CreateBot(CreateBot { template: Some("designer".into()), ..Default::default() });
         assert_eq!(Envelope::new(templated.clone()).v, 35);
+        // A model named with no agent still reaches an app from before `--harness`.
+        let routed = Request::SetModel(SetModel { harness: Some("opencode".into()), ..Default::default() });
+        assert_eq!(Envelope::new(routed.clone()).v, 36);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1913,7 +1923,7 @@ mod tests {
             .chain(&stanced)
             .chain(&logins)
             .chain(&grouped)
-            .chain([&templated])
+            .chain([&templated, &routed])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

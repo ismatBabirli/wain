@@ -107,15 +107,21 @@ wain session model <id> fable                 # switch model; keeps its effort w
 wain session model <id> opus --effort high    # model and effort
 wain session model <id> --effort low          # effort alone
 wain session model <id>                       # print what it runs on
+wain session model <id> qwen4-max --harness opencode   # name the agent too
 ```
 
 The composer's model picker, from here. The pick lands from the session's next
 turn — the next message it gets, from you or the user, one already waiting
 included — and a running turn is not stopped. An effort the model lacks is
-refused with the levels it has. An alias of another installed agent's model,
-like `gpt-6-luna` on a Claude Code session, moves the task to that agent: it
-keeps its worktree, branch and transcript, the new agent is handed the
-conversation so far, and it is refused while a turn runs. A session on another machine is found by its id. Switch a session only
+refused with the levels it has. A model the session's own agent does not list,
+but exactly one other installed agent does, moves the task to that agent, like
+`gpt-6-luna` on a Claude Code session: it keeps its worktree, branch and
+transcript, the new agent is handed the conversation so far, and it is refused
+while a turn runs. Where several agents list the model, nothing changes and the
+error names them: run it again with `--harness <agent>`. Where none does, or
+the agent you named does not, nothing changes either. A bare name finds a
+provider's model (`qwen4-max` is OpenCode's `opencode-go/qwen4-max`); where
+two providers serve it, name it in full. A session on another machine is found by its id. Switch a session only
 where the user asked, or one you started yourself, and ask before raising one
 to Fable or above its harness's default effort, for the reasons above.
 
