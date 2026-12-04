@@ -38,6 +38,8 @@ import { lockedMidTurn } from "@/lib/liveControls";
 import { AGENT_LABELS, DEFAULT_MODEL_FOR, fxListFor, isUnsetModel, landedFxModel, rememberedModel, seededFxModel, usableEffort, usableFxModel, usableModel } from "@/lib/model";
 import { islandOn } from "@/lib/island";
 import { notifyOS } from "@/lib/notify";
+import { machinesDue, type Lost } from "@/lib/machineAlerts";
+import { alertsServer, toggles } from "@/lib/notifySettings";
 import { DEVICE, localNow } from "@/lib/platform";
 import { setCallReader, setOlderDropper, setOlderLoader, toTurnStart } from "@/lib/olderPages";
 import { EMPTY_TASKS } from "@/lib/transcript";
@@ -51,7 +53,7 @@ import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KE
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
-import { AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent } from "../types/events";
+import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent } from "../types/events";
 
 const DEFAULT_EFFORT: Effort = "high";
 
@@ -286,6 +288,20 @@ function apiRetryOf(session: SessionSnapshot | null, busy: boolean): ApiRetrySta
 /// A `harness` differing from the session's own moves it at the next send.
 type UnsentPick = Partial<Pick<SessionIndexItem, "harness" | "model" | "effort" | "permissionMode" | "fast">> & {
   efforts?: EffortByModel;
+};
+
+/// The card each kind of server alert draws. A merge card is news in the chat
+/// it lands in, so it opens that chat like a finished turn does.
+const NOTICE_FOR: Record<AlertKind, NoticeKind> = {
+  asks: "asking",
+  messages: "completed",
+  ready: "completed",
+  failures: "failed",
+};
+
+/// Counts an alert the server raised by the surface it took here.
+const countAlert = (kind: AlertKind | undefined, surface: "banner" | "island" | "card") => {
+  if (kind) void invoke("track_alert", { kind, surface }).catch(() => {});
 };
 
 export function useSessions() {
@@ -2735,7 +2751,7 @@ useEffect(() => {
                 if (cur.includes(requestId)) return prev;
                 return { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
               });
-              announce(agentEvent.sessionId, "asking", asking);
+              announceAsk(agentEvent.sessionId, asking);
             }
 
             // A task's ask of its bot on another machine draws its card there.
@@ -2745,7 +2761,7 @@ useEffect(() => {
                 const cur = prev[agentEvent.sessionId] ?? [];
                 return cur.includes(requestId) ? prev : { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
               });
-              announce(agentEvent.sessionId, "asking", "Needs a secret");
+              announceAsk(agentEvent.sessionId, "Needs a secret");
             }
             if (agentEvent.payload.type === "browser_login_requested" && !agentEvent.payload.bot) {
               const { requestId } = agentEvent.payload;
@@ -2753,7 +2769,7 @@ useEffect(() => {
                 const cur = prev[agentEvent.sessionId] ?? [];
                 return cur.includes(requestId) ? prev : { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
               });
-              announce(agentEvent.sessionId, "asking", "Needs a login");
+              announceAsk(agentEvent.sessionId, "Needs a login");
               // Counted here because a Linux server sends no analytics of its own.
               void invoke("track_feature", { feature: "browser_login_asked" }).catch(() => {});
             }
@@ -3613,12 +3629,16 @@ const canAnnounce = (sessionId: string, kind?: NoticeKind): boolean => {
 
 /// The away half of `announce`: Wain Island where it takes this kind, the
 /// desktop banner otherwise.
-const raiseAway = (sessionId: string, kind: NoticeKind, label: string, title: string) => {
+const raiseAway = (sessionId: string, kind: NoticeKind, label: string, title: string, alert?: AlertKind) => {
+  const banner = () => {
+    notifyOS(sessionId, kind, label, title);
+    countAlert(alert, "banner");
+  };
   // A card is the island's to raise while it runs: its pill counts what waits
   // and answers it in place, so a banner beside it says the same thing twice.
   // Every machine: the island follows this app's connections.
   if (kind === "asking") {
-    void islandOn("asks", sessionId).then((on) => on || notifyOS(sessionId, kind, label, title));
+    void islandOn("asks", sessionId).then((on) => (on ? countAlert(alert, "island") : banner()));
     return;
   }
   // A finished turn is the island's done pill, which names the session and
@@ -3627,8 +3647,8 @@ const raiseAway = (sessionId: string, kind: NoticeKind, label: string, title: st
   if (kind === "completed") {
     void islandOn("done", sessionId).then((on) =>
       on
-        ? invoke("island_done", { sessionId }).catch(() => notifyOS(sessionId, kind, label, title))
-        : notifyOS(sessionId, kind, label, title),
+        ? invoke("island_done", { sessionId }).then(() => countAlert(alert, "island"), banner)
+        : banner(),
     );
     return;
   }
@@ -3636,7 +3656,7 @@ const raiseAway = (sessionId: string, kind: NoticeKind, label: string, title: st
   // one thing not on screen anywhere else. The session title follows as the
   // body — a banner lands in a stack beside every other app's, so it has to
   // say which session, where the card can lean on the sidebar rail for that.
-  notifyOS(sessionId, kind, label, title);
+  banner();
 };
 
 /// Tell the reader about something that happened in a session, on exactly one
@@ -3655,7 +3675,11 @@ const raiseAway = (sessionId: string, kind: NoticeKind, label: string, title: st
 /// stack beside every other app's, so it has to name the session or it says
 /// nothing; the in-app card is the only card on screen next to a sidebar
 /// already marking the row, so it needs the verb and nothing else.
-const announce = (sessionId: string, kind: NoticeKind, label: string): boolean => {
+///
+/// `alert` is set for an alert the server raised (#224): it already judged
+/// who the news is for, so a hidden task's news is not left to its parent
+/// here, and the surface it took is counted.
+const announce = (sessionId: string, kind: NoticeKind, label: string, alert?: AlertKind): boolean => {
   const item = announcedItem(sessionId);
 
   // A session in another space keeps running; it just has no channel here.
@@ -3664,12 +3688,12 @@ const announce = (sessionId: string, kind: NoticeKind, label: string): boolean =
   //
   // A hidden session's finish is read rather than withheld: left unread, it
   // would hold the dock badge up with no row of its own to clear it from.
-  if (!canAnnounce(sessionId, kind)) return leftToParent(item, kind);
+  if (!canAnnounce(sessionId, alert ? undefined : kind)) return !alert && leftToParent(item, kind);
 
   if (!isWindowFocused()) {
     // A chat another client shows, the reader's phone say, is read there: the
     // desk should not chime about it.
-    void viewedElsewhere(sessionId).then((held) => held || raiseAway(sessionId, kind, label, item?.title ?? ""));
+    void viewedElsewhere(sessionId).then((held) => held || raiseAway(sessionId, kind, label, item?.title ?? "", alert));
     return false;
   }
   if (onScreen(sessionId)) return true;
@@ -3699,6 +3723,7 @@ const announce = (sessionId: string, kind: NoticeKind, label: string): boolean =
   if (kind === "asking" && crewSeenRef.current.has(sessionId)) return true;
 
   pushNotice({ sessionId, kind, label });
+  countAlert(alert, "card");
   return false;
 };
 
@@ -3768,6 +3793,61 @@ useEffect(() => {
   };
 }, []);
 
+// A machine with sessions running gone five minutes is a failure no server
+// can report (#224, row 10), so the app does, one alert per machine. A
+// machine turned off, asleep or on Wain Cloud is not gone.
+useEffect(() => {
+  const lost = new Map<string, Lost>();
+  const check = () => {
+    const machines = remoteServers()
+      .filter((s) => s.on && !s.cloud && s.boat?.phase !== "stopped")
+      .map((s) => ({ id: s.id, connected: s.status === "connected" }));
+    const running = (machine: string) =>
+      Object.entries(statusBySessionRef.current)
+        .filter(([id, status]) => status === "in_progress" && serverOfSession(id) === machine)
+        .map(([id]) => id);
+    for (const { machine, running: ids } of machinesDue(lost, machines, running, Date.now())) {
+      if (!toggles().failures || !canAnnounce(ids[0])) continue;
+      const label = `${serverName(machine)} is offline`;
+      const body = `${ids.length} ${ids.length === 1 ? "session was" : "sessions were"} running`;
+      if (isWindowFocused()) {
+        playNotification();
+        pushNotice({ sessionId: ids[0], kind: "failed", label });
+        countAlert("failures", "card");
+      } else {
+        notifyOS(ids[0], "failed", label, body);
+        countAlert("failures", "banner");
+      }
+    }
+  };
+  const tick = setInterval(check, 30_000);
+  const off = subscribeServers(check);
+  return () => {
+    clearInterval(tick);
+    off();
+  };
+}, []);
+
+/// An ask's card, announced here only for a server too old to send `alert`.
+const announceAsk = (sessionId: string, label: string) => {
+  if (!alertsServer(serverOfSession(sessionId))) announce(sessionId, "asking", label);
+};
+
+// What the server decided needs the reader (#224), on the one channel that
+// fits where they are. The server has applied their switches and the chat's
+// own setting already.
+useEffect(() => {
+  const listenerPromise = listen<Alert>("alert", ({ payload, server }) => {
+    noteSession(payload.sessionId, server);
+    const target = payload.open ?? payload.sessionId;
+    if (payload.open) noteSession(payload.open, server);
+    announce(target, NOTICE_FOR[payload.kind], payload.label, payload.kind);
+  });
+  return () => {
+    listenerPromise.then((unlisten) => unlisten());
+  };
+}, []);
+
 useEffect(() => {
   const listenerPromise = listen<SessionStatusEvent>("session_status", (event) => {
     const { sessionId, status, modified } = event.payload;
@@ -3803,10 +3883,16 @@ useEffect(() => {
     }
 
     // Finishing in front of the reader is read the moment it does; everything
-    // else is announced.
-    if (status === "completed" && announce(sessionId, "completed", "Done")) {
-      markSessionRead(sessionId);
-      return;
+    // else is announced. A server that sends `alert` announces for itself,
+    // and ends a turn nobody needs to hear about `idle`, never here.
+    if (status === "completed") {
+      const read = alertsServer(event.server)
+        ? leftToParent(announcedItem(sessionId), "completed") || (isWindowFocused() && onScreen(sessionId))
+        : announce(sessionId, "completed", "Done");
+      if (read) {
+        markSessionRead(sessionId);
+        return;
+      }
     }
 
     if (status === "in_progress" && statusOf(sessionId) === "completed") {

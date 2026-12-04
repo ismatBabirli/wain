@@ -1,9 +1,9 @@
 //! In-app updates over the Tauri updater plugin.
 //!
-//! Two channels, one manifest each, both served from the repo's GitHub Pages
-//! branch and pointing at bytes on R2. The channel is chosen per check rather
-//! than in `tauri.conf.json`, so switching it needs no rebuild — every check
-//! names one, so the config's endpoint is overridden each time.
+//! Two channels, one manifest each, both served from R2 and pointing at bytes
+//! there. The channel is chosen per check rather than in `tauri.conf.json`, so
+//! switching it needs no rebuild — every check names one, so the config's
+//! endpoint is overridden each time.
 
 use std::sync::Mutex;
 
@@ -16,8 +16,13 @@ use ts_rs::TS;
 
 use crate::analytics;
 
-const STABLE_MANIFEST: &str = "https://ismatbabirli.github.io/wain/stable.json";
-const BETA_MANIFEST: &str = "https://ismatbabirli.github.io/wain/beta.json";
+/// Each channel's manifest on R2, then its GitHub Pages copy: the plugin asks
+/// them in order and takes the first that answers. Pages goes when the repo
+/// goes private (#268); release.yml writes both until then.
+const STABLE_MANIFESTS: [&str; 2] =
+    ["https://downloads.wainhq.com/updates/stable.json", "https://ismatbabirli.github.io/wain/stable.json"];
+const BETA_MANIFESTS: [&str; 2] =
+    ["https://downloads.wainhq.com/updates/beta.json", "https://ismatbabirli.github.io/wain/beta.json"];
 
 /// The app menu's "Check for Updates…" item.
 pub const CHECK_UPDATE_ID: &str = "check_update";
@@ -37,10 +42,10 @@ pub enum UpdateChannel {
 }
 
 impl UpdateChannel {
-    fn manifest(self) -> &'static str {
+    fn manifests(self) -> [&'static str; 2] {
         match self {
-            Self::Stable => STABLE_MANIFEST,
-            Self::Beta => BETA_MANIFEST,
+            Self::Stable => STABLE_MANIFESTS,
+            Self::Beta => BETA_MANIFESTS,
         }
     }
 
@@ -139,7 +144,7 @@ pub async fn check_update(
 
     let updater = app
         .updater_builder()
-        .endpoints(vec![channel.manifest().parse().map_err(|e| format!("{e}"))?])
+        .endpoints(channel.manifests().iter().map(|url| url.parse()).collect::<Result<_, _>>().map_err(|e| format!("{e}"))?)
         .map_err(|e| e.to_string())?
         .version_comparator(move |running, release| {
             release.version > version_to_beat(running, pending.as_deref())
@@ -419,6 +424,29 @@ mod live_path_tests {
         let p = |s: &str| PathBuf::from(s);
         assert_eq!(live_path(p("/usr/bin/wain-app (deleted)")), p("/usr/bin/wain-app"));
         assert_eq!(live_path(p("/usr/bin/wain-app")), p("/usr/bin/wain-app"));
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::UpdateChannel;
+
+    /// R2 first and Pages behind it: the plugin takes the first endpoint
+    /// that answers, so this order is the fallback.
+    #[test]
+    fn each_channel_reads_r2_then_pages() {
+        for (channel, file) in [(UpdateChannel::Stable, "stable.json"), (UpdateChannel::Beta, "beta.json")] {
+            assert_eq!(
+                channel.manifests().map(String::from),
+                [
+                    format!("https://downloads.wainhq.com/updates/{file}"),
+                    format!("https://ismatbabirli.github.io/wain/{file}"),
+                ]
+            );
+            for url in channel.manifests() {
+                url.parse::<tauri::Url>().unwrap();
+            }
+        }
     }
 }
 

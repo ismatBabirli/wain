@@ -34,6 +34,8 @@ export type NoticeKind =
   | "pr"
   | "worktree-failed"
   | "issue-failed"
+  // A session failed, crashed, stuck or lost with no bot to take it (#224).
+  | "failed"
   // ⌘S emptied the composer, so this says where the text went. Its subject is
   // the draft's id, not a session.
   | "draft-saved";
@@ -59,6 +61,8 @@ export const NOTICE_TTL_MS: Record<NoticeKind, number> = {
   // the reader clicked expecting it to just work, so it has to survive the
   // moment they spend looking somewhere else.
   "issue-failed": 15_000,
+  // Bad news the reader has to act on, kept up as long as a question.
+  failed: 15_000,
   // Confirms a key the reader just pressed, with the row already in the sidebar.
   "draft-saved": 4_000,
 };
@@ -174,6 +178,7 @@ export function dismissNotice(sessionId: string, kind?: NoticeKind | NoticeKind[
 export const ANSWERED_BY_OPENING: NoticeKind[] = [
   "completed",
   "asking",
+  "failed",
   "worktree",
   "worktree-failed",
 ];

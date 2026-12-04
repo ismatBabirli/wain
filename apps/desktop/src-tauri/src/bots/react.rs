@@ -54,9 +54,25 @@ pub fn target(events: &[AgentEvent]) -> Option<&str> {
     })
 }
 
+/// The bot's newest reaction on `message_id`, among `events`.
+fn earlier_reaction<'a>(events: &'a [AgentEvent], message_id: &str) -> Option<&'a str> {
+    events.iter().rev().find_map(|e| match &e.payload {
+        AgentEventPayload::Reaction { message_id: on, emoji, by_user: false } if on == message_id => Some(emoji.as_str()),
+        _ => None,
+    })
+}
+
+/// Whether a bot moving its reaction from `earlier` to `now` tells the user
+/// something (#224, open question 7): done, celebrating or sorry, put over an
+/// earlier one. A first reaction is never a message.
+pub fn changed_alerts(earlier: Option<&str>, now: &str) -> bool {
+    earlier.is_some_and(|e| e != now) && ["✅", "🎉", "😢"].contains(&now)
+}
+
 /// The reaction `said` names, on the newest message the user typed in
-/// `session_id`. Refused outside a bot's chat, where nothing draws one.
-pub async fn reaction(session_id: &str, cwd: &str, said: &str) -> Result<AgentEventPayload> {
+/// `session_id`. Refused outside a bot's chat, where nothing draws one. A
+/// changed one that [`changed_alerts`] raises a message alert.
+pub async fn reaction(session_id: &str, cwd: &str, said: &str, app: &Sink) -> Result<AgentEventPayload> {
     if super::bot_at(cwd).await.is_none() {
         bail!("only a bot's chat takes reactions");
     }
@@ -64,9 +80,17 @@ pub async fn reaction(session_id: &str, cwd: &str, said: &str) -> Result<AgentEv
         let known: Vec<_> = EMOJI.iter().map(|(e, word)| format!("{e} ({word})")).collect();
         bail!("no reaction \"{said}\": pick one of {}", known.join(", "));
     };
-    let message_id = crate::store::find_newest(session_id, |events| target(events).map(str::to_string))
-        .await?
-        .context("the user has sent no message in this chat to react to")?;
+    // shortcut: an earlier reaction is looked for in the page holding the
+    // message, so one more than a page of turns later reads as first.
+    let (message_id, earlier) = crate::store::find_newest(session_id, |events| {
+        let id = target(events)?;
+        Some((id.to_string(), earlier_reaction(events, id).map(str::to_string)))
+    })
+    .await?
+    .context("the user has sent no message in this chat to react to")?;
+    if changed_alerts(earlier.as_deref(), emoji) {
+        crate::notify::raise(session_id, crate::notify::AlertKind::Messages, "Reacted", Some(emoji.to_string()), None, app);
+    }
     Ok(AgentEventPayload::Reaction { message_id, emoji: emoji.to_string(), by_user: false })
 }
 
@@ -190,6 +214,26 @@ mod tests {
         let events = [message("typed", None, false), message("report", Some("Task"), false), message("review", None, true)];
         assert_eq!(target(&events), Some("typed"));
         assert_eq!(target(&events[1..]), None);
+    }
+
+    #[test]
+    fn row_25_only_a_changed_reaction_is_a_message() {
+        // Row 25: a first reaction is not a message, whatever it is.
+        assert!(!changed_alerts(None, "✅"));
+        assert!(!changed_alerts(None, "👍"));
+        // Open question 7: done, celebrate or sad over an earlier one is.
+        assert!(changed_alerts(Some("👀"), "✅"));
+        assert!(changed_alerts(Some("👍"), "🎉"));
+        assert!(changed_alerts(Some("👀"), "😢"));
+        assert!(!changed_alerts(Some("✅"), "✅"));
+        assert!(!changed_alerts(Some("✅"), "👍"));
+
+        let mut reacted = message("typed", None, false);
+        reacted.id = "r".into();
+        reacted.payload = AgentEventPayload::Reaction { message_id: "typed".into(), emoji: "👀".into(), by_user: false };
+        let events = [message("typed", None, false), reacted];
+        assert_eq!(earlier_reaction(&events, "typed"), Some("👀"));
+        assert_eq!(earlier_reaction(&events, "other"), None);
     }
 
     #[test]

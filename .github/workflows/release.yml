@@ -1243,6 +1243,7 @@ jobs:
             git commit -m "release ${TAG} for Linux"
             git push
           }
+          "$GITHUB_WORKSPACE/.github/scripts/r2-channels.sh" feeds .
 
           # The versionless files, as `manifest` moves them on a tag.
           if [ "v$(jq -r '.version // empty' stable.json 2>/dev/null)" = "$TAG" ]; then
@@ -1251,8 +1252,9 @@ jobs:
 
   # The manifests live on a branch rather than in the release, because
   # `/releases/latest/` skips prereleases — so beta would have no fixed URL.
-  # GitHub Pages serves this branch; the artifact URLs inside are rewritten
-  # onto the R2 mirror the bundle job uploaded to.
+  # GitHub Pages serves this branch, and R2 a copy under `updates/`; the
+  # artifact URLs inside are rewritten onto the R2 mirror the bundle job
+  # uploaded to.
   #
   # A failed or skipped Linux or Windows build holds back nothing of the
   # Mac's: the manifest is written without its entries, so its readers stay
@@ -1409,6 +1411,11 @@ jobs:
             git commit -m "release ${TAG}"
             git push
           }
+
+          # The same two feeds on R2, where the app reads them first (#268).
+          # Pages keeps serving them until the repo goes private. After the
+          # push, so R2 never names a release the branch lost.
+          "$GITHUB_WORKSPACE/.github/scripts/r2-channels.sh" feeds .
 
           # The site's download button follows stable.json, so the same guard
           # that keeps the manifest from moving backwards keeps it too — and

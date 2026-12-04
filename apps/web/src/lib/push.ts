@@ -188,7 +188,12 @@ export type Alert = {
   deny?: string;
   question?: { text: string; options: string[]; freeText: boolean };
   bot?: { id: string; shape?: string; hue?: number };
+  /// The reader's switch it falls under (#224): `asks`, `messages`, `ready`
+  /// or `failures`, for a phone to file it by. Absent from an older server.
+  group?: "asks" | "messages" | "ready" | "failures";
 };
+
+const GROUPS = ["asks", "messages", "ready", "failures"] as const;
 
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : undefined);
 
@@ -208,6 +213,8 @@ export function readAlert(v: Record<string, unknown>): Alert | null {
     body: str(v.body, 240) ?? "",
     open: str(v.open, 128),
   };
+  const group = GROUPS.find((g) => g === v.group);
+  if (group) alert.group = group;
   if (kind === "permission" || kind === "question") {
     alert.request = str(v.request, 128);
     if (!alert.request) return null;

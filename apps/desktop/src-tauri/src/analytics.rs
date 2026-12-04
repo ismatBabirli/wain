@@ -458,6 +458,57 @@ pub fn message_sent(session_id: String) {
     });
 }
 
+/// Reports an alert reaching the reader (#224): its kind (`asks`, `messages`,
+/// `ready`, `failures`), the surface that drew it (`banner`, `island`, `card`,
+/// `push`) and the device (`desktop`, `phone`). Never what it said.
+pub fn alert_shown(kind: &str, surface: &str, device: &str) {
+    let tag = |v: &str, set: &[&'static str]| set.iter().find(|s| **s == v).copied().unwrap_or("other");
+    track(
+        "alert_shown",
+        json!({
+            "kind": tag(kind, &["asks", "messages", "ready", "failures"]),
+            "surface": tag(surface, &["banner", "island", "card", "push"]),
+            "device": tag(device, &["desktop", "phone"]),
+        }),
+    );
+}
+
+/// Events that raised nothing, counted by why, sent as one event an hour
+/// rather than one each: a task reporting after every turn would be most of
+/// the traffic otherwise.
+static QUIET: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// Counts a quiet event: `session`, `bot`, `wain`, `background` (who started a
+/// quiet turn), `silent` (a bot turn with nothing for the reader), `stopped`,
+/// or `held_<kind>` (an alert the reader's settings held).
+pub fn quiet(why: &'static str) {
+    *QUIET.lock().unwrap_or_else(|e| e.into_inner()).entry(why).or_default() += 1;
+}
+
+/// An alert the reader's switches or a chat's setting held.
+pub fn alert_held(kind: crate::notify::AlertKind) {
+    quiet(match kind {
+        crate::notify::AlertKind::Asks => "held_asks",
+        crate::notify::AlertKind::Messages => "held_messages",
+        crate::notify::AlertKind::Ready => "held_ready",
+        crate::notify::AlertKind::Failures => "held_failures",
+    });
+}
+
+/// Sends the quiet counts gathered since the last call, if any.
+pub fn flush_quiet() {
+    let counts = std::mem::take(&mut *QUIET.lock().unwrap_or_else(|e| e.into_inner()));
+    if !counts.is_empty() {
+        track("quiet_events", json!({ "counts": counts }));
+    }
+}
+
+/// Reports a bot setting a chat's notifications on the reader's word, by the
+/// state it set.
+pub fn chat_notify_set(mode: Option<crate::notify::ChatMode>) {
+    track("chat_notify_set", json!({ "mode": crate::notify::mode_name(mode) }));
+}
+
 /// Reports a routine a bot just set up: which kind of schedule, never its
 /// times, and whether it has a check.
 pub fn routine_added(every: bool, check: bool) {
