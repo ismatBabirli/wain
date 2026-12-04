@@ -175,7 +175,9 @@ fn gh_shim(wain: &Path) -> String {
 # Wain Cloud's gh: the real gh with this machine's GitHub token for this run
 # alone. Written by wain-serve; the token is never on disk.
 here=$(cd "$(dirname "$0")" && pwd -P)
-if [ -z "$GH_TOKEN" ] && token=$({wain} github token); then
+if [ -z "$GH_TOKEN" ]; then
+  # No token, no gh: a login left on disk must never stand in for the grant.
+  token=$({wain} github token) || exit 1
   export GH_TOKEN="$token"
 fi
 IFS=:
@@ -363,7 +365,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_gh_shim_hands_the_real_gh_its_token_for_one_run() {
+    fn the_gh_shim_hands_the_real_gh_its_token_for_one_run_or_stops() {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_home();
         let wain = fake_wain(&root);
@@ -390,6 +392,24 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&bin).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(files, ["gh"]);
         assert!(!std::fs::read_to_string(bin.join("gh")).unwrap().contains("ghs_"));
+
+        // A refused mint stops gh with the refusal, never running it on
+        // whatever login sits in its own config.
+        let refused = root.join("refused");
+        let line = "wain: Lost access to acme/app: the Wain GitHub App was removed from acme.";
+        std::fs::write(&refused, format!("#!/bin/sh\necho \"{line}\" >&2\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shut = root.join("shut");
+        write_shim(&shut, &refused).unwrap();
+        let out = std::process::Command::new(shut.join("gh"))
+            .args(["pr", "view", "1"])
+            .env("PATH", format!("{}:{}:/usr/bin:/bin", shut.display(), real.display()))
+            .env_remove("GH_TOKEN")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty(), "gh ran: {}", String::from_utf8_lossy(&out.stdout));
+        assert_eq!(String::from_utf8_lossy(&out.stderr), format!("{line}\n"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
