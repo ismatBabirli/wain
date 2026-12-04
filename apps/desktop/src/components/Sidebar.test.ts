@@ -1,13 +1,11 @@
 import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
 import { createServer } from "vite";
 import { afterAll, describe, expect, it } from "vitest";
 
-// No DOM in this suite, so a real browser computes the accessible name. Borrows apps/brand-video's
-// playwright-core, as scripts/docs-screenshots.mjs does; CHROMIUM_PATH picks the browser, else
-// Playwright's own Chromium, else an installed Chrome, else the test is skipped.
-const { chromium } = createRequire(new URL("../../../brand-video/package.json", import.meta.url))("playwright-core");
+// No DOM in this suite, so a real browser computes the accessible name. CHROMIUM_PATH picks it,
+// else Playwright's own Chromium, else an installed Chrome, else the test is skipped.
 const path = [process.env.CHROMIUM_PATH, chromium.executablePath()].find((p) => p && existsSync(p));
 const browser = await chromium.launch(path ? { executablePath: path } : { channel: "chrome" }).catch(() => null);
 
@@ -20,7 +18,7 @@ describe.skipIf(!browser)("the sidebar's accessible names", () => {
     const vite = await createServer({ root, logLevel: "silent", server: { port: 0, strictPort: false, hmr: false } });
     try {
       await vite.listen();
-      const page = await browser.newPage();
+      const page = await browser!.newPage();
       await page.goto(`${vite.resolvedUrls!.local[0]}demo/shortcut-hints.html`);
       const button = page.getByRole("button", { name: "New task", exact: true });
       await button.waitFor({ timeout: 30_000 });
