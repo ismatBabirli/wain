@@ -248,6 +248,7 @@ describe("with the GitHub App", { skip }, () => {
       ...env,
       ...appEnv,
       WAIN_CLOUD_SECRET: SECRET,
+      WAIN_VAULT_KEY: randomBytes(32).toString("base64"),
       INSTABOX_API_KEY: "ibk_test",
       INSTABOX_API_URL: box.box.url,
     });
