@@ -5,14 +5,16 @@ import { after, before, describe, test } from "node:test";
 import { promisify } from "node:util";
 import pg from "pg";
 import { instaboxProvider } from "../src/lib/cloud/instabox.ts";
+import { fakeDodo, PRODUCTS, signWebhook } from "./fake-dodo.mjs";
 import { fakeGitHub } from "./fake-github.mjs";
 import { openInstabox } from "./fake-instabox.mjs";
 import { nextDev } from "./next-dev.mjs";
 
 /// Wain Cloud's routes under a real `next dev`, against fake Instabox, fake
-/// GitHub and a real Postgres: who may call each, and that a start or wake
-/// is refused until billing (#255) says an org can pay. The plane's own
-/// behaviour is cloud-plane.test.mjs's. Needs a throwaway database, which it
+/// GitHub, fake Dodo and a real Postgres: who may call each, that a start or
+/// wake is refused until the org can pay, and that Dodo's signed webhook is
+/// what lets it. The plane's own behaviour is cloud-plane.test.mjs's, and
+/// billing's is cloud-billing.test.mjs's. Needs a throwaway database, which it
 /// migrates and writes to:
 ///
 ///   docker run -d --name wain-test-pg -e POSTGRES_PASSWORD=wain -p 127.0.0.1:55432:5432 postgres:18-alpine
@@ -27,6 +29,8 @@ const skip = !DB ? "set WAIN_TEST_DATABASE_URL to a throwaway Postgres" : !local
 const SECRET = "cloud-routes-secret";
 const VAULT_KEY = randomBytes(32).toString("base64");
 const CRON = "cron-secret";
+const DODO_KEY = "dodo_test_routes";
+const WEBHOOK_KEY = `whsec_${Buffer.from("cloud-routes-webhook-key").toString("base64")}`;
 const PLAN = { image: "wain-cloud", port: 7417, idleSeconds: 900 };
 const hmac = (what) => createHmac("sha256", SECRET).update(what).digest("hex");
 const hash = (s) => createHash("sha256").update(s).digest("hex");
@@ -41,7 +45,7 @@ describe("cloud routes", { skip }, () => {
   const REPO = `${OWNER}/app`;
   const [OWNER_ID, INSTALL, REPO_ID, OCTO] = [9_200_001, 9_200_002, 9_200_003, 9_200_004];
   const TOKEN = `app_${randomBytes(16).toString("base64url")}`;
-  let app, db, gh, h;
+  let app, db, gh, h, dodo;
 
   const call = (method, path, { token = TOKEN, body } = {}) =>
     fetch(app.base + path, {
@@ -52,8 +56,8 @@ describe("cloud routes", { skip }, () => {
   const row = async (id) => (await db.query(`select * from cloud_machine where id = $1`, [id])).rows[0];
   const callsTo = (method, path) => h.box.calls.filter((c) => c.method === method && c.path === path);
 
-  /// A machine as a start leaves one, written here since no start passes
-  /// billing yet: awake on Instabox with its run open.
+  /// A machine as a start leaves one, written here so a test needs no
+  /// credit: awake on Instabox with its run open.
   async function machine() {
     const m = await h.provider.create([], undefined, { spec: { vcpus: 2, memMiB: 4096 } });
     await h.settle();
@@ -109,6 +113,7 @@ describe("cloud routes", { skip }, () => {
     gh.repos.set(REPO_ID, { name: REPO, installation: INSTALL });
     gh.users.set(OCTO, { login: `octo-${tag}`, push: new Set([REPO_ID]), admin: new Set() });
     h = await openInstabox({ instaboxProvider, plan: PLAN });
+    dodo = await fakeDodo({ key: DODO_KEY });
 
     app = await nextDev("/api/app/me", {
       ...env,
@@ -121,12 +126,20 @@ describe("cloud routes", { skip }, () => {
       GITHUB_APP_ID: "4243",
       // Flattened, as an env store keeps it.
       GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).replace(/\n/g, "\\n"),
+      DODO_PAYMENTS_API_KEY: DODO_KEY,
+      DODO_PAYMENTS_BASE_URL: dodo.url,
+      DODO_PAYMENTS_WEBHOOK_KEY: WEBHOOK_KEY,
+      WAIN_CLOUD_PRODUCT_PLUS: PRODUCTS.plus,
+      WAIN_CLOUD_PRODUCT_PRO: PRODUCTS.pro,
+      WAIN_CLOUD_PRODUCT_CREDIT: PRODUCTS.credit,
+      WAIN_CLOUD_PRODUCT_TRIAL: PRODUCTS.trial,
     });
   });
 
   after(async () => {
     await app?.stop();
-    for (const t of ["machine_run", "cloud_machine"]) await db?.query(`delete from ${t} where "organizationId" = $1`, [ORG]);
+    const tables = ["cloud_notice", "cloud_billing_event", "cloud_checkout", "cloud_payment", "cloud_credit", "cloud_billing", "machine_run", "cloud_machine"];
+    for (const t of tables) await db?.query(`delete from ${t} where "organizationId" = $1`, [ORG]);
     await db?.query(`delete from agent_key where "userId" = $1`, [USER]);
     await db?.query(`delete from organization where id = $1`, [ORG]);
     await db?.query(`delete from "account" where "userId" = $1`, [USER]);
@@ -134,6 +147,7 @@ describe("cloud routes", { skip }, () => {
     await db?.end();
     await gh?.close();
     await h?.close();
+    await dodo?.close();
   });
 
   test("the app's routes want its sign-in", async () => {
@@ -226,6 +240,52 @@ describe("cloud routes", { skip }, () => {
     const removed = await call("DELETE", "/api/app/cloud/accounts/anthropic");
     assert.equal((await removed.json()).account.key, null);
     assert.deepEqual(await (await keys(hmac(`machine:${id}`))).json(), { env: {} });
+
+    // Gone, its run costing nothing, so the billing tests start from an untouched balance.
+    await db.query(`update machine_run set "endedAt" = "startedAt" where "machineId" = $1`, [id]);
+    await db.query(`update cloud_machine set state = 'deleted', "providerId" = null where id = $1`, [id]);
+  });
+
+  const webhook = (body, headers) =>
+    fetch(`${app.base}/api/cloud/billing/webhook`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body });
+
+  test("buying and the portal want the site's sign-in, sent as JSON", async () => {
+    for (const path of [`/api/cloud/billing/orgs/${ORG}/checkout`, `/api/cloud/billing/orgs/${ORG}/portal`]) {
+      const form = await fetch(app.base + path, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "credit=1000" });
+      assert.equal(form.status, 415);
+      assert.equal((await call("POST", path, { token: null, body: { credit: 1000 } })).status, 401);
+    }
+  });
+
+  test("Dodo's webhook wants its signature; a paid pack applies once and lets a start through", async () => {
+    // A pack checkout as the Billing page leaves one.
+    dodo.checkouts.set("cks_routes", { product_cart: [{ product_id: PRODUCTS.credit, quantity: 1, amount: 1000 }], customer: {}, metadata: {} });
+    await db.query(
+      `insert into cloud_checkout (id, "organizationId", "userId", kind, cents, terms, "createdAt") values ('cks_routes', $1, $2, 'credit', 1000, 'test', now())`,
+      [ORG, USER],
+    );
+    const body = JSON.stringify({ type: "payment.succeeded", data: dodo.pay("cks_routes") });
+    const signed = signWebhook(WEBHOOK_KEY, `msg_${tag}`, body);
+    assert.equal((await webhook(body, { ...signed, "webhook-signature": "v1,bm9wZQ==" })).status, 401);
+    assert.equal((await webhook(body.replace("1000", "9000"), signed)).status, 401);
+    assert.equal((await webhook(body, signWebhook(WEBHOOK_KEY, `msg_${tag}`, body, Math.floor(Date.now() / 1000) - 600))).status, 401);
+    const first = await webhook(body, signed);
+    assert.deepEqual([first.status, await first.json()], [200, { applied: "applied" }]);
+    assert.deepEqual(await (await webhook(body, signed)).json(), { applied: "duplicate" });
+
+    assert.equal((await call("GET", `/api/app/cloud/orgs/${ORG}/billing`, { token: null })).status, 401);
+    const summary = await (await call("GET", `/api/app/cloud/orgs/${ORG}/billing`)).json();
+    assert.deepEqual(
+      [summary.plan.id, summary.creditCents, summary.left, summary.manage, summary.awakeCap],
+      ["free", 1000, "$10.00 left · about 100 hours at 4 vCPU", true, 10],
+    );
+    assert.equal((await call("GET", `/api/app/cloud/orgs/crorg-nobody/billing`)).status, 404);
+
+    const started = await call("POST", "/api/app/cloud/machines", { body: { repo: REPO, size: "2cpu-4gb" } });
+    assert.equal(started.status, 200, await started.clone().text());
+    const { machine: m } = await started.json();
+    assert.equal((await row(m.id)).state, "awake");
+    await call("DELETE", `/api/app/cloud/machines/${m.id}`);
   });
 
   const cron = (job, secret) =>

@@ -22,6 +22,7 @@ import com.wainhq.wain.net.Connection
 import com.wainhq.wain.net.http
 import com.wainhq.wain.store.Server
 import com.wainhq.wain.store.Store
+import com.wainhq.wain.store.alertsOn
 import com.wainhq.wain.wire.WainError
 import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.wire.str
@@ -51,12 +52,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 object Push {
     const val ALLOW_KEY = "notify.allow"
 
-    /** Each kind a server can send, as its switch in Settings says it. All on until turned off. */
-    val kinds = listOf(
-        "done" to "A task is done", "permission" to "A task needs permission",
-        "question" to "A task asks a question", "ready" to "A PR is ready to merge",
-    )
-    fun key(kind: String) = "notify.$kind"
+    /**
+     * Each kind a server sends, as its switch said it before #224. A server from before then is
+     * still told which are off; their switches are no longer drawn.
+     */
+    private val kinds = listOf("done", "permission", "question", "ready")
 
     private lateinit var app: Context
     private lateinit var store: Store
@@ -76,10 +76,10 @@ object Push {
     @Volatile var foreground = false
         private set
 
-    fun kindOn(kind: String) = prefs.getBoolean(key(kind), true)
+    fun kindOn(kind: String) = prefs.getBoolean("notify.$kind", true)
 
     /** The kinds turned off, which every server is told, so a kind added later reaches this phone. */
-    private val off: List<String> get() = kinds.map { it.first }.filter { !kindOn(it) }
+    private val off: List<String> get() = kinds.filter { !kindOn(it) }
 
     /** wainhq.com, or a local relay a debug build was handed. */
     private val relay: String get() = prefs.getString("relay", null) ?: BuildConfig.PUSH_RELAY
@@ -149,18 +149,13 @@ object Push {
     }
 
     private fun give(handle: String, server: String) {
+        // A server that decides alerts applies the synced switches itself (#224).
+        val off = if (store.alertsOn(server)) emptyList() else off
         store.scope.launch {
             runCatching {
                 store.call(server, "push_register", jsonOf("handle" to handle, "tag" to server, "off" to off))
             }.onFailure { Log.e(TAG, "push_register on ${store.name(server)} failed: ${it.message}") }
         }
-    }
-
-    /** A kind's switch moved: every server up now hears the new list. */
-    fun setKind(kind: String, on: Boolean) {
-        prefs.edit().putBoolean(key(kind), on).apply()
-        val h = handle ?: return
-        if (enabled) for (s in store.servers) if (store.serverState[s.id] == ConnState.Connected) give(h, s.id)
     }
 
     /**

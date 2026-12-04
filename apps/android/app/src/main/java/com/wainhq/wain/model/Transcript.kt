@@ -75,6 +75,8 @@ sealed interface Item {
         override val id: String, val answer: SecretAnswer?, val askedName: String? = null, val restart: RestartCut? = null,
         /** A closed login card (#168), or with `askedSite` a task's ask of its bot for one. */
         val login: LoginAnswer? = null, val askedSite: String? = null,
+        /** A bot's change to a chat's notifications (#224), where the reader asked. */
+        val notify: NotifySet? = null,
     ) : Item
 
     /** Moves whenever the row grows: a group keeps its first call's id but gains calls. */
@@ -315,6 +317,10 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
             is Payload.RestartCutLine -> if (p.cut.line() != null) {
                 ensureTurn(e)
                 secret(Item.Secret(e.id, null, restart = p.cut))
+            }
+            is Payload.NotifySetLine -> {
+                ensureTurn(e)
+                secret(Item.Secret(e.id, null, notify = p.set))
             }
             is Payload.AssistantText -> if (p.text.isNotBlank()) {
                 ensureTurn(e)

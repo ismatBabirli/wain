@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.chatSetting
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
@@ -161,10 +162,9 @@ fun BotListRow(
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    label, Modifier.weight(1f),
-                    style = Wain.Font.body.copy(fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                BellTitle(
+                    label, store.chatSetting(server, chat?.id, bot.id), Wain.Font.body.copy(fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal),
+                    Modifier.weight(1f),
                 )
                 if (server in store.lost) Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(14.dp), tint = Wain.tertiary)
                 else parseDate(item?.modified)?.let { Text(shortAge(it), style = Wain.Font.footnote.copy(color = Wain.tertiary)) }
@@ -427,6 +427,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
             is BotItem.Secret -> SecretAnswerLine(item.answer, key.server)
             is BotItem.Login -> LoginAnswerLine(item.answer, key.server)
             is BotItem.Restart -> RestartLine(item.cut)
+            is BotItem.Notify -> NotifySetLine(key.server, item.set)
             is BotItem.Sent -> {}
         }
     }
@@ -893,9 +894,9 @@ private fun TaskRow(server: String, key: SessionKey, onClick: () -> Unit) {
                 else -> BotFace(key.id, size = 22.dp)
             }
         }
-        Text(
-            item.title.ifEmpty { "Untitled" }, Modifier.weight(1f),
-            style = Wain.Font.body.copy(color = if (asking) Wain.mark else Wain.text), maxLines = 1, overflow = TextOverflow.Ellipsis,
+        BellTitle(
+            item.title.ifEmpty { "Untitled" }, store.chatSetting(key.server, key.id),
+            Wain.Font.body.copy(color = if (asking) Wain.mark else Wain.text), Modifier.weight(1f),
         )
         // Asked of the bot's server, not `key`: a machine paired directly and shared too can hand the shared copy of a task that runs right here.
         if (store.items[SessionKey(server, key.id)] == null) Icon(Icons.Outlined.Dns, "Runs on ${store.name(key.server)}", Modifier.size(12.dp), tint = Wain.secondary)

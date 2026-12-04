@@ -202,6 +202,9 @@ export const wainTables = {
         // Paused for no credit mid-turn: woken by itself once the org can pay,
         // to finish the turn, and never saved meanwhile.
         resumeTurn: { type: "boolean", required: true, defaultValue: false },
+        // Why a deleted row was deleted by Wain rather than by its task's
+        // settle: `lapsed`, after 30 days with no plan and no credit.
+        deletedFor: { type: "string", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
@@ -231,6 +234,186 @@ export const wainTables = {
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
       indexes: [{ fields: ["userId", "provider"], unique: true }],
+    },
+    // An org's Wain Cloud billing (#255, `lib/cloud/ledger.ts`): its plan, the
+    // month it is in, and how much of the month's included time and of its
+    // credit its machines have spent, settled up to `settledAt`. Use past
+    // `settledAt` is read off `machine_run` and settled only when something
+    // it is spent against changes: a purchase, a takeback, a plan change or
+    // the month's end. Written under the org's billing lock.
+    cloudBilling: {
+      modelName: "cloud_billing",
+      fields: {
+        // Restrict: money records outlive nothing quietly.
+        organizationId: {
+          type: "string",
+          required: true,
+          unique: true,
+          references: { model: "organization", field: "id", onDelete: "restrict" },
+        },
+        // A `PLANS` id in `lib/plans.ts`: `free` once a plan has ended.
+        plan: { type: "string", required: true },
+        // `active`, or `past_due` while Dodo retries a renewal.
+        status: { type: "string", required: true },
+        periodStart: { type: "date", required: true },
+        periodEnd: { type: "date", required: true },
+        // This month's included time, and the plan it came from: none until
+        // the month is paid for, and less after a refund takes some back.
+        includedCents: { type: "number", required: true, defaultValue: 0 },
+        includedPlan: { type: "string", required: false },
+        includedUsedCents: { type: "number", required: true, defaultValue: 0 },
+        // Credit spent this month, also a `usage` row in `cloud_credit` each.
+        creditUsedCents: { type: "number", required: true, defaultValue: 0 },
+        settledAt: { type: "date", required: true },
+        // One Dodo customer per org, so its portal shows that org's alone.
+        dodoCustomerId: { type: "string", required: false, unique: true },
+        dodoSubscriptionId: { type: "string", required: false, unique: true },
+        // The plan ends at `periodEnd`, or moves to `nextPlan` there.
+        cancelAtPeriodEnd: { type: "boolean", required: true, defaultValue: false },
+        nextPlan: { type: "string", required: false },
+        // Since when the org has had no paid plan and no credit while holding
+        // something on Cloud: what it holds is deleted 30 days on.
+        outSince: { type: "date", required: false },
+        // When that last happened.
+        lapsedAt: { type: "date", required: false },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // An org's credit, one row per change: a pack bought, the trial, credit
+    // spent in a settle (`usage`, negative), a refund or dispute taking some
+    // back (`takeback`, negative), or a `grant` made by hand. The balance is
+    // the sum and never goes below zero: use past it is never charged.
+    cloudCredit: {
+      modelName: "cloud_credit",
+      fields: {
+        organizationId: {
+          type: "string",
+          required: true,
+          index: true,
+          references: { model: "organization", field: "id", onDelete: "restrict" },
+        },
+        amountCents: { type: "number", required: true },
+        kind: { type: "string", required: true },
+        // The `cloud_payment` a pack or trial came from, or a takeback takes from.
+        paymentId: { type: "string", required: false, index: true },
+        // The Dodo object that made the row (a payment, refund or dispute), so
+        // each is credited or taken back once.
+        sourceId: { type: "string", required: false, unique: true },
+        // A `usage` row's month.
+        periodStart: { type: "date", required: false },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // A Dodo payment and what it bought: a plan's month (`boughtCents` of
+    // included time), a credit pack, or the trial's card check. Keyed on
+    // Dodo's payment id. A refund or dispute takes back its share, never
+    // more than it bought and never more than is left.
+    cloudPayment: {
+      modelName: "cloud_payment",
+      fields: {
+        organizationId: {
+          type: "string",
+          required: true,
+          index: true,
+          references: { model: "organization", field: "id", onDelete: "restrict" },
+        },
+        userId: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        // `plan`, `credit` or `trial`.
+        kind: { type: "string", required: true },
+        boughtCents: { type: "number", required: true },
+        // What Dodo charged, tax included, in `currency`: a refund's share is
+        // its amount over this.
+        totalCents: { type: "number", required: true },
+        currency: { type: "string", required: true },
+        paidAt: { type: "date", required: true },
+        takenBackCents: { type: "number", required: true, defaultValue: 0 },
+      },
+    },
+    // A trial taken: once per org and once per user, by the unique columns.
+    cloudTrial: {
+      modelName: "cloud_trial",
+      fields: {
+        organizationId: {
+          type: "string",
+          required: true,
+          unique: true,
+          references: { model: "organization", field: "id", onDelete: "restrict" },
+        },
+        userId: {
+          type: "string",
+          required: false,
+          unique: true,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        // The $1 card check, refunded at once; the sweep retries a refund Dodo
+        // refused until `refundedAt` is set.
+        paymentId: { type: "string", required: true, unique: true },
+        refundedAt: { type: "date", required: false },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // A Dodo checkout Wain started, keyed on Dodo's session id: what it sells
+    // and to whom, read back when its payment lands, and the Cloud terms the
+    // buyer accepted to start it.
+    cloudCheckout: {
+      modelName: "cloud_checkout",
+      fields: {
+        organizationId: {
+          type: "string",
+          required: true,
+          index: true,
+          references: { model: "organization", field: "id", onDelete: "restrict" },
+        },
+        userId: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        // `plan`, `credit` or `trial`; `plan` names a `PLANS` id, `cents` a pack.
+        kind: { type: "string", required: true },
+        plan: { type: "string", required: false },
+        cents: { type: "number", required: false },
+        // The version of the Cloud terms accepted.
+        terms: { type: "string", required: true },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // Each Dodo webhook applied, keyed on its `webhook-id`, which a redelivery
+    // repeats: written in the transaction that applies it.
+    cloudBillingEvent: {
+      modelName: "cloud_billing_event",
+      fields: {
+        type: { type: "string", required: true },
+        organizationId: {
+          type: "string",
+          required: false,
+          index: true,
+          references: { model: "organization", field: "id", onDelete: "set null" },
+        },
+        objectId: { type: "string", required: false },
+        receivedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // A billing warning sent: `kind` once per `key` (the month, or the start
+    // of a 30-day clock), claimed by inserting the row.
+    cloudNotice: {
+      modelName: "cloud_notice",
+      fields: {
+        organizationId: {
+          type: "string",
+          required: true,
+          references: { model: "organization", field: "id", onDelete: "cascade" },
+        },
+        kind: { type: "string", required: true },
+        key: { type: "string", required: true },
+        sentAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+      indexes: [{ fields: ["organizationId", "kind", "key"], unique: true }],
     },
     // One Cloud machine's awake period, start to end: the one record usage
     // and billing read. An open run counts to `lastSeenAt` plus a grace, never
@@ -269,7 +452,11 @@ export const wainTables = {
         lastSeenAt: { type: "date", required: false },
         perHourCents: { type: "number", required: true },
       },
-      indexes: [{ fields: ["organizationId", "startedAt"] }],
+      // Billing reads an org's runs still open or ended since its last settle
+      // on every heartbeat, and the wake job every org's of the last quarter
+      // hour. Listed here rather than as `index: true`, which `auth migrate`
+      // adds only with a new column.
+      indexes: [{ fields: ["organizationId", "startedAt"] }, { fields: ["organizationId", "endedAt"] }, { fields: ["endedAt"] }],
     },
   },
 } satisfies BetterAuthPlugin;

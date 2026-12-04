@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.chatSetting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -179,7 +180,7 @@ fun BotChatScreen(
                     val machine = if (store.connection(key.server)?.welcome?.macApp == true) "This Mac" else store.name(key.server)
                     Column(Modifier.weight(1f).clip(RoundedCornerShape(Wain.Radius.md)).clickable(onClickLabel = "Tasks") { showingTasks = true }
                         .padding(horizontal = 4.dp, vertical = 2.dp)) {
-                        Text(bot.name, style = Wain.Font.body.copy(fontSize = 18.sp, lineHeight = 24.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        BellTitle(bot.name, store.chatSetting(key.server, key.id, bot.id), Wain.Font.body.copy(fontSize = 18.sp, lineHeight = 24.sp))
                         Text("$machine · ${if (taskCount == 0) "No tasks" else plural(taskCount, "task")}",
                             style = Wain.Font.footnote.copy(fontSize = 12.sp, lineHeight = 16.sp, color = Wain.secondary), maxLines = 1)
                     }

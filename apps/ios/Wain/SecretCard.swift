@@ -363,7 +363,8 @@ struct MachineMark: View {
 // MARK: Lines
 
 /// A closed secret card, in the words and size of "Started a new task": what happened
-/// and who to, never the value or where it went. Also a task's note that it asked its bot.
+/// and who to, never the value or where it went. Also a task's note that it asked its bot,
+/// a restart's line, and a bot's change to a chat's notifications.
 struct SecretLine: View {
     @Environment(Store.self) private var store
     @Environment(\.openTask) private var openTask
@@ -373,7 +374,9 @@ struct SecretLine: View {
     let event: AgentEvent
 
     var body: some View {
-        if case .restartCut(let cut) = event.payload, let line = cut.line() {
+        if case .notifySet(let set) = event.payload {
+            NotifySetLine(server: key.server, set: set)
+        } else if case .restartCut(let cut) = event.payload, let line = cut.line() {
             // A restart's line in this shape, with no glyph (#165). Only a resume is
             // short enough to hold to one line; a reason not to wraps.
             line.split(separator: "`", omittingEmptySubsequences: false).enumerated()

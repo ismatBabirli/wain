@@ -888,9 +888,11 @@ struct DictationSettings: View {
 
 // MARK: Notifications
 
-/// The main switch, then one per kind of alert. The servers send only the kinds
-/// left on; iOS having them off is said, since no switch here can undo it.
+/// Allow notifications, this phone's alone, then the reader's four switches (#224), which every
+/// server that decides alerts holds and every device follows, and the chats with a setting of
+/// their own. A server from before then shows no switches: it keeps the old per-kind ones.
 struct NotificationSettings: View {
+    @Environment(Store.self) private var store
     @AppStorage(Push.allowKey) private var on = true
     @State private var blocked = false
     @Environment(\.scenePhase) private var phase
@@ -903,28 +905,23 @@ struct NotificationSettings: View {
                         switchRow("Allow notifications", Binding(get: { on }, set: { v in Task { await Push.shared.set(v); await check() } }))
                     }
                     if blocked {
-                        Link("iOS has notifications off for Wain. Turn them on in Settings.",
-                             destination: URL(string: UIApplication.openNotificationSettingsURLString)!)
-                            .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
-                            .padding(.horizontal, Theme.Space.m)
+                        Link(destination: URL(string: UIApplication.openNotificationSettingsURLString)!) {
+                            (Text("iOS has notifications off for Wain. ")
+                                + Text("Turn them on in Settings.").foregroundStyle(Theme.text).underline())
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                        .padding(.horizontal, Theme.Space.m)
                     }
                 }
-                VStack(alignment: .leading, spacing: Theme.Space.s) {
-                    GroupLabel("Tell me when").padding(.horizontal, Theme.Space.m)
-                    RowGroup {
-                        ForEach(Array(Push.kinds.enumerated()), id: \.offset) { i, k in
-                            if i > 0 { RowDivider() }
-                            KindSwitch(kind: k.kind, label: k.label)
-                        }
-                    }
-                    .disabled(!on)
-                    .opacity(on ? 1 : 0.45)
-                    GroupLabel("A bot's own tasks stay quiet: the bot tells you about them.")
-                        .padding(.horizontal, Theme.Space.m)
+                if store.live.contains(where: { store.alertsOn($0.id) }) {
+                    switches
+                    NotifyChats()
                 }
             }
             .padding(.horizontal, Theme.Space.l)
-            .padding(.top, Theme.Space.m)
+            .padding(.vertical, Theme.Space.m)
         }
         .background(Theme.card.ignoresSafeArea())
         .foregroundStyle(Theme.text)
@@ -934,26 +931,66 @@ struct NotificationSettings: View {
         .task(id: phase) { await check() }
     }
 
+    private var switches: some View {
+        let t = store.toggles
+        return VStack(alignment: .leading, spacing: Theme.Space.s) {
+            GroupLabel("Notify me about").padding(.horizontal, Theme.Space.s)
+            RowGroup {
+                KindSwitch(label: "Questions and approvals", detail: "Permission requests, questions, secrets and logins a task needs from you.",
+                           on: t.asks) { var n = t; n.asks = $0; store.setToggles(n) }
+                RowDivider()
+                KindSwitch(label: "Messages to me", detail: "A bot or session writes to you: a finished job, a result, a problem it can't fix.",
+                           on: t.messages) { var n = t; n.messages = $0; store.setToggles(n) }
+                RowDivider()
+                KindSwitch(label: "Ready to merge", detail: "A pull request is ready to land.",
+                           on: t.ready) { var n = t; n.ready = $0; store.setToggles(n) }
+                RowDivider()
+                KindSwitch(label: "Failures", detail: "A session crashed, lost its connection or got stuck, and no bot is handling it.",
+                           on: t.failures) { var n = t; n.failures = $0; store.setToggles(n) }
+            }
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                GroupLabel("Off stops that kind's banners, sounds and pushes. Unread marks and Waiting on you stay.")
+                GroupLabel("Messages between bots, tasks and routines never notify you. To change this for one chat, ask a bot.")
+                GroupLabel("Changes apply to all your devices. Allow notifications is for this iPhone only.")
+            }
+            .padding(.horizontal, Theme.Space.s)
+        }
+    }
+
     private func check() async {
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         blocked = on && status == .denied
     }
 }
 
-/// One kind's switch, which tells every server up now when it moves.
+/// One of the four switches, its line under the label. At the accessibility sizes the switch
+/// goes under the words, as iOS's own settings put it (the AX3 board).
 private struct KindSwitch: View {
-    let kind: String
     let label: String
-    @AppStorage private var on: Bool
-
-    init(kind: String, label: String) {
-        self.kind = kind
-        self.label = label
-        _on = AppStorage(wrappedValue: true, Push.key(kind))
-    }
+    let detail: String
+    let on: Bool
+    let set: (Bool) -> Void
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
-        switchRow(label, Binding(get: { on }, set: { on = $0; Push.shared.kindsChanged() }))
+        let words = VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(Theme.Font.body).foregroundStyle(Theme.text)
+            Text(detail).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        Group {
+            if size.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                    words
+                    Toggle("", isOn: Binding(get: { on }, set: set)).toggleStyle(SwitchStyle()).labelsHidden().fixedSize()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            } else {
+                Toggle(isOn: Binding(get: { on }, set: set)) { words }.toggleStyle(SwitchStyle())
+            }
+        }
+        .padding(.leading, Theme.Space.l).padding(.trailing, 14).padding(.vertical, Theme.Space.m)
+        .accessibilityIdentifier("notify.\(label)")
     }
 }
 

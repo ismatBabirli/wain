@@ -3,6 +3,9 @@ import { ChevronDown, Pencil, Plus, Trash2 } from "lucide-react";
 
 import { ConfirmOrKeep } from "@/components/settings/InRowConfirm";
 import { Grip, useRowReorder } from "@/components/settings/rowReorder";
+import { CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
+import { FolderIcon, TagIcon } from "@/components/WainIcons";
+import SettingsHeaderAction from "@/components/settings/headerAction";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -85,76 +88,61 @@ export default function SpacesSettings({
     else onCreateSpace(name);
   };
 
+  const count = (name: string) => {
+    const n = projects.filter((p) => p.space === name).length;
+    return n === 0 ? "No projects yet" : n === 1 ? "1 project" : `${n} projects`;
+  };
+  const iconButton = "rounded-md text-muted-foreground hover:text-foreground";
+
   return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-4">
-          <h2 className="text-ui font-medium text-foreground">Spaces</h2>
-          {/* On the heading's own row: it acts on the list under it, and a
-              button at the bottom of a list that grows moves every time one is
-              added. */}
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              setConfirming(null);
-              setNaming("");
-            }}
-            className="h-7 gap-1 px-2 text-ui text-muted-foreground hover:text-foreground"
-          >
-            <Plus className="size-3.5" />
-            New space
-          </Button>
-        </div>
+    <>
+      <SettingsHeaderAction>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="ml-auto"
+          onClick={() => {
+            setConfirming(null);
+            setNaming("");
+          }}
+        >
+          <Plus />
+          New space
+        </Button>
+      </SettingsHeaderAction>
 
-        <p className="text-ui text-muted-foreground">
-          Switching space in the sidebar shows that set of projects alone.
-          Everything else keeps running, out of sight and quiet. Drag to
-          reorder; the switcher steps through spaces in this order.
-        </p>
-
-        {naming === "" && (
-          <SpaceNameField
-            label="New space"
-            initial=""
-            action="Create"
-            onCommit={(value) => commit("", value)}
-            onCancel={() => setNaming(null)}
-          />
-        )}
-
-        {spaces.length === 0 && naming === null && (
-          <p className="text-ui text-muted-foreground">No spaces yet.</p>
-        )}
-
-        <div ref={spaceDrag.list} className="flex flex-col gap-1">
+      {/* The spaces are the card's first children, as the drag measures them;
+          a new one is named under them, where it will land. */}
+      <SettingsCard ref={spaceDrag.list}>
         {spaceDrag.shown.map((name, i) =>
           naming === name ? (
             // Still a child of the list, and still moved aside by a drag
             // passing it, so the rows' measured places stay true.
-            <div key={name} style={spaceDrag.row(i, "").style}>
-              <SpaceNameField
-                label={`Rename ${name}`}
-                initial={name}
-                action="Save"
-                onCommit={(value) => commit(name, value)}
-                onCancel={() => setNaming(null)}
-              />
-            </div>
-          ) : (
-            <div key={name} {...spaceDrag.row(i, "gap-3 py-1 pr-1 pl-1.5")}>
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                <Grip
-                  label={`Reorder ${name}`}
-                  onKeyDown={(e) => spaceDrag.onGripKey(e, i)}
+            <CardRow
+              key={name}
+              style={spaceDrag.row(i).style}
+              lead={<span className="w-4" />}
+              icon={<IconTile><TagIcon /></IconTile>}
+              title={
+                <SpaceNameField
+                  label={`Rename ${name}`}
+                  initial={name}
+                  action="Save"
+                  onCommit={(value) => commit(name, value)}
+                  onCancel={() => setNaming(null)}
                 />
-                <span className="min-w-0 flex-1 truncate text-ui">{name}</span>
-              </div>
-
+              }
+            />
+          ) : (
+            <CardRow
+              key={name}
+              {...spaceDrag.row(i)}
+              lead={<Grip label={`Reorder ${name}`} onKeyDown={(e) => spaceDrag.onGripKey(e, i)} />}
+              icon={<IconTile><TagIcon /></IconTile>}
+              title={name}
+              detail={count(name)}
+            >
               {confirming === name ? (
-                // Confirm-and-X, the same shape a downloaded model is deleted
-                // with: two controls where two sat before, so the row answers
-                // in place instead of a sentence shoving the name sideways.
                 <ConfirmOrKeep
                   confirmLabel={`Remove ${name}`}
                   keepLabel={`Keep ${name}`}
@@ -165,75 +153,74 @@ export default function SpacesSettings({
                   onKeep={() => setConfirming(null)}
                 />
               ) : (
-                <div className="flex shrink-0 items-center gap-0.5">
+                <>
                   {/* Renaming is a button, not the name itself: a label that
                       turns into a field when clicked is a control nothing says
-                      is one, and the row already carries one real button. */}
+                      is one. */}
                   <Button
                     variant="ghost"
-                    size="icon-xs"
+                    size="icon-sm"
                     aria-label={`Rename ${name}`}
                     onClick={() => {
                       setConfirming(null);
                       setNaming(name);
                     }}
-                    className="text-muted-foreground hover:text-foreground"
+                    className={iconButton}
                   >
-                    <Pencil />
+                    <Pencil className="size-3.5" />
                   </Button>
                   <Button
                     variant="ghost"
-                    size="icon-xs"
+                    size="icon-sm"
                     aria-label={`Remove ${name}`}
                     onClick={() => setConfirming(name)}
-                    className="text-muted-foreground hover:text-foreground"
+                    className={iconButton}
                   >
-                    <Trash2 />
+                    <Trash2 className="size-3.5" />
                   </Button>
-                </div>
+                </>
               )}
-            </div>
+            </CardRow>
           ),
         )}
-        </div>
-      </div>
-
-      <div className="flex flex-col gap-3">
-        <h2 className="text-ui font-medium text-foreground">Projects</h2>
-
-        {projects.length > 1 && (
-          <p className="text-ui text-muted-foreground">
-            Drag to reorder. The composer and the sidebar filter list projects
-            in this order.
-          </p>
+        {naming === "" && (
+          <CardRow
+            lead={spaces.length > 0 ? <span className="w-4" /> : undefined}
+            icon={<IconTile><TagIcon /></IconTile>}
+            title={
+              <SpaceNameField
+                label="New space"
+                initial=""
+                action="Create"
+                onCommit={(value) => commit("", value)}
+                onCancel={() => setNaming(null)}
+              />
+            }
+          />
         )}
+        {spaces.length === 0 && naming === null && (
+          <CardRow icon={<IconTile dim><TagIcon /></IconTile>} title="No spaces yet" dim />
+        )}
+      </SettingsCard>
 
-        {projects.length === 0 ? (
-          <p className="text-ui text-muted-foreground">
-            No projects attached yet. Attach one from the composer, then file it
-            into a space here.
-          </p>
-        ) : (
-          <div ref={projectDrag.list} className="flex flex-col gap-1">
+      <SettingsSection title="Projects">
+        <SettingsCard ref={projectDrag.list}>
           {projectDrag.shown.map((project, i) => (
-            <div key={project.path} {...projectDrag.row(i, "gap-4 py-2 pr-2 pl-1.5")}>
-              <div className="flex min-w-0 items-center gap-1.5">
-                <Grip
-                  label={`Reorder ${project.name}`}
-                  onKeyDown={(e) => projectDrag.onGripKey(e, i)}
-                />
-                <div className="flex min-w-0 flex-col">
-                  <span className="truncate text-ui font-medium">{project.name}</span>
-                  {/* Two projects can share a folder name, so the path is drawn
-                      rather than hovered for — a native tooltip appears a second
-                      late, in the OS's own type, over the row below it. */}
-                  <span className="truncate text-ui text-muted-foreground">
-                    {serverOfPath(project.path) !== LOCAL && `${serverName(serverOfPath(project.path))} · `}
-                    {displayPath(project.path)}
-                  </span>
-                </div>
-              </div>
-
+            <CardRow
+              key={project.path}
+              {...projectDrag.row(i)}
+              lead={<Grip label={`Reorder ${project.name}`} onKeyDown={(e) => projectDrag.onGripKey(e, i)} />}
+              icon={<IconTile><FolderIcon /></IconTile>}
+              title={project.name}
+              // Two projects can share a folder name, so the path is drawn
+              // rather than hovered for.
+              detail={
+                <span className="max-w-full truncate">
+                  {serverOfPath(project.path) !== LOCAL && `${serverName(serverOfPath(project.path))} · `}
+                  {displayPath(project.path)}
+                </span>
+              }
+            >
               {/* The question takes the row's controls over, picker included:
                   offering to file a project into a space while asking whether
                   to keep the project at all is two answers wanted at once. */}
@@ -248,19 +235,15 @@ export default function SpacesSettings({
                   onKeep={() => setDetaching(null)}
                 />
               ) : (
-                <div className="flex shrink-0 items-center gap-0.5">
+                <>
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        // Hugs its label: a fixed width holds a column of air
-                        // open beside "No space" to fit a name nobody has
-                        // typed yet.
-                        className="max-w-40 shrink-0 gap-1 px-2 text-ui"
-                      >
+                      {/* Hugs its label: a fixed width holds a column of air
+                          open beside "No space" to fit a name nobody has
+                          typed yet. */}
+                      <Button variant="outline" size="sm" className="max-w-40 shrink-0 gap-1 pr-2">
                         <span className="truncate">{project.space ?? "No space"}</span>
-                        <ChevronDown className="size-3 shrink-0 opacity-60" />
+                        <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
                       </Button>
                     </DropdownMenuTrigger>
 
@@ -270,19 +253,13 @@ export default function SpacesSettings({
                         // can be named — the same bargain the sidebar's
                         // switcher makes.
                         value={project.space ?? ""}
-                        onValueChange={(next) =>
-                          onSetProjectSpace(project.path, next === "" ? null : next)
-                        }
+                        onValueChange={(next) => onSetProjectSpace(project.path, next === "" ? null : next)}
                       >
                         <DropdownMenuRadioItem value="" className="text-ui">
                           No space
                         </DropdownMenuRadioItem>
                         {spaces.map((name) => (
-                          <DropdownMenuRadioItem
-                            key={name}
-                            value={name}
-                            className="text-ui"
-                          >
+                          <DropdownMenuRadioItem key={name} value={name} className="text-ui">
                             <span className="truncate">{name}</span>
                           </DropdownMenuRadioItem>
                         ))}
@@ -292,21 +269,33 @@ export default function SpacesSettings({
 
                   <Button
                     variant="ghost"
-                    size="icon-xs"
+                    size="icon-sm"
                     aria-label={`Remove ${project.name}`}
                     onClick={() => setDetaching(project.path)}
-                    className="text-muted-foreground hover:text-foreground"
+                    className={iconButton}
                   >
-                    <Trash2 />
+                    <Trash2 className="size-3.5" />
                   </Button>
-                </div>
+                </>
               )}
-            </div>
+            </CardRow>
           ))}
-          </div>
-        )}
-      </div>
-    </div>
+          {projects.length === 0 && (
+            <CardRow
+              icon={<IconTile dim><FolderIcon /></IconTile>}
+              title="No projects attached yet"
+              detail="Attach one from the composer, then file it into a space here."
+              dim
+            />
+          )}
+        </SettingsCard>
+      </SettingsSection>
+
+      <Notes>
+        <Note>A space shows only its projects. The rest keep running, out of sight.</Note>
+        <Note>Drag to reorder. The switcher, composer and sidebar follow this order.</Note>
+      </Notes>
+    </>
   );
 }
 

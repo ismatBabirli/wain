@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.chatSetting
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
@@ -99,6 +100,7 @@ fun RowMenu(
                 )
             }
             MenuPage.Main -> {
+                store.chatSetting(key.server, key.id)?.let { BellExplained(it) }
                 // Off mid-turn: the copy would inherit half a turn, and the server refuses it too.
                 MenuAction("Fork", Icons.AutoMirrored.Outlined.CallSplit, enabled = !item.busy, more = true) { page = MenuPage.Fork }
                 // A settled list draws no Pinned run and no aside run, so neither verb would move anything there.

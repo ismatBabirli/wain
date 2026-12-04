@@ -14,6 +14,7 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import com.wainhq.wain.MainActivity
 import com.wainhq.wain.R
+import com.wainhq.wain.model.NotifyChannels
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.wire.arr
 import com.wainhq.wain.wire.bool
@@ -38,6 +39,8 @@ data class PushAlert(
     val allow: String?,
     val deny: String?,
     val question: Question?,
+    /** The reader's switch it falls under (#224): `asks`, `messages`, `ready` or `failures`. Absent from an older server. */
+    val group: String? = null,
 ) {
     data class Question(val text: String, val options: List<String>, val freeText: Boolean)
 
@@ -49,7 +52,7 @@ data class PushAlert(
         "title" to title, "body" to body, "tag" to tag,
         "wain" to jsonOf(
             "kind" to kind, "server" to server, "session" to session, "open" to open, "request" to request,
-            "allow" to allow, "deny" to deny,
+            "allow" to allow, "deny" to deny, "group" to group,
             "question" to question?.let { jsonOf("text" to it.text, "options" to it.options, "freeText" to it.freeText) },
         ).toString(),
     )
@@ -65,35 +68,31 @@ data class PushAlert(
                 data["title"] ?: "Wain", data["body"].orEmpty(), data["tag"] ?: "$kind-$session",
                 d["request"].str, d["allow"].str, d["deny"].str,
                 d["question"]?.let { q -> q["text"].str?.let { PushAlert.Question(it, q["options"].arr.mapNotNull { o -> o.str }, q["freeText"].bool == true) } },
+                d["group"].str,
             )
         }
     }
 }
 
-/** Draws alerts: a channel per kind, so Android's own settings can silence one, and each kind's buttons. */
+/** Draws alerts: a channel per switch (#224), so Android's own settings can silence one, and each kind's buttons. */
 object Alerts {
-    private val channelNames = mapOf(
-        "done" to "Tasks done", "permission" to "Permission requests",
-        "question" to "Questions", "ready" to "Ready to merge",
-    )
-
     fun channels(context: Context) {
         if (Build.VERSION.SDK_INT < 26) return
         val nm = context.getSystemService(NotificationManager::class.java)
-        for ((kind, name) in channelNames) {
-            // An ask blocks a task until answered, so it comes in loud; a Done can wait.
-            val importance = if (kind == "done" || kind == "ready") NotificationManager.IMPORTANCE_DEFAULT else NotificationManager.IMPORTANCE_HIGH
-            nm.createNotificationChannel(NotificationChannel(channel(kind), name, importance))
+        NotifyChannels.retired.forEach { nm.deleteNotificationChannel(it) }
+        for ((group, name) in NotifyChannels.all) {
+            // An ask blocks a task and a failure has no one handling it, so both come in loud; the rest can wait.
+            val importance = if (group == "asks" || group == "failures") NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_DEFAULT
+            nm.createNotificationChannel(NotificationChannel(NotifyChannels.id(group), name, importance))
         }
     }
-
-    private fun channel(kind: String) = "wain.${if (kind in channelNames) kind else "done"}"
 
     /** Shows an alert, unless its chat is the one on screen. */
     fun show(context: Context, a: PushAlert) {
         // The phone's own switches decide last: a server unreachable when one was turned off, or a message
         // queued before it, still sends what this phone no longer wants.
-        if (!Push.enabled || !Push.kindOn(a.kind)) return
+        // A push with a group comes from a server that applied the synced switches already.
+        if (!Push.enabled || (a.group == null && !Push.kindOn(a.kind))) return
         if (Push.foreground && Push.viewing.let { it == a.key || it == Push.shownAs(a.key) }) return
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
@@ -102,7 +101,7 @@ object Alerts {
             .putExtra(EXTRA_SERVER, a.server)
             .putExtra(EXTRA_CHAT, a.open ?: a.session)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val n = NotificationCompat.Builder(context, channel(a.kind))
+        val n = NotificationCompat.Builder(context, NotifyChannels.id(NotifyChannels.group(a.group, a.kind)))
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(a.title)
             .setContentText(a.body)

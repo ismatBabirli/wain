@@ -499,6 +499,10 @@ fun SecretItemLine(item: Item.Secret) {
     val store = LocalStore.current
     val key = LocalCallSession.current
     item.restart?.let { return RestartLine(it) }
+    item.notify?.let { set ->
+        if (key != null) NotifySetLine(key.server, set)
+        return
+    }
     item.login?.let { return LoginAnswerLine(it, key?.server) }
     item.askedSite?.let { return LoginAskedLine(it, key) }
     val answer = item.answer

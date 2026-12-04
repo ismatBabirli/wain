@@ -1,6 +1,8 @@
 package com.wainhq.wain.store
 
 import android.content.Context
+import android.content.SharedPreferences
+import com.wainhq.wain.model.NotifyState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -182,6 +184,11 @@ class Store(private val context: Context) {
     val botState = BotState()
     /** Server sessions' own browsers, watched and driven (#168): StoreBrowser.kt. */
     val browserState = BrowserState()
+
+    /** Each alert-deciding server's switches and chats' own settings (#224): StoreNotify.kt. */
+    val notify = mutableStateMapOf<String, NotifyState>()
+    /** Where Push keeps this phone's switches, the old per-kind ones included. */
+    internal val pushPrefs: SharedPreferences get() = context.getSharedPreferences("push", Context.MODE_PRIVATE)
 
     /** Each server's newest usage reading per agent, from `live_state` and `usage_changed`. */
     val usage = mutableStateMapOf<String, List<UsageReading>>()
@@ -423,6 +430,7 @@ class Store(private val context: Context) {
         downSince.remove(id)
         unreachable.remove(id)
         shared.remove(id)
+        notify.remove(id)
     }
 
     /**
@@ -497,6 +505,8 @@ class Store(private val context: Context) {
             // A server that stopped answering may be this phone's network, not the server.
             if (state is ConnState.Waiting && ::network.isInitialized) network.suspect()
             if (state == ConnState.Connected) scope.launch { connected(s.id) }
+            // Read again on the next connect; a copy held meanwhile could carry stale switches.
+            else notify.remove(s.id)
         }
         c.onEvent = { name, frame -> handle(s.id, name, frame) }
         c.onFrame = { browserFrame(s.id, it) }
@@ -623,6 +633,7 @@ class Store(private val context: Context) {
         scope.launch { loadBots(server) }
         scope.launch { loadShared(server) }
         onConnected.forEach { it(server) }
+        if (alertsOn(server)) scope.launch { readNotify(server) }
         // Heard on the old socket, so older than the read below; a read never moves `modified`, so a stale `completed` would win.
         statuses.keys.removeAll { it.server == server }
         loadIndex(server)
@@ -1156,6 +1167,7 @@ class Store(private val context: Context) {
             "routines_changed" -> routinesRevision++
             "library_changed" -> libraryRevision++
             "usage_changed" -> usage[server] = UsageReading.list(payload["usage"])
+            "notify_changed" -> NotifyState.decode(payload)?.let { putNotify(server, it) }
             // Any client saved or dropped a draft, the CLI included: the drafts view reads again.
             "drafts_changed" -> draftsRevision++
             // Saved secrets moved on that server, from any client or a card.

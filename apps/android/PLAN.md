@@ -124,10 +124,16 @@ reads and drives it over the same WebSocket the desktop and iOS use
   (`/api/push/register` with `platform: "android"`) into a handle each server
   gets with `push_register`, exactly as iOS hands its APNs handle over; the
   server needs no change. Alerts are FCM data messages drawn by the app: a
-  channel per kind, Allow and Deny, a question's options (three at most, or
-  none and the tap opens the app) and Reply, answered on the store's socket or
-  one of its own, with no app coming forward. A tap opens the chat (`open`
-  where a bot's task alerts). Settings → Notifications holds the switches.
+  channel per switch (filed by the push's `group`, else its kind), Allow and
+  Deny, a question's options (three at most, or none and the tap opens the
+  app) and Reply, answered on the store's socket or one of its own, with no
+  app coming forward. A tap opens the chat (`open` where a bot's task
+  alerts). **A server whose welcome says `alerts` decides every alert
+  (#224)**: Settings → Notifications draws its four switches, synced across
+  devices by their `at` (`store/StoreNotify.kt`), and the chats a bot gave a
+  setting of their own; a chat with one carries a bell after its name. An
+  older server keeps the per-kind switches the phone set before, still sent
+  as `off`, but no longer drawn.
   The chat open while the app is in front is told to its server
   (`set_viewing`, Presence.kt, #60), which then alerts no other device for
   it; the background says `[]`, a reconnect says it again, and an older

@@ -132,6 +132,17 @@ phone reads and drives it over the same WebSocket the desktop uses
   chat cached waits on its server's index and bots, then opens its own page.
   Coming back from the background, a link, a tap first or ten seconds and the
   list stays. Nothing opens by itself with it Off, one bot or not.
+- **A server whose welcome says `alerts` decides every alert** (#224): the
+  phone draws, never judges. Settings › Notifications shows its four switches
+  and the chats a bot gave their own setting, with Reset; the switches live on
+  each server (`notify_state`, `notify_changed`) and the newest by `at` is
+  carried to any server holding an older copy (`Store.notify`). Such a server
+  is told no `off` kinds. A chat with its own setting carries a bell after its
+  name, explained by a long press, and a bot's change leaves a line with Undo
+  (Notify.swift, iOS-only, since the Island compiles Store and Wire). Marks
+  follow `completed` as before, and the icon badge is the Home and Bots tab
+  badges summed. An older server keeps the per-kind switches the phone set
+  before, sent as `off`, no longer drawn.
 - **Pairing** by paste or by QR, and every server's name, token and removal
   in one Settings screen.
 - **Shared machines** (#847): a paired server that shares its list

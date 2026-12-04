@@ -40,7 +40,7 @@ To change notifications for one chat, ask a bot: "mute Designer for two hours", 
 A bot's setting covers its chat and every task it starts. A task's setting ends when the task is settled. A setting can also end by itself at a time you gave.
 
 - The chat where you asked shows a line saying what changed, such as "Notifications · Muted Designer", with **Undo**.
-- A bell after the chat's name in the sidebar and on its tab says it has its own setting: crossed out when muted, with rays for Everything. Hover it to see since when, what still comes through and which bot you asked.
+- A bell after the chat's name in the sidebar and on its tab says it has its own setting: crossed out when muted, with rays for Everything. Hover it to see since when, what still comes through and which bot you asked. On a phone the bell follows the name in the Bots and Tasks lists and in the chat's title; long-press the row to read the same.
 - **Settings → Notifications** lists every chat with its own setting. **Reset** puts one back on the switches.
 
 The bot does this with [`wain notify`](/cli/notify).
@@ -152,7 +152,9 @@ The [Wain app for iPhone]({{app-store}}) gets push alerts from every server it h
 - If an answer sent from an alert fails, a new alert says so: "Couldn't send your answer: … Tap to answer in Wain."
 - While the iPhone app is open on a chat, that chat's alerts are not shown.
 
-Turn alerts on or off in the iPhone app's Settings → Notifications: **Allow notifications**, then one switch per kind under **Tell me when**: **A task is done**, **A task needs permission**, **A task asks a question** and **A PR is ready to merge**. If iOS itself has notifications off for Wain, the page says so and links to iOS Settings.
+Turn alerts on or off in the iPhone app's Settings → Notifications. **Allow notifications** is for that iPhone alone. Under it are the same four switches as on your computer, under **Notify me about**, and the chats with their own setting, each with **Reset**. If iOS itself has notifications off for Wain, the page says so and links to iOS Settings. The Android app's Settings → Notifications holds the same switches and list, and files each kind in its own Android notification channel.
+
+The iPhone app's icon badge counts what its Home and Bots tabs do: tasks waiting on you and bots with a reply for you. Messages between bots and tasks add nothing to it.
 
 What stays quiet on the iPhone:
 
@@ -167,6 +169,6 @@ Alerts go from your server to Apple through a relay on wainhq.com, which holds W
 
 - A banner disappears after a minute if you don't click it.
 - A chat's own setting can only be set by asking a bot, not from Settings.
-- Wain on a server older than this release notifies you the old way: every finished turn, with no switches.
+- Wain on a server older than this release notifies you the old way: every finished turn, with no switches. The phones show no switches for it and keep the per-kind ones you set before.
 - Your phones don't hear when one of your computers goes offline.
 - Shortcuts here can be changed in Settings → Shortcuts.
