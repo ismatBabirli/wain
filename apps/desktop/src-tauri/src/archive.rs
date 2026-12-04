@@ -871,6 +871,11 @@ async fn restore_repo(repo: &RepoPart, id: &str, bundle: &Path, project: &str, c
     let prefix = format!("refs/wain-archive/{id}");
     let fetched = async {
         git(project_dir, &["fetch", "-q", "--no-tags", bundle, &format!("{prefix}/*:{prefix}/*")]).await?;
+        // With no remote on either side the check above proved nothing, and a
+        // self-contained bundle verifies anywhere.
+        if repo.remote.is_none() && undo.cloned.is_none() && !shares_history(project_dir, &repo.head).await? {
+            bail!("{project} is a checkout of something else; restore into another folder");
+        }
         place_checkout(repo, project_dir, cwd, undo).await
     }
     .await;
@@ -880,6 +885,18 @@ async fn restore_repo(repo: &RepoPart, id: &str, bundle: &Path, project: &str, c
         }
     }
     fetched
+}
+
+/// Whether a branch at `dir` shares a first commit with `head`, which is what
+/// makes two checkouts with no remote one repo. One with no branch yet holds
+/// nothing to clash with.
+async fn shares_history(dir: &Path, head: &str) -> Result<bool> {
+    let ours = git(dir, &["rev-list", "--max-parents=0", "--branches"]).await?;
+    if ours.is_empty() {
+        return Ok(true);
+    }
+    let theirs = git(dir, &["rev-list", "--max-parents=0", head]).await?;
+    Ok(theirs.lines().any(|root| ours.lines().any(|r| r == root)))
 }
 
 async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &mut Undo) -> Result<()> {
@@ -1196,6 +1213,49 @@ mod tests {
         let restored = round_trip(&item, &from, &to, None, &root.join("src")).await;
         assert_eq!(restored.cwd, item.project_path);
         check_checkout(Path::new(&restored.cwd), "main");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// With no `origin` on either side, only shared history says it is one repo.
+    #[tokio::test]
+    async fn a_repo_with_no_remote_comes_back_only_into_its_own_history() {
+        let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
+        let (item, from) = source(&root, None).await;
+        let project = Path::new(&item.project_path);
+        sh(project, &["remote", "remove", "origin"]);
+        let staging = Staging::new("test-archive").unwrap();
+        let (manifest, files) = collect(&item, &from, &staging.0).await.unwrap();
+        assert_eq!(manifest.repo.remote, None);
+        let mut bytes = Vec::new();
+        write_tar(&manifest, files, &mut bytes).unwrap();
+
+        let to = homes(&root.join("fresh"));
+        let restore = |into: PathBuf| {
+            let bytes = bytes.clone();
+            let to = &to;
+            async move {
+                let staging = Staging::new("test-restore").unwrap();
+                unpack(bytes.as_slice(), &staging.0).unwrap();
+                let into = into.to_str().unwrap().to_string();
+                restore_into(read_manifest(&staging.0).unwrap(), &staging.0, to, Some(into)).await.map(|(item, _)| item)
+            }
+        };
+
+        let stranger = root.join("stranger");
+        std::fs::create_dir_all(&stranger).unwrap();
+        sh(&stranger, &["init", "-q"]);
+        std::fs::write(stranger.join("x.txt"), "x\n").unwrap();
+        sh(&stranger, &["add", "-A"]);
+        sh(&stranger, &["commit", "-q", "-m", "unrelated"]);
+        let err = restore(stranger.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("something else"), "{err:#}");
+        assert!(sh(&stranger, &["branch", "--list", "worktree-brisk-ivory"]).is_empty());
+
+        let copy = root.join("copy");
+        sh(&root, &["clone", "-q", project.to_str().unwrap(), copy.to_str().unwrap()]);
+        sh(&copy, &["remote", "remove", "origin"]);
+        let restored = restore(copy).await.unwrap();
+        check_checkout(Path::new(&restored.cwd), "worktree-brisk-ivory");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
