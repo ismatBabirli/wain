@@ -1,7 +1,8 @@
 /// One entry in the titlebar's row: `chat`, `changes`, the `files` stand-in
 /// drawn while no file is open, `blank:<n>` for a new browser tab awaiting its
-/// URL, `page:<id>` and `file:<path>`; in a bot's row, `pick:<id>` for a Diff
-/// or Files pick (#892) and `pickfile:<id>:<path>` for a file one opened.
+/// URL, `page:<id>`, `file:<path>` and `changesFile`, the Changes tab (#248);
+/// in a bot's row, `pick:<id>` for a Diff or Files pick (#892) and
+/// `pickfile:<id>:<path>` for a file one opened.
 export type TabKey = string;
 
 /// What a key stands for, so an entry arriving can take the slot of one of
@@ -53,6 +54,8 @@ export type ClosedTab = {
   pick?: { kind: "changes" | "files"; target: string };
   /// A file a pick opened: the store it lives in, since the row's own is not.
   file?: { store: string; path: string };
+  /// The Changes tab's file, and the session whose changes it showed.
+  changes?: { session: string; path: string };
   at?: number;
 };
 
