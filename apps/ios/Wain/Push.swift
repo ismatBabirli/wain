@@ -37,21 +37,12 @@ final class Push: NSObject, UNUserNotificationCenterDelegate {
 
     static var enabled: Bool { UserDefaults.standard.object(forKey: allowKey) as? Bool ?? true }
 
-    /// Each kind a server can send, as its switch in Settings says it. All on until turned off.
-    static let kinds: [(kind: String, label: String)] = [
-        ("done", "A task is done"), ("permission", "A task needs permission"),
-        ("question", "A task asks a question"), ("ready", "A PR is ready to merge"),
-    ]
-    static func key(_ kind: String) -> String { "notify.\(kind)" }
+    /// Each kind a server can send, as its switch said it before #224. A server from before
+    /// then is still told which are off; their switches are no longer drawn.
+    static let kinds = ["done", "permission", "question", "ready"]
     /// The kinds turned off, which every server is told, so a kind added later reaches this phone.
     private var off: [String] {
-        Self.kinds.map(\.kind).filter { UserDefaults.standard.object(forKey: Self.key($0)) as? Bool == false }
-    }
-
-    /// A kind's switch moved: every server up now hears the new list.
-    func kindsChanged() {
-        guard Self.enabled, let handle else { return }
-        for s in store?.servers ?? [] where store?.serverState[s.id] == .connected { give(handle, to: s.id) }
+        Self.kinds.filter { UserDefaults.standard.object(forKey: "notify.\($0)") as? Bool == false }
     }
 
     /// wainhq.com, or `-pushRelay <url>` at launch for a local relay.
@@ -125,6 +116,9 @@ final class Push: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func give(_ handle: String, to server: UUID) {
+        // A server that decides alerts applies the synced switches itself (#224); the old
+        // per-kind ones are kept for a server from before them.
+        let off = store?.alertsOn(server) == true ? [] : off
         Task {
             _ = try? await store?.call(server, "push_register", [
                 "handle": .string(handle), "tag": .string(server.uuidString), "off": .array(off.map(JSON.string)),

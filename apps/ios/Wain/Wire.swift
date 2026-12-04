@@ -175,6 +175,9 @@ struct Welcome: Decodable {
     let issueLinks: Int?
     /// It makes a bot from a template (`create_template_bot`, #192); absent from a server to update.
     var botTemplates: Int? = nil
+    /// It decides every alert and keeps the reader's switches and chats' own settings (#224):
+    /// `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
+    var alerts: Int? = nil
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }
@@ -732,6 +735,80 @@ struct RestartCut: Decodable, Hashable {
     }
 }
 
+/// The reader's four notification switches (#224), one set for every device. `at` is when
+/// they were last set, so the newest copy any server holds is carried to the others.
+struct Toggles: Codable, Equatable {
+    var asks = true
+    var messages = true
+    var ready = true
+    var failures = true
+    var at: String?
+
+    init(asks: Bool = true, messages: Bool = true, ready: Bool = true, failures: Bool = true, at: String? = nil) {
+        (self.asks, self.messages, self.ready, self.failures, self.at) = (asks, messages, ready, failures, at)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        asks = (try? c.decode(Bool.self, forKey: "asks")) ?? true
+        messages = (try? c.decode(Bool.self, forKey: "messages")) ?? true
+        ready = (try? c.decode(Bool.self, forKey: "ready")) ?? true
+        failures = (try? c.decode(Bool.self, forKey: "failures")) ?? true
+        at = try? c.decodeIfPresent(String.self, forKey: "at")
+    }
+
+    var json: JSON {
+        .object(["asks": .bool(asks), "messages": .bool(messages), "ready": .bool(ready), "failures": .bool(failures),
+                 "at": at.map(JSON.string) ?? .null])
+    }
+}
+
+/// A chat with a notification setting of its own, which a bot set when the reader asked.
+/// `chat` is a session id, or `bot:<id>` for a bot; `mode` is `everything`, `muted` or
+/// `mutedCompletely`, kept as its string so one this build cannot spell costs nothing.
+struct ChatSetting: Codable, Hashable {
+    let chat: String
+    let mode: String
+    let since: String
+    var until: String?
+    var by: String?
+
+    /// Not yet run out, and in a mode this build can draw: a timed one the server has not
+    /// dropped yet counts as gone.
+    func live(_ now: Date = .now) -> Bool {
+        ["everything", "muted", "mutedCompletely"].contains(mode) && (until.flatMap(parseDate).map { $0 > now } ?? true)
+    }
+}
+
+/// What `notify_state` answers and `notify_changed` carries.
+struct NotifyState: Decodable, Equatable {
+    var toggles = Toggles()
+    var chats: [ChatSetting] = []
+
+    init(toggles: Toggles = Toggles(), chats: [ChatSetting] = []) { (self.toggles, self.chats) = (toggles, chats) }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        toggles = (try? c.decode(Toggles.self, forKey: "toggles")) ?? Toggles()
+        chats = ((try? c.decode([LenientChat].self, forKey: "chats")) ?? []).compactMap(\.setting)
+    }
+
+    private struct LenientChat: Decodable {
+        let setting: ChatSetting?
+        init(from decoder: Decoder) { setting = try? ChatSetting(from: decoder) }
+    }
+}
+
+/// The line a bot's `wain notify set` leaves in the chat where the reader asked. `mode` nil is
+/// back on the switches; `previous` is what it replaced, which Undo puts back.
+struct NotifySet: Decodable, Hashable {
+    let chat: String
+    let name: String
+    let mode: String?
+    let until: String?
+    let previous: ChatSetting?
+}
+
 /// A picture on a prompt or a tool result. `path` is the archived copy under
 /// `~/.wain/attachments`, read through the server's `/file`.
 struct ImageRef: Decodable, Hashable {
@@ -804,6 +881,8 @@ enum Payload: Decodable {
     case loginRequested(LoginRequest)
     case loginAnswered(LoginAnswer)
     case restartCut(RestartCut)
+    /// A bot set or cleared a chat's own notification setting (#224), logged where the reader asked.
+    case notifySet(NotifySet)
     case error(String)
     case other(String)
 
@@ -897,6 +976,8 @@ enum Payload: Decodable {
                 self = .loginAnswered(try LoginAnswer(from: decoder))
             case "restart_cut":
                 self = .restartCut(try RestartCut(from: decoder))
+            case "notify_set":
+                self = .notifySet(try NotifySet(from: decoder))
             default:
                 self = .other(type)
             }

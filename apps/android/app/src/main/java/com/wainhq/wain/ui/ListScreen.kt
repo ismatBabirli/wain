@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.chatSetting
 import androidx.compose.material.icons.outlined.Circle
 import com.wainhq.wain.wire.decodeList
 import com.wainhq.wain.store.DraftItem
@@ -316,12 +317,9 @@ private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onCli
         }
         for (level in 0 until row.depth) Elbow(own = level == row.depth - 1, runsOn = runsOn(rows, i, level))
         mark?.let { Box(Modifier.padding(end = 6.dp)) { PrGlyph(it) } }
-        Text(
-            item.title.ifEmpty { "Untitled" },
-            Modifier.weight(1f),
-            style = Wain.Font.body.copy(color = Wain.text.copy(alpha = 0.88f)),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        BellTitle(
+            item.title.ifEmpty { "Untitled" }, store.chatSetting(row.key.server, row.key.id),
+            Wain.Font.body.copy(color = Wain.text.copy(alpha = 0.88f)), Modifier.weight(1f),
         )
         Box(Modifier.widthIn(min = 36.dp), contentAlignment = Alignment.CenterEnd) {
             when {

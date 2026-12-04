@@ -1,5 +1,7 @@
 package com.wainhq.wain.wire
 
+import com.wainhq.wain.model.ChatSetting
+import com.wainhq.wain.model.NotifySet
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -53,6 +55,11 @@ data class Welcome(
     val issueLinks: Int? = null,
     /** It makes a bot from a template (`create_template_bot`, #192); absent from a server to update. */
     val botTemplates: Int? = null,
+    /**
+     * It decides every alert and keeps the reader's switches and chats' own settings (#224):
+     * `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
+     */
+    val alerts: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)
@@ -348,6 +355,8 @@ sealed interface Payload {
     data class LoginRequested(val request: LoginRequest) : Payload
     data class LoginAnswered(val answer: LoginAnswer) : Payload
     data class RestartCutLine(val cut: RestartCut) : Payload
+    /** A bot set or cleared a chat's own notification setting (#224), logged where the reader asked. */
+    data class NotifySetLine(val set: NotifySet) : Payload
     data class BackgroundTasks(val tasks: List<BackgroundTask>) : Payload
     /** A subagent or backgrounded shell's lifecycle; which run is on the event's `subagent`. */
     data class SubagentStarted(val agentId: String, val label: String?, val description: String?) : Payload
@@ -426,6 +435,12 @@ sealed interface Payload {
             "browser_login_answered" -> LoginAnswered(wireJson.decodeFromJsonElement(LoginAnswer.serializer(), o))
             "restart_cut" -> RestartCutLine(
                 RestartCut(o["outcome"].str ?: return null, o["cause"].str ?: "restart", o["subagents"].arr.size, o["at"].str),
+            )
+            "notify_set" -> NotifySetLine(
+                NotifySet(
+                    o["chat"].str ?: return null, o["name"].str ?: return null, o["mode"].str, o["until"].str,
+                    decodeOrNull<ChatSetting>(o["previous"]),
+                ),
             )
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
