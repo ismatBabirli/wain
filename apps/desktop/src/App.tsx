@@ -86,6 +86,7 @@ import {
 import {
   adoptLegacyWidth,
   CHAT_MIN,
+  chatFrame,
   NEW_TASKS_KEY,
   OPEN_KEY,
   openFor,
@@ -1296,7 +1297,7 @@ function App() {
   /// case: the pane steps aside rather than squeeze either, and is back once
   /// the window widens. A split keeps no chat floor, so it never steps aside.
   const panelShown =
-    panelOpen && !pageOpen && panelFits(viewportW, sidebarDrawn, activeGroup ? 0 : CHAT_MIN);
+    panelOpen && !pageOpen && panelFits(viewportW, sidebarDrawn, activeGroup ? 0 : CHAT_MIN + chatFrame(collapsed, true));
 
   const selectedBot = useMemo(() => {
     // The held transcript answers too: a session an agent switch just started
@@ -1348,7 +1349,7 @@ function App() {
   // floor there would refuse the layout the reader asked for. The crew column
   // rides on top of it because it is fixed-width and never gives any back.
   const mainGroup = activeGroup;
-  useChatColumnFloor(!mainGroup, crewDrawn && crewBeside ? CREW_W : 0);
+  useChatColumnFloor(!mainGroup, (crewDrawn && crewBeside ? CREW_W : 0) + chatFrame(collapsed, panelShown));
 
   // The composer says where it sends whenever that is not the transcript
   // under it — a grid's focused pane. One box under several conversations is
