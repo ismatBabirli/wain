@@ -547,10 +547,11 @@ wain bot library ls            # docs and filed items; --json
 wain bot library rm <id|url|path>
 ```
 
-A bot's Library sits in its More tab: every file in its `docs/` folder, listed
-on its own, and the links and files filed here. File what the user will come
-back to that lives outside `docs/`: a dashboard or a page you host, or a
-report, image or video somewhere on this machine. A file stays where it is,
+A bot's Library sits in its More tab: every document, image and video in its
+`docs/` folder, listed on its own, and the links and files filed here. Code,
+data and fonts in `docs/` are not listed. File what the user will come back to
+that lives outside `docs/`: a dashboard or a page you host, or a report, image
+or video somewhere on this machine. A file stays where it is,
 and drops out of the Library if it is deleted. Filing one already there
 retitles it. Run from a bot's chat, every verb acts on that bot; `--bot` names
 another.
