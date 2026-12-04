@@ -1,10 +1,10 @@
 import { useRef } from "react";
 
 import { useTheme } from "@/hooks/useTheme";
-import { resolvedModeFor, THEMES } from "@/lib/theme";
+import { resolvedModeFor, THEMES, type ThemeName } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
-/// Every palette as a named square, picked by looking at it. Settings' Theme row
+/// Every palette as a named tile, picked by looking at it. Settings' Theme row
 /// and the demo pages' theme bar draw the same one.
 ///
 /// Each swatch carries `data-theme` and `data-mode` itself, so the palette blocks in
@@ -16,6 +16,15 @@ import { cn } from "@/lib/utils";
 /// name says which one it is, and both are wanted at once. It also puts the name
 /// inside the button, so the accessible name is the visible one. `compact` drops
 /// them for a small square, where the name moves to `aria-label`.
+/// Each palette's own mark on its tile, as the Theme board draws it.
+const MARK: Record<ThemeName, string> = {
+  default: "bg-accent-command",
+  catppuccin: "bg-accent-mention",
+  gruvbox: "bg-accent-command",
+  "one-dark-pro": "bg-accent-mention",
+  cobalt2: "bg-accent-command",
+};
+
 export default function ThemeSwatches({
   labelledBy,
   label,
@@ -37,9 +46,9 @@ export default function ThemeSwatches({
       aria-labelledby={labelledBy}
       aria-label={label}
       onKeyDown={onKeyDown}
-      className={cn("flex items-start", compact ? "gap-2" : "gap-3")}
+      className={cn("flex flex-wrap items-start", compact ? "gap-2" : "gap-2.5")}
     >
-      {THEMES.map(({ id: name, label }, i) => (
+      {THEMES.map(({ id: name, label, darkOnly }, i) => (
         <button
           key={name}
           ref={(el) => {
@@ -53,26 +62,44 @@ export default function ThemeSwatches({
           onClick={() => setTheme(name)}
           className="group flex cursor-pointer flex-col items-center gap-1.5 outline-none"
         >
-          <span
-            data-theme={name}
-            // What clicking it gives: the reader's chosen mode as this
-            // theme renders it, not the document's. On a dark-only theme the
-            // document is dark while a light reader stays light, and every
-            // other swatch has to say so.
-            data-mode={resolvedModeFor(name, mode)}
-            className={cn(
-              "theme-swatch rounded-md border transition-colors",
-              compact ? "size-8" : "size-12",
-              // An outline, not a ring: a ring's offset is painted in a
-              // colour, and the page under it is glass with no fill to match.
-              theme === name
-                ? "border-transparent outline-2 outline-offset-2 outline-ring"
-                : "border-border group-hover:border-muted-foreground/60 group-focus-visible:border-ring",
-            )}
-          />
+          {compact ? (
+            <span
+              data-theme={name}
+              // What clicking it gives: the reader's chosen mode as this
+              // theme renders it, not the document's.
+              data-mode={resolvedModeFor(name, mode)}
+              className={cn(
+                "theme-swatch size-8 rounded-md border transition-colors",
+                // An outline, not a ring: a ring's offset is painted in a
+                // colour, and the page under it is glass with no fill to match.
+                theme === name
+                  ? "border-transparent outline-2 outline-offset-2 outline-ring"
+                  : "border-border group-hover:border-muted-foreground/60 group-focus-visible:border-ring",
+              )}
+            />
+          ) : (
+            // Both modes side by side, light first, each painted by its own
+            // palette block: a dark-only theme is one dark tile.
+            <span
+              className={cn(
+                "flex h-14 w-22 rounded-lg p-[3px] transition-shadow",
+                theme === name
+                  ? "ring-2 ring-foreground"
+                  : "ring-1 ring-border group-hover:ring-muted-foreground/60 group-focus-visible:ring-2 group-focus-visible:ring-ring",
+              )}
+            >
+              <span className="flex grow overflow-clip rounded-[7px]">
+                {(darkOnly ? ["dark"] : ["light", "dark"]).map((m) => (
+                  <span key={m} data-theme={name} data-mode={m} className="flex grow basis-0 items-end bg-background p-1.5">
+                    <span className={cn("h-1.5 w-[22px] rounded-[3px]", MARK[name])} />
+                  </span>
+                ))}
+              </span>
+            </span>
+          )}
           {!compact && (
             <span
-              className={cn("text-ui", theme === name ? "text-foreground" : "text-muted-foreground")}
+              className={cn("text-xs leading-4", theme === name ? "font-medium text-foreground" : "text-muted-foreground")}
             >
               {label}
             </span>

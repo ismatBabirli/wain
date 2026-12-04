@@ -62,6 +62,10 @@ pub struct Saved {
     /// control plane, never added by hand, and drawn as no row of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<String>,
+    /// The `os` its last welcome said, so Settings draws the right machine
+    /// while it is off or unreachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
     /// Fields a newer build wrote, carried back untouched — the index's own
     /// `unknown` bargain, since this file is rewritten whole too.
     #[serde(flatten)]
@@ -667,6 +671,7 @@ pub async fn add(name: String, address: String, token: Option<String>) -> Result
                 ignored: None,
                 boat: None,
                 cloud: None,
+                os: None,
                 unknown: Default::default(),
             };
             (saved, Some(token))
@@ -693,6 +698,7 @@ pub async fn add(name: String, address: String, token: Option<String>) -> Result
                 ignored: None,
                 boat: None,
                 cloud: None,
+                os: None,
                 unknown: Default::default(),
             };
             (saved, token)
@@ -882,6 +888,7 @@ mod tests {
             ignored: None,
             boat: None,
             cloud: None,
+            os: None,
             unknown: Default::default(),
         };
         tunnels().insert(saved.id.clone(), ssh::Tunnel::standing_in(dead_port));
@@ -905,6 +912,7 @@ mod tests {
             ignored: None,
             boat: None,
             cloud: None,
+            os: None,
             unknown: Default::default(),
         };
         let list = || vec![saved("task", false), saved("idle", false), saved("off-task", true)];
@@ -953,6 +961,7 @@ mod tests {
             ignored: None,
             boat: None,
             cloud: None,
+            os: None,
             unknown: Default::default(),
         };
         let list = [saved("a1", "vps"), saved("b2", "box"), saved("c3", "box"), saved("d4", "a1")];

@@ -1,4 +1,4 @@
-import { Globe } from "lucide-react";
+import { Check, Copy, Globe } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import AppStoreQr from "@/components/AppStoreQr";
@@ -6,6 +6,7 @@ import CommandChip from "@/components/settings/CommandChip";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import Spinner from "@/components/ui/spinner";
+import { useCopied } from "@/hooks/useCopied";
 import { openAppStore } from "@/lib/appStore";
 import { invoke, listen } from "@/lib/transport";
 import type { RemoteAccess } from "@/types/events";
@@ -34,6 +35,7 @@ export default function PairPhoneDialog({
   const [error, setError] = useState<string | null>(null);
   const [old, setOld] = useState(false);
   const [turningOn, setTurningOn] = useState(false);
+  const [copied, copy] = useCopied<"address" | "token">();
 
   useEffect(() => {
     let live = true;
@@ -123,6 +125,28 @@ export default function PairPhoneDialog({
             )}
           </div>
         )}
+        {address && (
+          // Both halves of another Mac's Add server form. The token is
+          // fetched on Copy alone and never held here.
+          <div className="flex flex-col gap-1.5">
+            <p className="text-ui text-muted-foreground">Another computer adds it in Add server with this address and token.</p>
+            <div className="flex h-8 w-full min-w-0 items-center rounded-md border border-border dark:border-input">
+              <code className="flex-1 truncate pl-3 font-mono text-code text-foreground">{address}</code>
+              <CopyIcon label="Copy address" done={copied === "address"} onClick={() => void copy(address, "address")} />
+              <span aria-hidden className="h-full w-px bg-border dark:bg-input" />
+              <code className="w-20 shrink-0 truncate pl-3 font-mono text-code text-muted-foreground">••••••</code>
+              <CopyIcon
+                label="Copy token"
+                done={copied === "token"}
+                onClick={() =>
+                  void invoke<string>("remote_access_token", {}, server)
+                    .then((token) => copy(token, "token"))
+                    .catch(console.error)
+                }
+              />
+            </div>
+          </div>
+        )}
         <AppStoreLine />
       </DialogContent>
     </Dialog>
@@ -145,5 +169,18 @@ function AppStoreLine() {
         .
       </p>
     </div>
+  );
+}
+
+function CopyIcon({ label, done, onClick }: { label: string; done: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      onClick={onClick}
+      className="mx-1 flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+    >
+      {done ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+    </button>
   );
 }

@@ -2470,7 +2470,14 @@ botTemplates: boolean,
  * The server sends `alert` and keeps the reader's notification switches
  * (#224). False until it first connects, and from one older.
  */
-alerts: boolean, };
+alerts: boolean, 
+/**
+ * What machine it is, for Settings' icon: the live welcome's word, else
+ * the last one saved, else `Server`.
+ */
+kind: ServerKind, };
+
+export type ServerKind = "mac" | "linux" | "windows" | "boat" | "cloud" | "server";
 
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronsUpDown, Mail, UserRound } from "lucide-react";
+import { Mail, UserRound } from "lucide-react";
 
 import { markSignOut } from "@/components/AccountGate";
 import GitHubIcon from "@/components/GitHubIcon";
@@ -98,7 +98,7 @@ function SignInRow() {
     <button
       type="button"
       onClick={askSignIn}
-      className="mb-3 flex w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-(--fill-soft,var(--sidebar-accent))"
+      className="mb-1 flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-(--fill-soft,var(--sidebar-accent))"
     >
       <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted-foreground/15 text-muted-foreground">
         <UserRound className="size-4" />
@@ -120,8 +120,8 @@ const PROVIDERS = [
 const EMAIL = { id: "email", label: "email", Icon: Mail };
 
 /// The Wain account the app is signed in to (#874, #1277, #1314), at the top
-/// of Settings' list: picture or initials, name and email. Its menu says how
-/// the account signs in and offers Sign out, which forgets the account,
+/// of Settings' list: picture or initials, name and how it signs in. Its menu
+/// names the email and offers Sign out, which forgets the account,
 /// leaves this machine's link alone, and lands on the sign-in gate. Signed
 /// out, after Skip, it is a Sign in row instead; a dev build with no gate
 /// draws nothing.
@@ -144,17 +144,18 @@ export default function AccountCard() {
         <DropdownMenuTrigger asChild>
           <button
             type="button"
-            className="mb-3 flex w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-(--fill-soft,var(--sidebar-accent)) data-[state=open]:bg-(--fill-soft,var(--sidebar-accent))"
+            className="mb-1 flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-(--fill-soft,var(--sidebar-accent)) data-[state=open]:bg-(--fill-soft,var(--sidebar-accent))"
           >
             <AccountAvatar user={user} className="size-7" />
-            <div className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate text-ui font-medium text-foreground">{user.name}</span>
-              {user.email && <span className="truncate text-xs text-muted-foreground">{user.email}</span>}
+            <div className="flex min-w-0 flex-1 flex-col gap-px">
+              <span className="truncate text-ui leading-4 font-medium text-foreground">{user.name}</span>
+              <span className="truncate text-xs leading-[15px] text-muted-foreground">
+                Signed in with {ways.map((w) => w.label).join(" and ")}
+              </span>
             </div>
-            <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
           </button>
         </DropdownMenuTrigger>
-        {/* The row already says who; the menu says only how, and the way out. */}
+        {/* The row already says who and how; the menu says where, and the way out. */}
         <DropdownMenuContent align="start" className="w-(--radix-dropdown-menu-trigger-width)">
           <DropdownMenuLabel className="flex items-center gap-2 font-normal text-muted-foreground">
             <span className="flex shrink-0 items-center gap-1">
@@ -162,7 +163,7 @@ export default function AccountCard() {
                 <w.Icon key={w.id} className="size-3.5" />
               ))}
             </span>
-            <span className="truncate">Signed in with {ways.map((w) => w.label).join(" and ")}</span>
+            <span className="truncate">{user.email ?? user.name}</span>
           </DropdownMenuLabel>
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => setAsking(true)}>Sign out…</DropdownMenuItem>
