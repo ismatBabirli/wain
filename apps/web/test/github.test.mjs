@@ -6,13 +6,13 @@ import { after, before, describe, test } from "node:test";
 
 import pg from "pg";
 
-import { fakeBoat } from "./fake-boat.mjs";
 import { APP_PAGE, fakeGitHub } from "./fake-github.mjs";
+import { openInstabox } from "./fake-instabox.mjs";
 import { nextDev } from "./next-dev.mjs";
 
 /// Wain Cloud's GitHub App (#254): connecting GitHub owners to Wain orgs, and
 /// the per-repo tokens Cloud machines trade their grants for, under a real
-/// `next dev` against a faked GitHub and boat. The connected half reads and
+/// `next dev` against a faked GitHub and Instabox. The connected half reads and
 /// writes Better Auth's tables, so it needs a throwaway Postgres it may
 /// migrate, as `expiry.test.mjs` says how to start:
 ///
@@ -33,8 +33,7 @@ const skip = !DB ? "set WAIN_TEST_DATABASE_URL to a throwaway Postgres" : !local
 
 const APP_ID = "4242";
 const SECRET = "cloud-secret";
-const BOAT_KEY = "boat_test";
-const BOAT_ORG = "wain-cloud-org";
+const PLAN = { image: "wain-cloud", port: 7417, idleSeconds: 900 };
 const MACHINE_PERMISSIONS = {
   contents: "write",
   pull_requests: "write",
@@ -95,7 +94,7 @@ describe("without the GitHub App", () => {
       GITHUB_APP_ID: "",
       GITHUB_APP_PRIVATE_KEY: "",
       WAIN_CLOUD_SECRET: SECRET,
-      BOAT_API_KEY: BOAT_KEY,
+      INSTABOX_API_KEY: "ibk_test",
     });
   });
   after(() => app?.stop());
@@ -133,7 +132,7 @@ describe("with the GitHub App", { skip }, () => {
   const REPO = { app: 1001, readonly: 1002, unpicked: 1003, mine: 1004, mine2: 1005, elsewhere: 1006 };
 
   let app;
-  let boat;
+  let box;
   let gh;
   let db;
   let github;
@@ -237,7 +236,8 @@ describe("with the GitHub App", { skip }, () => {
     gh.users.set(OCTO, { login: "octo", push: new Set([REPO.app, REPO.mine, REPO.elsewhere]), admin: new Set(["acme"]) });
     gh.users.set(MONA, { login: "mona", push: new Set(), admin: new Set(), member: new Set(["acme"]) });
 
-    boat = await fakeBoat({ key: BOAT_KEY, org: BOAT_ORG });
+    const { instaboxProvider } = await import("../src/lib/cloud/instabox.ts");
+    box = await openInstabox({ instaboxProvider, plan: PLAN });
     const appEnv = {
       WAIN_GITHUB_API_URL: gh.url,
       GITHUB_APP_ID: APP_ID,
@@ -248,9 +248,8 @@ describe("with the GitHub App", { skip }, () => {
       ...env,
       ...appEnv,
       WAIN_CLOUD_SECRET: SECRET,
-      BOAT_API_KEY: BOAT_KEY,
-      BOAT_ORG: BOAT_ORG,
-      BOAT_API_URL: boat.url,
+      INSTABOX_API_KEY: "ibk_test",
+      INSTABOX_API_URL: box.box.url,
     });
     // `bind` runs in the machine plane's process; here it runs in this one.
     Object.assign(process.env, env, appEnv);
@@ -259,7 +258,7 @@ describe("with the GitHub App", { skip }, () => {
 
   after(async () => {
     await app?.stop();
-    await boat?.close();
+    await box?.close();
     await gh?.close();
     if (github) (await import("../src/lib/db.ts")).pool.end();
     if (db) {
@@ -436,7 +435,7 @@ describe("with the GitHub App", { skip }, () => {
   });
 
   // A machine for acme/app, as the machine plane makes one: bound, its grant
-  // signed, and the sandbox labelled with the grant's nonce.
+  // signed, and the machine tagged with the grant's nonce.
   let machine;
   let grant;
   const key = () => github.grantKey(SECRET);
@@ -461,7 +460,9 @@ describe("with the GitHub App", { skip }, () => {
     const lookup = gh.calls.filter((c) => c.path.endsWith("/access_tokens")).at(-1);
     assert.deepEqual(lookup.body, { repositories: ["app"], permissions: { metadata: "read" } });
     assert.ok([...gh.tokens.values()].every((t) => t.revoked));
-    machine = boat.add({ state: "ready", labels: { wain: "cloud", "wain-tag": bound.nonce } });
+    machine = await box.provider.create([], bound.nonce);
+    await box.settle();
+    box.setState(machine.id, "running");
 
     const refused = async (user, slug) => {
       const e = await github.bind(user, slug, key()).then(() => null, (e) => e);
@@ -554,15 +555,15 @@ describe("with the GitHub App", { skip }, () => {
     }
     assert.equal((await token(grant)).status, 200);
 
-    machine.state = "archived";
+    box.setState(machine.id, "stopped");
     assert.deepEqual(await lost(), {
       error: "github",
       reason: "machine_gone",
       repo: "acme/app",
       message: "Lost access to acme/app: this machine is no longer part of Wain Cloud.",
     });
-    machine.state = "ready";
-    boat.sandboxes.delete(machine.id);
+    box.setState(machine.id, "running");
+    box.box.machines.delete(machine.id);
     assert.equal((await lost()).reason, "machine_gone");
   });
 });

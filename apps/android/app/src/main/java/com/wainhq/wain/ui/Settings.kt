@@ -635,31 +635,48 @@ private fun StatusBox(title: String, needsYou: Boolean, detail: @Composable () -
 }
 
 /**
- * The newest stable releases on GitHub, read as the desktop's `servers.rs` reads them: `cli-v`
- * tags for a `wain-serve`, `v` tags for Wain on a Mac.
+ * The newest stable releases, read as the desktop's `servers.rs` reads them: the CLI's for a
+ * `wain-serve`, the app's for Wain on a Mac.
  */
 object Releases {
     var cli by mutableStateOf<String?>(null)
         private set
     var app by mutableStateOf<String?>(null)
         private set
-    private var read = 0L
+    private var readAt = 0L
 
-    /** At most hourly: unauthenticated, GitHub allows 60 reads an hour per address. */
+    /** R2's channel file and update feed, which release-cli.yml and release.yml write. */
+    const val CLI_FILE = "https://downloads.wainhq.com/cli/stable.json"
+    const val APP_FILE = "https://downloads.wainhq.com/updates/stable.json"
+    /** The fallback until the repo goes private (#268): every release tag. */
+    const val GITHUB = "https://api.github.com/repos/ismatbabirli/wain/releases?per_page=100"
+
+    /** At most hourly: GitHub, the fallback, allows 60 unauthenticated reads an hour per address. */
     suspend fun refresh() {
-        if (System.currentTimeMillis() - read < 3_600_000) return
-        val tags = withContext(Dispatchers.IO) {
-            runCatching {
-                val request = Request.Builder().url("https://api.github.com/repos/ismatbabirli/wain/releases?per_page=100").build()
-                http.newCall(request).execute().use { r ->
-                    if (!r.isSuccessful) return@use null
-                    wireJson.parseToJsonElement(r.body?.string() ?: return@use null).arr.mapNotNull { it["tag_name"].str }
-                }
-            }.getOrNull()
+        if (System.currentTimeMillis() - readAt < 3_600_000) return
+        val found = withContext(Dispatchers.IO) {
+            read { url ->
+                runCatching {
+                    http.newCall(Request.Builder().url(url).build()).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+                }.getOrNull()
+            }
         } ?: return
-        read = System.currentTimeMillis()
-        cli = newest(tags, "cli-v")
-        app = newest(tags, "v")
+        readAt = System.currentTimeMillis()
+        cli = found.first
+        app = found.second
+    }
+
+    /**
+     * The newest stable CLI and app versions: R2's two files, or GitHub's tags where either cannot
+     * be read. `get` fetches a URL's body, null on any failure.
+     */
+    fun read(get: (String) -> String?): Pair<String?, String?>? {
+        fun json(url: String) = get(url)?.let { runCatching { wireJson.parseToJsonElement(it) }.getOrNull() }
+        val cli = json(CLI_FILE)["version"].str
+        val app = json(APP_FILE)["version"].str
+        if (cli != null && app != null) return cli to app
+        val tags = (json(GITHUB) ?: return null).arr.mapNotNull { it["tag_name"].str }
+        return newest(tags, "cli-v") to newest(tags, "v")
     }
 
     /** The newest stable tag under `prefix`: a prerelease's `-` past the prefix rules it out, not `cli-v`'s. */

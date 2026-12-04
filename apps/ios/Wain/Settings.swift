@@ -581,8 +581,8 @@ struct ServerDetail: View {
     }
 }
 
-/// The newest stable releases on GitHub, read as the desktop's `servers.rs`
-/// reads them: `cli-v` tags for a `wain-serve`, `v` tags for Wain on a Mac.
+/// The newest stable releases, read as the desktop's `servers.rs` reads them:
+/// the CLI's for a `wain-serve`, the app's for Wain on a Mac.
 @MainActor @Observable
 final class Releases {
     static let shared = Releases()
@@ -590,21 +590,41 @@ final class Releases {
     private(set) var app: String?
     @ObservationIgnored private var read: Date?
 
-    /// At most hourly: unauthenticated, GitHub allows 60 reads an hour per address.
+    /// R2's channel file and update feed, which release-cli.yml and release.yml write.
+    nonisolated static let cliFile = URL(string: "https://downloads.wainhq.com/cli/stable.json")!
+    nonisolated static let appFile = URL(string: "https://downloads.wainhq.com/updates/stable.json")!
+    /// The fallback until the repo goes private (#268): every release tag.
+    nonisolated static let github = URL(string: "https://api.github.com/repos/ismatbabirli/wain/releases?per_page=100")!
+
+    /// At most hourly: GitHub, the fallback, allows 60 unauthenticated reads an hour per address.
     func refresh() async {
         if let read, read.timeIntervalSinceNow > -3600 { return }
-        struct Release: Decodable { let tag_name: String }
-        let url = URL(string: "https://api.github.com/repos/ismatbabirli/wain/releases?per_page=100")!
-        guard let (data, _) = try? await URLSession.shared.data(from: url),
-              let list = try? JSONDecoder().decode([Release].self, from: data) else { return }
+        guard let found = await Self.read({ url in
+            guard let (data, response) = try? await URLSession.shared.data(from: url),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return data
+        }) else { return }
         read = .now
+        (cli, app) = found
+    }
+
+    /// The newest stable CLI and app versions: R2's two files, or GitHub's tags
+    /// where either cannot be read. `get` fetches a URL's body, nil on any failure.
+    nonisolated static func read(_ get: (URL) async -> Data?) async -> (cli: String?, app: String?)? {
+        struct File: Decodable { let version: String }
+        func version(_ url: URL) async -> String? {
+            guard let data = await get(url) else { return nil }
+            return try? JSONDecoder().decode(File.self, from: data).version
+        }
+        if let cli = await version(cliFile), let app = await version(appFile) { return (cli, app) }
+        struct Release: Decodable { let tag_name: String }
+        guard let data = await get(github), let list = try? JSONDecoder().decode([Release].self, from: data) else { return nil }
         func newest(_ prefix: String) -> String? {
             list.map(\.tag_name).filter { $0.hasPrefix(prefix) && !$0.contains("-", after: prefix) }
                 .map { String($0.dropFirst(prefix.count)) }
                 .max { $0.compare($1, options: .numeric) == .orderedAscending }
         }
-        cli = newest("cli-v")
-        app = newest("v")
+        return (newest("cli-v"), newest("v"))
     }
 
     /// The release a server is behind, or nil: a local or dev build is never offered one.

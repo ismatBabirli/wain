@@ -479,7 +479,23 @@ app?: boolean,
  * Set on the bot's side: the card is this task's on another machine,
  * whose browser Log in drives.
  */
-task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "reaction", 
+task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "notify_set", 
+/**
+ * A session id, or `bot:<id>`.
+ */
+chat: string, 
+/**
+ * The chat's name as the bot was given it.
+ */
+name: string, 
+/**
+ * `None` is back on the Settings switches.
+ */
+mode: ChatMode | null, until?: string, 
+/**
+ * What it replaced, for Undo.
+ */
+previous?: ChatSetting, } | { "type": "reaction", 
 /**
  * The event reacted to, always in this same session: a `user_message`,
  * or with `by_user` an `assistant_text`.
@@ -513,6 +529,31 @@ message: string | null, } | { "type": "context_compacted",
 trigger: string | null, preTokens: number | null, postTokens: number | null, durationMs: number | null, } | { "type": "error", source: ErrorSource, message: string, fatal: boolean, } | { "type": "unrecognized" };
 
 export type AgentUpdate = { harness: Harness, label: string, current: string, latest: string, };
+
+/**
+ * An alert this server raises, emitted as `alert`. Clients raise it on the
+ * one channel that fits where the reader is; the phones are pushed from here.
+ */
+export type Alert = { sessionId: string, kind: AlertKind, 
+/**
+ * The short line a card draws: "Done", "Needs permission".
+ */
+label: string, 
+/**
+ * What else it says, where there is more: a reply's first line.
+ */
+body?: string, 
+/**
+ * The chat a click opens where it is not the session: a bot's task opens
+ * the bot's chat, where its card waits.
+ */
+open?: string, };
+
+/**
+ * The four kinds that reach the reader, each a switch in Settings →
+ * Notifications.
+ */
+export type AlertKind = "asks" | "messages" | "ready" | "failures";
 
 /**
  * What is on disk.
@@ -867,6 +908,29 @@ oldPath: string | null, status: ChangeStatus, added: number, removed: number,
  * any other change, but with no diff to open.
  */
 binary: boolean, };
+
+/**
+ * A chat's own setting, which a bot sets when the reader asks.
+ */
+export type ChatMode = "everything" | "muted" | "mutedCompletely";
+
+/**
+ * One chat with a setting of its own. `chat` is a session id, or `bot:<id>`
+ * for a bot, whose chat spans several sessions.
+ */
+export type ChatSetting = { chat: string, mode: ChatMode, 
+/**
+ * When it was set.
+ */
+since: string, 
+/**
+ * When it ends by itself, for a setting the reader gave a duration.
+ */
+until: string | null, 
+/**
+ * The bot the reader asked, for the mark's tooltip.
+ */
+by: string | null, };
 
 /**
  * Where a check ended up, flattened from the two different shapes GitHub
@@ -1763,6 +1827,11 @@ model: string, inputTokens: number | null, outputTokens: number | null, cachedIn
 contextWindow: number | null, maxOutputTokens: number | null, };
 
 /**
+ * What `notify.json` holds, and what `notify_state` answers.
+ */
+export type NotifyState = { toggles: Toggles, chats: Array<ChatSetting>, };
+
+/**
  * A code waiting to be typed into an assistant's sign-in page.
  */
 export type Pairing = { 
@@ -2398,6 +2467,11 @@ botGroups: boolean,
  */
 botTemplates: boolean, 
 /**
+ * The server sends `alert` and keeps the reader's notification switches
+ * (#224). False until it first connects, and from one older.
+ */
+alerts: boolean, 
+/**
  * What machine it is, for Settings' icon: the live welcome's word, else
  * the last one saved, else `Server`.
  */
@@ -3000,6 +3074,12 @@ export type TaskNeed = { text: string,
  * RFC3339, when the bot wrote it.
  */
 at: string, };
+
+/**
+ * The four switches, on unless turned off. `at` is when they were last set,
+ * so a client holding several servers carries the newest to the others.
+ */
+export type Toggles = { asks: boolean, messages: boolean, ready: boolean, failures: boolean, at: string | null, };
 
 /**
  * A tool `wain setup --install` takes, as a server has it.

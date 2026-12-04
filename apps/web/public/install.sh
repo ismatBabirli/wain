@@ -14,10 +14,18 @@
 #   WAIN_CHANNEL          stable (default) or beta, which also takes stable releases
 #   WAIN_CURRENT_VERSION  the tag already installed; stop unless the newest is newer
 #   WAIN_UPDATING         set by `wain update`: no setup questions afterwards
+#   WAIN_DOWNLOAD_BASE    where the channel files and `<tag>/<archive>` are
+#                         fetched from (default R2), for a mirror or a test
 
 set -eu
 
 REPO="ismatbabirli/wain"
+# Releases come from R2: `cli/<channel>.json` names each channel's newest, and
+# `<tag>/` holds its archives (release-cli.yml). GitHub's releases are the
+# fallback until the repo goes private (#268).
+BASE="${WAIN_DOWNLOAD_BASE:-https://downloads.wainhq.com}"
+BASE="${BASE%/}"
+GITHUB="https://github.com/$REPO/releases/download"
 INSTALL_DIR="${WAIN_INSTALL_DIR:-$HOME/.local/bin}"
 CHANNEL="${WAIN_CHANNEL:-stable}"
 
@@ -72,7 +80,17 @@ else
   die "curl or wget is required."
 fi
 
-# Every `cli-v*` tag, asked of the releases API rather than guessed at.
+# The channel's newest tag off R2. On beta the file already holds the newer of
+# the two channels, so nothing is compared here. Silent when it fails, since
+# GitHub is asked next.
+channel_tag() {
+  v=$(fetch_stdout "$BASE/cli/$CHANNEL.json" 2>/dev/null \
+    | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  [ -n "$v" ] && printf 'cli-v%s' "$v"
+}
+
+# The fallback: every `cli-v*` tag, asked of GitHub's releases API rather than
+# guessed at.
 #
 # `/releases/latest/download/` cannot serve here: the app and the CLI publish
 # into the same repo, so that URL belongs to whichever went out most recently,
@@ -115,10 +133,11 @@ newest_of() {
   if newer "$1" "$2"; then printf '%s' "$1"; else printf '%s' "$2"; fi
 }
 
-# The newest tag on the channel, by `newer` over every one. A beta tag carries
-# a `-` after the version (`cli-v0.12.0-beta.1`); stable skips those, beta
-# takes both.
+# The newest tag on the channel: R2's word for it, or failing that `newer` over
+# every GitHub tag. A beta tag carries a `-` after the version
+# (`cli-v0.12.0-beta.1`); stable skips those, beta takes both.
 resolve_version() {
+  channel_tag && return
   tags=$(cli_tags) || return 1
   [ "$CHANNEL" = beta ] || tags=$(printf '%s\n' "$tags" | grep -v '^cli-v[^-]*-' || :)
   best=
@@ -199,8 +218,8 @@ if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
   VERSION=$(resolve_version) || VERSION=""
   # No falling back to an older pin: a rate-limited or unreachable API quietly
   # installing something ancient is the failure mode this replaced.
-  [ -n "$VERSION" ] || die "could not find a wain release.
-    Set WAIN_VERSION to a tag from https://github.com/$REPO/releases and re-run."
+  [ -n "$VERSION" ] || die "could not find a wain release at $BASE.
+    Set WAIN_VERSION to a release tag, like cli-v0.21.0, and re-run."
   say "Latest is $VERSION."
 
   # Inside the resolve branch alone, so an explicit WAIN_VERSION stays what it
@@ -231,15 +250,20 @@ if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
   fi
 fi
 
-URL="https://github.com/$REPO/releases/download/$VERSION/wain-$TARGET.tar.gz"
+ARCHIVE="$VERSION/wain-$TARGET.tar.gz"
 
 TMP=$(mktemp -d)
 # Runs on failure too, so a half-finished install leaves nothing behind.
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
+# The archive and its checksum from one host.
+download() {
+  fetch "$1/$ARCHIVE" "$TMP/wain.tar.gz" && fetch "$1/$ARCHIVE.sha256" "$TMP/wain.tar.gz.sha256"
+}
+
 say "Downloading wain ($TARGET)…"
-fetch "$URL" "$TMP/wain.tar.gz" || die "could not download $URL"
-fetch "$URL.sha256" "$TMP/wain.tar.gz.sha256" || die "could not download the checksum for $URL"
+# R2 quietly, since GitHub is asked next and says its own failure.
+download "$BASE" 2>/dev/null || download "$GITHUB" || die "could not download $ARCHIVE from $BASE"
 
 # Before unpacking, not after: everything past this point treats the archive as
 # trusted, and the last step runs a binary out of it.

@@ -23,7 +23,7 @@ process.env.APNS_KEY = generateKeyPairSync("ec", { namedCurve: "P-256" }).privat
   format: "pem",
 });
 
-const { deliver, phoneId, seal, unseal } = await import("../src/lib/push.ts");
+const { apnsPayload, deliver, phoneId, readAlert, seal, unseal } = await import("../src/lib/push.ts");
 const { relayPhone, relaySend } = await import("../src/lib/pushSend.ts");
 
 const iphone = { platform: "apns", token: "ab".repeat(32), env: "production" };
@@ -59,6 +59,16 @@ describe("handles", () => {
     assert.notEqual(named(seal(other)).body.phone, named(old).body.phone);
     assert.equal(named("dph_nope").status, 410);
     assert.equal(relayPhone({}).status, 400);
+  });
+});
+
+describe("alerts", () => {
+  test("a known group rides through to the phone, an unknown one is dropped", () => {
+    const read = (group) => readAlert({ ...alert("h"), group });
+    assert.equal(read("failures").group, "failures");
+    assert.equal(apnsPayload(read("asks")).wain.group, "asks");
+    assert.equal(read("nonsense").group, undefined);
+    assert.equal(read(undefined).group, undefined);
   });
 });
 

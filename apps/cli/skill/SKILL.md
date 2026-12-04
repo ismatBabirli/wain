@@ -757,6 +757,29 @@ sidebar, nested under this one, and reading ids back is noise they cannot act on
 Don't poll in a loop waiting for sessions to finish unless the user asked you to.
 They can watch the sidebar.
 
+### When a report needs the user
+
+A turn that another session's or a bot's message starts notifies no one, even
+in a session the user started: they hear about the turns they start. When your
+reply in such a turn is the final result they are waiting on, or a question
+only they can answer, run `wain session for-user` before you end the turn, and
+your reply notifies them. Never for progress.
+
+## Notifications
+
+```bash
+wain notify set Designer mute --for 2h   # or everything, mute-completely, default
+wain notify ls                           # the user's switches, and chats with their own setting
+```
+
+Only when the user asks ("mute Designer for two hours", "tell me everything
+from this task"). A chat is a bot, by name or id, which covers its chat and
+every task under it, or a session by id. `mute` still lets questions and
+approvals through; `mute-completely` lets nothing through; `everything` alerts
+on every turn that ends there and every message it gets. Say in one line which
+chat changed; the chat where they asked shows a line with Undo. A task's
+setting ends when it is settled. Never set one on your own.
+
 ### Where the user typed
 
 A message the user typed ends with a line such as `[sent from iPhone]`: Mac app,

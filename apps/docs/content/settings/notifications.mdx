@@ -1,23 +1,53 @@
 ---
 title: Notifications
-description: How Wain tells you a session finished, needs permission or asked a question — a desktop banner, Wain Island, an in-app card, or nothing — plus bots' Waiting on you alerts, the ready-to-merge card, push alerts on iPhone, ⌘G, the sidebar marks and the dock badge.
+description: What Wain notifies you about and what it keeps quiet, the four switches in Settings → Notifications, a chat's own setting, how you hear — a desktop banner, Wain Island, an in-app card, or nothing — plus bots' Waiting on you alerts, push alerts on iPhone, ⌘G, the sidebar marks and the dock badge.
 sidebar:
   order: 5
 ---
 
-Wain tells you when a session hands work back to you. It picks one way to tell you, based on where you are, so you never get the same news twice.
+Wain notifies you only when a session or bot needs you. Messages between bots, tasks and routines stay quiet. When something does need you, Wain picks one way to tell you, based on where you are, so you never get the same news twice.
 
 ## What Wain tells you about
 
-- **Done** — a session's turn ended.
-- **Needs permission** — a session wants your approval before it runs a tool.
-- **Needs an answer** — a session asked you a question.
-- **Ready to merge** — a session's pull request has turned ready.
-- **Tasks waiting on you** — a bot has tasks that need you. See [Bots](#bots).
+Four kinds of news reach you:
+
+- **Questions and approvals** — a session wants your approval before it runs a tool, asked you a question, or needs a secret or a login. A bot has tasks waiting on you.
+- **Messages to me** — a bot or session writes to you: a finished job, a result, a problem it can't fix. That is a turn you started ending, any reply a bot writes in its own chat, and a reply another agent marked as for you. A bot changing its reaction on your message to ✅, 🎉 or 😢 counts too.
+- **Ready to merge** — a pull request is ready to land.
+- **Failures** — a session crashed, lost its connection or got stuck, and no bot is handling it. A computer you connected has been offline for five minutes with sessions running on it.
+
+What stays quiet, with no notification and no unread mark:
+
+- A turn another session, a bot or Wain itself started, unless the agent says its reply is for you.
+- A bot's task finishing. Its bot tells you in its chat.
+- A bot's turn that writes nothing for you, and a routine run that found nothing new.
+- Your own Stop.
+
+## Turn kinds off
+
+**Settings → Notifications** has one switch per kind. Turning one off stops that kind's banners, sounds, cards, Wain Island pills and phone alerts. Unread marks and **Waiting on you** stay. The switches apply to all your devices: change one on your Mac and your other computers and phones follow.
+
+{/* screenshot: Settings → Notifications with its four switches and the list of chats with their own setting */}
+
+## One chat's own setting
+
+To change notifications for one chat, ask a bot: "mute Designer for two hours", "tell me everything from the login task". A bot can set:
+
+- **Everything** — every reply and every message in that chat notifies you, even where a switch is off.
+- **Muted** — only its questions and approvals, if that switch is on.
+- **Muted completely** — nothing.
+
+A bot's setting covers its chat and every task it starts. A task's setting ends when the task is settled. A setting can also end by itself at a time you gave.
+
+- The chat where you asked shows a line saying what changed, such as "Notifications · Muted Designer", with **Undo**.
+- A bell after the chat's name in the sidebar and on its tab says it has its own setting: crossed out when muted, with rays for Everything. Hover it to see since when, what still comes through and which bot you asked.
+- **Settings → Notifications** lists every chat with its own setting. **Reset** puts one back on the switches.
+
+The bot does this with [`wain notify`](/cli/notify).
 
 ## Which way you hear
 
-For the first three, the channel depends on where you are:
+The channel depends on where you are:
 
 | You are | You get |
 |---|---|
@@ -25,7 +55,7 @@ For the first three, the channel depends on where you are:
 | In Wain, looking at something else | A card in the top-left corner of the window, and a sound. |
 | In Wain, looking at that session | Nothing. The transcript already shows it. |
 
-**Ready to merge** works differently. It is always a card, never a banner, even when you are looking at the session — the PR tab's line changing quietly is easy to miss. It appears when a PR changes to ready, not for one that was already ready when Wain first saw it.
+**Ready to merge** on a session's own PR tab works differently. It is always a card, never a banner, even when you are looking at the session — the PR tab's line changing quietly is easy to miss. It appears when a PR changes to ready, not for one that was already ready when Wain first saw it.
 
 Sessions filed in another [space](/using-wain/spaces) stay silent until you switch to that space. They keep running.
 
@@ -35,6 +65,7 @@ A bot's tasks report to the bot, so most of their news reaches you through the b
 
 - A bot's task raises no **Done** and no **Ready to merge** card or banner. The bot tells you in its chat instead, and a merge card goes up there once the PR is ready (see [Merge card](/cli/sessions#merge-card)).
 - A bot's task that **needs permission** or **an answer** still tells you, the same way as any session: only you can answer it.
+- A bot's task that fails tells its bot. You hear of it only if the bot hasn't picked it up within five minutes.
 - When new tasks join a bot's [Waiting on you](/using-wain/bots#waiting-on-you) card while you are in another app, you get one alert for that bot: a banner titled with the bot's name saying "2 tasks waiting on you", or Wain Island's pill when it is running. Clicking the banner opens the bot's chat. Tasks already waiting when Wain starts raise nothing.
 - Settling a bot's task deletes its worktree without asking, so no **Delete worktree?** card appears for it.
 
@@ -59,6 +90,7 @@ Each card names what is wanted and offers a button:
 | Done | View | The session | 10 seconds |
 | Needs permission, Needs an answer | Answer | The session, where the card to answer is | 15 seconds |
 | Ready to merge | Review | The session with its PR tab open | 10 seconds |
+| A failure, such as Stopped unexpectedly | View | The session | 15 seconds |
 | Delete worktree? | Delete or Skip | Delete removes the worktree of a session you just settled. Skip keeps it. | 15 seconds |
 
 The bar along the bottom of a card is its timer. Hover a card to pause it.
@@ -124,6 +156,7 @@ Turn alerts on or off in the iPhone app's Settings → Notifications: **Allow no
 
 What stays quiet on the iPhone:
 
+- Anything that stays quiet on your computer, and anything your switches or a chat's own setting hold.
 - A bot's task's **Done**: its bot tells you in its chat.
 - Your own Stop, and a bot's routine run that found nothing new.
 - Anything from the computer you are at. Wain's server on a Mac or Linux desktop holds alerts while that computer has had keyboard or mouse input in the last two minutes, since the app there tells you instead. A server running without the app, such as one you [connected over SSH](/server), always sends.
@@ -133,5 +166,7 @@ Alerts go from your server to Apple through a relay on wainhq.com, which holds W
 ## Limits
 
 - A banner disappears after a minute if you don't click it.
-- A background subagent that reports back after its turn can raise a second **Done** for the same session.
+- A chat's own setting can only be set by asking a bot, not from Settings.
+- Wain on a server older than this release notifies you the old way: every finished turn, with no switches.
+- Your phones don't hear when one of your computers goes offline.
 - Shortcuts here can be changed in Settings → Shortcuts.

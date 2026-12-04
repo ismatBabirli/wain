@@ -12,6 +12,11 @@ import type { ServerStatus } from "@/types/events";
 /// One place, so a page cannot drift a pixel from the next, and so Wain
 /// Cloud's screens can be built from the same parts.
 
+/// The boards' switch, a size up from the app's and in the ink colour: on a
+/// card it is the row's whole control, and Default light's blue read as noise.
+const CARD_SWITCH =
+  "[&_[data-slot=switch]]:h-[18px] [&_[data-slot=switch]]:w-8 [&_[data-slot=switch]]:p-0.5 [&_[data-slot=switch]]:data-[state=checked]:bg-foreground [&_[data-slot=switch]]:data-[state=unchecked]:bg-foreground/16 [&_[data-slot=switch-thumb]]:data-[state=checked]:translate-x-3.5";
+
 /// A heading and the card under it. `detail` sits beside the title in the
 /// muted tone ("2 servers"); `action` at the heading's far end.
 export function SettingsSection({
@@ -33,7 +38,7 @@ export function SettingsSection({
   className?: string;
 }) {
   return (
-    <section className={cn("flex flex-col gap-2", className)}>
+    <section className={cn("flex flex-col gap-2", CARD_SWITCH, className)}>
       {(title || action) && (
         <h2
           className={cn(
@@ -61,6 +66,7 @@ export function SettingsCard({ children, className, ref, ...rest }: HTMLAttribut
       ref={ref}
       className={cn(
         "flex flex-col rounded-xl bg-background dark:bg-(--veil-card) [&>:first-child_[data-divider]]:hidden",
+        CARD_SWITCH,
         className,
       )}
     >

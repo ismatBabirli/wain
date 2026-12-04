@@ -598,11 +598,16 @@ pub struct StatusTracker {
     /// When a turn last opened or closed or the task set last moved: what the
     /// idle sweep counts from. `None` until the first send.
     quiet_since: Option<Instant>,
+    /// When anything last happened: what a stuck turn is judged by.
+    active_at: Option<Instant>,
+    /// The turn already reported stuck, by `epoch`, so it says so once.
+    stuck_told: Option<u64>,
 }
 
 impl StatusTracker {
     /// The user sent a prompt; work is starting regardless of what stdout says.
     pub fn on_send(&mut self) -> Option<SessionStatus> {
+        self.opening();
         self.model_call_open = true;
         self.prompt_waiting = true;
         self.epoch += 1;
@@ -618,12 +623,14 @@ impl StatusTracker {
     /// Advances on one mapped event. `Some` when the status changed — the
     /// caller persists and emits only then.
     pub fn on_event(&mut self, payload: &AgentEventPayload) -> Option<SessionStatus> {
+        self.active_at = Some(Instant::now());
         match payload {
             // Fires per model call, not per prompt — including the call the
             // agent opens for itself to report a finished background task. That
             // one arrives with no send in front of it, so a completed session
             // must be able to go straight back to in-progress here.
             AgentEventPayload::TurnStarted(_) => {
+                self.opening();
                 self.model_call_open = true;
                 self.epoch += 1;
                 self.quiet_since = Some(Instant::now());
@@ -839,6 +846,22 @@ impl StatusTracker {
         self.set(SessionStatus::Completed)
     }
 
+    fn opening(&mut self) {
+        self.active_at = Some(Instant::now());
+    }
+
+    /// Whether the open turn has gone `after` with nothing happening and no
+    /// command it is visibly waiting on, said once per turn: `Some(epoch)`
+    /// the first time it is.
+    pub fn stuck(&mut self, now: Instant, after: Duration) -> Option<u64> {
+        let quiet = now.saturating_duration_since(self.active_at?) >= after;
+        let stuck = self.model_call_open && self.open_tool_calls == 0 && quiet && self.stuck_told != Some(self.epoch);
+        stuck.then(|| {
+            self.stuck_told = Some(self.epoch);
+            self.epoch
+        })
+    }
+
     /// The user read the finished session, or marked a read one unread again.
     /// Only the two resting states move: selecting a running session must not
     /// stop it reading as busy, and marking one unread mid-turn must not claim
@@ -910,15 +933,41 @@ async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
     Ok(existed)
 }
 
+/// Sessions that were unread when their open turn began: a quiet end leaves
+/// the mark as it found it rather than reading it (#224).
+static UNREAD_BEFORE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Persists a status change and tells the frontend. Failures are logged, not
 /// propagated: status is derived state, and losing one update must not take
 /// down the stdout loop that noticed it.
 pub async fn publish_status(session_id: &str, status: SessionStatus, app: &Sink) {
-    // Read back off the write rather than recomputed here: which statuses bump
-    // `modified` is `set_session_status`'s rule, and stating it twice is how the
-    // sidebar and the disk drift apart.
-    let modified = match set_session_status(session_id, status).await {
-        Ok(item) => item.map(|i| i.modified),
+    publish_status_moving(session_id, status, None, app).await
+}
+
+/// [`publish_status`], with `moves` saying whether the row's time moves where
+/// the default would not do: a quiet turn's end leaves the row where it was.
+pub async fn publish_status_moving(session_id: &str, status: SessionStatus, moves: Option<bool>, app: &Sink) {
+    // A turn only the reader's own prompt opened moves the row up as it starts;
+    // anyone else's waits to see whether it ends with anything for them (#224).
+    let moves = moves.unwrap_or(match status {
+        SessionStatus::Idle => false,
+        SessionStatus::InProgress => crate::notify::starter_now(session_id) == Some(crate::notify::Starter::User),
+        _ => true,
+    });
+    let modified = match crate::store::set_session_status_moving(session_id, status, moves).await {
+        Ok(Some((item, was))) => {
+            if status == SessionStatus::InProgress && was != SessionStatus::InProgress {
+                let mut unread = UNREAD_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+                if was == SessionStatus::Completed {
+                    unread.insert(session_id.to_string());
+                } else {
+                    unread.remove(session_id);
+                }
+            }
+            Some(item.modified)
+        }
+        Ok(None) => None,
         Err(e) => {
             eprintln!("[status write err] {e}");
             None
@@ -1149,7 +1198,9 @@ pub async fn settle_dead_child(
     if died_mid_turn {
         forget_turn(session_id);
         if !exiting() {
+            crate::notify::note_failure(session_id);
             report(session_id, format!("(the session's process exited mid-turn: {why})"), app);
+            crate::notify::crashed(session_id, why, app);
         }
         crate::routines::turn_ended(session_id, None, false, app).await;
     }
@@ -1216,6 +1267,7 @@ fn start_serving_sweep(app: &Sink) {
             loop {
                 tick.tick().await;
                 manager().sweep_serving(&app).await;
+                manager().sweep_stuck(Instant::now(), &app).await;
             }
         });
     });
@@ -1498,6 +1550,29 @@ impl SessionManager {
             drop(tracker);
             if let Err(e) = app.emit("session_serving", &SessionServingEvent { session_id: id, ports }) {
                 eprintln!("[serving emit err] {e}");
+            }
+        }
+    }
+
+    /// Tells the reader of a turn that has run with nothing happening for
+    /// [`crate::notify::STUCK_AFTER`] and no command it is visibly waiting on
+    /// (row 11), once per turn. Locked slots are skipped till the next tick.
+    async fn sweep_stuck(&self, now: Instant, app: &Sink) {
+        let slots: Vec<(String, Slot)> =
+            self.sessions.lock().await.iter().map(|(id, s)| (id.clone(), s.clone())).collect();
+        for (id, slot) in slots {
+            let Ok(guard) = slot.try_lock() else { continue };
+            let Some(session) = guard.as_ref() else { continue };
+            let Ok(mut tracker) = session.status.try_lock() else { continue };
+            if tracker.stuck(now, crate::notify::STUCK_AFTER).is_some() {
+                crate::notify::raise(
+                    &id,
+                    crate::notify::AlertKind::Failures,
+                    "Stuck",
+                    Some("Nothing has happened in its turn for 15 minutes".into()),
+                    None,
+                    app,
+                );
             }
         }
     }
@@ -1976,6 +2051,9 @@ impl SessionManager {
             if !send {
                 return Ok(SendOutcome::default());
             }
+            // A resume or a continue carries on a turn, and its end is for
+            // whoever started that one (#224).
+            crate::notify::carry_on(session_id).await;
             // The line goes in under this lock, after the claim, so it never
             // names a resume a send of the reader's beat. The prompt is
             // Wain's own, which no client draws.
@@ -2813,8 +2891,11 @@ impl SessionManager {
     /// so a spawn cannot take the same `seq`.
     pub async fn post_event(&self, session_id: &str, harness: Harness, payload: AgentEventPayload, app: &Sink) -> Result<()> {
         self.log_event(session_id, harness, payload.clone(), app).await?;
-        // A merge card, by hand or automatic, is the phone's "ready to merge".
-        crate::push::notify(session_id, &payload, None);
+        // A merge card, by hand or automatic, is "ready to merge" for the reader.
+        if let AgentEventPayload::MergeCard { title, .. } = &payload {
+            let push = crate::push::alert_json(&payload, None);
+            crate::notify::raise(session_id, crate::notify::AlertKind::Ready, "Ready to merge", Some(title.clone()), push, app);
+        }
         POSTED.lock().unwrap().insert(session_id.to_string());
         Ok(())
     }
@@ -2834,6 +2915,17 @@ impl SessionManager {
         let event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
         app.emit("agent_event", &event)?;
         append_session_event(session_id, event.clone()).await?;
+        // A card drawn here waits on the reader; `bot: true` is one another
+        // machine's bot chat draws, and alerts there.
+        let ask = match &event.payload {
+            AgentEventPayload::SecretRequested { bot: false, reason, .. } => Some(("Needs a secret", reason.clone())),
+            AgentEventPayload::BrowserLoginRequested { bot: false, what, .. } => Some(("Needs a login", what.clone())),
+            _ => None,
+        };
+        if let Some((label, body)) = ask {
+            let push = crate::push::alert_json(&event.payload, None);
+            crate::notify::raise(session_id, crate::notify::AlertKind::Asks, label, Some(body), push, app);
+        }
         Ok(event)
     }
 
@@ -4439,6 +4531,12 @@ async fn deliver_prompt(
     let seq = seq.fetch_add(1, Relaxed);
     let wain = crate::bots::take_wain_prompt(session_id, prompt);
     crate::bots::learn::note_prompt(session_id, prompt, from.as_ref(), wain);
+    // Who this turn is for is read off who sent its prompts (#224).
+    crate::notify::note_prompt(session_id, crate::notify::Starter::of(from.as_ref(), wain));
+    crate::notify::taken_up(from.as_ref());
+    if let Some(sender) = &from {
+        crate::notify::received(session_id, &sender.title, &text, app);
+    }
 
     let payload = AgentEventPayload::UserMessage {
         text: text.clone(),
@@ -4654,6 +4752,7 @@ static CLOSED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::collect
 /// without a `TurnCompleted` reaching `ingest_event`: kept, it would count
 /// against the next turn.
 fn forget_turn(session_id: &str) {
+    crate::notify::forget_turn(session_id);
     LAST_REPLY.lock().unwrap().remove(session_id);
     POSTED.lock().unwrap().remove(session_id);
     REACTED.lock().unwrap().remove(session_id);
@@ -4747,6 +4846,70 @@ async fn after_bot_turn(ctx: &Ingest<'_>, turn: crate::bots::learn::Turn, app: &
     }
 }
 
+/// Classifies a main-thread turn's end (#224): who started it, where it ran,
+/// what it said. Raises the alert where one is due and answers whether the
+/// reader is owed a look, which keeps the row's unread mark. A merge card the
+/// turn posted with no words beside it alerted as itself, so it marks alone.
+async fn turn_needs_reader(
+    ctx: &Ingest<'_>,
+    payload: &AgentEventPayload,
+    said: Option<&str>,
+    reviewing: bool,
+    posted: bool,
+    app: &Sink,
+) -> bool {
+    use crate::notify::{AlertKind, Starter, TurnEnd};
+    let AgentEventPayload::TurnCompleted { status, stop_reason, .. } = payload else { return true };
+    let starter = crate::notify::take_starter(ctx.session_id);
+    let for_user = crate::notify::take_for_user_now(ctx.session_id);
+    let item = crate::store::get_session_index_item(ctx.session_id).await.ok().flatten();
+    let bot_chat = match &item {
+        Some(i) => crate::bots::chat_bot(i).await.is_some(),
+        None => false,
+    };
+    let bot_above = !bot_chat
+        && match &item {
+            Some(i) => crate::bots::in_bot_tree(i).await,
+            None => false,
+        };
+    let stopped = stop_reason.as_deref().is_some_and(|r| r.starts_with("aborted"));
+    let end = TurnEnd {
+        starter,
+        bot_chat,
+        bot_above,
+        // A review's words are hidden like its prompt.
+        replied: said.is_some() && !reviewing,
+        for_user,
+        failed: *status == TurnStatus::Error && !stopped,
+        stopped,
+    };
+    let mode = crate::notify::own_mode(ctx.session_id).await;
+    let needs = crate::notify::with_everything(crate::notify::turn_end(&end), mode, &end);
+    if end.failed && bot_above {
+        crate::notify::watch_failure(ctx.session_id, app);
+    } else {
+        crate::notify::forget_failure(ctx.session_id);
+    }
+    let Some(kind) = needs else {
+        crate::analytics::quiet(match (stopped, starter) {
+            (true, _) => "stopped",
+            (_, Starter::User) => "silent",
+            (_, Starter::Session) => "session",
+            (_, Starter::Bot) => "bot",
+            (_, Starter::Wain) => "wain",
+            (_, Starter::Background) => "background",
+        });
+        return posted && bot_chat;
+    };
+    let label = match kind {
+        AlertKind::Failures => "Turn failed",
+        _ => "Done",
+    };
+    let body = said.filter(|_| !reviewing).and_then(crate::push::body_of);
+    crate::notify::raise(ctx.session_id, kind, label, body, crate::push::alert_json(payload, said), app);
+    true
+}
+
 /// What a child's closing turn says to the bot: its last words, or what became
 /// of a turn that ended without any, so the bot is never left waiting on one.
 fn report_text(status: TurnStatus, stop_reason: Option<&str>, final_text: Option<&str>) -> String {
@@ -4816,7 +4979,9 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
 
     // A bot's child reports every turn it closes. Spawned: the send lands in
     // the parent's session, which must not hold this one's read loop up.
-    let mut silent_bot_turn = false;
+    // Whether the turn ended with nothing for the reader (#224): its end then
+    // leaves no unread mark and moves no row.
+    let mut quiet_turn = false;
     let mut bot_turn = None;
     let mut ask_name: Option<String> = None;
     if agent_event.subagent.is_none() {
@@ -4829,17 +4994,8 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
                 crate::task_pr::learn(ctx.session_id, app);
                 let last = LAST_REPLY.lock().unwrap().remove(ctx.session_id);
                 let said = final_text.as_deref().filter(|t| crate::events::has_text(t)).or(last.as_deref());
-                // A bot answering a report that needs nothing from the reader
-                // says nothing, and its chat draws nothing; a "Done" for it
-                // would point the reader at an empty turn.
                 let posted = POSTED.lock().unwrap().remove(ctx.session_id);
                 let notes = crate::bots::learn::take_notes(ctx.session_id);
-                // A review's words are hidden like its prompt, so it is silent
-                // whatever the bot said; its "Learned" rows wait unannounced.
-                silent_bot_turn = (said.is_none() || notes.reviewing())
-                    && !posted
-                    && *status == TurnStatus::Success
-                    && crate::bots::bot_at(ctx.session_cwd).await.is_some();
                 // A run waiting on its bot's answer has already said what it
                 // needs in its question, so this turn's end reports nothing.
                 let waiting =
@@ -4849,12 +5005,13 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
                 let quiet_run = crate::routines::found_nothing(said)
                     && *status == TurnStatus::Success
                     && crate::routines::is_run(ctx.session_id).await;
+                if *status == TurnStatus::Error {
+                    crate::notify::note_failure(ctx.session_id);
+                }
                 if !quiet_run && !waiting {
                     report(ctx.session_id, report_text(*status, stop_reason.as_deref(), said), app);
                 }
-                if !quiet_run && !waiting && !silent_bot_turn {
-                    crate::push::notify(ctx.session_id, &agent_event.payload, said);
-                }
+                quiet_turn = !turn_needs_reader(ctx, &agent_event.payload, said, notes.reviewing(), posted, app).await;
                 let asks = crate::bots::talk::take_asks(ctx.session_id);
                 if !asks.is_empty() {
                     let text = report_text(*status, stop_reason.as_deref(), said);
@@ -4870,8 +5027,14 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
                 // next turn, which could overwrite this one's notes unsaved.
                 bot_turn = crate::bots::commit_turn(ctx.session_cwd, notes, app).await;
             }
-            AgentEventPayload::PermissionRequested { .. } | AgentEventPayload::QuestionsAsked { .. } => {
-                crate::push::notify(ctx.session_id, &agent_event.payload, None);
+            AgentEventPayload::PermissionRequested { .. } => {
+                let push = crate::push::alert_json(&agent_event.payload, None);
+                crate::notify::raise(ctx.session_id, crate::notify::AlertKind::Asks, "Needs permission", None, push, app);
+            }
+            AgentEventPayload::QuestionsAsked { questions, .. } => {
+                let push = crate::push::alert_json(&agent_event.payload, None);
+                let body = questions.first().map(|q| q.question.clone());
+                crate::notify::raise(ctx.session_id, crate::notify::AlertKind::Asks, "Has a question", body, push, app);
             }
             _ => {}
         }
@@ -4921,7 +5084,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
             tracker.note_tool_call(&agent_event.payload);
         }
         tracker.on_event(&agent_event.payload);
-        if silent_bot_turn {
+        if quiet_turn && !UNREAD_BEFORE.lock().unwrap_or_else(|e| e.into_inner()).contains(ctx.session_id) {
             tracker.mark_read(true);
         }
         let limit_reset = matches!(agent_event.payload, AgentEventPayload::TurnCompleted { .. })
@@ -4937,7 +5100,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         ((after != before).then_some(after), reserve, limit_reset)
     };
     if let Some(next) = next_status {
-        publish_status(ctx.session_id, next, app).await;
+        publish_status_moving(ctx.session_id, next, quiet_turn.then_some(false), app).await;
     }
     if let Some(at) = limit_reset {
         crate::auto_continue::schedule(ctx.session_id, &at, app).await;
@@ -6887,6 +7050,40 @@ mod tests {
         );
     }
 
+
+    /// Row 11 of #224: a turn with nothing happening for the limit reads as
+    /// stuck, once, and never while a command runs or after the turn ends.
+    #[test]
+    fn a_quiet_turn_reads_as_stuck_once() {
+        let after = Duration::from_secs(60);
+        let mut tracker = StatusTracker::default();
+        tracker.on_send();
+        let start = Instant::now();
+        assert_eq!(tracker.stuck(start, after), None, "just opened");
+        let later = start + after;
+        let epoch = tracker.epoch();
+        assert_eq!(tracker.stuck(later, after), Some(epoch));
+        assert_eq!(tracker.stuck(later + after, after), None, "said once");
+
+        // A command it is waiting on is not stuck.
+        let mut busy = StatusTracker::default();
+        busy.on_send();
+        busy.note_tool_call(&AgentEventPayload::ToolCallStarted {
+            call_id: "c".into(),
+            name: "Bash".into(),
+            tool_type: crate::events::ToolType::Shell,
+            input: json!({}),
+            raw_input: None,
+            title: None,
+        });
+        assert_eq!(busy.stuck(Instant::now() + after, after), None);
+
+        // Nor is a turn that ended.
+        let mut ended = StatusTracker::default();
+        ended.on_send();
+        ended.on_event(&closing_turn("done", None));
+        assert_eq!(ended.stuck(Instant::now() + after, after), None);
+    }
 
     /// Only a finished-and-unread session clears on read; selecting a running
     /// one must not stop it reading as busy. Unread is the same rule mirrored:

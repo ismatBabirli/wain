@@ -228,6 +228,10 @@ pub async fn take(
     }
     let counts = |o: &Outbox| (o.owed.len(), o.pending.len(), o.acts.len(), o.collects_secrets.len(), o.collects_logins.len());
     let before = counts(&outbox);
+    // An ack means the report is in the bot's chat: the bot took it up there.
+    for report in outbox.pending.iter().filter(|r| ack.contains(&r.id)) {
+        crate::notify::taken_up_task(&report.child);
+    }
     let mut taken = outbox.take(&children, &ack, &forget, &live);
     outbox.note_collectors(&live, secrets, logins);
     if counts(&outbox) != before {

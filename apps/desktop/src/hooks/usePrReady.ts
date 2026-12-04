@@ -1,7 +1,9 @@
 import { useEffect, useRef } from "react";
 
 import { type NoticeKind, pushNotice } from "@/hooks/useNotices";
+import { allows, chatSetting } from "@/lib/notifySettings";
 import { readyToMerge, readyTransitions, sessionBranch } from "@/lib/pr";
+import { invoke, serverOfSession } from "@/lib/transport";
 import { viewedElsewhere } from "@/lib/presence";
 import { playNotification } from "@/lib/sound";
 import type { PrMark, SessionIndexItem } from "@/types/events";
@@ -69,6 +71,9 @@ export function usePrReady({ sessions, prFor, canAnnounce }: Args) {
 
     for (const sessionId of became) {
       if (!canAnnounce(sessionId, "pr")) continue;
+      // The reader's Ready to merge switch, and the chat's own setting (#224).
+      if (!allows("ready", chatSetting(serverOfSession(sessionId), sessionId)?.mode)) continue;
+      void invoke("track_alert", { kind: "ready", surface: "card" }).catch(() => {});
       // The sound is the half that carries when the reader's eyes are on the
       // middle of the window, or on another app entirely.
       void viewedElsewhere(sessionId).then((held) => held || playNotification());

@@ -12,8 +12,8 @@ import DemoThemeBar from "@/demo/ThemeBar";
 import "../App.css";
 
 /// Every place the iPhone app's App Store link shows (#157), the real
-/// components with Rust stubbed: Settings → Servers with its iPhone app row,
-/// the one-time card in the corner, and Pair a phone opened from either.
+/// components with Rust stubbed: Settings → Servers, whose Connect a device
+/// opens Pair a phone, and the one-time card in the corner, which opens it too.
 /// `?remote=off` is a Mac with no public address yet, whose Turn on remote
 /// access starts one the way a first start does and opens Pair a phone over
 /// it. The log under the page is every link the page asked to open.

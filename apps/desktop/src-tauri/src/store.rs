@@ -1728,12 +1728,25 @@ pub async fn set_session_status(
     session_id: &str,
     status: SessionStatus,
 ) -> Result<Option<SessionIndexItem>> {
+    Ok(set_session_status_moving(session_id, status, status != SessionStatus::Idle).await?.map(|(item, _)| item))
+}
+
+/// [`set_session_status`], saying whether the row's time moves: a turn opened
+/// by another session's message leaves it where it was (#224), since a row
+/// that only got quiet traffic does not move up the list. Answers the status
+/// it replaced too.
+pub async fn set_session_status_moving(
+    session_id: &str,
+    status: SessionStatus,
+    moves: bool,
+) -> Result<Option<(SessionIndexItem, SessionStatus)>> {
     update_item(session_id, |item| {
+        let was = item.status;
         item.status = status;
-        if status != SessionStatus::Idle {
+        if moves {
             item.modified = now_rfc3339();
         }
-        item.clone()
+        (item.clone(), was)
     })
     .await
 }

@@ -10,6 +10,7 @@ import ChangelogSettings from "@/components/settings/ChangelogSettings";
 import {
   AgentsIcon,
   AppearanceIcon,
+  BellIcon,
   CameraIcon,
   CardsIcon,
   ChangelogIcon,
@@ -78,6 +79,7 @@ import ServersSettings from "@/components/settings/ServersSettings";
 import SecretsSettings from "@/components/settings/SecretsSettings";
 import HandoffSettings from "@/components/settings/HandoffSettings";
 import SettingRow from "@/components/settings/SettingRow";
+import NotificationsSettings from "@/components/settings/NotificationsSettings";
 import PrivacySettings from "@/components/settings/PrivacySettings";
 import { CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import { version as APP_VERSION } from "../../src-tauri/tauri.conf.json";
@@ -98,6 +100,7 @@ import { cn } from "@/lib/utils";
 import type {
   ExternalApp,
   Project,
+  SessionIndexItem,
   UpdateChannel,
   UpdateStatus,
 } from "@/types/events";
@@ -143,6 +146,7 @@ export default function SettingsPage({
   updateChannel,
   onUpdateChannelChange,
   cwd,
+  sessionItems,
 }: {
   open: boolean;
   onClose: () => void;
@@ -192,6 +196,8 @@ export default function SettingsPage({
   /// login terminal opens here, since a CLI resolves its own config against the
   /// directory it is started in.
   cwd: string;
+  /// Names the chats on Notifications' list.
+  sessionItems: SessionIndexItem[];
 }) {
   const transcription = useTranscriptionSettings(open);
 
@@ -225,6 +231,7 @@ export default function SettingsPage({
         breaks: <BreakRows />,
         privacy: <PrivacySettings />,
         shortcuts: <ShortcutsSettings onOpenIsland={() => goTo("island")} />,
+        notifications: <NotificationsSettings items={sessionItems} />,
         island: <IslandSettings />,
         spaces: (
           <SpacesSettings
@@ -266,6 +273,7 @@ export default function SettingsPage({
           <>
             <Section>
               <UpdatesRow
+                channel={updateChannel}
                 status={updateStatus}
                 manual={updateManual}
                 blocked={updateBlocked}
@@ -689,12 +697,14 @@ function BetaUpdatesRow({
 /// install takes `UpdateRow`'s treatment exactly — `aria-disabled` and a
 /// tooltip, never `disabled`, which fires no pointer events to open one.
 function UpdatesRow({
+  channel,
   status,
   manual,
   blocked,
   onCheck,
   onInstall,
 }: {
+  channel: UpdateChannel;
   status: UpdateStatus | null;
   manual: ManualCheck;
   blocked: boolean;
@@ -745,7 +755,16 @@ function UpdatesRow({
       id={id}
       icon={<DownloadIcon />}
       label={`Wain ${APP_VERSION}`}
-      description={updateFailure(manual) ?? (ready ? `${status.version} is ready to install` : manual === "up_to_date" ? "Up to date" : undefined)}
+      description={
+        updateFailure(manual) ??
+        (ready
+          ? `${status.version} is ready to install`
+          : manual === "up_to_date"
+            ? "Up to date"
+            : channel === "beta"
+              ? "On beta releases"
+              : "On stable releases")
+      }
     >
       {ready && blocked ? (
         <Tooltip>
@@ -1321,6 +1340,7 @@ const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaletteIcon }
   transcription: { label: "Transcription", Icon: MicrophoneIcon },
   integrations: { label: "Integrations", Icon: IntegrationsIcon },
   shortcuts: { label: "Shortcuts", Icon: KeyboardIcon },
+  notifications: { label: "Notifications", Icon: BellIcon },
   island: { label: "Island", Icon: IslandIcon },
   composer: { label: "Composer", Icon: ComposerIcon },
   breaks: { label: "Breaks", Icon: CupIcon },

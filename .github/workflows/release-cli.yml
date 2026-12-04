@@ -6,6 +6,10 @@
 # `v*` and writes the updater manifests on the `updates` branch, none of which
 # this touches.
 #
+# Each release goes to GitHub and to R2: the archives under `cli-v…/`, and
+# `cli/stable.json`/`cli/beta.json` naming each channel's newest, which the
+# installers and the apps' version checks read (#268, r2-channels.sh).
+#
 # Third-party actions are pinned to commit SHAs, not tags. A tag is mutable and
 # a branch more so — `dtolnay/rust-toolchain@stable` moves by design — so a tag
 # reference hands whatever it points at *today* the token this job holds. The
@@ -267,13 +271,26 @@ jobs:
     # publishes.
     if: startsWith(github.ref, 'refs/tags/cli-v') || inputs.version
     runs-on: ubuntu-latest
+    # One at a time: each reads cli/<channel>.json on R2 before moving it, so
+    # two at once could both read the old file and the older release land
+    # last. beta.yml runs one beta at a time, so at most a beta and a tag
+    # ever wait here, and none is cancelled.
+    concurrency:
+      group: cli-channels
+      cancel-in-progress: false
 
     # The one job that needs it, and it runs no third-party code but the
-    # release action itself.
+    # release action and the `semver` package the last step installs.
     permissions:
       contents: write
 
     steps:
+      # r2-channels.sh, from the run's own ref.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/scripts
+          fetch-depth: 1
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
@@ -299,6 +316,33 @@ jobs:
             *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
 
+      # The archives on R2 under the tag, the app's own layout, where
+      # install.sh and install.ps1 fetch them (#268). Before the GitHub
+      # release, so a failure here publishes nothing. An hour at the edge
+      # rather than the app's year: a re-run that rebuilds would otherwise
+      # pair a cached archive with a fresh checksum.
+      - name: Mirror to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # R2 refuses the checksum headers newer CLIs send by default.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          # release.yml's retries, for its reason (#261).
+          AWS_RETRY_MODE: standard
+          AWS_MAX_ATTEMPTS: 10
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          : "${AWS_ACCESS_KEY_ID:?}" "${R2_ACCOUNT_ID:?}" "${R2_BUCKET:?}"
+          for f in artifacts/*; do
+            aws s3 cp "$f" "s3://${R2_BUCKET}/${TAG}/$(basename "$f")" \
+              --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
+              --cache-control "public, max-age=3600"
+          done
+
       # A beta's tag exists already (beta.yml made it), so no commitish is
       # sent: on this repo the Actions token is refused whenever one is.
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -314,3 +358,23 @@ jobs:
           # here cannot reach the wrong channel.
           prerelease: ${{ steps.channel.outputs.prerelease }}
           generate_release_notes: true
+
+      # Last, so no channel file names a release whose files are not out.
+      - name: Point the channels at it on R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_RETRY_MODE: standard
+          AWS_MAX_ATTEMPTS: 10
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          CHANNEL: ${{ steps.channel.outputs.prerelease == 'true' && 'beta' || 'stable' }}
+        run: |
+          set -euo pipefail
+          # Before the first read, so a registry failure fails the job rather
+          # than reading as "not newer", release.yml's reason.
+          npm install --global semver
+          .github/scripts/r2-channels.sh cli "${TAG#cli-v}" "$CHANNEL"

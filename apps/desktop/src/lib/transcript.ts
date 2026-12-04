@@ -370,6 +370,7 @@ const RENDERS = new Set([
   "secret_answered",
   "browser_login_answered",
   "restart_cut",
+  "notify_set",
 ]);
 
 /// A card a newer one replaced closes silently: the newer card is the row.
