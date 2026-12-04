@@ -293,6 +293,9 @@ async fn install(app: AppHandle) -> Result<(), InstallError> {
     if let Err(e) = app.save_window_state(StateFlags::all()) {
         eprintln!("[window state save err] {e}");
     }
+    // Off a Mac the new instance starts while this one still runs, and would
+    // otherwise find it, hand its arguments over and exit.
+    tauri_plugin_single_instance::destroy(&app);
     relaunch(&app).map_err(|message| InstallError::Relaunch { message })?;
     app.exit(0);
     Ok(())
