@@ -144,7 +144,18 @@ export default function UserMessage({
           disabled={!onOpenSession}
           className="flex max-w-[85%] cursor-pointer items-center gap-1 text-ui text-muted-foreground transition-colors hover:text-foreground disabled:cursor-default disabled:hover:text-muted-foreground"
         >
-          <SessionAvatar sessionId={from.sessionId} name={from.title} />
+          {/* A bot wears the face its sidebar row and chat draw; one since
+              deleted is seeded off its id, as the bot chat's own line is. */}
+          {from.botId ? (
+            <BotAvatar
+              still
+              seed={from.botId}
+              avatar={bots.find((b) => b.id === from.botId)?.avatar}
+              className="block size-4 shrink-0 scale-[1.18]"
+            />
+          ) : (
+            <SessionAvatar sessionId={from.sessionId} name={from.title} />
+          )}
           <span className="truncate">
             {from.title}
             {from.machine && ` on ${from.machine}`}
