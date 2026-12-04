@@ -678,23 +678,30 @@ function Readiness({
 
   return (
     <section className="px-3">
-      <div className="flex min-h-7 items-center gap-2">
-        <p className={cn("shrink-0 text-ui font-medium", TONE_TEXT[readiness.tone])}>
-          {readiness.label}
-        </p>
-
-        {/* The base only. The head is this session's own branch, named in the
-            window header two inches away, so repeating it spends space saying
-            what the reader already knows — where the work is *going* is the
-            half that isn't on screen anywhere else, and the half that tells two
-            PRs from one branch apart. */}
-        {pr.state === "OPEN" && showBase && (
-          <p className="min-w-0 truncate text-ui text-muted-foreground">
-            <span className="text-muted-foreground/50">into</span> {pr.baseRefName}
+      {/* Wraps once the pane is too narrow for all three, the button going
+          under the verdict at the line's start: at the pane's 320 default the
+          base and a "Squash and merge" already overrun one line. The verdict
+          and the base hold together, so `justify-between` keeps the button at
+          the far end while they share a line. */}
+      <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <p className={cn("shrink-0 text-ui font-medium", TONE_TEXT[readiness.tone])}>
+            {readiness.label}
           </p>
-        )}
 
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {/* The base only. The head is this session's own branch, named in the
+              window header two inches away, so repeating it spends space saying
+              what the reader already knows — where the work is *going* is the
+              half that isn't on screen anywhere else, and the half that tells two
+              PRs from one branch apart. */}
+          {pr.state === "OPEN" && showBase && (
+            <p className="min-w-0 truncate text-ui text-muted-foreground">
+              <span className="text-muted-foreground/50">into</span> {pr.baseRefName}
+            </p>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
           {pr.state === "CLOSED" && (
             <Button
               variant="outline"

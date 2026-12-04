@@ -10,6 +10,8 @@ import { FILE_OPENER } from "@/lib/openWith";
 import ShortcutKeys from "@/components/ShortcutKeys";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizable } from "@/components/ResizeHandle";
+import { trackSidePanel } from "@/lib/analytics";
+import { PANEL_MIN, PANEL_WIDTH, WIDTH_KEY } from "@/lib/sidePanel";
 import { cn } from "@/lib/utils";
 
 /// The header button that opens and closes the pane. Lives here rather than in
@@ -170,10 +172,10 @@ type RightPanelProps = {
   /// action belonging to whatever the pane is showing rather than to one tab —
   /// nothing passes one today.
   actions?: React.ReactNode;
-  /// Keys the pane's width, so each session keeps the width it was dragged
-  /// to and one never dragged opens at the default. Absent on the issues page,
-  /// which has one width of its own.
-  widthKey?: string;
+  /// A page's details pane — Issues, Pull requests — rather than a session's.
+  /// It keeps a width of its own at its own sizes, which #223 left alone;
+  /// every session shares the other one, so a drag in one moves them all.
+  page?: boolean;
   /// A word in the top strip in place of the tab row.
   ///
   /// For a pane with one thing in it and no second thing to switch to. A row of
@@ -211,9 +213,10 @@ export function MountOnce({ when, children }: { when: boolean; children: React.R
   return seen || when ? <Suspense fallback={null}>{children}</Suspense> : null;
 }
 
-/// The panel's floor, and what the crew counts on it holding when it judges
-/// whether there is room to stand beside the chat.
-export const PANEL_MIN = 320;
+const SIZES = {
+  session: { storageKey: WIDTH_KEY, initial: PANEL_WIDTH, min: PANEL_MIN },
+  page: { storageKey: "ade.rightPanelWidth", initial: 512, min: 320 },
+};
 
 /// The frame every right-hand inspector shares: one border, one row of tabs.
 /// Bodies render inside it and own no chrome of their own, so adding a third
@@ -237,17 +240,15 @@ export default function RightPanel({
   cwd,
   actions,
   heading,
-  widthKey,
+  page = false,
   side = "right",
   children,
 }: RightPanelProps) {
-  // 32rem, the width this pane opened at before it could be dragged.
   const { style, handle } = useResizable({
-    // ponytail: one key per session, never pruned; ~60 bytes each, sweep on
-    // delete if localStorage ever gets tight.
-    storageKey: widthKey ? `ade.rightPanelWidth.${widthKey}` : "ade.rightPanelWidth",
-    initial: 512,
-    min: PANEL_MIN,
+    ...(page ? SIZES.page : SIZES.session),
+    onSettle: page
+      ? undefined
+      : (width, reset) => trackSidePanel(reset ? { action: "reset" } : { action: "resized", width }),
     edge: side === "left" ? "right" : "left",
     label: "Resize the panel",
     // Dropped while closed, for the sidebar's reason: this pane hides rather
