@@ -369,7 +369,7 @@ struct Releases {
 }
 
 impl Releases {
-    /// From GitHub's tags, the way install.sh reads them: `cli-v` or `v` and a
+    /// From release tags, the way install.sh reads them: `cli-v` or `v` and a
     /// version, a prerelease one being a beta. Newest by semver, so a beta
     /// sorts below its own release.
     fn from_tags<'a>(tags: impl Iterator<Item = &'a str>) -> Self {
@@ -420,9 +420,44 @@ fn behind(met: &Welcome, beta: bool, releases: &Releases) -> bool {
     running.and_then(|r| semver::Version::parse(r).ok()).is_some_and(|r| r < *newest)
 }
 
-/// How long one reading of GitHub's releases stands. Unauthenticated, the API
-/// allows 60 reads an hour from one address, shared with the installer.
+/// How long one reading of the releases stands. Hourly: GitHub's API, the
+/// fallback, allows 60 reads an hour from one address, shared with the
+/// installer.
 const RELEASES_FRESH: Duration = Duration::from_secs(60 * 60);
+
+/// Where the releases are read: R2's channel files, beside the downloads.
+const RELEASES_BASE: &str = "https://downloads.wainhq.com";
+/// The fallback until the repo goes private (#268): every release tag.
+const GITHUB_RELEASES: &str = "https://api.github.com/repos/ismatbabirli/wain/releases?per_page=100";
+
+/// Each channel's newest release: the CLI's channel files and the app's
+/// update feeds under `base`, each naming one `version`, or the tags at
+/// `github` where any of the four cannot be read.
+async fn read_releases(base: &str, github: &str) -> Result<Releases, reqwest::Error> {
+    // GitHub refuses a request with no User-Agent, and R2 minds none.
+    let get = |url: String| async move {
+        crate::http()
+            .get(url)
+            .header("User-Agent", "wain")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let files = [("cli/stable", "cli-v"), ("cli/beta", "cli-v"), ("updates/stable", "v"), ("updates/beta", "v")];
+    let read = futures_util::future::try_join_all(files.map(|(file, _)| get(format!("{base}/{file}.json")))).await;
+    let tags: Vec<String> = match read {
+        Ok(read) => read.iter().zip(files).filter_map(|(f, (_, prefix))| Some(format!("{prefix}{}", f["version"].as_str()?))).collect(),
+        Err(e) => {
+            eprintln!("[servers] releases not on R2, asking GitHub: {e}");
+            let list = get(github.to_string()).await?;
+            list.as_array().into_iter().flatten().filter_map(|r| r["tag_name"].as_str().map(String::from)).collect()
+        }
+    };
+    Ok(Releases::from_tags(tags.iter().map(String::as_str)))
+}
 
 static RELEASES: Mutex<Option<(std::time::Instant, Releases)>> = Mutex::new(None);
 
@@ -430,27 +465,15 @@ fn releases() -> Releases {
     RELEASES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, r)| r.clone()).unwrap_or_default()
 }
 
-/// Reads GitHub's releases again where the last reading is older than
-/// `fresh`, then redraws the rows. A failed read keeps the last reading, and
-/// says why for a caller the reader is waiting on.
+/// Reads the releases again where the last reading is older than `fresh`,
+/// then redraws the rows. A failed read keeps the last reading, and says why
+/// for a caller the reader is waiting on.
 async fn refresh_releases(fresh: Duration) -> Result<(), String> {
     let held = RELEASES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(at, _)| at.elapsed() < fresh);
     if held {
         return Ok(());
     }
-    let read = async {
-        let list: Vec<Value> = crate::http()
-            .get("https://api.github.com/repos/ismatbabirli/wain/releases?per_page=100")
-            .header("User-Agent", "wain")
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok::<_, reqwest::Error>(Releases::from_tags(list.iter().filter_map(|r| r["tag_name"].as_str())))
-    };
-    match read.await {
+    match read_releases(RELEASES_BASE, GITHUB_RELEASES).await {
         Ok(found) => {
             *RELEASES.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), found));
             announce();
@@ -3471,7 +3494,76 @@ mod tests {
         assert!(!behind(&mac("0.28.9", true), false, &out), "a dev build is never offered one");
     }
 
-    /// Against GitHub itself, which refuses a request with no User-Agent.
+    /// Answers each path with its body, or 404, and notes what was asked.
+    async fn release_host(files: &'static [(&'static str, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut buf = [0; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = files.iter().find(|(p, _)| *p == path).map(|(_, b)| *b);
+                log.lock().unwrap().push(path);
+                let (status, body) = body.map_or(("404 Not Found", ""), |b| ("200 OK", b));
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, asked)
+    }
+
+    #[tokio::test]
+    async fn reads_releases_off_r2_before_github() {
+        let (r2, asked) = release_host(&[
+            ("/cli/stable.json", r#"{"version":"0.21.0"}"#),
+            ("/cli/beta.json", r#"{"version":"0.21.1-beta.4"}"#),
+            ("/updates/stable.json", r#"{"version":"0.37.0","platforms":{}}"#),
+            ("/updates/beta.json", r#"{"version":"0.37.1-beta.4","platforms":{}}"#),
+        ])
+        .await;
+        let (github, github_asked) = release_host(&[("/releases", r#"[{"tag_name":"cli-v0.1.0"}]"#)]).await;
+        let found = read_releases(&r2, &format!("{github}/releases")).await.unwrap();
+        let v = |v: &Option<semver::Version>| v.as_ref().map(ToString::to_string);
+        assert_eq!(v(&found.stable).as_deref(), Some("0.21.0"));
+        assert_eq!(v(&found.beta).as_deref(), Some("0.21.1-beta.4"));
+        assert_eq!(v(&found.app_stable).as_deref(), Some("0.37.0"));
+        assert_eq!(v(&found.app_beta).as_deref(), Some("0.37.1-beta.4"));
+        let mut paths = asked.lock().unwrap().clone();
+        paths.sort();
+        assert_eq!(paths, ["/cli/beta.json", "/cli/stable.json", "/updates/beta.json", "/updates/stable.json"]);
+        assert!(github_asked.lock().unwrap().is_empty(), "GitHub asked with R2 answering");
+        assert_eq!(RELEASES_BASE, "https://downloads.wainhq.com");
+    }
+
+    /// One file missing on R2, as before the first stable release that writes
+    /// it, sends the whole read to GitHub rather than mixing the two.
+    #[tokio::test]
+    async fn falls_back_to_github_where_r2_lacks_a_file() {
+        let (r2, _) = release_host(&[
+            ("/cli/beta.json", r#"{"version":"0.21.1-beta.4"}"#),
+            ("/updates/stable.json", r#"{"version":"0.37.0"}"#),
+            ("/updates/beta.json", r#"{"version":"0.37.1-beta.4"}"#),
+        ])
+        .await;
+        let (github, _) = release_host(&[(
+            "/releases",
+            r#"[{"tag_name":"v0.36.0"},{"tag_name":"cli-v0.20.0"},{"tag_name":"cli-v0.20.1-beta.2"}]"#,
+        )])
+        .await;
+        let found = read_releases(&r2, &format!("{github}/releases")).await.unwrap();
+        assert_eq!(found.stable.map(|v| v.to_string()).as_deref(), Some("0.20.0"));
+        assert_eq!(found.beta.map(|v| v.to_string()).as_deref(), Some("0.20.1-beta.2"));
+        assert_eq!(found.app_stable.map(|v| v.to_string()).as_deref(), Some("0.36.0"));
+
+        let (nowhere, _) = release_host(&[]).await;
+        assert!(read_releases(&nowhere, &format!("{nowhere}/releases")).await.is_err(), "both gone is an error");
+    }
+
+    /// Against R2 itself, or GitHub where R2 has no files yet.
     #[tokio::test]
     #[ignore]
     async fn reads_the_live_releases() {

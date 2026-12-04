@@ -11,6 +11,7 @@ import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.wireJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -105,5 +106,18 @@ class RunsTest {
         assertEquals("0.10.0", Releases.newest(listOf("cli-v0.9.3", "cli-v0.10.0", "cli-v0.11.0-beta.1", "v0.32.1"), "cli-v"))
         assertEquals("0.32.1", Releases.newest(listOf("cli-v0.9.3", "v0.32.1", "v0.33.0-beta.1"), "v"))
         assertNull(outputPath("no path here"))
+    }
+
+    @Test
+    fun releasesReadR2FirstAndFallBackToGitHub() {
+        val r2 = mapOf(
+            "https://downloads.wainhq.com/cli/stable.json" to """{"version":"0.21.0"}""",
+            "https://downloads.wainhq.com/updates/stable.json" to """{"version":"0.37.0","platforms":{}}""",
+        )
+        val github = """[{"tag_name":"cli-v0.20.1-beta.2"},{"tag_name":"cli-v0.20.0"},{"tag_name":"v0.36.0"}]"""
+        assertEquals("0.21.0" to "0.37.0", Releases.read { url -> assertNotEquals(Releases.GITHUB, url); r2[url] })
+        // One R2 file missing, as before the first stable release that writes it.
+        assertEquals("0.20.0" to "0.36.0", Releases.read { url -> if (url == Releases.GITHUB) github else r2[url]?.takeIf { "cli" in url } })
+        assertNull(Releases.read { null })
     }
 }
