@@ -40,13 +40,18 @@ describe("credential lifetimes", { skip }, () => {
     fetch(app.base + path, { headers: { Authorization: `Bearer ${token}`, ...headers } });
   const one = async (sql, params) => (await db.query(sql, params)).rows[0];
 
-  before(async () => {
-    const migrate = spawnSync("node_modules/.bin/auth", ["migrate", "--config", "src/lib/auth.ts", "-y"], {
+  /// What the site's container runs before it starts.
+  const migrate = () => {
+    const run = spawnSync("pnpm", ["db:migrate"], {
       cwd: new URL("..", import.meta.url),
       env: { ...process.env, ...env },
       encoding: "utf8",
     });
-    assert.equal(migrate.status, 0, migrate.stdout + migrate.stderr);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+  };
+
+  before(async () => {
+    migrate();
     db = new pg.Client({ connectionString: URL_ });
     await db.connect();
     await db.query(`delete from "user" where id = 'x-user'`);
@@ -107,6 +112,25 @@ describe("credential lifetimes", { skip }, () => {
     const a = await one(`select app, "lastUsedAt" from app_session where id = $1`, [session]);
     assert.equal(s.fresh, true, "an old-style link starts a fresh 90 days");
     assert.deepEqual(a, { app: "desktop", lastUsedAt: null });
+  });
+
+  test("migrating gives a column the plain default the schema declares, however its table was made", async () => {
+    // A table Better Auth created holds none of these; production's `server_link` and `cloud_machine` are such tables.
+    const declared = { "app_session.app": "'desktop'::text", "server_link.denied": "false", "cloud_machine.resumeTurn": "false" };
+    const defaults = async () => {
+      const { rows } = await db.query(
+        `select table_name || '.' || column_name as col, column_default from information_schema.columns
+          where table_schema = current_schema() and table_name || '.' || column_name = any($1)`,
+        [Object.keys(declared)],
+      );
+      return Object.fromEntries(rows.map((r) => [r.col, r.column_default]));
+    };
+    for (const col of Object.keys(declared)) {
+      const [table, column] = col.split(".");
+      await db.query(`alter table ${table} alter column "${column}" drop default`);
+    }
+    migrate();
+    assert.deepEqual(await defaults(), declared);
   });
 
   test("an app sign-in is refused past 90 days, however recently used", async () => {
