@@ -1011,20 +1011,19 @@ pub async fn resolve_unclaimed_worktree_name(
     bail!("could not find an unused worktree name after 16 attempts")
 }
 
-/// The branch a session's work lands on — the reading `--from <session-id>`
-/// resolves through, and the same one `sessionBranch` in `pr.ts` takes.
+/// The branch a session's PR is on — the same reading `sessionBranch` in
+/// `pr.ts` takes, and the one the merge card, settle and stall checks use.
 ///
-/// One rule, stated twice because it has two readers and neither can call the
-/// other: the PR tab needs it in the frontend, and basing a worktree on another
-/// session's work needs it here. What it must not become is two *different*
-/// rules — a `--from` that starts a reviewer on one branch while the header
-/// beside it names another is a disagreement nothing on screen could explain.
+/// One rule, stated in Rust and on every client because none can call the
+/// others. What it must not become is several *different* rules — a merge card
+/// finding one PR while the PR tab names another is a disagreement nothing on
+/// screen could explain.
 ///
 /// `observed` is git's own reading of HEAD, and it wins wherever the session
 /// still has a checkout of its own: the recorded branch is a guess made at
 /// creation, and a checkout inside the tree moves HEAD without touching it.
 ///
-/// `worktree_removed` is the one case it loses. A relocated session runs in the
+/// `worktree_removed` is one case it loses. A relocated session runs in the
 /// project root, a checkout shared with every other session and with the
 /// reader's own editor, so HEAD there answers "what is this checkout on" and
 /// never "where did this session's work land".
