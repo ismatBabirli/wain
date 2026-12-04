@@ -175,10 +175,20 @@ pub async fn refresh() -> Result<()> {
         bail!("{url} answered {status}");
     }
     let body: KeysAnswer = answer.json().await.context("the control plane's keys came in a shape this build can't read")?;
-    let mut held: Vec<_> = body.env.into_iter().filter(|(name, value)| key_name(name) && !value.is_empty()).collect();
-    held.sort();
-    *KEYS.write().unwrap_or_else(|e| e.into_inner()) = held;
+    hold(body.env);
     Ok(())
+}
+
+/// Holds the keys the control plane answered. Each is masked too, since every
+/// agent has it in its environment: one that runs `env` would otherwise put it
+/// in the session's log and in front of every client.
+fn hold(env: HashMap<String, String>) {
+    let mut held: Vec<_> = env.into_iter().filter(|(name, value)| key_name(name) && !value.is_empty()).collect();
+    held.sort();
+    for (_, value) in &held {
+        crate::secrets::remember(value);
+    }
+    *KEYS.write().unwrap_or_else(|e| e.into_inner()) = held;
 }
 
 /// Keeps the keys current for the life of the server. Started on a Wain Cloud
@@ -579,14 +589,18 @@ mod tests {
         assert!(shown_in(&AGENTS[1], &mut ended).await.is_none());
     }
 
+    /// One test for everything that touches the held keys, which are global.
     #[test]
-    fn keys_ride_every_spawn_and_codex_finds_its_own() {
-        *KEYS.write().unwrap() = vec![("OPENAI_API_KEY".into(), "sk-test".into())];
+    fn held_keys_ride_every_spawn_masked_and_codex_finds_its_own() {
+        let key = "sk-test-cloud-held-0123456789";
+        hold(HashMap::from([("OPENAI_API_KEY".to_string(), key.to_string()), ("LD_PRELOAD".to_string(), "/x.so".to_string())]));
         let mut command = tokio::process::Command::new("true");
         apply(&mut command);
         let env: Vec<_> = command.as_std().get_envs().collect();
-        assert!(env.contains(&(std::ffi::OsStr::new("OPENAI_API_KEY"), Some(std::ffi::OsStr::new("sk-test")))));
-        assert_eq!(codex_key().as_deref(), Some("sk-test"));
+        assert_eq!(env, [(std::ffi::OsStr::new("OPENAI_API_KEY"), Some(std::ffi::OsStr::new(key)))]);
+        assert_eq!(codex_key().as_deref(), Some(key));
+        let printed = crate::secrets::mask_text(&format!("$ env\nOPENAI_API_KEY={key}\n")).expect("the key is masked");
+        assert!(!printed.contains(key), "{printed}");
         KEYS.write().unwrap().clear();
         assert_eq!(codex_key(), None);
     }
