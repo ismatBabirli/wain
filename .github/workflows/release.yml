@@ -63,6 +63,13 @@ env:
   CARGO_INCREMENTAL: 0
   # The release's tag: the one pushed, or the beta's.
   TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+  # Every `aws` call to R2 tries each request this many times on a timeout or
+  # a 5xx: each part of an upload under the CRT client the CLI now picks, each
+  # call under the classic one a server-side copy takes. The default, 3, let
+  # one part stalling on R2 fail a release (#261). A retry rewrites the same
+  # key with the same bytes.
+  AWS_RETRY_MODE: standard
+  AWS_MAX_ATTEMPTS: 10
 
 jobs:
   # The release Mac when it is online, GitHub's Macs otherwise.
