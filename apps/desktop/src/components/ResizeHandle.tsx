@@ -12,6 +12,7 @@ import {
 import { readLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import { channel } from "@/lib/channel";
 import { GIVE, paneBounds, snapWidth, springFrame, takenBy, type Pull } from "@/lib/resize";
+import { CHAT_MIN } from "@/lib/sidePanel";
 import { cn } from "@/lib/utils";
 
 /// Which edge of the pane the strip sits on. Dragging *away* from the pane
@@ -59,10 +60,10 @@ type Pane = "sidebar" | "panel";
 /// the floor.
 const ORDER: readonly Pane[] = ["sidebar", "panel"];
 
-/// The narrowest the chat column may be squeezed to, whatever the share works
-/// out at. The share alone is a proportion, so on a small window it still hands
-/// the conversation something unreadable; this is the absolute floor under it.
-export const CHAT_MIN = 360;
+/// A chat or task card's floor inside a split of the view's cards, under the
+/// lone conversation's `CHAT_MIN`: a split puts several side by side on
+/// purpose, and #223 left how it packs them alone.
+export const CHAT_CARD_MIN = 360;
 
 /// What each side pane is holding, and how much the chat column must keep.
 ///
@@ -94,9 +95,10 @@ function useChatFloor(): number {
 ///
 /// Split view is the exception to the first: its panes are deliberately small,
 /// so a floor written for a single transcript would refuse a layout the reader
-/// asked for outright. `beside` is the crew, which is fixed-width and refuses
-/// to shrink — so without it the sidebar and the panel could be dragged until
-/// the transcript was a sliver with the floor still reporting itself honoured.
+/// asked for outright. `beside` is the crew and the window's frame round the
+/// card (`chatFrame`), which are fixed-width and refuse to shrink — so without
+/// them the sidebar and the panel could be dragged until the transcript was a
+/// sliver with the floor still reporting itself honoured.
 export function useChatColumnFloor(single: boolean, beside = 0) {
   useEffect(() => {
     chatFloor = (single ? CHAT_MIN : 0) + beside;
@@ -128,7 +130,9 @@ export function useResizable({
   pane,
   floor,
   rail,
+  inside = false,
   widen = false,
+  onSettle,
 }: {
   storageKey: string;
   initial: number;
@@ -147,9 +151,16 @@ export function useResizable({
   pane?: Pane;
   /// A width below the floor the pane snaps to, its icon-only form.
   rail?: number;
+  /// The strip sits wholly inside the pane rather than across its edge, for a
+  /// pane in a card: the card clips, so half a straddling strip was neither
+  /// drawn nor grabbable.
+  inside?: boolean;
   /// Drawn at `initial` while on the rail, without touching what is stored —
   /// for a moment that needs the full pane, like the sidebar's search field.
   widen?: boolean;
+  /// Told the width a drag ends at, or that the edge went back to its default
+  /// (double-click or Home). Arrow steps are neither: one press is no choice.
+  onSettle?: (width: number, reset: boolean) => void;
 }): { style: CSSProperties; handle: ReactNode; width: number; held: number; snap: RailSnap } {
   const read = () => readLocalStorage(storageKey, initial);
   const [stored, setStored] = useState(read);
@@ -274,6 +285,7 @@ export function useResizable({
     const next = clamp(start.raw, drag === "free" ? "rest" : "release");
     setStored(next);
     writeLocalStorage(storageKey, next);
+    onSettle?.(next, false);
   };
 
   // Arrows widen and narrow, Home resets: the pointer's three verbs, since a
@@ -327,14 +339,18 @@ export function useResizable({
         if (next === null) return;
         e.preventDefault();
         commit(next);
+        if (e.key === "Home") onSettle?.(next, true);
       }}
-      onDoubleClick={() => commit(clamp(initial))}
+      onDoubleClick={() => {
+        commit(clamp(initial));
+        onSettle?.(clamp(initial), true);
+      }}
       className={cn(
         // No hover fill: the pane already draws a border here, and lighting a
         // second one beside it reads as the edge thickening. The cursor is the
         // affordance, and the focus ring is its keyboard twin.
-        "absolute inset-y-0 z-10 w-1 cursor-col-resize focus-visible:bg-ring focus-visible:outline-none",
-        edge === "right" ? "-right-0.5" : "-left-0.5",
+        "absolute inset-y-0 z-10 w-1 cursor-col-resize rounded-full focus-visible:bg-ring focus-visible:outline-none",
+        edge === "right" ? (inside ? "right-0" : "-right-0.5") : inside ? "left-0" : "-left-0.5",
       )}
     />
   );

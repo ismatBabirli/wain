@@ -1,11 +1,11 @@
 ---
 title: Appearance
-description: Pick a theme and light, dark or system mode, cycle them with ⌘⌥T and ⌘⌥L, zoom the whole app with ⌘= ⌘- ⌘0, and choose where the side panel opens.
+description: Pick a theme and light, dark or system mode, cycle them with ⌘⌥T and ⌘⌥L, zoom the whole app with ⌘= ⌘- ⌘0, and choose how and where the side panel opens.
 sidebar:
   order: 4
 ---
 
-Appearance sets how Wain looks: its colours, light or dark, how large everything is drawn, and where the side panel sits.
+Appearance sets how Wain looks: its colours, light or dark, how large everything is drawn, and how and where the side panel opens.
 
 ## Where it is
 
@@ -60,8 +60,15 @@ Zoom steps run from 50% to 300%. Wain remembers the level between launches.
 
 ## Side panel
 
+- **Side panel in new tasks** decides whether a new task opens with the side panel **Shown** or **Hidden**. That covers New Task, a fork, a bot's chat and tasks a bot or agent starts. After that each task keeps its own: `⌘E` or the panel button at the top right shows or hides it in that task alone, and Wain remembers it after you quit. Changing the setting leaves the tasks you already have as they are. It starts at **Shown** on a new install. If you had Wain before this setting, it starts at **Hidden**, the way new tasks opened then.
 - **Auto-hide side panel outside Chat** hides the right panel while you are on another view, such as Browser or Files, and brings it back when you return to Chat.
 - **Panel side** opens the Changes and PR panel on the **Left** or the **Right** of the chat. `⌘⌥E` switches sides.
+
+### Panel width
+
+The panel opens 320 points wide. Drag its edge to change that: every task uses the width you last dragged to, also after you quit. Double-click the edge, or focus it and press `Home`, to go back to 320. With the edge focused, the arrow keys widen and narrow it.
+
+The panel is never narrower than 260 points, and it never leaves the chat narrower than 480. When the window shrinks, the panel narrows first. In a window too narrow for both, the panel steps aside and comes back when the window is wide enough; the task still counts it as shown. Widths grow and shrink with zoom.
 
 ## Window transparency
 

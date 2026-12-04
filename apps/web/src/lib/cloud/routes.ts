@@ -4,6 +4,7 @@ import { userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
 import { noBilling } from "./billing.ts";
 import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, same, sweep } from "./cloud.ts";
+import { githubToken, grantKey } from "./github.ts";
 import { appConfigured } from "./github-app.ts";
 import { instaboxProvider } from "./instabox.ts";
 import { deleteMachine, listMachines, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
@@ -48,6 +49,19 @@ export const resumeRoute = userRoute<{ id: string }>((req, cloud, userId, { id }
 export const deleteRoute = userRoute<{ id: string }>((_req, cloud, userId, { id }) => deleteMachine(cloud, userId, id));
 
 export const heartbeatRoute = machineRoute(cloudFromEnv, heartbeat);
+
+/// A machine trades its GitHub grant for an hour's token on its one repo
+/// (#254), only while the machine made with the grant's nonce as its tag is
+/// starting or running: a paused, saved or deleted task's grant buys nothing.
+export async function githubTokenRoute(req: Request) {
+  const cloud = cloudFromEnv();
+  if (!cloud) return new Response(null, { status: 404 });
+  const alive = async (nonce: string) => {
+    const m = await cloud.provider.tagged(nonce);
+    return m?.state === "starting" || m?.state === "running";
+  };
+  return answer(cloud.provider.name, () => githubToken(req, { key: grantKey(cloud.secret), alive }));
+}
 
 /// Wraps a scheduled job, called with `CRON_SECRET` as its bearer (Coolify's
 /// scheduled tasks, through `scripts/cloud-cron.mjs`): 404 where Cloud or the

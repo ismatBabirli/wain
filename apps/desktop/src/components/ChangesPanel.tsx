@@ -1,40 +1,36 @@
-import { memo, useState } from "react";
-import { ChevronRight, GitCompare } from "lucide-react";
+import { memo } from "react";
+import { GitCompare } from "lucide-react";
 
 import FileIcon from "@/components/FileIcon";
 import Counts from "@/components/changes/Counts";
-import Note, { unreadableText } from "@/components/changes/Note";
-import DiffView from "@/components/chat/DiffView";
 import { Button } from "@/components/ui/button";
-import { useFileVersions, type useChanges } from "@/hooks/useChanges";
+import type { useChanges } from "@/hooks/useChanges";
 import { splitPath } from "@/lib/changes";
 import { cn } from "@/lib/utils";
-import type { ChangedFile, FileVersions } from "@/types/events";
+import type { ChangedFile } from "@/types/events";
 
 type ChangesPanelProps = ReturnType<typeof useChanges> & {
-  /// Where the agent runs. The snapshot is taken here, so for a worktree
-  /// session this is the tree, not the project root.
-  cwd: string;
   /// The tree id to diff against, or null when the session recorded none.
   baseline: string | null;
   /// Opens the main column's Diff view — the empty state's way out, since the
   /// question a reader asks of an empty turn is what the repository holds.
   onOpenRepo: () => void;
+  /// The file the session's Changes tab shows, drawn selected.
+  selected: string | null;
+  /// Shows a file in the Changes tab (#248). The panel draws no diff itself:
+  /// it is too narrow to read one in.
+  onOpenFile: (path: string) => void;
 };
 
-/// What the newest turn that wrote anything changed, file by file.
-///
-/// Every row starts collapsed. The list is the answer to "what did this turn
-/// touch", and opening one file by position puts an arbitrary diff above that
-/// list and pushes the rest of it off screen. The fetch stays per-file: a
-/// collapsed row costs nothing, and a large turn fills in progressively
-/// instead of blocking on one enormous read.
+/// What the newest turn that wrote anything changed, file by file. A row opens
+/// its diff in the Changes tab, at the chat's width.
 export default function ChangesPanel({
-  cwd,
   baseline,
   changes,
   error,
   onOpenRepo,
+  selected,
+  onOpenFile,
 }: ChangesPanelProps) {
   // A directory that isn't a repo records no snapshot, so there is no "before"
   // to diff — said plainly rather than dressed up as an empty change list.
@@ -50,25 +46,16 @@ export default function ChangesPanel({
 
   return (
     <>
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 pt-3 pb-2 text-ui">
-        {/* Not "Last turn": a turn that wrote nothing leaves the one before it
-            on screen. */}
-        <span className="text-sidebar-foreground">Latest changes</span>
-        <span className="text-muted-foreground">
-          {changes.files.length} file{changes.files.length > 1 ? "s" : ""}
+      <div className="flex shrink-0 items-center gap-2 px-[18px] pt-1.5 pb-2 text-ui">
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+          {changes.files.length} file{changes.files.length > 1 ? "s" : ""} changed this turn
         </span>
-        <Counts added={changes.added} removed={changes.removed} />
+        <Counts added={changes.added} removed={changes.removed} className="text-xs" />
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2.5 pb-2.5">
         {changes.files.map((file) => (
-          <FileRow
-            key={file.path}
-            cwd={cwd}
-            base={changes.base}
-            head={changes.head}
-            file={file}
-          />
+          <FileRow key={file.path} file={file} selected={file.path === selected} onOpen={onOpenFile} />
         ))}
       </div>
     </>
@@ -122,102 +109,48 @@ function Empty({ children, tone }: { children: React.ReactNode; tone?: "error" }
 }
 
 /// Memoized because the panel re-renders on every session event, while a row's
-/// own props only change
-/// when a fresh read actually finds different trees (`useChanges` keeps the old
-/// object otherwise). Without this every delta re-rendered every diff.
+/// own props only change when a fresh read finds different trees (`useChanges`
+/// keeps the old object otherwise).
 const FileRow = memo(function FileRow({
-  cwd,
-  base,
-  head,
   file,
+  selected,
+  onOpen,
 }: {
-  cwd: string;
-  base: string;
-  head: string;
   file: ChangedFile;
+  selected: boolean;
+  onOpen: (path: string) => void;
 }) {
-  // The reader's own opens and closes stick across refreshes, since rows key
-  // by path.
-  const [open, setOpen] = useState(false);
-  // A binary file is listed — it did change — but there is nothing to open.
-  const expandable = !file.binary;
-  const { versions, error } = useFileVersions(cwd, base, head, file, open && expandable);
-
   const { dir, name } = splitPath(file.path);
 
   return (
-    <div className="border-b border-border">
-      <button
-        type="button"
-        onClick={() => expandable && setOpen((prev) => !prev)}
-        className={cn(
-          "flex w-full items-center gap-2 px-3 py-2.5 text-left text-ui",
-          expandable ? "transition-colors hover:bg-sidebar-accent/50" : "cursor-default",
-        )}
-      >
-        <ChevronRight
-          className={cn(
-            "size-3.5 shrink-0 text-muted-foreground transition-transform",
-            open && "rotate-90",
-            !expandable && "invisible",
-          )}
-        />
-        <FileIcon path={file.path} />
-
-        <span className="min-w-0 flex-1 truncate">
-          {/* Reversed against reading order on purpose: the directory is
-              scanned past, so it is what gets clipped when space runs out. */}
-          <span className="text-muted-foreground">{dir}</span>
-          <span className="text-sidebar-foreground">{name}</span>
-          {file.oldPath && (
-            <span className="text-muted-foreground"> ← {splitPath(file.oldPath).name}</span>
-          )}
-        </span>
-
-        {file.binary ? (
-          <span className="shrink-0 text-muted-foreground">binary</span>
-        ) : (
-          <Counts added={file.added} removed={file.removed} />
-        )}
-      </button>
-
-      {open && expandable && (
-        <FileBody versions={versions} error={error} path={file.path} />
+    <button
+      type="button"
+      onClick={() => onOpen(file.path)}
+      title={file.path}
+      aria-current={selected || undefined}
+      className={cn(
+        "flex h-[30px] w-full shrink-0 items-center gap-2 rounded-lg px-2 text-left text-ui transition-colors",
+        selected ? "bg-sidebar-accent" : "hover:bg-sidebar-accent",
       )}
-    </div>
+    >
+      <FileIcon path={file.path} />
+      {/* Name first, folder after it and truncating first: the name is what
+          has to survive a narrow panel. */}
+      <span className="min-w-0 shrink truncate text-foreground">{name}</span>
+      <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+        {dir.replace(/\/$/, "")}
+        {file.oldPath && ` ← ${splitPath(file.oldPath).name}`}
+      </span>
+      {file.binary ? (
+        <span className="shrink-0 text-xs text-muted-foreground">binary</span>
+      ) : (
+        // Fixed lanes, so the counts line up down the list.
+        <span className="flex shrink-0 font-mono text-xs">
+          <span className="min-w-[30px] text-right text-accent-add">{file.added > 0 && `+${file.added}`}</span>
+          {/* U+2212, as `Counts` draws it. */}
+          <span className="min-w-6 text-right text-destructive">{file.removed > 0 && `−${file.removed}`}</span>
+        </span>
+      )}
+    </button>
   );
 });
-
-function FileBody({
-  versions,
-  error,
-  path,
-}: {
-  versions: FileVersions | null;
-  error: string | null;
-  path: string;
-}) {
-  const rule = "border-t border-border";
-  if (error) return <Note text={error} error className={rule} />;
-  if (!versions) return <Note text="Loading…" className={rule} />;
-  if (versions.unreadable) {
-    return <Note text={unreadableText(versions.unreadable)} className={rule} />;
-  }
-
-  // Full bleed: the panel is narrow, and a rounded inset card inside a list of
-  // them spends horizontal space on framing the row header already does. Only
-  // the top border survives, to part the code from its own header.
-  //
-  // A deletion's new side is null, which the viewer reads as an empty file and
-  // renders as a full removal. An addition's old side stays null, which is how
-  // it draws as new rather than as a diff against nothing.
-  return (
-    <DiffView
-      sides={{ path, oldText: versions.oldText, newText: versions.newText ?? "" }}
-      // `border-0` before `border-t` on purpose: zeroing all four then adding
-      // one back is the ordering Tailwind emits, where per-side `border-*-0`
-      // against the base `border` depends on stylesheet order to win.
-      className="rounded-none border-0 border-t border-border"
-    />
-  );
-}

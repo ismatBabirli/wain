@@ -14,7 +14,7 @@ import { DocTabIcon } from "@/components/DocEditing";
 import { filesDocKey } from "@/hooks/useDocs";
 import GlobeFilledIcon from "@/components/icons/GlobeFilledIcon";
 import Orb from "@/components/Orb";
-import { CHAT_MIN } from "@/components/ResizeHandle";
+import { CHAT_CARD_MIN } from "@/components/ResizeHandle";
 import ShortcutKeys from "@/components/ShortcutKeys";
 import TabMenu from "@/components/browser/TabMenu";
 import { ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -121,14 +121,16 @@ import {
   type Side,
   type SplitGroup,
 } from "@/lib/splitPanes";
+import { changesTabLabel } from "@/lib/changesTab";
 import { cn } from "@/lib/utils";
 
 /// Which view fills the main column.
 export const VIEW_TABS = ["chat", "browser", "changes", "files"] as const;
 
 /// `pick` is a bot row's Diff or Files tab on a session it picked (#892);
-/// `subagent` a subagent's conversation opened from the chat.
-export type ViewTab = (typeof VIEW_TABS)[number] | "pick" | "subagent";
+/// `subagent` a subagent's conversation opened from the chat; `changesFile`
+/// the Changes tab, one file from the side panel's list (#248).
+export type ViewTab = (typeof VIEW_TABS)[number] | "pick" | "subagent" | "changesFile";
 
 /// The pointer crosses this row on its way to everything below it, so a
 /// tooltip waits for a hover that means it — the crew's own delay.
@@ -234,6 +236,18 @@ export type PickTabsProps = {
   onReopen: (kind: "changes" | "files", target: string) => string;
 };
 
+/// The Changes tab (#248): the file picked in the side panel's Changes list,
+/// one tab per session, so picking another file reuses it. Its view is the lit
+/// task's where a task is lit in the row, since the panel lists that task's.
+export type ChangesFileTabProps = {
+  /// The session whose changes it shows, and the file; no file, no tab.
+  sessionId: string;
+  path: string | null;
+  onClose: () => void;
+  /// ⌘⇧T: back in the row on that session, the reader left where they are.
+  onReopen: (sessionId: string, path: string) => void;
+};
+
 /// Subagents opened from the chat, each a tab showing its conversation.
 export type SubagentTabsProps = {
   items: { id: string; label: string; working: boolean }[];
@@ -298,9 +312,11 @@ export default function ViewTabs({
   tasks,
   picks,
   subagents,
+  changesFile,
   litPages,
 }: {
   subagents?: SubagentTabsProps;
+  changesFile?: ChangesFileTabProps;
   /// Whose browser pages the row lists: a bot chat's, or the task lit in it.
   browserId?: string;
   /// A task lit in a bot's row (#210): the pages are the task's, lit and
@@ -550,6 +566,27 @@ export default function ViewTabs({
         subagents?.onClose(run.id);
       },
     })),
+    ...(changesFile?.path
+      ? [
+          {
+            key: "changesFile",
+            // The Diff tab's mark: what it shows is a diff.
+            icon: <DocumentPlusIcon className={MARK} />,
+            label: changesTabLabel(changesFile.path),
+            active: pageView === "changesFile",
+            // Its label is what says which file it shows, so it is never cut.
+            fixed: true,
+            pick: () => pageChange("changesFile"),
+            close: () => {
+              pushClosedTab(sessionId, {
+                key: "changesFile",
+                changes: { session: changesFile.sessionId, path: changesFile.path! },
+              });
+              changesFile.onClose();
+            },
+          },
+        ]
+      : []),
     ...(tasks?.items ?? []).map((task) => ({
       key: `task:${task.sessionId}`,
       machine: task.machine !== LOCAL ? serverName(task.machine) : undefined,
@@ -560,7 +597,9 @@ export default function ViewTabs({
       ),
       label: task.title,
       // Not while one of its pages is: those are its own tabs now.
-      active: tasks?.lit === task.sessionId && !(litPages && pageView === "browser"),
+      active:
+        tasks?.lit === task.sessionId &&
+        !(litPages && (pageView === "browser" || pageView === "changesFile")),
       prefetch: task.sessionId,
       pick: () => tasks?.onPick(task.sessionId),
       close: () => {
@@ -705,7 +744,7 @@ export default function ViewTabs({
         const cards = lead ? [...(lead.group?.map((m) => m.key) ?? [lead.key]), item.key] : [];
         // A chat or task card floors at the chat's width, anything else at a pane's.
         const need =
-          cards.reduce((w, k) => w + (k === "chat" || k.startsWith("task:") ? CHAT_MIN : PANE_MIN), 0) +
+          cards.reduce((w, k) => w + (k === "chat" || k.startsWith("task:") ? CHAT_CARD_MIN : PANE_MIN), 0) +
           (cards.length - 1) * SPLIT_GAP;
         const target = at && lead ? splitTarget(at.x, at.y, need) : null;
         if (target) dropSide.current = target.side;
@@ -816,6 +855,8 @@ export default function ViewTabs({
       const store = entry.file.store;
       if (!picks?.items.some((p) => p.filesKey === store)) return;
       reopenFile(store, entry.file.path);
+    } else if (entry.changes) {
+      changesFile?.onReopen(entry.changes.session, entry.changes.path);
     } else if (key === "changes" || key === "files") setShown(key, true);
     else if (key.startsWith("file:")) reopenFile(sessionId, key.slice("file:".length));
     else if (key.startsWith("task:")) tasks?.onReopen(key.slice("task:".length));

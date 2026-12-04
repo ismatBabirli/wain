@@ -73,6 +73,7 @@ import SpacesSettings from "@/components/settings/SpacesSettings";
 import TranscriptionSettings from "@/components/settings/TranscriptionSettings";
 import { useTranscriptionSettings } from "@/hooks/useTranscription";
 import { IS_LINUX, IS_MAC, IS_WINDOWS } from "@/lib/platform";
+import { formatChord } from "@/lib/shortcuts";
 import { SETTINGS_TABS as SETTINGS_TAB_IDS, type SettingsTab } from "@/lib/settingsTabs";
 import { applyIsland, ISLAND_ENABLED, ISLAND_KEY, ISLAND_KEYS, type IslandKey } from "@/lib/island";
 import { captureCaps, captureFrom, decodeCapture, DEFAULT_CAPTURE, encodeCapture } from "@/lib/islandCapture";
@@ -115,6 +116,8 @@ export default function SettingsPage({
   onRemoveSpace,
   onMoveSpace,
   onMoveProject,
+  panelInNewTasks,
+  onPanelInNewTasksChange,
   autoHidePanel,
   onAutoHidePanelChange,
   panelSide,
@@ -149,6 +152,9 @@ export default function SettingsPage({
   onRemoveSpace: (name: string) => void;
   onMoveSpace: (name: string, delta: number) => void;
   onMoveProject: (path: string, delta: number) => void;
+  /// Owned by `App` like the two below: it is what opens a new session's pane.
+  panelInNewTasks: boolean;
+  onPanelInNewTasksChange: (shown: boolean) => void;
   /// Owned by `App` for the reason the update channel is: the effect that acts
   /// on this lives there, and a second `useLocalStorage` copy here would write
   /// a value that effect never sees.
@@ -192,6 +198,7 @@ export default function SettingsPage({
               <ZoomRow />
             </Section>
             <Section>
+              <NewTasksPanelRow shown={panelInNewTasks} onChange={onPanelInNewTasksChange} />
               <AutoHideRow
                 label="Auto-hide side panel outside Chat"
                 checked={autoHidePanel}
@@ -816,6 +823,35 @@ export function BreakRows() {
         </div>
       </SettingRow>
     </>
+  );
+}
+
+const NEW_TASKS_PANEL: { id: "shown" | "hidden"; label: string }[] = [
+  { id: "shown", label: "Shown" },
+  { id: "hidden", label: "Hidden" },
+];
+
+/// Whether a new task opens with the side panel. Each task keeps its own after
+/// that, so a change here moves only tasks made from then on.
+function NewTasksPanelRow({ shown, onChange }: { shown: boolean; onChange: (shown: boolean) => void }) {
+  const id = useId();
+  useShortcutOverrides();
+  const chord = chordFor("panel.toggle");
+  const toggle = chord && `${formatChord(chord).join(IS_MAC ? "" : "+")} shows or hides it in a task. `;
+  return (
+    <SettingRow
+      id={id}
+      asGroup
+      label="Side panel in new tasks"
+      description={`${toggle || ""}Each task keeps its own.`}
+    >
+      <SegmentedRadio
+        options={NEW_TASKS_PANEL}
+        value={shown ? "shown" : "hidden"}
+        onPick={(pick) => onChange(pick === "shown")}
+        labelledBy={id}
+      />
+    </SettingRow>
   );
 }
 

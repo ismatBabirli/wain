@@ -105,6 +105,44 @@ export const wainTables = {
         count: { type: "number", required: true },
       },
     },
+    // The Wain GitHub App's install on one GitHub user or org (#254), kept
+    // once per owner however many Wain orgs hold it. Keyed on GitHub's
+    // account id, since a login can be renamed; `login` follows GitHub's.
+    githubInstallation: {
+      modelName: "github_installation",
+      fields: {
+        githubAccountId: { type: "number", bigint: true, required: true, unique: true },
+        login: { type: "string", required: true },
+        installationId: { type: "number", bigint: true, required: true, unique: true },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // A GitHub owner a Wain org holds, whose repos run their Cloud tasks in
+    // that org. Written only by `lib/cloud/github-owners.ts`, once `verifiedBy`
+    // proved on GitHub that they are the account or administer the org. Two
+    // orgs may hold one owner.
+    orgGithubAccount: {
+      modelName: "org_github_account",
+      fields: {
+        // No index of its own: the unique pair below leads with it.
+        organizationId: {
+          type: "string",
+          required: true,
+          references: { model: "organization", field: "id", onDelete: "cascade" },
+        },
+        githubAccountId: { type: "number", bigint: true, required: true, index: true },
+        login: { type: "string", required: true },
+        verifiedBy: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        verifiedAt: { type: "date", required: true, defaultValue: () => new Date() },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+      indexes: [{ fields: ["organizationId", "githubAccountId"], unique: true }],
+    },
     serverAccess: {
       modelName: "server_access",
       fields: {

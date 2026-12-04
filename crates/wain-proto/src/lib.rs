@@ -64,8 +64,9 @@ pub mod login;
 /// `template` on a bot made: an older app ignores it and makes a blank bot,
 /// which answers like success. v36 added `harness` on `set_model`: an older
 /// app ignores it and moves the session to whichever agent it guesses, which
-/// answers like success.
-pub const PROTOCOL_VERSION: u32 = 36;
+/// answers like success. v37 added `github_token`, a Wain Cloud machine's
+/// GitHub token for git and `gh`, which an older server reads as a broken CLI.
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -179,6 +180,7 @@ impl Request {
             Request::CancelSecret(_) => 31,
             Request::AskLogin(_) | Request::CancelLogin(_) => 33,
             Request::SetBotGroup(_) => 34,
+            Request::GithubToken => 37,
         }
     }
 }
@@ -260,6 +262,9 @@ pub enum Request {
     AskLogin(AskLogin),
     /// `wain browser ask --cancel`: the calling chat takes its card back.
     CancelLogin(SessionRef),
+    /// `wain github token`: a Wain Cloud machine's token for its one repo,
+    /// held in the server's memory alone (#254). This machine only.
+    GithubToken,
 }
 
 /// A catalog model by id, like `parakeet-unified-en-0.6b`.
@@ -1357,6 +1362,9 @@ pub enum Response {
     SecretCancelled { name: String, withdrawn: bool },
     /// Where a saved secret's file is on this machine.
     SecretPath { name: String, path: String },
+    /// `expires_at` is unix seconds; the server answers one with ten minutes
+    /// or more left.
+    GithubToken { token: String, expires_at: u64 },
     /// A login card is up for `site`. `replaced` says it closed the chat's
     /// open one; `bot` that it went to the bot's chat on another machine.
     LoginAsked {
@@ -1903,6 +1911,8 @@ mod tests {
         // A model named with no agent still reaches an app from before `--harness`.
         let routed = Request::SetModel(SetModel { harness: Some("opencode".into()), ..Default::default() });
         assert_eq!(Envelope::new(routed.clone()).v, 36);
+        let github = Request::GithubToken;
+        assert_eq!(Envelope::new(github.clone()).v, 37);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1923,7 +1933,7 @@ mod tests {
             .chain(&stanced)
             .chain(&logins)
             .chain(&grouped)
-            .chain([&templated, &routed])
+            .chain([&templated, &routed, &github])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));
