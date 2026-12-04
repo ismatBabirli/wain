@@ -14,6 +14,20 @@ export function trackFeature(feature: string) {
   void invoke("track_feature", { feature }).catch(() => {});
 }
 
+/// One use of the side panel's sizing or of "Side panel in new tasks" (#223):
+/// the pick, the width a drag of its edge ended at, or a reset to the default.
+export type SidePanelUse =
+  | { action: "new_tasks"; shown: boolean }
+  | { action: "resized"; width: number }
+  | { action: "reset" };
+
+/// Reports a [`SidePanelUse`]. A bool and a whole number of pixels, so nothing
+/// else can ride along. Swallows failures like [`trackFeature`].
+export function trackSidePanel(use: SidePanelUse) {
+  const event = use.action === "resized" ? { ...use, width: Math.round(use.width) } : use;
+  void invoke("track_side_panel", { event }).catch(() => {});
+}
+
 /// Reports a render error by **where** it broke, never by what it said.
 ///
 /// Two closed things leave: React's error code, read off the minified message

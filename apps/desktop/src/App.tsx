@@ -63,13 +63,12 @@ import { usePrReady } from "@/hooks/usePrReady";
 import { useAutoMergeCards } from "@/hooks/useAutoMergeCards";
 import { useWorkStatus } from "@/hooks/useWorkStatus";
 import HandoffRow from "@/components/composer/HandoffRow";
-import { trackFeature } from "@/lib/analytics";
+import { trackFeature, trackSidePanel } from "@/lib/analytics";
 import { handoffActions } from "@/lib/handoff";
 import { usePrDetail } from "@/hooks/usePrDetail";
 import { prTabVisible, usePullRequest } from "@/hooks/usePullRequest";
 import RightPanel, {
   MountOnce,
-  PANEL_MIN,
   PanelActions,
   PanelToggle,
   TabBody,
@@ -78,11 +77,23 @@ import RightPanel, {
   type PanelTab,
 } from "@/components/RightPanel";
 import {
-  CHAT_MIN,
+  CHAT_CARD_MIN,
   useChatColumnFloor,
   usePaneWidth,
   useViewportWidth,
 } from "@/components/ResizeHandle";
+import {
+  adoptLegacyWidth,
+  CHAT_MIN,
+  NEW_TASKS_KEY,
+  OPEN_KEY,
+  openFor,
+  PANEL_MIN,
+  panelFits,
+  pickNewTasks,
+  rememberOpen,
+  type NewTasksPick,
+} from "@/lib/sidePanel";
 import Sidebar, {
   SIDEBAR_MIN,
   SIDEBAR_RAIL,
@@ -674,6 +685,14 @@ function App() {
   // Owned here for the same reason: `RightPanel`, the shell and the settings
   // row all read it.
   const [panelSide, setPanelSide] = useLocalStorage<PanelSide>("ade.panelSide", "right");
+  // "Side panel in new tasks": every pick, since a session opens by the one in
+  // effect when it was created — see `NewTasksPick`.
+  const [newTasksPicks, setNewTasksPicks] = useLocalStorage<NewTasksPick[]>(NEW_TASKS_KEY, []);
+  const panelInNewTasks = newTasksPicks.at(-1)?.shown ?? false;
+  const pickPanelInNewTasks = (shown: boolean) => {
+    setNewTasksPicks((prev) => pickNewTasks(prev, shown, new Date().toISOString()));
+    trackSidePanel({ action: "new_tasks", shown });
+  };
   // The sidebar's scope, not the composer's: `projectPath` decides where a new
   // session runs, and switching what you're *looking at* must not quietly move
   // where the next prompt would land.
@@ -1107,10 +1126,11 @@ function App() {
   // The pane's open flag and tab pick are held per session, like `viewTabs`
   // above and for the same reason: app-wide, a pane opened on one session's
   // PR sat blank beside the next session, which had none, and was gone again
-  // on the way back. Not persisted, and a session never opened holds no entry,
-  // which is also what keeps a new task from inheriting whichever pane the
-  // last session left up — the reads there have nothing to answer from until
-  // the first turn lands.
+  // on the way back. The open flag is kept across launches (#223). A key with
+  // no entry opens by "Side panel in new tasks" as it stood when its session
+  // was created (`openIn`), so a new task never inherits whichever pane the
+  // last session left up, and changing the setting moves no session made
+  // before the change.
   //
   // The open flag alone is keyed by the *group* while the session sits in one.
   // The pane stands beside the whole grid, and the selected session is
@@ -1125,7 +1145,7 @@ function App() {
   // rule: seeding `"changes"` would make a fresh session indistinguishable from
   // one where the reader chose Changes, so an open PR could never lead — see
   // `activeTab`.
-  const [panelOpens, setPanelOpens] = useState<Record<string, boolean>>({});
+  const [panelOpens, setPanelOpens] = useLocalStorage<Record<string, boolean>>(OPEN_KEY, {});
   const [panelTabs, setPanelTabs] = useState<Record<string, PanelTab | null>>({});
   // A bot's row is one arrangement too (#881): its chat and every task open
   // in it share one pane, open flag and tab pick alike, so the pane stays put
@@ -1145,13 +1165,39 @@ function App() {
     },
     [spaceGroups, rowOf],
   );
+  const createdById = useMemo(
+    () => new Map(sessionIndexItems.map((i) => [i.sessionId, i.created])),
+    [sessionIndexItems],
+  );
+  const openIn = useCallback(
+    (map: Readonly<Record<string, boolean>>, key: string, session: string | null) =>
+      openFor(map, key, session, newTasksPicks, (id) => createdById.get(id)),
+    [newTasksPicks, createdById],
+  );
+  // What a full-width view took off the pane, by pane key. Apart from
+  // `panelOpens` and never stored, so a view taking the pane never reads as
+  // the reader hiding it, a relaunch on that view included. One claim per
+  // key — see [panelMove](./lib/sidebarAuto.ts).
+  const [panelHidForView, setPanelHidForView] = useState<ReadonlySet<string>>(() => new Set());
+  const claimPanel = useCallback((key: string, claimed: boolean) => {
+    setPanelHidForView((prev) => {
+      if (prev.has(key) === claimed) return prev;
+      const next = new Set(prev);
+      if (claimed) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
   useEffect(() => {
     if (!activeGroup || !selectedSessionId) return;
     const key = `group:${activeGroup.id}`;
+    // Read before the write too: the stored setter writes the whole map on
+    // every call, and this runs on every index change.
+    if (key in panelOpens) return;
     setPanelOpens((prev) =>
-      key in prev ? prev : { ...prev, [key]: prev[selectedSessionId] ?? false },
+      key in prev ? prev : rememberOpen(prev, key, openIn(prev, selectedSessionId, selectedSessionId)),
     );
-  }, [activeGroup, selectedSessionId]);
+  }, [activeGroup, selectedSessionId, panelOpens, openIn, setPanelOpens]);
   const panelTab = selectedSessionId ? (panelTabs[rowOf(selectedSessionId)] ?? null) : null;
   // Both take the session because one caller opens a session and its pane in
   // the same breath, before the selection has moved.
@@ -1192,27 +1238,27 @@ function App() {
   // **Whose preference the right pane follows.** A split group is one
   // arrangement and answers under the group's id; a lone session under its own.
   const panelKey = selectedSessionId && openKey(selectedSessionId);
-  // The bare session id stands in for a group key the seeding effect below has
+  // The bare session id stands in for a group key the seeding effect above has
   // not filled yet, or a session reads shut for the commit before it lands.
-  const panelOpen = panelKey
-    ? (panelOpens[panelKey] ?? (selectedSessionId ? panelOpens[selectedSessionId] : undefined) ?? false)
-    : false;
+  const panelOpen = !!panelKey && !panelHidForView.has(panelKey) && openIn(panelOpens, panelKey, selectedSessionId);
   const setPanelOpen = useCallback(
-    (open: boolean | ((prev: boolean) => boolean), id?: string | null) => {
+    (open: boolean, id?: string | null) => {
       // A caller naming a session means that one — it is opening a session and
       // its pane in the same breath, before the selection has moved — where the
       // default is the arrangement already on screen.
       const key = id ? openKey(id) : panelKey;
       if (!key) return;
+      const session = id ?? selectedSessionId;
+      // A hand on the pane is the reader's, and ends a view's claim on it.
+      claimPanel(key, false);
       setPanelOpens((prev) => {
-        const next = typeof open === "function" ? open(prev[key] ?? false) : open;
         // Both keys, as the note above promises: written to the group's alone,
         // the pane snapped back to its pre-group state when the group dissolved.
-        const session = id ?? selectedSessionId;
-        return session ? { ...prev, [key]: next, [session]: next } : { ...prev, [key]: next };
+        const kept = rememberOpen(prev, key, open);
+        return session && session !== key ? rememberOpen(kept, session, open) : kept;
       });
     },
-    [panelKey, openKey, selectedSessionId],
+    [panelKey, openKey, selectedSessionId, claimPanel, setPanelOpens],
   );
 
   /// Opens the pane onto one tab. The pick moves as well as the pane opening:
@@ -1226,6 +1272,9 @@ function App() {
     [setPanelTab, setPanelOpen],
   );
 
+  // What the sidebar is drawn at, 0 while shut: where the sheet starts.
+  const sidebarDrawn = usePaneWidth("sidebar");
+  const viewportW = useViewportWidth();
   /// Whether the right pane is actually on screen, as against whether the
   /// reader has asked for it.
   ///
@@ -1235,7 +1284,12 @@ function App() {
   /// request, its issue — with nothing on screen to say whose they were. The
   /// preference is kept, so coming back restores the pane exactly as it was;
   /// everything that draws or reads reads this instead.
-  const panelShown = panelOpen && !pageOpen;
+  ///
+  /// A window too narrow for the pane's floor beside the chat's is the other
+  /// case: the pane steps aside rather than squeeze either, and is back once
+  /// the window widens. A split keeps no chat floor, so it never steps aside.
+  const panelShown =
+    panelOpen && !pageOpen && panelFits(viewportW, sidebarDrawn, activeGroup ? 0 : CHAT_MIN);
 
   const selectedBot = useMemo(() => {
     // The held transcript answers too: a session an agent switch just started
@@ -1276,11 +1330,8 @@ function App() {
   // the floor, and where it does not fit the cards stack above the composer.
   // Up to a 14" MacBook's width, an open panel stacks it even where the
   // minimums fit: all four at their floors reads as cramped, not as fitting.
-  // What the sidebar is drawn at, 0 while shut: where the sheet starts.
-  const sidebarDrawn = usePaneWidth("sidebar");
   // The rail is its own floor: a width the reader picked, never one clamped to.
   const sidebarW = sidebarDrawn === SIDEBAR_RAIL ? SIDEBAR_RAIL : Math.max(SIDEBAR_MIN, sidebarDrawn);
-  const viewportW = useViewportWidth();
   const crewFits =
     viewportW >= CHAT_MIN + CREW_W + (collapsed ? 0 : sidebarW) + (panelShown ? PANEL_MIN : 0);
   const crewBeside =
@@ -2156,9 +2207,6 @@ function App() {
   // a pane the arrival took — the sidebar's rule, under its own switch.
   const fullBrowserOpen = !pageOpen && viewTab === "browser";
   const lastViewTab = useRef(viewTab);
-  // The pane's claims, one per pane key, since the pane is per session — see
-  // [panelMove](./lib/sidebarAuto.ts) for why one claim was not enough.
-  const panelHidForBrowser = useRef(new Set<string>());
   const lastPanelKey = useRef(panelKey);
   useEffect(() => {
     const was = lastViewTab.current;
@@ -2173,13 +2221,11 @@ function App() {
         keyMoved,
         enabled: autoHidePanel,
         open: panelOpen,
-        claimed: panelHidForBrowser.current.has(panelKey),
+        claimed: panelHidForView.has(panelKey),
       });
-      if (move === "hide") panelHidForBrowser.current.add(panelKey);
-      else if (move === "restore") panelHidForBrowser.current.delete(panelKey);
-      if (move) setPanelOpen(move === "restore");
+      if (move) claimPanel(panelKey, move === "hide");
     }
-  }, [viewTab, setPanelOpen, panelOpen, panelKey, autoHidePanel]);
+  }, [viewTab, claimPanel, panelHidForView, panelOpen, panelKey, autoHidePanel]);
 
   // A live background task counts even where no run is built for it yet, and a
   // task list counts on its own — the tab is a catch-all, so any one of its
@@ -2356,12 +2402,11 @@ function App() {
   const activeTab: PanelTab = panelTab && tabs.includes(panelTab) ? panelTab : selectedBot ? "tasks" : defaultTab;
 
 
-  // Drops the Browser view's claim, `toggleSidebar`'s reason: a pane moved by
-  // hand is the reader's.
-  const togglePanel = () => {
-    if (panelKey) panelHidForBrowser.current.delete(panelKey);
-    setPanelOpen((prev) => !prev);
-  };
+  // Drops a view's claim too, as every `setPanelOpen` does, for
+  // `toggleSidebar`'s reason: a pane moved by hand is the reader's. Flips what
+  // is on screen, not what is stored: a pane a narrow window moved aside is
+  // still Shown, and flipping that would save it Hidden with nothing changing.
+  const togglePanel = () => setPanelOpen(!panelShown);
 
   // Moves along the visible row, wrapping. Off `tabs` rather than `PANEL_TABS`,
   // so a session with no PR tab cycles through two and never lands on one that
@@ -3808,6 +3853,9 @@ function App() {
   // empty pane until it lands rather than a different screen.
   const shownSession =
     selectedSession ?? sessionIndexItems.find((i) => i.sessionId === selectedSessionId) ?? null;
+  // Once, before the session panel first reads its width: it wants the index,
+  // to pick which of the widths saved per session carries on.
+  if (shownSession) adoptLegacyWidth(sessionIndexItems, shownSession.sessionId);
   // The session whose row the titlebar draws: the bot's chat over its lit task.
   const rowSession = stripOwner ?? shownSession;
   // The lit group's panes beside the main view. A task's transcript in one
@@ -4273,7 +4321,7 @@ function App() {
           key: litGroup.lead,
           grow: mainGrow,
           order: cardOrder(litGroup.keys.indexOf(litGroup.lead)),
-          minWidth: litGroup.lead === "chat" || litGroup.lead.startsWith("task:") ? CHAT_MIN : undefined,
+          minWidth: litGroup.lead === "chat" || litGroup.lead.startsWith("task:") ? CHAT_CARD_MIN : undefined,
         }
       }
       // Chat's alone, and not a `TabBody` — the other views answer questions
@@ -4659,6 +4707,7 @@ function App() {
         // changes and a pull request belonging to work the reader had left.
         issuesOpen ? (
           <RightPanel
+            page
             side={panelSide}
             open={!!pickedIssue}
             // A word rather than a tab row: there is one thing in this pane
@@ -4697,6 +4746,7 @@ function App() {
           </RightPanel>
         ) : pullsOpen ? (
           <RightPanel
+            page
             side={panelSide}
             open={!!pickedRow}
             heading="Details"
@@ -4742,7 +4792,6 @@ function App() {
             onTabChange={setPanelTab}
             tabs={tabs}
             counts={selectedBot ? { tasks: crew.filter((r) => !r.item.aside).length } : undefined}
-            widthKey={shownSession.sessionId}
             refresh={panelRefresh}
             cwd={shownSession.cwd}
           >
@@ -5327,6 +5376,8 @@ function App() {
       onRemoveSpace={removeSpace}
       onMoveSpace={moveSpaceBy}
       onMoveProject={moveProject}
+      panelInNewTasks={panelInNewTasks}
+      onPanelInNewTasksChange={pickPanelInNewTasks}
       autoHidePanel={autoHidePanel}
       onAutoHidePanelChange={setAutoHidePanel}
       panelSide={panelSide}
