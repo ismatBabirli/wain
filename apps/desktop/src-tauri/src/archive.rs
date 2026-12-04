@@ -219,6 +219,15 @@ pub async fn restore_from(input: impl Read + Send + 'static, project_path: Optio
     if crate::store::get_session_index_item(id).await?.is_some() {
         bail!("this machine already has session {id}");
     }
+    // A restore into a project root checks a branch out there, which must
+    // never happen under another session's checkout.
+    let item: SessionIndexItem = serde_json::from_value(manifest.session.clone()).context("the archived session")?;
+    let project = project_path.clone().unwrap_or_else(|| item.project_path.clone());
+    if moved_cwd(&item, &project) == project {
+        if let Some(other) = runs_in(&crate::store::read_index().await?, Path::new(&project)) {
+            bail!("session {other} runs in {project}; restore into another folder");
+        }
+    }
     let homes = Homes::here().await?;
     let (item, undo) = restore_into(manifest, &staging.0, &homes, project_path).await?;
     if let Err(e) = crate::store::append_session_index_item(item.clone()).await {
@@ -607,6 +616,11 @@ impl Undo {
             let _ = git(&project, &["branch", "-D", "--", &branch]).await;
         }
     }
+}
+
+/// A session on this machine, not settled, whose checkout is `dir` itself.
+fn runs_in<'a>(sessions: &'a [SessionIndexItem], dir: &Path) -> Option<&'a str> {
+    sessions.iter().find(|s| !s.archived && Path::new(&s.cwd) == dir).map(|s| s.session_id.as_str())
 }
 
 /// Where the session runs once its project sits at `project`: its worktree
@@ -1293,6 +1307,26 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "a\\b"] {
             assert!(!safe_name(bad), "{bad:?}");
         }
+    }
+
+    /// An in-place restore checks a branch out in the project root, so a
+    /// session running there refuses it; a settled one, or one in a worktree
+    /// of the same project, does not.
+    #[test]
+    fn a_restore_never_checks_out_under_another_session() {
+        let session = |id: &str, cwd: &str, archived: bool| -> SessionIndexItem {
+            serde_json::from_value(serde_json::json!({
+                "sessionId": id, "harness": "claude_code", "cwd": cwd, "projectPath": "/w/proj",
+                "title": "t", "created": "c", "modified": "m", "archived": archived, "pinned": false,
+            }))
+            .unwrap()
+        };
+        let root = Path::new("/w/proj");
+        let worktree = session("tree", "/w/proj/.claude/worktrees/brisk-ivory", false);
+        let settled = session("settled", "/w/proj", true);
+        assert_eq!(runs_in(&[worktree.clone(), settled.clone()], root), None);
+        let live = session("live", "/w/proj/", false);
+        assert_eq!(runs_in(&[worktree, settled, live], root), Some("live"));
     }
 
     #[test]
