@@ -39,6 +39,10 @@ reads and drives it over the same WebSocket the desktop and iOS use
   projects, then other connected machines' repos it lacks (`cloneOffers`, by
   `remote`); one picked reads "Clone and start", which runs
   `clone_github_repo` on the machine first.
+- **New bot** is an extended FAB on Bots (#202), always labelled, opening the
+  template sheet (`TemplateSheet.kt`): the machine, the three templates, and
+  Start from scratch, which swaps it for `BotSheet`. Add makes the bot with
+  `create_template_bot` and opens its chat on the template's greeting.
 - **Usage** (`wire/Usage.kt`, `model/Usage.kt`): `live_state.usage` and
   `usage_changed`, one reading per agent per server. A reading's headline is
   its five-hour window, else its fullest; a window may carry no figure (spent

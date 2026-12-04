@@ -1,0 +1,249 @@
+import SwiftUI
+
+/// A card on New bot's sheet (#202): the desktop's `BOT_TEMPLATES` (botTemplates.ts), in its
+/// order and words. The bot itself is made from the server's own copy (`templates.rs`).
+struct BotTemplate: Identifiable {
+    let id: String
+    let name: String
+    let blurb: String
+    let avatar: BotAvatar
+}
+
+let botTemplates = [
+    BotTemplate(id: "designer", name: "Designer", blurb: "Map flows, review designs, and refine prototypes.",
+                avatar: BotAvatar(shape: "round", hue: 80)),
+    BotTemplate(id: "senior-software-engineer", name: "Senior Software Engineer",
+                blurb: "Investigate bugs, test fixes, and review code.", avatar: BotAvatar(shape: "boxy", hue: 295)),
+    BotTemplate(id: "product-manager", name: "Product Manager", blurb: "Set priorities, draft specs, and synthesize feedback.",
+                avatar: BotAvatar(shape: "organic", hue: 145)),
+]
+
+extension Store {
+    /// Where Add makes a bot: the machine of the bot made last, on any device, while it is
+    /// connected; else the first one connected. Wain Bot is left out, since every Mac makes its own.
+    nonisolated static func templateMachine(_ bots: [(server: UUID, bot: Bot)], connected: [UUID]) -> UUID? {
+        let made = { (b: (server: UUID, bot: Bot)) in b.bot.created.flatMap(parseDate) ?? .distantPast }
+        let newest = bots.filter { $0.bot.welcome == nil }.max { made($0) < made($1) }
+        if let server = newest?.server, connected.contains(server) { return server }
+        return connected.first
+    }
+
+    /// Why Add cannot make a bot on `server`, or nil where it can. One from before templates
+    /// would answer `unknown command`.
+    func templatesBlocked(_ server: UUID?) -> String? {
+        guard let server else { return "Connect a machine to add a bot" }
+        return connection(server)?.welcome?.botTemplates == nil ? "\(name(of: server)) needs a Wain update to add template bots." : nil
+    }
+}
+
+/// New bot (#202): the three templates, each made at once by Add on the machine named above
+/// them, and Start from scratch, the blank-bot form. The bot made opens once the sheet is gone.
+struct TemplateSheet: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let scratch: () -> Void
+    let machines: () -> Void
+    let added: (UUID, Bot) -> Void
+
+    @State private var picked: UUID?
+    /// The template whose Add is out, which holds every other control.
+    @State private var adding: String?
+    @State private var error: String?
+    @State private var height: CGFloat = 500
+
+    private var connected: [Server] { store.machines.filter { store.serverState[$0.id] == .connected } }
+    private var target: UUID? {
+        connected.first { $0.id == picked }?.id ?? Store.templateMachine(store.allBots, connected: connected.map(\.id))
+    }
+    private var blocked: String? { store.templatesBlocked(target) }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: Theme.Space.xs) {
+                header
+                machine.padding(.horizontal, Theme.Space.l)
+                VStack(spacing: 0) {
+                    ForEach(botTemplates) { t in
+                        row(t)
+                        if t.id != botTemplates.last?.id { Rectangle().fill(Theme.hairline).frame(height: 1) }
+                    }
+                }
+                .padding(.horizontal, Theme.Space.l)
+                if let error {
+                    Text(sentence(error)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20)
+                }
+                Button("Start from scratch", action: scratch)
+                    .font(TypeStyle(15, 22, .semibold, .subheadline))
+                    .foregroundStyle(target == nil || adding != nil ? Theme.tertiary : Theme.text)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .contentShape(.rect)
+                    .buttonStyle(.plain)
+                    .disabled(target == nil || adding != nil)
+            }
+            .padding(.bottom, Theme.Space.s)
+            .onGeometryChange(for: CGFloat.self, of: \.size.height) { height = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        // Fitted to the cards; past the screen's height iOS holds it at full and the list scrolls.
+        .presentationDetents([.height(height)])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.card)
+        .interactiveDismissDisabled(adding != nil)
+    }
+
+    private var header: some View {
+        ZStack {
+            Text("New bot").font(Theme.Font.headline).foregroundStyle(Theme.text)
+                .accessibilityAddTraits(.isHeader)
+            HStack {
+                Button("Close") { dismiss() }
+                    .font(TypeStyle(16, 22, .medium, .body))
+                    .foregroundStyle(Theme.secondary)
+                    .buttonStyle(.plain)
+                    .disabled(adding != nil)
+                Spacer()
+            }
+        }
+        .frame(minHeight: 52)
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.top, 18)
+    }
+
+    /// The machine Add makes the bot on: a menu while two or more are up, else said, with why
+    /// Add is off where it is.
+    @ViewBuilder private var machine: some View {
+        let switchable = connected.count > 1 && adding == nil
+        let line = HStack(spacing: 10) {
+            ServerIcon().frame(width: 18, height: 18).foregroundStyle(Theme.secondary)
+            Text(blocked ?? "On \(target.map(store.name(of:)) ?? "")")
+                .font(TypeStyle(14, 20, .medium, .subheadline))
+                .foregroundStyle(Theme.text)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if switchable { Image(systemName: "chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(Theme.text) }
+        }
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.xs)
+        .frame(minHeight: 48)
+        .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            if switchable {
+                Menu {
+                    Picker("Machine", selection: Binding(get: { target }, set: { picked = $0 })) {
+                        ForEach(connected) { Text($0.name).tag(Optional($0.id)) }
+                    }
+                } label: { line }
+                .accessibilityLabel("Machine")
+                .accessibilityValue(blocked ?? target.map(store.name(of:)) ?? "")
+            } else {
+                line.accessibilityElement(children: .combine)
+            }
+            if target == nil {
+                Button("Open Machines", action: machines)
+                    .font(TypeStyle(14, 20, .semibold, .subheadline))
+                    .foregroundStyle(Theme.text)
+                    .padding(.horizontal, Theme.Space.m)
+                    .frame(minHeight: 44)
+                    .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.md, style: .continuous))
+                    .buttonStyle(.plain)
+            }
+        }
+    }
+
+    /// A template's card: its face, name and line, and Add, which drops under the line at the
+    /// accessibility sizes so neither is cut. VoiceOver reads it as one item with Add as its action.
+    private func row(_ t: BotTemplate) -> some View {
+        layout(t)
+            .padding(.vertical, 10)
+            .padding(.horizontal, Theme.Space.xs)
+            .frame(minHeight: 86)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(t.name). \(t.blurb)")
+            .accessibilityValue(adding == t.id ? "Adding" : "")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { Task { await add(t) } }
+            .accessibilityAction(named: "Add \(t.name)") { Task { await add(t) } }
+            .accessibilityIdentifier("template.\(t.id)")
+    }
+
+    @ViewBuilder private func layout(_ t: BotTemplate) -> some View {
+        if typeSize.isAccessibilitySize {
+            HStack(alignment: .top, spacing: 10) {
+                BotFace(seed: t.id, avatar: t.avatar, size: 32)
+                VStack(alignment: .trailing, spacing: Theme.Space.s) {
+                    copy(t)
+                    addButton(t)
+                }
+            }
+        } else {
+            HStack(spacing: 10) {
+                BotFace(seed: t.id, avatar: t.avatar, size: 46)
+                copy(t)
+                addButton(t)
+            }
+        }
+    }
+
+    private func copy(_ t: BotTemplate) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(t.name).font(TypeStyle(16, 21, .semibold, .body)).foregroundStyle(Theme.text)
+            Text(t.blurb).font(TypeStyle(14, 19, .regular, .subheadline)).foregroundStyle(Theme.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func addButton(_ t: BotTemplate) -> some View {
+        let ready = adding == nil && blocked == nil
+        return Button { Task { await add(t) } } label: {
+            Text(adding == t.id ? "Adding…" : "Add")
+                .font(TypeStyle(14, 20, .semibold, .subheadline))
+                .foregroundStyle(ready || adding == t.id ? Theme.text : Theme.tertiary)
+                .padding(.horizontal, Theme.Space.m)
+                .frame(minWidth: 54, minHeight: 44)
+                .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.xl, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+    }
+
+    private func add(_ t: BotTemplate) async {
+        guard adding == nil, blocked == nil, let at = target else { return }
+        adding = t.id
+        error = nil
+        defer { adding = nil }
+        do {
+            let made = try await make(t, on: at)
+            await store.loadBots(at)
+            // The listed copy: only `list_bots` words the greeting the chat opens on.
+            let bot = store.bots[at]?.first { $0.id == made.id } ?? made
+            // A `wain-serve` has no key to count it with; the Mac's own server counts what it makes.
+            if store.connection(at)?.welcome?.isApp != true { Analytics.botCreated(template: t.id) }
+            Haptic.success()
+            dismiss()
+            added(at, bot)
+        } catch {
+            self.error = error.localizedDescription
+            Haptic.error()
+        }
+    }
+
+    /// `create_template_bot`, and where it fails, a bot from this template with no chat that
+    /// appeared during the call: one a lost reply made, opened rather than made twice.
+    private func make(_ t: BotTemplate, on at: UUID) async throws -> Bot {
+        // Read fresh, not from the cache: a bot missing there would read as new.
+        let before = Set(try await store.call(at, "list_bots", as: [Bot].self).map(\.id))
+        do {
+            return try await store.call(at, "create_template_bot", ["template": .string(t.id), "device": .string(sendingDevice)])
+        } catch {
+            await store.loadBots(at)
+            let orphan = (store.bots[at] ?? []).first {
+                !before.contains($0.id) && $0.template == t.id && store.botChat(at, $0).isEmpty
+            }
+            guard let orphan else { throw error }
+            return orphan
+        }
+    }
+}

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,7 +43,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
@@ -130,9 +133,24 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
         ) {
             for (line in bot.greeting ?: listOfNotNull(bot.welcome)) ReplyBubble(line)
         }
+        // The first send is what starts the agent; the bot is already made, so Retry sends again.
         failed?.let {
-            Text("Couldn't send. ${sentence(it)}", Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp).clickable { failed = null },
-                style = Wain.Font.footnote.copy(color = Wain.destructive))
+            Column(
+                Modifier.padding(horizontal = 16.dp).padding(top = 8.dp).fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg))
+                    .background(Wain.card).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("Couldn't start the agent", style = Wain.Font.subhead.copy(fontWeight = FontWeight.SemiBold))
+                Text("${sentence(it)} ${bot.name} is saved on ${store.name(server)}.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                val ready = connected && !sending && text.isNotBlank()
+                Text(
+                    "Retry",
+                    Modifier.padding(top = 4.dp).clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.raised).clickable(enabled = ready, onClick = ::send)
+                        .defaultMinSize(minHeight = 40.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+                    style = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+                        color = if (ready) Wain.text else Wain.tertiary),
+                )
+            }
         }
         val focus = ComposerFocus.key == draft
         LaunchedEffect(focus) { if (focus) ComposerFocus.key = null }

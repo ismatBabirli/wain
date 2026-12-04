@@ -698,6 +698,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     tokio::spawn(crate::stalls::run(sink.clone()));
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
+    crate::org_link::keep_alive(sink.clone());
     tokio::spawn(crate::bots::compact::run(sink.clone()));
     tokio::spawn(crate::harness::opencode::service::run());
     // A Linux `wain-serve` fetches its own browser and ffmpeg (#169), so a
@@ -2482,14 +2483,14 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         delete_draft(id: String) => crate::drafts::delete_draft(id).await;
         list_bots() => crate::bots::list_bots().await;
         create_bot(name: String, avatar: Option<crate::bots::BotAvatar>, group: Option<String>) => crate::bots::create_bot(name, avatar, group).await;
-        create_template_bot(template: String) => crate::bots::create_template_bot(template).await;
+        create_template_bot(template: String, device: Option<crate::session::Device>) => crate::bots::create_template_bot(template, device).await;
         bot_previews(session_ids: Vec<String>) => crate::bots::bot_previews(session_ids).await;
         bot_task_reply(session_id: String, task_id: String) => crate::bots::bot_task_reply(session_id, task_id).await;
         nudge_bot(session_id: String, problem: Option<String>, ready: Option<u32>, judged: Option<String>) => crate::orchestration::nudge_bot(session_id, problem, ready, judged, sink).await;
         auto_merge_card(session_id: String, task_id: String, number: u64, url: String, branch: String) =>
             crate::orchestration::auto_merge_card(session_id, task_id, number, url, branch, sink).await;
-        start_bot(id: String, harness: crate::session::Harness, model: crate::models::ModelId, effort: Option<crate::models::Effort>, permission_mode: crate::events::ApprovalPolicy, fast: bool) =>
-            crate::bots::start_bot(id, harness, model, effort, permission_mode, fast, sink).await;
+        start_bot(id: String, harness: crate::session::Harness, model: crate::models::ModelId, effort: Option<crate::models::Effort>, permission_mode: crate::events::ApprovalPolicy, fast: bool, device: Option<crate::session::Device>) =>
+            crate::bots::start_bot(id, harness, model, effort, permission_mode, fast, device, sink).await;
         delete_bot(id: String) => crate::bots::delete_bot(id, sink).await;
         edit_bot(id: String, name: String, avatar: crate::bots::BotAvatar, permission_mode: Option<crate::events::ApprovalPolicy>, group: Option<String>) =>
             crate::bots::edit_bot(id, name, avatar, permission_mode, group, sink).await;
@@ -3125,11 +3126,12 @@ mod tests {
     }
 
     /// Add in the template gallery reaches a remote server as a command of
-    /// its own, and a name it holds no template for lists the ones it does.
+    /// its own, a phone naming itself for the count (#202), and a name it
+    /// holds no template for lists the ones it does.
     #[tokio::test]
     async fn a_template_bot_is_made_over_the_wire() {
         let sink = Sink::new(|_, _| {});
-        let err = dispatch("create_template_bot", json!({ "template": "pm" }), sink).await.unwrap_err();
+        let err = dispatch("create_template_bot", json!({ "template": "pm", "device": "iphone" }), sink).await.unwrap_err();
         let err: Value = serde_json::from_str(&err.0).unwrap();
         assert_eq!(err, json!("no template \"pm\" — try designer, senior-software-engineer, product-manager"));
     }

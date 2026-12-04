@@ -134,6 +134,7 @@ pub mod sink;
 #[cfg(feature = "desktop")]
 pub mod star;
 pub mod store;
+pub mod task_pr;
 pub mod thin;
 pub mod title;
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -1431,7 +1432,7 @@ pub fn run() {
                 // It skips the rest of Tauri's own exit arm too, which is where
                 // `AppHandle::restart` relaunches from — so `restart` here is a
                 // quit that never comes back. That was DRA-160; the updater
-                // launches the new bundle itself before asking to exit.
+                // sets up its own relaunch before asking to exit.
                 unsafe { libc::_exit(0) }
             }
         });

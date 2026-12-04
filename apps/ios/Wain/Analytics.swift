@@ -7,7 +7,7 @@ import MetricKit
 /// default. A build with no `PostHogKey` (every local one) sends nothing.
 ///
 /// Sessions, bots and messages started here are counted by the server that runs them, so the
-/// phone reports only that it was opened, and how it crashed.
+/// phone reports that it was opened, how it crashed, and a bot made on a `wain-serve`, which has no key.
 enum Analytics {
     static let usageKey = "privacy.usage"
     static let crashKey = "privacy.crashReports"
@@ -31,6 +31,15 @@ enum Analytics {
         let today = Date().formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
         guard day != today, send("active_day") else { return }
         day = today
+    }
+
+    /// A bot made from this phone on a `wain-serve` (#202), which ships with no key: `bot_created` as
+    /// the desktop reports one it made on a remote, with its template or `scratch`, and this device.
+    /// A Mac's server counts the bots made on it, and is told the device instead.
+    @MainActor static func botCreated(template: String?, harness: String? = nil) {
+        var props: [String: Any] = ["via": "app", "template": template ?? "scratch", "location": "remote", "device": sendingDevice]
+        if let harness { props["harness"] = harness }
+        send("bot_created", props)
     }
 
     /// Both switches off: the id goes, and switching one back on makes a new one.

@@ -167,9 +167,11 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
                     val chat = decodeOrNull<SessionItem>(store.call(at, "start_bot", jsonOf(
                         "id" to bot.id, "harness" to harness, "model" to modelId,
                         "effort" to model?.let { Picks.usableEffort(it, effort) },
-                        "permissionMode" to Picks.stanceFor(harness, "auto"), "fast" to false,
+                        "permissionMode" to Picks.stanceFor(harness, "auto"), "fast" to false, "device" to "android",
                     ))) ?: throw com.wainhq.wain.wire.WainError("The bot's chat didn't start.")
                     store.created(at, chat)
+                    // A `wain-serve` has no key to count it with; the Mac's own server counts what it makes.
+                    if (store.connection(at)?.welcome?.isApp != true) com.wainhq.wain.store.Analytics.botCreated(null, harness)
                     SessionKey(at, chat.sessionId)
                 }
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)

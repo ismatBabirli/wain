@@ -2675,14 +2675,14 @@ async fn count_remote(server: String, cmd: String, cwd: Option<String>, answer: 
     let os = || conns().iter().find(|c| c.saved.id == server).and_then(|c| c.met.as_ref()?.os.clone());
     if cmd == "start_bot" {
         if let Some(item) = answer.ok().and_then(|ok| store::SessionIndexItem::deserialize(&ok).ok()) {
-            crate::analytics::bot_created(Some(item.harness), "app", None, true);
+            crate::analytics::bot_created(Some(item.harness), "app", None, true, None);
             crate::analytics::remote_session_started(&item, os().as_deref(), true);
         }
         return;
     }
     if cmd == "create_template_bot" {
         if let Some(bot) = answer.ok().and_then(|ok| crate::bots::Bot::deserialize(&ok).ok()) {
-            crate::analytics::bot_created(None, "app", bot.template.as_deref(), true);
+            crate::analytics::bot_created(None, "app", bot.template.as_deref(), true, None);
         }
         return;
     }

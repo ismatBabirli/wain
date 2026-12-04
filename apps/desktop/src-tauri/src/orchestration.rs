@@ -1339,7 +1339,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             let name = Some(create.name).filter(|n| !n.trim().is_empty());
             // No opening: whoever made it is about to brief it.
             let bot = bots::add_bot(name, Some(avatar), create.group, template.map(|t| (t, false))).await?;
-            crate::analytics::bot_created(None, "cli", template.map(|t| t.id), false);
+            crate::analytics::bot_created(None, "cli", template.map(|t| t.id), false, None);
             app.emit(bots::BOTS_CHANGED, ()).ok();
             Ok(Response::Bot { bot: bots::summary(bot).await })
         }
@@ -2031,16 +2031,22 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         None => return Ok(()),
     };
-    // The tree's own HEAD, never the branch saved at creation: an agent may
-    // push from a branch it named, or move on to new work after the PR.
-    let branch = match (&machine, row.worktree_removed) {
-        (_, true) => row.branch.clone(),
+    // The tree's own HEAD over the branch saved at creation: an agent may
+    // check out a branch it named, or move on to new work after the PR.
+    let observed = match (&machine, row.worktree_removed) {
+        (_, true) => None,
         (None, false) => crate::git::current_branch(&row.cwd).await,
         #[cfg(any(feature = "serve", feature = "desktop"))]
         (Some(machine), false) => elsewhere::branch_at(machine, &row.cwd).await,
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         (Some(_), false) => None,
     };
+    // A tree whose HEAD could not be read (detached, or a machine that did not
+    // answer) may hold work the merge did not land: leave it be.
+    if !row.worktree_removed && observed.is_none() {
+        return Ok(());
+    }
+    let branch = store::session_branch(&row, observed.as_deref());
     if row.archived || branch.as_deref() != Some(head) {
         return Ok(());
     }
@@ -2471,14 +2477,14 @@ impl CardTask {
     }
 
     /// The frontend's `sessionBranch`: git's own HEAD while a tree here exists,
-    /// since an agent may have pushed from a branch it named itself.
+    /// since an agent may have checked out a branch it named itself.
     async fn branch(&self) -> Option<String> {
         let row = &self.row;
         let observed = match self.machine.is_none() && !row.worktree_removed {
             true => crate::git::current_branch(&row.cwd).await,
             false => None,
         };
-        observed.or_else(|| row.worktree_name.as_deref().map(crate::git::worktree_branch)).or(row.branch.clone())
+        store::session_branch(row, observed.as_deref())
     }
 
     /// The open pull request on `branch`, read where the task's checkout is.
@@ -3040,9 +3046,11 @@ pub(crate) async fn resolve_base(from: &str, project_path: &str) -> Result<Base>
         }
         // Read where the session actually runs, which is its worktree for a
         // worktree session — `session_branch` outranks it for a relocated one,
-        // whose `cwd` is the shared project root.
-        let observed = crate::git::current_branch(&item.cwd).await;
-        let branch = store::session_branch(&item, observed.as_deref()).with_context(|| {
+        // whose `cwd` is the shared project root. The tree's own branch, where
+        // its work is, beats a record naming the branch its PR came from,
+        // which may exist on `origin` alone.
+        let observed = crate::git::current_branch(&item.cwd).await.filter(|_| !item.worktree_removed);
+        let branch = observed.or_else(|| store::session_branch(&item, None)).with_context(|| {
             format!(
                 "session {from} is on no branch — a detached HEAD, or a directory that is not \
                  a repository. Pass a branch or a commit instead."

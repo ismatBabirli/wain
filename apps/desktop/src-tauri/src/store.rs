@@ -1011,23 +1011,26 @@ pub async fn resolve_unclaimed_worktree_name(
     bail!("could not find an unused worktree name after 16 attempts")
 }
 
-/// The branch a session's work lands on — the reading `--from <session-id>`
-/// resolves through, and the same one `sessionBranch` in `pr.ts` takes.
+/// The branch a session's PR is on — the same reading `sessionBranch` in
+/// `pr.ts` takes, and the one the merge card, settle and stall checks use.
 ///
-/// One rule, stated twice because it has two readers and neither can call the
-/// other: the PR tab needs it in the frontend, and basing a worktree on another
-/// session's work needs it here. What it must not become is two *different*
-/// rules — a `--from` that starts a reviewer on one branch while the header
-/// beside it names another is a disagreement nothing on screen could explain.
+/// One rule, stated in Rust and on every client because none can call the
+/// others. What it must not become is several *different* rules — a merge card
+/// finding one PR while the PR tab names another is a disagreement nothing on
+/// screen could explain.
 ///
 /// `observed` is git's own reading of HEAD, and it wins wherever the session
 /// still has a checkout of its own: the recorded branch is a guess made at
 /// creation, and a checkout inside the tree moves HEAD without touching it.
 ///
-/// `worktree_removed` is the one case it loses. A relocated session runs in the
+/// `worktree_removed` is one case it loses. A relocated session runs in the
 /// project root, a checkout shared with every other session and with the
 /// reader's own editor, so HEAD there answers "what is this checkout on" and
 /// never "where did this session's work land".
+///
+/// A tree still on its own `worktree-<name>` loses to a record naming another
+/// branch: the server records the branch an agent pushed its work to under a
+/// name of its own ([`crate::task_pr`]), and the PR is on that one.
 ///
 /// The guess itself is just `branch`, with no `worktree-<name>` rebuild beside
 /// it: [`SessionIndexItem::new`] and [`SessionIndexItem::fork`] both write that
@@ -1037,11 +1040,26 @@ pub fn session_branch(item: &SessionIndexItem, observed: Option<&str>) -> Option
     if item.worktree_removed {
         return item.branch.clone();
     }
+    let own = item.worktree_name.as_deref().map(crate::git::worktree_branch);
+    match observed.filter(|b| !b.is_empty()) {
+        Some(b) if own.as_deref() == Some(b) && item.branch.is_some() => item.branch.clone(),
+        Some(b) => Some(b.to_string()),
+        None => item.branch.clone(),
+    }
+}
 
-    observed
-        .filter(|b| !b.is_empty())
-        .map(str::to_string)
-        .or_else(|| item.branch.clone())
+/// Records the branch a session's PR is on, where its agent pushed under a
+/// name of its own. Answers the row where that changed it.
+pub async fn set_session_branch(session_id: &str, branch: String) -> Result<Option<SessionIndexItem>> {
+    let changed = edit_item(session_id, |item| match item.branch.as_deref() == Some(branch.as_str()) {
+        true => (None, false),
+        false => {
+            item.branch = Some(branch);
+            (Some(item.clone()), true)
+        }
+    })
+    .await?;
+    Ok(changed.flatten())
 }
 
 /// `claude -w <name>` places the tree here and names its branch
@@ -4356,6 +4374,11 @@ mod tests {
             session_branch(&worktree, Some("fix/thing")).as_deref(),
             Some("fix/thing")
         );
+        // Pushed as `HEAD:my-fix` from a tree still on its own branch.
+        let mut pushed = worktree.clone();
+        pushed.branch = Some("my-fix".into());
+        assert_eq!(session_branch(&pushed, Some("worktree-calm-owl")).as_deref(), Some("my-fix"));
+        assert_eq!(session_branch(&pushed, Some("fix/thing")).as_deref(), Some("fix/thing"));
 
         let plain = SessionIndexItem::new(
             "b",

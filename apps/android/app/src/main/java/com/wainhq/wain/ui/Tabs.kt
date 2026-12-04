@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -103,7 +104,9 @@ fun TabsScreen(tab: Tab, pick: (Tab) -> Unit, nav: TabNav, wide: Boolean, detail
     var machines by remember { mutableStateOf(false) }
     var usage by remember { mutableStateOf(false) }
     var newTask by remember { mutableStateOf(false) }
+    // New bot's template sheet (#202), and its Start from scratch, the blank-bot form.
     var newBot by remember { mutableStateOf(false) }
+    var scratch by remember { mutableStateOf(false) }
     // Stalls ripen with time alone, so Home looks again each minute.
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
@@ -127,7 +130,10 @@ fun TabsScreen(tab: Tab, pick: (Tab) -> Unit, nav: TabNav, wide: Boolean, detail
     if (wide) {
         Row(Modifier.fillMaxSize().background(Wain.page)) {
             Rail(tab, pick, waiting, unread, sheets, if (canStart) ({ newTask = true }) else null)
-            Box(Modifier.width(400.dp).fillMaxHeight()) { content() }
+            Box(Modifier.width(400.dp).fillMaxHeight()) {
+                content()
+                if (tab == Tab.Bots) NewBotFab(Modifier.align(Alignment.BottomEnd).padding(16.dp)) { newBot = true }
+            }
             VerticalDivider(color = Wain.hairline)
             Box(Modifier.weight(1f).fillMaxHeight()) { detail?.invoke() ?: NothingOpen() }
         }
@@ -140,6 +146,7 @@ fun TabsScreen(tab: Tab, pick: (Tab) -> Unit, nav: TabNav, wide: Boolean, detail
                     val atTop by remember(list) { derivedStateOf { list.firstVisibleItemIndex == 0 } }
                     NewTaskFab(atTop, Modifier.align(Alignment.BottomEnd).padding(16.dp)) { newTask = true }
                 }
+                if (tab == Tab.Bots) NewBotFab(Modifier.align(Alignment.BottomEnd).padding(16.dp)) { newBot = true }
             }
             Bar(tab, pick, waiting, unread)
         }
@@ -147,7 +154,13 @@ fun TabsScreen(tab: Tab, pick: (Tab) -> Unit, nav: TabNav, wide: Boolean, detail
     if (machines) MachinesSheet(nav, openUsage = { machines = false; usage = true }) { machines = false }
     if (usage) UsageSheet { usage = false }
     if (newTask) NewTaskSheet(nav.openSession) { newTask = false }
-    if (newBot) BotSheet(editing = null, close = { newBot = false }, started = nav.openSession)
+    // Each swaps the sheet for another rather than stacking one on it.
+    if (newBot) TemplateSheet(
+        close = { newBot = false },
+        scratch = { newBot = false; scratch = true },
+        machines = { newBot = false; machines = true },
+    ) { server, bot -> newBot = false; store.openBot(nav, server, bot) }
+    if (scratch) BotSheet(editing = null, close = { scratch = false }, started = nav.openSession)
 }
 
 /** The tablet's detail with nothing picked. */
@@ -247,6 +260,21 @@ private fun NewTaskFab(expanded: Boolean, modifier: Modifier, onClick: () -> Uni
         modifier = modifier,
         expanded = expanded,
         shape = RoundedCornerShape(16.dp),
+        containerColor = Wain.primary,
+        contentColor = Wain.onPrimary,
+    )
+}
+
+/** New bot, the Bots tab's main action (#202): always labelled, and up with no machine too, where the sheet says what Add needs. */
+@Composable
+private fun NewBotFab(modifier: Modifier, onClick: () -> Unit) {
+    ExtendedFloatingActionButton(
+        text = { Text("New bot", style = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = Wain.onPrimary)) },
+        icon = { Glyph24(18.dp) { plusGlyph(Wain.onPrimary) } },
+        onClick = onClick,
+        // Its text alone leaves the button unlabelled to TalkBack.
+        modifier = modifier.defaultMinSize(minWidth = 128.dp, minHeight = 48.dp).semantics { contentDescription = "New bot" },
+        shape = RoundedCornerShape(Wain.Radius.xl),
         containerColor = Wain.primary,
         contentColor = Wain.onPrimary,
     )
