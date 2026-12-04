@@ -240,8 +240,17 @@ const SCRIPT: &str = concat!(
     // A login with no logind session names no runtime dir, and systemctl then
     // cannot see the user manager linger keeps running.
     "[ -n \"$XDG_RUNTIME_DIR\" ] || [ ! -d /run/systemd/system ] || export XDG_RUNTIME_DIR=/run/user/$(id -u); ",
-    "if ! systemctl --user is-active --quiet wain 2>/dev/null && systemctl --user show-environment >/dev/null 2>&1; then ",
-    "echo WAIN-SSH starting; if ! out=$(wain service start 2>&1); then echo WAIN-SSH failed; echo \"$out\"; exit 0; fi; fi; ",
+    "start() { echo WAIN-SSH starting; if ! out=$(wain service start 2>&1); then echo WAIN-SSH failed; echo \"$out\"; exit 0; fi; }; ",
+    "if [ -d /run/systemd/system ]; then ",
+    "if ! systemctl --user is-active --quiet wain 2>/dev/null && systemctl --user show-environment >/dev/null 2>&1; then start; fi; ",
+    // No systemd to bring it back after a reboot or a crash: it is up while the
+    // pid `serve-port` names still runs a Wain server. Judged by its binary,
+    // not its name, since an AppImage names the app's own `AppRun.wrapped`;
+    // `wain-app` is a Linux release's app, `wain` a dev build's, and an update
+    // leaves the one running marked deleted. macOS is launchd's.
+    "elif [ \"$(uname)\" = Linux ]; then pid=$(sed -n 3p \"$HOME/.wain/serve-port\" 2>/dev/null); ",
+    "exe=$(readlink /proc/${pid:-0}/exe 2>/dev/null); exe=${exe% (deleted)}; ",
+    "case \"${exe##*/}\" in wain-serve|wain-app|wain) ;; *) start;; esac; fi; ",
     "[ -r \"$HOME/.wain/serve-token\" ] || { echo WAIN-SSH notoken; exit 0; }; ",
     "if [ -r \"$HOME/.wain/tunnel-url\" ]; then echo \"WAIN-SSH tunnel $(cat \"$HOME/.wain/tunnel-url\")\"; ",
     // The dot stands for a double quote.
@@ -1075,8 +1084,8 @@ mod tests {
     }
 
     /// What the login says about the address, from the real script. The stub
-    /// `wain` stands in for `command -v` and for a `wain service start` a
-    /// Linux machine with a user systemd would run.
+    /// `wain` stands in for `command -v` and for any `wain service start` the
+    /// script runs.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_script_tells_an_attaching_tunnel_from_none() {
@@ -1112,6 +1121,87 @@ mod tests {
         std::fs::remove_file(wain.join("tunnel-url")).unwrap();
         std::fs::write(wain.join("settings.json"), "{\n  \"remoteAccess\": false\n}\n").unwrap();
         assert!(!says().contains("tunnel"), "turned off");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A Linux login with no systemd starts the server unless the pid in
+    /// `serve-port` is still one, judged by real processes. The systemd probe
+    /// points at a missing dir, so a host booted by systemd takes this path too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_script_starts_a_stopped_server_without_systemd() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("wain-script-{}", uuid::Uuid::new_v4().simple()));
+        let (bin, wain) = (home.join(".local/bin"), home.join(".wain"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&wain).unwrap();
+        let script = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(&bin.join("wain"), "echo \"$@\" >> \"$HOME/ran\"");
+        std::fs::write(wain.join("serve-token"), "t\n").unwrap();
+        let no_systemd = SCRIPT.replace("/run/systemd/system", &home.join("no-systemd").to_string_lossy());
+        let says = || {
+            let _ = std::fs::remove_file(home.join("ran"));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &no_systemd])
+                .env("HOME", &home)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let ran = std::fs::read_to_string(home.join("ran")).unwrap_or_default();
+            (String::from_utf8_lossy(&out.stdout).into_owned(), ran)
+        };
+        let names = |pid: u32| std::fs::write(wain.join("serve-port"), format!("7417\n1\n{pid}\n")).unwrap();
+
+        let (never, ran) = says();
+        assert!(never.contains("WAIN-SSH starting\n") && never.contains("WAIN-SSH token t"), "{never}");
+        assert_eq!(ran, "service start\n");
+
+        // A server stands in as a copy of `sleep` under its name, since the
+        // script reads the binary: a shell script would read as `sh`. `arg0`
+        // keeps a multi-call `sleep` (busybox, uutils) acting as one.
+        let sleep = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sleep"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let run_as = |name: &str| {
+            use std::os::unix::process::CommandExt;
+            std::fs::copy(&sleep, home.join(name)).unwrap();
+            std::process::Command::new(home.join(name)).arg0("sleep").arg("30").spawn().unwrap()
+        };
+        let left_alone = |why: &str| {
+            let (up, ran) = says();
+            assert!(!up.contains("starting") && up.contains("WAIN-SSH token t"), "{why}: {up}");
+            assert_eq!(ran, "", "{why}");
+        };
+
+        let mut app = run_as("wain-app");
+        names(app.id());
+        left_alone("the app's own server");
+        app.kill().unwrap();
+        app.wait().unwrap();
+
+        let mut server = run_as("wain-serve");
+        names(server.id());
+        left_alone("running");
+        std::fs::remove_file(home.join("wain-serve")).unwrap();
+        left_alone("updated under it");
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert!(says().0.contains("WAIN-SSH starting\n"), "the server died");
+
+        // Its pid handed on to something else.
+        let mut other = std::process::Command::new(&sleep).arg("30").spawn().unwrap();
+        names(other.id());
+        assert!(says().0.contains("WAIN-SSH starting\n"), "pid reused");
+        other.kill().unwrap();
+        other.wait().unwrap();
+
+        script(&bin.join("wain"), "echo no port; exit 1");
+        let (failed, _) = says();
+        assert!(failed.contains("WAIN-SSH failed\nno port\n") && !failed.contains("token"), "{failed}");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
