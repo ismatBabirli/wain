@@ -25,6 +25,10 @@ describe("panelMove", () => {
     expect(pane({ from: "files", to: "chat", claimed: true })).toBe("restore");
   });
 
+  it("keeps the pane on opening the Changes tab, whose list lives in it", () => {
+    expect(pane({ to: "changesFile" })).toBeNull();
+  });
+
   it("leaves a pane opened beside the page alone", () => {
     expect(pane({ from: "browser" })).toBeNull();
   });

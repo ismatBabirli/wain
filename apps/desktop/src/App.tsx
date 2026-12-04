@@ -26,6 +26,7 @@ import PlanPanel from "@/components/PlanPanel";
 // time its view opens (`MountOnce`) rather than parsed on every launch.
 const ChangesPanel = lazy(() => import("@/components/ChangesPanel"));
 const ChangesView = lazy(() => import("@/components/changes/ChangesView"));
+const DiffPane = lazy(() => import("@/components/changes/DiffPane"));
 const FilesView = lazy(() => import("@/components/files/FilesView"));
 const DocsPanel = lazy(() => import("@/components/DocsPanel"));
 const SettingsPage = lazy(() => import("@/components/SettingsPage"));
@@ -230,6 +231,7 @@ import { authFailedTurn } from "@/lib/auth";
 import { basename } from "@/lib/format";
 import { focusComposer } from "@/lib/composerFocus";
 import { changeRange, lastToolResult, writingTurns } from "@/lib/changes";
+import { closeChangesTab, showInChangesTab, type ChangesTabs } from "@/lib/changesTab";
 import { useOlderWrites } from "@/hooks/useOlderWrites";
 import { usePlan } from "@/lib/plan";
 import { currentTodos, startsNewList, type Todo } from "@/lib/todos";
@@ -754,6 +756,8 @@ function App() {
   // like `viewTabs`.
   const [subagentTabs, setSubagentTabs] = useState<Record<string, { id: string; title: string }[]>>({});
   const [subagentLit, setSubagentLit] = useState<Record<string, string>>({});
+  // The file each session's Changes tab shows: one tab, reused (#248).
+  const [changesTabs, setChangesTabs] = useState<ChangesTabs>({});
 
   // Per session and not persisted: which view you were last on is working
   // context for one session rather than a standing preference, and reopening
@@ -837,8 +841,11 @@ function App() {
     storedViewTab === "subagent" && selectedSessionId
       ? subagentTabs[selectedSessionId]?.find((t) => t.id === subagentLit[selectedSessionId])
       : undefined;
+  const changesTabFile = selectedSessionId ? changesTabs[selectedSessionId] : undefined;
   const viewTab: ViewTab =
-    (storedViewTab === "pick" && !litPick) || (storedViewTab === "subagent" && !litSubagent)
+    (storedViewTab === "pick" && !litPick) ||
+    (storedViewTab === "subagent" && !litSubagent) ||
+    (storedViewTab === "changesFile" && !changesTabFile)
       ? "chat"
       : storedViewTab;
 
@@ -2447,6 +2454,13 @@ function App() {
   };
   const closeSubagentTab = (sessionId: string, id: string) =>
     setSubagentTabs((prev) => ({ ...prev, [sessionId]: (prev[sessionId] ?? []).filter((t) => t.id !== id) }));
+  /// A file picked in the panel's Changes list: shown in the session's one
+  /// Changes tab, which is lit.
+  const openChangesTab = (path: string) => {
+    if (!selectedSessionId) return;
+    setChangesTabs((prev) => showInChangesTab(prev, selectedSessionId, path));
+    setViewTab("changesFile");
+  };
 
   // An open session's own directory, since project- and local-scoped commands
   // differ per repo and a session can be running somewhere the picker isn't
@@ -2500,11 +2514,14 @@ function App() {
     const { ranges, newest } = writingTurns(selectedSession?.events ?? [], 2, true);
     return newest ? 2 - ranges.length : 0;
   }, [selectedSession?.events]);
+  // The Changes tab reads what the panel's list does, so either on screen keeps
+  // the reads going.
+  const changesShown = (panelShown && activeTab === "changes") || (!pageOpen && viewTab === "changesFile");
   const olderWrites = useOlderWrites(
     selectedSessionId,
     selectedSession?.olderBefore,
     olderWritesNeeded,
-    panelShown && activeTab === "changes",
+    changesShown,
   );
   const { baseline, head, previous } = useMemo(
     () => changeRange(selectedSession?.events ?? [], olderWrites),
@@ -2603,7 +2620,7 @@ function App() {
     baseline,
     head,
     writeRevision,
-    panelShown && activeTab === "changes",
+    changesShown,
     busy,
   );
   // A turn that has written nothing yet shows the last turn that did, so
@@ -2620,7 +2637,7 @@ function App() {
     previous?.baseline ?? null,
     previous?.head ?? null,
     turnRevision,
-    panelShown && activeTab === "changes" && currentEmpty,
+    changesShown && currentEmpty,
     false,
   );
   // A failed read keeps its own range, so its error isn't hidden.
@@ -3625,6 +3642,7 @@ function App() {
     !!selectedSessionId &&
     (viewTab === "files" ||
       viewTab === "changes" ||
+      viewTab === "changesFile" ||
       viewTab === "pick" ||
       viewTab === "subagent" ||
       fullBrowserOpen ||
@@ -4633,6 +4651,17 @@ function App() {
                       },
                     }
               }
+              changesFile={
+                selectedSessionId
+                  ? {
+                      sessionId: selectedSessionId,
+                      path: changesTabFile ?? null,
+                      onClose: () => setChangesTabs((prev) => closeChangesTab(prev, selectedSessionId)),
+                      onReopen: (sessionId, path) =>
+                        setChangesTabs((prev) => showInChangesTab(prev, sessionId, path)),
+                    }
+                  : undefined
+              }
               // Not past a parent's breadcrumb, whose width the lead leaves out.
               // Nor where the sidebar ends short of the lead, as the rail does
               // beside a windowed Mac's traffic lights: the row cannot reach
@@ -4798,9 +4827,10 @@ function App() {
             <TabBody active={activeTab === "changes"}>
               <MountOnce when={panelShown && activeTab === "changes"}>
               <ChangesPanel
-                cwd={shownSession.cwd}
                 baseline={baseline}
                 onOpenRepo={() => setViewTab("changes")}
+                selected={changesTabs[shownSession.sessionId] ?? null}
+                onOpenFile={openChangesTab}
                 {...shownChanges}
               />
               </MountOnce>
@@ -5249,6 +5279,25 @@ function App() {
             revision={turnRevision}
             writeRevision={writeRevision}
             busy={busy}
+          />
+          </MountOnce>
+        </TabBody>
+      )}
+
+      {selectedSession && changesTabFile && (
+        // The panel's list picks the file; the diff takes the chat's width.
+        <TabBody active={!pageOpen && viewTab === "changesFile"}>
+          <MountOnce when={!pageOpen && viewTab === "changesFile"}>
+          <DiffPane
+            cwd={selectedSession.cwd}
+            base={shownChanges.changes?.base ?? ""}
+            head={shownChanges.changes?.head ?? ""}
+            file={shownChanges.changes?.files.find((f) => f.path === changesTabFile) ?? null}
+            empty={
+              shownChanges.changes
+                ? "The latest turn didn't change this file."
+                : (shownChanges.error ?? "Reading the working tree…")
+            }
           />
           </MountOnce>
         </TabBody>
