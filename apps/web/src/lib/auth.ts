@@ -6,6 +6,7 @@ import { emailOTP } from "better-auth/plugins/email-otp";
 import { organization } from "better-auth/plugins/organization";
 
 import { capture, visitorId } from "./capture";
+import { releaseCloudBilling } from "./cloud/ledger";
 import { pool } from "./db";
 import { sendMail } from "./mail";
 import { wainTables } from "./schema";
@@ -128,13 +129,15 @@ export const auth = betterAuth({
         beforeUpdateOrganization: async ({ organization }) => checkSlug(organization.slug),
         // Every account keeps at least one org, so linking a server never
         // has to ask the reader to make one first.
-        beforeDeleteOrganization: async ({ user }) => {
+        beforeDeleteOrganization: async ({ organization, user }) => {
           const { rows } = await pool.query<{ n: number }>(
             `select count(*)::int as n from member where "userId" = $1`,
             [user.id],
           );
           if (rows[0].n <= 1)
             throw new APIError("BAD_REQUEST", { message: "You can't delete your only org." });
+          const refused = await releaseCloudBilling(organization.id, organization.name);
+          if (refused) throw new APIError("BAD_REQUEST", { message: refused });
         },
       },
     }),

@@ -2,12 +2,17 @@ import { after } from "next/server";
 import { pool } from "@/lib/db";
 import { userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
-import { noBilling } from "./billing.ts";
+import { resyncEnded } from "./checkout.ts";
 import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, same, sweep } from "./cloud.ts";
+import { dodoFromEnv } from "./dodo.ts";
 import { githubToken, grantKey } from "./github.ts";
 import { appConfigured } from "./github-app.ts";
 import { instaboxProvider } from "./instabox.ts";
+import { lapse } from "./lapse.ts";
+import { ledgerBilling, settleEnded } from "./ledger.ts";
 import { deleteMachine, listMachines, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
+import { spendNotices } from "./spend.ts";
+import { refundCardChecks } from "./webhook.ts";
 
 /// Wain Cloud as this deployment has it, or null without `INSTABOX_API_KEY`,
 /// `WAIN_CLOUD_SECRET` and the Wain GitHub App, which is how a repo's org is
@@ -18,7 +23,7 @@ export function cloudFromEnv(): Cloud | null {
   const secret = process.env.WAIN_CLOUD_SECRET;
   if (!apiKey || !secret || !appConfigured()) return null;
   const provider = instaboxProvider({ apiKey, apiUrl: process.env.INSTABOX_API_URL, plan: PLAN, background: after });
-  return { provider, secret, billing: noBilling };
+  return { provider, secret, billing: ledgerBilling };
 }
 
 /// Wraps a route the signed-in app calls with its own `app_session`
@@ -79,8 +84,24 @@ function cronRoute(job: (cloud: Cloud, req: Request) => Promise<void>) {
   };
 }
 
-/// Every ten minutes: every user's machines brought in line, and tasks idle a day saved.
-export const sweepRoute = cronRoute((cloud) => sweep(cloud));
+/// Every ten minutes: every user's machines brought in line, tasks idle a
+/// day saved, and billing kept up: months ended written down, a renewal
+/// whose webhook was lost read again, card checks refunded, and the 30-day
+/// clock of orgs with no plan or credit moved on.
+export const sweepRoute = cronRoute(async (cloud) => {
+  await sweep(cloud);
+  const dodo = dodoFromEnv();
+  if (dodo) {
+    await resyncEnded(dodo);
+    await refundCardChecks(dodo);
+  }
+  await settleEnded();
+  await lapse(cloud);
+});
 
-/// Every minute: machines cut off mid-turn for no credit woken once their org can pay.
-export const wakeRoute = cronRoute((cloud, req) => wakeFunded(cloud, requestOrigin(req)));
+/// Every minute: machines cut off mid-turn for no credit woken once their
+/// org can pay, and spend warnings sent.
+export const wakeRoute = cronRoute(async (cloud, req) => {
+  await wakeFunded(cloud, requestOrigin(req));
+  await spendNotices();
+});

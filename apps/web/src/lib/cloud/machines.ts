@@ -292,10 +292,19 @@ export async function wakeFunded(cloud: Cloud, origin: string) {
 export async function deleteMachine(cloud: Cloud, userId: string, id: string) {
   const row = await deletableRow(userId, id);
   if (!row || row.state === "deleted") return {};
+  await dropRow(cloud, row);
+  return {};
+}
+
+/// Deletes a machine and its snapshot at the provider, then marks its row
+/// deleted, `deletedFor` saying why where Wain did it rather than a settle.
+export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | null = null) {
   const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
   if (m) await cloud.provider.delete(m);
   if (row.saved) await cloud.provider.deleteSnapshot(row.saved.snapshot);
-  await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "updatedAt" = now() where id = $1`, [id]);
-  await closeRun(id);
-  return {};
+  await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $2, "updatedAt" = now() where id = $1`, [
+    row.id,
+    deletedFor,
+  ]);
+  await closeRun(row.id);
 }

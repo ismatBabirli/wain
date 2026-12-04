@@ -5,8 +5,10 @@
 //   node scripts/cloud-cron.mjs wake    every minute
 //
 // sweep pauses machines that went silent, saves a day-idle task's machine to
-// a snapshot and deletes it; wake restarts machines paused mid-turn for no
-// credit once their org can pay. Both are routes guarded by CRON_SECRET, so
+// a snapshot and deletes it, closes billing months and runs the 30-day clock
+// for orgs with no plan or credit; wake restarts machines paused for no
+// credit once their org can pay, and emails spend warnings. Both are routes
+// guarded by CRON_SECRET, so
 // the job is a plain POST and the site does the work. Exits non-zero on any
 // answer but 204, which Coolify shows as a failed run.
 
