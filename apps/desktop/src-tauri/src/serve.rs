@@ -200,7 +200,7 @@ pub async fn run(port: u16) -> Result<()> {
     // The heartbeat is the only reader.
     let beat_home = home.clone();
     tokio::spawn(async move {
-        if let Some(sandbox) = crate::cloud_machine::boat_id().await {
+        if let Some(sandbox) = crate::cloud_machine::machine_id().await {
             crate::cloud_machine::heartbeat(beat_home, sandbox).await;
         }
     });
@@ -2270,6 +2270,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // not yet listening when it connected — `wain-serve` included, which
         // an app installed after it meets as This Mac.
         live_state() => ok(HUB.live.lock().unwrap_or_else(|e| e.into_inner()).payload());
+        // Whether anything runs on this machine and since when, which Wain
+        // Cloud pauses an idle one by (#256); clients say when their reader types.
+        machine_idle() => ok(crate::idle::report().await);
+        note_typing(session_id: String) => ok(crate::idle::note_typing(session_id));
         // Remote access on every server, so an app can pair a phone with a
         // `wain-serve` straight (#23). Only a client holding the token gets here.
         get_remote_access() => ok(crate::remote_access::get_remote_access());
@@ -2369,6 +2373,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         fork_session(session_id: String, fork_id: String, worktree: bool) =>
             crate::fork_session(&session_id, &fork_id, worktree, sink).await;
         session_index_item(session_id: String) => crate::session_index_item(&session_id).await;
+        // Wain Cloud keeps an idle task as one file and rebuilds it on a fresh
+        // machine (#256).
+        archive_session(session_id: String, path: String) => crate::archive::archive_session(session_id, path).await;
+        restore_session(path: String, project_path: Option<String>) =>
+            crate::archive::restore_session(path, project_path, sink).await;
         session_keeps_children(session_id: String) => crate::session_keeps_children(&session_id).await;
         fx_subagent_events(session_id: String, agent: String) =>
             crate::harness::fx::history::fx_subagent_events(session_id, agent).await;

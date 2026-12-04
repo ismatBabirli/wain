@@ -11,6 +11,15 @@ export const PANEL_MIN = 260;
 /// `--container-chat-min`. The sidebar and the panel both stop here.
 export const CHAT_MIN = 480;
 
+/// What the window's frame takes beside the chat's card, which no pane holds:
+/// `AppShell`'s 8px strip at the far edge, its twin at the near edge while the
+/// sidebar is shut, and the 6px gap before the panel's card while that is drawn.
+/// Left off the floor, a panel dragged to its widest left the card 14px under
+/// `CHAT_MIN`.
+export function chatFrame(sidebarShut: boolean, panel: boolean): number {
+  return (sidebarShut ? 16 : 8) + (panel ? 6 : 0);
+}
+
 /// "Side panel in new tasks", as every pick of it with when it was made.
 export const NEW_TASKS_KEY = "ade.panelInNewTasks";
 /// Each session's own show or hide, by pane key.

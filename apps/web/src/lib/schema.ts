@@ -105,6 +105,44 @@ export const wainTables = {
         count: { type: "number", required: true },
       },
     },
+    // The Wain GitHub App's install on one GitHub user or org (#254), kept
+    // once per owner however many Wain orgs hold it. Keyed on GitHub's
+    // account id, since a login can be renamed; `login` follows GitHub's.
+    githubInstallation: {
+      modelName: "github_installation",
+      fields: {
+        githubAccountId: { type: "number", bigint: true, required: true, unique: true },
+        login: { type: "string", required: true },
+        installationId: { type: "number", bigint: true, required: true, unique: true },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // A GitHub owner a Wain org holds, whose repos run their Cloud tasks in
+    // that org. Written only by `lib/cloud/github-owners.ts`, once `verifiedBy`
+    // proved on GitHub that they are the account or administer the org. Two
+    // orgs may hold one owner.
+    orgGithubAccount: {
+      modelName: "org_github_account",
+      fields: {
+        // No index of its own: the unique pair below leads with it.
+        organizationId: {
+          type: "string",
+          required: true,
+          references: { model: "organization", field: "id", onDelete: "cascade" },
+        },
+        githubAccountId: { type: "number", bigint: true, required: true, index: true },
+        login: { type: "string", required: true },
+        verifiedBy: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        verifiedAt: { type: "date", required: true, defaultValue: () => new Date() },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+      indexes: [{ fields: ["organizationId", "githubAccountId"], unique: true }],
+    },
     serverAccess: {
       modelName: "server_access",
       fields: {
@@ -120,6 +158,92 @@ export const wainTables = {
         },
       },
       indexes: [{ fields: ["serverId", "userId"], unique: true }],
+    },
+    // One Wain Cloud task's machine (`lib/cloud/`). Its id outlives the
+    // provider's machine under it: a task idle a day is saved as a snapshot,
+    // its machine deleted, and made again from the snapshot at the next
+    // message. Its serve token and heartbeat secret derive from the id.
+    cloudMachine: {
+      modelName: "cloud_machine",
+      fields: {
+        // The org holding the repo's GitHub owner, which pays. Restrict: the
+        // row is the only record of a provider machine and its snapshot, so
+        // it goes only after them.
+        organizationId: {
+          type: "string",
+          required: true,
+          index: true,
+          references: { model: "organization", field: "id", onDelete: "restrict" },
+        },
+        // Who started it: they and the org's owners and admins act on it.
+        userId: {
+          type: "string",
+          required: false,
+          index: true,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        // `owner/name` on GitHub.
+        slug: { type: "string", required: true },
+        // A `MACHINES` id in `lib/plans.ts`.
+        size: { type: "string", required: true },
+        // The task's title at start, for usage lists.
+        title: { type: "string", required: false },
+        // `awake`, `paused`, `saved` or `deleted`.
+        state: { type: "string", required: true },
+        // The provider's machine; null while saved or deleted.
+        providerId: { type: "string", required: false, unique: true },
+        // `{snapshot, ready, asked}`: the provider's snapshot of the task's
+        // disk, by name, once one has been asked for. Null keeps the machine.
+        saved: { type: "json", required: false },
+        // Since when its idle report says idle: starts the pause and save clocks.
+        idleSince: { type: "date", required: false },
+        // Why it is paused: `idle`, `silent` or `no_credit`.
+        pausedFor: { type: "string", required: false },
+        // Paused for no credit mid-turn: woken by itself once the org can pay,
+        // to finish the turn, and never saved meanwhile.
+        resumeTurn: { type: "boolean", required: true, defaultValue: false },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // One Cloud machine's awake period, start to end: the one record usage
+    // and billing read. An open run counts to `lastSeenAt` plus a grace, never
+    // to now, so a machine that went quiet stops costing. `perHourCents` is
+    // its size's rate when it started, so a later price change never rewrites
+    // what a run cost. One open run per machine: every run opens in
+    // `meter.ts`'s `admit`, under the org's lock.
+    machineRun: {
+      modelName: "machine_run",
+      fields: {
+        // Restrict: what an org was billed outlives anything deleted.
+        organizationId: {
+          type: "string",
+          required: true,
+          references: { model: "organization", field: "id", onDelete: "restrict" },
+        },
+        // Who started or woke it.
+        userId: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        // The `cloud_machine` it woke, so one task's runs stay together across
+        // a restore onto a new provider machine.
+        machineId: {
+          type: "string",
+          required: true,
+          index: true,
+          references: { model: "cloud_machine", field: "id", onDelete: "restrict" },
+        },
+        size: { type: "string", required: true },
+        startedAt: { type: "date", required: true, defaultValue: () => new Date() },
+        // Null while it runs.
+        endedAt: { type: "date", required: false },
+        // The machine's last heartbeat, or its start.
+        lastSeenAt: { type: "date", required: false },
+        perHourCents: { type: "number", required: true },
+      },
+      indexes: [{ fields: ["organizationId", "startedAt"] }],
     },
   },
 } satisfies BetterAuthPlugin;

@@ -31,5 +31,7 @@ export function panelMove({
   claimed: boolean;
 }): SidebarMove {
   if (to === "chat") return claimed ? "restore" : null;
+  // Opened from the pane's own list, which has to stay beside it (#248).
+  if (to === "changesFile") return null;
   return enabled && open && from === "chat" && !keyMoved ? "hide" : null;
 }

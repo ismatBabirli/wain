@@ -64,9 +64,11 @@ pub mod login;
 /// `template` on a bot made: an older app ignores it and makes a blank bot,
 /// which answers like success. v36 added `harness` on `set_model`: an older
 /// app ignores it and moves the session to whichever agent it guesses, which
-/// answers like success. v37 added `wain notify` and `wain session
-/// for-user`, which an older app reads as a broken CLI.
-pub const PROTOCOL_VERSION: u32 = 37;
+/// answers like success. v37 added `github_token`, a Wain Cloud machine's
+/// GitHub token for git and `gh`, which an older server reads as a broken CLI.
+/// v38 added `wain notify` and `wain session for-user`, which an older app
+/// reads as a broken CLI.
+pub const PROTOCOL_VERSION: u32 = 38;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -180,7 +182,8 @@ impl Request {
             Request::CancelSecret(_) => 31,
             Request::AskLogin(_) | Request::CancelLogin(_) => 33,
             Request::SetBotGroup(_) => 34,
-            Request::SetChatNotify(_) | Request::ListChatNotify | Request::ForUser(_) => 37,
+            Request::GithubToken => 37,
+            Request::SetChatNotify(_) | Request::ListChatNotify | Request::ForUser(_) => 38,
         }
     }
 }
@@ -262,6 +265,9 @@ pub enum Request {
     AskLogin(AskLogin),
     /// `wain browser ask --cancel`: the calling chat takes its card back.
     CancelLogin(SessionRef),
+    /// `wain github token`: a Wain Cloud machine's token for its one repo,
+    /// held in the server's memory alone (#254). This machine only.
+    GithubToken,
     /// `wain notify set`: a chat's own notification setting (#224).
     SetChatNotify(SetChatNotify),
     /// `wain notify ls`: the reader's switches and every chat's own setting.
@@ -1399,6 +1405,9 @@ pub enum Response {
     SecretCancelled { name: String, withdrawn: bool },
     /// Where a saved secret's file is on this machine.
     SecretPath { name: String, path: String },
+    /// `expires_at` is unix seconds; the server answers one with ten minutes
+    /// or more left.
+    GithubToken { token: String, expires_at: u64 },
     /// A login card is up for `site`. `replaced` says it closed the chat's
     /// open one; `bot` that it went to the bot's chat on another machine.
     LoginAsked {
@@ -1950,9 +1959,11 @@ mod tests {
         // A model named with no agent still reaches an app from before `--harness`.
         let routed = Request::SetModel(SetModel { harness: Some("opencode".into()), ..Default::default() });
         assert_eq!(Envelope::new(routed.clone()).v, 36);
+        let github = Request::GithubToken;
+        assert_eq!(Envelope::new(github.clone()).v, 37);
         let notify = [Request::SetChatNotify(Default::default()), Request::ListChatNotify, Request::ForUser(Default::default())];
         for request in &notify {
-            assert_eq!(Envelope::new(request.clone()).v, 37, "{request:?}");
+            assert_eq!(Envelope::new(request.clone()).v, 38, "{request:?}");
         }
         let newest = old
             .iter()
@@ -1974,7 +1985,7 @@ mod tests {
             .chain(&stanced)
             .chain(&logins)
             .chain(&grouped)
-            .chain([&templated, &routed])
+            .chain([&templated, &routed, &github])
             .chain(&notify)
             .map(Request::version)
             .max();

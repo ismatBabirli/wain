@@ -143,7 +143,7 @@ On Android, alerts arrive through Firebase Cloud Messaging. Firebase gives the a
 Wain connects to the network for:
 
 - **Your agents.** Each agent CLI talks to its own provider, as it does in a terminal. Wain also asks the session's own agent, on its cheapest model, to write each session's title from your first prompt. For fx, Wain reads Vercel's public model list to know each model's effort levels.
-- **Updates.** Checking for and downloading new versions of the app and the `wain` CLI, from Wain's GitHub repository.
+- **Updates.** Checking for and downloading new versions of the app and the `wain` CLI, from downloads.wainhq.com, or from Wain's GitHub repository when that does not answer.
 - **The changelog.** Reading what's new from wainhq.com.
 - **Your Wain account.** Signing in through wainhq.com, and checking now and then that the sign-in still holds. The sign-in and this machine's link to your org are kept in `~/.wain/account.json` and `~/.wain/org-link.json`.
 - **Downloads you trigger or need:** the Chromium framework for Wain's browser (from Spotify's CEF build server), dictation models (from Hugging Face).
@@ -154,7 +154,7 @@ Dictation runs on your own machines. Your voice never leaves them: a recording g
 
 ## Services we use
 
-- **Cloudflare** runs the domain's DNS and carries traffic to wainhq.com.
+- **Cloudflare** runs the domain's DNS, carries traffic to wainhq.com and stores the app and CLI downloads.
 - **netcup**, in Austria, hosts wainhq.com, these docs and the database that holds Wain accounts, on a server we run.
 - **Contabo**, in Germany, hosts the mail server for wainhq.com addresses, on a server we run. Mail you send to support@wainhq.com is kept there.
 - **PostHog**, in the US, receives the usage data and crash reports described above, and the website's counts.

@@ -1485,7 +1485,8 @@ export default function Sidebar({
             variant="ghost"
             size="sm"
             onClick={onNewSession}
-            aria-label={iconOnly ? "New Task" : undefined}
+            // Always: from its content the name took the shortcut caps too, "New Task ⌘ N" (#247).
+            aria-label="New task"
             className={STRIP}
           >
             <NewTaskIcon />

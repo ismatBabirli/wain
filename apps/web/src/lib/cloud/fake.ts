@@ -1,0 +1,141 @@
+import type { File, Machine, Plan, Provider, Spec, State } from "./provider.ts";
+import { ProviderError } from "./provider.ts";
+
+/// An in-memory provider for tests. Machines start `starting` and stay there
+/// until a test moves them with `set`. Every call lands in `calls`.
+
+type Held = Machine & { spec?: Spec; diskGiB: number; files: File[]; image: string; awake: number; tag?: string };
+export type Call = { op: string; id?: string; arg?: unknown };
+
+export function fakeProvider(plan: Plan) {
+  const held = new Map<string, Held>();
+  const images = new Set([plan.image]);
+  const saving = new Set<string>();
+  const calls: Call[] = [];
+  let n = 0;
+  let failure: ProviderError | null = null;
+  let offered: Spec[] | null = null;
+
+  const view = ({ id, state, url }: Held): Machine => ({ id, state, url });
+
+  /// Logs the call, throws a queued failure, and finds the machine it names.
+  function enter(op: string, id?: string, arg?: unknown) {
+    calls.push({ op, id, arg });
+    if (failure) {
+      const e = failure;
+      failure = null;
+      throw e;
+    }
+    if (id === undefined) return undefined;
+    const m = held.get(id);
+    if (!m) throw new ProviderError(404, "not_found", `no machine ${id}`);
+    return m;
+  }
+
+  const provider: Provider = {
+    name: "fake",
+
+    async list() {
+      enter("list");
+      return [...held.values()].map(view);
+    },
+
+    async get(id) {
+      enter("get", undefined, id);
+      const m = held.get(id);
+      return m ? view(m) : null;
+    },
+
+    async create(files, tag, options = {}) {
+      enter("create", undefined, files);
+      n++;
+      const m: Held = {
+        id: `m_${n}`,
+        state: "starting",
+        url: `wss://fake-${n}.test`,
+        files,
+        image: options.image ?? plan.image,
+        spec: options.spec,
+        diskGiB: 20,
+        awake: 0,
+        tag,
+      };
+      held.set(m.id, m);
+      return view(m);
+    },
+
+    async tagged(tag) {
+      enter("tagged", undefined, tag);
+      const m = [...held.values()].find((m) => m.tag === tag);
+      return m ? view(m) : null;
+    },
+
+    async pause(m) {
+      const h = enter("pause", m.id)!;
+      h.state = "stopping";
+      return view(h);
+    },
+
+    async resume(m) {
+      const h = enter("resume", m.id)!;
+      if (h.state !== "stopped") throw new ProviderError(409, "not_stopped", `${m.id} is ${h.state}`);
+      h.state = "starting";
+      return view(h);
+    },
+
+    async delete(m) {
+      enter("delete", m.id);
+      held.delete(m.id);
+    },
+
+    async keepAwake(m) {
+      enter("keepAwake", m.id)!.awake++;
+    },
+
+    async snapshot(m, name) {
+      enter("snapshot", m.id, name);
+      images.add(name);
+      return saving.has(name) ? "saving" : "ready";
+    },
+
+    async snapshotState(name) {
+      enter("snapshotState", undefined, name);
+      return saving.has(name) ? "saving" : images.has(name) ? "ready" : null;
+    },
+
+    async deleteSnapshot(name) {
+      enter("deleteSnapshot", undefined, name);
+      images.delete(name);
+    },
+
+    async resizeDisk(m, gib) {
+      enter("resizeDisk", m.id, gib)!.diskGiB = gib;
+    },
+
+    async sizes() {
+      enter("sizes");
+      return offered;
+    },
+  };
+
+  return {
+    provider,
+    calls,
+    /// What the fake holds behind a machine: its files, image, size and keep-awakes.
+    held: (id: string) => held.get(id),
+    set(id: string, state: State) {
+      held.get(id)!.state = state;
+    },
+    /// The next call throws this, the way a provider refusing or out of reach does.
+    failNext(e: ProviderError) {
+      failure = e;
+    },
+    /// The sizes the account offers; null, the default, takes any.
+    offer(specs: Spec[] | null) {
+      offered = specs;
+    },
+    images,
+    /// Snapshots under these names read `saving` until taken out; the rest are ready at once.
+    saving,
+  };
+}
