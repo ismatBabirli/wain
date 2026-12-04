@@ -292,7 +292,7 @@ describe("with the GitHub App", { skip }, () => {
   test("an admin of a GitHub org connects it, once per state", async () => {
     const done = await connect(ORGS.acme, INSTALL.acme);
     assert.equal(done.path, `/app/${ORGS.acme}`);
-    assert.deepEqual(done.query, { github: "connected", owner: "acme" });
+    assert.deepEqual(done.query, { github: "connected" }, "no owner in a URL PostHog records");
     const row = await one(`select * from org_github_account where "organizationId" = $1`, [ORGS.acme]);
     assert.equal(Number(row.githubAccountId), ACME);
     assert.equal(row.login, "acme");
@@ -316,15 +316,15 @@ describe("with the GitHub App", { skip }, () => {
 
   test("nobody but an admin or the account itself is let in", async () => {
     const notAdmin = await connect(ORGS.acme, INSTALL.other);
-    assert.deepEqual(notAdmin.query, { github: "refused", reason: "not_admin", owner: "other-co" });
+    assert.deepEqual(notAdmin.query, { github: "refused", reason: "not_admin" });
     const notMe = await connect(ORGS.mona, INSTALL.octo, "mona");
-    assert.deepEqual(notMe.query, { github: "refused", reason: "not_account", owner: "octo" });
+    assert.deepEqual(notMe.query, { github: "refused", reason: "not_account" });
     assert.equal(notMe.path, `/app/${ORGS.mona}`);
     // GitHub hands the browser the id, so a made-up one proves nothing.
     const spoofed = await connect(ORGS.acme, 987654);
     assert.deepEqual(spoofed.query, { github: "refused", reason: "not_installed" });
     const noMembers = await connect(ORGS.acme, INSTALL.nomem);
-    assert.deepEqual(noMembers.query, { github: "refused", reason: "members_permission", owner: "nomem" });
+    assert.deepEqual(noMembers.query, { github: "refused", reason: "members_permission" });
     const held = await db.query(`select login from org_github_account where "organizationId" = any($1)`, [
       [ORGS.acme, ORGS.mona],
     ]);
@@ -333,7 +333,20 @@ describe("with the GitHub App", { skip }, () => {
 
   test("a personal account is connected by its own user", async () => {
     const done = await connect(ORGS.acme, INSTALL.octo);
-    assert.deepEqual(done.query, { github: "connected", owner: "octo" });
+    assert.deepEqual(done.query, { github: "connected" });
+    const held = await db.query(`select login from org_github_account where "organizationId" = $1 order by login`, [ORGS.acme]);
+    assert.deepEqual(held.rows.map((r) => r.login), ["acme", "octo"]);
+  });
+
+  test("GitHub failing on the way back still lands on the org's page, with a code", async () => {
+    gh.outage = /^\/app\/installations\/\d+$/;
+    try {
+      const down = await connect(ORGS.mona, INSTALL.octo, "mona");
+      assert.equal(down.path, `/app/${ORGS.mona}`);
+      assert.deepEqual(down.query, { github: "refused", reason: "github_unavailable" });
+    } finally {
+      gh.outage = null;
+    }
   });
 
   test("an owner already installed is linked to a second org with no second install", async () => {

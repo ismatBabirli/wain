@@ -89,7 +89,7 @@ export async function connectUrl(userId: string, orgId: string): Promise<{ url: 
 
 /// What GitHub's return to the setup URL came to: the org it was for, where
 /// the state named one, and the owner linked or why not.
-export type Finished = { org: string | null; login: string | null; refused: OwnerRefused | null };
+export type Finished = { org: string | null; refused: OwnerRefused | null };
 
 /// GitHub's return after an install: claims `state` once, then proves the
 /// user may hold the installation's owner and links it. GitHub hands
@@ -101,21 +101,28 @@ export async function finishInstall(state: string, installationId: number): Prom
     [STATE_PREFIX + hashSecret(state)],
   );
   if (!rows[0]?.live) {
-    return { org: null, login: null, refused: new OwnerRefused(400, "expired", "This connect has expired. Start it again from Wain.") };
+    return { org: null, refused: new OwnerRefused(400, "expired", "This connect has expired. Start it again from Wain.") };
   }
   const { userId, orgId } = JSON.parse(rows[0].value) as { userId: string; orgId: string };
   let org: Org | null = null;
-  let login: string | null = null;
   try {
     org = await memberOf(userId, orgId);
     mustManage(org);
     const found = Number.isSafeInteger(installationId) && installationId > 0 ? await installation(installationId) : null;
     if (!found) throw new OwnerRefused(404, "not_installed", "The Wain GitHub App isn't installed there.");
-    login = found.account.login;
     await link(userId, org, found);
-    return { org: org.slug, login, refused: null };
+    return { org: org.slug, refused: null };
   } catch (e) {
-    if (e instanceof OwnerRefused) return { org: org?.slug ?? null, login, refused: e };
+    if (e instanceof OwnerRefused) return { org: org?.slug ?? null, refused: e };
+    // The state is spent by now, so GitHub failing must still land the
+    // browser somewhere that says to start again, not on a bare 500.
+    if (e instanceof GitHubError) {
+      console.error(`github ${e.status}: ${e.message}`);
+      return {
+        org: org?.slug ?? null,
+        refused: new OwnerRefused(502, "github_unavailable", "GitHub didn't answer. Start the connect again from Wain."),
+      };
+    }
     throw e;
   }
 }

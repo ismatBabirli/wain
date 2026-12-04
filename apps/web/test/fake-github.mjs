@@ -74,6 +74,7 @@ export async function fakeGitHub({ appId, publicKey }) {
     const call = { method: req.method, path, body };
     calls.push(call);
     res.on("finish", () => (call.status = res.statusCode));
+    if (fake.outage?.test(path)) return fail(res, 503, "Service Unavailable");
     if (req.headers["x-github-api-version"] !== "2022-11-28") return fail(res, 400, "no api version");
     const jwt = () => appAuth(req.headers.authorization);
     const badJwt = () => fail(res, 401, "A JSON web token could not be decoded");
@@ -184,8 +185,10 @@ export async function fakeGitHub({ appId, publicKey }) {
   });
 
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  return {
+  const fake = {
     url: `http://127.0.0.1:${server.address().port}`,
+    // Paths matching it answer 503, as GitHub does on a bad day.
+    outage: null,
     installations,
     repos,
     users,
@@ -194,4 +197,5 @@ export async function fakeGitHub({ appId, publicKey }) {
     // Keep-alive sockets from the app would hold a plain close open.
     close: () => new Promise((r) => (server.close(r), server.closeAllConnections())),
   };
+  return fake;
 }
