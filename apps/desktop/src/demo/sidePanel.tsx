@@ -2,8 +2,9 @@
 // → Appearance, each task keeping its own show or hide, and the one width
 // every task shares — 320 until dragged, never under 260, the chat never
 // under 480. Sending from New Task makes a real new task, so the setting can
-// be watched taking effect. One task has an open pull request, for the PR
-// tab's merge row at the narrow widths. Tauri's IPC is mocked, and anything
+// be watched taking effect. One task has an open pull request and a task list,
+// so its panel draws PR, Changes and More, and the PR tab's merge row shows at
+// the narrow widths. Tauri's IPC is mocked, and anything
 // not named below rejects the way `invoke` does outside Tauri.
 //
 // The panel's keys live in this origin's storage, so a reload keeps them.
@@ -15,7 +16,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "streamdown/styles.css";
 
-import type { AgentAvailability, Model, Project, PullRequest, SessionIndexItem } from "@/types/events";
+import type { AgentAvailability, AgentEvent, Model, Project, PullRequest, SessionIndexItem } from "@/types/events";
 
 if (new URLSearchParams(location.search).has("reset")) {
   for (const key of ["ade.panelOpen", "ade.panelWidth", "ade.sidebarWidth"]) localStorage.removeItem(key);
@@ -102,6 +103,50 @@ const PR: PullRequest = {
   updatedAt: ago(5),
 };
 
+// The PR task's turn: a task list, which is what puts More in its panel.
+const PR_TASK = TASKS[0].sessionId;
+const LOG: AgentEvent[] = [
+  {
+    type: "user_message",
+    text: "Make the side panel narrower, and let me pick whether new tasks open with it.",
+    images: [],
+    issues: [],
+    baseline: null,
+    queued: false,
+    from: null,
+    cwd: null,
+  },
+  {
+    type: "tool_call_started",
+    callId: "todo",
+    name: "TodoWrite",
+    toolType: "other",
+    rawInput: null,
+    title: null,
+    input: {
+      todos: [
+        { content: "Add the setting to Appearance", status: "completed" },
+        { content: "One width for every task, 320 by default", status: "completed" },
+        { content: "Keep the chat at 480 or wider", status: "in_progress" },
+      ],
+    },
+  },
+  { type: "tool_call_completed", callId: "todo", result: { text: "Todos updated", isError: false, structured: null, images: [] } },
+  { type: "assistant_text", block: null, text: "The setting is in, and every task shares one width now." },
+].map(
+  (payload, seq) =>
+    ({
+      id: `e${seq}`,
+      sessionId: PR_TASK,
+      harness: "claude_code",
+      seq,
+      ts: ago(50 - seq),
+      turnId: null,
+      subagent: null,
+      payload,
+    }) as AgentEvent,
+);
+
 let made = 0;
 
 function answer(cmd: string, a: Record<string, unknown>): unknown {
@@ -131,7 +176,8 @@ function answer(cmd: string, a: Record<string, unknown>): unknown {
       return TASKS.find((t) => t.sessionId === a.sessionId) ?? null;
     case "get_session_by_id": {
       const found = TASKS.find((t) => t.sessionId === a.sessionId);
-      return found ? { ...found, events: [], olderBefore: null, lite: false } : null;
+      const events = found?.sessionId === PR_TASK ? LOG : [];
+      return found ? { ...found, events, olderBefore: null, lite: false } : null;
     }
     // A send from New Task makes the task, created now, as the server would.
     case "send_msg": {
