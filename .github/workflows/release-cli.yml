@@ -291,8 +291,11 @@ jobs:
           sparse-checkout: .github/scripts
           fetch-depth: 1
 
+      # The CLI's alone: a beta shares its run with release.yml, whose
+      # artifacts (`appimage/`, `build.tar`…) would land here too (#285).
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: wain-*
           path: artifacts
           merge-multiple: true
 
@@ -317,7 +320,8 @@ jobs:
           esac
 
       # The archives on R2 under the tag, the app's own layout, where
-      # install.sh and install.ps1 fetch them (#268). Before the GitHub
+      # install.sh and install.ps1 fetch them (#268): the GitHub release's
+      # own four globs, so nothing else is published. Before the GitHub
       # release, so a failure here publishes nothing. An hour at the edge
       # rather than the app's year: a re-run that rebuilds would otherwise
       # pair a cached archive with a fresh checksum.
@@ -337,7 +341,7 @@ jobs:
         run: |
           set -euo pipefail
           : "${AWS_ACCESS_KEY_ID:?}" "${R2_ACCOUNT_ID:?}" "${R2_BUCKET:?}"
-          for f in artifacts/*; do
+          for f in artifacts/wain-*.tar.gz artifacts/wain-*.tar.gz.sha256 artifacts/wain-*.zip artifacts/wain-*.zip.sha256; do
             aws s3 cp "$f" "s3://${R2_BUCKET}/${TAG}/$(basename "$f")" \
               --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
               --cache-control "public, max-age=3600"
