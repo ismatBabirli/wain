@@ -1526,7 +1526,7 @@ pub async fn edit_bot(
 /// Records `mode` on `bot`'s chat and nothing else: the composer's own write
 /// would also clear a scheduled continue and bring a set-aside chat back.
 async fn set_chat_stance(bot: &Bot, mode: ApprovalPolicy, sink: &Sink) -> Result<()> {
-    let Some(chat) = chat_of(bot).await else { return Ok(()) };
+    let Some(chat) = stance_holder(bot).await else { return Ok(()) };
     if chat.permission_mode == mode {
         return Ok(());
     }
@@ -1670,8 +1670,18 @@ pub async fn chat_of(bot: &Bot) -> Option<SessionIndexItem> {
     chat_sessions(&bot.path).await.ok()?.pop()
 }
 
+/// Where a bot's stance is kept, having no field of its own: its open chat,
+/// else its newest settled one, which a new chat starts on
+/// (`orchestration::open_bot_chat`), so an Edit bot made between chats is not dropped.
+async fn stance_holder(bot: &Bot) -> Option<SessionIndexItem> {
+    match chat_of(bot).await {
+        Some(chat) => Some(chat),
+        None => last_session_of(bot).await,
+    }
+}
+
 /// The newest session ever run in `bot`'s folder, settled ones included: the
-/// agent and model a new chat for it starts on.
+/// agent, model and stance a new chat for it starts on.
 pub async fn last_session_of(bot: &Bot) -> Option<SessionIndexItem> {
     let index = crate::store::read_index().await.ok()?;
     index
