@@ -67,6 +67,7 @@ pub mod events;
 pub mod files;
 pub mod git;
 pub mod github;
+pub mod idle;
 #[path = "harness/harness.rs"]
 pub mod harness;
 #[cfg(target_os = "linux")]
@@ -113,6 +114,8 @@ pub mod wain_account;
 pub mod machines;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_machine;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod archive;
 #[cfg(feature = "desktop")]
 pub mod boat;
 #[cfg(feature = "desktop")]
