@@ -34,7 +34,7 @@ import okhttp3.Response
  * default. A build with no `POSTHOG_KEY` (every local one) sends nothing.
  *
  * Sessions, bots and messages started here are counted by the server that runs them, so the
- * phone reports only that it was opened, and how it crashed.
+ * phone reports that it was opened, how it crashed, and a bot made on a `wain-serve`, which has no key.
  */
 object Analytics {
     private const val TAG = "analytics"
@@ -88,6 +88,18 @@ object Analytics {
             "feature" to JsonPrimitive("issue_link"), "kind" to JsonPrimitive(kind.wire), "bare" to JsonPrimitive(bare),
             "destination" to JsonPrimitive(if (opened) "issues_panel" else "browser"),
         )))
+    }
+
+    /**
+     * A bot made from this phone on a `wain-serve` (#202), which ships with no key: `bot_created` as
+     * the desktop reports one it made on a remote, with its template or `scratch`, and this device.
+     * A Mac's server counts the bots made on it, and is told the device instead.
+     */
+    fun botCreated(template: String?, harness: String? = null) {
+        send("bot_created", JsonObject(listOfNotNull(
+            "via" to JsonPrimitive("app"), "template" to JsonPrimitive(template ?: "scratch"), "location" to JsonPrimitive("remote"),
+            "device" to JsonPrimitive("android"), harness?.let { "harness" to JsonPrimitive(it) },
+        ).toMap()))
     }
 
     fun turnUsage(on: Boolean) { usage = on; saved() }

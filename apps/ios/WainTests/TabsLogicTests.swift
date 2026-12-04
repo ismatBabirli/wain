@@ -155,6 +155,28 @@ final class TabsLogicTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(Welcome.self, from: Data("{}".utf8)).botGroups)
     }
 
+    /// New bot's templates (#202): the server it said, on the machine of the bot made last on any device,
+    /// Wain Bot aside, while that machine is up; and a server from before templates reads as one.
+    func testTemplateMachineIsTheNewestBotsWhileItIsUp() throws {
+        let (mac, box) = (UUID(), UUID())
+        let json = #"""
+        [{"id":"w","name":"Wain Bot","path":"/w","welcome":"Hi","created":"2026-12-04T09:00:00Z"},
+         {"id":"a","name":"Ops","path":"/a","created":"2026-12-01T09:00:00Z"},
+         {"id":"b","name":"Designer","path":"/b","created":"2026-12-03T09:00:00.123+00:00","template":"designer"},
+         {"id":"c","name":"Old","path":"/c"}]
+        """#
+        let bots = try JSONDecoder().decode([Bot].self, from: Data(json.utf8))
+        XCTAssertEqual(bots.map(\.template), [nil, nil, "designer", nil])
+        let placed = [(mac, bots[0]), (mac, bots[1]), (box, bots[2]), (mac, bots[3])].map { (server: $0.0, bot: $0.1) }
+        XCTAssertEqual(Store.templateMachine(placed, connected: [mac, box]), box)
+        XCTAssertEqual(Store.templateMachine(placed, connected: [mac]), mac, "its machine is down, so the first one up")
+        XCTAssertEqual(Store.templateMachine([], connected: [box, mac]), box)
+        XCTAssertNil(Store.templateMachine(placed, connected: []))
+        XCTAssertEqual(try JSONDecoder().decode(Welcome.self, from: Data(#"{"botTemplates":1}"#.utf8)).botTemplates, 1)
+        XCTAssertNil(try JSONDecoder().decode(Welcome.self, from: Data("{}".utf8)).botTemplates)
+        XCTAssertEqual(botTemplates.map(\.id), ["designer", "senior-software-engineer", "product-manager"])
+    }
+
     // MARK: Routines
 
     func testRoutineOrder() {

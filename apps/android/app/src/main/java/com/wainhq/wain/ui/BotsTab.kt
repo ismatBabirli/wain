@@ -38,7 +38,7 @@ import com.wainhq.wain.wire.Bot
 /**
  * The roster: every bot on the shown machines. With no group, waiting ones first, as before
  * groups; with one (#196), the desktop's order: the ungrouped bots, then each group under a
- * header that folds and stays pinned while its bots scroll by. + makes a new one.
+ * header that folds and stays pinned while its bots scroll by.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -58,9 +58,8 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
         GroupNameDialog("New group", "Create", groups, close = { naming = null }) { store.moveBot(server, bot, it) }
     }
     Column(Modifier.fillMaxSize()) {
-        TabBar("Bots", sheets, machineButton) {
-            if (connected) BarAction("New bot", sheets.newBot) { plusGlyph(Wain.text) }
-        }
+        // New bot is the floating button TabsScreen draws over this list (#202).
+        TabBar("Bots", sheets, machineButton)
         if (bots.isEmpty()) {
             val where = store.shown.singleOrNull()?.name?.let { "$it has none yet." } ?: "None of your machines has one yet."
             EmptyScreen({ BotArt() }, "No bots yet", "A bot is one chat that hands work to tasks and tells you when they're done. $where") {
@@ -68,7 +67,7 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
             }
             return
         }
-        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp)) {
             for (section in runs) {
                 val key = section.key
                 val folded = key != null && key in store.collapsedGroups

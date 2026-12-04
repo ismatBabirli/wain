@@ -262,7 +262,8 @@ final class NewTask {
                 "harness": .string(harness),
                 "model": .string(modelId),
                 "effort": JSON(effort),
-                "permissionMode": .string(Picks.stanceFor(harness, stance)),
+                // A bot's first message starts its chat on Auto, as New bot does: the dock's stance is a task's.
+                "permissionMode": .string(Picks.stanceFor(harness, bot == nil ? stance : "auto")),
                 "fast": .bool(fast && Picks.offersFast(harness, model)),
                 "cwd": .string(cwd),
                 "branch": nil,

@@ -36,6 +36,12 @@ phone reads and drives it over the same WebSocket the desktop uses
   its group. A server whose welcome lacks `botGroups` draws its bots as before,
   and Move to group says why. `BotGroupsTests` drives it all against
   `scripts/bot_groups_seed.py`.
+- **Bot templates** (#202, the desktop's #192): the Bots bar's + opens New
+  bot's sheet (`TemplateSheet.swift`): the machine, the three templates, and
+  Start from scratch, which swaps it for the blank-bot form. Add makes the bot
+  with `create_template_bot` and opens its chat on the template's greeting.
+  `BotTemplateTests` drives it against scratch `wain-serve`s, a machine too old
+  for templates standing behind `scripts/no_templates_proxy.py`.
 - **Machines** leads every tab's bar, its dot the worst state of the shown
   machines: green all fine, yellow one needs the reader, grey one out of
   reach. Its sheet shows all machines or one (kept on the phone, cleared when

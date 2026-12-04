@@ -413,8 +413,15 @@ fn session_properties(item: &SessionIndexItem, role: BotRole, remote: Option<Opt
 /// `session_started` (`bot: true`) says which. `template` is the one it was
 /// made from, as `wain bot new --template` names it, else `scratch`.
 /// `remote` is the reader's app counting a bot made on another server, the
-/// way `session_started` carries `location`.
-pub fn bot_created(harness: Option<Harness>, via: &'static str, template: Option<&str>, remote: bool) {
+/// way `session_started` carries `location`. `device` is the phone that made
+/// it (#202), absent from the desktop and the CLI.
+pub fn bot_created(
+    harness: Option<Harness>,
+    via: &'static str,
+    template: Option<&str>,
+    remote: bool,
+    device: Option<crate::session::Device>,
+) {
     let mut props = json!({
         "via": via,
         "template": template.unwrap_or("scratch"),
@@ -422,6 +429,9 @@ pub fn bot_created(harness: Option<Harness>, via: &'static str, template: Option
     });
     if let Some(harness) = harness {
         props["harness"] = json!(harness);
+    }
+    if let Some(phone) = device.and_then(crate::session::Device::phone) {
+        props["device"] = json!(phone);
     }
     track("bot_created", props);
 }
