@@ -1376,14 +1376,15 @@ pub async fn create_bot(name: String, avatar: Option<BotAvatar>, group: Option<S
 /// the reader's first send starts the agent, as Wain Bot's welcome does. So an
 /// agent that cannot start fails that send, and the retry is another send to
 /// the same bot, never a second bot.
+/// `device` is the phone whose sheet made it, for the count alone.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn create_template_bot(template: String) -> Result<Bot, Fail> {
+pub async fn create_template_bot(template: String, device: Option<crate::session::Device>) -> Result<Bot, Fail> {
     let found = templates::find(&template)?;
     let avatar = BotAvatar { shape: found.shape.into(), hue: found.hue };
     let bot = add_bot(None, Some(avatar), None, Some((found, true))).await?;
     // A remote reader's app counts it instead, as it does `start_bot`.
     if !crate::analytics::client_counts() {
-        crate::analytics::bot_created(None, "app", Some(found.id), false);
+        crate::analytics::bot_created(None, "app", Some(found.id), false, device);
     }
     Ok(bot)
 }
@@ -2126,6 +2127,7 @@ pub async fn start_bot(
     effort: Option<Effort>,
     permission_mode: ApprovalPolicy,
     fast: bool,
+    device: Option<crate::session::Device>,
     sink: Sink,
 ) -> Result<SessionIndexItem, Fail> {
     if !harness.names_a_cli() {
@@ -2159,7 +2161,7 @@ pub async fn start_bot(
     // Here rather than at `create_bot`, which knows no agent yet: New bot
     // calls the two back to back. A remote reader's app counts it instead.
     if !crate::analytics::client_counts() {
-        crate::analytics::bot_created(Some(item.harness), "app", None, false);
+        crate::analytics::bot_created(Some(item.harness), "app", None, false, device);
     }
     Ok(item)
 }

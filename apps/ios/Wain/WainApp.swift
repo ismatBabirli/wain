@@ -57,7 +57,8 @@ enum RootSheet: Identifiable {
     /// Settings, opened on one server's page where a banner's Fix asked for it.
     case settings(server: UUID?)
     case add(PairLink?, scan: Bool)
-    case machines, usage, newTask, newBot
+    /// `newBot` is the template sheet (#202); `newBotForm` its Start from scratch, the blank-bot form.
+    case machines, usage, newTask, newBot, newBotForm
 
     var id: String {
         switch self {
@@ -67,6 +68,7 @@ enum RootSheet: Identifiable {
         case .usage: "usage"
         case .newTask: "newTask"
         case .newBot: "newBot"
+        case .newBotForm: "newBotForm"
         }
     }
 }
@@ -116,7 +118,12 @@ struct RootView: View {
                 case .machines: MachinesSheet()
                 case .usage: UsageSheet()
                 case .newTask: NewTaskSheet { nav.open(.session($0)) }
-                case .newBot: BotSheet(editing: nil) { key in nav.tab = .bots; nav.open(.session(key)) }
+                // Each swaps the sheet for another rather than stacking one on it.
+                case .newBot: TemplateSheet(scratch: { nav.sheet = .newBotForm }, machines: { nav.sheet = .machines }) { server, bot in
+                    nav.tab = .bots
+                    nav.openBot(server, bot, in: store)
+                }
+                case .newBotForm: BotSheet(editing: nil) { key in nav.tab = .bots; nav.open(.session(key)) }
                 }
             }
             .onChange(of: nav.onScreen(store), initial: true) { _, now in

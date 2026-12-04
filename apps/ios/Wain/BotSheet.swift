@@ -259,6 +259,7 @@ struct BotSheet: View {
                 } else {
                     let chat = try await store.call(at, "start_bot", startArgs(bot), as: SessionItem.self)
                     store.created(at, chat)
+                    if store.connection(at)?.welcome?.isApp != true { Analytics.botCreated(template: nil, harness: harness) }
                     key = SessionKey(server: at, id: chat.sessionId)
                 }
                 Haptic.success()
@@ -300,6 +301,7 @@ struct BotSheet: View {
             "effort": JSON(model.flatMap { Picks.usableEffort($0, asDock ? task.effort : nil) }),
             "permissionMode": .string(Picks.stanceFor(harness, "auto")),
             "fast": .bool(asDock && task.fast && Picks.offersFast(harness, model)),
+            "device": .string(sendingDevice),
         ]
     }
 }

@@ -51,6 +51,8 @@ data class Welcome(
     val botGroups: Int? = null,
     /** `get_integrations` names the Linear workspace and an issue link may open here (#191); absent, links open in the browser. */
     val issueLinks: Int? = null,
+    /** It makes a bot from a template (`create_template_bot`, #192); absent from a server to update. */
+    val botTemplates: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)
@@ -115,6 +117,10 @@ data class Bot(
     val order: Long? = null,
     /** The group it is filed under (#183): trimmed, absent where ungrouped or on an older server. */
     val group: String? = null,
+    /** When it was made, RFC 3339; New bot's sheet picks the machine of the newest (#202). */
+    val created: String? = null,
+    /** The template it was made from (#192), absent for a blank bot. */
+    val template: String? = null,
 )
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */

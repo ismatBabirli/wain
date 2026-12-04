@@ -21,14 +21,11 @@ final class BotSheetTests: XCTestCase {
         // The bar's +, not the empty Bots tab's button of the same name.
         let newBot = app.navigationBars.buttons["New bot"]
         XCTAssertTrue(newBot.waitForExistence(timeout: 20), "no New bot button")
-        // Off until the server answers.
-        expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newBot)
-        waitForExpectations(timeout: 20)
         sleep(1)
         snap(app, "list")
         // Names must differ on a server, and runs against one leave their bots behind.
         let run = Int(Date().timeIntervalSince1970) % 100_000
-        newBot.tap()
+        scratch(app, newBot)
         let field = app.textFields["Bot name"]
         XCTAssertTrue(field.waitForExistence(timeout: 5), "no name field")
         field.tap()
@@ -108,7 +105,7 @@ final class BotSheetTests: XCTestCase {
         app.tab("Bots")
         let newBot = app.navigationBars.buttons["New bot"]
         XCTAssertTrue(newBot.waitForExistence(timeout: 20), "no New bot button")
-        newBot.tap()
+        scratch(app, newBot)
         let server = app.buttons["Server"]
         XCTAssertTrue(server.waitForExistence(timeout: 5), "no server picker with two servers up")
         server.tap()
@@ -163,6 +160,16 @@ final class BotSheetTests: XCTestCase {
         let item = app.buttons["Edit bot"]
         XCTAssertTrue(item.waitForExistence(timeout: 5), "the chip's menu has no Edit bot")
         item.tap()
+    }
+
+    /// New bot opens the template sheet (#202); the blank form is its Start from scratch.
+    private func scratch(_ app: XCUIApplication, _ newBot: XCUIElement) {
+        newBot.tap()
+        let scratch = app.buttons["Start from scratch"]
+        XCTAssertTrue(scratch.waitForExistence(timeout: 10), "New bot opened no template sheet")
+        expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: scratch)
+        waitForExpectations(timeout: 20)
+        scratch.tap()
     }
 
     private func snap(_ app: XCUIApplication, _ name: String) {

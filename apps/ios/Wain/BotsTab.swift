@@ -67,8 +67,8 @@ struct BotsView: View {
         .tabBar("Bots")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                // On with no machine up too: the sheet shows the templates and says what Add needs.
                 Button { nav.sheet = .newBot } label: { Image(systemName: "plus") }
-                    .disabled(!store.machines.contains { store.serverState[$0.id] == .connected })
                     .accessibilityLabel("New bot")
             }
         }

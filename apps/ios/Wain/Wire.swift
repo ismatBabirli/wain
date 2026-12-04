@@ -173,6 +173,8 @@ struct Welcome: Decodable {
     let botGroups: Int?
     /// `get_integrations` names the Linear workspace and an issue link may open on the issue screen (#191).
     let issueLinks: Int?
+    /// It makes a bot from a template (`create_template_bot`, #192); absent from a server to update.
+    var botTemplates: Int? = nil
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }
@@ -241,6 +243,10 @@ struct Bot: Codable, Hashable {
     var order: Int? = nil
     /// The group it is filed under (#183), matched in any case; absent where ungrouped or from a server before groups.
     var group: String? = nil
+    /// When it was made, which picks the machine New bot's templates go to; absent from a server before it said.
+    var created: String? = nil
+    /// The template it was made from (#192), as `wain bot new --template` names it.
+    var template: String? = nil
 }
 
 /// `bot_previews`' answer per chat: its row's line, worded by the server ("You: …", "Reacted 👍 to …", or the newest reply), and how many replies came since the reader last wrote.

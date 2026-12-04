@@ -138,6 +138,16 @@ pub enum Device {
 }
 
 impl Device {
+    /// The phone this is, as analytics names it; `None` for anything else.
+    pub fn phone(self) -> Option<&'static str> {
+        match self {
+            Device::Iphone => Some("iphone"),
+            Device::Ipad => Some("ipad"),
+            Device::Android => Some("android"),
+            _ => None,
+        }
+    }
+
     fn name(self) -> Option<&'static str> {
         Some(match self {
             Device::Mac => "Mac app",

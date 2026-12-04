@@ -21,6 +21,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "streamdown/styles.css";
 
+import { senderPrefix } from "@/lib/relay";
 import type {
   AgentAvailability,
   AgentEvent,
@@ -190,6 +191,7 @@ const logs = new Map<string, AgentEvent[]>([
   [CHAT, []],
   [id(2), []],
   [id(3), []],
+  [id(FLAKY), []],
 ]);
 let seq = 0;
 
@@ -265,6 +267,7 @@ function history() {
   log(report(FLAKY, "Fix the flaky worktree test", "Is the race in remove_session_worktree or in git itself?"), t);
   for (const p of message(FLAKY, "Ours. Hold the slot lock across the remove.")) log(p, t);
   log(done(), t);
+  flakyTask();
 
   t = ago(40);
   log(report(HOMEPAGE, "Homepage: bots hero", "PR #1012 is up."), t);
@@ -273,6 +276,18 @@ function history() {
 
   event(id(2), say("0.30.4 is out on all three channels. Notarized in 4 minutes."), ago(34));
   event(id(3), say("Updated the Spaces page for the new project filter."), ago(95));
+}
+
+/// The flaky task's own side of that exchange, where Wain's send lands
+/// stamped with the bot, from This Mac to the sandbox.
+function flakyTask() {
+  const log = (payload: object, ts: string) => event(id(FLAKY), payload, ts);
+  log(user("Fix the flaky worktree test."), ago(190));
+  log(say("It fails one run in ten: the worktree is gone before the test reads it. Asking Wain whose race it is."), ago(61));
+  log(done(), ago(61));
+  const from = { sessionId: CHAT, title: BOTS[0].name, machine: "Morgan's MacBook Pro", botId: BOTS[0].id };
+  log(user(`${senderPrefix(from)}Ours. Hold the slot lock across the remove.`, from), ago(60));
+  log(say("Holding the slot lock across the remove, then running the test 200 times."), ago(59));
 }
 
 /// Each chat's inbox row: its last reply.
