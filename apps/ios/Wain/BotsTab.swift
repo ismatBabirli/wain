@@ -81,7 +81,11 @@ struct BotsView: View {
                 .opacity(store.lost.contains(b.server) ? 0.45 : 1)
         }
         .buttonStyle(RowButtonStyle())
-        .contextMenu { MoveToGroupMenu(server: b.server, bot: b.bot) }
+        .notifyMenu(store.chatSetting(b.server, store.botChat(b.server, b.bot).last?.id, bot: b.bot.id)) {
+            MoveToGroupMenu(server: b.server, bot: b.bot)
+        } row: {
+            BotListRow(server: b.server, bot: b.bot, chat: store.botChat(b.server, b.bot).last, label: label).environment(store)
+        }
         .moveToGroupActions(store, nav, server: b.server, bot: b.bot)
         .sessionRow(selected: false)
         .accessibilityIdentifier("bot.\(b.bot.name)")

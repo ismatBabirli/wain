@@ -119,11 +119,13 @@ struct SessionList: View {
                         .opacity(run.stage == .aside && selection.wrappedValue != row.key ? 0.3 : 1)
                         .tag(row.key)
                         .sessionRow(selected: selection.wrappedValue == row.key)
-                        .contextMenu {
+                        .notifyMenu(store.chatSetting(row.key.server, row.key.id)) {
                             RowMenu(row: row, aside: run.stage == .aside || row.item.aside == true,
                                     inheritsPin: run.stage == .pinned && row.depth > 0 && row.item.pinned != true,
                                     nested: row.item.parentSessionId.map { listed.contains(SessionKey(server: row.key.server, id: $0)) } ?? false,
                                     opened: { nav.open(.session($0)) }, delete: { deleting = row })
+                        } row: {
+                            SessionRow(key: row.key, item: row.item, lines: []).environment(store)
                         }
                     if mode == .live, let ask = store.cards(row.key).first {
                         AskCard(key: row.key, event: ask)
@@ -465,7 +467,7 @@ struct SessionRow: View {
         let pr = store.prMark(key, item)
         RowLine(title: item.title.isEmpty ? "Untitled" : item.title, time: parseDate(item.modified),
                 rail: store.isAsking(key) ? Theme.accent : item.status == "completed" ? Theme.add : nil,
-                lines: lines, pr: pr,
+                lines: lines, pr: pr, bell: store.chatSetting(key.server, key.id),
                 checks: pr?.state == "OPEN" && pr?.checksState == "RUNNING", working: item.busy,
                 offline: store.lost.contains(key.server))
     }
@@ -480,6 +482,8 @@ struct RowLine: View {
     var rail: Color? = nil
     var lines: [Bool] = []
     var pr: PrMark? = nil
+    /// The chat's own notification setting, drawn as a bell after the title.
+    var bell: ChatSetting? = nil
     var checks = false
     var working = false
     /// Its server has been down a while: the row is what it last answered, so nothing on it is live.
@@ -496,11 +500,14 @@ struct RowLine: View {
                 Elbow(own: level == lines.count - 1, runsOn: runsOn)
             }
             if let pr { PrGlyph(mark: pr, size: 15).padding(.trailing, 6) }
-            Text(title)
-                .font(Theme.Font.body)
-                .foregroundStyle(Theme.text.opacity(0.88))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(Theme.Font.body)
+                    .foregroundStyle(Theme.text.opacity(0.88))
+                    .lineLimit(1)
+                if let bell { ChatBell(setting: bell) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Group {
                 if offline {
                     // The desktop's offline mark, never the orb: nobody can say it is still working.

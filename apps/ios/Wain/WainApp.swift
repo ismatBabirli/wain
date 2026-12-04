@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 import ThinkingOrbs
 
 @main
@@ -104,6 +105,10 @@ struct RootView: View {
             }
             .onChange(of: "\(waiting)|\(unread)|\(nav.tab)", initial: true) {
                 Task { TabBarTint.apply(home: waiting, bots: unread) }
+            }
+            // The icon's badge is the two tabs' summed (#224), so quiet events count toward neither.
+            .onChange(of: waiting + unread, initial: true) { _, n in
+                UNUserNotificationCenter.current().setBadgeCount(n)
             }
             // A phone's chat has the screen to itself; an iPad's sidebar stays beside it.
             .onChange(of: width != .regular && !(nav.paths[nav.tab] ?? []).isEmpty, initial: true) { _, hidden in

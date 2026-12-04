@@ -57,10 +57,13 @@ struct BotListRow: View {
                 .overlay(alignment: .bottomTrailing) { badge(asking: asking, unread: unread, replies: preview?.replies ?? 0) }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Theme.Space.s) {
-                    Text(label ?? bot.name)
-                        .font(unread ? Theme.Font.body.font.weight(.semibold) : Theme.Font.body.font)
-                        .foregroundStyle(Theme.text)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(label ?? bot.name)
+                            .font(unread ? Theme.Font.body.font.weight(.semibold) : Theme.Font.body.font)
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(1)
+                        if let bell = store.chatSetting(server, chat?.id, bot: bot.id) { ChatBell(setting: bell) }
+                    }
                     Spacer(minLength: 0)
                     if store.lost.contains(server) {
                         Image(systemName: "wifi.slash").font(Theme.Font.footnote.font).foregroundStyle(Theme.tertiary)
@@ -124,6 +127,8 @@ func previewLine(_ text: String) -> String {
 struct BotTitle: View {
     let bot: Bot
     let subtitle: String
+    /// The chat's own notification setting, drawn as a bell after the name.
+    var bell: ChatSetting? = nil
     let open: () -> Void
     var edit: (() -> Void)? = nil
 
@@ -132,7 +137,10 @@ struct BotTitle: View {
             HStack(spacing: Theme.Space.s) {
                 BotFace(bot: bot, size: 32)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(bot.name).font(Theme.Font.headline).foregroundStyle(Theme.text).lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(bot.name).font(Theme.Font.headline).foregroundStyle(Theme.text).lineLimit(1)
+                        if let bell { ChatBell(setting: bell) }
+                    }
                     Text(subtitle).font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
             }
@@ -145,7 +153,7 @@ struct BotTitle: View {
         .frame(maxWidth: 260)
         .contextMenu { if let edit { Button("Edit bot", systemImage: "pencil", action: edit) } }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(bot.name)
+        .accessibilityLabel(bell.map { "\(bot.name), \(NotifyWords.label($0).lowercased())" } ?? bot.name)
         .accessibilityValue(subtitle)
         .accessibilityIdentifier("botChip")
     }
@@ -1311,6 +1319,7 @@ struct BotTasksSheet: View {
                     .font(Theme.Font.body)
                     .foregroundStyle(asking ? Theme.accent : Theme.text)
                     .lineLimit(1)
+                if let bell = store.chatSetting(key.server, key.id) { ChatBell(setting: bell) }
                 Spacer(minLength: 0)
                 // Asked of the bot's server, not `key`: a machine paired directly and shared too
                 // can hand `botTasks` the shared copy of a task that runs right here.

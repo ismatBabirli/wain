@@ -122,6 +122,8 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             items.append(.secret(e))
         case .restartCut(let cut) where cut.line() != nil:
             items.append(.secret(e))
+        case .notifySet:
+            items.append(.secret(e))
         case .taskStarted(let taskId, let title):
             items.append(.task(id: e.id, sessionId: taskId.lowercased(), title: title, ts: e.ts))
         case .learned(let commit, let files):

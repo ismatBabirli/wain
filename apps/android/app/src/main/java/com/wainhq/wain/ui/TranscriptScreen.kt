@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.chatSetting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -233,7 +234,7 @@ private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit)
     Row(Modifier.fillMaxWidth().height(56.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
         Column(Modifier.weight(1f)) {
-            Text(item?.title?.ifEmpty { "Untitled" } ?: "", style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BellTitle(item?.title?.ifEmpty { "Untitled" } ?: "", store.chatSetting(key.server, key.id, store.bot(key)?.id), Wain.Font.headline)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (item != null) {
                     Icon(Icons.Filled.Folder, null, Modifier.size(11.dp), tint = Wain.tertiary)

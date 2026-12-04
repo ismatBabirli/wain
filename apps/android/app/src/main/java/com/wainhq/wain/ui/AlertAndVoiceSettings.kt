@@ -54,6 +54,21 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import com.wainhq.wain.model.NotifyWords
+import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.store.botOf
+import com.wainhq.wain.store.setChat
+import com.wainhq.wain.store.setToggles
+import com.wainhq.wain.store.toggles
+import kotlinx.coroutines.launch
 import com.wainhq.wain.push.Push
 import com.wainhq.wain.voice.DictationEngine
 import com.wainhq.wain.voice.Dictations
@@ -62,52 +77,133 @@ import com.wainhq.wain.voice.canDictate
 import com.wainhq.wain.voice.dictationEngine
 
 /**
- * The main switch, then one per kind of alert. The servers send only the kinds left on; Android
- * having Wain's notifications off is said, since no switch here can undo it.
+ * This phone's own switch, then the reader's four, one set for every device (#224), and the chats
+ * a bot gave a setting of their own. The four show only with a server that decides alerts; an
+ * older one keeps its own rules. Android having Wain's notifications off is said, since no switch
+ * here can undo it.
  */
 @Composable
 fun NotificationSettings(back: () -> Unit) {
+    val store = LocalStore.current
     val context = LocalContext.current
     var blocked by remember { mutableStateOf(!Push.allowedBySystem()) }
-    var kinds by remember { mutableStateOf(Push.kinds.associate { it.first to Push.kindOn(it.first) }) }
     // Back from Android's own settings is where the answer changes.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { blocked = !Push.allowedBySystem() }
+    fun androidSettings() = context.startActivity(
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+    )
 
     SettingsPage("Notifications", back) {
-        if (!Push.available) {
-            Text(
-                "Push isn't set up in this build of Wain.",
-                Modifier.padding(horizontal = 4.dp),
-                style = Wain.Font.footnote.copy(color = Wain.secondary),
-            )
-            return@SettingsPage
-        }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            RowGroup { SwitchRow("Allow notifications", Push.enabled) { Push.set(it) } }
-            if (Push.enabled && blocked) {
+            if (Push.available) RowGroup { SwitchRow("Allow notifications", Push.enabled) { Push.set(it) } }
+            else Text("Push isn't set up in this build of Wain.", Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
+            if (Push.available && Push.enabled && blocked) {
                 Text(
-                    "Android has notifications off for Wain. Turn them on in Settings.",
-                    Modifier.padding(horizontal = 4.dp).clickable {
-                        context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                    buildAnnotatedString {
+                        append("Android has notifications off for Wain. ")
+                        withStyle(SpanStyle(textDecoration = TextDecoration.Underline)) { append("Turn them on in Settings.") }
                     },
+                    Modifier.padding(horizontal = 12.dp).clickable(role = Role.Button) { androidSettings() },
                     style = Wain.Font.footnote.copy(color = Wain.secondary),
                 )
             }
         }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            GroupLabel("Tell me when")
-            RowGroup(Modifier.alpha(if (Push.enabled) 1f else 0.45f)) {
-                Push.kinds.forEachIndexed { i, (kind, label) ->
-                    if (i > 0) HorizontalDivider(color = Wain.hairline, modifier = Modifier.padding(start = 16.dp))
-                    SwitchRow(label, kinds[kind] == true, enabled = Push.enabled) { on ->
-                        Push.setKind(kind, on)
-                        kinds = kinds + (kind to on)
+        if (store.notify.isNotEmpty()) {
+            val t = store.toggles
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                GroupLabel("Notify me about")
+                RowGroup {
+                    val rows = listOf(
+                        Triple("Questions and approvals", "Permission requests, questions, secrets and logins a task needs from you.", t.asks) to { on: Boolean -> t.copy(asks = on) },
+                        Triple("Messages to me", "A bot or session writes to you: a finished job, a result, a problem it can't fix.", t.messages) to { on: Boolean -> t.copy(messages = on) },
+                        Triple("Ready to merge", "A pull request is ready to land.", t.ready) to { on: Boolean -> t.copy(ready = on) },
+                        Triple("Failures", "A session crashed, lost its connection or got stuck, and no bot is handling it.", t.failures) to { on: Boolean -> t.copy(failures = on) },
+                    )
+                    rows.forEachIndexed { i, (row, next) ->
+                        if (i > 0) HorizontalDivider(color = Wain.hairline, modifier = Modifier.padding(start = 16.dp))
+                        // Not held back by Allow being off: these are every device's, and that switch is this phone's.
+                        SwitchRow(row.first, row.third, detail = row.second) { store.setToggles(next(it)) }
                     }
                 }
+                GroupLabel("Off stops that kind's banners, sounds and pushes. Unread marks and Waiting on you stay.")
+                GroupLabel("Messages between bots, tasks and routines never notify you. To change this for one chat, ask a bot.")
+                GroupLabel("Changes apply to all your devices. Allow notifications is for this phone only.")
             }
-            GroupLabel("A bot's own tasks stay quiet: the bot tells you about them.")
+            NotifyChats()
         }
+        RowGroup {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable { androidSettings() }.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("More in Android settings", style = Wain.Font.body)
+                    Text("Sound, vibration and the lock screen, on this phone.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                }
+                Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, Modifier.size(18.dp), tint = Wain.secondary)
+            }
+        }
+    }
+}
+
+/**
+ * Settings' "Chats with their own setting": each chat on every server that decides alerts, its
+ * setting, and Reset. Hidden while there is none.
+ */
+@Composable
+private fun NotifyChats() {
+    val store = LocalStore.current
+    val scope = rememberCoroutineScope()
+    var resetting by remember { mutableStateOf(setOf<String>()) }
+    val chats = store.live.flatMap { s -> store.notify[s.id]?.chats.orEmpty().filter { it.live() }.map { s.id to it } }
+    if (chats.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        GroupLabel("Chats with their own setting")
+        RowGroup {
+            chats.forEachIndexed { i, (server, s) ->
+                if (i > 0) HorizontalDivider(color = Wain.hairline, modifier = Modifier.padding(start = 60.dp))
+                val botId = s.chat.removePrefix("bot:").takeIf { s.chat.startsWith("bot:") }
+                val bot = botId?.let { id -> store.bots[server]?.firstOrNull { it.id == id } }
+                val key = SessionKey(server, s.chat)
+                // A bot's task names its bot after the setting, as the board's third row does.
+                val owner = if (botId == null) store.botOf(key) else null
+                val name = bot?.name ?: store.items[key]?.title?.ifEmpty { "Untitled" } ?: "A chat"
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (bot != null) BotFace(bot, 32.dp)
+                    else Box(Modifier.size(32.dp).clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.raised), contentAlignment = Alignment.Center) {
+                        Glyph24(16.dp) { strokeGlyph(BRANCH, Wain.secondary, 2f) }
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(name, style = Wain.Font.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            BellGlyph(s.muted, 13.dp, Wain.tertiary)
+                            Text(
+                                NotifyWords.label(s) + (owner?.let { " · ${it.name}'s task" } ?: ""),
+                                style = Wain.Font.footnote.copy(color = Wain.tertiary), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    val busy = s.chat in resetting
+                    Box(
+                        Modifier.height(30.dp).clip(CircleShape).background(Wain.raised)
+                            .clickable(enabled = !busy, onClickLabel = "Reset $name", role = Role.Button) {
+                                resetting = resetting + s.chat
+                                scope.launch {
+                                    runCatching { store.setChat(server, s.chat) }
+                                    resetting = resetting - s.chat
+                                }
+                            }
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("Reset", style = Wain.Font.subhead.copy(color = if (busy) Wain.tertiary else Wain.text)) }
+                }
+            }
+        }
+        GroupLabel("Set by a bot when you asked. Muted still lets questions and approvals through. Reset puts a chat back on the switches above.")
     }
 }
 
@@ -134,12 +230,17 @@ private fun RowGroup(modifier: Modifier = Modifier, content: @Composable ColumnS
 
 
 @Composable
-private fun SwitchRow(label: String, on: Boolean, enabled: Boolean = true, set: (Boolean) -> Unit) {
+private fun SwitchRow(label: String, on: Boolean, enabled: Boolean = true, detail: String? = null, set: (Boolean) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(enabled = enabled) { set(!on) }.padding(start = 16.dp, end = 12.dp),
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(enabled = enabled) { set(!on) }
+            .padding(start = 16.dp, end = 12.dp, top = if (detail == null) 0.dp else 10.dp, bottom = if (detail == null) 0.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(label, Modifier.weight(1f), style = Wain.Font.body)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = Wain.Font.body)
+            detail?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.secondary)) }
+        }
         Switch(on, set, enabled = enabled, colors = SwitchDefaults.colors(
             checkedTrackColor = Wain.primary, checkedThumbColor = Wain.onPrimary, uncheckedTrackColor = Wain.off,
             uncheckedThumbColor = Wain.secondary, uncheckedBorderColor = Wain.off))

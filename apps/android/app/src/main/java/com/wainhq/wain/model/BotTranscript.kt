@@ -57,6 +57,8 @@ sealed interface BotItem {
     data class Login(override val id: String, val answer: LoginAnswer, override val ts: String?) : BotItem
     /** What a server restart did to the chat's turn (#165), one muted line. */
     data class Restart(override val id: String, val cut: RestartCut, override val ts: String?) : BotItem
+    /** A bot's change to a chat's notifications (#224), with Undo while the chat still holds it. */
+    data class Notify(override val id: String, val set: NotifySet, override val ts: String?) : BotItem
 }
 
 /** A routine run's report: the routine's name (its run session's title) and when the report came. */
@@ -141,6 +143,7 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
             is Payload.SecretAnswered -> if (p.answer.draws) items += BotItem.Secret(e.id, p.answer, e.ts)
             is Payload.LoginAnswered -> if (p.answer.draws) items += BotItem.Login(e.id, p.answer, e.ts)
             is Payload.RestartCutLine -> if (p.cut.line() != null) items += BotItem.Restart(e.id, p.cut, e.ts)
+            is Payload.NotifySetLine -> items += BotItem.Notify(e.id, p.set, e.ts)
             is Payload.Learned -> for (f in p.files) {
                 items += BotItem.Learned("${e.id}:${f.path}", f, p.commit, "${p.commit}\u0000${f.path}" in undone, e.ts)
             }

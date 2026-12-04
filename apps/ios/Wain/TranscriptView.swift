@@ -247,6 +247,7 @@ struct TranscriptView: View {
         if let bot = store.bot(key) {
             let tasks = store.botTasks(store.botChat(key.server, bot)).filter { store.items[$0]?.aside != true }.count
             BotTitle(bot: bot, subtitle: botSubtitle(machine: store.name(of: key.server), tasks: tasks),
+                     bell: store.chatSetting(key.server, key.id, bot: bot.id),
                      open: { showingTasks = true }, edit: { editingBot = true })
         } else {
             taskTitle
@@ -255,10 +256,13 @@ struct TranscriptView: View {
 
     private var taskTitle: some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(item?.title.isEmpty == false ? item!.title : "Untitled")
-                .font(Theme.Font.headline)
-                .foregroundStyle(Theme.text)
-                .lineLimit(1)
+            HStack(spacing: 5) {
+                Text(item?.title.isEmpty == false ? item!.title : "Untitled")
+                    .font(Theme.Font.headline)
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                if let bell = store.chatSetting(key.server, key.id) { ChatBell(setting: bell) }
+            }
             if let item {
                 HStack(spacing: 10) {
                     HStack(spacing: 4) {

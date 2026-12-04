@@ -1,5 +1,7 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.botChat
+import com.wainhq.wain.store.chatSetting
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -160,8 +162,10 @@ fun BotGroupMenu(server: String, bot: Bot, groups: List<String>, place: MenuPlac
         if (groupKey(group) != own) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         store.moveBot(server, bot, group)
     }
+    val setting = store.chatSetting(server, store.botChat(server, bot).lastOrNull()?.id, bot.id)
     AnchoredMenu(place, close) {
         if (!moving) {
+            setting?.let { BellExplained(it) }
             GroupMenuItem("Move to group", MOVE, enabled = blocked == null, more = true) { moving = true }
             if (blocked != null) Text(blocked, Modifier.padding(start = 46.dp, end = 16.dp, bottom = 8.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
             if (own != null && remove) GroupMenuItem("Remove from group", MINUS) { move(null) }

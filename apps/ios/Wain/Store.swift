@@ -418,6 +418,7 @@ final class Store {
         projects[id] = nil
         bots[id] = nil
         usage[id] = nil
+        notify[id] = nil
         loadErrors[id] = nil
         listed.remove(id)
         botsRead.remove(id)
@@ -729,6 +730,7 @@ final class Store {
         guard servers.contains(where: { $0.id == server }) else { return }
         if server == home { linksMayHaveMoved() }
         onConnected(server)
+        if home == nil, alertsOn(server) { Task { await readNotify(server) } }
         Task { await loadBots(server) }
         // Its own task: a sandbox's sessions need not wait on this server's.
         Task { await loadShared(server) }
@@ -865,6 +867,93 @@ final class Store {
     /// Whether the session's agent waits on a login card of its own (#168).
     func asksLogin(_ key: SessionKey) -> Bool {
         secretAsks[key]?.contains { if case .loginRequested = $0.payload { true } else { false } } ?? false
+    }
+
+    // MARK: Notifications (#224)
+
+    /// Each server's switches and chats' own settings, from one that decides alerts.
+    private(set) var notify: [UUID: NotifyState] = [:]
+
+    /// Whether `server` decides alerts itself and keeps the reader's switches.
+    func alertsOn(_ server: UUID) -> Bool { connections[server]?.welcome?.alerts != nil }
+
+    /// The newest copy of the switches any server holds; all on where none says.
+    var toggles: Toggles { Self.newest(notify.values.map(\.toggles)) }
+
+    nonisolated static func newest(_ copies: [Toggles]) -> Toggles { copies.max { ($0.at ?? "") < ($1.at ?? "") } ?? Toggles() }
+
+    private func readNotify(_ server: UUID) async {
+        guard let state: NotifyState = try? await call(server, "notify_state") else { return }
+        putNotify(server, state)
+        carryOver()
+    }
+
+    private func putNotify(_ server: UUID, _ state: NotifyState) {
+        guard connections[server] != nil else { return }
+        notify[server] = state
+        spreadToggles()
+    }
+
+    /// Carries the newest switches to every server holding an older copy.
+    private func spreadToggles() {
+        let newest = toggles
+        guard let at = newest.at else { return }
+        for (server, state) in notify where (state.toggles.at ?? "") < at { sendToggles(newest, to: server) }
+    }
+
+    private func sendToggles(_ toggles: Toggles, to server: UUID) {
+        Task {
+            if let state: NotifyState = try? await call(server, "set_notify_toggles", ["toggles": toggles.json]) {
+                notify[server] = state
+            }
+        }
+    }
+
+    /// Moves the switches on every server, stamped now so they win everywhere.
+    func setToggles(_ next: Toggles) {
+        var stamped = next
+        stamped.at = Self.stamp()
+        for server in notify.keys {
+            notify[server]?.toggles = stamped
+            sendToggles(stamped, to: server)
+        }
+    }
+
+    /// The server's own clock format, so stamps from every device compare as strings.
+    nonisolated static func stamp(_ date: Date = .now) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: date)
+    }
+
+    /// The four switches start as the old per-kind ones left them (#224): one starts off only where
+    /// every switch it replaces was off. Once per phone, and only while no device has set them yet.
+    private func carryOver() {
+        let key = "notify.carried"
+        guard !UserDefaults.standard.bool(forKey: key), !notify.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        guard toggles.at == nil else { return }
+        let carried = Self.carried { UserDefaults.standard.object(forKey: "notify.\($0)") as? Bool ?? true }
+        if carried != Toggles() { setToggles(carried) }
+    }
+
+    /// The old kinds each switch replaces: `done` was every finished turn, failed ones included.
+    nonisolated static func carried(_ on: (String) -> Bool) -> Toggles {
+        Toggles(asks: on("permission") || on("question"), messages: on("done"), ready: on("ready"), failures: on("done"))
+    }
+
+    /// A chat's own setting: the session's, else its bot's. Never one that ran out.
+    func chatSetting(_ server: UUID, _ sessionId: String?, bot: String? = nil) -> ChatSetting? {
+        let chats = notify[server]?.chats.filter { $0.live() } ?? []
+        return chats.first { $0.chat == sessionId } ?? bot.flatMap { b in chats.first { $0.chat == "bot:\(b)" } }
+    }
+
+    /// Puts a chat back on the switches, or, for an Undo, back to what a bot's change replaced.
+    func setChat(_ server: UUID, _ chat: String, _ previous: ChatSetting? = nil) async throws {
+        notify[server] = try await call(server, "set_chat_notify", [
+            "chat": .string(chat), "mode": previous.map { JSON.string($0.mode) } ?? .null,
+            "until": previous?.until.map(JSON.string) ?? .null,
+        ])
     }
 
     /// Each bot chat's newest reply and unread count, read off the log's end by its server.
@@ -1548,6 +1637,9 @@ final class Store {
             stallCards[server] = live.stalls.map { list in
                 Dictionary(list.compactMap(\.value).map { card in (card.botId, card) }, uniquingKeysWith: { _, last in last })
             }
+        case "notify_changed":
+            guard home == nil, let state = try? decoder.decode(EventFrame<NotifyState>.self, from: data).payload else { return }
+            putNotify(server, state)
         case "usage_changed":
             guard let u = try? decoder.decode(EventFrame<UsageChanged>.self, from: data).payload else { return }
             usage[server] = u.usage.compactMap(\.value)
