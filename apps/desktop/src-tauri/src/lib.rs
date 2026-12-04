@@ -113,6 +113,8 @@ pub mod wain_account;
 pub mod machines;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_machine;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod cloud_github;
 #[cfg(feature = "desktop")]
 pub mod boat;
 #[cfg(feature = "desktop")]

@@ -31,7 +31,7 @@ const STATES: Record<string, State> = {
 
 /// An unknown boat state reads as starting: the app keeps waiting on it,
 /// where `error` would make it give up on a machine that may be fine.
-const stateOf = (s: Sandbox): State => STATES[s.state ?? ""] ?? "starting";
+export const stateOf = (s: Sandbox): State => STATES[s.state ?? ""] ?? "starting";
 
 /// `url` is null until boat assigns the sandbox its subdomain; a fork's first
 /// answer can come before that.

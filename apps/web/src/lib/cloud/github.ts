@@ -1,0 +1,177 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+
+import { appConfigured, canPush, GitHubError, installationFor, mintToken, repoInfo, revoke } from "./github-app";
+
+/// Repo access for Wain Cloud machines (#254). At create a machine is bound
+/// to one user and one repo, and gets a signed grant naming both; afterwards
+/// it trades that grant for an hour-long installation token on that repo
+/// alone. Nothing here knows the machine provider: whether a machine still
+/// lives is asked of the caller, by the grant's nonce.
+
+/// `owner/name` as GitHub spells them. The slug lands in a URL path and the
+/// name in a token request, so nothing else gets through.
+const SLUG = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+export const isSlug = (s: unknown): s is string =>
+  typeof s === "string" && s.length <= 140 && SLUG.test(s) && !/\/\.\.?$/.test(s);
+
+/// What a grant says. `r` is the repo's GitHub id, which every mint goes by;
+/// `s`, its name at create, is only for messages. `g` is the GitHub account
+/// the user had linked then, checked again on every mint. `n` names the
+/// machine to the provider, so a deleted machine's grant stops working.
+export type Grant = { v: 1; u: string; g: number; i: number; r: number; s: string; n: string };
+
+const PREFIX = "wgg1";
+
+/// The key grants are signed with, derived from `WAIN_CLOUD_SECRET`. Never
+/// stored: rotating the secret ends every grant out there.
+export const grantKey = (secret: string) => createHmac("sha256", secret).update("github-grant").digest("hex");
+
+/// Why a machine gets no token, for the task's one line and its count.
+/// `not_installed` comes at create alone; `app_removed` covers an uninstalled
+/// or suspended app and a repo taken out of its list.
+export type Refusal = "unlinked" | "not_installed" | "no_push" | "app_removed" | "machine_gone";
+
+/// The repo is refused for a reason the user can act on, worded for them.
+export class RepoRefused extends Error {
+  readonly reason: Refusal;
+  readonly repo: string;
+  constructor(reason: Refusal, repo: string, message: string) {
+    super(message);
+    this.reason = reason;
+    this.repo = repo;
+  }
+}
+
+function signGrant(grant: Grant, key: string) {
+  const body = Buffer.from(JSON.stringify(grant)).toString("base64url");
+  const mac = createHmac("sha256", key).update(`${PREFIX}.${body}`).digest("base64url");
+  return `${PREFIX}.${body}.${mac}`;
+}
+
+/// The grant a machine presents, or null for anything not signed with `key`.
+export function readGrant(text: string, key: string): Grant | null {
+  const [prefix, body, mac, extra] = text.split(".");
+  if (prefix !== PREFIX || !body || !mac || extra !== undefined) return null;
+  const want = createHmac("sha256", key).update(`${PREFIX}.${body}`).digest();
+  const got = Buffer.from(mac, "base64url");
+  if (got.length !== want.length || !timingSafeEqual(got, want)) return null;
+  let g: Grant;
+  try {
+    g = JSON.parse(Buffer.from(body, "base64url").toString());
+  } catch {
+    return null;
+  }
+  const int = (n: unknown) => Number.isSafeInteger(n) && (n as number) > 0;
+  return g?.v === 1 && typeof g.u === "string" && int(g.g) && int(g.i) && int(g.r) && isSlug(g.s) && typeof g.n === "string"
+    ? g
+    : null;
+}
+
+/// The GitHub accounts `userId` has linked to Wain, oldest first: Better
+/// Auth's own `account` rows, from GitHub sign-in or a linked account.
+export async function linkedGitHub(userId: string): Promise<number[]> {
+  // Loaded here, so a caller's tests run without Postgres until a repo binds.
+  const { pool } = await import("../db");
+  const { rows } = await pool.query<{ accountId: string }>(
+    `select "accountId" from "account" where "userId" = $1 and "providerId" = 'github' order by "createdAt"`,
+    [userId],
+  );
+  return rows.map((r) => Number(r.accountId)).filter((id) => Number.isSafeInteger(id) && id > 0);
+}
+
+/// Checks `userId` may run `slug` on Cloud and makes the machine's grant.
+/// The answer's `nonce` must be put on the machine where `alive` can find it,
+/// and `grant` and `author` into its `cloud.json`.
+export async function bind(userId: string, slug: string, key: string) {
+  if (!appConfigured()) throw new Error("bind called with no GitHub App configured");
+  const [githubId] = await linkedGitHub(userId);
+  if (!githubId) throw new RepoRefused("unlinked", slug, "Link GitHub to your Wain account to run tasks on Cloud.");
+  const notInstalled = new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
+  const installation = (await installationFor(slug))?.id;
+  if (installation === undefined) throw notInstalled;
+  // Metadata alone: this token only reads the repo's id and who may push.
+  // Refused where the app is on the account but this repo isn't picked.
+  const look = await mintToken(installation, { name: slug.split("/")[1] }, { metadata: "read" }).catch((e) => {
+    throw e instanceof GitHubError && (e.status === 404 || e.status === 422) ? notInstalled : e;
+  });
+  try {
+    const repo = await repoInfo(look.token, slug);
+    const { login, push } = await canPush(look.token, repo.full_name, githubId);
+    if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
+    const nonce = randomBytes(12).toString("hex");
+    const grant: Grant = { v: 1, u: userId, g: githubId, i: installation, r: repo.id, s: repo.full_name, n: nonce };
+    return {
+      nonce,
+      grant: signGrant(grant, key),
+      // Commits on the machine are the user's; pushes and PRs are the app's.
+      author: { name: login, email: `${githubId}+${login}@users.noreply.github.com` },
+    };
+  } finally {
+    await revoke(look.token);
+  }
+}
+
+const lost = (reason: Refusal, repo: string, why: string) => new RepoRefused(reason, repo, `Lost access to ${repo}: ${why}`);
+
+/// An hour-long token for the grant's one repo. Checked afresh each time, so
+/// a deleted machine, an unlinked GitHub account, lost push access or an app
+/// taken off the repo all stop the next mint.
+export async function mint(grant: Grant, alive: (nonce: string) => Promise<boolean>) {
+  const owner = grant.s.split("/")[0];
+  if (!(await alive(grant.n))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
+  if (!(await linkedGitHub(grant.u)).includes(grant.g)) {
+    throw lost("unlinked", grant.s, "your GitHub account is no longer linked.");
+  }
+  let minted;
+  try {
+    minted = await mintToken(grant.i, { id: grant.r });
+  } catch (e) {
+    // 404: uninstalled. 403: suspended. 422: the repo left its list.
+    if (e instanceof GitHubError && [403, 404, 422].includes(e.status)) {
+      throw lost("app_removed", grant.s, `the Wain GitHub App was removed from ${owner}.`);
+    }
+    throw e;
+  }
+  try {
+    const repo = await repoInfo(minted.token, grant.r);
+    const { push } = await canPush(minted.token, repo.full_name, grant.g);
+    if (!push) throw lost("no_push", repo.full_name, "you can't push to it any more.");
+    return { token: minted.token, expiresAt: Math.floor(Date.parse(minted.expiresAt) / 1000), repo: repo.full_name };
+  } catch (e) {
+    await revoke(minted.token);
+    throw e;
+  }
+}
+
+/// A refusal as the machine and the app read it: 409 with the reason and the
+/// sentence to show, or 502 where GitHub itself failed. Null for anything else.
+export function refusalResponse(e: unknown): Response | null {
+  if (e instanceof RepoRefused) {
+    return Response.json({ error: "github", reason: e.reason, repo: e.repo, message: e.message }, { status: 409 });
+  }
+  if (e instanceof GitHubError) {
+    console.error(`github ${e.status}: ${e.message}`);
+    return Response.json({ error: "github_unavailable", message: e.message }, { status: 502 });
+  }
+  return null;
+}
+
+function bearer(req: Request) {
+  const auth = req.headers.get("authorization") ?? "";
+  return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+}
+
+/// `POST /api/cloud/github/token`: trades a machine's grant for a token on
+/// its one repo. `alive` answers whether the machine tagged with a nonce is
+/// starting or running; a stopped or deleted one's grant is dead.
+export async function githubToken(req: Request, { key, alive }: { key: string; alive: (nonce: string) => Promise<boolean> }) {
+  const grant = readGrant(bearer(req), key);
+  if (!grant) return Response.json({ error: "unauthorized" }, { status: 401 });
+  try {
+    return Response.json(await mint(grant, alive));
+  } catch (e) {
+    const res = refusalResponse(e);
+    if (res) return res;
+    throw e;
+  }
+}
