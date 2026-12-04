@@ -327,7 +327,9 @@ mod flush {
             None
         } else {
             let status = ask("work_status", json!({ "cwd": item.cwd })).await?;
-            status.get("branch").and_then(Value::as_str).map(str::to_string)
+            // A detached HEAD may hold work the merge did not land.
+            let Some(branch) = status.get("branch").and_then(Value::as_str) else { return Some(false) };
+            Some(branch.to_string())
         };
         Some(crate::store::session_branch(&item, observed.as_deref()).as_deref() == Some(head))
     }

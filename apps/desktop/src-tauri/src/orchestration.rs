@@ -2041,6 +2041,11 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         (Some(_), false) => None,
     };
+    // A tree whose HEAD could not be read (detached, or a machine that did not
+    // answer) may hold work the merge did not land: leave it be.
+    if !row.worktree_removed && observed.is_none() {
+        return Ok(());
+    }
     let branch = store::session_branch(&row, observed.as_deref());
     if row.archived || branch.as_deref() != Some(head) {
         return Ok(());
