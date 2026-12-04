@@ -89,20 +89,28 @@ async function locked<T>(orgId: string, work: (q: PoolClient) => Promise<T>): Pr
   }
 }
 
-export type RunStart = { machineId: string; userId: string | null; size: MachineId };
+/// `from` is the state a wake moves the row out of, back to awake.
+export type RunStart = { machineId: string; userId: string | null; size: MachineId; from?: "paused" | "saved" };
 
 /// Opens a run for a machine about to start or wake, once billing's standing
 /// allows it. Answers the run's id, and `opened` false where the machine
 /// already had one open: only the caller that opened a run may cancel it, or
 /// a failed wake would take back time another wake is billing. Every run is
 /// opened here, under the org's lock, which is what keeps one open run per
-/// machine. Refused with the line the reader sees: no plan or credit, a size
+/// machine. A wake's row goes back to awake in the same transaction, so a
+/// second wake at once finds the run open and leaves the machine to the
+/// first. Refused with the line the reader sees: no plan or credit, a size
 /// past the plan, nothing left, or the awake cap reached.
 export async function admit(billing: Billing, orgId: string, run: RunStart): Promise<{ id: string; opened: boolean }> {
   const standing = await billing.standing(orgId);
   return locked(orgId, async (q) => {
     const open = await q.query<{ id: string }>(`select id from machine_run where "machineId" = $1 and "endedAt" is null`, [run.machineId]);
     if (open.rows[0]) return { id: open.rows[0].id, opened: false };
+    if (run.from) {
+      // Saved or deleted by the sweep or the user since the row was read.
+      const claimed = await q.query(`update cloud_machine set state = 'awake', "updatedAt" = now() where id = $1 and state = $2`, [run.machineId, run.from]);
+      if (!claimed.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+    }
     if (!standing) throw new Refused(402, "no_plan", `${await orgName(q, orgId)} has no Cloud plan or credit.`);
     const plan = PLANS[standing.plan];
     const size = machineById(run.size)!;

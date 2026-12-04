@@ -473,17 +473,82 @@ describe("cloud plane", { skip }, () => {
     assert.equal(await count("machine_run"), 3);
   });
 
-  test("an org admin can delete a member's machine; a plain member can't wake it", async () => {
-    const { id } = await running();
-    await db.query(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'member', now())`, [`${ORG}-m2`, ORG, OTHER_USER]);
+  test("only its starter wakes a machine, never an admin; an admin can delete it", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    await db.query(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'admin', now())`, [`${ORG}-m2`, ORG, OTHER_USER]);
     try {
+      // Waking answers the serve token, which runs the repo under the starter's GitHub grant.
       await assert.rejects(plane.resumeMachine(cloud, OTHER_USER, id, SITE), { code: "not_found" });
-      await db.query(`update member set role = 'admin' where id = $1`, [`${ORG}-m2`]);
+      assert.deepEqual((await plane.listMachines(cloud, OTHER_USER)).machines, []);
       await plane.deleteMachine(cloud, OTHER_USER, id);
       assert.equal((await row(id)).state, "deleted");
     } finally {
       await db.query(`delete from member where id = $1`, [`${ORG}-m2`]);
     }
+  });
+
+  test("a starter who left the org can't list or wake its machines, nor the wake job for them", async () => {
+    const { id, p } = await running();
+    await beat(p, id, { busy: true });
+    standings.set(ORG, { plan: "plus", trial: false, leftCents: 0 });
+    await beat(p, id, { busy: true });
+    assert.deepEqual([(await row(id)).pausedFor, (await row(id)).resumeTurn], ["no_credit", true]);
+    fake.set(p, "stopped");
+    standings.set(ORG, { plan: "plus", trial: false, leftCents: 1000 });
+    await db.query(`delete from member where id = $1`, [`${ORG}-m`]);
+    try {
+      assert.deepEqual((await plane.listMachines(cloud, USER)).machines, []);
+      await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "not_found" });
+      await plane.wakeFunded(cloud, SITE);
+      assert.equal((await row(id)).state, "paused");
+      await plane.deleteMachine(cloud, USER, id);
+      assert.equal((await row(id)).state, "deleted", "their own machine they can still stop");
+    } finally {
+      await db.query(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'owner', now())`, [`${ORG}-m`, ORG, USER]);
+    }
+  });
+
+  test("two wakes at once wake a machine once, and make a saved task's machine once", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const woken = await Promise.all([1, 2].map(() => plane.resumeMachine(cloud, USER, id, SITE)));
+    assert.ok(woken.every((w) => w.machine.id === id && w.machine.token === hmac(`serve-token:${id}`)));
+    assert.equal(fake.calls.filter((c) => c.op === "resume").length, 1);
+    assert.equal((await runs(id)).filter((r) => !r.endedAt).length, 1);
+
+    fake.set(p, "running");
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours' where id = $1`, [id]);
+    await cloudMod.sweep(cloud);
+    await cloudMod.sweep(cloud);
+    assert.equal((await row(id)).state, "saved");
+    const creates = fake.calls.filter((c) => c.op === "create").length;
+    await Promise.all([1, 2].map(() => plane.resumeMachine(cloud, USER, id, SITE)));
+    assert.equal(fake.calls.filter((c) => c.op === "create").length, creates + 1, "one machine from the snapshot");
+    const r = await row(id);
+    assert.equal(r.state, "awake");
+    assert.ok(fake.held(r.providerId));
+    assert.equal((await runs(id)).filter((x) => !x.endedAt).length, 1);
+  });
+
+  test("a wake that fails puts the row back as it was and bills nothing", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    // Fails at the resume itself, after the wake was admitted.
+    const resume = fake.provider.resume;
+    fake.provider.resume = async () => {
+      fake.provider.resume = resume;
+      throw new ProviderError(502, "down", "down");
+    };
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "down" });
+    const r = await row(id);
+    assert.deepEqual([r.state, r.pausedFor], ["paused", "idle"]);
+    assert.equal((await runs(id)).length, 1, "the failed wake's run is taken back");
   });
 
   test("an org with machine history can't be deleted out from under it", async () => {

@@ -1,10 +1,10 @@
 import { pool } from "../db.ts";
 import { DEFAULT_MACHINE, machineById, type MachineId } from "../plans.ts";
-import { type Cloud, machineSecret, type PausedFor, ROW, ROW_C, type Row, serveToken, sweep } from "./cloud.ts";
+import { type Cloud, machineSecret, type PausedFor, ROW_C, type Row, serveToken, sweep } from "./cloud.ts";
 import { installationFor } from "./github-app.ts";
 import { bind, grantKey, isSlug } from "./github.ts";
 import { admit, cancelRun, closeRun, isSize, machineSpend, specOf, spentOut } from "./meter.ts";
-import { type File, ProviderError } from "./provider.ts";
+import { type File, type Machine, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
 /// Wain Cloud as a signed-in user drives it: their machines, a new one for a
@@ -35,12 +35,19 @@ export type MachineView = {
 const SWEEP_GAP = 60_000;
 const swept = new Map<string, number>();
 
+/// SQL: whether the user in `param` still belongs to the org row `c` bills.
+const memberOf = (param: string) => `exists (select 1 from member m where m."organizationId" = c."organizationId" and m."userId" = ${param})`;
+
+/// The user's machines in orgs they still belong to, each with its serve token.
 export async function listMachines(cloud: Cloud, userId: string): Promise<{ machines: MachineView[] }> {
   if (Date.now() - (swept.get(userId) ?? 0) > SWEEP_GAP) {
     swept.set(userId, Date.now());
     await sweep(cloud, userId).catch((e) => console.error(`cloud sweep for ${userId}:`, e));
   }
-  const { rows } = await pool.query<Row>(`select ${ROW} from cloud_machine where "userId" = $1 and state <> 'deleted' order by "createdAt"`, [userId]);
+  const { rows } = await pool.query<Row>(
+    `select ${ROW_C} from cloud_machine c where c."userId" = $1 and c.state <> 'deleted' and ${memberOf("$1")} order by c."createdAt"`,
+    [userId],
+  );
   const listed = rows.some((r) => r.providerId) ? new Map((await cloud.provider.list()).map((m) => [m.id, m])) : new Map();
   const spend = await machineSpend(rows.map((r) => r.id));
   return {
@@ -167,9 +174,20 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   }
 }
 
-/// A machine `userId` may act on: one they started, or any in an org they own
+/// A machine its starter may wake: theirs, in an org they still belong to.
+/// Its serve token runs the repo under their own GitHub grant, so nobody else
+/// gets it, and a member who left bills the org no more.
+async function starterRow(userId: string, id: string): Promise<Row | null> {
+  const { rows } = await pool.query<Row>(`select ${ROW_C} from cloud_machine c where c.id = $1 and c."userId" = $2 and ${memberOf("$2")}`, [
+    id,
+    userId,
+  ]);
+  return rows[0] ?? null;
+}
+
+/// A machine `userId` may delete: one they started, or any in an org they own
 /// or administer, so a removed member's machines can still be stopped.
-async function ownRow(userId: string, id: string): Promise<Row | null> {
+async function deletableRow(userId: string, id: string): Promise<Row | null> {
   const { rows } = await pool.query<Row>(
     `select ${ROW_C} from cloud_machine c
       where c.id = $1 and (c."userId" = $2 or exists (
@@ -184,25 +202,33 @@ async function ownRow(userId: string, id: string): Promise<Row | null> {
 /// the same checks a start does. A snapshot still saving when the machine
 /// wakes is dropped: the machine itself carries on.
 export async function resumeMachine(cloud: Cloud, userId: string, id: string, origin: string) {
-  const row = await ownRow(userId, id);
+  const row = await starterRow(userId, id);
   if (!row || row.state === "deleted") throw gone();
-  return resumeRow(cloud, row, userId, origin);
+  return resumeRow(cloud, row, origin);
 }
 
-/// [`resumeMachine`] for a row already read; `userId` is who woke it, billed
-/// where its starter has left.
-async function resumeRow(cloud: Cloud, row: Row, userId: string | null, origin: string) {
+/// [`resumeMachine`] for a row already read. Two wakes at once (the app and a
+/// phone, say) wake it once: `admit` moves the row to awake with its run, and
+/// the second finds the run open and answers the machine as starting.
+async function resumeRow(cloud: Cloud, row: Row, origin: string) {
   const id = row.id;
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   let m = row.providerId ? await cloud.provider.get(row.providerId) : null;
-  if (row.state === "awake" && m && (m.state === "running" || m.state === "starting")) return view(m);
+  if (row.state === "awake") {
+    // No provider machine yet: another wake is making it from the snapshot.
+    if (!row.providerId) return view({ state: "starting", url: null });
+    if (m && (m.state === "running" || m.state === "starting")) return view(m);
+  }
   if (!m && !row.saved?.ready) {
     await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, "updatedAt" = now() where id = $1`, [id]);
     await closeRun(id, true);
     throw gone();
   }
   const size = isSize(row.size) ? row.size : DEFAULT_MACHINE;
-  const run = await admit(cloud.billing, row.organizationId, { machineId: id, userId: row.userId ?? userId, size });
+  const from = row.state === "paused" || row.state === "saved" ? row.state : undefined;
+  const run = await admit(cloud.billing, row.organizationId, { machineId: id, userId: row.userId, size, from });
+  if (from && !run.opened) return view({ state: "starting", url: m?.url ?? null });
+  let made: Machine | null = null;
   try {
     let saved = row.saved;
     if (m) {
@@ -214,17 +240,26 @@ async function resumeRow(cloud: Cloud, row: Row, userId: string | null, origin: 
     } else {
       // From its snapshot the disk is the task's as it was, conversation and
       // all; the snapshot goes once the new machine beats.
-      const { files, tag } = await filesFor(cloud, row, row.userId ?? userId, origin);
-      m = await cloud.provider.create(files, tag, { image: row.saved!.snapshot, spec: specOf(size) }).catch(sizeRefused(size));
+      const { files, tag } = await filesFor(cloud, row, row.userId, origin);
+      m = made = await cloud.provider.create(files, tag, { image: row.saved!.snapshot, spec: specOf(size) }).catch(sizeRefused(size));
     }
-    await pool.query(
-      `update cloud_machine set state = 'awake', "providerId" = $2, saved = $3, "idleSince" = null, "pausedFor" = null,
-              "resumeTurn" = false, "updatedAt" = now() where id = $1`,
+    const { rowCount } = await pool.query(
+      `update cloud_machine set "providerId" = $2, saved = $3, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "updatedAt" = now()
+        where id = $1 and state = 'awake'`,
       [id, m.id, saved === null ? null : JSON.stringify(saved)],
     );
+    // Deleted while it woke.
+    if (!rowCount) throw gone();
     return view(m);
   } catch (e) {
-    if (run.opened) await cancelRun(run.id);
+    if (made) {
+      const left = made;
+      await cloud.provider.delete(left).catch((err) => console.error(`cloud ${id}: could not delete ${left.id} after a failed wake`, err));
+    }
+    if (run.opened) {
+      await cancelRun(run.id);
+      if (from) await pool.query(`update cloud_machine set state = $2, "updatedAt" = now() where id = $1 and state = 'awake'`, [id, from]);
+    }
     throw e;
   }
 }
@@ -232,15 +267,18 @@ async function resumeRow(cloud: Cloud, row: Row, userId: string | null, origin: 
 /// Wakes every machine paused mid-turn for no credit whose org can pay again,
 /// so its turn finishes with no message needed; run each minute by the wake
 /// job. An org still out is skipped until a later minute; a refusal for any
-/// other reason (the cap, say) is tried again next minute too.
+/// other reason (the cap, say) is tried again next minute too. A starter who
+/// left the org has nothing woken.
 export async function wakeFunded(cloud: Cloud, origin: string) {
-  const { rows } = await pool.query<Row>(`select ${ROW} from cloud_machine where state = 'paused' and "resumeTurn" order by "updatedAt"`);
+  const { rows } = await pool.query<Row>(
+    `select ${ROW_C} from cloud_machine c where c.state = 'paused' and c."resumeTurn" and ${memberOf(`c."userId"`)} order by c."updatedAt"`,
+  );
   const out = new Map<string, boolean>();
   for (const row of rows) {
     if (!out.has(row.organizationId)) out.set(row.organizationId, await spentOut(cloud.billing, row.organizationId));
     if (out.get(row.organizationId)) continue;
     try {
-      await resumeRow(cloud, row, row.userId, origin);
+      await resumeRow(cloud, row, origin);
     } catch (e) {
       console.error(`cloud ${row.id}: not woken to finish its turn:`, e);
     }
@@ -252,7 +290,7 @@ export async function wakeFunded(cloud: Cloud, origin: string) {
 /// when already done, so the app asks again after a failure and nothing of
 /// the task is left behind.
 export async function deleteMachine(cloud: Cloud, userId: string, id: string) {
-  const row = await ownRow(userId, id);
+  const row = await deletableRow(userId, id);
   if (!row || row.state === "deleted") return {};
   const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
   if (m) await cloud.provider.delete(m);
