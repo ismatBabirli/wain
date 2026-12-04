@@ -168,6 +168,31 @@ describe("cloud plane", { skip }, () => {
     assert.deepEqual((await plane.listMachines(cloud, OTHER_USER)).machines, []);
   });
 
+  test("a start says how its agent signs in: on the machine, or with the user's key, which the machine never gets on disk", async () => {
+    const { vaultFrom } = await import("../src/lib/cloud/vault.ts");
+    const accounts = await import("../src/lib/cloud/accounts.ts");
+    const vault = vaultFrom(randomBytes(32).toString("base64"));
+    try {
+      const first = await start({ agent: "claude_code" });
+      assert.deepEqual(first.signIn, {
+        agent: "claude_code",
+        provider: "anthropic",
+        way: "machine",
+        message: "You'll sign in to Claude on this machine.",
+      });
+      const key = `sk-ant-api03-${randomBytes(30).toString("base64url")}`;
+      await accounts.saveKey(vault, USER, "anthropic", { key });
+      const second = await start({ agent: "claude_code" });
+      assert.deepEqual(second.signIn, { agent: "claude_code", provider: "anthropic", way: "key" });
+      const files = fake.held((await row(second.machine.id)).providerId).files;
+      assert.ok(!JSON.stringify(files).includes(key), "the key rides no file the machine is made with");
+      assert.equal((await start({ agent: "pi" })).signIn, null);
+      assert.equal((await start()).signIn, null);
+    } finally {
+      await db.query(`delete from agent_key where "userId" = $1`, [USER]);
+    }
+  });
+
   test("the default size is 4 vCPU · 8 GB at 10 cents an hour", async () => {
     const { machine } = await start();
     assert.equal((await row(machine.id)).size, "4cpu-8gb");

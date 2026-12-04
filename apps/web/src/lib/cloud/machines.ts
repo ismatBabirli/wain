@@ -1,5 +1,6 @@
 import { pool } from "../db.ts";
 import { DEFAULT_MACHINE, machineById, type MachineId } from "../plans.ts";
+import { signInFor } from "./accounts.ts";
 import { type Cloud, machineSecret, type PausedFor, ROW_C, type Row, serveToken, sweep } from "./cloud.ts";
 import { installationFor } from "./github-app.ts";
 import { bind, grantKey, isSlug } from "./github.ts";
@@ -135,11 +136,13 @@ function sizeRefused(size: MachineId) {
   };
 }
 
-/// A new machine for one task: `{repo, org?, size?, task?}`, billed to the
-/// repo's org, `task` its title. Refused where the org can't pay, the size is
-/// past its plan, or its awake cap is reached, and before anything is written
-/// where the user can't push to the repo. The row comes before the provider
-/// machine and goes after it: it is the only record of one.
+/// A new machine for one task: `{repo, org?, size?, task?, agent?}`, billed to
+/// the repo's org, `task` its title, `agent` the harness it runs. Refused where
+/// the org can't pay, the size is past its plan, or its awake cap is reached,
+/// and before anything is written where the user can't push to the repo. The
+/// row comes before the provider machine and goes after it: it is the only
+/// record of one. The answer's `signIn` says whether `agent` signs in with the
+/// user's key or on the machine (#257), null for an agent no key serves.
 export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown) {
   const b = (body ?? {}) as Record<string, unknown>;
   if (!isSlug(b.repo)) throw new Refused(400, "invalid_repo", "That isn't a GitHub repo.");
@@ -149,6 +152,7 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   const slug = b.repo;
   const orgId = await orgFor(userId, slug, b.org);
   await checkOffered(cloud, size);
+  const signIn = await signInFor(userId, b.agent);
   const id = crypto.randomUUID();
   const { files, tag } = await filesFor(cloud, { id, slug }, userId, origin);
   await pool.query(
@@ -162,7 +166,7 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
     run = await admit(cloud.billing, orgId, { machineId: id, userId, size });
     made = await cloud.provider.create(files, tag, { spec: specOf(size) }).catch(sizeRefused(size));
     await pool.query(`update cloud_machine set "providerId" = $2, "updatedAt" = now() where id = $1`, [id, made.id]);
-    return { machine: { id, state: made.state, url: made.url, token: serveToken(cloud, id) } };
+    return { machine: { id, state: made.state, url: made.url, token: serveToken(cloud, id) }, signIn };
   } catch (e) {
     if (made) {
       const m = made;

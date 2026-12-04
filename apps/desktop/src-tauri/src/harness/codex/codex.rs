@@ -267,8 +267,9 @@ pub async fn init(
         command.env("WAIN_ENDPOINT", endpoint);
     }
 
+    command.arg("app-server");
+    let key = cloud_key(&mut command);
     let mut child = command
-        .arg("app-server")
         .current_dir(cwd)
         .env("WAIN_SESSION_ID", session_id)
         .env("PATH", crate::harness::agent_path(&bin))
@@ -324,6 +325,7 @@ pub async fn init(
 
     let (thread_id, opened) = match open_thread(
         &client,
+        key.as_deref(),
         session_id,
         &settings,
         session_cwd,
@@ -383,13 +385,14 @@ pub async fn init(
 /// spawn, so its caller has a child to kill on the way out.
 async fn open_thread(
     client: &RpcClient,
+    key: Option<&str>,
     session_id: &str,
     settings: &TurnSettings,
     session_cwd: &str,
     is_new_session: bool,
     fork_from: Option<&str>,
 ) -> Result<(String, Value)> {
-    handshake(client).await?;
+    handshake(client, key).await?;
 
     // A fork's first send: the index entry exists, so this is not a new
     // session, and the thread it holds is the parent's, recorded at the fork
@@ -425,7 +428,8 @@ async fn open_thread(
 
 /// `initialize`, then the `initialized` notification. Every other method on the
 /// connection is rejected with "Not initialized" until both have been sent.
-async fn handshake(client: &RpcClient) -> Result<()> {
+/// `key`, from [`cloud_key`], signs this app-server in with it.
+async fn handshake(client: &RpcClient, key: Option<&str>) -> Result<()> {
     let params = json!({
         "clientInfo": {
             "name": CLIENT_NAME,
@@ -436,7 +440,26 @@ async fn handshake(client: &RpcClient) -> Result<()> {
 
     client.request("initialize", params).await?;
 
-    client.notify("initialized", json!({}))
+    client.notify("initialized", json!({}))?;
+
+    if let Some(key) = key {
+        client
+            .request("account/login/start", json!({ "type": "apiKey", "apiKey": key }))
+            .await
+            .context("Codex refused your OpenAI API key")?;
+    }
+    Ok(())
+}
+
+/// The user's OpenAI key on a Wain Cloud machine (#257), where they sign Codex
+/// in with it. The app-server reads no key from its environment, and a key it
+/// is handed over the wire lands in `auth.json` unless its credential store is
+/// held in memory, so the spawn asks for that: the key must never reach the
+/// machine's disk. Measured on 0.173: `ephemeral` leaves no `auth.json`.
+fn cloud_key(command: &mut tokio::process::Command) -> Option<String> {
+    let key = crate::cloud_agents::codex_key()?;
+    command.args(["-c", r#"cli_auth_credentials_store="ephemeral""#]);
+    Some(key)
 }
 
 /// Opens a fresh thread.
@@ -1826,7 +1849,7 @@ mod tests {
             }
         });
 
-        handshake(&client).await.expect("handshake should succeed");
+        handshake(&client, None).await.expect("handshake should succeed");
 
         let default = crate::models::default_model_for(Codex).expect("Codex names a default model");
         let model =

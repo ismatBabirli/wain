@@ -1731,6 +1731,11 @@ impl SessionManager {
                     harness.install_advice(),
                 );
             }
+            // An agent a Wain Cloud machine can't sign in is predictable the
+            // same way (#257): no key in use and not signed in here.
+            if let Some(line) = crate::cloud_agents::refusal(harness).await {
+                bail!("{line}");
+            }
             require_dir(cwd, "The project folder").await?;
             // A bot whose chat opens on a welcome has it logged ahead of this
             // first prompt; marked here, where "first" is known for certain.

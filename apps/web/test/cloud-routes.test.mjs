@@ -27,6 +27,7 @@ const local = DB && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(DB).hos
 const skip = !DB ? "set WAIN_TEST_DATABASE_URL to a throwaway Postgres" : !local && "WAIN_TEST_DATABASE_URL is not local";
 
 const SECRET = "cloud-routes-secret";
+const VAULT_KEY = randomBytes(32).toString("base64");
 const CRON = "cron-secret";
 const DODO_KEY = "dodo_test_routes";
 const WEBHOOK_KEY = `whsec_${Buffer.from("cloud-routes-webhook-key").toString("base64")}`;
@@ -119,6 +120,7 @@ describe("cloud routes", { skip }, () => {
       INSTABOX_API_KEY: "ibk_test",
       INSTABOX_API_URL: h.box.url,
       WAIN_CLOUD_SECRET: SECRET,
+      WAIN_VAULT_KEY: VAULT_KEY,
       CRON_SECRET: CRON,
       WAIN_GITHUB_API_URL: gh.url,
       GITHUB_APP_ID: "4243",
@@ -138,6 +140,7 @@ describe("cloud routes", { skip }, () => {
     await app?.stop();
     const tables = ["cloud_notice", "cloud_billing_event", "cloud_checkout", "cloud_payment", "cloud_credit", "cloud_billing", "machine_run", "cloud_machine"];
     for (const t of tables) await db?.query(`delete from ${t} where "organizationId" = $1`, [ORG]);
+    await db?.query(`delete from agent_key where "userId" = $1`, [USER]);
     await db?.query(`delete from organization where id = $1`, [ORG]);
     await db?.query(`delete from "account" where "userId" = $1`, [USER]);
     await db?.query(`delete from "user" where id = $1`, [USER]);
@@ -178,6 +181,69 @@ describe("cloud routes", { skip }, () => {
 
     const woken = await call("POST", `/api/app/cloud/machines/${id}/resume`);
     assert.deepEqual([woken.status, (await woken.json()).error], [402, "no_plan"]);
+  });
+
+  test("your accounts want the app's sign-in, and a key goes in sealed and comes back as its last four", async () => {
+    const key = `sk-ant-api03-${randomBytes(30).toString("base64url")}`;
+    assert.equal((await call("GET", "/api/app/cloud/accounts", { token: null })).status, 401);
+    assert.equal((await call("PUT", "/api/app/cloud/accounts/anthropic", { token: "app_wrong", body: { key } })).status, 401);
+    const empty = await (await call("GET", "/api/app/cloud/accounts")).json();
+    assert.deepEqual(
+      empty.accounts.map((a) => [a.provider, a.key, a.way]),
+      [
+        ["anthropic", null, "machine"],
+        ["openai", null, "machine"],
+      ],
+    );
+    const bad = await call("PUT", "/api/app/cloud/accounts/anthropic", { body: { key: "sk-proj-not-anthropic-at-all-0000" } });
+    assert.deepEqual([bad.status, (await bad.json()).error], [400, "invalid_key"]);
+    const unknown = await call("PUT", "/api/app/cloud/accounts/google", { body: { key } });
+    assert.deepEqual([unknown.status, (await unknown.json()).error], [404, "unknown_provider"]);
+    const saved = await call("PUT", "/api/app/cloud/accounts/anthropic", { body: { key } });
+    const text = await saved.text();
+    assert.equal(saved.status, 200);
+    assert.ok(!text.includes(key.slice(0, -4)));
+    assert.equal(JSON.parse(text).account.key.last4, key.slice(-4));
+    const { rows } = await db.query(`select sealed from agent_key where "userId" = $1`, [USER]);
+    assert.ok(rows[0].sealed.startsWith("wv1.") && !rows[0].sealed.includes(key));
+    const off = await call("PATCH", "/api/app/cloud/accounts/anthropic", { body: { way: "machine" } });
+    assert.equal((await off.json()).account.way, "machine");
+    const noKey = await call("PATCH", "/api/app/cloud/accounts/openai", { body: { way: "key" } });
+    assert.deepEqual([noKey.status, (await noKey.json()).error], [409, "no_key"]);
+    await call("PATCH", "/api/app/cloud/accounts/anthropic", { body: { way: "key" } });
+
+    // The machine asks for its starter's keys with its own secret, and holds them in memory.
+    const { id, p } = await machine();
+    const keys = (secret, body = { sandbox: p }) =>
+      fetch(`${app.base}/api/cloud/agent-keys`, { method: "POST", headers: { Authorization: `Bearer ${secret}` }, body: JSON.stringify(body) });
+    assert.equal((await keys(hmac("machine:other"))).status, 401);
+    assert.equal((await keys(hmac(`machine:${id}`), {})).status, 400);
+    const handed = await keys(hmac(`machine:${id}`));
+    assert.equal(handed.status, 200);
+    assert.equal(handed.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await handed.json(), { env: { ANTHROPIC_API_KEY: key } });
+    await db.query(`update cloud_machine set state = 'paused' where id = $1`, [id]);
+    assert.deepEqual(await (await keys(hmac(`machine:${id}`))).json(), { env: {} }, "a paused machine is handed nothing");
+    await db.query(`update cloud_machine set state = 'awake' where id = $1`, [id]);
+
+    // How a sign-in on the machine ended, counted and nothing kept.
+    const report = (body) =>
+      fetch(`${app.base}/api/cloud/sign-in`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${hmac(`machine:${id}`)}` },
+        body: JSON.stringify({ sandbox: p, ...body }),
+      });
+    assert.equal((await report({ agent: "codex", outcome: "signed_in" })).status, 204);
+    assert.equal((await report({ agent: "codex", outcome: "declined" })).status, 204);
+    assert.equal((await report({ agent: "codex", outcome: "sk-proj-123" })).status, 400);
+
+    const removed = await call("DELETE", "/api/app/cloud/accounts/anthropic");
+    assert.equal((await removed.json()).account.key, null);
+    assert.deepEqual(await (await keys(hmac(`machine:${id}`))).json(), { env: {} });
+
+    // Gone, its run costing nothing, so the billing tests start from an untouched balance.
+    await db.query(`update machine_run set "endedAt" = "startedAt" where "machineId" = $1`, [id]);
+    await db.query(`update cloud_machine set state = 'deleted', "providerId" = null where id = $1`, [id]);
   });
 
   const webhook = (body, headers) =>

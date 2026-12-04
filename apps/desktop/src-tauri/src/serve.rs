@@ -197,10 +197,11 @@ pub async fn run(port: u16) -> Result<()> {
         }
     });
     // A login shell, which a heavy profile makes slow, so not before the bind.
-    // The heartbeat is the only reader.
+    // The heartbeat and the keys are the only readers.
     let beat_home = home.clone();
     tokio::spawn(async move {
-        if let Some(sandbox) = crate::cloud_machine::machine_id().await {
+        if let Some(sandbox) = crate::cloud_machine::sandbox().await {
+            tokio::spawn(crate::cloud_agents::keep_keys());
             crate::cloud_machine::heartbeat(beat_home, sandbox).await;
         }
     });
@@ -680,6 +681,10 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
         eprintln!("[worktree backfill err] {e}");
     }
     sweep_browser_profiles().await;
+    // A Wain Cloud machine's keys, before anything here spawns an agent.
+    if let Err(e) = tokio::time::timeout(std::time::Duration::from_secs(20), crate::cloud_agents::refresh()).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out"))) {
+        eprintln!("[cloud] agent keys: {e:#}");
+    }
     // Before the rearm, whose resumes take what it puts back.
     let mut held = crate::restart::restore_held(&sink).await;
     // Before the rearm, which arms what this schedules, and before the stall
@@ -2273,6 +2278,13 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Whether anything runs on this machine and since when, which Wain
         // Cloud pauses an idle one by (#256); clients say when their reader types.
         machine_idle() => ok(crate::idle::report().await);
+        // How Claude Code and Codex sign in on a Wain Cloud machine (#257), and
+        // their own sign-in, run here for the user: the link and code go out,
+        // Claude's code comes in, and the credential stays on this disk.
+        cloud_agent_sign_ins() => crate::cloud_agents::sign_ins().await;
+        cloud_agent_sign_in(harness: Harness) => crate::cloud_agents::sign_in(harness, sink).await;
+        cloud_agent_sign_in_code(harness: Harness, code: String) => crate::cloud_agents::sign_in_code(harness, code).await;
+        cloud_agent_sign_in_cancel(harness: Harness) => crate::cloud_agents::cancel_sign_in(harness).await;
         note_typing(session_id: String) => ok(crate::idle::note_typing(session_id));
         // Remote access on every server, so an app can pair a phone with a
         // `wain-serve` straight (#23). Only a client holding the token gets here.

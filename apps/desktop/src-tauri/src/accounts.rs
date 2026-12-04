@@ -1103,6 +1103,11 @@ pub async fn add_agent_account(
     if !option.needs_key {
         return Err("That one is run in a terminal.".to_string());
     }
+    // Every CLI's own store is a file, and a key must never reach a Cloud
+    // machine's disk (#257): there it comes from the Vault, in memory.
+    if crate::cloud_agents::on_cloud().await {
+        return Err("On Wain Cloud, add API keys in Settings → Cloud, which keeps them off this machine's disk.".to_string());
+    }
 
     // Refused before anything is spawned or written: an empty key handed to
     // `codex login --with-api-key` comes back as its usage text, which reads as
@@ -1550,6 +1555,19 @@ async fn grok() -> anyhow::Result<Vec<Account>> {
         can_change_method: auth_options(Harness::Grok, None).len() > 1,
         signs_in_elsewhere: false,
     }])
+}
+
+/// Whether `harness` holds a sign-in that will serve, by its own status:
+/// `None` where it could not be asked, which must never read as signed out.
+pub async fn signed_in(harness: Harness) -> Option<bool> {
+    let accounts = probe(harness, "").await.ok()?;
+    if accounts.iter().any(|a| a.state == AccountState::LoggedIn) {
+        Some(true)
+    } else if accounts.iter().all(|a| a.state == AccountState::LoggedOut) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Signs one credential out, where the CLI can do it without a terminal.

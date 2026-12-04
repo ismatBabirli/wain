@@ -110,7 +110,8 @@ async fn write_private(path: PathBuf, value: String) -> Result<()> {
     .await?
 }
 
-fn remember(value: &str) {
+/// Has [`mask`] blank `value` wherever it shows up, for the rest of this run.
+pub(crate) fn remember(value: &str) {
     if value.len() < MASK_MIN {
         return;
     }

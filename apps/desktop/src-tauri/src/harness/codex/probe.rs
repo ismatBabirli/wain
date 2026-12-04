@@ -35,6 +35,7 @@ pub async fn ask(cwd: Option<&str>, method: &str, params: Value) -> Result<Value
     let bin = crate::binpath::codex().await;
     let mut command = crate::binpath::command(&bin);
     command.arg("app-server");
+    let key = super::cloud_key(&mut command);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -55,7 +56,7 @@ pub async fn ask(cwd: Option<&str>, method: &str, params: Value) -> Result<Value
     let stdin = child.stdin.take().context("failed to take stdin")?;
     let stdout = child.stdout.take().context("failed to take stdout")?;
 
-    let answer = timeout(PROBE_TIMEOUT, one_request(stdin, stdout, method, params)).await;
+    let answer = timeout(PROBE_TIMEOUT, one_request(stdin, stdout, key.as_deref(), method, params)).await;
 
     // However the ask went. A probe that timed out is exactly the child least
     // likely to notice its stdin has gone, so it is the one that most needs it.
@@ -68,6 +69,7 @@ pub async fn ask(cwd: Option<&str>, method: &str, params: Value) -> Result<Value
 async fn one_request(
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
+    key: Option<&str>,
     method: &str,
     params: Value,
 ) -> Result<Value> {
@@ -83,7 +85,7 @@ async fn one_request(
         }
     });
 
-    super::handshake(&client).await?;
+    super::handshake(&client, key).await?;
 
     client.request(method, params).await
 }

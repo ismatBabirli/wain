@@ -101,6 +101,7 @@ Today: `dictation` — which carry the **model id** beside it, since nothing els
 - **`app_store_click` counts the iPhone buttons**, in the hero, the closing band and `/download` (`from`: `hero`, `cta`, `downloads`).
 - **`support_click` count the asks on `/thank-you` and `/support`**, keyed `to`: `dodo` for a checkout (with `plan` — `once`, `coffee`, `supporter`, `angel` — `amount` for a one-time gift, and `from` naming the page), `github`, or `dmg` for the download-again link.
 - **`faq_more_click` count the homepage FAQ's "Got more questions?" row**, the way out to `/faq`. Sent by `sendBeacon` for the download click's reason: the link navigate away.
+- **Wain Cloud's agent sign-ins are counted by the site's server** (#257, [accounts.ts](../../web/src/lib/cloud/accounts.ts)), through the same `capture` as the install script: `cloud_api_key` with `provider` (`anthropic`, `openai`) and `action` (`added`, `replaced`, `removed`), `cloud_sign_in` with `provider` and `way` (`key` when a task starts on the user's key, `machine` when the machine reports its agent's own sign-in done), and `cloud_sign_in_declined` with `provider`, from the card's × through the machine. Closed values alone, each anonymous: no key, code, token, user or org ever rides one. The public Privacy page lists them once Cloud launches, with the rest of Cloud's data.
 
 ## The phones
 

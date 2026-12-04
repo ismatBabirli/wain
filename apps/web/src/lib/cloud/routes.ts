@@ -2,6 +2,7 @@ import { after } from "next/server";
 import { pool } from "@/lib/db";
 import { userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
+import { countKeySignIn, listAccounts, machineKeys, removeKey, saveKey, setWay, signInReport } from "./accounts.ts";
 import { resyncEnded } from "./checkout.ts";
 import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, same, sweep } from "./cloud.ts";
 import { dodoFromEnv } from "./dodo.ts";
@@ -12,18 +13,21 @@ import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
 import { deleteMachine, listMachines, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
 import { spendNotices } from "./spend.ts";
+import { vaultFrom } from "./vault.ts";
 import { refundCardChecks } from "./webhook.ts";
 
 /// Wain Cloud as this deployment has it, or null without `INSTABOX_API_KEY`,
-/// `WAIN_CLOUD_SECRET` and the Wain GitHub App, which is how a repo's org is
-/// found and its machine reaches it: every route then answers 404. Env is
-/// read per request, so nothing is kept from build time.
+/// `WAIN_CLOUD_SECRET`, `WAIN_VAULT_KEY` (which seals users' API keys) and the
+/// Wain GitHub App, which is how a repo's org is found and its machine
+/// reaches it: every route then answers 404. Env is read per request, so
+/// nothing is kept from build time.
 export function cloudFromEnv(): Cloud | null {
   const apiKey = process.env.INSTABOX_API_KEY;
   const secret = process.env.WAIN_CLOUD_SECRET;
-  if (!apiKey || !secret || !appConfigured()) return null;
+  const vault = vaultFrom(process.env.WAIN_VAULT_KEY, process.env.WAIN_VAULT_OLD_KEYS);
+  if (!apiKey || !secret || !vault || !appConfigured()) return null;
   const provider = instaboxProvider({ apiKey, apiUrl: process.env.INSTABOX_API_URL, plan: PLAN, background: after });
-  return { provider, secret, billing: ledgerBilling };
+  return { provider, secret, billing: ledgerBilling, vault };
 }
 
 /// Wraps a route the signed-in app calls with its own `app_session`
@@ -44,16 +48,46 @@ function userRoute<P>(handler: (req: Request, cloud: Cloud, userId: string, para
 /// The signed-in user's Cloud machines, each with its own serve token.
 export const listRoute = userRoute((_req, cloud, userId) => listMachines(cloud, userId));
 
-/// A new machine for one task: `{repo, org?, size?, task?}`.
-export const startRoute = userRoute(async (req, cloud, userId) =>
-  startMachine(cloud, userId, requestOrigin(req), await req.json().catch(() => null)),
-);
+/// A new machine for one task: `{repo, org?, size?, task?, agent?}`. Its
+/// answer's `signIn` says how `agent` signs in there.
+export const startRoute = userRoute(async (req, cloud, userId) => {
+  const started = await startMachine(cloud, userId, requestOrigin(req), await req.json().catch(() => null));
+  countKeySignIn(started.signIn, req.headers);
+  return started;
+});
 
 export const resumeRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) => resumeMachine(cloud, userId, id, requestOrigin(req)));
 
 export const deleteRoute = userRoute<{ id: string }>((_req, cloud, userId, { id }) => deleteMachine(cloud, userId, id));
 
 export const heartbeatRoute = machineRoute(cloudFromEnv, heartbeat);
+
+/// The user's own accounts for Cloud's agents (#257): each provider's key by
+/// its last four, and which way their Cloud tasks sign in.
+export const accountsRoute = userRoute((_req, _cloud, userId) => listAccounts(userId));
+
+/// `{key}`: adds or replaces the user's key for one provider, sealed.
+export const saveKeyRoute = userRoute<{ provider: string }>(async (req, cloud, userId, { provider }) =>
+  saveKey(cloud.vault, userId, provider, await req.json().catch(() => null), req.headers),
+);
+
+/// `{way}`: `key` or `machine`, for one provider's agent.
+export const setWayRoute = userRoute<{ provider: string }>(async (req, _cloud, userId, { provider }) =>
+  setWay(userId, provider, await req.json().catch(() => null)),
+);
+
+export const removeKeyRoute = userRoute<{ provider: string }>((req, _cloud, userId, { provider }) => removeKey(userId, provider, req.headers));
+
+/// A machine asks for its starter's keys, which it holds in memory alone.
+export const agentKeysRoute = machineRoute(cloudFromEnv, async (cloud, row) =>
+  Response.json(await machineKeys(cloud.vault, row), { headers: { "cache-control": "no-store" } }),
+);
+
+/// A machine says how an agent's own sign-in there ended, for the counts.
+export const signInReportRoute = machineRoute(cloudFromEnv, async (_cloud, _row, body) => {
+  signInReport(body);
+  return new Response(null, { status: 204 });
+});
 
 /// A machine trades its GitHub grant for an hour's token on its one repo
 /// (#254), only while the machine made with the grant's nonce as its tag is
