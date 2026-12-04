@@ -29,6 +29,14 @@ class NotifyTest {
         assertEquals(Toggles(), Toggles.newest(emptyList()))
     }
 
+    @Test fun carriedSwitchesLoseToAnyChoiceMade() {
+        val carried = Toggles(ready = false, at = Toggles.CARRIED_AT)
+        val chosen = Toggles(asks = false, at = "2026-12-04T10:00:00.000Z")
+        assertEquals(chosen, Toggles.newest(listOf(carried, chosen)))
+        // Still newer than a server that never had any, so it reaches that one.
+        assertEquals(carried, Toggles.newest(listOf(Toggles(), carried)))
+    }
+
     @Test fun stampIsTheServersFormat() {
         assertEquals("2026-12-05T09:04:05.120Z", Toggles.stamp(Instant.parse("2026-12-05T09:04:05.12Z")))
     }

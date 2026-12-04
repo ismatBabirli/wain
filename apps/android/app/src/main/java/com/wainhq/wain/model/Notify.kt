@@ -39,6 +39,12 @@ data class Toggles(
         fun carried(on: (String) -> Boolean) =
             Toggles(asks = on("permission") || on("question"), messages = on("done"), ready = on("ready"), failures = on("done"))
 
+        /**
+         * The carried switches' stamp: older than any a device makes, so a choice made anywhere wins
+         * over them wherever the two meet, however late a server holding it answers.
+         */
+        const val CARRIED_AT = "1970-01-01T00:00:00.000Z"
+
         /** The server's own clock format (millis, `Z`), so stamps from every device compare as strings. */
         fun stamp(now: Instant = Instant.now()): String = STAMP.format(now)
 

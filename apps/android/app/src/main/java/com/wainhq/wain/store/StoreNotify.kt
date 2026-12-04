@@ -38,8 +38,8 @@ private fun Store.sendToggles(server: String, toggles: Toggles) {
 }
 
 /** Moves the switches on every server, stamped now so they win everywhere. */
-fun Store.setToggles(next: Toggles) {
-    val stamped = next.copy(at = Toggles.stamp())
+fun Store.setToggles(next: Toggles, at: String = Toggles.stamp()) {
+    val stamped = next.copy(at = at)
     for (server in notify.keys.toList()) {
         notify[server] = notify.getValue(server).copy(toggles = stamped)
         sendToggles(server, stamped)
@@ -55,7 +55,7 @@ private fun Store.carryOver() {
     pushPrefs.edit().putBoolean(CARRIED, true).apply()
     if (toggles.at != null) return
     val carried = Toggles.carried { pushPrefs.getBoolean("notify.$it", true) }
-    if (carried != Toggles()) setToggles(carried)
+    if (carried != Toggles()) setToggles(carried, Toggles.CARRIED_AT)
 }
 
 private const val CARRIED = "notify.carried"

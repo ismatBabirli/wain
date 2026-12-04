@@ -33,6 +33,14 @@ final class NotifyTests: XCTestCase {
         XCTAssertFalse(off(["ready"]).ready)
     }
 
+    func testCarriedSwitchesLoseToAnyChoiceMade() {
+        let carried = Toggles(ready: false, at: Store.carriedAt)
+        let chosen = Toggles(asks: false, at: "2026-12-04T10:00:00.000Z")
+        XCTAssertEqual(Store.newest([carried, chosen]), chosen)
+        // Still newer than a server that never had any, so it reaches that one.
+        XCTAssertEqual(Store.newest([Toggles(), carried]), carried)
+    }
+
     func testStateDecodesLeniently() throws {
         let state = try JSONDecoder().decode(NotifyState.self, from: Data(#"""
         {"toggles":{"asks":false,"at":"2026-12-05T10:00:00.000Z"},

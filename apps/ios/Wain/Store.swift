@@ -910,9 +910,9 @@ final class Store {
     }
 
     /// Moves the switches on every server, stamped now so they win everywhere.
-    func setToggles(_ next: Toggles) {
+    func setToggles(_ next: Toggles, at: String = Store.stamp()) {
         var stamped = next
-        stamped.at = Self.stamp()
+        stamped.at = at
         for server in notify.keys {
             notify[server]?.toggles = stamped
             sendToggles(stamped, to: server)
@@ -934,8 +934,12 @@ final class Store {
         UserDefaults.standard.set(true, forKey: key)
         guard toggles.at == nil else { return }
         let carried = Self.carried { UserDefaults.standard.object(forKey: "notify.\($0)") as? Bool ?? true }
-        if carried != Toggles() { setToggles(carried) }
+        if carried != Toggles() { setToggles(carried, at: Self.carriedAt) }
     }
+
+    /// The carried switches' stamp: older than any a device makes, so a choice made anywhere wins
+    /// over them wherever the two meet, however late a server holding it answers.
+    nonisolated static let carriedAt = "1970-01-01T00:00:00.000Z"
 
     /// The old kinds each switch replaces: `done` was every finished turn, failed ones included.
     nonisolated static func carried(_ on: (String) -> Bool) -> Toggles {
