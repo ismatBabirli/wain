@@ -132,6 +132,43 @@ describe("chosen mode", () => {
     }
   });
 
+  // Dev and release alike: a dev build used to fall back to Catppuccin.
+  it("opens a fresh install on Default dark and keeps a stored pick", () => {
+    const stored: Record<string, string> = {};
+    vi.stubGlobal("localStorage", { getItem: (k: string) => stored[k] ?? null });
+    try {
+      expect(readStoredTheme()).toEqual({ name: DEFAULT_THEME, mode: "dark" });
+      stored["ade.mode"] = "system";
+      expect(readStoredTheme()).toEqual({ name: DEFAULT_THEME, mode: "system" });
+      stored["ade.theme"] = "gruvbox";
+      stored["ade.mode"] = "light";
+      expect(readStoredTheme()).toEqual({ name: "gruvbox", mode: "light" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("opens on Default dark when storage is off", () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => {
+        throw new Error("storage disabled");
+      },
+    });
+    try {
+      expect(readStoredTheme()).toEqual({ name: DEFAULT_THEME, mode: "dark" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // index.html paints before this module loads, so its fallbacks must match.
+  it("pre-paint script falls back to Default dark", () => {
+    const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8");
+    expect(html).toContain(`localStorage.getItem("ade.theme") || "${DEFAULT_THEME}"`);
+    expect(html).toContain(`localStorage.getItem("ade.mode") || "dark"`);
+    expect(html).toMatch(/<html[^>]*data-theme="default"[^>]*data-mode="dark"[^>]*class="dark"/);
+  });
+
   it("draws a dark-only theme dark whatever the reader chose", () => {
     expect(resolvedModeFor("cobalt2", "light")).toBe("dark");
     expect(resolvedModeFor(DEFAULT_THEME, "light")).toBe("light");
