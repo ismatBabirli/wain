@@ -99,6 +99,7 @@ class ChangesTest {
         assertEquals("fix", sessionBranch("main", "a", false, "fix"))
         assertEquals("worktree-a", sessionBranch(null, "a", false, null))
         assertEquals("fix/pr", sessionBranch("fix/pr", "a", false, null))
+        assertEquals("my-fix", sessionBranch("my-fix", "a", false, "worktree-a"))
         assertEquals("main", sessionBranch("main", null, false, null))
         // A relocated session's shared checkout never answers.
         assertEquals("worktree-a", sessionBranch("worktree-a", null, true, "main"))
