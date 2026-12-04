@@ -701,6 +701,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
+    tokio::spawn(crate::notify::run(sink.clone()));
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
     crate::org_link::keep_alive(sink.clone());
@@ -1844,6 +1845,12 @@ async fn connection(
         "botGroups": 1,
         // A bot can be made from a template (`create_template_bot`, #192).
         "botTemplates": 1,
+        // Alerts are decided here (#224): turns that only carried messages
+        // between sessions and bots end `idle`, an `alert` event says what to
+        // raise, and the reader's switches and chats' own settings are read
+        // and set through `notify_state`, `set_notify_toggles` and
+        // `set_chat_notify`, followed live on `notify_changed`.
+        "alerts": 1,
         // `get_integrations` names the Linear workspace and its team keys, and a
         // phone may route an issue link to its own issue screen through
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
@@ -2460,6 +2467,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
             ok(crate::track_issue_link(kind, bare, destination));
         track_side_panel(event: crate::SidePanelEvent) => ok(crate::track_side_panel(event));
+        track_alert(kind: String, surface: String) => ok(crate::track_alert(kind, surface));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
         privacy_settings() => ok(crate::analytics::privacy_settings().await);
@@ -2503,6 +2511,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             saved
         };
         delete_draft(id: String) => crate::drafts::delete_draft(id).await;
+        notify_state() => crate::notify::notify_state().await;
+        set_notify_toggles(toggles: crate::notify::Toggles) => crate::notify::set_notify_toggles(toggles, sink).await;
+        set_chat_notify(chat: String, mode: Option<crate::notify::ChatMode>, until: Option<String>) =>
+            crate::notify::set_chat_notify(chat, mode, until, None, sink).await;
         list_bots() => crate::bots::list_bots().await;
         create_bot(name: String, avatar: Option<crate::bots::BotAvatar>, group: Option<String>) => crate::bots::create_bot(name, avatar, group).await;
         create_template_bot(template: String, device: Option<crate::session::Device>) => crate::bots::create_template_bot(template, device).await;
@@ -3166,6 +3178,7 @@ mod tests {
         let Some(Ok(Message::Text(welcome))) = ws.next().await else { panic!("no welcome") };
         let welcome: Value = serde_json::from_str(&welcome).unwrap();
         assert_eq!(welcome["issueLinks"], 1);
+        assert_eq!(welcome["alerts"], 1);
         // And that it makes bots from templates, which an older one refuses (#192).
         assert_eq!(welcome["botTemplates"], 1);
     }

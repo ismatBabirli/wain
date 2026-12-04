@@ -76,7 +76,8 @@ export function useServers(): ServerInfo[] {
   return useSyncExternalStore(subscribeServers, remoteServers, remoteServers);
 }
 
-const localServer = (): ServerInfo | null => local;
+/// This Mac's server as last said, outside React.
+export const localServer = (): ServerInfo | null => local;
 
 export function useLocalServer(): ServerInfo | null {
   return useSyncExternalStore(subscribeServers, localServer, localServer);

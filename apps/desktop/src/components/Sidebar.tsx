@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import Orb from "@/components/Orb";
 import BotAvatar from "@/components/BotAvatar";
+import ChatNotifyMark from "@/components/ChatNotifyMark";
 import { BotGroupHeader, BotGroupTile, MoveToGroup, type RollUp } from "@/components/BotGroups";
 import { trackFeature } from "@/lib/analytics";
 import { TypingDots } from "@/components/chat/BotTranscript";
@@ -83,7 +84,7 @@ import { groupName, members, type SplitGroup } from "@/lib/groups";
 import { sessionBranch } from "@/lib/pr";
 import { checkoutsOf, groupProjects, keyOfPath, leadPath, soleServer } from "@/lib/projectGroups";
 import { offlineLine, projectLabel, serverName, shownOffline, useServers } from "@/lib/servers";
-import { LOCAL, serverOfPath } from "@/lib/transport";
+import { LOCAL, serverOfPath, serverOfSession } from "@/lib/transport";
 import { useResizable } from "@/components/ResizeHandle";
 import { useJumpDigit } from "@/lib/digitChords";
 import type { ShortcutId } from "@/lib/shortcuts";
@@ -2537,13 +2538,16 @@ function BotRow({
           </span>
           {!iconOnly && <span data-rail-hide className="flex min-w-0 flex-1 flex-col">
             <span className="relative flex items-baseline gap-2">
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-ui text-sidebar-foreground",
-                  unread && "font-medium",
-                )}
-              >
-                {label}
+              <span className="flex min-w-0 flex-1 items-center gap-1">
+                <span
+                  className={cn(
+                    "min-w-0 truncate text-ui text-sidebar-foreground",
+                    unread && "font-medium",
+                  )}
+                >
+                  {label}
+                </span>
+                <ChatNotifyMark server={serverOfPath(bot.path)} sessionId={sessionId} botId={bot.id} />
               </span>
               {/* A bot whose server is offline shows the offline mark in the time's place. */}
               {offline ? (
@@ -3918,13 +3922,14 @@ function SessionRow({
             buttons sit left of the orb and cover more. */}
         <span
           className={cn(
-            "min-w-0 flex-1 truncate text-ui",
+            "flex min-w-0 flex-1 items-center gap-1 text-ui",
             live
               ? "row-reached:[mask-image:linear-gradient(to_left,transparent_48px,black_64px)]"
               : "row-reached:[mask-image:linear-gradient(to_left,transparent_24px,black_40px)]",
           )}
         >
-          {item.title}
+          <span className="min-w-0 truncate">{item.title}</span>
+          <ChatNotifyMark server={serverOfSession(item.sessionId)} sessionId={item.sessionId} />
         </span>
 
         {/* The slot is the timestamp's alone; the hover buttons float over it

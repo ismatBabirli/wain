@@ -149,7 +149,7 @@ const serverInfo = (over: Partial<ServerInfo> & Pick<ServerInfo, "id" | "name">)
   release: null,
   beta: false,
   latest: null,
-  app: false, transcription: false, restarting: false, boat: null, cloud: false, via: null, liveBrowser: false, botGroups: false, botTemplates: false,
+  app: false, transcription: false, restarting: false, boat: null, cloud: false, via: null, liveBrowser: false, botGroups: false, botTemplates: false, alerts: false,
   ...over,
 });
 
@@ -943,6 +943,7 @@ function Demo() {
             onClose={() => {}}
             initialTab={picked.scenario.tab}
             projects={[]}
+            sessionItems={[]}
             spaces={[]}
             onSetProjectSpace={() => {}}
             onRemoveProject={() => {}}

@@ -69,7 +69,10 @@
     },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA0QUFFNzgzMUVGMEFEODcKUldTSHJmQWVnK2VxQkJzVXlhTG44NEZ3T3EwM3VZQ3lKV2VwUmZFQnNwQ3ZQTS9xNVdIdW5XOFYK",
-      "endpoints": ["https://ismatbabirli.github.io/wain/stable.json"]
+      "endpoints": [
+        "https://downloads.wainhq.com/updates/stable.json",
+        "https://ismatbabirli.github.io/wain/stable.json"
+      ]
     }
   }
 }

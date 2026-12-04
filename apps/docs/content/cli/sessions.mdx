@@ -260,6 +260,16 @@ Run by a bot when your message needs no words back. It puts one emoji on your ne
 
 The word works in place of the emoji. A new reaction on the same message replaces the old one. It works only in a bot's chat. Claude Code bots use a built-in tool for the same thing. See [Reactions](/using-wain/bots#reactions).
 
+A reaction that changes to ✅, 🎉 or 😢 notifies you, since it says how the work ended. The first reaction, and any other change, stays quiet.
+
+## For the user
+
+```bash
+wain session for-user
+```
+
+Run by an agent whose turn another session or a bot started, when the reply is something you should hear about: a finished job, a result, a problem it can't fix. Without it, a turn you didn't start ends quietly: no notification, no unread mark. A bot's replies in its own chat always notify you, so bots rarely need it. See [Notifications](/settings/notifications).
+
 ## On another machine
 
 ```bash

@@ -109,12 +109,13 @@ jobs:
       # Its gate reads this run's jobs.
       actions: read
 
-  # install.sh and the app read the newest 100 releases for the CLI's, and two
-  # betas a merge would push every stable one out of that window. So only the
-  # newest three of each kind stay, release and tag; their files on R2 stay
-  # too, since a manifest may still name them. Only after a beta shipped
-  # whole, whose tags are then the newest: a run of failed betas, tagged but
-  # never released, would otherwise prune away every beta that did ship.
+  # install.sh and the app fall back to the newest 100 releases for the CLI's
+  # where R2 cannot answer (#268), and two betas a merge would push every
+  # stable one out of that window. So only the newest three of each kind
+  # stay, release and tag; their files on R2 stay too, since a manifest may
+  # still name them. Only after a beta shipped whole, whose tags are then
+  # the newest: a run of failed betas, tagged but never released, would
+  # otherwise prune away every beta that did ship.
   prune:
     needs: cli
     if: ${{ !cancelled() && needs.cli.result == 'success' }}

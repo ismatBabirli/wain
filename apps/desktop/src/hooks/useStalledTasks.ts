@@ -6,6 +6,7 @@ import type { CrewRow } from "@/lib/crew";
 import { isWindowFocused } from "@/lib/focus";
 import { islandOn } from "@/lib/island";
 import { notifyOS } from "@/lib/notify";
+import { allows, chatSetting } from "@/lib/notifySettings";
 import { viewedElsewhere } from "@/lib/presence";
 import {
   botCrews,
@@ -193,6 +194,11 @@ export function useStalledTasks({
       seeded.current.add(bot.id);
       if (first || fresh.length === 0 || isWindowFocused()) continue;
       const { chatId } = entry;
+      // A task waiting on the reader is a question (a); only ready rows
+      // joining is Ready to merge (c). Either answers to the switches and
+      // the bot's own setting (#224).
+      const kind = fresh.some((s) => s.kind !== "ready") ? "asks" : "ready";
+      if (!allows(kind, chatSetting(serverOfPath(bot.path), chatId, bot.id)?.mode)) continue;
       const body = `${shown.length} ${shown.length === 1 ? "task" : "tasks"} waiting on you`;
       const banner = () => notifyOS(chatId, "asking", bot.name, body);
       // The card's rows, which the island's pill grows into under the pointer
@@ -212,8 +218,13 @@ export function useStalledTasks({
       void viewedElsewhere(chatId).then(async (held) => {
         if (held) return;
         const on = await islandOn("done", chatId);
-        if (on) void invoke("island_done", { sessionId: chatId, note: body, rows }).catch(banner);
-        else banner();
+        const count = (surface: string) => void invoke("track_alert", { kind, surface }).catch(() => {});
+        const away = () => {
+          banner();
+          count("banner");
+        };
+        if (on) void invoke("island_done", { sessionId: chatId, note: body, rows }).then(() => count("island"), away);
+        else away();
       });
     }
   }, [bots, byBot]);

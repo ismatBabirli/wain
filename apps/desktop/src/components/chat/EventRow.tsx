@@ -8,6 +8,7 @@ import UserMessage from "@/components/chat/UserMessage";
 import FileEdits from "@/components/chat/FileEdits";
 import IssueCard from "@/components/chat/IssueCard";
 import MergeCard from "@/components/chat/MergeCard";
+import NotifySetLine from "@/components/chat/NotifySetLine";
 import { PartyChip, type Party } from "@/components/chat/PartyChip";
 import { useSecretParties } from "@/hooks/useSecretParties";
 import { compactTokens, resetTime } from "@/lib/format";
@@ -306,6 +307,18 @@ export default function EventRow({
 
     case "notice":
       return <Notice wrap>{payload.text}</Notice>;
+
+    case "notify_set":
+      return (
+        <NotifySetLine
+          sessionId={event.sessionId}
+          chat={payload.chat}
+          name={payload.name}
+          mode={payload.mode}
+          until={payload.until}
+          previous={payload.previous}
+        />
+      );
 
     // Muted, never yellow or red: a resume asks nothing of the reader, and a
     // restart is no failure of the turn (#165). Only a remote session names its
