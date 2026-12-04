@@ -1,0 +1,127 @@
+import { pool } from "../db.ts";
+import { billingPath } from "./checkout.ts";
+import { type Cloud, ROW_C, type Row } from "./cloud.ts";
+import { balance, type Db, ensureAccount, withBilling } from "./ledger.ts";
+import { dropRow } from "./machines.ts";
+import { claim, MANAGES, mailEach, orgRow, siteUrl } from "./spend.ts";
+
+/// The 30 days an org may hold Cloud tasks with no paid plan and no credit
+/// (#255). The clock starts when it runs out holding something on Cloud,
+/// warns 7 days and 1 day before the end, and at the end deletes what it
+/// holds. A plan or credit before then stops it (`ledger.ts` clears
+/// `outSince` on any purchase), and running out again starts a new one.
+/// Only tasks exist yet; bots on Cloud and project bases join when they do.
+
+export const LAPSE_DAYS = 30;
+const DAY = 86_400_000;
+
+/// "31 Jan".
+const day = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+
+type Held = Row & { title: string | null };
+
+/// What the org still has on Cloud.
+async function held(db: Db, orgId: string): Promise<Held[]> {
+  const { rows } = await db.query<Held>(`select ${ROW_C}, c.title from cloud_machine c where c."organizationId" = $1 and c.state <> 'deleted'`, [orgId]);
+  return rows;
+}
+
+/// Whether the org is on the clock: holding something on Cloud with no paid
+/// plan and nothing left to spend.
+async function outOf(db: Db, orgId: string, now: Date) {
+  const [b, h] = await Promise.all([balance(db, orgId, now), held(db, orgId)]);
+  return { out: h.length > 0 && (!b || (!b.paid && b.leftCents <= 0)), since: b?.account.outSince ?? null, held: h };
+}
+
+/// Moves every org's clock on: the sweep's, every ten minutes.
+export async function lapse(cloud: Cloud, now = new Date()) {
+  const { rows } = await pool.query<{ organizationId: string }>(
+    `select "organizationId" from cloud_machine where state <> 'deleted' union select "organizationId" from cloud_billing where "outSince" is not null`,
+  );
+  for (const { organizationId } of rows) {
+    await lapseOrg(cloud, organizationId, now).catch((e) => console.error(`cloud billing ${organizationId}: clock not moved:`, e));
+  }
+}
+
+async function lapseOrg(cloud: Cloud, orgId: string, now: Date) {
+  // Read and written under the billing lock, so a purchase landing meanwhile
+  // either stops the clock first or finds it already moved.
+  const state = await withBilling(orgId, async (db) => {
+    const o = await outOf(db, orgId, now);
+    if (!o.out) {
+      if (o.since) await db.query(`update cloud_billing set "outSince" = null where "organizationId" = $1`, [orgId]);
+      return null;
+    }
+    if (o.since) return o;
+    await ensureAccount(db, orgId, now);
+    await db.query(`update cloud_billing set "outSince" = $2 where "organizationId" = $1`, [orgId, now]);
+    return { ...o, since: now };
+  });
+  if (!state?.since) return;
+  const since = state.since;
+  const deletesAt = new Date(since.getTime() + LAPSE_DAYS * DAY);
+  if (now >= deletesAt) return deleteHeld(cloud, orgId, since, now);
+  const key = since.toISOString();
+  if (now.getTime() >= deletesAt.getTime() - DAY) {
+    if (await claim(pool, orgId, "lapse1", key)) {
+      await claim(pool, orgId, "lapse7", key);
+      await warn(orgId, state.held, since, deletesAt, true);
+    }
+  } else if (now.getTime() >= deletesAt.getTime() - 7 * DAY && (await claim(pool, orgId, "lapse7", key))) {
+    await warn(orgId, state.held, since, deletesAt, false);
+  }
+}
+
+/// Day 30: deletes what the org holds, as a settle would, each row marked
+/// `lapsed`. Checked again under the lock first, so a purchase a moment ago
+/// deletes nothing. A machine the provider fails to delete is left for the
+/// next sweep, and the clock with it.
+async function deleteHeld(cloud: Cloud, orgId: string, since: Date, now: Date) {
+  await withBilling(orgId, async (db) => {
+    const o = await outOf(db, orgId, now);
+    if (!o.out || o.since?.getTime() !== since.getTime()) return;
+    let left = 0;
+    for (const row of o.held) {
+      await dropRow(cloud, row, "lapsed").catch((e) => {
+        left++;
+        console.error(`cloud ${row.id}: not deleted after 30 days without a plan or credit:`, e);
+      });
+    }
+    if (!left) await db.query(`update cloud_billing set "outSince" = null, "lapsedAt" = $2 where "organizationId" = $1`, [orgId, now]);
+  });
+}
+
+const tasks = (n: number) => `${n} saved Cloud ${n === 1 ? "task" : "tasks"}`;
+
+/// The 7-day or 1-day warning: to everyone who manages the org, listing all
+/// it holds, and to each other member holding a task there, listing theirs
+/// and telling them to ask an admin.
+async function warn(orgId: string, all: Held[], since: Date, deletesAt: Date, tomorrow: boolean) {
+  const org = await orgRow(orgId);
+  if (!org) return;
+  const on = day(deletesAt);
+  const subject = tomorrow ? `Tomorrow: ${org.name}'s Cloud tasks and bots will be deleted` : `${org.name}'s Cloud tasks and bots will be deleted on ${on}`;
+  const body = (rows: Held[], close: string) =>
+    [
+      ...(tomorrow
+        ? [`Tomorrow, ${on}, we'll delete what ${org.name} still has on Wain Cloud:`]
+        : [`${org.name} has had no Cloud plan or credit since ${day(since)}, so its Cloud machines are paused.`, `On ${on}, we'll delete what ${org.name} still has on Wain Cloud:`]),
+      `- ${tasks(rows.length)}`,
+      "Anything not pushed to GitHub will be lost, so push what you want to keep.",
+      `To keep everything, add credit or pick a plan before ${on}. It all comes back as it was.`,
+      close,
+    ].join("\n\n") + "\n";
+  const { rows: members } = await pool.query<{ userId: string; email: string; manages: boolean }>(
+    `select m."userId", u.email, (${MANAGES}) as manages from member m join "user" u on u.id = m."userId" where m."organizationId" = $1`,
+    [orgId],
+  );
+  await mailEach(
+    members.filter((m) => m.manages).map((m) => m.email),
+    subject,
+    body(all, `Open Billing: ${siteUrl(billingPath(org.slug))}`),
+  );
+  for (const m of members.filter((m) => !m.manages)) {
+    const theirs = all.filter((r) => r.userId === m.userId);
+    if (theirs.length) await mailEach([m.email], subject, body(theirs, `Ask an admin of ${org.name} to add credit or pick a plan.`));
+  }
+}
