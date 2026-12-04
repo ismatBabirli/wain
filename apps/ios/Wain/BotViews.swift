@@ -189,14 +189,31 @@ struct BotStartView: View {
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
+            let canSend = task.ready && task.bot?.bot.id == bot.id
+            let send = { Task { if let key = await task.start() { started(key) } } }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if let failure = task.failure {
-                    Text(sentence(failure)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
-                        .padding(.leading, Theme.Space.xs)
+                    // The first send is what starts the agent; the bot is already made, so Retry sends again.
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        Text("Couldn't start the agent").font(TypeStyle(15, 20, .semibold, .subheadline)).foregroundStyle(Theme.text)
+                        Text("\(sentence(failure)) \(bot.name) is saved on \(store.name(of: server)).")
+                            .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                        Button("Retry") { _ = send() }
+                            .font(TypeStyle(14, 20, .semibold, .subheadline))
+                            .foregroundStyle(canSend ? Theme.text : Theme.tertiary)
+                            .padding(.horizontal, Theme.Space.m)
+                            .frame(minHeight: 40)
+                            .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.md, style: .continuous))
+                            .buttonStyle(.plain)
+                            .disabled(!canSend)
+                            .padding(.top, Theme.Space.xs)
+                    }
+                    .padding(Theme.Space.m)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
                 }
                 Composer(draft: .newSession, placeholder: "Message \(bot.name)", sending: task.sending,
-                         canSend: task.ready && task.bot?.bot.id == bot.id,
-                         send: { Task { if let key = await task.start() { started(key) } } })
+                         canSend: canSend, send: { _ = send() })
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.vertical, Theme.Space.s)
