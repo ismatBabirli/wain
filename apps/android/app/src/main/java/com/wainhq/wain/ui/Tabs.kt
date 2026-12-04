@@ -252,12 +252,13 @@ private fun Rail(tab: Tab, pick: (Tab) -> Unit, waiting: Int, unread: Int, sheet
 
 /** New task, the screen's one main action: extended at the top of the list, a square once it scrolls. */
 @Composable
-private fun NewTaskFab(expanded: Boolean, modifier: Modifier, onClick: () -> Unit) {
+internal fun NewTaskFab(expanded: Boolean, modifier: Modifier, onClick: () -> Unit) {
     ExtendedFloatingActionButton(
         text = { Text("New task", style = Wain.Font.body.copy(lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = Wain.onPrimary)) },
         icon = { Glyph24 { pencilGlyph(Wain.onPrimary) } },
         onClick = onClick,
-        modifier = modifier,
+        // Material clears its text's semantics, so without this TalkBack reads a bare "button" (#247).
+        modifier = modifier.semantics { contentDescription = "New task" },
         expanded = expanded,
         shape = RoundedCornerShape(16.dp),
         containerColor = Wain.primary,
