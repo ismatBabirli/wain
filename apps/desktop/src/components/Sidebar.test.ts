@@ -14,6 +14,8 @@ describe.skipIf(!browser)("the sidebar's accessible names", () => {
 
   // The demo mounts the whole app with shortcut hints on, the case whose caps joined the name.
   it("names New Task \"New task\" for screen readers (#247)", async () => {
+    // Names Sidebar.tsx by path so scripts/test-affected.mjs runs this test when it changes.
+    expect(existsSync(new URL("../components/Sidebar.tsx", import.meta.url))).toBe(true);
     const root = fileURLToPath(new URL("../..", import.meta.url));
     const vite = await createServer({ root, logLevel: "silent", server: { port: 0, strictPort: false, hmr: false } });
     try {
