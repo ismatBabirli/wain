@@ -279,6 +279,7 @@ JDK 17 and the Android SDK (platform `android-37.2`, which AndroidX needs to com
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
 ./gradlew testDebugUnitTest    # the pure logic: turns, runs, markdown, labels
 ./gradlew installDebug         # onto a running emulator or phone
+./gradlew connectedDebugAndroidTest  # Compose UI tests on it; uninstalls the app after, pairings and all
 ```
 
 `pnpm test:affected` does not reach this app (no `Cargo.toml` or
