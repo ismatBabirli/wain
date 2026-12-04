@@ -4776,11 +4776,13 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
     let mut bot_turn = None;
     let mut ask_name: Option<String> = None;
     if agent_event.subagent.is_none() {
+        crate::task_pr::note_tool(ctx.session_id, &agent_event.payload);
         match &agent_event.payload {
             AgentEventPayload::AssistantText { text, .. } if crate::events::has_text(text) => {
                 LAST_REPLY.lock().unwrap().insert(ctx.session_id.to_string(), text.clone());
             }
             AgentEventPayload::TurnCompleted { status, stop_reason, final_text, .. } => {
+                crate::task_pr::learn(ctx.session_id, app);
                 let last = LAST_REPLY.lock().unwrap().remove(ctx.session_id);
                 let said = final_text.as_deref().filter(|t| crate::events::has_text(t)).or(last.as_deref());
                 // A bot answering a report that needs nothing from the reader

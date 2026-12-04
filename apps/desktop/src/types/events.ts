@@ -3025,7 +3025,9 @@ images: Array<ImageRef>, };
 
 /**
  * A rendering hint — which icon and component to use. Nothing depends on this
- * for correctness, and [`ToolType::Other`] must always render acceptably.
+ * for correctness bar [`crate::task_pr`], which reads only `Shell` calls and so
+ * learns nothing from a mislabelled one, and [`ToolType::Other`] must always
+ * render acceptably.
  */
 export type ToolType = "shell" | "file_read" | "file_edit" | "search" | "web" | "mcp" | "subagent_spawn" | "other";
 
