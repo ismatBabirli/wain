@@ -250,6 +250,7 @@ export default function RightPanel({
       ? undefined
       : (width, reset) => trackSidePanel(reset ? { action: "reset" } : { action: "resized", width }),
     edge: side === "left" ? "right" : "left",
+    inside: true,
     label: "Resize the panel",
     // Dropped while closed, for the sidebar's reason: this pane hides rather
     // than unmounting, so it would go on holding width the sidebar could not

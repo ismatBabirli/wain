@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { paneBounds, snapWidth } from "@/lib/resize";
 import {
   CHAT_MIN,
+  chatFrame,
   legacyWidth,
   openByDefault,
   openFor,
@@ -22,11 +23,16 @@ const after = "2026-12-03T10:00:00.000Z";
 
 describe("the side panel's width", () => {
   /// What `useResizable` draws a stored width at, for the panel on a window
-  /// `viewport` wide with the sidebar at `sidebar` and one conversation beside.
+  /// `viewport` wide with the sidebar at `sidebar` (0 is shut) and one
+  /// conversation beside.
+  const floor = (sidebar: number) => CHAT_MIN + chatFrame(sidebar === 0, true);
   const drawn = (stored: number, viewport: number, sidebar = 240) => {
-    const { min, max } = paneBounds(PANEL_MIN, viewport, sidebar, CHAT_MIN);
+    const { min, max } = paneBounds(PANEL_MIN, viewport, sidebar, floor(sidebar));
     return snapWidth(stored, min, max, PANEL_WIDTH);
   };
+  /// The chat's card: the window less the panes and the frame round the card.
+  const card = (panel: number, viewport: number, sidebar = 240) =>
+    viewport - sidebar - panel - chatFrame(sidebar === 0, true);
 
   it("opens at 320 where nothing was dragged", () => {
     expect(drawn(PANEL_WIDTH, 1440)).toBe(320);
@@ -38,26 +44,33 @@ describe("the side panel's width", () => {
     expect(drawn(259, 1440)).toBe(260);
   });
 
-  it("never leaves the chat under 480", () => {
+  it("never leaves the chat's card under 480", () => {
     for (const viewport of [1000, 1280, 1440, 1920]) {
       for (const sidebar of [0, 56, 240, 400]) {
-        if (!panelFits(viewport, sidebar, CHAT_MIN)) continue;
-        expect(viewport - sidebar - drawn(5000, viewport, sidebar)).toBe(CHAT_MIN);
+        if (!panelFits(viewport, sidebar, floor(sidebar))) continue;
+        expect(card(drawn(5000, viewport, sidebar), viewport, sidebar)).toBe(CHAT_MIN);
       }
     }
-    expect(drawn(5000, 1280)).toBe(560);
+    // Paper's "Panel at widest · chat at 480", on its 1470 window.
+    expect(drawn(5000, 1470)).toBe(736);
+  });
+
+  it("counts the frame round the chat's card", () => {
+    expect(chatFrame(false, false)).toBe(8);
+    expect(chatFrame(false, true)).toBe(14);
+    expect(chatFrame(true, true)).toBe(22);
   });
 
   it("narrows before the chat as the window shrinks", () => {
     expect(drawn(400, 1440)).toBe(400);
-    expect(drawn(400, 1100)).toBe(380);
-    expect(drawn(400, 980)).toBe(260);
+    expect(drawn(400, 1114)).toBe(380);
+    expect(drawn(400, 994)).toBe(260);
   });
 
   it("steps aside where both floors no longer fit, and comes back after", () => {
-    expect(panelFits(980, 240, CHAT_MIN)).toBe(true);
-    expect(panelFits(979, 240, CHAT_MIN)).toBe(false);
-    expect(panelFits(979, 0, CHAT_MIN)).toBe(true);
+    expect(panelFits(994, 240, floor(240))).toBe(true);
+    expect(panelFits(993, 240, floor(240))).toBe(false);
+    expect(panelFits(993, 0, floor(0))).toBe(true);
     // A split keeps no chat floor.
     expect(panelFits(700, 240, 0)).toBe(true);
   });
