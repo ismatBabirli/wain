@@ -1,10 +1,27 @@
 #!/bin/sh
-# Pulls the channel resolver out of install.sh and runs it against fixed tag
-# lists. Run by installer.rs, so
+# Pulls the channel resolver out of install.sh and runs it against fixed R2
+# channel files and GitHub tag lists. Run by installer.rs, so
 # release-cli's test job runs it under Ubuntu's dash as well as macOS's sh.
 set -eu
 src="$1"
-eval "$(sed -n '/^newer() {/,/^}/p;/^newest_of() {/,/^}/p;/^resolve_version() {/,/^}/p' "$src")"
+eval "$(sed -n '/^newer() {/,/^}/p;/^newest_of() {/,/^}/p;/^channel_tag() {/,/^}/p;/^resolve_version() {/,/^}/p' "$src")"
+
+# R2's channel file is the answer where it has one, and GitHub is not asked.
+BASE=https://r2.test
+fetch_stdout() { [ "$1" = "$BASE/cli/$CHANNEL.json" ] && printf '%s\n' "$R2"; }
+r2() { # channel file expected
+  CHANNEL=$1; R2=$2
+  cli_tags() { echo "GitHub asked" >&2; return 1; }
+  got=$(resolve_version) || got="failed"
+  [ "$got" = "$3" ] && echo "ok   r2 $1: $got" || { echo "FAIL r2 $1: got '$got' want '$3' from: $2"; exit 1; }
+}
+r2 stable '{"version":"0.21.0"}' cli-v0.21.0
+r2 beta   '{"version":"0.21.1-beta.4"}' cli-v0.21.1-beta.4
+# beta.json holds a stable release once one passes the beta
+r2 beta   '{ "version": "0.22.0" }' cli-v0.22.0
+
+# No channel file, or one naming nothing: GitHub's tags, compared here.
+R2='<Error><Code>NoSuchKey</Code></Error>'
 check() { # channel tags expected
   CHANNEL=$1; TAGS=$2
   cli_tags() { printf '%s\n' $TAGS; }

@@ -11,8 +11,8 @@
 #   WAIN_CHANNEL          stable (default) or beta, which also takes stable releases
 #   WAIN_CURRENT_VERSION  the tag already installed; stop unless the newest is newer
 #   WAIN_UPDATING         set by `wain update`: no setup questions afterwards
-#   WAIN_DOWNLOAD_BASE    where `<tag>/<archive>` is fetched from (default the
-#                         GitHub releases), for a mirror or a test
+#   WAIN_DOWNLOAD_BASE    where the channel files and `<tag>/<archive>` are
+#                         fetched from (default R2), for a mirror or a test
 #
 # Everything sits in one function and errors are thrown, never `exit`: under
 # `irm | iex` an `exit` closes the reader's own PowerShell window.
@@ -27,7 +27,10 @@ function Install-Wain {
   $repo = "ismatbabirli/wain"
   $installDir = if ($env:WAIN_INSTALL_DIR) { $env:WAIN_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
   $channel = if ($env:WAIN_CHANNEL) { $env:WAIN_CHANNEL } else { "stable" }
-  $base = if ($env:WAIN_DOWNLOAD_BASE) { $env:WAIN_DOWNLOAD_BASE.TrimEnd("/") } else { "https://github.com/$repo/releases/download" }
+  # R2, as install.sh reads it; GitHub's releases are the fallback until the
+  # repo goes private (#268).
+  $base = if ($env:WAIN_DOWNLOAD_BASE) { $env:WAIN_DOWNLOAD_BASE.TrimEnd("/") } else { "https://downloads.wainhq.com" }
+  $github = "https://github.com/$repo/releases/download"
   if ($channel -notin "stable", "beta") { throw "WAIN_CHANNEL must be stable or beta, not '$channel'." }
 
   # x64 alone. Windows on Arm runs it under emulation, which serves until an
@@ -62,11 +65,17 @@ function Install-Wain {
     return $false
   }
 
-  # Every `cli-v*` tag from the releases API, never `/releases/latest/`: the
-  # app and the CLI publish into one repo, so that URL belongs to whichever
-  # went out last. Compared rather than taken in API order, which is not
-  # version order. A beta tag carries a `-` after the version.
+  # R2's channel file, which on beta already holds the newer of the two
+  # channels. Failing that, every `cli-v*` tag from GitHub's releases API,
+  # never `/releases/latest/`: the app and the CLI publish into one repo, so
+  # that URL belongs to whichever went out last. Compared rather than taken in
+  # API order, which is not version order. A beta tag carries a `-` after the
+  # version.
   function Resolve-Version {
+    try {
+      $v = (Invoke-RestMethod -UseBasicParsing "$base/cli/$channel.json").version
+      if ($v) { return "cli-v$v" }
+    } catch {}
     $releases = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$repo/releases?per_page=100"
     $tags = $releases | ForEach-Object { $_.tag_name } | Where-Object { $_ -like "cli-v*" }
     if ($channel -ne "beta") { $tags = $tags | Where-Object { $_ -notmatch '^cli-v[^-]*-' } }
@@ -105,7 +114,7 @@ function Install-Wain {
     # No falling back to an older pin: an unreachable API quietly installing
     # something ancient is the failure this refuses.
     if (-not $version) {
-      throw "could not find a wain release. Set WAIN_VERSION to a tag from https://github.com/$repo/releases and re-run."
+      throw "could not find a wain release at $base. Set WAIN_VERSION to a release tag, like cli-v0.21.0, and re-run."
     }
     Write-Host "Latest is $version."
 
@@ -122,15 +131,22 @@ function Install-Wain {
   }
 
   $archive = "wain-$target.zip"
-  $url = "$base/$version/$archive"
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ("wain-install-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force $tmp | Out-Null
   try {
     Write-Host "Downloading wain ($target)..."
-    try { Invoke-WebRequest -UseBasicParsing $url -OutFile (Join-Path $tmp $archive) }
-    catch { throw "could not download $url. Releases before Windows builds shipped have none; set WAIN_VERSION to a newer tag." }
-    try { Invoke-WebRequest -UseBasicParsing "$url.sha256" -OutFile (Join-Path $tmp "$archive.sha256") }
-    catch { throw "could not download the checksum for $url" }
+    # The archive and its checksum from one host: R2, then GitHub.
+    $got = $false
+    foreach ($from in $base, $github) {
+      $url = "$from/$version/$archive"
+      try {
+        Invoke-WebRequest -UseBasicParsing $url -OutFile (Join-Path $tmp $archive)
+        Invoke-WebRequest -UseBasicParsing "$url.sha256" -OutFile (Join-Path $tmp "$archive.sha256")
+        $got = $true
+        break
+      } catch {}
+    }
+    if (-not $got) { throw "could not download $version/$archive from $base. Releases before Windows builds shipped have none; set WAIN_VERSION to a newer tag." }
 
     # Before unpacking: everything after treats the archive as trusted, and the
     # last step runs a binary out of it. A checksum published beside the
