@@ -426,7 +426,11 @@ export const wainTables = {
         lastSeenAt: { type: "date", required: false },
         perHourCents: { type: "number", required: true },
       },
-      indexes: [{ fields: ["organizationId", "startedAt"] }],
+      // Billing reads an org's runs still open or ended since its last settle
+      // on every heartbeat, and the wake job every org's of the last quarter
+      // hour. Listed here rather than as `index: true`, which `auth migrate`
+      // adds only with a new column.
+      indexes: [{ fields: ["organizationId", "startedAt"] }, { fields: ["organizationId", "endedAt"] }, { fields: ["endedAt"] }],
     },
   },
 } satisfies BetterAuthPlugin;

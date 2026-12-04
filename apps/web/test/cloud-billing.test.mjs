@@ -340,7 +340,7 @@ describe("cloud billing", { skip }, () => {
     assert.equal(summary.renewsAt.getTime(), new Date(sub.next_billing_date).getTime());
   });
 
-  test("upgrading is at once with the new plan's time; downgrading and cancelling wait for the month's end", async () => {
+  test("upgrading is at once with the new plan's whole time, its month restarted; downgrading and cancelling wait for the month's end", async () => {
     const org = await newOrg();
     const { sub } = await subscribed(org);
     await paid(org, { credit: 1000 });
@@ -357,8 +357,15 @@ describe("cloud billing", { skip }, () => {
       effective_at: "immediately",
       on_payment_failure: "prevent_change",
     });
+    // Dodo restarts the month at the change and bills Pro's month less Plus's unused part.
     let b = await balance(org);
-    assert.deepEqual([b.account.plan, b.account.includedCents, b.includedLeftCents, b.creditLeftCents], ["pro", 12000, 9700, 1000], "credit spent this month goes back onto Pro's time");
+    assert.equal(b.account.periodStart.toISOString(), fake.subscriptions.get(sub.subscription_id).previous_billing_date);
+    assert.deepEqual([b.account.plan, b.account.includedCents, b.includedLeftCents, b.creditLeftCents], ["pro", 12000, 12000, 700]);
+    const charge = [...fake.payments.values()].at(-1);
+    assert.ok(charge.total_amount >= 8000 && charge.total_amount < 10000, `charged ${charge.total_amount}`);
+    assert.equal(await deliver("payment.succeeded", charge), "applied");
+    const bought = (await db.query(`select "boughtCents" from cloud_payment where id = $1`, [charge.payment_id])).rows[0].boughtCents;
+    assert.equal(bought, Math.round((12000 * charge.total_amount) / 10000), "it bought Pro's time in proportion to what it paid");
 
     await buy(org, { plan: "plus" });
     assert.deepEqual(
@@ -372,7 +379,7 @@ describe("cloud billing", { skip }, () => {
 
     await buy(org, { plan: "free" });
     assert.equal((await account(org)).cancelAtPeriodEnd, true);
-    assert.equal((await spend.planSummary(OWNER, org)).endsAt.getTime(), new Date(sub.next_billing_date).getTime());
+    assert.equal((await spend.planSummary(OWNER, org)).endsAt.getTime(), new Date(fake.subscriptions.get(sub.subscription_id).next_billing_date).getTime());
     await buy(org, { plan: "pro" });
     assert.equal((await account(org)).cancelAtPeriodEnd, false);
 
@@ -380,7 +387,33 @@ describe("cloud billing", { skip }, () => {
     fake.subscriptions.get(sub.subscription_id).status = "cancelled";
     await deliver("subscription.cancelled", { subscription_id: sub.subscription_id });
     b = await balance(org);
-    assert.deepEqual([b.account.plan, b.account.dodoSubscriptionId, b.includedLeftCents, b.creditLeftCents], ["free", null, 0, 1000]);
+    assert.deepEqual([b.account.plan, b.account.dodoSubscriptionId, b.includedLeftCents, b.creditLeftCents], ["free", null, 0, 700]);
+  });
+
+  test("a change inside a month Dodo keeps, as the portal may make, moves included time by the part of the month left", async () => {
+    const org = await newOrg();
+    // Bought as the org's Free month began, so part of the month is gone.
+    const start = ledger.month(new Date()).from;
+    const { sub } = await subscribed(org, "plus", start);
+    await paid(org, { credit: 1000 });
+    await spent(org, 2300);
+    const end = new Date(fake.subscriptions.get(sub.subscription_id).next_billing_date);
+    await dodo.changePlan(sub.subscription_id, {
+      product_id: PRODUCTS.pro,
+      quantity: 1,
+      proration_billing_mode: "prorated_immediately_keep_cycle",
+      effective_at: "immediately",
+    });
+    const left = (end - Date.now()) / (end - start);
+    assert.equal(await deliver("subscription.plan_changed", { subscription_id: sub.subscription_id }), "applied");
+    const b = await balance(org);
+    assert.equal(b.account.periodStart.getTime(), start.getTime(), "the same month");
+    assert.ok(Math.abs(b.account.includedCents - (2000 + 10000 * left)) < 5, `${b.account.includedCents} for ${left} of a month`);
+    assert.equal(Math.round(b.creditLeftCents), 1000, "credit spent this month goes back onto the time added");
+    const charge = [...fake.payments.values()].at(-1);
+    await deliver("payment.succeeded", charge);
+    const bought = (await db.query(`select "boughtCents" from cloud_payment where id = $1`, [charge.payment_id])).rows[0].boughtCents;
+    assert.ok(bought < 10000 * left, "a part month's charge never counts as Pro's whole month");
   });
 
   test("a renewal brings a fresh month of included time, and nothing rolls over", async () => {

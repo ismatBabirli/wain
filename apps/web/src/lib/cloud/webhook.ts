@@ -1,5 +1,5 @@
 import { pool } from "../db.ts";
-import { PLANS, TRIAL_CENTS } from "../plans.ts";
+import { type PlanId, PLANS, TRIAL_CENTS } from "../plans.ts";
 import type { Dodo, DodoPayment } from "./dodo.ts";
 import { addCredit, type Db, grantTrial, recordPayment, syncPlan, takeBack, withBilling } from "./ledger.ts";
 
@@ -63,6 +63,16 @@ function packCents(p: DodoPayment, checkout: Checkout | null): number {
   return Number.isInteger(priced) && priced > 0 ? Math.min(priced, paid) : paid;
 }
 
+/// The included time a plan payment bought: the plan's month in proportion
+/// to what was paid before tax, so a charge for part of a month, or one net
+/// of the old plan's unused time, never counts as a whole month when it is
+/// refunded.
+function planCents(p: DodoPayment, plan: PlanId): number {
+  const { priceCents, includedCents } = PLANS[plan];
+  if (p.currency !== "USD" || priceCents <= 0) return includedCents;
+  return Math.min(includedCents, Math.round((includedCents * Math.max(0, p.total_amount - (p.tax ?? 0))) / priceCents));
+}
+
 /// Applies one payment that succeeded, inside the event's transaction. A
 /// plan's is read through its subscription; a pack's and the trial's are
 /// credited. Answers the subscription a second one replaced, if any.
@@ -73,7 +83,7 @@ async function applyPayment(dodo: Dodo, db: Db, orgId: string, p: DodoPayment, c
   if (p.subscription_id) {
     const sub = dodo.read(await dodo.subscription(p.subscription_id));
     const { replaced } = await syncPlan(db, orgId, sub, now);
-    if (sub.plan) await record("plan", PLANS[sub.plan].includedCents);
+    if (sub.plan) await record("plan", planCents(p, sub.plan));
     return replaced;
   }
   const kind = kindOf(dodo, p, checkout);

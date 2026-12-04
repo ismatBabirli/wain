@@ -74,8 +74,11 @@ export async function fakeDodo({ key }) {
       if (req.method === "POST" && m[2] && !m[3]) {
         for (const k of ["product_id", "quantity", "proration_billing_mode"]) if (body[k] === undefined) return send(422, { code: "INVALID", message: k });
         if (sub.scheduled_change && !body.cancel_scheduled_change_plan) return send(409, { code: "PENDING_PLAN_CHANGE_EXISTS", message: "scheduled" });
-        if (body.effective_at === "next_billing_date") sub.scheduled_change = { product_id: body.product_id, effective_at: sub.next_billing_date };
-        else Object.assign(sub, { product_id: body.product_id, scheduled_change: null });
+        if (body.effective_at === "next_billing_date") {
+          sub.scheduled_change = { product_id: body.product_id, effective_at: sub.next_billing_date };
+          return send(200, { payment_id: null });
+        }
+        changeNow(sub, body.product_id, body.proration_billing_mode);
         return send(200, { payment_id: null });
       }
     }
@@ -99,6 +102,44 @@ export async function fakeDodo({ key }) {
     send(404, { code: "NOT_FOUND", message: `${req.method} ${p}` });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+
+  /// A plan change that applies at once, billed as Dodo's docs say each mode
+  /// is: `prorated_immediately_keep_cycle` charges the price difference for
+  /// the part of the month left and keeps the month; the others restart the
+  /// month today, `prorated_immediately` charging the new plan's month less
+  /// the old one's unused part. The charge is a payment of its own, as Dodo
+  /// makes one off-session after the call.
+  function changeNow(sub, productId, mode) {
+    const now = new Date();
+    const [start, end] = [new Date(sub.previous_billing_date), new Date(sub.next_billing_date)];
+    const left = Math.max(0, Math.min(1, (end - now) / (end - start)));
+    const [old, price] = [PRICES[sub.product_id], PRICES[productId]];
+    let amount;
+    if (mode === "prorated_immediately_keep_cycle") amount = Math.round((price - old) * left);
+    else {
+      amount = mode === "prorated_immediately" ? price - Math.round(old * left) : mode === "difference_immediately" ? price - old : price;
+      const next = new Date(now);
+      next.setUTCMonth(next.getUTCMonth() + 1);
+      Object.assign(sub, { previous_billing_date: now.toISOString(), next_billing_date: next.toISOString() });
+    }
+    Object.assign(sub, { product_id: productId, scheduled_change: null });
+    if (amount <= 0) return;
+    const payment = {
+      payment_id: next("pay"),
+      status: "succeeded",
+      total_amount: amount,
+      tax: 0,
+      currency: "USD",
+      created_at: now.toISOString(),
+      customer: sub.customer,
+      subscription_id: sub.subscription_id,
+      checkout_session_id: null,
+      metadata: {},
+      product_cart: null,
+      refunds: [],
+    };
+    payments.set(payment.payment_id, payment);
+  }
 
   /// The payment Dodo makes when a checkout is paid: its amount (or the
   /// product's price), its customer, the session's id and metadata.

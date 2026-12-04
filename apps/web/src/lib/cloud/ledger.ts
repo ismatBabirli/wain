@@ -376,7 +376,16 @@ export async function syncPlan(db: Db, orgId: string, sub: Subscription, now = n
   const thisMonth = sub.start.getTime() === a.periodStart.getTime();
   let back = 0;
   if (status === "active" && thisMonth && a.includedPlan !== sub.plan) {
-    a.includedCents = PLANS[sub.plan].includedCents;
+    // A month's first plan brings its whole included time. A change inside a
+    // month Dodo keeps (the portal's) is billed for the part of the month
+    // left, so it moves included time by that part alone. The Billing page's
+    // upgrade restarts Dodo's month instead, and lands in the branch above.
+    const full = PLANS[sub.plan].includedCents;
+    const span = a.periodEnd.getTime() - a.periodStart.getTime();
+    const left = span > 0 ? Math.min(1, Math.max(0, (a.periodEnd.getTime() - now.getTime()) / span)) : 0;
+    a.includedCents = a.includedPlan
+      ? Math.max(0, Math.round(a.includedCents + (full - PLANS[a.includedPlan].includedCents) * left))
+      : full;
     a.includedPlan = sub.plan;
     back = Math.min(a.creditUsedCents, Math.max(0, a.includedCents - a.includedUsedCents));
     a.includedUsedCents += back;

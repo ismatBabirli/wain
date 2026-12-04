@@ -77,7 +77,8 @@ export async function resyncEnded(dodo: Dodo, now = new Date()) {
 const LIVE = new Set(["active", "on_hold", "past_due", "paused"]);
 
 /// Moves an org that has a subscription to `target`: an upgrade at once,
-/// charged the prorated difference, its included time there straight away; a
+/// its included time there straight away, which restarts Dodo's billing
+/// month and charges the new plan's month less the old plan's unused time; a
 /// downgrade or Free at the end of the paid month. Picking the plan it is on
 /// undoes either. Answers false where the org has no live subscription, so a
 /// paid plan needs a checkout.
