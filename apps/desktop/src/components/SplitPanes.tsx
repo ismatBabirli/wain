@@ -7,7 +7,7 @@ import { filesDocKey } from "@/hooks/useDocs";
 import { setDropping } from "@/lib/browser";
 import { useOpenFiles, useOpenFilesWatcher } from "@/hooks/useOpenFiles";
 import { Sheet } from "@/components/layout/AppShell";
-import { CHAT_MIN } from "@/components/ResizeHandle";
+import { CHAT_CARD_MIN } from "@/components/ResizeHandle";
 import {
   membersOf,
   removeSplit,
@@ -116,7 +116,7 @@ function Pane({
         flexGrow: grow,
         order: cardOrder(at),
         // A task's transcript keeps the chat's floor.
-        minWidth: paneKey.startsWith("task:") ? CHAT_MIN : undefined,
+        minWidth: paneKey.startsWith("task:") ? CHAT_CARD_MIN : undefined,
       }}
       {...{ [SPLIT_CARD]: paneKey }}
     >

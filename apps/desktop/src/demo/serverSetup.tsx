@@ -951,6 +951,8 @@ function Demo() {
             onRemoveSpace={() => {}}
             onMoveSpace={() => {}}
             onMoveProject={() => {}}
+            panelInNewTasks
+            onPanelInNewTasksChange={() => {}}
             autoHidePanel={false}
             onAutoHidePanelChange={() => {}}
             panelSide="right"

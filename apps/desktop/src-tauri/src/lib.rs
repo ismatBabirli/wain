@@ -637,6 +637,27 @@ fn track_feature(feature: String, target: Option<BrowserTarget>, via: Option<Tak
     analytics::track("feature_used", props);
 }
 
+/// Reports a use of the side panel (#223): a pick of "Side panel in new tasks",
+/// the width a drag of its edge ended at, or a reset to the default. A bool
+/// and a number, so nothing the reader wrote can ride along.
+#[cfg_attr(feature = "desktop", tauri::command)]
+fn track_side_panel(event: SidePanelEvent) {
+    let props = match event {
+        SidePanelEvent::NewTasks { shown } => serde_json::json!({ "feature": "side_panel_new_tasks", "shown": shown }),
+        SidePanelEvent::Resized { width } => serde_json::json!({ "feature": "side_panel_resized", "width": width }),
+        SidePanelEvent::Reset => serde_json::json!({ "feature": "side_panel_reset" }),
+    };
+    analytics::track("feature_used", props);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum SidePanelEvent {
+    NewTasks { shown: bool },
+    Resized { width: u32 },
+    Reset,
+}
+
 /// Reports a click on an issue, pull request or ticket link in a chat (#191):
 /// what it was, whether the app linked it from a bare ID, and where it opened.
 /// Enums alone, so no URL or identifier can ride along.

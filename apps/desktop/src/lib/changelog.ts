@@ -1,6 +1,7 @@
 import { version as APP_VERSION } from "../../src-tauri/tauri.conf.json";
 
 import { readLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
+import { freshInstall } from "@/lib/freshInstall";
 import type { UpdateChannel } from "@/types/events";
 
 /// What wainhq.com/changelog.json answers, parsed from CHANGELOG.md by the
@@ -44,18 +45,12 @@ const SEEN_KEY = "ade.changelogSeen";
 /// marks it seen below, with the changelog.
 const PHONE_APP_SEEN_KEY = "wain.phoneAppSeen";
 
-/// A webview that never ran Wain holds no keys at all, which is the one reading
-/// that tells a fresh install from an older one meeting this feature. So a fresh
-/// install records its own version as seen here, at module load, before
-/// anything else writes a key — not once the feed arrives, since a launch whose
-/// request fails would leave the next one looking like an old install.
-try {
-  if (localStorage.length === 0) {
-    writeLocalStorage(SEEN_KEY, APP_VERSION);
-    writeLocalStorage(PHONE_APP_SEEN_KEY, true);
-  }
-} catch {
-  // No store at all; the card simply follows whatever reads succeed.
+/// A fresh install records its own version as seen here, at module load — not
+/// once the feed arrives, since a launch whose request fails would leave the
+/// next one looking like an old install.
+if (freshInstall) {
+  writeLocalStorage(SEEN_KEY, APP_VERSION);
+  writeLocalStorage(PHONE_APP_SEEN_KEY, true);
 }
 
 let request: Promise<Release[]> | null = null;

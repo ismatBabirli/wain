@@ -2438,6 +2438,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_feature(feature: String, target: Option<crate::BrowserTarget>, via: Option<crate::TakeoverVia>) => ok(crate::track_feature(feature, target, via));
         track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
             ok(crate::track_issue_link(kind, bare, destination));
+        track_side_panel(event: crate::SidePanelEvent) => ok(crate::track_side_panel(event));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
         privacy_settings() => ok(crate::analytics::privacy_settings().await);
@@ -3102,6 +3103,29 @@ mod tests {
         let err = dispatch("track_issue_link", args, sink).await.unwrap_err();
         let err: Value = serde_json::from_str(&err.0).unwrap();
         assert!(err.as_str().unwrap().starts_with("invalid arguments to track_issue_link"));
+    }
+
+    /// #223's side panel event takes a bool or a whole width and nothing else,
+    /// so a string in either place is refused rather than reported.
+    #[tokio::test]
+    async fn a_side_panel_event_reports_a_bool_or_a_width_alone() {
+        let sink = Sink::new(|_, _| {});
+        for event in [
+            json!({ "action": "new_tasks", "shown": true }),
+            json!({ "action": "resized", "width": 312 }),
+            json!({ "action": "reset" }),
+        ] {
+            assert!(dispatch("track_side_panel", json!({ "event": event }), sink.clone()).await.is_ok());
+        }
+        for event in [
+            json!({ "action": "resized", "width": "/Users/me/project" }),
+            json!({ "action": "new_tasks", "shown": "yes" }),
+            json!({ "action": "opened" }),
+        ] {
+            let err = dispatch("track_side_panel", json!({ "event": event }), sink.clone()).await.unwrap_err();
+            let err: Value = serde_json::from_str(&err.0).unwrap();
+            assert!(err.as_str().unwrap().starts_with("invalid arguments to track_side_panel"));
+        }
     }
 
     /// A phone routes issue links to its own issue screen only where the
