@@ -1,31 +1,43 @@
 import { Fragment, useCallback, useEffect, useId, useState, type ReactNode } from "react";
-import {
-  BoltIcon,
-  ChatBubbleBottomCenterTextIcon,
-  ClockIcon,
-  ComputerDesktopIcon,
-  InformationCircleIcon,
-  MicrophoneIcon,
-  PuzzlePieceIcon,
-  Square3Stack3DIcon,
-  PaintBrushIcon,
-  KeyIcon,
-  LockClosedIcon,
-  NewspaperIcon,
-  ServerStackIcon,
-  ShieldCheckIcon,
-} from "@heroicons/react/16/solid";
-import { ArrowLeft, Check, ChevronDown, RotateCcw, Star } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, Minus, Plus, RotateCcw } from "lucide-react";
 
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import AppIcon from "@/components/AppIcon";
-import LinearIcon from "@/components/LinearIcon";
 import type { PanelSide } from "@/components/RightPanel";
-import ShortcutKeys from "@/components/ShortcutKeys";
-import TabButton from "@/components/TabButton";
 import ThemeSwatches, { useRovingGroup } from "@/components/ThemeSwatches";
 import ChangelogSettings from "@/components/settings/ChangelogSettings";
+import {
+  AgentsIcon,
+  AppearanceIcon,
+  CameraIcon,
+  CardsIcon,
+  ChangelogIcon,
+  ClockIcon,
+  CompassIcon,
+  ComposerIcon,
+  CupIcon,
+  DownloadIcon,
+  FeedbackIcon,
+  FlaskIcon,
+  FolderIcon,
+  InfoIcon,
+  IntegrationsIcon,
+  IslandIcon,
+  IssueIcon,
+  KeyboardIcon,
+  MicrophoneIcon,
+  PaletteIcon,
+  PointerIcon,
+  ServersIcon,
+  ShieldIcon,
+  SidePanelIcon,
+  SparkleIcon,
+  SpacesIcon,
+  StarIcon,
+  VaultIcon,
+  ZoomIcon,
+} from "@/components/WainIcons";
 import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
 import { Button } from "@/components/ui/button";
 import {
@@ -47,7 +59,6 @@ import { chordFor, useShortcutOverrides } from "@/hooks/useShortcuts";
 import { useTheme } from "@/hooks/useTheme";
 import { type ManualCheck, updateFailure } from "@/hooks/useUpdater";
 import { downloadChromium, removeChromium, useChromium } from "@/lib/browser";
-import { BreakTile } from "@/components/BreakOverlay";
 import { BREAK_CARDS } from "@/components/breakScenes";
 import { BREAK_INTERVALS, setBreakDue, setBreakSettings, useBreakSettings } from "@/lib/breaks";
 import { chromiumBusy, chromiumPercent, describeChromium } from "@/lib/chromium";
@@ -62,24 +73,27 @@ import AccountCard from "@/components/settings/AccountCard";
 import AccountsSettings from "@/components/settings/AccountsSettings";
 import AppShell from "@/components/layout/AppShell";
 import WindowControls from "@/components/layout/WindowControls";
-import { SettingsHeaderSlot } from "@/components/settings/headerAction";
+import SettingsHeaderAction, { SettingsHeaderSlot } from "@/components/settings/headerAction";
 import ServersSettings from "@/components/settings/ServersSettings";
 import SecretsSettings from "@/components/settings/SecretsSettings";
 import HandoffSettings from "@/components/settings/HandoffSettings";
 import SettingRow from "@/components/settings/SettingRow";
 import PrivacySettings from "@/components/settings/PrivacySettings";
+import { CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
+import { version as APP_VERSION } from "../../src-tauri/tauri.conf.json";
 import ShortcutsSettings from "@/components/settings/ShortcutsSettings";
 import SpacesSettings from "@/components/settings/SpacesSettings";
 import TranscriptionSettings from "@/components/settings/TranscriptionSettings";
 import { useTranscriptionSettings } from "@/hooks/useTranscription";
-import { IS_LINUX, IS_MAC, IS_WINDOWS } from "@/lib/platform";
-import { formatChord } from "@/lib/shortcuts";
+import { IS_LINUX, IS_MAC, IS_WINDOWS, MACHINE } from "@/lib/platform";
+import { formatChord, type ShortcutId } from "@/lib/shortcuts";
 import { SETTINGS_TABS as SETTINGS_TAB_IDS, type SettingsTab } from "@/lib/settingsTabs";
 import { applyIsland, ISLAND_ENABLED, ISLAND_KEY, ISLAND_KEYS, type IslandKey } from "@/lib/island";
 import { captureCaps, captureFrom, decodeCapture, DEFAULT_CAPTURE, encodeCapture } from "@/lib/islandCapture";
 import { useWindowFocused } from "@/lib/focus";
 import { invoke } from "@/lib/transport";
-import { hasLightMode, modeFor, type ThemeMode } from "@/lib/theme";
+import { hasLightMode, modeFor, THEMES, type ThemeMode } from "@/lib/theme";
+import { stepZoom, useZoom } from "@/lib/zoom";
 import { cn } from "@/lib/utils";
 import type {
   ExternalApp,
@@ -90,8 +104,6 @@ import type {
 
 const REPO_URL = "https://github.com/ismatbabirli/wain";
 const ISSUES_URL = `${REPO_URL}/issues/new`;
-/// People who sponsor Wain, drawn in About. Empty until Wain has any.
-const SUPPORTERS: { name: string; note: string; url: string; avatar?: string }[] = [];
 
 /// The app's preferences, such as they are.
 ///
@@ -190,35 +202,28 @@ export default function SettingsPage({
       {(goTo) => ({
         appearance: (
           <>
-            <Section>
+            <Section title="Theme">
               <ThemeRow />
               <ModeRow />
             </Section>
-            <Section>
+            <Section title="Size">
               <ZoomRow />
             </Section>
-            <Section>
-              <NewTasksPanelRow shown={panelInNewTasks} onChange={onPanelInNewTasksChange} />
+            <Section title="Layout">
               <AutoHideRow
                 label="Auto-hide side panel outside Chat"
                 checked={autoHidePanel}
                 onChange={onAutoHidePanelChange}
               />
               <PanelSideRow value={panelSide} onChange={onPanelSideChange} />
+              <NewTasksPanelRow shown={panelInNewTasks} onChange={onPanelInNewTasksChange} />
             </Section>
+            <AppearanceNotes />
           </>
         ),
         composer: <HandoffSettings />,
-        breaks: (
-          <Section>
-            <BreakRows />
-          </Section>
-        ),
-        privacy: (
-          <Section>
-            <PrivacySettings />
-          </Section>
-        ),
+        breaks: <BreakRows />,
+        privacy: <PrivacySettings />,
         shortcuts: <ShortcutsSettings onOpenIsland={() => goTo("island")} />,
         island: <IslandSettings />,
         spaces: (
@@ -242,15 +247,20 @@ export default function SettingsPage({
           <TranscriptionSettings t={transcription} />
         ),
         integrations: (
-          <Section>
-            <OpenFilesRow />
-            <BrowserRow />
-            {/* Draws nothing until something is connected, which is why it
-                carries no heading of its own — a heading left standing over
-                nothing names a group the reader cannot reach. Connecting
-                happens on the issues page. */}
-            <IssueTrackerRow {...integrations} />
-          </Section>
+          <>
+            <Section>
+              <OpenFilesRow />
+              <BrowserRow />
+              {/* Draws nothing until something is connected: connecting
+                  happens on the issues page. */}
+              <IssueTrackerRow {...integrations} />
+            </Section>
+            <Notes>
+              <Note>Markdown opens in the panel instead, and {IS_MAC ? "Finder" : "the file manager"} selects a file rather than opening it.</Note>
+              <Note>Removing the browser gives back its 300 MB. Chromium downloads again the next time Wain starts.</Note>
+              {integrations.integrations?.linear && <Note>Disconnecting forgets the key. Sessions keep the issues they are tagged with.</Note>}
+            </Notes>
+          </>
         ),
         about: (
           <>
@@ -266,23 +276,33 @@ export default function SettingsPage({
                 channel={updateChannel}
                 onChange={onUpdateChannelChange}
               />
-              <SettingRow
-                id="changelog"
-                label="What's new"
-                description="Every release, with what changed in each."
-              >
-                <Button id="changelog" variant="outline" size="sm" onClick={() => goTo("changelog")}>
+              <SettingRow id="changelog" icon={<SparkleIcon />} label="What's new" description="What changed in each version">
+                <Button id="changelog" variant="secondary" size="sm" onClick={() => goTo("changelog")}>
                   View changelog
                 </Button>
               </SettingRow>
             </Section>
-            {/* The two blocks here with no label of their own, so they are the
-                ones that still want a heading over them. */}
-            <Section title="Support">
-              <SupportBlock />
-            </Section>
-            <Section title="Feedback">
-              <ContactBlock />
+            <Section>
+              <SettingRow
+                id="support"
+                icon={<StarIcon />}
+                label="Support"
+                description="Wain is free and open source. Starring the repo helps other people find it."
+              >
+                <Button id="support" variant="secondary" size="sm" onClick={() => void openUrl(REPO_URL)}>
+                  Star on GitHub
+                </Button>
+              </SettingRow>
+              <SettingRow
+                id="feedback"
+                icon={<FeedbackIcon />}
+                label="Feedback"
+                description="Found a bug or want something? Open an issue on GitHub, or send a PR."
+              >
+                <Button id="feedback" variant="secondary" size="sm" onClick={() => void openUrl(ISSUES_URL)}>
+                  Open an issue
+                </Button>
+              </SettingRow>
             </Section>
           </>
         ),
@@ -292,62 +312,78 @@ export default function SettingsPage({
   );
 }
 
-/// The chords only — zoom has no control of its own. It replaced the per-text
-/// font sizes, so a reader who had set one and found it gone learns here
-/// what stands in for it.
-function ZoomRow() {
-  const id = useId();
+/// A shortcut's chord as one string, "⌘⌥T", or null while it is unbound.
+function keys(id: ShortcutId): string | null {
+  const chord = chordFor(id);
+  return chord && formatChord(chord).join(IS_MAC ? "" : "+");
+}
+
+/// The page's chords, said once under its cards rather than on every row.
+/// Each clause goes with its chord, so an unbound one is never named.
+function AppearanceNotes() {
   useShortcutOverrides();
-  const hints = (
-    [
-      ["In", "zoom.in"],
-      ["Out", "zoom.out"],
-      ["Reset", "zoom.reset"],
-    ] as const
-  ).filter(([, chord]) => chordFor(chord));
+  const [theme, mode, zin, zout, zreset, side] = (
+    ["theme.next", "mode.toggle", "zoom.in", "zoom.out", "zoom.reset", "panel.side"] as const
+  ).map(keys);
+  const pickers = [theme && `${theme} moves to the next theme`, mode && `${mode} switches light and dark`].filter(Boolean).join(" and ");
+  const zoom = [zin && zout && `${zin} and ${zout} zoom`, zreset && `${zreset} resets`].filter(Boolean).join(", ");
+  const first = [pickers, zoom].filter(Boolean).map((t) => `${t}.`).join(" ");
   return (
-    <SettingRow
-      id={id}
-      asGroup
-      label="Zoom"
-      description="Makes text and everything else larger or smaller."
-    >
-      <span className="flex items-center gap-3 text-ui text-muted-foreground">
-        {hints.map(([word, chord]) => (
-          <span key={chord} className="flex items-center gap-1.5">
-            {word} <ShortcutKeys ids={[chord]} />
-          </span>
-        ))}
+    <Notes>
+      {first && <Note>{first}</Note>}
+      <Note>
+        Zoom makes text and everything else larger or smaller.
+        {side && ` ${side} moves the Changes and PR panel to the other side.`}
+      </Note>
+    </Notes>
+  );
+}
+
+/// Zoom's own buttons, beside the chords that do the same.
+function ZoomRow() {
+  const zoom = useZoom();
+  return (
+    <SettingRow id="zoom" icon={<ZoomIcon />} label="Zoom" description={`${Math.round(zoom * 100)}%`}>
+      <span className="flex items-center gap-1.5">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="secondary" size="icon-sm" aria-label="Zoom out" disabled={zoom <= 0.5} onClick={() => stepZoom(-1)}>
+              <Minus />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Zoom out</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button id="zoom" variant="secondary" size="icon-sm" aria-label="Zoom in" disabled={zoom >= 3} onClick={() => stepZoom(1)}>
+              <Plus />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Zoom in</TooltipContent>
+        </Tooltip>
+        <Button variant="secondary" size="sm" disabled={zoom === 1} onClick={() => stepZoom(0)}>
+          Reset
+        </Button>
       </span>
     </SettingRow>
   );
 }
 
-/// The palette, picked by looking at it — the swatches are [ThemeSwatches].
-///
-/// **The one row here with no description**, deliberately: the control is the
-/// explanation. A sentence saying "the palette everything uses" next to two visible,
-/// named palettes is words spent on something the reader has already seen.
+/// The palette, picked by looking at it — the swatches are [ThemeSwatches],
+/// under the row's title rather than beside it.
 ///
 /// [ThemeSwatches]: ./ThemeSwatches.tsx
 function ThemeRow() {
   const id = useId();
-  useShortcutOverrides();
-
+  const { theme } = useTheme();
   return (
     <SettingRow
       id={id}
       asGroup
       stacked
+      icon={<PaletteIcon />}
       label="Theme"
-      // Gone with the chord: "Cycle" and no keys is a word pointing at nothing.
-      trailing={
-        chordFor("theme.next") && (
-          <span className="flex items-center gap-1.5 text-ui text-muted-foreground">
-            Cycle <ShortcutKeys ids={["theme.next"]} />
-          </span>
-        )
-      }
+      description={THEMES.find((t) => t.id === theme)?.label}
     >
       <ThemeSwatches labelledBy={id} />
     </SettingRow>
@@ -401,11 +437,9 @@ function OpenFilesRow() {
   return (
     <SettingRow
       id={id}
+      icon={<FolderIcon />}
       label="Open files with"
-      description={
-        unavailable ??
-        `Where a filename in the chat opens. Markdown opens in the panel instead, and ${files} selects a file rather than opening it.`
-      }
+      description={unavailable ?? "Where a filename in the chat opens"}
     >
       {/* Opening the menu re-reads the list — see `refresh`. */}
       <DropdownMenu onOpenChange={(open) => open && refresh()}>
@@ -489,7 +523,6 @@ const MODES: { id: ThemeMode; label: string }[] = [
 /// resolve it to light.
 function ModeRow() {
   const id = useId();
-  useShortcutOverrides();
   const { theme, mode: chosen, setMode } = useTheme();
   const available = hasLightMode(theme);
   // What is drawn: a dark-only theme shows Dark selected, while the reader's own
@@ -500,16 +533,11 @@ function ModeRow() {
     <SettingRow
       id={id}
       asGroup
+      icon={<AppearanceIcon />}
       label="Mode"
-      // Hidden where the chord does nothing: a dark-only theme has no light to flip to.
-      trailing={
-        available &&
-        chordFor("mode.toggle") && <ShortcutKeys ids={["mode.toggle"]} />
-      }
       // On a dark-only theme the control gives way to the one fact, rather than
-      // three disabled segments under a sentence explaining them. The row stays,
-      // so the reader still learns why there is no light here.
-      description={!available && "This theme is dark only."}
+      // three disabled segments under a sentence explaining them.
+      description={!available ? "This theme is dark only." : MODE_DETAIL[mode]}
     >
       {available && (
         <SegmentedRadio options={MODES} value={mode} onPick={setMode} labelledBy={id} />
@@ -517,6 +545,12 @@ function ModeRow() {
     </SettingRow>
   );
 }
+
+const MODE_DETAIL: Record<ThemeMode, string> = {
+  system: `Follows this ${MACHINE}`,
+  light: "Always light",
+  dark: "Always dark",
+};
 
 /// Track and thumb, the way a segmented control reads everywhere: the selected
 /// one is a raised card sitting *in* a recessed rail, so the group says "one of
@@ -543,7 +577,7 @@ function SegmentedRadio<T extends string>({
       role="radiogroup"
       aria-labelledby={labelledBy}
       onKeyDown={onKeyDown}
-      className="inline-flex w-fit gap-0.5 rounded-lg bg-muted p-0.5"
+      className="inline-flex w-fit gap-0.5 rounded-md bg-(--fill-soft,var(--muted)) p-0.5"
     >
       {options.map(({ id, label }, i) => (
         <button
@@ -557,11 +591,10 @@ function SegmentedRadio<T extends string>({
           tabIndex={value === id ? 0 : -1}
           onClick={() => onPick(id)}
           className={cn(
-            "rounded-[calc(var(--radius)-4px)] px-3 py-1 text-ui transition-colors",
+            "flex h-6 cursor-pointer items-center rounded-sm px-2.5 text-ui leading-4 transition-colors",
             "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-            "cursor-pointer",
             value === id
-              ? "bg-card text-foreground shadow-2xs"
+              ? "bg-card font-medium text-foreground ring-1 ring-hairline dark:bg-veil-strong"
               : "text-muted-foreground hover:text-foreground",
           )}
         >
@@ -601,17 +634,26 @@ function BetaUpdatesRow({
   /// the page, since the tab bodies are switched rather than hidden.
   const [confirming, setConfirming] = useState<UpdateChannel | null>(null);
 
+  // The button only arms the confirm, whose question takes its place at once.
+  const beta = channel === "beta";
   return (
     <SettingRow
       id={id}
+      icon={<FlaskIcon />}
       label="Beta updates"
-      description="Get new versions early, before they're fully tested."
+      description={
+        confirming
+          ? confirming === "beta"
+            ? "New versions arrive before they're fully tested."
+            : "Back to stable releases."
+          : beta
+            ? "You get new versions early, before they're fully tested."
+            : "Get new versions early, before they're fully tested."
+      }
     >
       {confirming ? (
-        // "Confirm", not the verb again — the button just pressed said that,
-        // and the same word twice reads as the press not having landed.
         <CancelOrConfirm
-          verb="Confirm"
+          verb={confirming === "beta" ? "Join" : "Leave"}
           destructive={false}
           autoFocus
           onCancel={() => setConfirming(null)}
@@ -621,13 +663,8 @@ function BetaUpdatesRow({
           }}
         />
       ) : (
-        <Button
-          id={id}
-          variant="outline"
-          size="sm"
-          onClick={() => setConfirming(channel === "beta" ? "stable" : "beta")}
-        >
-          {channel === "beta" ? "Turn off" : "Turn on"}
+        <Button id={id} variant="secondary" size="sm" onClick={() => setConfirming(beta ? "stable" : "beta")}>
+          {beta ? "Leave beta" : "Join beta"}
         </Button>
       )}
     </SettingRow>
@@ -683,7 +720,7 @@ function UpdatesRow({
   const button = (
     <Button
       id={id}
-      variant="outline"
+      variant="secondary"
       size="sm"
       // Only the install has a reason worth a tooltip, so only it gives up
       // `disabled` for the aria form. A download in flight is its own answer,
@@ -704,7 +741,12 @@ function UpdatesRow({
   // The same sentence the sidebar row draws, since this page covers it — a
   // reader who pressed the button here would otherwise get no answer at all.
   return (
-    <SettingRow id={id} label="Updates" description={updateFailure(manual)}>
+    <SettingRow
+      id={id}
+      icon={<DownloadIcon />}
+      label={`Wain ${APP_VERSION}`}
+      description={updateFailure(manual) ?? (ready ? `${status.version} is ready to install` : manual === "up_to_date" ? "Up to date" : undefined)}
+    >
       {ready && blocked ? (
         <Tooltip>
           <TooltipTrigger asChild>{button}</TooltipTrigger>
@@ -736,92 +778,77 @@ function AutoHideRow({
   return (
     <SettingRow
       id={id}
-      // "Auto" carries what the sentence under it used to: the pane comes back
-      // on its own on the way out.
+      icon={<SidePanelIcon />}
       label={label}
+      description={checked ? "On" : "Off"}
     >
       <Switch id={id} checked={checked} onCheckedChange={onChange} />
     </SettingRow>
   );
 }
 
-const BREAK_OPTIONS = BREAK_INTERVALS.map((m) => ({ id: String(m), label: `${m} min` }));
+const BREAK_OPTIONS = BREAK_INTERVALS.map((m, i) => ({
+  id: String(m),
+  label: i === BREAK_INTERVALS.length - 1 ? `${m} min` : String(m),
+}));
 
 /// The hourly break reminder: whether it runs, how often, which cards it can
 /// show, and a way to see it without waiting the interval out.
 export function BreakRows() {
   const switchId = useId();
   const everyId = useId();
-  const cardsId = useId();
   const settings = useBreakSettings();
   const onCount = BREAK_CARDS.filter((c) => !settings.off.includes(c.name)).length;
 
   return (
     <>
-      <SettingRow
-        id={switchId}
-        label="Break reminders"
-        description="Asks you to get up, walk and stretch."
-        trailing={
-          <Button variant="ghost" size="sm" onClick={() => setBreakDue(true)}>
-            Preview
-          </Button>
-        }
-      >
-        <Switch
-          id={switchId}
-          checked={settings.on}
-          onCheckedChange={(on) => setBreakSettings({ ...settings, on })}
-        />
-      </SettingRow>
-      <SettingRow id={everyId} asGroup label="Remind every">
-        <SegmentedRadio
-          options={BREAK_OPTIONS}
-          value={String(settings.minutes)}
-          onPick={(m) => setBreakSettings({ ...settings, minutes: Number(m) })}
-          labelledBy={everyId}
-        />
-      </SettingRow>
-      <SettingRow
-        id={cardsId}
-        asGroup
-        stacked
-        label="Cards"
-        description="Click a card to turn it on or off. Each break picks one at random, and the last one on stays on."
-      >
-        <div role="group" aria-labelledby={cardsId} className="grid grid-cols-3 gap-3">
-          {BREAK_CARDS.map(({ name, text, Scene }) => {
-            const on = !settings.off.includes(name);
-            return (
-              <button
-                key={name}
-                type="button"
-                aria-pressed={on}
+      <SettingsHeaderAction>
+        <Button variant="secondary" size="sm" className="ml-auto" onClick={() => setBreakDue(true)}>
+          Preview
+        </Button>
+      </SettingsHeaderAction>
+      <Section>
+        <SettingRow id={switchId} icon={<ClockIcon />} label="Break reminders" description="Asks you to get up, walk and stretch">
+          <Switch
+            id={switchId}
+            checked={settings.on}
+            onCheckedChange={(on) => setBreakSettings({ ...settings, on })}
+          />
+        </SettingRow>
+        <SettingRow id={everyId} asGroup icon={<ClockIcon />} label="Remind every" description={`${settings.minutes} minutes`}>
+          <SegmentedRadio
+            options={BREAK_OPTIONS}
+            value={String(settings.minutes)}
+            onPick={(m) => setBreakSettings({ ...settings, minutes: Number(m) })}
+            labelledBy={everyId}
+          />
+        </SettingRow>
+      </Section>
+      <Section title="Cards">
+        {BREAK_CARDS.map(({ name }) => {
+          const on = !settings.off.includes(name);
+          return (
+            <SettingRow key={name} id={`break-${name}`} icon={<CardsIcon />} label={name} description={on ? "On" : "Off"} dim={!on}>
+              <Switch
+                id={`break-${name}`}
+                checked={on}
+                // The last card on stays on, or a break would have nothing to show.
                 disabled={on && onCount === 1}
-                onClick={() =>
+                onCheckedChange={(next) =>
                   setBreakSettings({
                     ...settings,
-                    off: on ? [...settings.off, name] : settings.off.filter((n) => n !== name),
+                    off: next ? settings.off.filter((n) => n !== name) : [...settings.off, name],
                   })
                 }
-                aria-label={name}
-                className={cn(
-                  "relative rounded-lg outline-none transition-[opacity,filter] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-                  "cursor-pointer disabled:cursor-not-allowed",
-                  !on && "opacity-35 grayscale hover:opacity-55",
-                )}
-              >
-                <BreakTile text={text} Scene={Scene} />
-                {on && (
-                  <span className="absolute top-2 right-2 grid size-5 place-items-center rounded-full bg-(--break-ink,var(--foreground)) text-(--break-card,var(--background))">
-                    <Check className="size-3" strokeWidth={3} />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </SettingRow>
+              />
+            </SettingRow>
+          );
+        })}
+      </Section>
+      <Notes>
+        <Note>Each break picks one card at random. The last card that is on stays on.</Note>
+        <Note>Preview shows a break now, without waiting for the timer.</Note>
+      </Notes>
     </>
   );
 }
@@ -836,14 +863,14 @@ const NEW_TASKS_PANEL: { id: "shown" | "hidden"; label: string }[] = [
 function NewTasksPanelRow({ shown, onChange }: { shown: boolean; onChange: (shown: boolean) => void }) {
   const id = useId();
   useShortcutOverrides();
-  const chord = chordFor("panel.toggle");
-  const toggle = chord && `${formatChord(chord).join(IS_MAC ? "" : "+")} shows or hides it in a task. `;
+  const toggle = keys("panel.toggle");
   return (
     <SettingRow
       id={id}
       asGroup
+      icon={<SidePanelIcon />}
       label="Side panel in new tasks"
-      description={`${toggle || ""}Each task keeps its own.`}
+      description={`${toggle ? `${toggle} shows or hides it in a task. ` : ""}Each task keeps its own.`}
     >
       <SegmentedRadio
         options={NEW_TASKS_PANEL}
@@ -868,24 +895,10 @@ function PanelSideRow({
   onChange: (next: PanelSide) => void;
 }) {
   const id = useId();
-  useShortcutOverrides();
 
   return (
-    <SettingRow
-      id={id}
-      asGroup
-      label="Panel side"
-      description="Where the Changes and PR panel opens beside the chat."
-    >
-      <span className="flex items-center gap-3">
-        {/* Gone with the chord, for the Theme row's reason. */}
-        {chordFor("panel.side") && (
-          <span className="flex items-center gap-1.5 text-ui text-muted-foreground">
-            Switch <ShortcutKeys ids={["panel.side"]} />
-          </span>
-        )}
-        <SegmentedRadio options={PANEL_SIDES} value={value} onPick={onChange} labelledBy={id} />
-      </span>
+    <SettingRow id={id} asGroup icon={<SidePanelIcon />} label="Panel side" description={`${value === "left" ? "Left" : "Right"} of the chat`}>
+      <SegmentedRadio options={PANEL_SIDES} value={value} onPick={onChange} labelledBy={id} />
     </SettingRow>
   );
 }
@@ -912,6 +925,7 @@ function BrowserRow() {
   return (
     <SettingRow
       id={id}
+      icon={<CompassIcon />}
       label="Browser"
       description={
         error ? (
@@ -977,7 +991,6 @@ function IssueTrackerRow({
   error,
   disconnect,
 }: ReturnType<typeof useIntegrations>) {
-  const id = useId();
   /// The button arms a confirm that replaces it — the same shape the sidebar's
   /// delete and the PR panel's merge use. Asked for because the key is not
   /// recoverable from here: taking it back means finding the tracker's own
@@ -992,20 +1005,21 @@ function IssueTrackerRow({
   if (!account) return null;
 
   return (
-    <div className="flex flex-col gap-2">
-        <SettingRow
-          id={id}
-          label="Issue tracker"
-          description={
-            confirming
-              ? "Wain will forget the key. Sessions keep the issues they are tagged with."
-              : // The mark rather than the word, since the word is already the row's
-                // subject — and it is what makes this row findable at a glance in a
-                // dialog of sentences.
-                <span className="flex items-center gap-1.5">
-                  <LinearIcon className="size-3.5" />
-                  {account.orgName}, as {account.userName}
-                </span>
+        <CardRow
+          icon={
+            <IconTile status="connected">
+              <IssueIcon />
+            </IconTile>
+          }
+          title="Issue tracker"
+          detail={
+            error ? (
+              <span className="text-destructive">{error}</span>
+            ) : confirming ? (
+              "Wain will forget the key. Sessions keep the issues they are tagged with."
+            ) : (
+              `Linear · ${account.orgName}, as ${account.userName}`
+            )
           }
         >
           {confirming ? (
@@ -1023,79 +1037,7 @@ function IssueTrackerRow({
               Disconnect
             </Button>
           )}
-        </SettingRow>
-
-      {error && <p className="text-ui text-destructive">{error}</p>}
-    </div>
-  );
-}
-
-/// Two ways out of the app, and deliberately not a `SettingRow`.
-///
-/// Nothing here is a setting — there is no state to read back — so the label a row
-/// would demand ("Get in touch") sits under a heading that already says Feedback and
-/// earns nothing but a third line. A sentence and the two buttons it names is the
-/// whole block. An issue leads, since a report there is one the next person with the
-/// same bug can find; a message is for what an issue is too heavy for.
-///
-/// Both go through `openUrl` — the same route the PR panel and transcript links
-/// take, so a link from here lands in the reader's own browser rather than turning
-/// the app window into one.
-function ContactBlock() {
-  return (
-    <div className="flex flex-col gap-2.5">
-      <p className="text-ui text-muted-foreground">
-        Found a bug or want something? Open an issue on GitHub, or send a PR.
-      </p>
-      <div className="flex items-center gap-1.5">
-        <Button variant="secondary" size="sm" onClick={() => void openUrl(ISSUES_URL)}>
-          Open an issue
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/// Sponsoring, starring, and who already did the first.
-///
-/// The list is written here and ships with a release — no fetch, so it cannot
-/// fail, and a name added is a line in this file.
-function SupportBlock() {
-  return (
-    <div className="flex flex-col gap-2.5">
-      <p className="text-ui text-muted-foreground">
-        Wain is free and open source. Starring the repo helps other people find it.
-      </p>
-      <div className="flex items-center gap-1.5">
-        <Button variant="secondary" size="sm" onClick={() => void openUrl(REPO_URL)}>
-          <Star />
-          Star on GitHub
-        </Button>
-      </div>
-      <ul className="flex flex-col gap-1 pt-1">
-        {SUPPORTERS.map((s) => (
-          <li key={s.name}>
-            <button
-              type="button"
-              onClick={() => void openUrl(s.url)}
-              className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted/50"
-            >
-              {s.avatar ? (
-                <img src={s.avatar} alt="" className="size-7 shrink-0 rounded-full object-cover" />
-              ) : (
-                <span className="grid size-7 shrink-0 place-items-center rounded-full bg-muted text-xs text-muted-foreground">
-                  {s.name[0]}
-                </span>
-              )}
-              <span className="flex min-w-0 flex-col">
-                <span className="text-ui font-medium">{s.name}</span>
-                <span className="text-ui text-muted-foreground">{s.note}</span>
-              </span>
-            </button>
-          </li>
-        ))}
-      </ul>
-    </div>
+        </CardRow>
   );
 }
 
@@ -1133,11 +1075,14 @@ function IslandSettings() {
   const layoutId = useId();
   const messagesId = useId();
   const double = prefs["island.tap"] === "double";
+  const placement = ISLAND_PLACEMENTS[prefs["island.placement"] === "bottom" ? 1 : 0];
+  const layout = ISLAND_LAYOUTS[prefs["island.mode"] === "compact" ? 0 : 1];
+  const messages = prefs["island.transcript"] !== "hidden";
 
   return (
     <>
       <Section>
-        <SettingRow id={onId} label="Wain Island" description="A composer that floats over every app, for prompts, dictation and answering cards.">
+        <SettingRow id={onId} icon={<IslandIcon />} label="Wain Island" description="A composer over every app, for prompts, dictation and cards">
           <Switch
             id={onId}
             checked={on}
@@ -1148,11 +1093,16 @@ function IslandSettings() {
           />
         </SettingRow>
       </Section>
-      <Section>
-        <SettingRow id={keyId} label="Shortcut" description="Press and let go of this key on its own to open Wain Island. Do it again while it is open to dictate.">
+      <Section title="Keys">
+        <SettingRow
+          id={keyId}
+          icon={<PointerIcon />}
+          label="Shortcut"
+          description={IS_MAC && double ? "Tap it twice to open the island" : "Press and let go on its own to open the island"}
+        >
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button id={keyId} type="button" size="sm" variant="ghost" className="justify-between">
+              <Button id={keyId} type="button" size="sm" variant="outline" className="justify-between">
                 {ISLAND_KEYS.find((k) => k.value === key)?.label}
                 <ChevronDown className="size-3 shrink-0 opacity-60" />
               </Button>
@@ -1181,12 +1131,9 @@ function IslandSettings() {
           <SettingRow
             id={tapId}
             asGroup
+            icon={<PointerIcon />}
             label="Open with"
-            description={
-              double
-                ? "Two quick taps open it, so a stray tap never does. One tap in the open panel dictates."
-                : "One tap opens it. Two quick taps open it listening."
-            }
+            description={double ? "Two quick taps, so a stray tap never opens it" : "One tap, the quickest way in"}
           >
             <SegmentedRadio
               options={ISLAND_TAPS}
@@ -1204,151 +1151,55 @@ function IslandSettings() {
           />
         )}
       </Section>
-      <Section>
-        <SettingRow id={placeId} asGroup stacked label="Position">
-          <PictureRadio
+      <Section title="Look">
+        <SettingRow id={placeId} asGroup icon={<IslandIcon />} label="Position" description={placement.hint}>
+          <SegmentedRadio
             options={ISLAND_PLACEMENTS}
-            value={prefs["island.placement"] === "bottom" ? "bottom" : "notch"}
+            value={placement.id}
             onPick={(v) => save("island.placement", v)}
             labelledBy={placeId}
           />
         </SettingRow>
-        <SettingRow id={layoutId} asGroup stacked label="Layout">
-          <PictureRadio
+        <SettingRow id={layoutId} asGroup icon={<SidePanelIcon />} label="Layout" description={layout.hint}>
+          <SegmentedRadio
             options={ISLAND_LAYOUTS}
-            value={prefs["island.mode"] === "compact" ? "compact" : "expanded"}
+            value={layout.id}
             onPick={(v) => save("island.mode", v)}
             labelledBy={layoutId}
           />
         </SettingRow>
         {/* The Linux and Windows island draws no transcript above the draft yet. */}
         {IS_MAC && (
-          <SettingRow
-            id={messagesId}
-            label="Messages"
-            description="Pinch on the island to hide them, spread two fingers to bring them back."
-          >
+          <SettingRow id={messagesId} icon={<ComposerIcon />} label="Messages" description={messages ? "On" : "Off"}>
             <Switch
               id={messagesId}
-              checked={prefs["island.transcript"] !== "hidden"}
+              checked={messages}
               onCheckedChange={(next) => save("island.transcript", next ? "shown" : "hidden")}
             />
           </SettingRow>
         )}
       </Section>
+      <Notes>
+        <Note>Right-click the island to change these from the island itself.</Note>
+        {IS_MAC && (
+          <Note>
+            Press the shortcut again while the island is open to dictate. Pinch on the island to hide messages; spread two
+            fingers to bring them back.
+          </Note>
+        )}
+      </Notes>
     </>
-  );
-}
-
-/// A pick drawn as pictures rather than words, since "Compact" or "Bottom"
-/// says little until it is seen. The island is drawn in its own black whatever
-/// the theme, which is how it looks on screen.
-function PictureRadio<T extends string>({
-  options,
-  value,
-  onPick,
-  labelledBy,
-}: {
-  options: readonly { id: T; label: string; hint: string; picture: ReactNode }[];
-  value: T;
-  onPick: (next: T) => void;
-  labelledBy: string;
-}) {
-  const index = options.findIndex((o) => o.id === value);
-  const { refs, onKeyDown } = useRovingGroup(options.length, index, (next) => onPick(options[next].id));
-
-  return (
-    <div role="radiogroup" aria-labelledby={labelledBy} onKeyDown={onKeyDown} className="grid grid-cols-2 gap-3">
-      {options.map(({ id, label, hint, picture }, i) => (
-        <button
-          key={id}
-          ref={(el) => {
-            refs.current[i] = el;
-          }}
-          type="button"
-          role="radio"
-          aria-checked={value === id}
-          tabIndex={value === id ? 0 : -1}
-          onClick={() => onPick(id)}
-          className={cn(
-            "flex cursor-pointer flex-col gap-2 rounded-lg p-2 text-left outline-offset-2 transition-colors",
-            "focus-visible:outline-2 focus-visible:outline-ring",
-            value === id ? "outline-2 outline-ring" : "outline-1 outline-border hover:bg-sidebar-accent/50",
-          )}
-        >
-          {picture}
-          <div className="flex flex-col gap-0.5 px-0.5">
-            <span className="text-ui font-medium">{label}</span>
-            <span className="text-ui text-muted-foreground">{hint}</span>
-          </div>
-        </button>
-      ))}
-    </div>
-  );
-}
-
-const orb = (size: string) => <span className={cn("shrink-0 rounded-full bg-gradient-to-br from-sky-300 to-violet-500", size)} />;
-const inputLine = (
-  <>
-    <span className="h-1.5 flex-1 rounded-full bg-white/20" />
-    <span className="size-3 shrink-0 rounded-full bg-white/80" />
-  </>
-);
-
-/// The open panel, with the orb beside the input or alone above it.
-function LayoutPicture({ expanded }: { expanded: boolean }) {
-  return (
-    <div className="flex h-24 flex-col justify-center gap-3 rounded-[18px] bg-black px-4">
-      {expanded && <span className="mx-auto">{orb("block size-8")}</span>}
-      <div className="flex items-center gap-2">
-        {!expanded && orb("size-4")}
-        {inputLine}
-      </div>
-    </div>
-  );
-}
-
-/// A screen with the panel on it: hanging from the notch, or sitting on the Dock.
-function PositionPicture({ bottom }: { bottom: boolean }) {
-  const panel = (
-    <div className={cn("flex w-3/5 items-center gap-1.5 bg-black px-2", bottom ? "h-6 rounded-lg" : "h-7 rounded-b-lg")}>
-      {orb("size-2.5")}
-      <span className="h-1 flex-1 rounded-full bg-white/20" />
-    </div>
-  );
-  return (
-    <div className={cn("flex h-24 flex-col items-center overflow-hidden rounded-lg bg-muted ring-1 ring-border", bottom ? "justify-end gap-1 pb-1.5" : "justify-start")}>
-      {bottom ? (
-        <>
-          {panel}
-          <div className="flex h-3 items-center gap-1 rounded-md bg-foreground/10 px-1.5">
-            {[0, 1, 2, 3, 4].map((i) => (
-              <span key={i} className="size-1.5 rounded-sm bg-foreground/25" />
-            ))}
-          </div>
-        </>
-      ) : (
-        <div className="flex w-full flex-col items-center">
-          <span className="h-1.5 w-full bg-foreground/10" />
-          <div className="-mt-1.5 flex w-full justify-center">{panel}</div>
-        </div>
-      )}
-    </div>
   );
 }
 
 /// The Mac's `notch` is the top of the screen on Linux and Windows, which have none.
 const ISLAND_PLACEMENTS = [
-  IS_MAC
-    ? { id: "notch", label: "Notch", hint: "Hanging from the notch.", picture: <PositionPicture bottom={false} /> }
-    : { id: "notch", label: "Top", hint: "At the top of the screen.", picture: <PositionPicture bottom={false} /> },
-  IS_MAC
-    ? { id: "bottom", label: "Bottom", hint: "Above the Dock.", picture: <PositionPicture bottom /> }
-    : { id: "bottom", label: "Bottom", hint: "At the bottom of the screen.", picture: <PositionPicture bottom /> },
+  IS_MAC ? { id: "notch", label: "Notch", hint: "Hanging from the notch" } : { id: "notch", label: "Top", hint: "At the top of the screen" },
+  { id: "bottom", label: "Bottom", hint: IS_MAC ? "Above the Dock" : "At the bottom of the screen" },
 ] as const;
 const ISLAND_LAYOUTS = [
-  { id: "compact", label: "Compact", hint: "The orb beside the input.", picture: <LayoutPicture expanded={false} /> },
-  { id: "expanded", label: "Expanded", hint: "The orb alone, the input under it.", picture: <LayoutPicture expanded /> },
+  { id: "compact", label: "Compact", hint: "The orb beside the input" },
+  { id: "expanded", label: "Expanded", hint: "The orb alone, the input under it" },
 ] as const;
 
 /// A global chord, since a screenshot is taken from whatever app is in front.
@@ -1372,8 +1223,18 @@ function CaptureKeyRow({
   const isDefault = value === undefined || encodeCapture(capture) === fallback;
 
   return (
-    <div className="flex flex-col gap-1.5">
-      <SettingRow id={id} label="Screenshot key" description="Take a screenshot into the draft from any app.">
+    <SettingRow
+      id={id}
+      icon={<CameraIcon />}
+      label="Screenshot key"
+      description={
+        refused || taken ? (
+          <span className="text-destructive">{refused ?? "Another app already uses this shortcut. Pick another."}</span>
+        ) : (
+          "Takes a screenshot into the draft from any app"
+        )
+      }
+    >
         <span className="flex items-center gap-0.5">
           {!isDefault && (
             <Tooltip>
@@ -1432,72 +1293,45 @@ function CaptureKeyRow({
             )}
           </button>
         </span>
-      </SettingRow>
-      {(refused || taken) && (
-        <p className="text-ui text-destructive">{refused ?? "Another app already uses this shortcut. Pick another."}</p>
-      )}
-    </div>
+    </SettingRow>
   );
 }
 
-/// A run of rows, optionally under a quiet heading.
-///
-/// The heading is the exception now that the groups are tabs: the tab's own
-/// label already names what is below it, so a heading repeating it is a second
-/// copy of one word. What still earns one is a block carrying no label of its
-/// own, which is the support and feedback links and nothing else.
-///
-/// Untitled it is still worth being: the tab panel spaces its groups apart at
-/// `gap-7` and this holds rows together at `gap-4`, which is the whole of how a
-/// heading ends up nearer what it names than what it follows.
-function Section({ title, children }: { title?: string; children: ReactNode }) {
+/// A card of rows, under a quiet heading where the block has no label of its
+/// own: the tab's title already names the first card.
+function Section({ title, action, children }: { title?: ReactNode; action?: ReactNode; children: ReactNode }) {
+  const card = <SettingsCard>{children}</SettingsCard>;
+  if (!title) return card;
   return (
-    <section className="flex flex-col gap-4">
-      {title && <h2 className="text-ui font-medium text-foreground">{title}</h2>}
-      {children}
-    </section>
+    <SettingsSection title={title} action={action}>
+      {card}
+    </SettingsSection>
   );
 }
 
 /// Set and order live in [settingsTabs.ts](../lib/settingsTabs.ts), so a group
-/// added later is one id there, one entry here and one body. Icons are
-/// Heroicons' filled 16px set, drawn for small sizes, at the sidebar rows' own
-/// 14px. No keyboard in heroicons, so Shortcuts takes the bolt.
-const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaintBrushIcon }> = {
-  appearance: { label: "Appearance", Icon: PaintBrushIcon },
-  spaces: { label: "Spaces", Icon: Square3Stack3DIcon },
-  servers: { label: "Servers", Icon: ServerStackIcon },
-  accounts: { label: "Agents", Icon: KeyIcon },
-  secrets: { label: "Vault", Icon: LockClosedIcon },
+/// added later is one id there, one entry here and one body. Icons are Wain's
+/// own set from Paper ([WainIcons](./WainIcons.tsx)), at 16px.
+const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaletteIcon }> = {
+  appearance: { label: "Appearance", Icon: AppearanceIcon },
+  spaces: { label: "Spaces", Icon: SpacesIcon },
+  servers: { label: "Servers", Icon: ServersIcon },
+  accounts: { label: "Agents", Icon: AgentsIcon },
+  secrets: { label: "Vault", Icon: VaultIcon },
   transcription: { label: "Transcription", Icon: MicrophoneIcon },
-  integrations: { label: "Integrations", Icon: PuzzlePieceIcon },
-  shortcuts: { label: "Shortcuts", Icon: BoltIcon },
-  island: { label: "Island", Icon: ComputerDesktopIcon },
-  composer: { label: "Composer", Icon: ChatBubbleBottomCenterTextIcon },
-  breaks: { label: "Breaks", Icon: ClockIcon },
-  privacy: { label: "Privacy", Icon: ShieldCheckIcon },
-  changelog: { label: "Changelog", Icon: NewspaperIcon },
-  about: { label: "About", Icon: InformationCircleIcon },
+  integrations: { label: "Integrations", Icon: IntegrationsIcon },
+  shortcuts: { label: "Shortcuts", Icon: KeyboardIcon },
+  island: { label: "Island", Icon: IslandIcon },
+  composer: { label: "Composer", Icon: ComposerIcon },
+  breaks: { label: "Breaks", Icon: CupIcon },
+  privacy: { label: "Privacy", Icon: ShieldIcon },
+  changelog: { label: "Changelog", Icon: ChangelogIcon },
+  about: { label: "About", Icon: InfoIcon },
 };
 
 export type { SettingsTab };
 
 const SETTINGS_TABS = SETTINGS_TAB_IDS.map((id) => ({ id, ...TAB_LOOKS[id] }));
-
-/// A line under a tab's title saying what the tab is for. Accounts has one
-/// because its harness switches change what the composer's picker offers,
-/// which nothing on the page itself would show.
-const TAB_SUBTITLES: Partial<Record<SettingsTab, string>> = {
-  accounts: "Manage each harness's sign-in. Switch one off to hide it from the model picker.",
-  secrets: "Saved on each machine. Values can't be read back.",
-  composer:
-    "The buttons that rise out of the composer's top edge on hover. Each sends its prompt as if you had typed it.",
-  // Agents add machines with `wain machine add`, which nothing here would say.
-  servers: "Ask your bot or any session to set one up for you. No need to add each by hand.",
-  // Nothing on the island says it has a menu.
-  island: "Right-click the island to change these from the island itself.",
-  privacy: "What Wain sends to help fix and improve it. Your prompts, code and files never leave your machine.",
-};
 
 /// The page's groups as a list down the left, standing where the sidebar
 /// stands, with the picked group filling the rest of the window.
@@ -1561,59 +1395,59 @@ function SettingsTabs({
       tall
       header={
         <header className="relative flex h-(--titlebar-h) items-center justify-end px-3" data-tauri-drag-region="deep">
-          {/* Where the gear that opened this sits: the sidebar's right end. */}
-          <div className="absolute top-1/2 right-[calc(100%-15rem+0.5rem)] -translate-y-1/2">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Back"
-                  onClick={onClose}
-                  className="opacity-80 transition-opacity hover:opacity-100"
-                >
-                  <ArrowLeft className="size-4" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="right">
-                Back
-                <Kbd>Esc</Kbd>
-              </TooltipContent>
-            </Tooltip>
-          </div>
           <WindowControls padded />
         </header>
       }
       sidebar={
-        // Scrolls, since the account card above twelve tabs nearly fills a
+        // Scrolls, since the account card above the tabs nearly fills a
         // window at its 480px minimum and the shell clips what overflows.
-        <aside className="flex min-h-0 w-60 shrink-0 flex-col overflow-y-auto px-2">
+        <aside className="flex min-h-0 w-60 shrink-0 flex-col gap-0.5 overflow-y-auto px-2 py-1.5">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex h-7 shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2 text-left text-ui text-muted-foreground outline-none hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground/55"
+              >
+                <ChevronLeft className="size-3.5 shrink-0" />
+                Back to tasks
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right">
+              Back to tasks
+              <Kbd>Esc</Kbd>
+            </TooltipContent>
+          </Tooltip>
           <AccountCard />
           <div
             role="tablist"
             aria-label="Settings"
             aria-orientation="vertical"
             onKeyDown={onKeyDown}
-            className="flex flex-col gap-px"
+            className="flex flex-col gap-0.5"
           >
             {SETTINGS_TABS.map(({ id: value, label, Icon }, i) => (
-              <TabButton
+              <button
                 key={value}
                 ref={(el) => {
                   refs.current[i] = el;
                 }}
+                type="button"
                 role="tab"
                 id={`${id}-${value}`}
                 aria-selected={tab === value}
                 aria-controls={`${id}-panel`}
                 tabIndex={tab === value ? 0 : -1}
-                active={tab === value}
                 onClick={() => setTab(value)}
-                className="flex h-7 cursor-pointer items-center gap-1.5 px-1.5 text-left"
+                className={cn(
+                  "flex h-[30px] shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2 text-left text-ui text-foreground transition-colors outline-none",
+                  "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-foreground/55",
+                  tab === value ? "bg-foreground/11 font-medium" : "hover:bg-foreground/6",
+                )}
               >
-                <Icon className="size-3.5 shrink-0" />
+                <Icon className="size-4 shrink-0" />
                 {label}
-              </TabButton>
+              </button>
             ))}
           </div>
         </aside>
@@ -1626,27 +1460,24 @@ function SettingsTabs({
           since a column flex item shrinks toward its content before the
           container agrees to scroll. */}
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="flex w-full max-w-160 flex-col gap-7 px-8 pt-2 pb-16 [&>*]:shrink-0">
+        {/* Centred: the column is cards now, and cards read as the page rather
+            than as rows hung off its left edge. */}
+        <div className="mx-auto flex w-full max-w-[704px] flex-col gap-6 px-8 py-10 [&>*]:shrink-0">
           {/* A tab hangs a header action here through a portal. The slot is
               `contents`, so what lands in it lays out in this row — an action
               takes `ml-auto` to the far end, a back arrow `-order-1` to lead
               the title. */}
-          {/* One block with its subtitle, so the line reads as the title's
-              rather than taking the column's gap like a section of its own. */}
-          <div className="flex flex-col gap-1">
-            <div className="flex h-7 items-center gap-2">
-              <h1 className="text-base font-medium">{SETTINGS_TABS[index].label}</h1>
-              <div ref={setSlot} className="contents" />
-            </div>
-            {TAB_SUBTITLES[tab] && (
-              <p className="text-ui text-muted-foreground">{TAB_SUBTITLES[tab]}</p>
-            )}
+          {/* No line under the title: what a tab is for is said in its notes,
+              under its cards. */}
+          <div className="flex h-8 items-center gap-2">
+            <h1 className="text-xl leading-[26px] font-semibold">{SETTINGS_TABS[index].label}</h1>
+            <div ref={setSlot} className="contents" />
           </div>
           <div
             role="tabpanel"
             id={`${id}-panel`}
             aria-labelledby={`${id}-${tab}`}
-            className="flex flex-col gap-7 [&>*]:shrink-0"
+            className="flex flex-col gap-6 [&>*]:shrink-0"
           >
             <SettingsHeaderSlot.Provider value={slot}>{children(setTab)[tab]}</SettingsHeaderSlot.Provider>
           </div>

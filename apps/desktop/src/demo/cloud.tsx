@@ -212,7 +212,7 @@ ports.forEach((port, i) => {
       cloud: true,
       via: null,
       liveBrowser: false,
-      botGroups: false, botTemplates: false,
+      botGroups: false, botTemplates: false, kind: "cloud",
     },
     conn: connect(
       `ws://127.0.0.1:${port}`,

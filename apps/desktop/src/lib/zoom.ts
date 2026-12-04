@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { readLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 
@@ -11,6 +12,7 @@ function stored(): number {
 }
 
 let level = stored();
+const listeners = new Set<() => void>();
 
 /// The webview's page zoom. CSS pixels are this many window points, which is
 /// what the browser pane's native view has to be told in.
@@ -23,6 +25,7 @@ export function zoomLevel(): number {
 export function applyZoom(next = level): void {
   level = next;
   writeLocalStorage(KEY, level);
+  listeners.forEach((l) => l());
   try {
     void getCurrentWebview()
       .setZoom(level)
@@ -41,4 +44,12 @@ export function stepZoom(dir: 1 | -1 | 0): void {
   const next =
     dir > 0 ? STEPS.find((s) => s > level + 1e-6) : [...STEPS].reverse().find((s) => s < level - 1e-6);
   if (next !== undefined) applyZoom(next);
+}
+
+/// The zoom as React state, so Settings follows a chord as well as its own buttons.
+export function useZoom(): number {
+  return useSyncExternalStore((l) => {
+    listeners.add(l);
+    return () => void listeners.delete(l);
+  }, zoomLevel);
 }

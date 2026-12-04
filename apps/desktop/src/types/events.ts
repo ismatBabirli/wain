@@ -2396,7 +2396,14 @@ botGroups: boolean,
  * The server makes a bot from a template (#192). False until it first
  * connects, and from one older.
  */
-botTemplates: boolean, };
+botTemplates: boolean, 
+/**
+ * What machine it is, for Settings' icon: the live welcome's word, else
+ * the last one saved, else `Server`.
+ */
+kind: ServerKind, };
+
+export type ServerKind = "mac" | "linux" | "windows" | "boat" | "cloud" | "server";
 
 export type ServerStatus = "connecting" | "connected" | "disconnected";
 

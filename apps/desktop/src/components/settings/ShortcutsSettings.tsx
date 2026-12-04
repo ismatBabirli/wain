@@ -1,7 +1,10 @@
-import { useId, useRef, useState } from "react";
-import { RotateCcw } from "lucide-react";
+import { useId, useRef, useState, type ReactNode } from "react";
+import { RotateCcw, Search } from "lucide-react";
 
+import { PointerIcon } from "@/components/WainIcons";
+import SettingsHeaderAction from "@/components/settings/headerAction";
 import SettingRow from "@/components/settings/SettingRow";
+import { Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import ShortcutKeys, { DigitKeys } from "@/components/ShortcutKeys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -74,6 +77,21 @@ function digitRowFor(e: KeyboardEvent, chord: { meta: boolean; alt: boolean; shi
   );
 }
 
+/// One shortcut's row in its group's card: the name, and its keys at the end.
+/// No tile, since the keys already say what the row is.
+function KeyRow({ label, children, below }: { label: string; children: ReactNode; below?: ReactNode }) {
+  return (
+    <div className="flex flex-col">
+      <div aria-hidden data-divider className="mx-3.5 h-px bg-hairline" />
+      <div className="flex min-h-10 items-center justify-between gap-4 py-2 pr-2.5 pl-3.5">
+        <span className="truncate text-ui text-foreground">{label}</span>
+        <span className="flex shrink-0 items-center gap-0.5">{children}</span>
+      </div>
+      {below && <div className="-mt-1 flex flex-col gap-1 px-3.5 pb-2.5">{below}</div>}
+    </div>
+  );
+}
+
 /// One row for a modifier set bound over a run of digits.
 ///
 /// Records modifiers alone: everything held is collected, and the set is taken
@@ -89,11 +107,20 @@ function DigitRow({ id, label, slots }: { id: DigitChordId; label: string; slots
     peak.current = null;
     setRecording(false);
   };
+  // ⌘⇧3/4/5 never reach the app.
+  const screenshots = IS_MAC && mods.meta && mods.shift && !mods.ctrl && !mods.alt && slots >= 3;
   return (
-    <div className="-mx-2 flex flex-col rounded-md px-2 hover:bg-sidebar-accent/50">
-      <div className="flex min-h-7 items-center justify-between gap-4">
-        <span className="text-ui text-foreground/70">{label}</span>
-        <span className="flex items-center gap-0.5">
+    <KeyRow
+      label={label}
+      below={
+        (refused || screenshots) && (
+          <>
+            {refused && <p className="text-ui text-destructive">{refused}</p>}
+            {screenshots && <p className="text-ui text-muted-foreground">macOS keeps ⌘ Shift 3, 4 and 5 for screenshots.</p>}
+          </>
+        )
+      }
+    >
           {!sameMods(mods, fallback) && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -159,14 +186,7 @@ function DigitRow({ id, label, slots }: { id: DigitChordId; label: string; slots
               <DigitKeys id={id} />
             )}
           </button>
-        </span>
-      </div>
-      {refused && <p className="text-ui text-destructive">{refused}</p>}
-      {/* ⌘⇧3/4/5 never reach the app. */}
-      {IS_MAC && mods.meta && mods.shift && !mods.ctrl && !mods.alt && slots >= 3 && (
-        <p className="text-ui text-muted-foreground">macOS keeps ⌘ Shift 3, 4 and 5 for screenshots.</p>
-      )}
-    </div>
+    </KeyRow>
   );
 }
 
@@ -211,55 +231,52 @@ export default function ShortcutsSettings({ onOpenIsland }: { onOpenIsland: () =
   const hints = useShortcutHints();
 
   return (
-    <div className="flex flex-col gap-5">
-      <SettingRow
-        id={hintsId}
-        label="Show shortcut hints"
-        description="Keys in the sidebar, tooltips and menus. The shortcuts work either way."
-      >
-        <Switch id={hintsId} checked={hints} onCheckedChange={setShortcutHints} />
-      </SettingRow>
-      <Input
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-        // Escape empties the field first; the page's own Escape listener
-        // honours `defaultPrevented`, so leaving takes a second press.
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && query) {
-            e.preventDefault();
-            setQuery("");
-          }
-        }}
-        placeholder="Search shortcuts"
-        aria-label="Search shortcuts"
-        spellCheck={false}
-      />
-      {islandShown && (
-        <p className="text-ui text-muted-foreground">
-          {/* Off a Mac the screenshot key is fixed, so only the open key is a pick. */}
-          {IS_MAC ? "Wain Island's open and screenshot keys are under" : "Wain Island's open key is under"}{" "}
-          <button
-            type="button"
-            onClick={onOpenIsland}
-            className="cursor-pointer text-foreground underline-offset-4 hover:underline"
+    <>
+      <SettingsHeaderAction>
+        <span className="ml-auto flex items-center gap-2">
+          <span className="relative flex items-center">
+            <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+            <Input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              // Escape empties the field first; the page's own Escape listener
+              // honours `defaultPrevented`, so leaving takes a second press.
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && query) {
+                  e.preventDefault();
+                  setQuery("");
+                }
+              }}
+              placeholder="Search shortcuts"
+              aria-label="Search shortcuts"
+              spellCheck={false}
+              className="h-7 w-50 pl-8 text-ui"
+            />
+          </span>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!anyOverride}
+            onClick={() => {
+              resetAllChords();
+              resetAllMods();
+            }}
           >
-            Island
-          </button>
-          .
-        </p>
-      )}
-      {shown.length === 0 && !islandShown && <p className="text-ui text-muted-foreground">No shortcut matches.</p>}
+            Reset all
+          </Button>
+        </span>
+      </SettingsHeaderAction>
+      <SettingsCard>
+        <SettingRow id={hintsId} icon={<PointerIcon />} label="Show shortcut hints" description="Keys in the sidebar, tooltips and menus">
+          <Switch id={hintsId} checked={hints} onCheckedChange={setShortcutHints} />
+        </SettingRow>
+      </SettingsCard>
+      {shown.length === 0 && !islandShown && <p className="px-0.5 text-ui text-muted-foreground">No shortcut matches.</p>}
       {shown.map(({ group, rows, digits }) => (
-        <section key={group} className="flex flex-col gap-1.5">
-          <h2 className="text-ui font-medium text-foreground">{group}</h2>
+        <SettingsSection key={group} title={group}>
+          <SettingsCard>
           {rows.map(({ id, label }) => (
-            // The hovered row takes the sidebar's hover fill, so the eye can
-            // follow one label across to its keys. Dimming the rest was tried
-            // and flickered as the pointer crossed the gaps between rows.
-            <div key={id} className="-mx-2 flex flex-col rounded-md px-2 hover:bg-sidebar-accent/50">
-              <div className="flex min-h-7 items-center justify-between gap-4">
-                <span className="text-ui text-foreground/70">{label}</span>
-                <span className="flex items-center gap-0.5">
+            <KeyRow key={id} label={label} below={refused?.id === id && <p className="text-ui text-destructive">{refused.reason}</p>}>
                   {id in overrides && (
                     <Tooltip>
                       <TooltipTrigger asChild>
@@ -347,31 +364,31 @@ export default function ShortcutsSettings({ onOpenIsland }: { onOpenIsland: () =
                       <ShortcutKeys ids={[id]} />
                     )}
                   </button>
-                </span>
-              </div>
-              {refused?.id === id && (
-                <p className="text-ui text-destructive">{refused.reason}</p>
-              )}
-            </div>
+            </KeyRow>
           ))}
           {digits.map((c) => (
             <DigitRow key={c.id} id={c.id} label={c.label} slots={c.slots} />
           ))}
-        </section>
+          </SettingsCard>
+        </SettingsSection>
       ))}
-      {anyOverride && (
-        <Button
-          variant="outline"
-          size="sm"
-          className="self-start"
-          onClick={() => {
-            resetAllChords();
-            resetAllMods();
-          }}
-        >
-          Reset all to defaults
-        </Button>
-      )}
-    </div>
+      <Notes>
+        <Note>Click a shortcut&apos;s keys and press new ones. Esc keeps the old ones.</Note>
+        {islandShown && (
+          <Note>
+            {/* Off a Mac the screenshot key is fixed, so only the open key is a pick. */}
+            {IS_MAC ? "Wain Island's open and screenshot keys are under" : "Wain Island's open key is under"}{" "}
+            <button
+              type="button"
+              onClick={onOpenIsland}
+              className="cursor-pointer text-foreground underline-offset-4 hover:underline"
+            >
+              Island
+            </button>
+            .
+          </Note>
+        )}
+      </Notes>
+    </>
   );
 }
