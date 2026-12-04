@@ -14,7 +14,7 @@ import { DocTabIcon } from "@/components/DocEditing";
 import { filesDocKey } from "@/hooks/useDocs";
 import GlobeFilledIcon from "@/components/icons/GlobeFilledIcon";
 import Orb from "@/components/Orb";
-import { CHAT_MIN } from "@/components/ResizeHandle";
+import { CHAT_CARD_MIN } from "@/components/ResizeHandle";
 import ShortcutKeys from "@/components/ShortcutKeys";
 import TabMenu from "@/components/browser/TabMenu";
 import { ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -705,7 +705,7 @@ export default function ViewTabs({
         const cards = lead ? [...(lead.group?.map((m) => m.key) ?? [lead.key]), item.key] : [];
         // A chat or task card floors at the chat's width, anything else at a pane's.
         const need =
-          cards.reduce((w, k) => w + (k === "chat" || k.startsWith("task:") ? CHAT_MIN : PANE_MIN), 0) +
+          cards.reduce((w, k) => w + (k === "chat" || k.startsWith("task:") ? CHAT_CARD_MIN : PANE_MIN), 0) +
           (cards.length - 1) * SPLIT_GAP;
         const target = at && lead ? splitTarget(at.x, at.y, need) : null;
         if (target) dropSide.current = target.side;

@@ -1,3 +1,5 @@
+// First, so it reads the store before any module's load writes to it.
+import "@/lib/freshInstall";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import "streamdown/styles.css";
