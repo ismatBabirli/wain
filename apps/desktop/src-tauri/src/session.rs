@@ -1198,6 +1198,7 @@ pub async fn settle_dead_child(
     if died_mid_turn {
         forget_turn(session_id);
         if !exiting() {
+            crate::notify::note_failure(session_id);
             report(session_id, format!("(the session's process exited mid-turn: {why})"), app);
             crate::notify::crashed(session_id, why, app);
         }
@@ -4886,6 +4887,8 @@ async fn turn_needs_reader(
     let needs = crate::notify::with_everything(crate::notify::turn_end(&end), mode, &end);
     if end.failed && bot_above {
         crate::notify::watch_failure(ctx.session_id, app);
+    } else {
+        crate::notify::forget_failure(ctx.session_id);
     }
     let Some(kind) = needs else {
         crate::analytics::quiet(match (stopped, starter) {
@@ -5002,6 +5005,9 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
                 let quiet_run = crate::routines::found_nothing(said)
                     && *status == TurnStatus::Success
                     && crate::routines::is_run(ctx.session_id).await;
+                if *status == TurnStatus::Error {
+                    crate::notify::note_failure(ctx.session_id);
+                }
                 if !quiet_run && !waiting {
                     report(ctx.session_id, report_text(*status, stop_reason.as_deref(), said), app);
                 }

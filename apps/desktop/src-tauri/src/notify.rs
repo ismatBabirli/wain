@@ -505,6 +505,7 @@ pub fn crashed(session_id: &str, why: &str, app: &Sink) {
         if !bot_chat && crate::bots::in_bot_tree(&item).await {
             watch_failure(&session_id, &app);
         } else {
+            forget_failure(&session_id);
             raise(&session_id, AlertKind::Failures, "Stopped unexpectedly", Some(why), None, &app);
         }
     });
@@ -528,17 +529,32 @@ const TAKE_UP: Duration = Duration::from_secs(5 * 60);
 /// Failed tasks whose report their bot has not taken yet, by task.
 static FAILED: std::sync::Mutex<Option<HashMap<String, Instant>>> = std::sync::Mutex::new(None);
 
-/// A bot's task failed: its bot has five minutes to take the report up, or
-/// the reader hears of it (row 12: the bot's turn failed, or its machine is
-/// down).
-pub fn watch_failure(task_id: &str, app: &Sink) {
-    let at = Instant::now();
-    FAILED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(task_id.to_string(), at);
+fn failed() -> std::sync::MutexGuard<'static, Option<HashMap<String, Instant>>> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A turn failed: noted before its report is sent, since the bot can take the
+/// report up before anything awaited after the send has run.
+pub fn note_failure(task_id: &str) {
+    failed().get_or_insert_default().insert(task_id.to_string(), Instant::now());
+}
+
+/// The failure noted for `task_id` needs no watching: no bot is above it.
+pub fn forget_failure(task_id: &str) {
+    failed().get_or_insert_default().remove(task_id);
+}
+
+/// A bot's task failed: its bot has five minutes from the failure to take
+/// the report up, or the reader hears of it (row 12: the bot's turn failed,
+/// or its machine is down). Nothing to watch where the bot already took it;
+/// answers whether it watches.
+pub fn watch_failure(task_id: &str, app: &Sink) -> bool {
+    let Some(at) = failed().get_or_insert_default().get(task_id).copied() else { return false };
     let (task_id, app) = (task_id.to_string(), app.clone());
     tokio::spawn(async move {
-        tokio::time::sleep(TAKE_UP).await;
+        tokio::time::sleep(TAKE_UP.saturating_sub(at.elapsed())).await;
         let still = {
-            let mut map = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = failed();
             let map = map.get_or_insert_default();
             let still = map.get(&task_id) == Some(&at);
             if still {
@@ -550,13 +566,19 @@ pub fn watch_failure(task_id: &str, app: &Sink) {
             raise(&task_id, AlertKind::Failures, "Failed, and its bot hasn't picked it up", None, None, &app);
         }
     });
+    true
 }
 
 /// A bot took a task's report: whatever it does next, it is handling it.
 pub fn taken_up(from: Option<&MessageSender>) {
     if let Some(from) = from {
-        FAILED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().remove(&from.session_id);
+        taken_up_task(&from.session_id);
     }
+}
+
+/// A bot took `task_id`'s report, here or, acked, on its own server.
+pub fn taken_up_task(task_id: &str) {
+    forget_failure(task_id);
 }
 
 /// How long a turn may run with nothing happening before it reads as stuck.
@@ -730,6 +752,18 @@ mod tests {
     fn row_12_a_bot_failing_is_a_failure() {
         let failed = TurnEnd { failed: true, ..bot_chat(Starter::Session, false) };
         assert_eq!(turn_end(&failed), Some(Failures));
+    }
+
+    #[tokio::test]
+    async fn a_failure_its_bot_took_before_the_watch_raises_nothing() {
+        // The report can reach an idle bot before the turn's end is classified.
+        let sink = Sink::new(|_, _| {});
+        note_failure("taken-early");
+        taken_up_task("taken-early");
+        assert!(!watch_failure("taken-early", &sink));
+        note_failure("not-taken");
+        assert!(watch_failure("not-taken", &sink));
+        forget_failure("not-taken");
     }
 
     #[test]
