@@ -1,5 +1,5 @@
 import { stripSenderPrefix } from "@/lib/relay";
-import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer } from "@/lib/transcript";
+import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer, drawsSignInAnswer } from "@/lib/transcript";
 import type { AgentEvent, Harness, LearnedFile } from "@/types/events";
 import type { JsonValue } from "@/types/serde_json/JsonValue";
 
@@ -373,7 +373,8 @@ export function botItems(events: readonly AgentEvent[]): BotItem[] {
       items.push({ kind: "card", event });
     } else if (
       (p.type === "secret_answered" && drawsSecretAnswer(p.outcome)) ||
-      (p.type === "browser_login_answered" && drawsLoginAnswer(p.outcome))
+      (p.type === "browser_login_answered" && drawsLoginAnswer(p.outcome)) ||
+      (p.type === "agent_sign_in_answered" && drawsSignInAnswer(p.outcome))
     ) {
       items.push({ kind: "notice", event });
     } else if (p.type === "task_started") {

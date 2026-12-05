@@ -29,6 +29,10 @@ Once you're signed in, your message is sent and the chat says "Signed in to Clau
 
 While Cloud is picked and you have no key in use, the line under the message box says "You'll sign in to Claude on this machine."
 
+### A bot's Cloud task
+
+When a [bot](/using-wain/bots) starts a task on a new Cloud machine and you have no API key in use, the task waits and the bot's chat asks you: **Sign in to Claude**, for that task, on a new Cloud machine. **Sign in with Claude** opens the sign-in in the task's **Terminal** tab, **Use an API key** adds a key, and **×** leaves the task waiting. The task starts on its own once you sign in or add a key, and the bot's chat says "Signed in to Claude · *task* started". Add an API key to let a bot's Cloud tasks run without you.
+
 ## While it runs
 
 The task's header names its machine and the machine's state: **Starting**, **Awake**, **Paused**, **Saved**, **Waking**, **Restoring**, **Paused: out of Cloud time**, or **Deleted**. A start that failed reads **Couldn't start**.

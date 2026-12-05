@@ -2,13 +2,14 @@ import React, { useEffect, useState, useSyncExternalStore } from "react";
 import ReactDOM from "react-dom/client";
 
 import CloudMachineChip from "@/components/CloudMachineChip";
-import CloudStartCard from "@/components/chat/CloudStart";
+import CloudStartCard, { TaskSignInCard } from "@/components/chat/CloudStart";
 import EventRow from "@/components/chat/EventRow";
 import UserMessage from "@/components/chat/UserMessage";
 import { SignInHint, useSignInHint } from "@/components/composer/ComposerToolbar";
 import TerminalPane from "@/components/terminal/TerminalPane";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
+import { SecretPartiesContext, type SecretParties } from "@/hooks/useSecretParties";
 import { askSignIn, beginStart, declineSignIn, notePlaced, setStep, useCloudStart } from "@/lib/cloud";
 import { setTerminalOpener } from "@/lib/terminalUi";
 import type { AgentEvent, Harness, TerminalInfo } from "@/types/events";
@@ -18,10 +19,15 @@ import "../App.css";
 /// Agent sign-in" boards: the card under a held prompt for Claude and for
 /// Codex, its sign-in in the task's own Terminal tab, the line × leaves, the
 /// line the first prompt logs once signed in, the machine menu's Sign out,
-/// and the composer's hint while Cloud is picked. `?scene=` opens one. Everything the server would answer is faked here;
+/// and the composer's hint while Cloud is picked. `bot` is the card a bot's
+/// task on a new Cloud machine passes on to the bot's chat (board 3672-1), and
+/// `bot-lines` the lines it leaves once answered. `?scene=` opens one, `?big`
+/// the largest text. Everything the server would answer is faked here;
 /// what a button sent goes in the window title.
 
 const params = new URLSearchParams(location.search);
+// `?big` zooms to 150%, as ⌘+ does: the largest text.
+if (params.has("big")) document.documentElement.style.zoom = "1.5";
 const MACHINE = "cloud-m";
 const LINK = "https://claude.ai/oauth/authorize?code=true&state=demo";
 const LOGIN =
@@ -83,6 +89,12 @@ const log = (what: string) => {
         return { terminal: term(String(inner.sessionId)), url: inner.harness === "claude_code" ? LINK : null };
       case "cloud_agent_sign_in_cancel":
         log(`declined ${inner.harness}`);
+        return null;
+      case "decline_cloud_sign_in":
+        log(`declined for the task, card ${inner.requestId}`);
+        return null;
+      case "check_cloud_sign_in":
+        log(`asked the machine to start the task, card ${inner.requestId}`);
         return null;
       case "sign_out_agent":
         log(`sign_out_agent ${inner.harness}`);
@@ -172,7 +184,20 @@ const signedIn: AgentEvent = {
   payload: { type: "agent_signed_in", harness: "claude_code" },
 } as AgentEvent;
 
-const SCENES = ["claude", "codex", "terminal", "signed", "declined", "menu", "hint"] as const;
+const TASK = { sessionId: "task", title: "Redo the settings cards", machine: "cloud-3f2c9a1b", machineId: MACHINE, requestId: "r1" };
+const answered = (id: string, outcome: "started" | "declined"): AgentEvent =>
+  ({
+    id,
+    sessionId: "bot",
+    harness: "claude_code",
+    seq: 3,
+    ts: "2026-12-05T13:52:00Z",
+    turnId: null,
+    subagent: null,
+    payload: { type: "agent_sign_in_answered", requestId: id, harness: "claude_code", outcome, task: TASK },
+  }) as AgentEvent;
+
+const SCENES = ["claude", "codex", "terminal", "signed", "declined", "menu", "hint", "bot", "bot-lines"] as const;
 type Scene = (typeof SCENES)[number];
 
 let shown: Scene = (SCENES as readonly string[]).includes(params.get("scene") ?? "") ? (params.get("scene") as Scene) : "claude";
@@ -191,6 +216,14 @@ const useScene = () =>
   );
 // Sign in with Claude puts the task's Terminal tab up, as App does.
 setTerminalOpener(() => show("terminal"));
+const PARTIES: SecretParties = {
+  botOf: () => ({ id: "bot", title: "Designer" }),
+  open: (party) => log(`opened ${party.title}`),
+  browserOf: (id) => id,
+  showBrowser: () => {},
+  showChat: () => {},
+  showTerminal: () => show("terminal"),
+};
 
 function Held({ sessionId }: { sessionId: string }) {
   const start = useCloudStart(sessionId);
@@ -207,7 +240,14 @@ function Chat({ scene }: { scene: Scene }) {
   return (
     <div className="mx-auto flex w-full max-w-[768px] flex-col gap-[14px] px-4 pt-[26px] pb-10">
       <p className="text-center text-xs text-muted-foreground">Today 13:48</p>
-      {scene === "signed" ? (
+      {scene === "bot" ? (
+        <TaskSignInCard chatId="bot" requestId="r1" harness="claude_code" task={TASK} />
+      ) : scene === "bot-lines" ? (
+        <>
+          <EventRow event={answered("a1", "started")} resultByCallId={new Map()} />
+          <EventRow event={answered("a2", "declined")} resultByCallId={new Map()} />
+        </>
+      ) : scene === "signed" ? (
         <>
           <UserMessage text={PROMPT} />
           <EventRow event={signedIn} resultByCallId={new Map()} />
@@ -279,7 +319,9 @@ function Demo() {
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <TooltipProvider>
-      <Demo />
+      <SecretPartiesContext.Provider value={PARTIES}>
+        <Demo />
+      </SecretPartiesContext.Provider>
     </TooltipProvider>
   </React.StrictMode>,
 );

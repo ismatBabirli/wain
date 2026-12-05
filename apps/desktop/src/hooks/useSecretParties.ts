@@ -20,6 +20,9 @@ export type SecretParties = {
   /// Back to a session's chat, where a login card's Done in the app's own
   /// browser returns the reader to the card (#210).
   showChat: (sessionId: string) => void;
+  /// Opens a session on one of its terminals, as a Cloud sign-in card's Sign
+  /// in does for a bot's task (#257).
+  showTerminal: (sessionId: string, terminalId: string) => void;
 };
 
 export const SecretPartiesContext = createContext<SecretParties>({
@@ -28,6 +31,7 @@ export const SecretPartiesContext = createContext<SecretParties>({
   browserOf: (sessionId) => sessionId,
   showBrowser: () => {},
   showChat: () => {},
+  showTerminal: () => {},
 });
 
 export function useSecretParties(): SecretParties {

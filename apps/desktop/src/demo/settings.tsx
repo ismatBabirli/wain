@@ -177,14 +177,20 @@ if (params.get("org")) localStorage.setItem("wain.cloudOrg", params.get("org")!)
 else localStorage.removeItem("wain.cloudOrg");
 const SITE = "https://www.wainhq.com";
 // Your accounts (#257): `?accounts=none` has no keys, `claude` a Claude key in
-// use and Codex on each machine. The site's own rules: a save makes the key
+// use and Codex on each machine, `both` a key for each, as Vault's Cloud keys
+// board draws them. The site's own rules: a save makes the key
 // the way, and a refused paste never echoes it.
 const PROVIDERS = [
   { provider: "anthropic", name: "Anthropic", agent: "claude_code", agentName: "Claude", fits: /^sk-ant-[A-Za-z0-9_-]{20,}$/ },
   { provider: "openai", name: "OpenAI", agent: "codex", agentName: "Codex", fits: /^sk-(?!ant-)[A-Za-z0-9_-]{20,}$/ },
 ] as const;
+const claudeKey = { anthropic: { last4: "4f2a", addedAt: "2026-12-01T10:00:00Z", on: true } };
 const keys: Record<string, { last4: string; addedAt: string; on: boolean }> =
-  params.get("accounts") === "claude" ? { anthropic: { last4: "4f2a", addedAt: "2026-12-01T10:00:00Z", on: true } } : {};
+  params.get("accounts") === "claude"
+    ? claudeKey
+    : params.get("accounts") === "both"
+      ? { ...claudeKey, openai: { last4: "9c1e", addedAt: "2026-12-02T10:00:00Z", on: true } }
+      : {};
 const accountView = (p: (typeof PROVIDERS)[number]) => {
   const k = keys[p.provider];
   const { fits: _, ...rest } = p;

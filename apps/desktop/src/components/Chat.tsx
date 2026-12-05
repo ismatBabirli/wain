@@ -18,6 +18,7 @@ import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
 import TerminalNeedsYou from "@/components/chat/TerminalNeedsYou";
 import LoginRequest from "@/components/chat/LoginRequest";
+import { TaskSignInCard } from "@/components/chat/CloudStart";
 import { SecretCard } from "@/components/chat/SecretRequest";
 import { ReactionsContext, type Reactions } from "@/components/chat/Reactions";
 import Reasoning from "@/components/chat/Reasoning";
@@ -395,7 +396,9 @@ export default function Chat({
   const asks = useMemo(
     () =>
       archived
-        ? pendingAsks.filter((a) => a.type !== "secret_requested" && a.type !== "browser_login_requested")
+        ? pendingAsks.filter(
+            (a) => a.type !== "secret_requested" && a.type !== "browser_login_requested" && a.type !== "agent_sign_in_requested",
+          )
         : pendingAsks,
     [archived, pendingAsks],
   );
@@ -996,6 +999,14 @@ export default function Chat({
                   site={ask.site}
                   url={ask.url}
                   app={ask.app}
+                  task={ask.task}
+                />
+              ) : ask.type === "agent_sign_in_requested" ? (
+                <TaskSignInCard
+                  key={ask.requestId}
+                  chatId={session.sessionId}
+                  requestId={ask.requestId}
+                  harness={ask.harness}
                   task={ask.task}
                 />
               ) : ask.type === "questions_asked" ? (

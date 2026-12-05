@@ -1022,6 +1022,29 @@ describe("a login card", () => {
   });
 });
 
+describe("a Cloud sign-in card in a bot's chat", () => {
+  const task = { sessionId: "t", title: "Redo the settings cards", machine: "cloud-1", machineId: "m", requestId: "tr" };
+  const asked = (seq: number, requestId: string) =>
+    event(seq, { type: "agent_sign_in_requested", requestId, harness: "claude_code", task });
+  const answered = (seq: number, requestId: string, outcome: "started" | "declined" | "gone") =>
+    event(seq, { type: "agent_sign_in_answered", requestId, harness: "claude_code", outcome, task });
+  const pending = (events: AgentEvent[]) => buildTranscript(events, false).pendingAsks.map((a) => a.requestId);
+
+  it("stays open past its turn and closes on its own answer", () => {
+    expect(pending([prompt(0, "redo them on Cloud", false), asked(1, "r"), completed(2)])).toEqual(["r"]);
+    for (const outcome of ["started", "declined", "gone"] as const) {
+      expect(pending([asked(0, "r"), answered(1, "r", outcome)])).toEqual([]);
+    }
+  });
+
+  it("draws a line when the task started or the reader declined, out of the fold", () => {
+    const rows = (["started", "declined", "gone"] as const).map((o) => rendersRow(answered(0, "r", o)));
+    expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, false, false]);
+    const { turns } = buildTranscript([prompt(0, "go", false), asked(1, "r"), answered(2, "r", "started"), completed(3)], false);
+    expect(turns[0].cards.map((c) => c.payload.type)).toEqual(["agent_sign_in_answered"]);
+  });
+});
+
 describe("a restart's line", () => {
   // The cut turn never closes: the line lands in its work, then the hidden
   // resume prompt opens the next turn.

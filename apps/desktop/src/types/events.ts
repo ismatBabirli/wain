@@ -490,7 +490,7 @@ app?: boolean,
  * Set on the bot's side: the card is this task's on another machine,
  * whose browser Log in drives.
  */
-task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "notify_set", 
+task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "agent_sign_in_requested", requestId: string, harness: Harness, task: SecretTask, } | { "type": "agent_sign_in_answered", requestId: string, harness: Harness, outcome: SignInOutcome, task: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "notify_set", 
 /**
  * A session id, or `bot:<id>`.
  */
@@ -3074,6 +3074,11 @@ approvalPolicy: PermissionMode | null, sandbox: string | null, writableRoots: Ar
  * How the reader chose to sign in, passed through to the site.
  */
 export type SignInMethod = "github" | "google" | "email";
+
+/**
+ * How a Cloud sign-in card closed. Only `started` and `declined` draw a line.
+ */
+export type SignInOutcome = "started" | "declined" | "gone" | "other";
 
 /**
  * What [`start`] answers: the page the app opens in the browser.

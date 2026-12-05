@@ -1,17 +1,26 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { X } from "lucide-react";
 import { useEffect, useState } from "react";
+
 
 import { ApiKeyDialog } from "@/components/settings/CloudAccounts";
 import Spinner from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useSecretParties } from "@/hooks/useSecretParties";
+import { trackFeature } from "@/lib/analytics";
 import { chatTime } from "@/lib/botTranscript";
 import { declineSignIn, duration, startSignIn, type CloudStart, type StartStep, type StepState } from "@/lib/cloud";
 import type { BotStart, BotStartStep } from "@/lib/cloudBots";
 import { accountOf, loadCloudAccounts, SIGN_IN_NAME, type CloudAccount } from "@/lib/cloudAccounts";
 import { AGENT_LABELS } from "@/lib/model";
+import { isModClick } from "@/lib/platform";
+import { useServers } from "@/lib/servers";
+import { setPlace } from "@/lib/terminalUi";
+import { adoptTerminal } from "@/lib/terminals";
+import { invoke, LOCAL, serverOfSession, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
-import type { Harness } from "@/types/events";
+import type { Harness, SecretTask, TerminalInfo } from "@/types/events";
 
 /// A Cloud task's start, in steps, under its waiting prompt (#256): the
 /// machine made, the repo cloned, the agent started. A failed start crosses
@@ -212,15 +221,7 @@ function SignInCard({ start, harness, onReady }: { start: CloudStart; harness: H
           {AGENT_LABELS[harness]} on this Cloud machine needs you to sign in. Your sign-in stays on this machine. Wain never sees
           or keeps it.
         </p>
-        {harness === "codex" && (
-          <div className="mt-0.5 flex items-start gap-1.5 rounded-lg bg-surface-raised px-2.5 py-2 text-code leading-5 text-foreground">
-            <svg viewBox="0 0 24 24" className="mt-[3px] size-3.5 shrink-0" aria-hidden>
-              <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" />
-              <path d="M12 11v5M12 7.5v.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-            </svg>
-            First turn on device code sign-in in ChatGPT's settings.
-          </div>
-        )}
+        {harness === "codex" && <DeviceCodeNote />}
         {said && <p className="text-code leading-5 text-destructive">{said}</p>}
       </div>
       <div className="flex items-center gap-2">
@@ -234,6 +235,156 @@ function SignInCard({ start, harness, onReady }: { start: CloudStart; harness: H
       </div>
       {adding && <ApiKeyDialog account={adding} onClose={() => setAdding(null)} onSaved={onReady} />}
     </div>
+  );
+}
+
+/// Sign in to Claude (or Codex) in a bot's chat, for its task held on a new
+/// Cloud machine (#257): the task waits there until the agent can sign in.
+/// Sign in runs the agent's own login in the task's Terminal tab, Use an API
+/// key adds one to the Vault, and either lets the task start; × leaves it
+/// waiting. Drawn to "Agent sign-in — Bot chat, card passed on from a task on
+/// a new Cloud machine" (3672-1) in Paper ("Wain — Design System" › Desktop).
+export function TaskSignInCard({
+  chatId,
+  requestId,
+  harness,
+  task,
+}: {
+  chatId: string;
+  requestId: string;
+  harness: Harness;
+  task: SecretTask;
+}) {
+  const parties = useSecretParties();
+  const servers = useServers();
+  const name = SIGN_IN_NAME[harness] ?? AGENT_LABELS[harness];
+  const bot = parties.botOf(chatId);
+  const [adding, setAdding] = useState<CloudAccount | null>(null);
+  const [busy, setBusy] = useState<"sign_in" | "decline" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const act = (what: "sign_in" | "decline", work: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(what);
+    setError(null);
+    work()
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setBusy(null));
+  };
+  // The task's own machine: known once its sessions were listed here, or by
+  // its id where This Mac's server started it.
+  const machine = (): ServerId | null => {
+    const known = serverOfSession(task.sessionId);
+    if (known !== LOCAL) return known;
+    return servers.some((s) => s.id === task.machineId) ? task.machineId : null;
+  };
+  const signIn = () =>
+    act("sign_in", async () => {
+      const server = machine();
+      if (!server) throw new Error(`Can't reach ${task.machine} from here. Use an API key instead.`);
+      trackFeature("cloud_sign_in_started");
+      const { terminal, url } = await invoke<{ terminal: TerminalInfo | null; url: string | null }>(
+        "cloud_agent_sign_in",
+        { harness, sessionId: task.sessionId },
+        server,
+      );
+      // Signed in there already: the machine starts the task once asked.
+      if (!terminal) return invoke("check_cloud_sign_in", { sessionId: chatId, requestId });
+      adoptTerminal(terminal, server);
+      setPlace(terminal.id, "tab");
+      parties.showTerminal(task.sessionId, terminal.id);
+      if (url) void openUrl(url).catch(console.error);
+    });
+  const useKey = () => {
+    setError(null);
+    loadCloudAccounts()
+      .then((list) => {
+        const account = accountOf(list, harness);
+        if (account) setAdding(account);
+      })
+      .catch((e) => setError(String(e)));
+  };
+  const keyAdded = () =>
+    void invoke("check_cloud_sign_in", { sessionId: chatId, requestId }).catch((e) => setError(String(e)));
+  const decline = () => act("decline", () => invoke("decline_cloud_sign_in", { sessionId: chatId, requestId }));
+  return (
+    <div className="flex w-[512px] max-w-full flex-col gap-[18px] self-start rounded-2xl bg-card px-[15px] pt-[13px] pb-[15px] shadow-[inset_0_0_0_1px_var(--border)]">
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-start gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-1.5">
+            <SignInGlyph className="mt-0.5 size-4 text-foreground" />
+            <h3 className="text-code leading-5 font-medium text-foreground">Sign in to {name}</h3>
+          </div>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="Don't sign in"
+                onClick={decline}
+                disabled={!!busy}
+                className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-(--fill-soft,var(--muted)) hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+              >
+                <X className="size-3.5" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Don't sign in</TooltipContent>
+          </Tooltip>
+        </div>
+        <p className="text-code leading-5 text-muted-foreground">
+          {AGENT_LABELS[harness]} on this Cloud machine needs you to sign in. Your sign-in stays on this machine. Wain never sees
+          or keeps it.
+        </p>
+        <button
+          type="button"
+          onClick={(e) => parties.open({ id: task.sessionId, title: task.title, machine: task.machine }, isModClick(e))}
+          className="flex min-w-0 cursor-pointer items-start gap-1.5 self-start text-left text-code leading-5 text-muted-foreground hover:text-foreground"
+        >
+          <CloudGlyph className="mt-[3px] size-3.5" />
+          <span className="min-w-0 wrap-anywhere">for {task.title}, on a new Cloud machine</span>
+        </button>
+        {harness === "codex" && <DeviceCodeNote />}
+        <p className="text-code leading-5 text-foreground">
+          Add an API key to let {bot ? `${bot.title}'s` : "your bots'"} Cloud tasks run without you.
+        </p>
+        {error && <p className="text-code leading-5 text-destructive">{error}</p>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button onClick={signIn} disabled={!!busy}>
+          <SignInGlyph className="size-4" />
+          {busy === "sign_in" ? "Opening…" : `Sign in with ${harness === "codex" ? "ChatGPT" : name}`}
+        </Button>
+        <Button variant="outline" onClick={useKey} disabled={!!busy}>
+          Use an API key
+        </Button>
+      </div>
+      {adding && <ApiKeyDialog account={adding} onClose={() => setAdding(null)} onSaved={keyAdded} />}
+    </div>
+  );
+}
+
+/// Codex's device code sign-in is off in ChatGPT until the user turns it on.
+function DeviceCodeNote() {
+  return (
+    <div className="mt-0.5 flex items-start gap-1.5 rounded-lg bg-surface-raised px-2.5 py-2 text-code leading-5 text-foreground">
+      <svg viewBox="0 0 24 24" className="mt-[3px] size-3.5 shrink-0" aria-hidden>
+        <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" />
+        <path d="M12 11v5M12 7.5v.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      </svg>
+      First turn on device code sign-in in ChatGPT's settings.
+    </div>
+  );
+}
+
+export function CloudGlyph({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={cn("shrink-0", className)} aria-hidden>
+      <path
+        d="M7 19.5a5 5 0 0 1-.7-9.95A6.5 6.5 0 0 1 18.6 9a4.75 4.75 0 0 1-.6 10.5Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }
 
@@ -261,7 +412,7 @@ export function SignedInLine({ harness }: { harness: Harness }) {
   );
 }
 
-function SignInGlyph({ className }: { className?: string }) {
+export function SignInGlyph({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" className={cn("shrink-0", className)} aria-hidden>
       <path d={SIGN_IN_ICON} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />

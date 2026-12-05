@@ -202,7 +202,7 @@ pub async fn run(port: u16) -> Result<()> {
     let beat_sink = sink.clone();
     tokio::spawn(async move {
         if let Some(sandbox) = crate::cloud_machine::sandbox().await {
-            tokio::spawn(crate::cloud_agents::keep_keys());
+            tokio::spawn(crate::cloud_agents::keep_keys(beat_sink.clone()));
             crate::cloud_machine::heartbeat(beat_home, sandbox, beat_sink).await;
         }
     });
@@ -700,6 +700,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::remote_asks::forget_unanswered(&held).await;
     crate::secrets::start().await;
     crate::browser_ask::start().await;
+    crate::cloud_held::start().await;
     // Awaited, so a client connecting next is sent the terminals it left.
     crate::terminal::start(sink.clone()).await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
@@ -1183,13 +1184,14 @@ impl Live {
         // transcript: these are already there, and only mark who is waiting.
         let secrets = crate::secrets::open_cards();
         let logins = crate::browser_ask::open_cards();
+        let sign_ins = crate::cloud_held::open_cards();
         let browsers: Vec<&Value> = self.browsers.values().collect();
         // Whether this machine's sessions browse in its app's own browser right
         // now, which no client can see from here (#210); `app_browser` moves it.
         let app_browser = host_browser();
         // Held by the terminal module, which outlives every connection.
         let terminals = crate::terminal::infos();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers, "appBrowser": app_browser, "terminals": terminals })
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "signIns": sign_ins, "browsers": browsers, "appBrowser": app_browser, "terminals": terminals })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -1201,6 +1203,7 @@ impl Live {
                 .filter_map(|a| a["sessionId"].as_str().map(String::from))
                 .chain(crate::secrets::asking())
                 .chain(crate::browser_ask::asking())
+                .chain(crate::cloud_held::asking())
                 .chain(crate::terminal::asking())
                 .collect(),
             tasks: ids(&self.tasks),
@@ -2406,6 +2409,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Log in is the live view's take; Done answers the card there.
         decline_browser_login(session_id: String, request_id: String) =>
             crate::browser_ask::decline_browser_login(session_id, request_id, sink).await;
+        // A bot's task held on a new Cloud machine for its agent's sign-in (#257).
+        decline_cloud_sign_in(session_id: String, request_id: String) =>
+            crate::cloud_held::decline_cloud_sign_in(session_id, request_id, sink).await;
+        check_cloud_sign_in(session_id: String, request_id: String) =>
+            crate::cloud_held::check_cloud_sign_in(session_id, request_id).await;
         // A card asking for the app's own browser: Done is the app's to send.
         finish_browser_login(session_id: String) => crate::browser_ask::finish_browser_login(session_id, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
@@ -2462,6 +2470,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // A bot's server declining its task's ask to log in (#168).
         browser_login_deliver(session_id: String, request_id: String) =>
             crate::browser_ask::deliver_decline(session_id, request_id, sink).await;
+        // A bot's server passing on the user's decline of a held start (#257).
+        cloud_sign_in_deliver(session_id: String, request_id: String) =>
+            crate::cloud_held::deliver_decline(session_id, request_id).await;
         // A bot's server answering its task's ask for a secret: the value
         // rides this call alone and goes straight to a one-time file.
         secret_deliver(session_id: String, request_id: String, value: Option<String>) =>
