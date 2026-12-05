@@ -692,8 +692,9 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
     };
     let creates = matches!(request, Request::CreateSession(_));
     let starts = creates || matches!(request, Request::StartDraft(_));
-    if machine == elsewhere::CLOUD && !creates {
-        bail!("only `wain session new` takes --machine cloud — a cloud task's own machine is named on its row");
+    let placing = machine == elsewhere::CLOUD || machine == elsewhere::BOAT;
+    if placing && !creates {
+        bail!("only `wain session new` takes --machine {machine} — a cloud task's own machine is named on its row");
     }
     let asks_bot = match &request {
         Request::SendToBot(send) if send.ask => Some(send.bot.clone()),
@@ -705,8 +706,8 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
     if asks_bot.is_some() && forward.sender.is_some() {
         forward.ask = Some(crate::remote_asks::mint());
     }
-    let placed = match machine == elsewhere::CLOUD {
-        true => Some(elsewhere::start_cloud(forward.origin.as_deref()).await?),
+    let placed = match placing {
+        true => Some(elsewhere::start_cloud(forward.origin.as_deref(), machine).await?),
         false => None,
     };
     let machine = placed.as_deref().unwrap_or(machine);
@@ -915,17 +916,23 @@ pub(crate) mod elsewhere {
     /// composer's Cloud pick starts one.
     pub const CLOUD: &str = "cloud";
 
-    /// Starts a cloud machine and clones the project there, answering the
-    /// machine's id. The app starts it, since it holds Wain Cloud's key and
-    /// connections and writes the machine into `servers.json` once connected.
-    pub async fn start_cloud(origin: Option<&str>) -> Result<String> {
+    /// `--machine boat`: the same, on the user's own Boat account (#260),
+    /// which Boat bills.
+    pub const BOAT: &str = "boat";
+
+    /// Starts a machine for one task, on Wain Cloud or on `host` `boat`, and
+    /// clones the project there, answering the machine's id. The app starts
+    /// it, since it holds Wain Cloud's key and connections and writes the
+    /// machine into `servers.json` once connected.
+    pub async fn start_cloud(origin: Option<&str>, host: &str) -> Result<String> {
         let slug = origin
             .and_then(|o| o.strip_prefix("github.com/"))
             .filter(|slug| slug.split('/').count() == 2)
             .ok_or_else(|| anyhow!("Cloud runs projects with a GitHub remote — pass --project <repo path> for one"))?;
-        let id = match crate::serve::host_call("start_cloud_machine", serde_json::Value::Null).await {
+        let what = if host == BOAT { "a machine on your Boat" } else { "a cloud machine" };
+        let id = match crate::serve::host_call("start_cloud_machine", json!({ "host": host })).await {
             Some(Ok(id)) => id.as_str().unwrap_or_default().to_string(),
-            Some(Err(e)) => bail!("couldn't start a cloud machine: {}", e.as_str().unwrap_or(&e.to_string())),
+            Some(Err(e)) => bail!("couldn't start {what}: {}", e.as_str().unwrap_or(&e.to_string())),
             None => bail!("Wain Cloud starts machines through the Wain app — open it and try again"),
         };
         let cloned = async {
@@ -1586,12 +1593,12 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
             }
         }
         "island_links" => serde_json::to_value(crate::servers::island_links()).map_err(|e| e.to_string()),
-        // `wain session new --machine cloud`, which the server cannot start
-        // itself: the cloud connections and their `servers.json` rows are the app's.
-        // Refused while off, since a machine started then is never listed and
-        // its start would only time out.
+        // `wain session new --machine cloud` or `boat`, which the server cannot
+        // start itself: the cloud connections and their `servers.json` rows are
+        // the app's. Refused while off, since a machine started then is never
+        // listed and its start would only time out.
         "start_cloud_machine" => match crate::servers::cloud_info().await.on {
-            true => crate::servers::start_cloud_machine().await.map(serde_json::Value::from),
+            true => crate::servers::start_cloud_machine(args["host"].as_str().map(str::to_string)).await.map(serde_json::Value::from),
             false => Err("Wain Cloud is off. Turn it on in Settings, Servers.".into()),
         },
         "drop_cloud_machine" => {
