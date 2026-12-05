@@ -77,6 +77,7 @@ class TabNav(
     val startBot: (server: String, botId: String) -> Unit,
     val openCloudStart: (String) -> Unit,
     val openSettings: (String?) -> Unit,
+    val openCloudSettings: () -> Unit,
     val addServer: (scan: Boolean) -> Unit,
     val openPulls: () -> Unit,
     val openIssues: () -> Unit,
@@ -154,7 +155,8 @@ fun TabsScreen(tab: Tab, pick: (Tab) -> Unit, nav: TabNav, wide: Boolean, detail
     }
     if (machines) MachinesSheet(nav, openUsage = { machines = false; usage = true }) { machines = false }
     if (usage) UsageSheet { usage = false }
-    if (newTask) NewTaskSheet(nav.openSession, nav.openCloudStart) { newTask = false }
+    // Fix leaves the sheet for Settings → Cloud; the prompt stays in the draft for when it opens again.
+    if (newTask) NewTaskSheet(nav.openSession, nav.openCloudStart, fixBoat = { newTask = false; nav.openCloudSettings() }) { newTask = false }
     // Each swaps the sheet for another rather than stacking one on it.
     if (newBot) TemplateSheet(
         close = { newBot = false },

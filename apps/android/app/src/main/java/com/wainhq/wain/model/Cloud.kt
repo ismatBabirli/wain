@@ -12,7 +12,8 @@ import kotlin.math.max
 // so it asks the server that does (`cloud_state`, `place_cloud_task`, `cloud_machines`,
 // `wake_cloud_machine`, and Settings → Cloud's `cloud_github`/`cloud_github_repos`), and
 // reaches each task's machine through that server's relay, where `machines_shared` marks
-// it `cloud`. iOS's CloudTask.swift, word for word.
+// it `cloud`. The reader's own Boat (#260) comes the same way, as `cloud_boat`. iOS's
+// CloudTask.swift, word for word.
 
 @Serializable
 data class CloudRefusal(val code: String, val message: String)
@@ -48,9 +49,50 @@ data class CloudState(
     val sizes: List<CloudSize>? = null,
     val defaultSize: String? = null,
     val lastSize: String? = null,
+    /** The size last picked on the reader's own Boat (#260). */
+    val lastBoatSize: String? = null,
     val orgs: List<CloudOrg>? = null,
     val repo: CloudRepoState? = null,
 )
+
+/**
+ * `cloud_boat` (#260): the reader's own Boat account, null until one is connected, whether Sign in
+ * with Boat and tasks on a Boat are set up on the site, and the Cloud terms in force with whether
+ * the reader accepted them. A site from before the terms sends none.
+ */
+@Serializable
+data class BoatState(
+    val signIn: Boolean? = null,
+    val available: Boolean? = null,
+    val terms: Terms? = null,
+    val boat: BoatAccount? = null,
+) {
+    @Serializable
+    data class Terms(val version: String, val accepted: Boolean)
+}
+
+@Serializable
+data class BoatAccount(
+    val way: String,
+    val account: Account,
+    /** Boat refused the key, or the sign-in ended: only connecting again helps. */
+    val broken: Broken? = null,
+    /** Boat didn't answer just now, which changes nothing on the connection. */
+    val unreachable: Boolean? = null,
+    /** Cloud's sizes Boat offers this account, or null where it didn't say. */
+    val sizes: List<String>? = null,
+    val tasks: List<BoatTask>? = null,
+) {
+    @Serializable
+    data class Account(val id: String, val name: String)
+
+    @Serializable
+    data class Broken(val reason: String, val message: String)
+}
+
+/** A task with its machine on the reader's Boat, as Remove lists it. */
+@Serializable
+data class BoatTask(val id: String, val repo: String, val title: String? = null, val state: String)
 
 /** One task's machine as `cloud_machines` lists it: never its address or token. */
 @Serializable
@@ -62,6 +104,10 @@ data class CloudMachine(
     val state: String? = null,
     val phase: String = "",
     val pausedFor: String? = null,
+    /** `boat` on the reader's own Boat account (#260), which bills it. */
+    val host: String? = null,
+    /** Set on a Boat machine while Wain can't use that Boat: removed, or its key or sign-in refused. */
+    val unreachable: CloudRefusal? = null,
     val seconds: Double? = null,
     val cents: Double? = null,
     val perHourCents: Double? = null,
@@ -114,6 +160,13 @@ data class CloudAccountAnswer(val account: CloudAccount)
 
 /** The machine menu's Cloud row: its second line, whether it can be picked, and Connect GitHub. */
 data class CloudRow(val line: String, val greyed: Boolean, val connect: Boolean, val org: CloudOrg?)
+
+/**
+ * The machine menu's Your Boat row (#260): its second line, whether it can be picked, and whether
+ * Fix, which opens Settings → Cloud, is what helps. [org] is whose GitHub access clones the repo;
+ * Boat bills nobody, so an org's plan or credit never greys it.
+ */
+data class BoatRow(val line: String, val greyed: Boolean, val fix: Boolean, val org: CloudOrg?, val sizes: List<String>)
 
 /** A saved task's deletion line, or a deleted one's. */
 data class CloudNotice(val line: String, val deleted: Boolean)
@@ -177,10 +230,52 @@ object CloudText {
         return CloudRow("${org.name} · ${dollars(org.leftCents ?: 0.0)} left", greyed = false, connect = false, org = org)
     }
 
+    const val BILLED_BY_BOAT = "Billed by Boat"
+    const val COULDNT_REACH_BOAT = "Couldn't reach Boat"
+    const val REMOVE_ONLY = "Remove only keeps those machines on Boat, and the tasks can't reach them until you connect again."
+    // TODO(#260): the Cloud terms step, once its boards are drawn: show the terms and send their
+    // version with the connect. Until then a reader who hasn't accepted them is told this.
+    const val TERMS_FIRST = "Accept the Wain Cloud terms to connect your Boat."
+
+    /** Settings → Cloud's Boat row: who it is connected as, why it broke, or not connected. */
+    fun boatDetail(a: BoatAccount?): String {
+        a ?: return "Not connected"
+        a.broken?.let { return it.message }
+        val who = "Connected as ${a.account.name}"
+        return if (a.unreachable == true) "$who · $COULDNT_REACH_BOAT" else who
+    }
+
+    /** "2 tasks have machines on your Boat.": the Remove confirm's line. */
+    fun boatTasks(n: Int): String = if (n == 1) "1 task has its machine on your Boat." else "$n tasks have machines on your Boat."
+
+    /**
+     * The Your Boat row, the desktop's `boatRow`: hidden with no connection, Boat not set up on the
+     * site, or a repo none of the reader's orgs holds (the Cloud row says why); greyed with Fix where
+     * only connecting again helps; greyed alone while Boat doesn't answer.
+     */
+    fun boatRow(b: BoatState?, s: CloudState?): BoatRow? {
+        val account = b?.boat ?: return null
+        if (b.available != true || s == null || !s.signedIn || s.repo?.refused != null) return null
+        val orgs = s.orgs.orEmpty()
+        val holders = s.repo?.let { r -> orgs.filter { it.id in r.orgIds.orEmpty() } } ?: orgs
+        val first = holders.firstOrNull() ?: return null
+        val org = holders.firstOrNull { it.id == s.repo?.payer } ?: first
+        account.broken?.let { return BoatRow(it.message, greyed = true, fix = true, org = org, sizes = emptyList()) }
+        val sizes = account.sizes
+        if (account.unreachable == true || sizes == null) return BoatRow(COULDNT_REACH_BOAT, greyed = true, fix = false, org = org, sizes = emptyList())
+        if (sizes.isEmpty()) return BoatRow("Boat offers none of Cloud's sizes", greyed = true, fix = false, org = org, sizes = emptyList())
+        return BoatRow(BILLED_BY_BOAT, greyed = false, fix = false, org = org, sizes = sizes)
+    }
+
+    /** The size a Boat pick starts on: the last picked on the Boat where Boat still offers it, else Cloud's default where offered, else the first. */
+    fun boatSize(s: CloudState?, sizes: List<String>): String? =
+        listOfNotNull(s?.lastBoatSize, s?.defaultSize).firstOrNull { it in sizes } ?: sizes.firstOrNull()
+
     /** The header's state word. `local` is the phone's own: a wake or a start under way. */
     fun state(m: CloudMachine?, local: String? = null): String {
         local?.let { return it }
         m ?: return "Starting"
+        if (m.unreachable != null && m.phase != "deleted") return "Can't reach"
         return when (m.phase) {
             "awake" -> if (m.state == "starting") "Starting" else "Awake"
             "paused" -> if (m.pausedFor == "no_credit") "Paused: out of Cloud time" else "Paused"
@@ -190,12 +285,18 @@ object CloudText {
         }
     }
 
-    /** Time awake and cost so far, counted on from the read while it runs: "Awake 2 h 10 min · $0.43". */
+    /**
+     * Time awake and cost so far, counted on from the read while it runs: "Awake 2 h 10 min · $0.43".
+     * On the reader's Boat, which bills it, no cost, and only while awake.
+     */
     fun spend(m: CloudMachine, readAtMs: Long, nowMs: Long): String {
+        m.unreachable?.let { return it.message }
         val running = m.phase == "awake" && m.state != "starting"
         val extra = if (running) max(0L, nowMs - readAtMs) / 1000.0 else 0.0
+        val awake = "Awake ${duration((m.seconds ?: 0.0) + extra)}"
+        if (m.host == "boat") return if (m.phase == "awake") awake else "Wakes on your next message"
         val cents = (m.cents ?: 0.0) + (m.perHourCents ?: 0.0) * extra / 3600
-        return "Awake ${duration((m.seconds ?: 0.0) + extra)} · ${dollars(cents)}"
+        return "$awake · ${dollars(cents)}"
     }
 
     /** A saved task's line once its org is inside the 7-day warning, or a deleted one's. */
@@ -224,9 +325,10 @@ object CloudText {
     /** "API key ····4f2a · in your Vault", or the way it signs in without one. */
     fun accountLine(a: CloudAccount): String = a.key?.let { "API key ····${it.last4} · in your Vault" } ?: "Signs in on each machine"
 
-    /** "These are yours, not Plorigo's." ahead of the desktop's line, as the phones draw it. */
-    fun accountsNote(org: String?): String {
-        val line = "API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them."
+    /** "These are yours, not Plorigo's." ahead of the desktop's line, as the phones draw it; Boat's part only under its row. */
+    fun accountsNote(org: String?, boat: Boolean = false): String {
+        val bills = if (boat) "Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat." else "Anthropic and OpenAI bill you for them."
+        val line = "API keys let your bots' Cloud tasks run without you. $bills"
         return org?.let { "These are yours, not $it's. $line" } ?: line
     }
 

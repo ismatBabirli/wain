@@ -200,7 +200,7 @@ async fn bot_notice(bot_id: &str, text: String, sink: &crate::sink::Sink) {
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn notice(session: &store::SessionIndexItem, text: String, sink: &crate::sink::Sink) {
-    let payload = crate::events::AgentEventPayload::Notice { text, model: None };
+    let payload = crate::events::AgentEventPayload::Notice { text, model: None, routine: None };
     if let Err(e) = crate::session::manager().post_event(&session.session_id, session.harness, payload, sink).await {
         eprintln!("[remote asks notice err] {e:#}");
     }

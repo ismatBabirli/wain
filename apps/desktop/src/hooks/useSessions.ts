@@ -1567,10 +1567,18 @@ const handleAnswerQuestions = async (
 /// The empty composer pointed at a bot's folder, for a bot with no chat yet.
 /// Not `handleSelectProject`: that remembers the pick, and a bot is no project.
 /// `stance` is the bot's own, set without becoming the reader's default.
-const handleNewBotSession = (path: string, stance?: ApprovalPolicy) => {
+/// A bot's first chat, aimed at its folder. `controls` are the picks a bot on
+/// Cloud's start carries, set through the raw setters as a session's are; a
+/// start itself has no folder yet.
+const handleNewBotSession = (
+  path: string | null,
+  stance?: ApprovalPolicy,
+  controls?: Pick<SessionIndexItem, "harness" | "model" | "effort" | "permissionMode" | "fast">,
+) => {
   handleNewSession();
-  setProjectPath(path);
-  if (stance) setPermissionModeState(stance);
+  if (path) setProjectPath(path);
+  if (controls) restoreSessionControls({ ...controls, sessionId: "" });
+  else if (stance) setPermissionModeState(stance);
 };
 
 const handleNewSession = () => {
@@ -2907,7 +2915,19 @@ useEffect(() => {
               // Counted here because a Linux server sends no analytics of its own.
               void invoke("track_feature", { feature: "browser_login_asked" }).catch(() => {});
             }
-            if (agentEvent.payload.type === "secret_answered" || agentEvent.payload.type === "browser_login_answered") {
+            if (agentEvent.payload.type === "agent_sign_in_requested") {
+              const { requestId } = agentEvent.payload;
+              setSecretAsks((prev) => {
+                const cur = prev[agentEvent.sessionId] ?? [];
+                return cur.includes(requestId) ? prev : { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
+              });
+              announceAsk(agentEvent.sessionId, "Needs a sign-in");
+            }
+            if (
+              agentEvent.payload.type === "secret_answered" ||
+              agentEvent.payload.type === "browser_login_answered" ||
+              agentEvent.payload.type === "agent_sign_in_answered"
+            ) {
               const { requestId } = agentEvent.payload;
               setSecretAsks((prev) => {
                 const cur = prev[agentEvent.sessionId];
@@ -3187,7 +3207,7 @@ const missedFromTail = async (sessionId: string, held: AgentEvent[]) => {
 /// statuses are that server's to say, and its socket never dropped.
 useEffect(() => {
   const listenerPromise = listen<LiveState>("live_state", ({ payload, server }) => {
-    const { asks, tasks, secrets = [], logins = [] } = payload;
+    const { asks, tasks, secrets = [], logins = [], signIns = [] } = payload;
     for (const e of [...asks, ...tasks]) noteSession(e.sessionId, server);
     const ours = (sessionId: string) => serverOfSession(sessionId) === server;
     const without = <T,>(map: Record<string, T>): Record<string, T> =>
@@ -3212,9 +3232,13 @@ useEffect(() => {
       }
     }
     const secretOpen: Record<string, string[]> = {};
-    for (const card of [...secrets, ...logins]) {
+    for (const card of [...secrets, ...logins, ...signIns]) {
       noteSession(card.sessionId, server);
-      if (card.payload.type === "secret_requested" || card.payload.type === "browser_login_requested")
+      if (
+        card.payload.type === "secret_requested" ||
+        card.payload.type === "browser_login_requested" ||
+        card.payload.type === "agent_sign_in_requested"
+      )
         (secretOpen[card.sessionId] ??= []).push(card.payload.requestId);
     }
     for (const id of new Set([...Object.keys(asksBySessionRef.current), ...Object.keys(secretAsksRef.current)])) {

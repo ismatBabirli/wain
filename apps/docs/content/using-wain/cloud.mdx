@@ -29,6 +29,10 @@ Once you're signed in, your message is sent and the chat says "Signed in to Clau
 
 While Cloud is picked and you have no key in use, the line under the message box says "You'll sign in to Claude on this machine."
 
+### A bot's Cloud task
+
+When a [bot](/using-wain/bots) starts a task on a new Cloud machine and you have no API key in use, the task waits and the bot's chat asks you: **Sign in to Claude**, for that task, on a new Cloud machine. **Sign in with Claude** opens the sign-in in the task's **Terminal** tab, **Use an API key** adds a key, and **×** leaves the task waiting. The task starts on its own once you sign in or add a key, and the bot's chat says "Signed in to Claude · *task* started". Add an API key to let a bot's Cloud tasks run without you.
+
 ## While it runs
 
 The task's header names its machine and the machine's state: **Starting**, **Awake**, **Paused**, **Saved**, **Waking**, **Restoring**, **Paused: out of Cloud time**, or **Deleted**. A start that failed reads **Couldn't start**.
@@ -99,7 +103,7 @@ On a task on your Boat:
 - Settling the task deletes its machine on Boat. If Boat can't be reached then, the machine is left to Boat, which stops it at its own idle limit.
 - If you remove your Boat and keep the task's machine, the title bar reads **Can't reach** and a line above the composer says "Can't reach your Boat. This task's machine is still on Boat. Connect again to pick up where it left off." **Connect again** opens Settings → Cloud.
 
-Your Boat is on the desktop and the command line for now, not on iPhone or Android.
+On iPhone and Android, open **New task** and tap the machine. **Your Boat** sits under Cloud, reading "Billed by Boat", and picking it puts "Your Boat" on the Machine row. **Size** then lists only the sizes Boat offers you, starting on the size you last picked on your Boat. When the row is greyed because Boat refused the key or the sign-in ended, **Fix** opens Settings → Cloud. A task on your Boat reads "Your Boat" under its title, and tapping it shows "Billed by Boat" and how long the machine has been awake, with no cost.
 
 ## Bots on Cloud
 

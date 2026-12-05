@@ -217,10 +217,13 @@ import {
   botAsks,
   endBotStart,
   holdBotMessage,
+  setBotStartHarness,
   startCloudBot,
   useBotStarts,
+  type BotAgent,
   type CloudBotAsk,
 } from "@/lib/cloudBots";
+import { stanceFor } from "@/lib/permission";
 import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoat";
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
@@ -1544,6 +1547,9 @@ function App() {
   const [tasksCollapsed, setTasksCollapsed] = useLocalStorage("wain.tasksCollapsed", false);
   // A bot clicked while the settled list was up, opened once the active side lands.
   const [botWaiting, setBotWaiting] = useState<Bot | null>(null);
+  // A template's picks from its start's toolbar, by bot path, for its first
+  // chat whenever that opens: the start may end with the reader elsewhere.
+  const firstPicks = useRef(new Map<string, BotAgent>());
   const openBot = (bot: Bot) => {
     if (archivedShown) {
       setShowArchived(false);
@@ -1558,7 +1564,9 @@ function App() {
     );
     goToSession(() =>
       // A template bot starts on Auto, whatever stance the reader's own default.
-      chat ? void handleSelectSessionIndexItem(chat.sessionId) : handleNewBotSession(bot.path, bot.template ? "auto" : undefined),
+      chat
+        ? void handleSelectSessionIndexItem(chat.sessionId)
+        : handleNewBotSession(bot.path, bot.template ? "auto" : undefined, firstPicks.current.get(bot.path)),
     );
   };
   const [openedUnread, setOpenedUnread] = useState<string | null>(null);
@@ -1584,11 +1592,17 @@ function App() {
     startAsks.current.delete(key);
     const held = endBotStart(key)?.held;
     if (held) setHeldSends((h) => ({ ...h, [done.bot.path]: held }));
+    if (ask.first) firstPicks.current.set(done.bot.path, ask.first);
     if (openStartRef.current !== key) return;
     setOpenStart(null);
     const chat = done.chat;
     if (chat) goToSession(() => void handleSelectSessionIndexItem(chat.sessionId));
     else openBot(done.bot);
+  };
+  /// The composer on a start: the agent its chat starts on, which its toolbar changes.
+  const showStartControls = (key: string) => {
+    const ask = startAsks.current.get(key);
+    handleNewBotSession(null, ask?.template ? "auto" : undefined, ask?.agent ?? ask?.first);
   };
 
   /// New bot or a template with Cloud picked: the dialog has closed, and the
@@ -1598,7 +1612,7 @@ function App() {
     startAsks.current.set(key, { ...ask, key });
     beginBotStart({ key, name: ask.name, avatar: ask.avatar, harness: ask.harness });
     goToSession(() => {
-      handleNewSession();
+      showStartControls(key);
       setOpenStart(key);
     });
     void runBotStart(key);
@@ -4129,6 +4143,18 @@ function App() {
   useEffect(() => {
     if (selectedSessionId) setOpenStart(null);
   }, [selectedSessionId]);
+  // A start's toolbar is the composer's, and what it picks is what the bot's
+  // chat starts on: `startCloudBot` reads `ask.agent` only at its agent step.
+  useEffect(() => {
+    const key = startShown?.key;
+    const ask = key ? startAsks.current.get(key) : undefined;
+    if (!key || !ask) return;
+    const agent = { harness, model: modelId, effort, fast, permissionMode: stanceFor(harness, permissionMode) };
+    if (ask.template) ask.first = agent;
+    else ask.agent = agent;
+    ask.harness = harness;
+    setBotStartHarness(key, harness);
+  }, [startShown?.key, harness, modelId, effort, fast, permissionMode]);
   // The message held through a start goes once that bot's chat is on screen;
   // a turn already running queues it.
   useEffect(() => {
@@ -4407,6 +4433,14 @@ function App() {
       setViewTabs((prev) => ({ ...prev, [id]: "chat" }));
       void handleSelectSessionIndexItem(id);
     },
+    showTerminal: (id, terminalId) => {
+      const flip = () => {
+        setTerminalLit((prev) => ({ ...prev, [id]: terminalId }));
+        setViewTabs((prev) => ({ ...prev, [id]: "terminal" }));
+      };
+      if (id === selectedSessionId) return flip();
+      void (selectedBot ? openTask(id) : handleSelectSessionIndexItem(id)).then(flip);
+    },
   };
 
   const paneChat: PaneChat = {
@@ -4604,7 +4638,7 @@ function App() {
           openStartKey={pageOpen ? undefined : startShown?.key}
           onOpenStart={(key) =>
             goToSession(() => {
-              handleNewSession();
+              showStartControls(key);
               setOpenStart(key);
             })
           }
@@ -5375,7 +5409,7 @@ function App() {
             )
           }
           toolbar={
-            startShown ? undefined : <ComposerToolbar
+            <ComposerToolbar
               server={activeServer}
               harness={harness}
               onHarnessChange={setHarness}
@@ -5414,7 +5448,7 @@ function App() {
               tasks={selectedBot ? { counts: taskCount, onOpen: () => showPanel("tasks") } : undefined}
               isNewSession={!selectedSessionId}
               agentSwitch={!!selectedBot}
-              bot={newBot}
+              bot={!!newBot || !!startShown}
               busy={busy}
             />
           }

@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.wainhq.wain.model.AgentAvailability
+import com.wainhq.wain.model.BoatRow
 import com.wainhq.wain.model.CloudOrg
 import com.wainhq.wain.model.CloudRow
 import com.wainhq.wain.model.CloudText
@@ -109,6 +110,9 @@ class NewTask(private val store: Store, context: Context) {
     /** The repo a Cloud task clones, `owner/name`. */
     var cloudRepo by mutableStateOf(prefs.getString("cloudRepo", null))
         private set
+    /** Your Boat picked rather than Wain Cloud (#260); read only while [cloud] is. */
+    var boat by mutableStateOf(prefs.getBoolean("boat", false))
+        private set
     /** The size picked here; null runs the one picked last anywhere, else the default. */
     var cloudSize by mutableStateOf<String?>(null)
     /** Who pays, where two orgs hold the repo. The server remembers it once a start uses it. */
@@ -121,23 +125,46 @@ class NewTask(private val store: Store, context: Context) {
     val onCloud: Boolean
         get() {
             val id = store.cloud.server ?: return false
-            return cloud && bot == null && store.serverState[id] == ConnState.Connected && cloudRow != null
+            // Your Boat stands while its connection does, whatever the repo: going by the repo's
+            // answer would move `cloudAsk`, which asks again, which could bring it back.
+            val boatHeld = store.cloud.boat?.boat != null && store.cloud.boat?.available == true
+            return cloud && bot == null && store.serverState[id] == ConnState.Connected && cloudRow != null && (!boat || boatHeld)
         }
+    /** The task goes to a machine on the reader's own Boat (#260), which Boat bills. */
+    val onBoat: Boolean get() = onCloud && boat
+    val boatRow: BoatRow? get() = CloudText.boatRow(store.cloud.boat, store.cloud.state)
     /** The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo. */
     val cloudAsk: String? get() = if (onCloud) cloudRepo else held.firstOrNull { it.path == cwd }?.let { githubSlug(it.remote) }
     val cloudRow: CloudRow? get() = CloudText.row(store.cloud.state, cloudOrg)
-    val size: String? get() = cloudSize ?: store.cloud.state?.lastSize ?: store.cloud.state?.defaultSize
-    val payer: CloudOrg? get() = store.cloud.state?.let { CloudText.payer(it, cloudOrg) }
+    val size: String?
+        get() {
+            val s = store.cloud.state
+            if (onBoat) {
+                val sizes = boatRow?.sizes.orEmpty()
+                return cloudSize?.takeIf { it in sizes } ?: CloudText.boatSize(s, sizes)
+            }
+            return cloudSize ?: s?.lastSize ?: s?.defaultSize
+        }
+    /** Who pays on Cloud; on a Boat, which bills nobody, the org whose GitHub access clones the repo. */
+    val payer: CloudOrg? get() = if (onBoat) boatRow?.org else store.cloud.state?.let { CloudText.payer(it, cloudOrg) }
     /** Two orgs hold the repo and neither is picked or remembered. */
-    val asksPayer: Boolean get() = store.cloud.state?.let { CloudText.asksPayer(it, cloudOrg) } == true
+    val asksPayer: Boolean get() = !onBoat && store.cloud.state?.let { CloudText.asksPayer(it, cloudOrg) } == true
 
     /** Picks Cloud, carrying the local project's repo over where it has one on GitHub. */
-    fun pickCloud() {
+    fun pickCloud() = pickCloud(toBoat = false)
+
+    /** Picks Your Boat (#260) the same way. */
+    fun pickBoat() = pickCloud(toBoat = true)
+
+    private fun pickCloud(toBoat: Boolean) {
         if (!cloud) cloudAsk?.let { pickCloudRepo(it) }
+        // Sizes differ between the two: a Boat may not offer what was picked on Cloud.
+        if (boat != toBoat) cloudSize = null
         bot = null
         cloud = true
+        boat = toBoat
         failure = null
-        prefs.edit().putBoolean("cloud", true).apply()
+        prefs.edit().putBoolean("cloud", true).putBoolean("boat", toBoat).apply()
     }
 
     fun pickCloudRepo(slug: String) {
@@ -211,7 +238,10 @@ class NewTask(private val store: Store, context: Context) {
             // An unread availability lets Start stand: `send_msg` refuses a missing agent itself, in words.
             val agentOk = agent?.available == true || server?.let { agentsFailed[it] } == true
             val modelsOk = models[modelsKey] != null || modelsFailed[modelsKey] == true
-            if (onCloud) return !sending && hasText && cloudRepo != null && size != null && cloudRow?.greyed == false && modelsOk
+            if (onCloud) {
+                val greyed = if (onBoat) boatRow?.greyed else cloudRow?.greyed
+                return !sending && hasText && cloudRepo != null && size != null && greyed == false && modelsOk
+            }
             return !sending && hasText && (cwd != null || clone != null && bot == null) && agentOk && modelsOk
         }
 
@@ -453,6 +483,7 @@ class NewTask(private val store: Store, context: Context) {
                 "permissionMode" to Picks.stanceFor(harness, stance),
                 "fast" to (fast && Picks.offersFast(harness, model)),
             ),
+            host = if (onBoat) "boat" else null,
         )
         store.cloud.begin(start)
         store.scope.launch { store.runCloudStart(start) }

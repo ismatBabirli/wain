@@ -135,6 +135,8 @@ private sealed interface Page {
     data object Secrets : Page
     data object Cloud : Page
     data class CloudRepos(val pick: CloudReposPick) : Page
+    data class CloudProjectPage(val ref: CloudProjectRef) : Page
+    data class CloudAddProject(val server: String, val org: CloudOrg) : Page
     data class Licence(val component: com.wainhq.wain.model.Licences.Component) : Page
 }
 
@@ -143,8 +145,9 @@ private sealed interface Page {
  * to Settings itself, as on iOS.
  */
 @Composable
-fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {}, notifications: () -> Unit = {}, add: () -> Unit) {
-    val pages = remember { mutableStateListOf<Page>(Page.Root).apply { if (focus != null) add(Page.Server(focus)) } }
+fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {}, notifications: () -> Unit = {}, openCloud: Boolean = false, add: () -> Unit) {
+    // Opened on Cloud, back leaves Settings at once: there is no Settings page under it to return to.
+    val pages = remember { mutableStateListOf<Page>(if (openCloud) Page.Cloud else Page.Root).apply { if (focus != null) add(Page.Server(focus)) } }
     fun pop() = if (pages.size > 1) { pages.removeAt(pages.lastIndex); Unit } else back()
     BackHandler(onBack = ::pop)
     LaunchedEffect(Unit) { Releases.refresh() }
@@ -179,8 +182,12 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
         Page.Terminal -> SettingsPage("Terminal", ::pop) { TerminalSettings { pages.add(Page.ExtraKeys) } }
         Page.ExtraKeys -> SettingsPage("Extra keys", ::pop) { ExtraKeysSettings() }
         Page.Secrets -> SecretsSettings(::pop)
-        Page.Cloud -> CloudSettings(::pop) { pages.add(Page.CloudRepos(it)) }
+        Page.Cloud -> CloudSettings(::pop, repos = { pages.add(Page.CloudRepos(it)) }, project = { pages.add(Page.CloudProjectPage(it)) },
+            addProject = { server, org -> pages.add(Page.CloudAddProject(server, org)) })
         is Page.CloudRepos -> CloudRepos(page.pick, ::pop)
+        is Page.CloudProjectPage -> CloudProjectSetup(page.ref, ::pop)
+        // Added: the new project's page takes Add project's place, so back goes to Cloud.
+        is Page.CloudAddProject -> AddCloudProject(page.server, page.org, ::pop) { pages[pages.lastIndex] = Page.CloudProjectPage(it) }
         Page.Licences -> SettingsPage("Open source licences", ::pop) { LicenceList { pages.add(Page.Licence(it)) } }
         is Page.Licence -> SettingsPage(page.component.name, ::pop) { LicenceText(page.component) }
     }

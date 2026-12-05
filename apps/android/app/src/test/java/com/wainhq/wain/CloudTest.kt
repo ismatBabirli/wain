@@ -119,6 +119,7 @@ class CloudTest {
             "These are yours, not Plorigo's. API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.",
             words.accountsNote("Plorigo"),
         )
+        assertTrue(words.accountsNote("Plorigo", boat = true).endsWith("Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat."))
         assertTrue(words.keyPage("openai").startsWith("https://platform.openai.com/"))
     }
 

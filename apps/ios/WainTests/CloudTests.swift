@@ -100,6 +100,7 @@ final class CloudTests: XCTestCase {
         XCTAssertEqual(answer.accounts.map(CloudText.accountLine), ["API key ····4f2a · in your Vault", "Signs in on each machine"])
         XCTAssertEqual(CloudText.accountsNote(org: "Plorigo"),
                        "These are yours, not Plorigo's. API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.")
+        XCTAssertTrue(CloudText.accountsNote(org: "Plorigo", boat: true).hasSuffix("Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat."))
         XCTAssertEqual(CloudText.keyPage("openai")?.host, "platform.openai.com")
     }
 

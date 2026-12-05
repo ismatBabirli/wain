@@ -24,7 +24,6 @@ import { lockedMidTurn } from "@/lib/liveControls";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
   ApprovalPolicy,
-  Bot,
   BranchList,
   Effort,
   Harness,
@@ -99,9 +98,10 @@ type ComposerToolbarProps = {
   /// A bot's chat, which can move to another agent mid-conversation: the next
   /// send starts a new session there with the conversation handed over.
   agentSwitch?: boolean;
-  /// A bot's first chat, which draws no project pickers: it runs in its own
-  /// folder rather than in a repo, and the header already names the bot.
-  bot?: Bot;
+  /// A bot's first chat, or a bot on Cloud still starting, which draws no
+  /// project pickers: it runs in its own folder rather than in a repo, and
+  /// the header already names the bot.
+  bot?: boolean;
 
   /// Whether this session's turn is in flight. Only the fx provider switch
   /// reads it — it is the one control here that moves the child on the click

@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -66,6 +68,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
@@ -81,8 +84,10 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.cloneOffers
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.NEW_SESSION
+import com.wainhq.wain.store.Analytics
 import com.wainhq.wain.store.NewTask
 import com.wainhq.wain.model.CloudOrg
+import com.wainhq.wain.model.CloudSize
 import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.store.connectGithubUrl
 import com.wainhq.wain.store.loadCloudRepos
@@ -99,7 +104,7 @@ import kotlinx.coroutines.launch
 val LocalNewTask = compositionLocalOf<NewTask> { error("No NewTask provided") }
 
 /** What the sheet shows: the picks, or one of the pages a pick swaps it to. */
-private enum class TaskPage { Main, Project, Agent, Base, Clone, Attach, Models, CloudProject, Payer }
+private enum class TaskPage { Main, Project, Agent, Base, Clone, Attach, Models, CloudProject, Payer, Setup }
 
 /**
  * New task, from the FAB or the rail (#35): the prompt and its mic, then Run by, Machine,
@@ -110,7 +115,7 @@ private enum class TaskPage { Main, Project, Agent, Base, Clone, Attach, Models,
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, dismiss: () -> Unit) {
+fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, fixBoat: () -> Unit, dismiss: () -> Unit) {
     val store = LocalStore.current
     val task = LocalNewTask.current
     val scope = rememberCoroutineScope()
@@ -125,6 +130,20 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     LaunchedEffect(task.cloudAsk) { store.refreshCloud(task.cloudAsk) }
     // "Which organization pays?" opened by Start goes on to start once answered.
     var thenStart by remember { mutableStateOf(false) }
+    // The no-base notice's target while one is due (#259), and the project Set up opened.
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("cloud", Context.MODE_PRIVATE) }
+    var notice by remember { mutableStateOf<BaseNoticeTarget?>(null) }
+    var setting by remember { mutableStateOf<CloudProjectRef?>(null) }
+    // Asked again on coming back from Set up, and whenever the repo or who pays moves.
+    LaunchedEffect(task.onCloud, task.onBoat, task.cloudRepo, task.payer?.id, page == TaskPage.Setup) {
+        if (page != TaskPage.Setup) {
+            // The old repo's target must not sit behind the new repo's name while this is asked.
+            notice = null
+            // Bases are Wain Cloud's: a task on the reader's Boat (#260) starts bare either way.
+            notice = if (task.onCloud && !task.onBoat) BaseNotice.due(store, prefs, store.cloud.server, task.cloudRepo, task.payer?.id) else null
+        }
+    }
     // The checkout the branch row speaks for; read again whenever the place moves.
     LaunchedEffect(server, cwd, task.bot, task.clone) {
         branches = null
@@ -164,7 +183,11 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         // A page takes Back for itself, to step out to the picks.
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = page == TaskPage.Main),
     ) {
-        val back = { page = when (page) { TaskPage.Models -> TaskPage.Agent; TaskPage.Clone, TaskPage.Attach -> TaskPage.Project; else -> TaskPage.Main } }
+        val back = {
+            // Leaving who pays without a pick must not start the task on a later pick.
+            if (page == TaskPage.Payer) thenStart = false
+            page = when (page) { TaskPage.Models -> TaskPage.Agent; TaskPage.Clone, TaskPage.Attach -> TaskPage.Project; else -> TaskPage.Main }
+        }
         val pickCloud = {
             task.pickCloud()
             // Two orgs hold the repo: who pays is asked as its own step.
@@ -172,7 +195,28 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         }
         BackHandler(page != TaskPage.Main) { back() }
         when (page) {
-            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud, ::start, dismiss)
+            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud,
+                {
+                    // Counted on the press: start() runs again once who pays is picked.
+                    if (notice != null && task.onCloud) Analytics.feature("cloud_base_notice_start")
+                    start()
+                }, fixBoat, dismiss,
+                notice = notice.takeIf { task.onCloud && !task.onBoat },
+                setUp = {
+                    Analytics.feature("cloud_base_notice_setup")
+                    val s = store.cloud.server
+                    val repo = task.cloudRepo
+                    val target = notice
+                    if (s != null && repo != null && target != null) scope.launch {
+                        val ref = BaseNotice.open(store, s, repo, target)
+                        if (ref != null) { setting = ref; page = TaskPage.Setup } else task.failure = "Couldn't add $repo to Cloud projects."
+                    }
+                },
+                skip = {
+                    Analytics.feature("cloud_base_notice_skip")
+                    task.cloudRepo?.let { ProjectText.skip(prefs, it) }
+                    notice = null
+                })
             TaskPage.Project -> if (task.onCloud) CloudProjectPage(task, back) else ProjectPage(task, back) { page = it }
             TaskPage.CloudProject -> CloudProjectPage(task, back)
             TaskPage.Payer -> PayerPage(task, back) {
@@ -181,6 +225,7 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
                 thenStart = false
             }
             TaskPage.Agent -> AgentPage(task, back) { page = TaskPage.Models }
+            TaskPage.Setup -> setting?.let { ref -> Box(Modifier.fillMaxSize()) { CloudProjectSetup(ref, back) } } ?: LaunchedEffect(Unit) { page = TaskPage.Main }
             TaskPage.Base -> branches?.let { BasePage(task, it, back) } ?: LaunchedEffect(Unit) { page = TaskPage.Main }
             TaskPage.Models -> Pane { ModelLibrary(task.list, task.harness, back) }
             TaskPage.Clone, TaskPage.Attach -> server?.let { s ->
@@ -205,7 +250,8 @@ private fun Pane(content: @Composable () -> Unit) {
 @Composable
 private fun Picks(
     task: NewTask, branches: BranchList?, branchError: String?, setBranches: (BranchList) -> Unit, setError: (String?) -> Unit,
-    open: (TaskPage) -> Unit, pickCloud: () -> Unit, start: () -> Unit, dismiss: () -> Unit,
+    open: (TaskPage) -> Unit, pickCloud: () -> Unit, start: () -> Unit, fixBoat: () -> Unit, dismiss: () -> Unit,
+    notice: BaseNoticeTarget?, setUp: () -> Unit, skip: () -> Unit,
 ) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
@@ -217,7 +263,9 @@ private fun Picks(
     val server = task.server
     val machine = server?.let { store.name(it) }
     val onCloud = task.onCloud
+    val onBoat = task.onBoat
     val row = task.cloudRow
+    val boat = task.boatRow
     // At the largest text the rows carry their whole value, as Paper's "largest text" draws them.
     val large = LocalDensity.current.fontScale >= 1.5f
     fun connect(org: CloudOrg) {
@@ -272,9 +320,9 @@ private fun Picks(
         }
         // A bot's task runs on the bot's machine, in its folder, with no worktree.
         Box {
-            PickLine({ VectorIcon(if (onCloud) Icons.Outlined.Cloud else Icons.Outlined.Dns) }, "Machine",
-                if (onCloud) "Cloud" else machine ?: "None connected", enabled = task.bot == null,
-                note = row?.line?.takeIf { onCloud && large }) { machines = true }
+            PickLine({ if (onBoat) Glyph24 { boatGlyph(Wain.secondary) } else VectorIcon(if (onCloud) Icons.Outlined.Cloud else Icons.Outlined.Dns) },
+                "Machine", if (onBoat) "Your Boat" else if (onCloud) "Cloud" else machine ?: "None connected", enabled = task.bot == null,
+                note = (if (onBoat) boat?.line else row?.line)?.takeIf { onCloud && large }) { machines = true }
             DropdownMenu(machines, { machines = false }, containerColor = Wain.raised) {
                 // Cloud first, with its org and balance or why it can't be picked.
                 if (row != null) {
@@ -295,10 +343,29 @@ private fun Picks(
                         { pickCloud(); machines = false },
                         enabled = !row.greyed,
                         leadingIcon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = if (row.greyed) Wain.tertiary else Wain.secondary) },
-                        trailingIcon = { if (onCloud) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
+                        trailingIcon = { if (onCloud && !onBoat) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
                     )
-                    HorizontalDivider(color = Wain.hairline)
                 }
+                // The reader's own Boat beside Cloud, billed by Boat, or why it can't be picked.
+                if (row != null && boat != null) DropdownMenuItem(
+                    {
+                        Column(Modifier.padding(vertical = 8.dp)) {
+                            Text("Your Boat", style = Wain.Font.body.copy(color = if (boat.greyed) Wain.tertiary else Wain.text))
+                            Text(boat.line, style = Wain.Font.footnote.copy(color = if (boat.greyed) Wain.tertiary else Wain.secondary))
+                            if (boat.fix) Text("Fix",
+                                Modifier.padding(top = 8.dp).clip(CircleShape).background(Wain.card).clickable {
+                                    machines = false
+                                    fixBoat()
+                                }.padding(horizontal = 14.dp, vertical = 8.dp),
+                                style = Wain.Font.footnoteStrong.copy(color = Wain.text))
+                        }
+                    },
+                    { task.pickBoat(); machines = false },
+                    enabled = !boat.greyed,
+                    leadingIcon = { Glyph24(20.dp) { boatGlyph(if (boat.greyed) Wain.tertiary else Wain.secondary) } },
+                    trailingIcon = { if (onBoat) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
+                )
+                if (row != null) HorizontalDivider(color = Wain.hairline)
                 for (s in task.connected) DropdownMenuItem(
                     { Text(s.name, style = Wain.Font.body) }, { task.pickServer(s.id); machines = false },
                     leadingIcon = { Icon(Icons.Outlined.Dns, null, Modifier.size(20.dp), tint = Wain.secondary) },
@@ -308,15 +375,18 @@ private fun Picks(
         }
         if (onCloud) Box {
             // The sizes, the default marked and those past the payer's plan greyed with the plan they need.
+            // On a Boat, the ones Boat offers, none blocked: Boat bills them.
             val state = store.cloud.state
-            val blocked = task.payer?.blocked.orEmpty()
+            val blocked = if (onBoat) emptyMap() else task.payer?.blocked.orEmpty()
+            val offered = if (onBoat) boat?.sizes.orEmpty().map { CloudSize(it, CloudText.sizeName(it, state?.sizes.orEmpty()) ?: it) }
+                else state?.sizes.orEmpty()
             PickLine({ VectorIcon(Icons.Outlined.Memory) }, "Size", CloudText.sizeName(task.size, state?.sizes.orEmpty()).orEmpty()) { sizes = true }
             DropdownMenu(sizes, { sizes = false }, containerColor = Wain.raised) {
-                for (sz in state?.sizes.orEmpty()) DropdownMenuItem(
+                for (sz in offered) DropdownMenuItem(
                     {
                         Column(Modifier.padding(vertical = 6.dp)) {
                             Text(sz.name, style = Wain.Font.body)
-                            val line = blocked[sz.id] ?: "Default".takeIf { sz.id == state?.defaultSize }
+                            val line = blocked[sz.id] ?: "Default".takeIf { sz.id == state?.defaultSize && !onBoat }
                             line?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.secondary)) }
                         }
                     },
@@ -347,6 +417,10 @@ private fun Picks(
         PickLine({ AgentMark(task.harness, 20.dp, Wain.secondary) }, "Agent",
             listOfNotNull(task.model?.label ?: task.modelId.ifEmpty { Picks.agentLabels[task.harness] ?: task.harness }, task.effort?.let { Picks.effortLabels[it] ?: it })
                 .joinToString(" · ")) { open(TaskPage.Agent) }
+        val noticeRepo = task.cloudRepo
+        if (notice != null && noticeRepo != null) Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
+            BaseNoticeCard(noticeRepo, !task.sending, setUp, skip)
+        }
 
         task.failure?.let {
             Text(it,
@@ -371,7 +445,11 @@ private fun Picks(
                     CircularProgressIndicator(Modifier.size(16.dp), color = Wain.onPrimary, strokeWidth = 2.dp)
                     // `clone_progress` while the clone runs: git's own lines, which say how far it is.
                     task.cloneLine?.takeIf { task.clone != null }?.let { Text(it, style = ink, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                } else Text(if (task.clone != null && !onCloud) "Clone and start" else "Start task", style = ink)
+                } else Text(when {
+                    task.clone != null && !onCloud -> "Clone and start"
+                    notice != null -> "Start anyway"
+                    else -> "Start task"
+                }, style = ink)
             }
         }
     }
@@ -547,7 +625,7 @@ private fun ActionLine(icon: ImageVector, label: String, enabled: Boolean, onCli
 @Composable
 private fun AgentPage(task: NewTask, back: () -> Unit, more: () -> Unit) {
     val store = LocalStore.current
-    val machine = if (task.onCloud) "Cloud" else task.server?.let { store.name(it) } ?: "this machine"
+    val machine = if (task.onBoat) "Your Boat" else if (task.onCloud) "Cloud" else task.server?.let { store.name(it) } ?: "this machine"
     val model = task.model
     PageColumn {
         PageHead("Agent", back)

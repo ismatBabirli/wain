@@ -416,6 +416,10 @@ pub enum AgentEventPayload {
         /// stops naming the model the CLI left.
         #[serde(default)]
         model: Option<crate::models::ModelId>,
+        /// The routine this notice skipped (#258), drawn above it as its prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        routine: Option<RoutineNote>,
     },
 
     /// A Wain Cloud machine lost its GitHub access (#254): Wain Cloud refused
@@ -628,6 +632,24 @@ pub enum AgentEventPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         task: Option<SecretTask>,
+    },
+
+    /// A bot's task on a new Wain Cloud machine waits for the user to sign its
+    /// agent in there (#257): that machine held the task's start, and the
+    /// bot's server draws this card in the bot's chat. Retired by an
+    /// [`AgentSignInAnswered`](Self::AgentSignInAnswered) with the same
+    /// `request_id`. Logged, as a login card is.
+    AgentSignInRequested {
+        request_id: String,
+        harness: Harness,
+        task: SecretTask,
+    },
+    /// How an [`AgentSignInRequested`](Self::AgentSignInRequested) card closed.
+    AgentSignInAnswered {
+        request_id: String,
+        harness: Harness,
+        outcome: SignInOutcome,
+        task: SecretTask,
     },
 
     /// What a bot's turn changed in its instructions, skills or memory, read
@@ -851,6 +873,22 @@ pub enum LoginOutcome {
     Withdrawn,
     /// A newer ask in the same chat, or the ask gone on the task's machine.
     Replaced,
+    #[serde(other)]
+    Other,
+}
+
+/// How a Cloud sign-in card closed. `gone` draws no line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum SignInOutcome {
+    /// The agent could sign in, by the user's sign-in or a key, and the task started.
+    Started,
+    Declined,
+    /// The task was settled or deleted while it waited.
+    Gone,
+    /// The agent could sign in, but the task's start failed.
+    Failed,
     #[serde(other)]
     Other,
 }
@@ -1144,6 +1182,14 @@ pub struct LearnedFile {
     pub summary: String,
 }
 
+/// A routine by what a bot's chat draws of it: its name and its prompt.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+pub struct RoutineNote {
+    pub name: String,
+    pub prompt: String,
+}
+
 /// Who relayed a prompt into this session, for a `user_message` the user did
 /// not type.
 ///
@@ -1170,10 +1216,16 @@ pub struct MessageSender {
     #[ts(optional)]
     pub bot_id: Option<String>,
     /// A bot's routine woke it (#972): `session_id` is then the routine's id
-    /// and `title` its name. Hidden in the bot's chat, like a task's report.
+    /// and `title` its name. Hidden in the bot's chat, like a task's report,
+    /// unless `prompt` says what the routine asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub routine: Option<bool>,
+    /// With `routine`, the routine's own prompt (#258), which the bot's chat
+    /// draws under the routine's name in place of the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prompt: Option<String>,
     /// The bot-to-bot exchange a bot's message belongs to, and how many
     /// messages deep it is. Written by the server alone, so no bot can reset it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1537,5 +1589,22 @@ mod tests {
         assert_eq!(m, PermissionMode::Default);
 
         assert!(serde_json::from_str::<ApprovalPolicy>(r#""default""#).is_err());
+    }
+
+    #[test]
+    fn a_skipped_routine_rides_its_notice_and_an_old_notice_still_reads() {
+        let old: AgentEventPayload = serde_json::from_str(r#"{"type":"notice","text":"Compacted."}"#).unwrap();
+        assert!(matches!(old, AgentEventPayload::Notice { routine: None, .. }));
+        let skipped = AgentEventPayload::Notice {
+            text: "Skipped: Plorigo is out of Cloud time.".into(),
+            model: None,
+            routine: Some(RoutineNote { name: "Morning check".into(), prompt: "Check yesterday's merged PRs.".into() }),
+        };
+        let line = serde_json::to_value(&skipped).unwrap();
+        assert_eq!(line["routine"]["name"], "Morning check");
+        assert!(serde_json::to_value(AgentEventPayload::Notice { text: "x".into(), model: None, routine: None }).unwrap().get("routine").is_none());
+        let from = MessageSender { routine: Some(true), prompt: Some("Check yesterday's merged PRs.".into()), ..Default::default() };
+        assert_eq!(serde_json::to_value(&from).unwrap()["prompt"], "Check yesterday's merged PRs.");
+        assert!(serde_json::to_value(MessageSender::default()).unwrap().get("prompt").is_none());
     }
 }

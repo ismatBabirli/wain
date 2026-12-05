@@ -130,7 +130,7 @@ function cloudServer(id: string, name: string, phase: string, size: string, line
       perHourCents: 10,
       org: PLORIGO,
       deletesAt: null,
-      deletedAt: null,
+      deletedAt: phase === "deleted" ? new Date("2027-01-31T00:00:00").toISOString() : null,
       deletedFor: null,
       bot: { name, line },
     },
@@ -194,6 +194,13 @@ const said = (chat: string, text: string, at: string) =>
   event(chat, { type: "user_message", text, images: [], issues: [], baseline: null, from: null, cwd: null }, at);
 const replied = (chat: string, text: string, at: string) => event(chat, { type: "assistant_text", block: null, text }, at);
 const notice = (chat: string, text: string, at: string) => event(chat, { type: "notice", text, model: null }, at);
+const MORNING = { name: "Morning check", prompt: "Check yesterday's merged PRs for design issues." };
+/// A run of the routine reporting back, as `sender` stamps it.
+const ran = (chat: string, run: string, at: string) =>
+  event(chat, { type: "user_message", text: "Two PRs changed the settings cards.", images: [], issues: [], baseline: null, cwd: null,
+    from: { sessionId: run, title: MORNING.name, routine: true, prompt: MORNING.prompt } }, at);
+/// A run Wain skipped, its routine riding the notice.
+const skipped = (chat: string, text: string, at: string) => event(chat, { type: "notice", text, model: null, routine: MORNING }, at);
 
 /// One bot with its chat on `server`, its log written by `write`.
 function seed(server: string, n: number, name: string, avatar: Bot["avatar"], at: number, reply: string, write?: (chat: string) => void) {
@@ -210,19 +217,15 @@ function seed(server: string, n: number, name: string, avatar: Bot["avatar"], at
 }
 
 const day = (d: string) => new Date(`${d}T09:00:00`).toISOString();
-const CHECK = "Check yesterday's merged PRs for design issues.";
 seed("designer", 1, "Designer", { shape: "round", hue: 80 }, 60, "Two PRs changed the settings cards. Both match the design system.", (chat) => {
   if (CHAT === "lines") {
-    said(chat, CHECK, day("2026-12-30"));
+    ran(chat, "run-1", day("2026-12-30"));
     notice(chat, "Waiting for a free Cloud machine", day("2026-12-30"));
     replied(chat, "Two PRs changed the settings cards. Both match the design system.", day("2026-12-30"));
-    said(chat, CHECK, day("2026-12-31"));
-    notice(chat, "Skipped: Plorigo is out of Cloud time.", day("2026-12-31"));
-    said(chat, CHECK, day("2027-01-01"));
-    notice(chat, NEEDS_PLAN.text, day("2027-01-01"));
+    skipped(chat, "Skipped: Plorigo is out of Cloud time.", day("2026-12-31"));
+    skipped(chat, NEEDS_PLAN.text, day("2027-01-01"));
   } else if (CHAT === "deletes") {
-    said(chat, CHECK, day("2027-01-01"));
-    notice(chat, NEEDS_PLAN.text, day("2027-01-01"));
+    skipped(chat, NEEDS_PLAN.text, day("2027-01-01"));
     notice(chat, "Plorigo has no Cloud plan or credit. Designer's Cloud machine will be deleted on 31 Jan.", day("2027-01-24"));
   } else {
     said(chat, "What changed in the settings cards today?", ago(62));
@@ -319,7 +322,9 @@ async function answer(cmd: string, a: Record<string, unknown>, server: string): 
     case "start_bot": {
       await wait(3000);
       const bot = mine.find((b) => b.id === a.id)!;
-      const chat = item(sid(500 + index.length), bot.name, { cwd: bot.path, projectPath: bot.path, created: bot.created, modified: bot.created });
+      // On the agent the start asked for, as the server's `start_bot` starts it.
+      const agent = { harness: a.harness, model: a.model, effort: a.effort, permissionMode: a.permissionMode, fast: a.fast } as Partial<SessionIndexItem>;
+      const chat = item(sid(500 + index.length), bot.name, { ...agent, cwd: bot.path, projectPath: bot.path, created: bot.created, modified: bot.created });
       index.push(chat);
       serverOf.set(chat.sessionId, server);
       emitFrom(server, "session_changed", chat);

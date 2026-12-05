@@ -98,7 +98,7 @@ struct CloudStartView: View {
                 VStack(spacing: 1) {
                     Text(start.title.isEmpty ? "Untitled" : start.title)
                         .font(Theme.Font.headline).foregroundStyle(Theme.text).lineLimit(1)
-                    CloudLine(word: start.failure == nil ? "Starting" : "Couldn't start", failed: start.failure != nil)
+                    CloudLine(word: start.failure == nil ? "Starting" : "Couldn't start", failed: start.failure != nil, boat: start.host == "boat")
                 }
             }
         }
@@ -235,27 +235,6 @@ struct SignInMark: View {
     }
 }
 
-/// The arrow into a door on a 24-point grid.
-struct SignInGlyph: Shape {
-    func path(in rect: CGRect) -> Path {
-        let k = min(rect.width, rect.height) / 24
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * k, y: rect.minY + y * k) }
-        var path = Path()
-        path.move(to: p(15, 3))
-        path.addLine(to: p(19, 3))
-        path.addArc(center: p(19, 5), radius: 2 * k, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
-        path.addLine(to: p(21, 19))
-        path.addArc(center: p(19, 19), radius: 2 * k, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
-        path.addLine(to: p(15, 21))
-        path.move(to: p(10, 17))
-        path.addLine(to: p(15, 12))
-        path.addLine(to: p(10, 7))
-        path.move(to: p(15, 12))
-        path.addLine(to: p(3, 12))
-        return path
-    }
-}
-
 /// The start's three steps: done with how long it took, the one running, the ones to come.
 struct CloudSteps: View {
     let start: CloudStart
@@ -294,23 +273,56 @@ struct CloudSteps: View {
     }
 }
 
-/// "Cloud · Awake" under a task's title, with the chevron that says it opens.
+/// "Cloud · Awake" under a task's title, or "Your Boat · Awake" on the reader's Boat (#260),
+/// with the chevron that says it opens.
 struct CloudLine: View {
     let word: String
     var failed = false
+    var boat = false
 
     var body: some View {
+        let name = boat ? "Your Boat" : "Cloud"
         HStack(spacing: 4) {
-            Image(systemName: "cloud").font(.system(size: 10, weight: .semibold))
-            Text("Cloud · \(word)")
+            if boat {
+                BoatGlyph().frame(width: 11, height: 11)
+            } else {
+                Image(systemName: "cloud").font(.system(size: 10, weight: .semibold))
+            }
+            Text("\(name) · \(word)")
             Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
         }
         .font(Theme.Font.footnote)
         .foregroundStyle(failed ? Theme.destructive : Theme.tertiary)
         .lineLimit(1)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Cloud, \(word)")
+        .accessibilityLabel("\(name), \(word)")
     }
+}
+
+/// Boat's sail on a 24-unit grid, as the "Cloud 7 · Your own Boat" boards draw it.
+struct BoatGlyph: Shape {
+    func path(in r: CGRect) -> Path {
+        let s = r.width / 24
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + x * s, y: r.minY + y * s) }
+        var p = Path()
+        p.addLines([pt(11.2, 2.8), pt(11.2, 14.8), pt(4.6, 14.8)])
+        p.closeSubpath()
+        p.addLines([pt(12.8, 5.6), pt(12.8, 14.8), pt(18.4, 14.8)])
+        p.closeSubpath()
+        p.addLines([pt(2.6, 16.6), pt(21.4, 16.6), pt(19.1, 20.2)])
+        p.addQuadCurve(to: pt(17.75, 20.95), control: pt(18.6, 20.95))
+        p.addLine(to: pt(6.25, 20.95))
+        p.addQuadCurve(to: pt(4.9, 20.2), control: pt(5.4, 20.95))
+        p.closeSubpath()
+        return p
+    }
+
+    /// A menu's icon is an image, so the sail is drawn into one the menu tints.
+    @MainActor static let menuImage: UIImage = {
+        let renderer = ImageRenderer(content: BoatGlyph().frame(width: 22, height: 22))
+        renderer.scale = 3
+        return renderer.uiImage?.withRenderingMode(.alwaysTemplate) ?? UIImage()
+    }()
 }
 
 /// The machine behind a Cloud task: its size and who pays, its state, and the time awake
@@ -324,6 +336,7 @@ struct CloudMachineSheet: View {
     var body: some View {
         let m = store.cloud.machines[machine]
         let word = CloudText.state(m, local: store.cloud.waking[machine])
+        let boat = m?.host == "boat"
         VStack(spacing: 0) {
             ZStack {
                 Text("Machine").font(Theme.Font.headline).foregroundStyle(Theme.text)
@@ -335,11 +348,17 @@ struct CloudMachineSheet: View {
             .frame(height: 52)
             PickCard {
                 HStack(spacing: Theme.Space.m) {
-                    Image(systemName: "cloud").font(.system(size: 17, weight: .regular)).foregroundStyle(Theme.text).frame(width: 22)
+                    Group {
+                        if boat { BoatGlyph().frame(width: 19, height: 19) } else { Image(systemName: "cloud").font(.system(size: 17, weight: .regular)) }
+                    }
+                    .foregroundStyle(Theme.text).frame(width: 22)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(["Cloud", CloudText.sizeName(m?.size, store.cloud.state?.sizes ?? [])].compactMap { $0 }.joined(separator: " · "))
+                        Text([boat ? "Your Boat" : "Cloud", CloudText.sizeName(m?.size, store.cloud.state?.sizes ?? [])].compactMap { $0 }.joined(separator: " · "))
                             .font(Theme.Font.body).foregroundStyle(Theme.text)
-                        if let org = m?.org {
+                        // Boat bills it, so no org pays.
+                        if boat {
+                            Text(CloudText.billedByBoat).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                        } else if let org = m?.org {
                             HStack(spacing: 6) {
                                 OrgBadge(id: org.id, name: org.name, side: 16)
                                 Text("\(org.name) pays").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
@@ -385,7 +404,8 @@ struct CloudMachineSheet: View {
     }
 
     private func dot(_ m: CloudMachine?) -> Color {
-        switch m?.phase {
+        if m?.unreachable != nil, m?.phase != "deleted" { return Theme.destructive }
+        return switch m?.phase {
         case "awake": Theme.add
         case "deleted": Theme.destructive
         case "paused" where m?.pausedFor == "no_credit": Theme.accent
