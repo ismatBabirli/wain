@@ -4,14 +4,25 @@ import { userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
 import { countKeySignIn, listAccounts, machineKeys, removeKey, saveKey, setWay, signInReport } from "./accounts.ts";
 import { resyncEnded } from "./checkout.ts";
-import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, same, sweep } from "./cloud.ts";
+import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, routineDue, same, sweep } from "./cloud.ts";
 import { dodoFromEnv } from "./dodo.ts";
-import { githubToken, grantKey } from "./github.ts";
+import { githubToken, grantKey, isSlug, mintForRepo } from "./github.ts";
 import { appConfigured } from "./github-app.ts";
 import { instaboxProvider } from "./instabox.ts";
 import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
-import { deleteMachine, listMachines, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
+import {
+  deleteMachine,
+  listMachines,
+  orgBots,
+  resizeMachine,
+  resumeMachine,
+  retireMachine,
+  setBotSize,
+  startMachine,
+  wakeDue,
+  wakeFunded,
+} from "./machines.ts";
 import { spendNotices } from "./spend.ts";
 import { vaultFrom } from "./vault.ts";
 import { refundCardChecks } from "./webhook.ts";
@@ -48,19 +59,58 @@ function userRoute<P>(handler: (req: Request, cloud: Cloud, userId: string, para
 /// The signed-in user's Cloud machines, each with its own serve token.
 export const listRoute = userRoute((_req, cloud, userId) => listMachines(cloud, userId));
 
-/// A new machine for one task: `{repo, org?, size?, task?, agent?}`. Its
-/// answer's `signIn` says how `agent` signs in there.
+/// A new machine: `{repo, org?, size?, task?, agent?}` for one task, or
+/// `{kind: "bot", name, …}` for a bot's own (#258). Its answer's `signIn`
+/// says how `agent` signs in there.
 export const startRoute = userRoute(async (req, cloud, userId) => {
-  const started = await startMachine(cloud, userId, requestOrigin(req), await req.json().catch(() => null));
+  const started = await startMachine(cloud, userId, requestOrigin(req), await req.json().catch(() => null), undefined, req.headers);
   countKeySignIn(started.signIn, req.headers);
   return started;
 });
 
 export const resumeRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) => resumeMachine(cloud, userId, id, requestOrigin(req)));
 
-export const deleteRoute = userRoute<{ id: string }>((_req, cloud, userId, { id }) => deleteMachine(cloud, userId, id));
+/// `{size, restart?}`: a bot's machine restarted at another size.
+export const resizeRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) =>
+  resizeMachine(cloud, userId, id, await req.json().catch(() => null), req.headers),
+);
+
+export const deleteRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) => deleteMachine(cloud, userId, id, req.headers));
+
+/// Settings → Cloud → Bots for one org (#258).
+export const botsRoute = userRoute<{ org: string }>((_req, cloud, userId, { org }) => orgBots(cloud, userId, org));
+
+/// `{defaultSize}`: the org's size for new bots on Cloud.
+export const botSizeRoute = userRoute<{ org: string }>(async (req, cloud, userId, { org }) =>
+  setBotSize(cloud, userId, org, await req.json().catch(() => null)),
+);
 
 export const heartbeatRoute = machineRoute(cloudFromEnv, heartbeat);
+
+/// A bot's machine asks whether a routine it finds late was skipped while
+/// it slept (#258).
+export const routineRoute = machineRoute(cloudFromEnv, routineDue);
+
+/// A bot's machine starts a task on a new Cloud machine of its own org,
+/// billed as a task, for the bot's starter: `{sandbox, repo, size?, task?, agent?}`.
+export const botTaskRoute = machineRoute(cloudFromEnv, async (cloud, row, body, req) => {
+  if (row.kind !== "bot" || row.state !== "awake" || !row.userId) return error(403, "not_a_bot");
+  const task = { repo: body.repo, size: body.size, task: body.task, agent: body.agent };
+  return Response.json(await startMachine(cloud, row.userId, requestOrigin(req), task, row.organizationId));
+});
+
+/// A bot's machine whose bot was deleted on it deletes itself (#258).
+export const retireRoute = machineRoute(cloudFromEnv, async (cloud, row) => {
+  await retireMachine(cloud, row);
+  return new Response(null, { status: 204 });
+});
+
+/// `{sandbox, repo}`: an hour's token on one repo for a bot's own machine.
+export const repoTokenRoute = machineRoute(cloudFromEnv, async (_cloud, row, body) => {
+  if (row.kind !== "bot") return error(403, "not_a_bot");
+  if (!isSlug(body.repo)) return error(400, "invalid_repo", "That isn't a GitHub repo.");
+  return Response.json(await mintForRepo(row, body.repo), { headers: { "cache-control": "no-store" } });
+});
 
 /// The user's own accounts for Cloud's agents (#257): each provider's key by
 /// its last four, and which way their Cloud tasks sign in.
@@ -134,8 +184,9 @@ export const sweepRoute = cronRoute(async (cloud) => {
 });
 
 /// Every minute: machines cut off mid-turn for no credit woken once their
-/// org can pay, and spend warnings sent.
+/// org can pay, bots woken for their routines, and spend warnings sent.
 export const wakeRoute = cronRoute(async (cloud, req) => {
   await wakeFunded(cloud, requestOrigin(req));
+  await wakeDue(cloud, requestOrigin(req));
   await spendNotices();
 });

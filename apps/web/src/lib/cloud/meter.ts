@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 import { pool } from "../db.ts";
 import { allows, machineById, type MachineId, PLANS, TRIAL_AWAKE } from "../plans.ts";
-import type { Billing } from "./billing.ts";
+import type { Billing, Standing } from "./billing.ts";
 import type { Spec } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
@@ -53,23 +53,27 @@ export async function orgSpend(orgId: string, from: Date, to: Date, now = Date.n
   return spent(rows, from.getTime(), to.getTime(), now);
 }
 
-/// Each machine's time awake and cost, over all its runs.
-export async function machineSpend(ids: string[], now = Date.now()) {
+/// Each machine's time awake and cost over all its runs, or from `from` (ms).
+export async function machineSpend(ids: string[], now = Date.now(), from = 0) {
   const { rows } = await pool.query<Run & { machineId: string }>(`select "machineId", ${RUN} from machine_run where "machineId" = any($1)`, [ids]);
   const out = new Map<string, { seconds: number; cents: number }>();
-  for (const id of ids) out.set(id, spent(rows.filter((r) => r.machineId === id), 0, Infinity, now));
+  for (const id of ids) out.set(id, spent(rows.filter((r) => r.machineId === id), from, Infinity, now));
   return out;
 }
 
 const orgName = async (q: Pick<PoolClient, "query">, orgId: string) =>
   (await q.query<{ name: string }>(`select name from organization where id = $1`, [orgId])).rows[0]?.name ?? "This organization";
 
-/// The plans that take `size`, for the line a size past the plan shows.
-const plansTaking = (size: MachineId) =>
-  Object.values(PLANS)
-    .filter((p) => allows(p, size))
-    .map((p) => p.name)
-    .join(" or ");
+/// A size past the org's plan, refused with the plans that take it.
+export const sizeNotInPlan = (size: MachineId) =>
+  new Refused(
+    403,
+    "size_not_in_plan",
+    `${machineById(size)!.name} machines need ${Object.values(PLANS)
+      .filter((p) => allows(p, size))
+      .map((p) => p.name)
+      .join(" or ")}.`,
+  );
 
 /// Runs `work` in a transaction holding the org's lock, so two starts can't
 /// both pass the cap, and a machine never gets two open runs.
@@ -89,8 +93,15 @@ async function locked<T>(orgId: string, work: (q: PoolClient) => Promise<T>): Pr
   }
 }
 
-/// `from` is the state a wake moves the row out of, back to awake.
-export type RunStart = { machineId: string; userId: string | null; size: MachineId; from?: "paused" | "saved" };
+/// `from` is the state a wake moves the row out of, back to awake. `bot`
+/// marks a bot's own machine, which runs only on a plan that takes bots.
+export type RunStart = { machineId: string; userId: string | null; size: MachineId; from?: "paused" | "saved"; bot?: boolean };
+
+/// Whether an org standing so may run bots on Cloud: Plus or Pro (#258). A
+/// Free org with credit keeps its bots, paused.
+export const botsAllowed = (standing: Standing | null) => !!standing && PLANS[standing.plan].bots;
+
+export const BOTS_NEED_PLAN = "Bots on Cloud need Plus or Pro.";
 
 /// Opens a run for a machine about to start or wake, once billing's standing
 /// allows it. Answers the run's id, and `opened` false where the machine
@@ -112,9 +123,10 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
       if (!claimed.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
     }
     if (!standing) throw new Refused(402, "no_plan", `${await orgName(q, orgId)} has no Cloud plan or credit.`);
+    if (run.bot && !botsAllowed(standing)) throw new Refused(403, "bots_need_plan", BOTS_NEED_PLAN);
     const plan = PLANS[standing.plan];
     const size = machineById(run.size)!;
-    if (!allows(plan, run.size)) throw new Refused(403, "size_not_in_plan", `${size.name} machines need ${plansTaking(run.size)}.`);
+    if (!allows(plan, run.size)) throw sizeNotInPlan(run.size);
     if (standing.leftCents <= 0) throw new Refused(402, "out_of_time", `${await orgName(q, orgId)} is out of Cloud time.`);
     const cap = standing.trial ? TRIAL_AWAKE : plan.awake;
     const awake = Number((await q.query(`select count(*) as n from machine_run where "organizationId" = $1 and "endedAt" is null`, [orgId])).rows[0].n);
@@ -129,6 +141,25 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
       [id, orgId, run.userId, run.machineId, run.size, size.perHourCents],
     );
     return { id, opened: true };
+  });
+}
+
+/// Moves an awake machine's billing to another size: its open run ends now
+/// and a new one opens at the new size's rate, under the org's lock. The
+/// machine stays one awake machine, so the cap is not asked again. Refused
+/// where nothing is open: a paused machine's resize is a wake (`admit`).
+export async function moveRun(orgId: string, run: RunStart): Promise<void> {
+  await locked(orgId, async (q) => {
+    const { rows } = await q.query<{ id: string }>(
+      `update machine_run set "endedAt" = greatest("startedAt", now()) where "machineId" = $1 and "endedAt" is null returning id`,
+      [run.machineId],
+    );
+    if (!rows.length) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+    await q.query(
+      `insert into machine_run (id, "organizationId", "userId", "machineId", size, "startedAt", "lastSeenAt", "perHourCents")
+       values ($1, $2, $3, $4, $5, now(), now(), $6)`,
+      [crypto.randomUUID(), orgId, run.userId, run.machineId, run.size, machineById(run.size)!.perHourCents],
+    );
   });
 }
 

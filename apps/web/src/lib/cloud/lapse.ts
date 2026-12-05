@@ -1,8 +1,8 @@
 import { pool } from "../db.ts";
 import { billingPath } from "./checkout.ts";
-import { type Cloud, ROW_C, type Row } from "./cloud.ts";
+import { type Cloud, ROW_C, type Row, shortDay as day } from "./cloud.ts";
 import { balance, type Db, ensureAccount, withBilling } from "./ledger.ts";
-import { dropRow } from "./machines.ts";
+import { countBot, dropRow } from "./machines.ts";
 import { claim, MANAGES, mailEach, orgRow, siteUrl } from "./spend.ts";
 
 /// The 30 days an org may hold Cloud tasks with no paid plan and no credit
@@ -10,19 +10,16 @@ import { claim, MANAGES, mailEach, orgRow, siteUrl } from "./spend.ts";
 /// warns 7 days and 1 day before the end, and at the end deletes what it
 /// holds. A plan or credit before then stops it (`ledger.ts` clears
 /// `outSince` on any purchase), and running out again starts a new one.
-/// Only tasks exist yet; bots on Cloud and project bases join when they do.
+/// Tasks and bots' own machines count alike; project bases join when they do.
 
 export const LAPSE_DAYS = 30;
 const DAY = 86_400_000;
 
-/// "31 Jan".
-const day = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
-
-type Held = Row & { title: string | null };
+type Held = Row;
 
 /// What the org still has on Cloud.
 async function held(db: Db, orgId: string): Promise<Held[]> {
-  const { rows } = await db.query<Held>(`select ${ROW_C}, c.title from cloud_machine c where c."organizationId" = $1 and c.state <> 'deleted'`, [orgId]);
+  const { rows } = await db.query<Held>(`select ${ROW_C} from cloud_machine c where c."organizationId" = $1 and c.state <> 'deleted'`, [orgId]);
   return rows;
 }
 
@@ -82,16 +79,26 @@ async function deleteHeld(cloud: Cloud, orgId: string, since: Date, now: Date) {
     if (!o.out || o.since?.getTime() !== since.getTime()) return;
     let left = 0;
     for (const row of o.held) {
-      await dropRow(cloud, row, "lapsed").catch((e) => {
-        left++;
-        console.error(`cloud ${row.id}: not deleted after 30 days without a plan or credit:`, e);
-      });
+      await dropRow(cloud, row, "lapsed").then(
+        () => row.kind === "bot" && countBot("cloud_bot_deleted", { why: "lapsed" }),
+        (e) => {
+          left++;
+          console.error(`cloud ${row.id}: not deleted after 30 days without a plan or credit:`, e);
+        },
+      );
     }
     if (!left) await db.query(`update cloud_billing set "outSince" = null, "lapsedAt" = $2 where "organizationId" = $1`, [orgId, now]);
   });
 }
 
-const tasks = (n: number) => `${n} saved Cloud ${n === 1 ? "task" : "tasks"}`;
+/// One line per kind held: "2 saved Cloud tasks", "Designer's Cloud machine".
+function heldLines(rows: Held[]) {
+  const tasks = rows.filter((r) => r.kind !== "bot").length;
+  return [
+    ...(tasks ? [`- ${tasks} saved Cloud ${tasks === 1 ? "task" : "tasks"}`] : []),
+    ...rows.filter((r) => r.kind === "bot").map((r) => `- ${r.title ?? "A bot"}'s Cloud machine, and everything on its disk`),
+  ];
+}
 
 /// The 7-day or 1-day warning: to everyone who manages the org, listing all
 /// it holds, and to each other member holding a task there, listing theirs
@@ -106,7 +113,7 @@ async function warn(orgId: string, all: Held[], since: Date, deletesAt: Date, to
       ...(tomorrow
         ? [`Tomorrow, ${on}, we'll delete what ${org.name} still has on Wain Cloud:`]
         : [`${org.name} has had no Cloud plan or credit since ${day(since)}, so its Cloud machines are paused.`, `On ${on}, we'll delete what ${org.name} still has on Wain Cloud:`]),
-      `- ${tasks(rows.length)}`,
+      heldLines(rows).join("\n"),
       "Anything not pushed to GitHub will be lost, so push what you want to keep.",
       `To keep everything, add credit or pick a plan before ${on}. It all comes back as it was.`,
       close,

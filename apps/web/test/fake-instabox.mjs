@@ -178,9 +178,16 @@ export async function fakeInstabox({
         if (freePlan) return fail(res, 403, "spec_not_allowed", "a free machine's disk is fixed");
         m.diskGiB = body.persistentDiskGiB;
       }
+      if (body.apply !== undefined && body.apply !== "restart") return fail(res, 400, "bad_request", "apply takes restart");
       if (body.vcpus !== undefined || body.memMiB !== undefined) {
-        if (m.state !== "stopped") return fail(res, 409, "machine_not_stopped");
+        // A running or paused machine resizes only by one restarting operation.
+        if (m.state !== "stopped" && body.apply !== "restart") return fail(res, 409, "machine_not_stopped");
         m.spec = { vcpus: body.vcpus, memMiB: body.memMiB };
+        if (m.state !== "stopped") {
+          m.state = "starting";
+          const op = operation(m.id, "resize");
+          return ok(res, 202, op);
+        }
       }
       return ok(res, 200, view(m));
     }

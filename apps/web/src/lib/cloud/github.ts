@@ -27,9 +27,11 @@ const PREFIX = "wgg1";
 export const grantKey = (secret: string) => createHmac("sha256", secret).update("github-grant").digest("hex");
 
 /// Why a machine gets no token, for the task's one line and its count.
-/// `not_installed` comes at create alone; `app_removed` covers an uninstalled
-/// or suspended app and a repo taken out of its list.
-export type Refusal = "unlinked" | "not_installed" | "no_push" | "app_removed" | "machine_gone";
+/// `not_installed` comes at create alone, and on a bot's machine for any repo
+/// the app can't see; `app_removed` covers an uninstalled or suspended app
+/// and a repo taken out of its list; `not_held` is a bot's ask for a repo of
+/// an owner its org doesn't hold.
+export type Refusal = "unlinked" | "not_installed" | "no_push" | "app_removed" | "machine_gone" | "not_held";
 
 /// The repo is refused for a reason the user can act on, worded for them.
 export class RepoRefused extends Error {
@@ -100,16 +102,15 @@ export async function bind(userId: string, slug: string, key: string) {
     if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
     const nonce = randomBytes(12).toString("hex");
     const grant: Grant = { v: 1, u: userId, g: githubId, i: installation, r: repo.id, s: repo.full_name, n: nonce };
-    return {
-      nonce,
-      grant: signGrant(grant, key),
-      // Commits on the machine are the user's; pushes and PRs are the app's.
-      author: { name: login, email: `${githubId}+${login}@users.noreply.github.com` },
-    };
+    // Commits on the machine are the user's; pushes and PRs are the app's.
+    return { nonce, grant: signGrant(grant, key), author: authorFor(githubId, login) };
   } finally {
     await revoke(look.token);
   }
 }
+
+/// Whom a machine's commits name: the user's GitHub account, by its noreply address.
+export const authorFor = (githubId: number, login: string) => ({ name: login, email: `${githubId}+${login}@users.noreply.github.com` });
 
 const lost = (reason: Refusal, repo: string, why: string) => new RepoRefused(reason, repo, `Lost access to ${repo}: ${why}`);
 
@@ -136,6 +137,61 @@ export async function mint(grant: Grant, alive: (nonce: string) => Promise<boole
     const repo = await repoInfo(minted.token, grant.r);
     const { push } = await canPush(minted.token, repo.full_name, grant.g);
     if (!push) throw lost("no_push", repo.full_name, "you can't push to it any more.");
+    return { token: minted.token, expiresAt: Math.floor(Date.parse(minted.expiresAt) / 1000), repo: repo.full_name };
+  } catch (e) {
+    await revoke(minted.token);
+    throw e;
+  }
+}
+
+/// What a bot's own machine is, for [`mintForRepo`].
+export type BotMachine = { id: string; userId: string | null; organizationId: string; state: string };
+
+/// An hour-long token on one repo for a bot's own machine (#258), which has
+/// no one repo: any repo of a GitHub owner the bot's org holds, that the
+/// bot's starter can push to. Asked per repo and checked afresh each time,
+/// as a task's grant is, so an owner disconnected from the org, a starter who
+/// left it, an unlinked account or lost push access stops the next one. Each
+/// refusal is worded for the bot to tell the user.
+export async function mintForRepo(bot: BotMachine, slug: string) {
+  if (bot.state !== "awake" || !bot.userId) throw lost("machine_gone", slug, "this machine is no longer part of Wain Cloud.");
+  const [githubId] = await linkedGitHub(bot.userId);
+  if (!githubId) throw new RepoRefused("unlinked", slug, "Link GitHub to your Wain account to work in repos on Cloud.");
+  const owner = slug.split("/")[0];
+  const installation = await installationFor(slug);
+  if (!installation) throw new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
+  const { pool } = await import("../db");
+  const { rows } = await pool.query<{ name: string; held: boolean; member: boolean }>(
+    `select o.name,
+            exists (select 1 from org_github_account g where g."organizationId" = o.id and g."githubAccountId" = $2) as held,
+            exists (select 1 from member m where m."organizationId" = o.id and m."userId" = $3) as member
+       from organization o where o.id = $1`,
+    [bot.organizationId, installation.account.id, bot.userId],
+  );
+  const org = rows[0];
+  if (!org?.member) throw lost("machine_gone", slug, "you're no longer in the organization this bot's machine belongs to.");
+  if (!org.held) {
+    throw new RepoRefused(
+      "not_held",
+      slug,
+      `${owner} isn't one of ${org.name}'s GitHub accounts on Wain Cloud, so this bot can't reach ${slug}. An owner or admin of ${org.name} can connect it in Settings → Cloud.`,
+    );
+  }
+  let minted;
+  try {
+    minted = await mintToken(installation.id, { name: slug.split("/")[1] });
+  } catch (e) {
+    // 404 or 422: the repo isn't among the app's picks. 403: suspended.
+    if (e instanceof GitHubError && [404, 422].includes(e.status)) {
+      throw new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
+    }
+    if (e instanceof GitHubError && e.status === 403) throw lost("app_removed", slug, `the Wain GitHub App was removed from ${owner}.`);
+    throw e;
+  }
+  try {
+    const repo = await repoInfo(minted.token, slug);
+    const { login, push } = await canPush(minted.token, repo.full_name, githubId);
+    if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
     return { token: minted.token, expiresAt: Math.floor(Date.parse(minted.expiresAt) / 1000), repo: repo.full_name };
   } catch (e) {
     await revoke(minted.token);
