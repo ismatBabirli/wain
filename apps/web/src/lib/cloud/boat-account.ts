@@ -7,7 +7,7 @@ import { boatCall, boatProvider, CREDENTIAL_REFUSED, UNREACHABLE } from "./boat.
 import type { Cloud } from "./cloud.ts";
 import { type Plan, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
-import { acceptTerms, CLOUD_TERMS, requireTerms, termsAccepted } from "./terms.ts";
+import { acceptTerms, CLOUD_TERMS, cloudTerms, requireTerms } from "./terms.ts";
 import type { Vault } from "./vault.ts";
 
 /// Your Boat (#260): a user's own Boat account, connected by API key or by
@@ -389,7 +389,7 @@ async function boatSizes(provider: Provider): Promise<MachineId[] | null> {
 export async function boatStatus(cloud: Cloud, userId: string) {
   const setup = setupOf(cloud);
   const row = await accountRow(userId);
-  const terms = { version: CLOUD_TERMS, accepted: await termsAccepted(userId) };
+  const terms = await cloudTerms(userId);
   const base = { signIn: !!setup.client, available: !!setup.plan.image, terms };
   if (!row) return { ...base, boat: null };
   // Boat answering at all is what the size read tells; one that hangs reads
@@ -416,6 +416,16 @@ export async function boatStatus(cloud: Cloud, userId: string) {
       tasks: await boatTasks(userId),
     },
   };
+}
+
+/// `{terms}`: accepts the current Cloud terms alone, for someone connected on
+/// an earlier version, whose Boat kept working meanwhile. Refused as
+/// `terms_not_accepted` where `terms` isn't the version in force.
+export async function acceptBoatTerms(cloud: Cloud, userId: string, body: unknown) {
+  const terms = (body as { terms?: unknown } | null)?.terms;
+  if (terms !== CLOUD_TERMS) throw new Refused(400, "terms_not_accepted", "The Wain Cloud terms have changed. Read them again.", { terms: CLOUD_TERMS });
+  await acceptTerms(userId, "boat");
+  return boatStatus(cloud, userId);
 }
 
 /// `{key, terms?}`: connects the user's Boat by API key, replacing any

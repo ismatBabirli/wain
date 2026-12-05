@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { pool } from "../db.ts";
+import { SITE } from "../links.ts";
 import { Refused } from "./refused.ts";
 
 /// The Wain Cloud terms: which version is in force, and who accepted it. A
@@ -9,6 +10,18 @@ import { Refused } from "./refused.ts";
 /// The version of the Cloud terms in force. Moves when the published terms
 /// change, which asks everyone again.
 export const CLOUD_TERMS = "2026-12-04";
+
+/// The published terms, as the app's terms step links them: the dev site's
+/// while testing, as `spend.ts`'s `siteUrl` does (not imported: it imports
+/// back through `checkout.ts`).
+const page = (hash = "") => new URL(`/docs/reference/cloud-terms${hash}`, process.env.NEXT_PUBLIC_SITE_URL || SITE).toString();
+
+/// The current version and whether `userId` accepted it, with the published
+/// terms (`url`) and what this version changed (`changes`), which the app's
+/// step links as "What changed" for someone who accepted an earlier one.
+export async function cloudTerms(userId: string) {
+  return { version: CLOUD_TERMS, accepted: await termsAccepted(userId), url: page(), changes: page("#changes") };
+}
 
 /// Where an acceptance was given.
 export type TermsVia = "checkout" | "boat";

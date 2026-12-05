@@ -270,8 +270,9 @@ async fn boat_call(method: reqwest::Method, rest: &str, body: Option<Value>, tim
 }
 
 /// `cloud_boat`: Settings → Cloud → Your accounts → Boat, `{signIn,
-/// available, terms: {version, accepted}, boat}`, `boat` null until one is
-/// connected.
+/// available, terms: {version, accepted, url, changes}, boat}`, `boat` null
+/// until one is connected. `url` is the published terms, `changes` what the
+/// current version changed.
 pub async fn boat() -> Result<Value, String> {
     boat_call(reqwest::Method::GET, "", None, TIMEOUT).await
 }
@@ -289,6 +290,12 @@ pub async fn boat_key(key: String, terms: Option<String>) -> Result<Value, Strin
 /// `cloud_boat_key`.
 pub async fn boat_connect(terms: Option<String>) -> Result<Value, String> {
     boat_call(reqwest::Method::POST, "/connect", Some(json!({ "terms": terms })), TIMEOUT).await
+}
+
+/// `cloud_boat_terms {terms}`: accepts the Cloud terms version shown, for a
+/// reader connected on an earlier one, and answers as `cloud_boat` does.
+pub async fn boat_terms(terms: String) -> Result<Value, String> {
+    boat_call(reqwest::Method::POST, "/terms", Some(json!({ "terms": terms })), TIMEOUT).await
 }
 
 /// `cloud_boat_test`: checks the connection with Boat now and answers as

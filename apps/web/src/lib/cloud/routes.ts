@@ -8,6 +8,7 @@ import { cloudOpenTo } from "./access.ts";
 import { countKeySignIn, listAccounts, machineKeys, removeKey, saveKey, setWay, signInReport } from "./accounts.ts";
 import { BOAT_API, BOAT_OAUTH } from "./boat.ts";
 import {
+  acceptBoatTerms,
   type BoatSetup,
   boatAuthorize,
   boatCallback,
@@ -278,6 +279,9 @@ export const boatRoute = userRoute((_req, cloud, userId) => boatStatus(cloud, us
 /// `{key, terms?}`: connects the user's Boat by API key, once the terms step
 /// and Boat take it.
 export const saveBoatKeyRoute = userRoute(async (req, cloud, userId) => saveBoatKey(cloud, userId, await req.json().catch(() => null), req.headers));
+
+/// `{terms}`: accepts the current Cloud terms, for someone already connected.
+export const boatTermsRoute = userRoute(async (req, cloud, userId) => acceptBoatTerms(cloud, userId, await req.json().catch(() => null)));
 
 /// Test: asks Boat about the connection again.
 export const testBoatRoute = userRoute((_req, cloud, userId) => testBoat(cloud, userId));
