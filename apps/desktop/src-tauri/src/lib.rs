@@ -175,6 +175,22 @@ pub fn is_dev() -> bool {
     dev
 }
 
+/// Each runtime thread's stack in a debug build, against tokio's 2 MiB. At
+/// opt-level 0 an async fn's poll frame holds a slot for every `match` arm's
+/// future at once, so the socket's dispatchers took about 1.85 MB to create a
+/// session and an arm64 build went over (#315). Optimized frames overlap.
+const DEBUG_THREAD_STACK: usize = 8 << 20;
+
+/// The runtime `wain-serve` and the app's binary both run on.
+pub fn runtime() -> tokio::runtime::Runtime {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if cfg!(debug_assertions) {
+        builder.thread_stack_size(DEBUG_THREAD_STACK);
+    }
+    builder.build().expect("could not start the async runtime")
+}
+
 pub(crate) static SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether this process is a server — `wain-serve`, or the app's binary run
@@ -1537,5 +1553,25 @@ mod tests {
         let detached = with_push_line(prompt, "fix", "upstream", true);
         assert!(detached.contains("`git push upstream HEAD:fix`"), "{detached}");
         assert!(!detached.contains("This tree is on fix"));
+    }
+
+    /// Takes about `levels` × 32 KiB of stack: each frame's array stays alive
+    /// across the call below it.
+    #[cfg(debug_assertions)]
+    fn deep(levels: usize) -> u8 {
+        let frame = [levels as u8; 32 << 10];
+        let below = if levels == 0 { 0 } else { deep(levels - 1) };
+        below ^ std::hint::black_box(&frame)[0]
+    }
+
+    /// A debug build's workers have room past tokio's default 2 MiB, which the
+    /// socket's dispatchers alone come close to when creating a session (#315).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_runtime_gives_its_workers_room_past_tokios_default_stack() {
+        let three_mib = 96;
+        // Spawned, so it runs on a worker rather than the test's own thread.
+        let ran = super::runtime().block_on(async { tokio::spawn(async move { deep(three_mib) }).await });
+        assert!(ran.is_ok());
     }
 }
