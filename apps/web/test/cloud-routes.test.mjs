@@ -5,6 +5,7 @@ import { after, before, describe, test } from "node:test";
 import { promisify } from "node:util";
 import pg from "pg";
 import { instaboxProvider } from "../src/lib/cloud/instabox.ts";
+import { fakeBoat } from "./fake-boat.mjs";
 import { fakeDodo, PRODUCTS, signWebhook } from "./fake-dodo.mjs";
 import { fakeGitHub } from "./fake-github.mjs";
 import { openInstabox } from "./fake-instabox.mjs";
@@ -49,7 +50,7 @@ describe("cloud routes", { skip }, () => {
   // An owner of the same org that WAIN_CLOUD_ACCOUNTS leaves out.
   const OUTSIDER = `cro-${tag}`;
   const OUT_TOKEN = `app_${randomBytes(16).toString("base64url")}`;
-  let app, db, gh, h, dodo;
+  let app, db, gh, h, dodo, boat;
 
   const call = (method, path, { token = TOKEN, body } = {}) =>
     fetch(app.base + path, {
@@ -101,6 +102,13 @@ describe("cloud routes", { skip }, () => {
       encoding: "utf8",
     });
     assert.equal(migrate.status, 0, migrate.stdout + migrate.stderr);
+    // `pnpm db:migrate`'s second half: a fresh database's declared defaults.
+    const defaults = spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "scripts/column-defaults.mts"], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+    });
+    assert.equal(defaults.status, 0, defaults.stdout + defaults.stderr);
     db = new pg.Client({ connectionString: DB });
     await db.connect();
     await db.query(`insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt") values ($1, 'T', $2, true, now(), now())`, [
@@ -141,6 +149,8 @@ describe("cloud routes", { skip }, () => {
     gh.users.set(OCTO, { login: `octo-${tag}`, push: new Set([REPO_ID]), admin: new Set() });
     h = await openInstabox({ instaboxProvider, plan: PLAN });
     dodo = await fakeDodo({ key: DODO_KEY });
+    boat = await fakeBoat({ client: { id: "boatapp_wain", secret: "boatsecret_wain", redirectUri: null } });
+    boat.addShare("bsh_wain");
 
     app = await nextDev("/api/app/me", {
       ...env,
@@ -160,6 +170,11 @@ describe("cloud routes", { skip }, () => {
       WAIN_CLOUD_PRODUCT_PRO: PRODUCTS.pro,
       WAIN_CLOUD_PRODUCT_CREDIT: PRODUCTS.credit,
       WAIN_CLOUD_PRODUCT_TRIAL: PRODUCTS.trial,
+      WAIN_BOAT_API_URL: boat.apiUrl,
+      WAIN_BOAT_OAUTH_URL: boat.oauthUrl,
+      WAIN_BOAT_IMAGE: "bsh_wain",
+      WAIN_BOAT_CLIENT_ID: "boatapp_wain",
+      WAIN_BOAT_CLIENT_SECRET: "boatsecret_wain",
       // Spaced and cased unlike the stored email, which must still match.
       WAIN_CLOUD_ACCOUNTS: ` nobody@example.com ,  ${USER.toUpperCase()}@Example.COM `,
     });
@@ -170,6 +185,7 @@ describe("cloud routes", { skip }, () => {
     const tables = ["cloud_notice", "cloud_billing_event", "cloud_checkout", "cloud_payment", "cloud_credit", "cloud_billing", "machine_run", "cloud_machine"];
     for (const t of tables) await db?.query(`delete from ${t} where "organizationId" = $1`, [ORG]);
     await db?.query(`delete from agent_key where "userId" = $1`, [USER]);
+    await db?.query(`delete from boat_account where "userId" = $1`, [USER]);
     await db?.query(`delete from organization where id = $1`, [ORG]);
     await db?.query(`delete from "account" where "userId" = $1`, [USER]);
     await db?.query(`delete from "user" where id = any($1)`, [[USER, OUTSIDER]]);
@@ -177,6 +193,7 @@ describe("cloud routes", { skip }, () => {
     await gh?.close();
     await h?.close();
     await dodo?.close();
+    await boat?.close();
   });
 
   test("the app's routes want its sign-in", async () => {
@@ -195,6 +212,45 @@ describe("cloud routes", { skip }, () => {
     assert.equal(h.box.machines.size, before);
     const stranger = await call("POST", "/api/app/cloud/machines", { body: { repo: "stranger/app" } });
     assert.deepEqual([stranger.status, (await stranger.json()).error], [403, "no_org"]);
+  });
+
+  test("your Boat wants the app's sign-in; a key connects it, a task starts there with no plan, and Remove asks about it", async () => {
+    assert.equal((await call("GET", "/api/app/cloud/boat", { token: null })).status, 401);
+    assert.deepEqual(await (await call("GET", "/api/app/cloud/boat")).json(), { signIn: true, available: true, boat: null });
+    const bad = await call("PUT", "/api/app/cloud/boat", { body: { key: "nope" } });
+    assert.deepEqual([bad.status, (await bad.json()).error], [400, "invalid_key"]);
+    const put = await call("PUT", "/api/app/cloud/boat", { body: { key: "boat_test_key" } });
+    assert.equal(put.status, 200);
+    assert.deepEqual((await put.json()).boat.account, { id: "usr_1", name: "ada" });
+    const tested = await call("POST", "/api/app/cloud/boat/test");
+    assert.equal((await tested.json()).boat.broken, null);
+    const started = await call("POST", "/api/app/cloud/machines", { body: { repo: REPO, host: "boat", size: "2cpu-4gb" } });
+    assert.equal(started.status, 200, "no plan needed on the user's Boat");
+    const { machine } = await started.json();
+    assert.equal(machine.host, "boat");
+    const listed = (await (await call("GET", "/api/app/cloud/machines")).json()).machines.find((m) => m.id === machine.id);
+    assert.deepEqual([listed.host, listed.cents, listed.unreachable], ["boat", null, null]);
+    const ask = await call("DELETE", "/api/app/cloud/boat");
+    const asked = await ask.json();
+    assert.deepEqual([ask.status, asked.error, asked.tasks.map((t) => t.id)], [409, "has_tasks", [machine.id]]);
+    const removed = await call("DELETE", "/api/app/cloud/boat?machines=delete");
+    assert.deepEqual([removed.status, await removed.json()], [200, { boat: null }]);
+    assert.equal(boat.sandboxes.size, 0);
+    assert.equal((await row(machine.id)).state, "deleted");
+  });
+
+  test("Sign in with Boat starts in the app and goes through the site's own sign-in", async () => {
+    const res = await call("POST", "/api/app/cloud/boat/connect");
+    const { url } = await res.json();
+    assert.match(url, new RegExp(`^${app.base}/api/cloud/boat/start\\?state=wbs_`));
+    const hop = await fetch(url, { redirect: "manual" });
+    assert.equal(hop.status, 303);
+    const login = new URL(hop.headers.get("location"));
+    assert.equal(login.pathname, "/login");
+    assert.equal(login.searchParams.get("next"), new URL(url).pathname + new URL(url).search, "signed out, the browser signs in and comes back");
+    const back = await fetch(`${app.base}/api/cloud/boat/callback?code=x&state=y`, { redirect: "manual" });
+    const landed = new URL(back.headers.get("location"));
+    assert.deepEqual([landed.pathname, landed.search], ["/app/account", "?boat=failed&reason=signed_out"], "codes only, never text");
   });
 
   test("a heartbeat wants the machine's own secret; with no billing it pauses the machine to finish later", async () => {
@@ -280,6 +336,7 @@ describe("cloud routes", { skip }, () => {
     const key = `sk-ant-api03-${randomBytes(30).toString("base64url")}`;
     const someMachine = crypto.randomUUID();
     const userRoutes = [
+      ["GET", "/api/app/cloud/orgs"],
       ["GET", "/api/app/cloud/machines"],
       ["POST", "/api/app/cloud/machines", { repo: REPO, size: "2cpu-4gb" }],
       ["POST", `/api/app/cloud/machines/${someMachine}/resume`],
@@ -294,6 +351,11 @@ describe("cloud routes", { skip }, () => {
       ["POST", `/api/app/cloud/orgs/${ORG}/github/connect`],
       ["GET", `/api/app/cloud/orgs/${ORG}/github/${OWNER_ID}/repos`],
       ["DELETE", `/api/app/cloud/orgs/${ORG}/github/${OWNER_ID}`],
+      ["GET", "/api/app/cloud/boat"],
+      ["PUT", "/api/app/cloud/boat", { key: `boat_${randomBytes(16).toString("base64url")}` }],
+      ["POST", "/api/app/cloud/boat/test"],
+      ["POST", "/api/app/cloud/boat/connect"],
+      ["DELETE", "/api/app/cloud/boat"],
     ];
     for (const [method, path, body] of userRoutes) {
       const res = await call(method, path, { token: OUT_TOKEN, body });
@@ -304,6 +366,11 @@ describe("cloud routes", { skip }, () => {
       const res = await site(path, outside);
       assert.deepEqual([res.status, await res.text()], [404, ""], path);
     }
+    for (const path of ["/api/cloud/boat/start?state=wbs_x", "/api/cloud/boat/callback?state=wbs_x&code=c"]) {
+      const res = await fetch(app.base + path, { headers: { Cookie: outside }, redirect: "manual" });
+      assert.deepEqual([res.status, await res.text()], [404, ""], path);
+    }
+    assert.equal((await db.query(`select 1 from boat_account where "userId" = $1`, [OUTSIDER])).rowCount, 0);
     assert.equal(h.box.machines.size, machines);
     assert.equal((await db.query(`select 1 from agent_key where "userId" = $1`, [OUTSIDER])).rowCount, 0);
     assert.equal((await db.query(`select 1 from org_github_account where "organizationId" = $1`, [ORG])).rowCount, 1);
@@ -311,6 +378,7 @@ describe("cloud routes", { skip }, () => {
     assert.equal((await call("GET", "/api/app/cloud/machines", { token: null })).status, 401);
 
     // The listed account, an owner of the same org, gets through each wrapper.
+    assert.equal((await call("GET", "/api/app/cloud/orgs")).status, 200);
     assert.equal((await call("GET", "/api/app/cloud/machines")).status, 200);
     assert.equal((await call("GET", "/api/app/cloud/accounts")).status, 200);
     assert.equal((await call("GET", `/api/app/cloud/orgs/${ORG}/billing`)).status, 200);

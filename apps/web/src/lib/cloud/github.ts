@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
+import { capture } from "../capture";
 import { appConfigured, canPush, GitHubError, installationFor, mintToken, repoInfo, revoke } from "./github-app";
 
 /// Repo access for Wain Cloud machines (#254). At create a machine is bound
@@ -113,12 +114,15 @@ export async function bind(userId: string, slug: string, key: string) {
 
 const lost = (reason: Refusal, repo: string, why: string) => new RepoRefused(reason, repo, `Lost access to ${repo}: ${why}`);
 
+/// Whether the grant's machine is starting or running.
+export type Alive = (grant: Grant) => Promise<boolean>;
+
 /// An hour-long token for the grant's one repo. Checked afresh each time, so
 /// a deleted machine, an unlinked GitHub account, lost push access or an app
 /// taken off the repo all stop the next mint.
-export async function mint(grant: Grant, alive: (nonce: string) => Promise<boolean>) {
+export async function mint(grant: Grant, alive: Alive) {
   const owner = grant.s.split("/")[0];
-  if (!(await alive(grant.n))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
+  if (!(await alive(grant))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
   if (!(await linkedGitHub(grant.u)).includes(grant.g)) {
     throw lost("unlinked", grant.s, "your GitHub account is no longer linked.");
   }
@@ -156,6 +160,20 @@ export function refusalResponse(e: unknown): Response | null {
   return null;
 }
 
+/// Machines whose lost access was counted, by grant nonce. Git asks again on
+/// every run, so this counts a task's line once per reason, as the machine
+/// shows it, and a good mint clears it. shortcut: per process and capped, so a
+/// site restart may count a machine twice; fine for a count.
+const lostCounted = new Map<string, Refusal>();
+export function lostOnce(nonce: string, reason: Refusal | null): boolean {
+  const was = lostCounted.get(nonce);
+  lostCounted.delete(nonce);
+  if (reason === null) return false;
+  lostCounted.set(nonce, reason);
+  if (lostCounted.size > 1000) lostCounted.delete(lostCounted.keys().next().value!);
+  return was !== reason;
+}
+
 function bearer(req: Request) {
   const auth = req.headers.get("authorization") ?? "";
   return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -164,12 +182,17 @@ function bearer(req: Request) {
 /// `POST /api/cloud/github/token`: trades a machine's grant for a token on
 /// its one repo. `alive` answers whether the machine tagged with a nonce is
 /// starting or running; a stopped or deleted one's grant is dead.
-export async function githubToken(req: Request, { key, alive }: { key: string; alive: (nonce: string) => Promise<boolean> }) {
+export async function githubToken(req: Request, { key, alive }: { key: string; alive: Alive }) {
   const grant = readGrant(bearer(req), key);
   if (!grant) return Response.json({ error: "unauthorized" }, { status: 401 });
   try {
-    return Response.json(await mint(grant, alive));
+    const minted = await mint(grant, alive);
+    lostOnce(grant.n, null);
+    return Response.json(minted);
   } catch (e) {
+    if (e instanceof RepoRefused && lostOnce(grant.n, e.reason)) {
+      void capture("cloud_github_lost", { reason: e.reason }, req.headers);
+    }
     const res = refusalResponse(e);
     if (res) return res;
     throw e;

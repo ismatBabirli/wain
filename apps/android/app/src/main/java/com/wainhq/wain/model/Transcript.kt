@@ -1,6 +1,7 @@
 package com.wainhq.wain.model
 
 import com.wainhq.wain.wire.AgentEvent
+import com.wainhq.wain.wire.CloudGitHubLost
 import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.wire.LoginAnswer
 import com.wainhq.wain.wire.Payload
@@ -77,6 +78,8 @@ sealed interface Item {
         val login: LoginAnswer? = null, val askedSite: String? = null,
         /** A bot's change to a chat's notifications (#224), where the reader asked. */
         val notify: NotifySet? = null,
+        /** A Cloud machine lost GitHub (#254): the reason, and Link GitHub where unlinking was why. */
+        val cloudLost: CloudGitHubLost? = null,
     ) : Item
 
     /** Moves whenever the row grows: a group keeps its first call's id but gains calls. */
@@ -321,6 +324,10 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
             is Payload.NotifySetLine -> {
                 ensureTurn(e)
                 secret(Item.Secret(e.id, null, notify = p.set))
+            }
+            is Payload.CloudGitHubLostLine -> {
+                ensureTurn(e)
+                secret(Item.Secret(e.id, null, cloudLost = p.lost))
             }
             is Payload.AssistantText -> if (p.text.isNotBlank()) {
                 ensureTurn(e)

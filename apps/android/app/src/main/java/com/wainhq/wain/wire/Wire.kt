@@ -357,6 +357,8 @@ sealed interface Payload {
     data class RestartCutLine(val cut: RestartCut) : Payload
     /** A bot set or cleared a chat's own notification setting (#224), logged where the reader asked. */
     data class NotifySetLine(val set: NotifySet) : Payload
+    /** A Cloud machine's GitHub access stopped at a renewal (#254), once per reason. */
+    data class CloudGitHubLostLine(val lost: CloudGitHubLost) : Payload
     data class BackgroundTasks(val tasks: List<BackgroundTask>) : Payload
     /** A subagent or backgrounded shell's lifecycle; which run is on the event's `subagent`. */
     data class SubagentStarted(val agentId: String, val label: String?, val description: String?) : Payload
@@ -442,6 +444,7 @@ sealed interface Payload {
                     decodeOrNull<ChatSetting>(o["previous"]),
                 ),
             )
+            "cloud_github_lost" -> CloudGitHubLostLine(decodeOrNull<CloudGitHubLost>(o) ?: return null)
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)
@@ -497,3 +500,7 @@ data class Snapshot(val events: List<AgentEvent>, val olderBefore: Int?) {
 
 /** The answer to `send_msg`: the new index entry only on the send that created it. */
 data class SendOutcome(val snapshot: SessionItem?, val queued: Queued?)
+
+/** `reason` is `unlinked`, `no_push`, `app_removed` or `machine_gone`; `message` is the server's own sentence. */
+@Serializable
+data class CloudGitHubLost(val repo: String = "", val reason: String = "", val message: String)

@@ -71,11 +71,38 @@ describe("grants and keys, with no database", () => {
     assert.equal(readGrant("", key), null);
   });
 
+  test("a machine's lost access counts once per reason until a token comes back", () => {
+    const { lostOnce } = github;
+    assert.equal(lostOnce("m1", "unlinked"), true);
+    assert.equal(lostOnce("m1", "unlinked"), false, "git asking again");
+    assert.equal(lostOnce("m2", "unlinked"), true, "another machine");
+    assert.equal(lostOnce("m1", "no_push"), true, "a new reason");
+    assert.equal(lostOnce("m1", null), false);
+    assert.equal(lostOnce("m1", "no_push"), true, "lost again after a token");
+  });
+
   test("a slug is owner/name and nothing else", () => {
     for (const ok of ["acme/app", "a-b/c.d_e", "Acme/App-2"]) assert.ok(github.isSlug(ok), ok);
     for (const bad of ["acme", "acme/app/x", "../etc", "acme/..", "acme/.", "ac me/app", 7, null]) {
       assert.ok(!github.isSlug(bad), String(bad));
     }
+  });
+
+  test("the setup page's cookie reads back only in its own shapes", async () => {
+    const { encodeOutcome, readOutcome, reposLine } = await import("../src/lib/cloud/github-setup.ts");
+    const good = { org: "Plorigo", owner: { login: "plorigo", type: "Organization", repos: 3 }, message: null };
+    assert.deepEqual(readOutcome(encodeOutcome(good)), good);
+    for (const owner of [
+      { login: "<script>", type: "User", repos: null },
+      { login: "x", type: "Enterprise", repos: null },
+      { login: "x", type: "User", repos: -1 },
+    ]) {
+      assert.equal(readOutcome(encodeOutcome({ ...good, owner })), null, JSON.stringify(owner));
+    }
+    assert.equal(readOutcome(encodeOutcome({ ...good, message: "x".repeat(401) })), null);
+    assert.equal(readOutcome("not base64 json"), null);
+    assert.equal(readOutcome(undefined), null);
+    assert.deepEqual(["all", 1, 3].map(reposLine), ["All repositories", "1 repository", "3 repositories"]);
   });
 
   test("a PEM flattened by an env store still signs", async () => {
@@ -136,6 +163,7 @@ describe("with the GitHub App", { skip }, () => {
   let gh;
   let db;
   let github;
+  let setup;
   const tokens = {};
 
   const hash = (s) => createHash("sha256").update(s).digest("hex");
@@ -172,7 +200,9 @@ describe("with the GitHub App", { skip }, () => {
     );
     assert.equal(back.status, 303);
     const to = new URL(back.headers.get("location"));
-    return { state, path: to.pathname, query: Object.fromEntries(to.searchParams) };
+    const cookie = back.headers.get("set-cookie");
+    const value = cookie?.match(/^wain_github_setup=([^;]+);/)?.[1];
+    return { state, path: to.pathname, query: Object.fromEntries(to.searchParams), cookie, outcome: setup.readOutcome(value) };
   }
 
   before(async () => {
@@ -255,6 +285,7 @@ describe("with the GitHub App", { skip }, () => {
     // `bind` runs in the machine plane's process; here it runs in this one.
     Object.assign(process.env, env, appEnv);
     github = await import("../src/lib/cloud/github.ts");
+    setup = await import("../src/lib/cloud/github-setup.ts");
   });
 
   after(async () => {
@@ -268,6 +299,25 @@ describe("with the GitHub App", { skip }, () => {
       await db.query(`delete from github_installation where "githubAccountId" = any($1)`, [[ACME, OCTO, OTHER, NOMEM]]);
       await db.end();
     }
+  });
+
+  test("the organization picker lists the user's own orgs alone", async () => {
+    assert.equal((await call("GET", "/api/app/cloud/orgs", { as: "nobody" })).status, 401);
+    const mine = await call("GET", "/api/app/cloud/orgs");
+    assert.equal(mine.status, 200, JSON.stringify(mine.json));
+    assert.deepEqual(mine.json.orgs, [
+      { id: ORGS.acme, name: ORGS.acme, slug: ORGS.acme, manage: true },
+      { id: ORGS.second, name: ORGS.second, slug: ORGS.second, manage: true },
+    ]);
+    const mona = await call("GET", "/api/app/cloud/orgs", { as: "mona" });
+    assert.deepEqual(
+      mona.json.orgs.map((o) => [o.id, o.manage]),
+      [
+        [ORGS.acme, false],
+        [ORGS.mona, true],
+      ],
+    );
+    assert.deepEqual((await call("GET", "/api/app/cloud/orgs", { as: "stranger" })).json, { orgs: [] });
   });
 
   test("the card answers members alone, with the user's own GitHub account", async () => {
@@ -291,8 +341,14 @@ describe("with the GitHub App", { skip }, () => {
 
   test("an admin of a GitHub org connects it, once per state", async () => {
     const done = await connect(ORGS.acme, INSTALL.acme);
-    assert.equal(done.path, `/app/${ORGS.acme}`);
+    assert.equal(done.path, "/cloud/github");
     assert.deepEqual(done.query, { github: "connected" }, "no owner in a URL PostHog records");
+    assert.deepEqual(done.outcome, {
+      org: ORGS.acme,
+      owner: { login: "acme", type: "Organization", repos: "all" },
+      message: null,
+    });
+    assert.match(done.cookie, /; Path=\/cloud\/github; Max-Age=600; HttpOnly; SameSite=Lax/);
     const row = await one(`select * from org_github_account where "organizationId" = $1`, [ORGS.acme]);
     assert.equal(Number(row.githubAccountId), ACME);
     assert.equal(row.login, "acme");
@@ -317,9 +373,14 @@ describe("with the GitHub App", { skip }, () => {
   test("nobody but an admin or the account itself is let in", async () => {
     const notAdmin = await connect(ORGS.acme, INSTALL.other);
     assert.deepEqual(notAdmin.query, { github: "refused", reason: "not_admin" });
+    assert.deepEqual(notAdmin.outcome, {
+      org: ORGS.acme,
+      owner: { login: "other-co", type: "Organization", repos: null },
+      message: "Only an admin of other-co on GitHub can connect it. Ask one of them to connect it from Wain.",
+    });
     const notMe = await connect(ORGS.mona, INSTALL.octo, "mona");
     assert.deepEqual(notMe.query, { github: "refused", reason: "not_account" });
-    assert.equal(notMe.path, `/app/${ORGS.mona}`);
+    assert.equal(notMe.outcome.message, "Only octo can connect it. Ask them to connect it from Wain.");
     // GitHub hands the browser the id, so a made-up one proves nothing.
     const spoofed = await connect(ORGS.acme, 987654);
     assert.deepEqual(spoofed.query, { github: "refused", reason: "not_installed" });
@@ -334,15 +395,16 @@ describe("with the GitHub App", { skip }, () => {
   test("a personal account is connected by its own user", async () => {
     const done = await connect(ORGS.acme, INSTALL.octo);
     assert.deepEqual(done.query, { github: "connected" });
+    assert.deepEqual(done.outcome.owner, { login: "octo", type: "User", repos: 2 }, "a chosen list is counted");
     const held = await db.query(`select login from org_github_account where "organizationId" = $1 order by login`, [ORGS.acme]);
     assert.deepEqual(held.rows.map((r) => r.login), ["acme", "octo"]);
   });
 
-  test("GitHub failing on the way back still lands on the org's page, with a code", async () => {
+  test("GitHub failing on the way back still lands on the setup page, with a code", async () => {
     gh.outage = /^\/app\/installations\/\d+$/;
     try {
       const down = await connect(ORGS.mona, INSTALL.octo, "mona");
-      assert.equal(down.path, `/app/${ORGS.mona}`);
+      assert.equal(down.path, "/cloud/github");
       assert.deepEqual(down.query, { github: "refused", reason: "github_unavailable" });
     } finally {
       gh.outage = null;
@@ -373,6 +435,7 @@ describe("with the GitHub App", { skip }, () => {
       {
         id: ACME,
         login: "acme",
+        type: "Organization",
         avatar: `https://avatars.githubusercontent.com/u/${ACME}`,
         state: "connected",
         repos: "all",
@@ -381,6 +444,7 @@ describe("with the GitHub App", { skip }, () => {
       {
         id: OCTO,
         login: "octo",
+        type: "User",
         avatar: `https://avatars.githubusercontent.com/u/${OCTO}`,
         state: "connected",
         repos: 2,
@@ -416,7 +480,7 @@ describe("with the GitHub App", { skip }, () => {
     acme.suspended = false;
     gh.installations.delete(INSTALL.acme);
     const gone = await owner();
-    assert.deepEqual([gone.state, gone.repos, gone.manageUrl], ["not_installed", null, null]);
+    assert.deepEqual([gone.state, gone.repos, gone.manageUrl, gone.type], ["not_installed", null, null, null]);
     gh.installations.set(INSTALL.acme, acme);
     assert.equal((await owner()).state, "connected");
   });

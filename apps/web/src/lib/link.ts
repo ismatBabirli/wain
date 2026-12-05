@@ -105,6 +105,12 @@ export const APP_TOKEN_LIVE = `a."createdAt" > now() - make_interval(days => ${A
 export const APP_KINDS = ["desktop", "ios", "android", "cli"] as const;
 export type AppKind = (typeof APP_KINDS)[number];
 
+/// The app an app credential was issued to, for a count's device.
+export async function appKindFor(token: string): Promise<AppKind | null> {
+  const { rows } = await pool.query<{ app: AppKind }>(`select a.app from app_session a where a."tokenHash" = $1 and ${APP_TOKEN_LIVE}`, [hashSecret(token)]);
+  return rows[0]?.app ?? null;
+}
+
 /// The caller's address and rough place, as Cloudflare, which fronts the
 /// site, reports them. `cf-ipcity` only comes with Cloudflare's visitor
 /// location headers turned on; without them the place is the country alone.

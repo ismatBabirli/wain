@@ -56,6 +56,13 @@ describe("cloud billing", { skip }, () => {
       encoding: "utf8",
     });
     assert.equal(migrate.status, 0, migrate.stdout + migrate.stderr);
+    // `pnpm db:migrate`'s second half: a fresh database's declared defaults.
+    const defaults = spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "scripts/column-defaults.mts"], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, DATABASE_URL: DB, BETTER_AUTH_SECRET: "cloud-billing-secret-cloud-billing-secret" },
+      encoding: "utf8",
+    });
+    assert.equal(defaults.status, 0, defaults.stdout + defaults.stderr);
     fake = await fakeDodo({ key: KEY });
     ({ dodoClient: dodo } = await import("../src/lib/cloud/dodo.ts"));
     dodo = dodo({ apiKey: KEY, baseUrl: fake.url, products: PRODUCTS });

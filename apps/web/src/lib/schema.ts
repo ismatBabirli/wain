@@ -203,8 +203,15 @@ export const wainTables = {
         // to finish the turn, and never saved meanwhile.
         resumeTurn: { type: "boolean", required: true, defaultValue: false },
         // Why a deleted row was deleted by Wain rather than by its task's
-        // settle: `lapsed`, after 30 days with no plan and no credit.
+        // settle: `lapsed`, after 30 days with no plan and no credit;
+        // `left_on_boat`, settled while its Boat could not be reached.
         deletedFor: { type: "string", required: false },
+        // Whose machine it is: `cloud`, Wain's provider, billed by Wain; or
+        // `boat`, the starter's own Boat account (#260), billed by Boat.
+        host: { type: "string", required: true, defaultValue: "cloud" },
+        // The Boat account a `boat` machine was made on, so a connection to
+        // another account never reaches it.
+        boatAccountId: { type: "string", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
@@ -234,6 +241,34 @@ export const wainTables = {
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
       indexes: [{ fields: ["userId", "provider"], unique: true }],
+    },
+    // A user's own Boat account for Your Boat (#260), by API key or Boat's
+    // sign-in, sealed by `lib/cloud/vault.ts`; written and read by
+    // `lib/cloud/boat-account.ts` alone. The user's, never an org's.
+    boatAccount: {
+      modelName: "boat_account",
+      fields: {
+        userId: {
+          type: "string",
+          required: true,
+          unique: true,
+          references: { model: "user", field: "id", onDelete: "cascade" },
+        },
+        // `key` or `sign_in`.
+        way: { type: "string", required: true },
+        // `{key}` or `{access, refresh}`, sealed.
+        sealed: { type: "string", required: true },
+        // When a sign-in's access token runs out; refreshed shortly before.
+        accessExpiresAt: { type: "date", required: false },
+        // Boat's own id and name for the account, as `GET /me` gives them.
+        accountId: { type: "string", required: true },
+        accountName: { type: "string", required: true },
+        // Why Boat stopped taking it: `key_refused` or `sign_in_ended`.
+        brokenFor: { type: "string", required: false },
+        checkedAt: { type: "date", required: true, defaultValue: () => new Date() },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
     },
     // An org's Wain Cloud billing (#255, `lib/cloud/ledger.ts`): its plan, the
     // month it is in, and how much of the month's included time and of its
