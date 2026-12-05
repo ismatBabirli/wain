@@ -404,6 +404,7 @@ export function ProjectPage({
   const [detecting, setDetecting] = useState(false);
   const [removing, setRemoving] = useState(false);
   const reading = useRef(false);
+  const saving = useRef<Promise<unknown>>(Promise.resolve());
 
   useSettingsHeading({ title: project?.repo ?? (repo || "Project"), back: { label: "Cloud", onBack } });
 
@@ -444,7 +445,19 @@ export function ProjectPage({
       })
       .finally(() => setBusy(false));
   };
-  const save = (changes: Partial<Record<Part, unknown>>) => act("cloud_project_save", { changes });
+  /// A save replaces each part whole, so it lands on the page at once and runs
+  /// after the one before: an edit made before the last answer (a blur, then a
+  /// Switch) builds on it rather than sending the old array back.
+  const save = (changes: Partial<Record<Part, unknown>>) => {
+    const shown = changes.env ? { ...changes, env: (changes.env as { name: string }[]).map(({ name }) => ({ name })) } : changes;
+    setProject((p) => p && { ...p, ...(shown as Partial<CloudProject>) });
+    const run = saving.current.then(() => act("cloud_project_save", { changes })).then((ok) => {
+      if (!ok) load();
+      return ok;
+    });
+    saving.current = run;
+    return run;
+  };
 
   if (!project) {
     return (

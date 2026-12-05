@@ -255,6 +255,8 @@ export async function projectsMock(cmd: string, args: Record<string, unknown>): 
       return copy(projects[id]);
     }
     case "cloud_project_save": {
+      // A network's delay, so a second edit can go out before the first answers.
+      await sleep(300);
       const changes = args.changes as Partial<CloudProject>;
       if (changes.env) changes.env = changes.env.map(({ name }) => ({ name }));
       Object.assign(p, changes);
