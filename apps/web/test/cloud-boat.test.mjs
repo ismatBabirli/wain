@@ -188,7 +188,8 @@ describe("your boat", { skip }, () => {
   test("a first connect without the Cloud terms is refused and saves nothing; with the current version it saves and records them", async () => {
     await unaccepted();
     const status = await account.boatStatus(cloud, USER);
-    assert.deepEqual(status.terms, { version: terms.CLOUD_TERMS, accepted: false }, "the app knows to show the step");
+    const links = { url: "https://www.wainhq.com/docs/reference/cloud-terms", changes: "https://www.wainhq.com/docs/reference/cloud-terms#changes" };
+    assert.deepEqual(status.terms, { version: terms.CLOUD_TERMS, accepted: false, ...links }, "the app knows to show the step, and what to link");
     const ask = refused("terms_not_accepted", { status: 400, message: "Accept the Wain Cloud terms to connect your Boat.", terms: terms.CLOUD_TERMS });
     await assert.rejects(account.saveBoatKey(cloud, USER, { key: KEY }), ask);
     await assert.rejects(account.saveBoatKey(cloud, USER, { key: KEY, terms: "2026-01-01" }), ask, "an old version is no acceptance");
@@ -201,7 +202,7 @@ describe("your boat", { skip }, () => {
 
     const before = Date.now();
     const saved = await account.saveBoatKey(cloud, USER, { key: KEY, terms: terms.CLOUD_TERMS });
-    assert.deepEqual([saved.boat.account.name, saved.terms], ["ada", { version: terms.CLOUD_TERMS, accepted: true }]);
+    assert.deepEqual([saved.boat.account.name, saved.terms], ["ada", { version: terms.CLOUD_TERMS, accepted: true, ...links }]);
     const [accepted] = await acceptances();
     assert.deepEqual([accepted.version, accepted.via], [terms.CLOUD_TERMS, "boat"]);
     assert.ok(accepted.acceptedAt.getTime() >= before - 1000, "when it was accepted");
@@ -232,6 +233,19 @@ describe("your boat", { skip }, () => {
     await account.saveBoatKey(cloud, USER, { key: KEY });
     assert.equal((await connection()).accountName, "ada");
     assert.deepEqual((await acceptances()).map((a) => a.version), ["2026-01-01"], "nothing new to record");
+  });
+
+  test("someone connected on an earlier version keeps their Boat, and accepts the new one alone", async () => {
+    await account.saveBoatKey(cloud, USER, { key: KEY });
+    await unaccepted();
+    const status = await account.boatStatus(cloud, USER);
+    assert.deepEqual([status.boat.account.name, status.terms.accepted], ["ada", false], "connected, and asked again");
+    await assert.rejects(account.acceptBoatTerms(cloud, USER, {}), refused("terms_not_accepted", { terms: terms.CLOUD_TERMS }));
+    await assert.rejects(account.acceptBoatTerms(cloud, USER, { terms: "2026-01-01" }), refused("terms_not_accepted"), "an old version is no acceptance");
+    assert.deepEqual(await acceptances(), []);
+    const accepted = await account.acceptBoatTerms(cloud, USER, { terms: terms.CLOUD_TERMS });
+    assert.deepEqual([accepted.boat.account.name, accepted.terms.accepted], ["ada", true], "the connection is untouched");
+    assert.deepEqual((await acceptances()).map((a) => [a.version, a.via]), [[terms.CLOUD_TERMS, "boat"]]);
   });
 
   test("Sign in with Boat asks for the terms before the browser leaves, and checks them again on the return", async () => {

@@ -233,8 +233,10 @@ describe("cloud routes", { skip }, () => {
   test("your Boat wants the app's sign-in; a key connects it once the terms are accepted, a task starts there with no plan, and Remove asks about it", async () => {
     assert.equal((await call("GET", "/api/app/cloud/boat", { token: null })).status, 401);
     const first = await (await call("GET", "/api/app/cloud/boat")).json();
-    assert.deepEqual(first, { signIn: true, available: true, terms: { version: first.terms.version, accepted: false }, boat: null });
+    const { url, changes } = first.terms;
+    assert.deepEqual(first, { signIn: true, available: true, terms: { version: first.terms.version, accepted: false, url, changes }, boat: null });
     assert.match(first.terms.version, /^\d{4}-\d{2}-\d{2}$/);
+    assert.deepEqual([new URL(url).pathname, new URL(changes).hash], ["/docs/reference/cloud-terms", "#changes"]);
     const bad = await call("PUT", "/api/app/cloud/boat", { body: { key: "nope" } });
     assert.deepEqual([bad.status, (await bad.json()).error], [400, "invalid_key"]);
     const unaccepted = await call("PUT", "/api/app/cloud/boat", { body: { key: "boat_test_key" } });
@@ -247,6 +249,12 @@ describe("cloud routes", { skip }, () => {
     assert.equal(put.status, 200);
     const connected = await put.json();
     assert.deepEqual([connected.boat.account, connected.terms.accepted], [{ id: "usr_1", name: "ada" }, true]);
+    // The terms move on: the connection stays, and accepting them is its own call.
+    await db.query(`delete from cloud_terms_acceptance where "userId" = $1`, [USER]);
+    const stale = await call("POST", "/api/app/cloud/boat/terms", { body: { terms: "2026-01-01" } });
+    assert.deepEqual([stale.status, (await stale.json()).error], [400, "terms_not_accepted"]);
+    const agreed = await (await call("POST", "/api/app/cloud/boat/terms", { body: { terms: first.terms.version } })).json();
+    assert.deepEqual([agreed.boat.account.name, agreed.terms.accepted], ["ada", true]);
     const shown = await (await fetch(`${app.base}/cloud/boat?boat=connected`, { headers: { Cookie: await siteCookie(USER) } })).text();
     assert.match(shown, /Your tasks can now run on your Boat account\.[\s\S]*ada[\s\S]*Boat account · Billed by Boat/, "the return page names the account");
     const tested = await call("POST", "/api/app/cloud/boat/test");

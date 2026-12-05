@@ -9,7 +9,7 @@ vi.mock("@/lib/transport", () => ({
   listen: () => Promise.resolve(() => undefined),
 }));
 
-const { boatRow, boatStartingSize, loadBoat, taskState } = await import("./cloudBoat");
+const { boatRow, boatStartingSize, loadBoat, taskState, termsStep } = await import("./cloudBoat");
 import type { CloudOrgState, CloudState } from "./cloud";
 import type { BoatAccount, BoatState } from "./cloudBoat";
 
@@ -98,6 +98,19 @@ describe("boatStartingSize", () => {
     expect(boatStartingSize({ ...cloud([org()]), lastBoatSize: "2cpu-4gb", lastSize: "8cpu-16gb" }, ["2cpu-4gb", "4cpu-8gb"])).toBe("2cpu-4gb");
     expect(boatStartingSize(cloud([org()]), ["2cpu-4gb", "4cpu-8gb"])).toBe("4cpu-8gb");
     expect(boatStartingSize({ ...cloud([org()]), lastBoatSize: "8cpu-16gb" }, ["2cpu-4gb"])).toBe("2cpu-4gb");
+  });
+});
+
+describe("termsStep", () => {
+  const terms = (accepted: boolean) => ({ terms: { version: "2026-12-04", accepted } });
+  it("asks only where the reader hasn't accepted the version in force", () => {
+    expect(termsStep(boat(null, terms(true)))).toBe(null);
+    expect(termsStep(boat(null))).toBe(null);
+    expect(termsStep(boat(null, terms(false)))).toBe("accept");
+  });
+  it("says the terms changed to a reader already connected", () => {
+    expect(termsStep(boat({}, terms(false)))).toBe("changed");
+    expect(termsStep(boat({ broken: { reason: "key_refused", message: "" } }, terms(false)))).toBe("changed");
   });
 });
 
