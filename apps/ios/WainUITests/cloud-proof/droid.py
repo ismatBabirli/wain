@@ -19,12 +19,15 @@ def adb(*a, out=False):
 
 
 def nodes():
+    """The screen's nodes as attribute dicts, never Elements: an Element with no children reads
+    false, so a matched text node failed `if find(...)`. uiautomator writes every attribute on every
+    node, so a dict here is never empty."""
     for _ in range(3):
         raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
         i = raw.find("<?xml")
         j = raw.rfind("</hierarchy>")
         if i >= 0 and j > 0:
-            return list(ET.fromstring(raw[i:j + 12]).iter("node"))
+            return [n.attrib for n in ET.fromstring(raw[i:j + 12]).iter("node")]
         time.sleep(1)
     return []
 
@@ -34,6 +37,7 @@ def label(n):
 
 
 def find(words, timeout=20, exact=False, gone=False):
+    """The first node reading `words`, or True once none does with `gone`; None if the timeout comes first."""
     end = time.time() + timeout
     while time.time() < end:
         hits = [n for n in nodes() if any((w == t if exact else w in t) for t in (n.get("text") or "", n.get("content-desc") or "") for w in [words])]
