@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.wainhq.wain.model.CloudBilling
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
 import com.wainhq.wain.wire.CloudGitHubLost
@@ -224,12 +225,12 @@ private fun open(context: Context, url: String?) {
 data class CloudReposPick(val server: String, val org: CloudOrg, val owner: GitHubOwner)
 
 /**
- * Settings › Cloud: which Wain org, and its GitHub card. Read through the first connected server
- * signed in to Wain; read again on coming back to the app, so a connect finished in the browser
- * shows by itself, and every minute while open.
+ * Settings › Cloud: which Wain org, its plan, usage and biggest spenders (#255), and its GitHub
+ * card. Read through the first connected server signed in to Wain; read again on coming back to
+ * the app, so a connect finished in the browser shows by itself, and every minute while open.
  */
 @Composable
-fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
+fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit, spenders: (CloudBilling.Usage) -> Unit) {
     val store = LocalStore.current
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("cloud", Context.MODE_PRIVATE) }
@@ -238,6 +239,7 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
     var orgs by remember { mutableStateOf<CloudOrgs?>(null) }
     var picked by remember { mutableStateOf(prefs.getString("org", null)) }
     var card by remember { mutableStateOf<GitHubCard?>(null) }
+    var billing by remember { mutableStateOf<CloudBilling?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var disconnecting by remember { mutableStateOf<GitHubOwner?>(null) }
@@ -263,10 +265,17 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
             .onSuccess { card = it; error = null }
             .onFailure { error = sentence(it.message ?: "Couldn't read GitHub") }
     }
+    // A server from before #255 answers `unknown command`, which leaves the page as it was: no cards, and no error line.
+    suspend fun readBilling() {
+        val s = server ?: return
+        val o = org ?: return
+        runCatching { decodeOrNull<CloudBilling>(store.call(s, "cloud_billing", jsonOf("org" to o.id))) }.getOrNull()?.let { billing = it }
+    }
     // Every minute while open: a repo added on GitHub shows without a reopen.
     LaunchedEffect(server, org?.id, resumed) {
         while (true) {
             read()
+            readBilling()
             delay(60_000)
         }
     }
@@ -289,11 +298,18 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
         when {
             got != null && org == null -> NoOrg(got)
             org != null -> {
-                RowGroup { OrgPicker(org, got?.orgs.orEmpty()) { picked = it; prefs.edit().putString("org", it).apply(); card = null; error = null } }
+                RowGroup(cloudGroupFill, Wain.Radius.xl) {
+                    OrgPicker(org, got?.orgs.orEmpty()) { picked = it; prefs.edit().putString("org", it).apply(); card = null; billing = null; error = null }
+                }
+                billing?.takeIf { it.organization.id == org.id }?.let { b ->
+                    CloudPlanCard(b)
+                    b.usage?.takeIf { it.totalCents > 0 }?.let { CloudUsageCard(it) }
+                    b.usage?.takeIf { it.spenders.isNotEmpty() }?.let { u -> CloudSpendersCard(u) { spenders(u) } }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("GitHub", Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
                     val c = card
-                    if (c != null) RowGroup {
+                    if (c != null) RowGroup(cloudGroupFill, Wain.Radius.xl) {
                         AccountRow(c.account, link = { open(context, orgs?.linkGithubUrl) })
                         for (owner in c.owners) {
                             HorizontalDivider(color = Wain.hairline)

@@ -73,9 +73,11 @@ object Analytics {
         if (day != today && send("active_day")) day = today
     }
 
-    /** `feature_used`, as the desktop names it: never a host or URL. */
-    fun feature(feature: String, via: String? = null) {
-        send("feature_used", JsonObject(listOfNotNull("feature" to JsonPrimitive(feature), via?.let { "via" to JsonPrimitive(it) }).toMap()))
+    /** `feature_used`, as the desktop names it: never a host or URL. `device` where the count is split by device. */
+    fun feature(feature: String, via: String? = null, device: String? = null) {
+        send("feature_used", JsonObject(listOfNotNull(
+            "feature" to JsonPrimitive(feature), via?.let { "via" to JsonPrimitive(it) }, device?.let { "device" to JsonPrimitive(it) },
+        ).toMap()))
     }
 
     /**

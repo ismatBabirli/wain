@@ -56,7 +56,11 @@ class MainActivity : ComponentActivity() {
         if (intent?.action == Alerts.OPEN) {
             val server = intent.getStringExtra(Alerts.EXTRA_SERVER)
             val chat = intent.getStringExtra(Alerts.EXTRA_CHAT)
-            if (server != null && chat != null) Push.opening = SessionKey(server, chat)
+            when {
+                server == null || chat == null -> {}
+                chat.startsWith(Push.CLOUD_SESSION) -> Push.openingCloud = chat.removePrefix(Push.CLOUD_SESSION).substringBefore(':')
+                else -> Push.opening = SessionKey(server, chat)
+            }
         }
         if (BuildConfig.DEBUG) debugPush(intent)
     }

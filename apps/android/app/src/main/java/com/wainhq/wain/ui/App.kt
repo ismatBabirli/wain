@@ -66,6 +66,8 @@ sealed interface Route {
     data class Issue(val server: String, val id: String, val identifier: String) : Route
     /** A Cloud task from Start until it lands on its machine, by its session id. */
     data class CloudStart(val id: String) : Route
+    /** Settings → Cloud, from a tapped Cloud warning (#255); a new one per tap, so a second tap opens on its own org. */
+    data class CloudSettings(val nonce: Long = System.nanoTime()) : Route
 
     /** A chat or a page of one: drawn beside the tabs on a tablet rather than over them. */
     val inPane: Boolean get() = this is Session || this is Changes || this is BotStart || this is Pull || this is Issue || this is CloudStart
@@ -87,6 +89,7 @@ sealed interface Route {
         Issues -> listOf("issues")
         is Issue -> listOf("issue", server, id, identifier)
         is CloudStart -> listOf("cloud-start", id)
+        is CloudSettings -> listOf("cloud-settings", nonce.toString())
     }
 
     companion object {
@@ -105,6 +108,7 @@ sealed interface Route {
             "issues" -> Issues
             "issue" -> Issue(s[1], s[2], s[3])
             "cloud-start" -> CloudStart(s[1])
+            "cloud-settings" -> CloudSettings(s[1].toLong())
             else -> null
         }
 
@@ -124,7 +128,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     // Only a fresh launch builds this; a restored one keeps the stack the reader left.
     val stack = rememberSaveable(saver = Route.stackSaver) {
         mutableStateListOf<Route>(Route.List).apply {
-            if (incoming == null && Push.opening == null) launchRoute(store)?.let(::add)
+            if (incoming == null && Push.opening == null && Push.openingCloud == null) launchRoute(store)?.let(::add)
         }
     }
     val forward = remember { mutableStateOf(true) }
@@ -159,6 +163,15 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         if (stack.last() != route) holder.removeState(route.toString())
         stack.removeAll { it != Route.List }
         push(route)
+    }
+    // A tapped Cloud warning opens Settings → Cloud on its org, the pick kept as the page keeps one.
+    val appContext = LocalContext.current.applicationContext
+    LaunchedEffect(Push.openingCloud) {
+        val org = Push.openingCloud ?: return@LaunchedEffect
+        Push.openingCloud = null
+        appContext.getSharedPreferences("cloud", android.content.Context.MODE_PRIVATE).edit().putString("org", org).apply()
+        stack.removeAll { it != Route.List }
+        push(Route.CloudSettings())
     }
     LaunchedEffect(stack.last()) {
         Push.viewing = (stack.last() as? Route.Session)?.key
@@ -229,6 +242,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
             is Route.Add -> AddServerScreen(route.link, route.scan, ::pop)
             Route.Settings -> SettingsScreen(null, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }) { push(Route.Add()) }
             is Route.ServerSettings -> SettingsScreen(route.id, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }) { push(Route.Add()) }
+            is Route.CloudSettings -> SettingsScreen(null, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }, cloudFirst = true) { push(Route.Add()) }
             Route.Notifications -> NotificationSettings(::pop)
             Route.Dictation -> DictationSettings(::pop)
             Route.Pulls -> PullsScreen(::pop) { row ->

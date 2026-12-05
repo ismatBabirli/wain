@@ -136,6 +136,9 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                     ) {
                         // Built bottom up: the list is reversed, so it rests on its newest row.
                         asks.forEach { ask -> item("ask-${ask.id}") { MaxWidth { AskCard(key, ask) } } }
+                        store.cloudMachine(key.server)?.let { CloudText.paused(store.cloud.machines[it]) }?.let { paused ->
+                            item("cloud-paused") { MaxWidth { CloudPausedLine(paused) } }
+                        }
                         item("status") {
                             MaxWidth {
                                 when {

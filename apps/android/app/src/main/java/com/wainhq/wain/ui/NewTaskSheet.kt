@@ -269,16 +269,21 @@ private fun Picks(
                 if (row != null) {
                     DropdownMenuItem(
                         {
-                            Column(Modifier.padding(vertical = 8.dp)) {
-                                Text("Cloud", style = Wain.Font.body.copy(color = if (row.greyed) Wain.tertiary else Wain.text))
-                                Text(row.line, style = Wain.Font.footnote.copy(color = if (row.greyed) Wain.tertiary else Wain.secondary))
-                                if (row.connect) Text("Connect GitHub",
-                                    Modifier.padding(top = 8.dp).clip(CircleShape).background(Wain.card).clickable {
-                                        machines = false
-                                        val orgs = store.cloud.state?.orgs.orEmpty()
-                                        if (orgs.size == 1) connect(orgs[0]) else if (orgs.isNotEmpty()) connecting = orgs
-                                    }.padding(horizontal = 14.dp, vertical = 8.dp),
-                                    style = Wain.Font.footnoteStrong.copy(color = Wain.text))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.padding(vertical = 8.dp)) {
+                                    Text("Cloud", style = Wain.Font.body.copy(color = if (row.greyed) Wain.tertiary else Wain.text))
+                                    Text(row.line, style = Wain.Font.footnote.copy(color = if (row.greyed) Wain.tertiary else Wain.secondary))
+                                    // At the largest font "80% used" drops under the org, or the row runs off the menu.
+                                    if (row.low && large) Box(Modifier.padding(top = 4.dp)) { CloudLowMark() }
+                                    if (row.connect) Text("Connect GitHub",
+                                        Modifier.padding(top = 8.dp).clip(CircleShape).background(Wain.card).clickable {
+                                            machines = false
+                                            val orgs = store.cloud.state?.orgs.orEmpty()
+                                            if (orgs.size == 1) connect(orgs[0]) else if (orgs.isNotEmpty()) connecting = orgs
+                                        }.padding(horizontal = 14.dp, vertical = 8.dp),
+                                        style = Wain.Font.footnoteStrong.copy(color = Wain.text))
+                                }
+                                if (row.low && !large) CloudLowMark()
                             }
                         },
                         { pickCloud(); machines = false },

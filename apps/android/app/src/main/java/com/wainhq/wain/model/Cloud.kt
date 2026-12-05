@@ -1,11 +1,17 @@
 package com.wainhq.wain.model
 
 import kotlinx.serialization.Serializable
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.min
 
 // Wain Cloud tasks on the phone (#256): the machine menu's Cloud row, its sizes and who
 // pays, a task's start in steps, and its machine's state. The phone holds no Wain account,
@@ -27,6 +33,8 @@ data class CloudOrg(
     val plan: Plan? = null,
     val trial: Trial? = null,
     val leftCents: Double? = null,
+    /** At the 80% warning (#255): the machine menu's Cloud row says "80% used". */
+    val low: Boolean? = null,
     /** Sizes past the plan, with the line each shows ("Plus and up"). */
     val blocked: Map<String, String>? = null,
     val refused: CloudRefusal? = null,
@@ -80,8 +88,69 @@ data class CloudStepEvent(val sessionId: String? = null, val step: String, val s
 @Serializable
 data class PlacedCloudTask(val machine: String, val path: String)
 
-/** The machine menu's Cloud row: its second line, whether it can be picked, and Connect GitHub. */
-data class CloudRow(val line: String, val greyed: Boolean, val connect: Boolean, val org: CloudOrg?)
+/**
+ * The machine menu's Cloud row: its second line, whether it can be picked, and Connect GitHub.
+ * `low` at 80%: the row names the org alone, and "80% used" sits at its end.
+ */
+data class CloudRow(val line: String, val greyed: Boolean, val connect: Boolean, val org: CloudOrg?, val low: Boolean = false)
+
+/**
+ * `cloud_billing {org}` (#255): the site's plan summary, passed through the server whole, for
+ * Settings → Cloud's Plan, Usage and Biggest spenders cards. Buying is the website's alone, and
+ * a phone shows no way to it. iOS's CloudBilling.swift.
+ */
+@Serializable
+data class CloudBilling(
+    val organization: Org,
+    val plan: Plan,
+    val period: Period? = null,
+    val renewsAt: String? = null,
+    val endsAt: String? = null,
+    val nextPlan: String? = null,
+    val includedCents: Double? = null,
+    val includedUsedCents: Double? = null,
+    val creditCents: Double? = null,
+    val leftCents: Double? = null,
+    /** "$31.20 left · about 312 hours at 4 vCPU". */
+    val left: String? = null,
+    val trial: Trial? = null,
+    val warning: Warning? = null,
+    /** Set while the org pays nothing: when its saved Cloud work is deleted. */
+    val deletesAt: String? = null,
+    val lapsedAt: String? = null,
+    val ended: Ended? = null,
+    val usage: Usage? = null,
+) {
+    @Serializable data class Org(val id: String, val name: String)
+    @Serializable data class Plan(val id: String, val name: String)
+    @Serializable data class Period(val start: String, val end: String)
+    @Serializable data class Trial(val open: Boolean? = null, val on: Boolean? = null, val cents: Double? = null)
+    /** `low` at 80%, `out` at $0, `credit` once credit pays. */
+    @Serializable data class Warning(val kind: String, val text: String)
+    @Serializable data class Ended(val plan: String, val at: String? = null)
+    @Serializable data class Size(val size: String, val seconds: Double, val cents: Double)
+    @Serializable data class Spender(
+        val key: String,
+        /** `task`, `bot` or `base`. */
+        val kind: String,
+        val title: String? = null,
+        /** A bot's name for a task its bot started, else a person's first name. */
+        val by: String? = null,
+        val size: String,
+        val seconds: Double,
+        val cents: Double,
+    )
+    @Serializable data class Usage(
+        val from: String,
+        val to: String,
+        /** One figure per day from `from`, today's still growing. */
+        val days: List<Double> = emptyList(),
+        val totalCents: Double = 0.0,
+        val sizes: List<Size> = emptyList(),
+        /** Biggest first. */
+        val spenders: List<Spender> = emptyList(),
+    )
+}
 
 /** A saved task's deletion line, or a deleted one's. */
 data class CloudNotice(val line: String, val deleted: Boolean)
@@ -142,6 +211,7 @@ object CloudText {
         val org = payer(s, pick) ?: orgs.firstOrNull { it.id in held && it.refused == null }
             ?: orgs.firstOrNull { it.id in held } ?: orgs.firstOrNull { it.refused == null } ?: orgs.firstOrNull() ?: return null
         org.refused?.let { return CloudRow(it.message, greyed = true, connect = false, org = org) }
+        if (org.low == true) return CloudRow(org.name, greyed = false, connect = false, org = org, low = true)
         return CloudRow("${org.name} · ${dollars(org.leftCents ?: 0.0)} left", greyed = false, connect = false, org = org)
     }
 
@@ -181,6 +251,181 @@ object CloudText {
     /** "two organizations": the number in words up to ten. */
     fun count(n: Int): String =
         listOf("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten").getOrNull(n) ?: "$n"
+
+    // Plans and spend (#255): iOS's CloudText billing extension, line for line.
+
+    private const val DAY = 86_400.0
+    /** The size hours are counted at unless a row says otherwise. */
+    private const val DEFAULT_SIZE = "4cpu-8gb"
+
+    private fun instant(iso: String?): Instant? = iso?.let { runCatching { Instant.parse(it) }.getOrNull() }
+
+    /** "1 Jan", with the year only for a date more than six months off, as the desktop's card. */
+    fun billingDay(iso: String, now: Instant = Instant.now()): String = instant(iso)?.let { dayText(it, now) } ?: iso
+
+    /** The site's billing months are UTC ones, so their days are named in UTC. */
+    private fun dayText(at: Instant, now: Instant, utc: Boolean = false): String {
+        val far = abs(Duration.between(now, at).seconds) > 183 * 86_400L
+        val zone = if (utc) ZoneOffset.UTC else ZoneId.systemDefault()
+        return DateTimeFormatter.ofPattern(if (far) "d MMM yyyy" else "d MMM", Locale.UK).format(at.atZone(zone))
+    }
+
+    /** "$20", or "$12.50" where it has cents. */
+    fun price(cents: Double): String = if (cents % 100 == 0.0) "$${(cents / 100).toInt()}" else dollars(cents)
+
+    /** Free with nothing at all: no plan, credit, trial, warning or clock. The card is one row. */
+    fun noPlan(s: CloudBilling): Boolean =
+        s.plan.id == "free" && s.trial?.on != true && (s.leftCents ?: 0.0) <= 0 && (s.creditCents ?: 0.0) <= 0 &&
+            s.warning == null && s.deletesAt == null && s.lapsedAt == null && s.ended == null
+
+    fun noPlanLine(org: String) = "$org has no Cloud plan."
+
+    /** The line under the plan's name, or null. */
+    fun planDetail(s: CloudBilling, now: Instant = Instant.now()): String? {
+        val org = s.organization.name
+        s.endsAt?.let { return "${s.plan.name} ends ${billingDay(it, now)}. $org moves to Free and keeps its credit." }
+        val next = s.nextPlan
+        val end = s.period?.end
+        if (next != null && end != null) return "Moves to ${next.replaceFirstChar { it.uppercase() }} on ${billingDay(end, now)}"
+        s.renewsAt?.let { return "Renews ${billingDay(it, now)}" }
+        if (s.trial?.on == true) return "On the ${price(s.trial.cents ?: 0.0)} trial"
+        val ended = s.ended
+        if (ended?.at != null) return "${ended.plan} ended ${billingDay(ended.at, now)}"
+        return null
+    }
+
+    /** Days to the deletion while it is inside its last week. */
+    private fun lapseDays(s: CloudBilling, now: Instant): Double? {
+        val at = instant(s.deletesAt) ?: return null
+        val left = Duration.between(now, at).seconds / DAY
+        return left.takeIf { it > 0 && it <= 7 }
+    }
+
+    enum class StripTone { Warn, Out }
+
+    data class Strip(val tone: StripTone, val text: String)
+
+    /**
+     * The strip over the plan: the deletion inside its last week, else $0, else 80%. The phones'
+     * words carry no buying: the deletion as the pushes say it.
+     */
+    fun strip(s: CloudBilling, now: Instant = Instant.now()): Strip? {
+        val org = s.organization.name
+        val days = lapseDays(s, now)
+        if (days != null && s.deletesAt != null) {
+            val on = billingDay(s.deletesAt, now)
+            return Strip(StripTone.Warn,
+                if (days <= 1) "Tomorrow, $on, $org's saved Cloud tasks, bots on Cloud and project setups will be deleted."
+                else "$org's saved Cloud tasks, bots on Cloud and project setups will be deleted on $on.")
+        }
+        val w = s.warning ?: return null
+        return when (w.kind) {
+            "out" -> Strip(StripTone.Out, w.text)
+            "low" -> Strip(StripTone.Warn, w.text)
+            else -> null
+        }
+    }
+
+    /**
+     * The balance: "$31.20 left", "about 312 hours at 4 vCPU" (absent at $0), the share of the bar
+     * filled (null draws none), its tone (`normal`, `warn`, `out`), and the figures under it.
+     */
+    data class Meter(val amount: String, val hours: String?, val used: Double?, val tone: String, val start: String, val end: String?)
+
+    /** The trial fills against its own amount, a plan against its included time; credit alone draws no bar. */
+    fun meter(s: CloudBilling): Meter {
+        val parts = (s.left ?: "${dollars(s.leftCents ?: 0.0)} left").split(" · ")
+        val hours = if ((s.leftCents ?: 0.0) > 0 && parts.size > 1) parts.drop(1).joinToString(" · ") else null
+        val tone = when (s.warning?.kind) { "out" -> "out"; "low" -> "warn"; else -> "normal" }
+        val credit = s.creditCents?.takeIf { it > 0 }?.let { "${dollars(it)} credit" }
+        val cents = s.trial?.cents
+        if (s.trial?.on == true && cents != null && cents > 0) {
+            val spent = min(cents, max(0.0, cents - (s.creditCents ?: 0.0)))
+            return Meter(parts[0], hours, spent / cents, tone, "${dollars(spent)} of ${dollars(cents)} used", null)
+        }
+        val included = s.includedCents
+        if (included != null && included > 0) {
+            val used = s.includedUsedCents ?: 0.0
+            return Meter(parts[0], hours, min(1.0, used / included), tone, "${dollars(used)} of ${dollars(included)} used", credit)
+        }
+        return Meter(parts[0], hours, null, tone, credit ?: "No credit", null)
+    }
+
+    /**
+     * The line under the balance once the deletion happened. Credit taking over is the desktop's
+     * alone: its sentence names the plan's price, and phones name none (#255).
+     */
+    fun planInfo(s: CloudBilling, now: Instant = Instant.now()): List<String> {
+        val at = s.lapsedAt
+        if (at == null || s.deletesAt != null || s.plan.id != "free" || (s.leftCents ?: 0.0) > 0) return emptyList()
+        return listOf("${s.organization.name}'s saved Cloud tasks, bots on Cloud and project setups were deleted on ${billingDay(at, now)}, after 30 days with no plan or credit.")
+    }
+
+    /** "December" where the billing month is a calendar month, "This month" otherwise. */
+    fun monthName(u: CloudBilling.Usage): String {
+        val from = instant(u.from)?.atZone(ZoneOffset.UTC) ?: return "This month"
+        val to = instant(u.to)?.atZone(ZoneOffset.UTC) ?: return "This month"
+        if (from.dayOfMonth != 1 || to.dayOfMonth != 1 || (to.monthValue - from.monthValue + 12) % 12 != 1) return "This month"
+        return from.month.getDisplayName(TextStyle.FULL, Locale.UK)
+    }
+
+    /** "December: $13.80". */
+    fun usageTitle(u: CloudBilling.Usage) = "${monthName(u)}: ${dollars(u.totalCents)}"
+
+    /** The chart's two ends: "1 Dec" and "31 Dec". */
+    fun usageEnds(u: CloudBilling.Usage, now: Instant = Instant.now()): Pair<String, String> {
+        val from = instant(u.from) ?: return "" to ""
+        val last = from.plusSeconds(max(0, u.days.size - 1) * 86_400L)
+        return dayText(from, now, utc = true) to dayText(last, now, utc = true)
+    }
+
+    enum class BarState { Spent, Today, None }
+
+    data class Bar(val share: Double, val state: BarState)
+
+    /**
+     * Each day's bar as a share of the biggest. Today's is still growing, so draws lighter; a day
+     * with nothing spent, or still to come, is a stub.
+     */
+    fun usageBars(u: CloudBilling.Usage, now: Instant = Instant.now()): List<Bar> {
+        val top = u.days.maxOrNull() ?: 0.0
+        val today = instant(u.from)?.let { floor(Duration.between(it, now).seconds / DAY).toInt() } ?: -1
+        return u.days.mapIndexed { i, cents ->
+            if (i > today || cents <= 0 || top <= 0) Bar(0.0, BarState.None)
+            else Bar(cents / top, if (i == today) BarState.Today else BarState.Spent)
+        }
+    }
+
+    /** What TalkBack reads for the bars: "1 Dec $3.20, 2 Dec $4.90 so far". */
+    fun barsLabel(u: CloudBilling.Usage, now: Instant = Instant.now()): String {
+        val from = instant(u.from) ?: return usageTitle(u)
+        val spent = u.days.mapIndexedNotNull { i, cents ->
+            if (cents > 0) "${dayText(from.plusSeconds(i * 86_400L), now, utc = true)} ${dollars(cents)}" else null
+        }
+        return if (spent.isEmpty()) "Nothing spent yet" else spent.joinToString(", ") + " so far"
+    }
+
+    /** "96 h", "40 min" under an hour, and "(8 vCPU)" after it where `size` isn't the default. */
+    fun hours(seconds: Double, size: String? = null): String {
+        val time = if (seconds >= 3600) "${Math.round(seconds / 3600)} h" else "${max(1L, Math.round(seconds / 60))} min"
+        val cpu = size?.takeIf { it != DEFAULT_SIZE }?.takeWhile { it.isDigit() }?.toIntOrNull() ?: return time
+        return "$time ($cpu vCPU)"
+    }
+
+    fun spenderTitle(s: CloudBilling.Spender): String =
+        s.title ?: when (s.kind) { "bot" -> "A bot"; "base" -> "A project setup"; else -> "A task" }
+
+    /** "Ismat · 22 h". */
+    fun spenderLine(s: CloudBilling.Spender): String = listOfNotNull(s.by, hours(s.seconds, s.size)).joinToString(" · ")
+
+    /** "December: $13.80 across 14 tasks". */
+    fun spendersLine(u: CloudBilling.Usage) = "${usageTitle(u)} across ${u.spenders.size} ${if (u.spenders.size == 1) "task" else "tasks"}"
+
+    /** The task's line while its machine is paused for want of credit. */
+    fun paused(m: CloudMachine?): String? {
+        if (m == null || m.phase != "paused" || m.pausedFor != "no_credit") return null
+        return m.org?.name?.let { "Paused: $it is out of Cloud time." }
+    }
 }
 
 /** One org's repos for the Project page, read through Settings → Cloud's GitHub card. */
