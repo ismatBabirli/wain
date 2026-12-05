@@ -257,7 +257,8 @@ struct TerminalHost: UIViewRepresentable {
     let size: (cols: Int, rows: Int)?
     let openLink: (String) -> Void
     let paste: (String) -> Void
-    let addToChat: (String) -> Void
+    /// Nil on a Cloud agent's sign-in, whose screen holds nothing for the chat.
+    let addToChat: ((String) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(hub: store.terminals, server: key.server, id: id, model: model) }
 
@@ -269,7 +270,7 @@ struct TerminalHost: UIViewRepresentable {
         view.translatesAutoresizingMaskIntoConstraints = false
         view.onFocus = { [weak model] on in model?.focused = on }
         view.onPaste = { text in paste(text) }
-        view.onAddToChat = { text in addToChat(text) }
+        view.onAddToChat = addToChat
         view.accessibilityLabel = "Terminal"
         let gutter = MarkGutter()
         gutter.terminal = view
@@ -312,7 +313,7 @@ struct TerminalHost: UIViewRepresentable {
         c.live = live
         c.openLink = openLink
         view.onPaste = { text in paste(text) }
-        view.onAddToChat = { text in addToChat(text) }
+        view.onAddToChat = addToChat
         if c.styled != scheme {
             style(view, c.gutter)
             c.styled = scheme

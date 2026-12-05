@@ -1,5 +1,6 @@
-"""Drives the Android app through the Wain Cloud states for the #256 proof, against the
-scratch servers proof.sh starts. Usage: python3 android.py light|dark [large]. Finds what to
+"""Drives the Android app through the Wain Cloud states for the #256 proof, or with SIGN_IN set
+the agent sign-in states for #257, against the scratch servers proof.sh starts.
+Usage: python3 android.py light|dark [large]. Finds what to
 tap in `uiautomator dump` by text or content description; screenshots go to $WAIN_PROOF/shots."""
 from droid import *  # noqa: F403
 
@@ -18,7 +19,80 @@ def pick_local(name):
         check("Start task", "not back on New task")
 
 
+def remove_key():
+    tap("Claude (Anthropic) options")
+    tap("Remove", exact=True)
+    check("Remove your Anthropic API key?", "no remove confirm")
+    tap("Remove", exact=True)
+
+
+def sign_in():
+    """The agent sign-in pass (#257): Your accounts and its paste sheet, then a start on a machine
+    whose claude is signed out: the card, its login in the task's terminal, the task once signed in."""
+    if not LARGE:
+        scenario({"accounts": {"anthropic": {"last4": "4f2a", "way": "key"}}})
+        tap("Machines")
+        tap("Settings", exact=True)
+        tap("Cloud", exact=True)
+        check("API key ····4f2a · in your Vault", "no key on the Claude row", timeout=30)
+        check("Cloud tasks use", "no Cloud tasks use row")
+        adb("shell", "input", "swipe", "500", "1600", "500", "700", "400")
+        shot("your-accounts")
+        remove_key()
+        tap("Add an Anthropic API key", exact=True)
+        check("Anthropic API key", "no paste sheet")
+        shot("add-key")
+        # A placeholder drawn over a text field is not in the dump; the sheet has one field.
+        field = next((n for n in nodes() if n.get("class") == "android.widget.EditText"), None)
+        if field is None:
+            fail("no key field")
+        else:
+            adb("shell", "input", "tap", *map(str, center(field)))
+            time.sleep(1.2)
+        type_text("sk-ant-proof-000000000000000000009b1c")
+        back()  # the keyboard
+        tap("Save", exact=True)
+        check("API key ····9b1c · in your Vault", "the saved key isn't on its row")
+        # Signed out again, so the start below asks.
+        remove_key()
+        check("Add an Anthropic API key", "the key stayed")
+        back()
+        back()
+
+    tap("New task")
+    check("Machine", "New task never opened")
+    tap("Prompt")
+    type_text("The login page sends you back to itself after sign-in. Fix it and open a PR.")
+    back()  # the keyboard
+    menu_machine()
+    tap("Cloud", exact=True)
+    tap("Project", exact=True)
+    tap("plorigo/wain", exact=True, timeout=30)
+    tap("Start task", exact=True)
+    check("Sign in to Claude", "the start never asked to sign in", timeout=120)
+    check("Sends once you sign in to Claude", "the held message doesn't say what it waits on")
+    shot("largest-text" if LARGE else "sign-in-card")
+    if LARGE:
+        return
+    tap("Sign in with Claude", exact=True)
+    check("Signing in to Claude", "the login's terminal never opened", timeout=90)
+    if find("Add to chat", timeout=1):
+        fail("a sign-in's terminal offers Add to chat")
+    time.sleep(2)
+    shot("signing-in")
+    # Stands in for the code typed back: the machine's claude takes it as signed in.
+    open(f"{R}/sign-in-go", "w").close()
+    check("Signed in to Claude", "the task never said it signed in", timeout=90)
+    shot("signed-in")
+
+
 pair()
+
+if os.environ.get("SIGN_IN"):
+    sign_in()
+    print("FAILS", len(fails))
+    sys.exit(1 if fails else 0)
+
 tab("Tasks")
 check("Fix the flaky worktree test", "the Cloud tasks never listed", timeout=40)
 shot("tasks-list")

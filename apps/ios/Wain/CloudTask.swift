@@ -121,10 +121,56 @@ struct CloudStepEvent: Decodable {
     let message: String?
 }
 
+/// `agent_sign_in`: how a Cloud agent's login ended (`signed_in`, `failed`, `cancelled`,
+/// `expired`). Never logged.
+struct SignInEnded: Decodable {
+    let harness: String
+    let state: String
+    let sessionId: String
+}
+
 struct PlacedCloudTask: Decodable {
     let machine: String
     let path: String
 }
+
+/// One agent's sign-in on a Cloud machine, as `cloud_agent_sign_ins` reads it (#257).
+struct AgentSignIn: Decodable {
+    let harness: String
+    /// `key` or `machine`; nil while it isn't signed in, or its status couldn't be read.
+    let way: String?
+    let signingIn: Bool
+    /// No key there and signed out: a task can't start until the reader signs it in.
+    let needed: Bool
+}
+
+/// What Sign in answers: the private terminal the agent's login runs in, and for Claude
+/// the page to open. No terminal where the agent is signed in already.
+struct SignInStarted: Decodable {
+    let terminal: TerminalInfo?
+    let url: String?
+}
+
+/// One of the reader's own accounts for Cloud's agents (#257), as `cloud_accounts` lists
+/// it: a key by its last four alone, and which way Cloud tasks sign its agent in.
+struct CloudAccount: Decodable, Hashable, Identifiable {
+    struct Key: Decodable, Hashable { let last4: String }
+    /// `anthropic` or `openai`.
+    let provider: String
+    /// "Anthropic".
+    let name: String
+    /// The harness its key serves.
+    let agent: String
+    /// "Claude".
+    let agentName: String
+    let key: Key?
+    /// `key` or `machine`.
+    let way: String
+    var id: String { provider }
+}
+
+struct CloudAccounts: Decodable { let accounts: [CloudAccount] }
+struct CloudAccountAnswer: Decodable { let account: CloudAccount }
 
 /// The machine menu's Cloud row: its second line, and whether it can be picked.
 struct CloudRow: Equatable {
@@ -308,6 +354,39 @@ enum CloudText {
         return nil
     }
 
+    /// The name a sign-in card gives an agent that signs in on a Cloud machine (#257).
+    static func signInName(_ harness: String) -> String? {
+        ["claude_code": "Claude", "codex": "Codex"][harness]
+    }
+
+    /// The command its login runs, which the sign-in terminal is titled with.
+    static func program(_ harness: String) -> String { harness == "codex" ? "codex" : "claude" }
+
+    static func signInBody(_ harness: String) -> String {
+        "\(Picks.agentLabels[harness] ?? harness) on this Cloud machine needs you to sign in. Your sign-in stays on this machine. Wain never sees or keeps it."
+    }
+
+    static let deviceCode = "First turn on device code sign-in in ChatGPT's settings."
+
+    /// "API key ····4f2a · in your Vault", or the way it signs in without one.
+    static func accountLine(_ a: CloudAccount) -> String {
+        a.key.map { "API key ····\($0.last4) · in your Vault" } ?? "Signs in on each machine"
+    }
+
+    /// "These are yours, not Plorigo's." ahead of the desktop's line, as the phones draw it;
+    /// Boat's part only under its row.
+    static func accountsNote(org: String?, boat: Bool = false) -> String {
+        let bills = boat ? "Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat."
+            : "Anthropic and OpenAI bill you for them."
+        let line = "API keys let your bots' Cloud tasks run without you. \(bills)"
+        return org.map { "These are yours, not \($0)'s. \(line)" } ?? line
+    }
+
+    /// Where each provider hands out keys, for the paste sheet's link.
+    static func keyPage(_ provider: String) -> URL? {
+        URL(string: provider == "openai" ? "https://platform.openai.com/api-keys" : "https://console.anthropic.com/settings/keys")
+    }
+
     /// The repo's slug from a project's `origin`, where it is on GitHub.
     static func slug(remote: String?) -> String? {
         guard let rest = remote?.lowercased().hasPrefix("github.com/") == true ? remote?.dropFirst(11) : nil else { return nil }
@@ -360,6 +439,14 @@ final class CloudStart: Identifiable {
     var failure: String?
     var placed: PlacedCloudTask?
     var landed: SessionKey?
+    /// The agent waits on the reader's own sign-in on the machine (#257): the card asks, its
+    /// login runs in the task's terminal, or the reader declined and the message still waits.
+    var signIn: SignInState?
+    var signInError: String?
+    /// The private terminal the login runs in, open full screen while it waits.
+    var signInTerminal: String?
+
+    enum SignInState { case needed, signingIn, declined }
 
     init(id: String, server: UUID, repo: String, org: String?, size: String, host: String? = nil, prompt: String, harness: String,
          picks: [String: JSON]) {
@@ -423,6 +510,9 @@ final class CloudModel {
     /// "Waking" or "Restoring" while a wake is out, by machine id.
     private(set) var waking: [String: String] = [:]
     private(set) var starts: [String: CloudStart] = [:]
+    /// Settings → Cloud → Your accounts (#257), read through the account's server: Settings,
+    /// and a task's card for Use an API key, read the one list.
+    private(set) var accounts: [CloudAccount]?
     /// The reader's own Boat (#260), as the account's server last told it.
     private(set) var boat: BoatState?
     private var boatRead = Date.distantPast
@@ -499,6 +589,31 @@ final class CloudModel {
     }
 
     func begin(_ start: CloudStart) { starts[start.id] = start }
+
+    // MARK: Your accounts
+
+    func loadAccounts(_ store: Store, via server: UUID) async throws {
+        accounts = try await store.call(server, "cloud_accounts", as: CloudAccounts.self).accounts
+    }
+
+    /// Adds or replaces a key: sealed by the site, which makes it the way Cloud tasks sign
+    /// in. Nothing of it is kept on the phone.
+    func saveKey(_ store: Store, via server: UUID, provider: String, key: String) async throws {
+        put(try await store.call(server, "cloud_account_save", ["provider": .string(provider), "key": .string(key)], as: CloudAccountAnswer.self))
+    }
+
+    func setWay(_ store: Store, via server: UUID, provider: String, way: String) async throws {
+        put(try await store.call(server, "cloud_account_way", ["provider": .string(provider), "way": .string(way)], as: CloudAccountAnswer.self))
+    }
+
+    func removeKey(_ store: Store, via server: UUID, provider: String) async throws {
+        put(try await store.call(server, "cloud_account_remove", ["provider": .string(provider)], as: CloudAccountAnswer.self))
+    }
+
+    private func put(_ answer: CloudAccountAnswer) {
+        let a = answer.account
+        accounts = (accounts ?? [a]).map { $0.provider == a.provider ? a : $0 }
+    }
 
     func heard(_ e: CloudStepEvent) {
         guard let id = e.sessionId else { return }

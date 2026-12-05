@@ -68,6 +68,25 @@ function machine(s, id) {
 
 let placed = false;
 
+// Your accounts (#257): held here per run, reset whenever the scenario names `accounts`
+// ({anthropic: {last4, way}}). Keys are made-up `sk-ant-proof…` strings, never real ones.
+const PROVIDERS = [
+  { provider: "anthropic", name: "Anthropic", agent: "claude_code", agentName: "Claude", env: "ANTHROPIC_API_KEY", fits: /^sk-ant-[A-Za-z0-9_-]{20,}$/ },
+  { provider: "openai", name: "OpenAI", agent: "codex", agentName: "Codex", env: "OPENAI_API_KEY", fits: /^sk-(?!ant-)[A-Za-z0-9_-]{20,}$/ },
+];
+let keys = {};
+let keysFrom = null;
+function accountKeys(s) {
+  const seed = JSON.stringify(s.accounts ?? null);
+  if (s.accounts && seed !== keysFrom) {
+    keys = Object.fromEntries(Object.entries(s.accounts).map(([p, k]) => [p, { last4: k.last4, way: k.way ?? "key", key: "sk-ant-proof-" + "0".repeat(20) + k.last4 }]));
+    keysFrom = seed;
+  }
+  return keys;
+}
+const account = (p, k) => ({ provider: p.provider, name: p.name, agent: p.agent, agentName: p.agentName,
+  key: k ? { last4: k.last4, addedAt: "2026-12-01T10:00:00.000Z" } : null, way: k?.way === "key" ? "key" : "machine" });
+
 // The reader's own Boat (#260), by the scenario's `boat`: absent is not connected, else
 // `connected`, `key_refused`, `sign_in_ended` or `unreachable`. `boatTasks` lists tasks with
 // machines there, `boatOff` turns Boat off on the site, `termsUnaccepted` leaves the terms open.
@@ -198,13 +217,43 @@ function answer(req, body) {
   if (path.startsWith("/api/app/") && auth !== "Bearer proof-app-session") return [401, { error: "invalid_token" }];
   if (path === "/api/app/me") return [200, { id: "u1", name: "Ismat", username: "ismat", githubLogin: "ismat", image: null, providers: ["github"] }];
   if (s.closed && path.startsWith("/api/app/cloud")) return [404, {}];
+  // The spare machine's own calls, on its cloud.json secret: the keys it is handed, and a sign-in's count.
+  if (path.startsWith("/api/cloud/")) {
+    if (auth !== "Bearer proof-machine-secret") return [401, {}];
+    if (path === "/api/cloud/agent-keys") {
+      const env = {};
+      for (const p of PROVIDERS) { const k = accountKeys(s)[p.provider]; if (k?.way === "key") env[p.env] = k.key; }
+      return [200, { env, project: {} }];
+    }
+    if (path === "/api/cloud/sign-in") return [200, {}];
+    return [200, {}];
+  }
+  if (path === "/api/app/cloud/accounts") return [200, { accounts: PROVIDERS.map((p) => account(p, accountKeys(s)[p.provider])) }];
   if (path === "/api/app/cloud/state") {
     return [200, { sizes: SIZES, defaultSize: "4cpu-8gb", orgs: orgs(s), repo: repoState(s, url.searchParams.get("repo")), site: "http://127.0.0.1:47310" }];
   }
   if (path === "/api/app/cloud/orgs") return [200, { orgs: orgs(s).map(({ id, name, slug, manage }) => ({ id, name, slug, manage })) }];
-  let m = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/github$/);
+  let m = path.match(/^\/api\/app\/cloud\/accounts\/(\w+)$/);
   if (m) {
-    return [200, { account: { login: "ismat" }, canManage: true,
+    const p = PROVIDERS.find((p) => p.provider === m[1]);
+    if (!p) return [404, { error: "unknown_provider", message: "Wain Cloud takes no API key for that." }];
+    const held = accountKeys(s);
+    const sent = (() => { try { return JSON.parse(body || "{}"); } catch { return {}; } })();
+    if (req.method === "PUT") {
+      const key = typeof sent.key === "string" ? sent.key.trim() : "";
+      if (!p.fits.test(key)) return [400, { error: "invalid_key", message: `That isn't an ${p.name} API key.` }];
+      held[p.provider] = { last4: key.slice(-4), way: "key", key };
+    } else if (req.method === "PATCH") {
+      if (!held[p.provider] && sent.way === "key") return [409, { error: "no_key", message: `Add an ${p.name} API key first.` }];
+      if (held[p.provider]) held[p.provider].way = sent.way;
+    } else if (req.method === "DELETE") {
+      delete held[p.provider];
+    }
+    return [200, { account: account(p, held[p.provider]) }];
+  }
+  m = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/github$/);
+  if (m) {
+    return [200, { account: { login: "ismatBabirli" }, canManage: true,
       owners: (OWNERS[SHORT[m[1]]] ?? []).map((o) => ({ ...o, type: "Organization", avatar: "", state: "connected", repos: "all", manageUrl: null })) }];
   }
   m = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/github\/(\d+)\/repos$/);

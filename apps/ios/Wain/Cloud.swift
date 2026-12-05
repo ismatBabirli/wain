@@ -101,8 +101,6 @@ extension CloudText {
 
     static let boatKeyNote = "It's kept in your Vault. Tasks you run on your Boat use it, and Boat bills you for them."
 
-    /// Under Your accounts: the Boat is the reader's, whichever org's page is open.
-    static func yours(_ org: String) -> String { "These are yours, not \(org)'s. Boat bills you for tasks on your Boat." }
 
     /// The Remove confirm's message: how many tasks, each by name, and what Remove only means.
     static func removeBoat(_ tasks: [BoatTask]) -> String {
@@ -173,6 +171,9 @@ struct CloudSettings: View {
     @State private var error: String?
     @State private var busy = false
     @State private var disconnecting: GitHubOwner?
+    @State private var adding: CloudAccount?
+    @State private var removingKey: CloudAccount?
+    @State private var accountsError: String?
     @State private var askingKey = false
     @State private var boatKey = ""
     /// Remove's keep-or-delete question, with the tasks whose machines are on the Boat.
@@ -193,7 +194,7 @@ struct CloudSettings: View {
                 } else if let org {
                     RowGroup { picker(org) }
                     github(org)
-                    boat(org)
+                    accounts(org)
                     if let server { CloudProjectsGroup(server: server, org: org) }
                 }
                 if let error {
@@ -217,6 +218,7 @@ struct CloudSettings: View {
                 try? await Task.sleep(for: .seconds(60))
             }
         }
+        .task(id: server) { await loadAccounts() }
         .onChange(of: phase) { _, now in
             // Sign in with Boat ends in the browser too.
             if now == .active { Task { await loadOrgs(); await loadCard(); await store.cloud.loadBoat(store, on: server, fresh: true) } }
@@ -235,6 +237,17 @@ struct CloudSettings: View {
             Button("Cancel", role: .cancel) {}
         } message: { tasks in
             Text(CloudText.removeBoat(tasks))
+        }
+        .sheet(item: $adding) { account in
+            if let server { CloudKeySheet(account: account, server: server) }
+        }
+        .confirmationDialog("Remove your \(removingKey?.name ?? "") API key?",
+                            isPresented: Binding(get: { removingKey != nil }, set: { if !$0 { removingKey = nil } }),
+                            titleVisibility: .visible, presenting: removingKey) { account in
+            Button("Remove", role: .destructive) { act { try await store.cloud.removeKey(store, via: $0, provider: account.provider) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Your next Cloud task signs in on its machine.")
         }
         .confirmationDialog(CloudText.disconnect(disconnecting?.login ?? "", from: org?.name ?? ""),
                             isPresented: Binding(get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }),
@@ -319,46 +332,128 @@ struct CloudSettings: View {
         }
     }
 
-    /// Your accounts (#260): the reader's own Boat, drawn to "Cloud 7 · Your own Boat" on
-    /// "iPhone — tabs". Nothing until the server answers, and nothing where it won't (an older
-    /// server, Cloud not open to the account).
-    @ViewBuilder private func boat(_ org: CloudOrg) -> some View {
-        if let state = store.cloud.boat {
-            let account = state.boat
-            VStack(alignment: .leading, spacing: Theme.Space.s) {
-                Text("Your accounts").font(Theme.Font.footnote).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.m)
+    /// Your accounts (#257, #260): how the agents on the reader's Cloud machines sign in, per
+    /// provider, then the reader's own Boat. The reader's own, the same in every org. Paper's
+    /// "Cloud 4 · Agent sign-in" and "Cloud 7 · Your own Boat".
+    @ViewBuilder private func accounts(_ org: CloudOrg) -> some View {
+        let list = store.cloud.accounts ?? []
+        let boat = store.cloud.boat
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            Text("Your accounts").font(Theme.Font.footnote).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.m)
+            if store.cloud.accounts == nil && accountsError == nil {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 52)
+            }
+            if !list.isEmpty || boat != nil {
                 RowGroup {
-                    row(title: "Boat", detail: CloudText.boatDetail(account), alarm: account?.broken != nil) {
-                        BoatGlyph().fill(Theme.secondary).frame(width: 22, height: 22)
-                    } trailing: {
-                        if account != nil {
-                            Menu {
-                                Button { Task { await testBoat() } } label: { Label("Test", systemImage: "checkmark.circle") }
-                                Button(role: .destructive) { Task { await askRemove() } } label: { Label("Remove", systemImage: "trash") }
-                            } label: { moreGlyph }
-                            .accessibilityLabel("Boat options")
-                            .disabled(busy)
-                        }
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, account in
+                        if i > 0 { RowDivider(inset: 0) }
+                        accountRow(account)
+                        RowDivider(inset: 0)
+                        if account.key != nil { wayRow(account) } else { addKeyRow(account) }
                     }
-                    if account == nil {
-                        if state.signIn == true {
-                            RowDivider(inset: 0)
-                            boatAction("Sign in with Boat") { SignInGlyph().stroke(Theme.text, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)) } do: {
-                                Task { await signInBoat() }
-                            }
-                        }
-                        RowDivider(inset: 0)
-                        boatAction("Use an API key") { Image(systemName: "plus").font(.system(size: 18)) } do: { askKey() }
-                    } else if account?.broken != nil {
-                        RowDivider(inset: 0)
-                        boatAction("Connect again") { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .medium)) } do: {
-                            if account?.way == "sign_in" { Task { await signInBoat() } } else { askKey() }
-                        }
+                    if let boat {
+                        if !list.isEmpty { RowDivider(inset: 0) }
+                        boatRows(boat)
                     }
                 }
-                Text(CloudText.yours(org.name)).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m)
+            }
+            if let accountsError {
+                Text(accountsError).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).padding(.horizontal, Theme.Space.m)
+            }
+            Text(CloudText.accountsNote(org: org.name, boat: boat != nil)).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                .padding(.horizontal, Theme.Space.m)
+        }
+    }
+
+    /// The Boat's rows in Your accounts, drawn to "Cloud 7 · Your own Boat" on "iPhone — tabs".
+    /// Nothing until the server answers, and nothing where it won't (an older server, Cloud not
+    /// open to the account).
+    @ViewBuilder private func boatRows(_ state: BoatState) -> some View {
+        let account = state.boat
+        row(title: "Boat", detail: CloudText.boatDetail(account), alarm: account?.broken != nil) {
+            BoatGlyph().fill(Theme.secondary).frame(width: 22, height: 22)
+        } trailing: {
+            if account != nil {
+                Menu {
+                    Button { Task { await testBoat() } } label: { Label("Test", systemImage: "checkmark.circle") }
+                    Button(role: .destructive) { Task { await askRemove() } } label: { Label("Remove", systemImage: "trash") }
+                } label: { moreGlyph }
+                .accessibilityLabel("Boat options")
+                .disabled(busy)
             }
         }
+        if account == nil {
+            if state.signIn == true {
+                RowDivider(inset: 0)
+                boatAction("Sign in with Boat") { SignInGlyph().stroke(Theme.text, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)) } do: {
+                    Task { await signInBoat() }
+                }
+            }
+            RowDivider(inset: 0)
+            boatAction("Use an API key") { Image(systemName: "plus").font(.system(size: 18)) } do: { askKey() }
+        } else if account?.broken != nil {
+            RowDivider(inset: 0)
+            boatAction("Connect again") { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .medium)) } do: {
+                if account?.way == "sign_in" { Task { await signInBoat() } } else { askKey() }
+            }
+        }
+    }
+
+    private func accountRow(_ a: CloudAccount) -> some View {
+        row(title: "\(a.agentName) (\(a.name))", detail: CloudText.accountLine(a)) {
+            Image(systemName: "apple.terminal.fill").font(.system(size: 18)).foregroundStyle(Theme.secondary).frame(width: 22)
+        } trailing: {
+            if a.key != nil {
+                Menu {
+                    Button("Replace") { adding = a }
+                    Button("Remove", role: .destructive) { removingKey = a }
+                } label: { moreGlyph }
+                .accessibilityLabel("\(a.agentName) (\(a.name)) options")
+            }
+        }
+    }
+
+    /// Which way Cloud tasks sign the agent in, under an account with a key.
+    private func wayRow(_ a: CloudAccount) -> some View {
+        Menu {
+            Picker("Cloud tasks use", selection: Binding(get: { a.way }, set: { way in
+                guard way != a.way else { return }
+                act { try await store.cloud.setWay(store, via: $0, provider: a.provider, way: way) }
+            })) {
+                Text("API key").tag("key")
+                Text("Sign in on each machine").tag("machine")
+            }
+        } label: {
+            let picked = HStack(spacing: 5) {
+                Text(a.way == "key" ? "API key" : "Sign in on each machine").foregroundStyle(Theme.secondary)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary)
+            }
+            Group {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) { Text("Cloud tasks use"); picked }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: Theme.Space.m) { Text("Cloud tasks use").frame(maxWidth: .infinity, alignment: .leading); picked }
+                }
+            }
+            .font(Theme.Font.body)
+            .foregroundStyle(Theme.text)
+            .padding(.leading, 50)
+            .padding(.trailing, 14)
+            .padding(.vertical, 11)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .accessibilityLabel("Cloud tasks use, \(a.way == "key" ? "API key" : "Sign in on each machine")")
+    }
+
+    private func addKeyRow(_ a: CloudAccount) -> some View {
+        Button { adding = a } label: {
+            row(title: "Add an \(a.name) API key", detail: nil) {
+                Image(systemName: "plus").font(.system(size: 18)).foregroundStyle(Theme.text).frame(width: 22)
+            } trailing: { EmptyView() }
+        }
+        .buttonStyle(RowButtonStyle())
     }
 
     /// A row that is one action: its 22pt mark and its words, 44pt as the board draws it.
@@ -471,6 +566,30 @@ struct CloudSettings: View {
             orgs = hit.orgs
         } else if !answers.isEmpty {
             dismiss()
+        }
+    }
+
+    private func loadAccounts() async {
+        guard let server else { return }
+        do {
+            try await store.cloud.loadAccounts(store, via: server)
+            accountsError = nil
+        } catch let e {
+            accountsError = sentence(e.localizedDescription)
+        }
+    }
+
+    /// A change to Your accounts through the account's server; a refusal says why under the card.
+    private func act(_ run: @escaping (UUID) async throws -> Void) {
+        guard let server else { return }
+        Task {
+            do {
+                try await run(server)
+                accountsError = nil
+            } catch let e {
+                Haptic.error()
+                accountsError = sentence(e.localizedDescription)
+            }
         }
     }
 
@@ -595,6 +714,118 @@ struct CloudSettings: View {
         let renderer = ImageRenderer(content: OrgBadge(org: org).environment(\.colorScheme, scheme))
         renderer.scale = 3
         return renderer.uiImage?.withRenderingMode(.alwaysOriginal) ?? UIImage()
+    }
+}
+
+/// Add an Anthropic (or OpenAI) API key by paste (#257, board 2): sent once to the site
+/// through the account's server, sealed there, and kept nowhere on the phone. `saved` hears
+/// it once the site took it.
+struct CloudKeySheet: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    let account: CloudAccount
+    let server: UUID
+    var saved: (() -> Void)?
+    @State private var key = ""
+    @State private var busy = false
+    @State private var error: String?
+    @FocusState private var focused: Bool
+
+    private var filled: Bool { !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Button("Cancel") { dismiss() }.font(Theme.Font.body).foregroundStyle(Theme.text)
+                    .frame(width: 72, alignment: .leading)
+                Spacer(minLength: 0)
+                Text("\(account.name) API key").font(Theme.Font.body.font.weight(.semibold)).foregroundStyle(Theme.text)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                Button("Save") { Task { await save() } }
+                    .font(Theme.Font.body.font.weight(.semibold))
+                    .foregroundStyle(filled && !busy ? Theme.text : Theme.tertiary)
+                    .disabled(!filled || busy)
+                    .frame(width: 72, alignment: .trailing)
+            }
+            .frame(minHeight: 24)
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                HStack(spacing: 10) {
+                    // Masked, and no content type, so no password manager offers to keep it.
+                    SecureField("Paste your key", text: $key)
+                        .font(Theme.Font.body)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .onSubmit { Task { await save() } }
+                        .disabled(busy)
+                        .accessibilityIdentifier("cloudKey")
+                    Button {
+                        if let pasted = UIPasteboard.general.string { key = pasted.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clipboard").font(.system(size: 14, weight: .semibold))
+                            Text("Paste").font(Theme.Font.pill)
+                        }
+                        .foregroundStyle(Theme.page)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 36)
+                        .background(Theme.text, in: Capsule())
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                }
+                .padding(.leading, Theme.Space.l)
+                .padding(.trailing, Theme.Space.s)
+                .padding(.vertical, Theme.Space.s)
+                .frame(minHeight: 52)
+                .background(Theme.page, in: .rect(cornerRadius: Theme.Radius.group, style: .continuous))
+                if let error {
+                    Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).padding(.horizontal, Theme.Space.m)
+                }
+                Text("It's kept in your Vault. Your Cloud tasks use it for \(Picks.agentLabels[account.agent] ?? "Claude Code"), and your bots' tasks run without you.")
+                    .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m)
+            }
+            if let page = CloudText.keyPage(account.provider) {
+                Button { openURL(page) } label: {
+                    HStack(spacing: 5) {
+                        Text("Get a key from \(account.name)").underline()
+                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
+                    }
+                    .font(Theme.Font.subhead).foregroundStyle(Theme.text)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, Theme.Space.m)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.top, 22)
+        .background(Theme.card)
+        .presentationDetents([.height(284), .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.card)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func save() async {
+        let typed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, !busy else { return }
+        busy = true
+        error = nil
+        do {
+            try await store.cloud.saveKey(store, via: server, provider: account.provider, key: typed)
+            key = ""
+            saved?()
+            dismiss()
+        } catch let e {
+            Haptic.error()
+            error = sentence(e.localizedDescription)
+            busy = false
+        }
     }
 }
 

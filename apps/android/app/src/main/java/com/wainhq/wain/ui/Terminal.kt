@@ -58,6 +58,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
+import androidx.compose.material.icons.automirrored.outlined.Login
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -136,7 +139,9 @@ import com.wainhq.wain.model.TerminalStatus
 import com.wainhq.wain.model.addingQuote
 import com.wainhq.wain.model.pasteNeedsAsk
 import com.wainhq.wain.net.ConnState
+import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.store.Analytics
+import com.wainhq.wain.store.CloudStart
 import com.wainhq.wain.store.Store
 import com.wainhq.wain.store.TerminalFeed
 import com.wainhq.wain.store.TerminalState
@@ -384,6 +389,8 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     val scope = rememberCoroutineScope()
     val info = terms.info(key.server, id)
     val agent = store.agentName(key)
+    // A Cloud task's sign-in (#257): the agent's own login, which no chat may take a line of.
+    val signIn = if (info?.isPrivate == true) store.cloud.starts[key.id] else null
     // Offline once the store counts the server lost, as the iPhone does; backing off is still reconnecting.
     val link = when (store.serverState[key.server]) {
         ConnState.Connected -> Link.Up
@@ -561,8 +568,9 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     }
 
     Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
-        if (selecting) SelectionBar(::addToChat) { selection?.clearSelection() }
-        else TopBar(key, info, landscape, link, keyboard, close, { keyboard = !keyboard }, { switching = true }, if (talkBack) ::readAsText else null)
+        // Off the terminal's own flag: a private one outlives its start, which lives in memory alone.
+        if (selecting && info?.isPrivate != true) SelectionBar(::addToChat) { selection?.clearSelection() }
+        else TopBar(key, info, signIn, landscape, link, keyboard, close, { keyboard = !keyboard }, { switching = true }, if (talkBack) ::readAsText else null)
         if (link != Link.Up) LinkBanner(store.name(key.server), link) { store.retry(key.server) }
         Box(
             Modifier.weight(1f).fillMaxWidth()
@@ -607,6 +615,9 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
         if (imeUp && live) {
             if (info != null && (info.agent != null || info.needsYou)) AgentStrip(info, agent) { stop(info) }
             KeyRow(ExtraKey.parse(terms.keys), ctrl, alt, ::press)
+        } else if (signIn != null) {
+            // A failed login's terminal stays to be read, with nothing left to paste into.
+            if (signIn.signIn == CloudStart.SignIn.SigningIn) SignInBar(signIn, link, keyboard, { keyboard = !keyboard }) { paste(clip()) }
         } else if (info != null) {
             BottomBar(info, agent, link, store.name(key.server), landscape, keyboard, stopError, { keyboard = !keyboard }) { stop(info) }
         }
@@ -675,7 +686,7 @@ private class Usage {
 
 @Composable
 private fun TopBar(
-    key: SessionKey, info: TerminalInfo?, landscape: Boolean, link: Link, keyboard: Boolean,
+    key: SessionKey, info: TerminalInfo?, signIn: CloudStart?, landscape: Boolean, link: Link, keyboard: Boolean,
     close: () -> Unit, toggleKeyboard: () -> Unit, list: () -> Unit, readAsText: (() -> Unit)?,
 ) {
     val store = LocalStore.current
@@ -688,10 +699,13 @@ private fun TopBar(
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.semantics(mergeDescendants = true) { heading() }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp), tint = if (info?.needsYou == true) Wain.mark else Wain.secondary)
-                Text(info?.title ?: "Terminal", style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(signIn?.let { CloudText.program(it.harness) } ?: info?.title ?: "Terminal", style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (!landscape) Text(store.terminalPlace(key), style = Wain.Font.footnote.copy(fontSize = 12.sp, color = Wain.secondary),
-                maxLines = 1, overflow = TextOverflow.StartEllipsis)
+            if (!landscape) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (signIn != null) Icon(Icons.Outlined.Cloud, null, Modifier.size(12.dp), tint = Wain.secondary)
+                Text(signIn?.let { "${it.title.ifEmpty { "Untitled" }} · Cloud" } ?: store.terminalPlace(key),
+                    style = Wain.Font.footnote.copy(fontSize = 12.sp, color = Wain.secondary), maxLines = 1, overflow = TextOverflow.StartEllipsis)
+            }
         }
         if (landscape) Chrome(if (keyboard) "Hide keyboard" else "Show keyboard", enabled = link == Link.Up && info?.isEnded == false, onClick = toggleKeyboard) {
             Icon(if (keyboard) Icons.Outlined.KeyboardHide else Icons.Outlined.Keyboard, null, Modifier.size(20.dp), tint = Wain.text)
@@ -801,6 +815,47 @@ private fun BottomBar(
             if (t.command != null && link == Link.Up && !t.isEnded) StopButton(t, 48.dp, stop)
         }
         stopError?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+    }
+}
+
+/** A sign-in's bar (#257, board 4): finish in the browser, then paste Claude's code here. */
+@Composable
+private fun SignInBar(start: CloudStart, link: Link, keyboard: Boolean, toggleKeyboard: () -> Unit, paste: () -> Unit) {
+    val up = link == Link.Up
+    val big = LocalDensity.current.fontScale >= 1.6f
+    val name = CloudText.signInName(start.harness) ?: Picks.agentLabels[start.harness] ?: start.harness
+    val label: @Composable () -> Unit = {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(Icons.AutoMirrored.Outlined.Login, null, Modifier.size(16.dp), tint = Wain.secondary)
+            Column(Modifier.semantics(mergeDescendants = true) {}) {
+                Text("Signing in to $name", style = Wain.Font.pill)
+                Text("Finish in your browser", style = Wain.Font.footnote.copy(fontSize = 12.sp, color = Wain.secondary))
+            }
+        }
+    }
+    val buttons: @Composable () -> Unit = {
+        Box(
+            Modifier.size(48.dp).clip(CircleShape).background(Wain.card).clickable(enabled = up, onClick = toggleKeyboard)
+                .semantics { contentDescription = if (keyboard) "Hide keyboard" else "Show keyboard" },
+            Alignment.Center,
+        ) { Icon(Icons.Outlined.Keyboard, null, Modifier.size(20.dp), tint = if (up) Wain.text else Wain.tertiary) }
+        Row(
+            Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.text).clickable(enabled = up, onClick = paste)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Outlined.ContentPaste, null, Modifier.size(16.dp), tint = Wain.page)
+            Text("Paste", style = Wain.Font.pill.copy(color = Wain.page))
+        }
+    }
+    Box(Modifier.fillMaxWidth().height(0.5.dp).background(Wain.hairline))
+    val pad = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 8.dp)
+    if (big) Column(pad, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        label()
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End), modifier = Modifier.fillMaxWidth()) { buttons() }
+    } else Row(pad, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.weight(1f)) { label() }
+        buttons()
     }
 }
 

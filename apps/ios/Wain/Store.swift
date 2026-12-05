@@ -1677,6 +1677,8 @@ final class Store {
             apply(SessionKey(server: server, id: e.sessionId), e)
         case "live_state":
             guard let live = try? decoder.decode(EventFrame<LiveState>.self, from: data).payload else { return }
+            // `agent_sign_in` is never logged, so one sent while this socket was down is gone.
+            Task { await recheckSignIns(server) }
             // Replaces what is held: a card answered while the socket was down goes.
             for key in asks.keys where key.server == server { asks[key] = nil }
             for key in tasks.keys where key.server == server { tasks[key] = nil }
@@ -1767,6 +1769,10 @@ final class Store {
         case "cloud_task_step":
             guard let step = try? decoder.decode(EventFrame<CloudStepEvent>.self, from: data).payload else { return }
             cloud.heard(step)
+        case "agent_sign_in":
+            guard let ended = try? decoder.decode(EventFrame<SignInEnded>.self, from: data).payload,
+                  let start = cloud.starts[ended.sessionId], start.harness == ended.harness else { return }
+            signInEnded(start, signedIn: ended.state == "signed_in", keepTerminal: ended.state == "failed")
         case "session_created", "session_changed":
             guard let item = try? decoder.decode(EventFrame<SessionItem>.self, from: data).payload,
                   !deleted.contains(SessionKey(server: server, id: item.sessionId)) else { return }
@@ -1989,6 +1995,13 @@ extension Store {
             let made: SessionItem? = (try? await c.call("get_session_by_id", ["sessionId": .string(start.id), "turns": 0])) ?? nil
             if let made {
                 created(target, made)
+            } else if await signInOf(target, start.harness)?.needed == true {
+                // The agent's own sign-in waits on the reader (#257): the message stays held
+                // under the card, rather than the machine refusing the send.
+                start.move(.agent, .done)
+                if start.signIn != .declined { start.signIn = .needed }
+                start.signInError = nil
+                return
             } else {
                 let outcome: SendOutcome = try await c.call("send_msg", start.picks.merging([
                     "sessionId": .string(start.id),
@@ -2006,10 +2019,80 @@ extension Store {
                 if let item = outcome.snapshot { created(target, item) }
             }
             start.move(.agent, .done)
+            start.signIn = nil
+            start.signInTerminal = nil
             start.landed = SessionKey(server: target, id: start.id)
             Task { await cloud.loadMachines(self) }
         } catch {
             cloudFailed(start, error)
+        }
+    }
+
+    // MARK: Agent sign-in (#257)
+
+    /// How `harness` signs in on `machine` now, or nil where that can't be read: a status
+    /// that can't be read asks nothing, and the machine refuses the send itself if it must.
+    private func signInOf(_ machine: UUID, _ harness: String) async -> AgentSignIn? {
+        guard CloudText.signInName(harness) != nil,
+              let all: [AgentSignIn] = try? await call(machine, "cloud_agent_sign_ins", timeout: .seconds(30)) else { return nil }
+        return all.first { $0.harness == harness }
+    }
+
+    /// The server a placed start's machine is, reached through the relay.
+    func cloudTarget(_ start: CloudStart) -> UUID? { start.placed.map { relayedId(start.server, $0.machine) } }
+
+    /// Sign in with Claude (or ChatGPT): starts the agent's own login on the machine, in a
+    /// private terminal that opens full screen, and answers Claude's page for the browser.
+    /// An agent signed in already sends the message. How it ends arrives as `agent_sign_in`.
+    func startCloudSignIn(_ start: CloudStart) async -> URL? {
+        guard let placed = start.placed else { return nil }
+        let machine = relayedId(start.server, placed.machine)
+        start.signIn = .signingIn
+        start.signInError = nil
+        do {
+            let got: SignInStarted = try await call(machine, "cloud_agent_sign_in", [
+                "harness": .string(start.harness), "sessionId": .string(start.id),
+            ], timeout: .seconds(60))
+            guard let terminal = got.terminal else {
+                await runCloudStart(start)
+                return nil
+            }
+            terminals.adopt(machine, terminal)
+            start.signInTerminal = terminal.id
+            return got.url.flatMap(URL.init(string:))
+        } catch {
+            start.signIn = .needed
+            start.signInError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// The card's ×: no sign-in now. The message keeps waiting; the machine ends a login
+    /// under way and counts the decline.
+    func declineCloudSignIn(_ start: CloudStart) {
+        start.signIn = .declined
+        start.signInError = nil
+        start.signInTerminal = nil
+        guard let placed = start.placed else { return }
+        let machine = relayedId(start.server, placed.machine)
+        Task { let _: JSON? = try? await call(machine, "cloud_agent_sign_in_cancel", ["harness": .string(start.harness)]) }
+    }
+
+    /// A login ended: signed in sends the held message, anything else puts the card back.
+    /// `keepTerminal` for a failed login, whose terminal the server leaves up to read why.
+    private func signInEnded(_ start: CloudStart, signedIn: Bool, keepTerminal: Bool = false) {
+        guard start.signIn == .signingIn else { return }
+        if !keepTerminal { start.signInTerminal = nil }
+        if signedIn { Task { await runCloudStart(start) } } else { start.signIn = .needed }
+    }
+
+    /// A connect to `machine`: asks again for each start there still signing in.
+    private func recheckSignIns(_ machine: UUID) async {
+        for start in cloud.starts.values where start.signIn == .signingIn {
+            guard let placed = start.placed, relayedId(start.server, placed.machine) == machine,
+                  let now = await signInOf(machine, start.harness), start.signIn == .signingIn else { continue }
+            // Can't tell a failed login from a gone one here; a terminal the server ended closes itself.
+            if now.way != nil { signInEnded(start, signedIn: true) } else if !now.signingIn { signInEnded(start, signedIn: false, keepTerminal: true) }
         }
     }
 

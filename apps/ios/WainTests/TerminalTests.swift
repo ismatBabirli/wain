@@ -31,6 +31,8 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(bare.name, "Terminal")
         XCTAssertEqual(bare.ports, [])
         XCTAssertTrue(bare.isEnded)
+        XCTAssertFalse(bare.isPrivate)
+        XCTAssertTrue(try info(#"{"id":"t3","sessionId":"s","private":true}"#).isPrivate, "a Cloud sign-in's terminal")
     }
 
     func testTheBarSaysWhatMattersMost() throws {

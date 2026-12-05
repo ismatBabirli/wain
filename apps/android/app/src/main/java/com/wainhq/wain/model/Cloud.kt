@@ -126,6 +126,38 @@ data class CloudStepEvent(val sessionId: String? = null, val step: String, val s
 @Serializable
 data class PlacedCloudTask(val machine: String, val path: String)
 
+/** `cloud_agent_sign_ins` on a Cloud machine (#257): how each agent signs in there now. `way` is `key`, `machine` or null for neither. */
+@Serializable
+data class AgentSignIn(val harness: String, val way: String? = null, val signingIn: Boolean = false, val needed: Boolean = false)
+
+/** `cloud_agent_sign_in`: the private terminal the login runs in and Claude's page, or no terminal where the agent is signed in already. */
+@Serializable
+data class SignInStarted(val terminal: TerminalInfo? = null, val url: String? = null)
+
+/** `agent_sign_in`, never logged: how a login on the machine ended. */
+@Serializable
+data class SignInEnded(val harness: String, val state: String, val sessionId: String)
+
+/** One provider on Settings → Cloud's Your accounts: its key by last four alone, and which way Cloud tasks sign its agent in. */
+@Serializable
+data class CloudAccount(
+    val provider: String,
+    val name: String,
+    val agent: String,
+    val agentName: String,
+    val key: Key? = null,
+    val way: String = "machine",
+) {
+    @Serializable
+    data class Key(val last4: String)
+}
+
+@Serializable
+data class CloudAccounts(val accounts: List<CloudAccount> = emptyList())
+
+@Serializable
+data class CloudAccountAnswer(val account: CloudAccount)
+
 /** The machine menu's Cloud row: its second line, whether it can be picked, and Connect GitHub. */
 data class CloudRow(val line: String, val greyed: Boolean, val connect: Boolean, val org: CloudOrg?)
 
@@ -278,6 +310,31 @@ object CloudText {
         }
         return null
     }
+
+    /** The name a sign-in card gives an agent that signs in on a Cloud machine (#257). */
+    fun signInName(harness: String): String? = mapOf("claude_code" to "Claude", "codex" to "Codex")[harness]
+
+    /** The command its login runs, which the sign-in terminal is titled with. */
+    fun program(harness: String): String = if (harness == "codex") "codex" else "claude"
+
+    fun signInBody(harness: String): String =
+        "${Picks.agentLabels[harness] ?: harness} on this Cloud machine needs you to sign in. Your sign-in stays on this machine. Wain never sees or keeps it."
+
+    const val DEVICE_CODE = "First turn on device code sign-in in ChatGPT's settings."
+
+    /** "API key ····4f2a · in your Vault", or the way it signs in without one. */
+    fun accountLine(a: CloudAccount): String = a.key?.let { "API key ····${it.last4} · in your Vault" } ?: "Signs in on each machine"
+
+    /** "These are yours, not Plorigo's." ahead of the desktop's line, as the phones draw it; Boat's part only under its row. */
+    fun accountsNote(org: String?, boat: Boolean = false): String {
+        val bills = if (boat) "Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat." else "Anthropic and OpenAI bill you for them."
+        val line = "API keys let your bots' Cloud tasks run without you. $bills"
+        return org?.let { "These are yours, not $it's. $line" } ?: line
+    }
+
+    /** Where each provider hands out keys, for the paste sheet's link. */
+    fun keyPage(provider: String): String =
+        if (provider == "openai") "https://platform.openai.com/api-keys" else "https://console.anthropic.com/settings/keys"
 
     /** "two organizations": the number in words up to ten. */
     fun count(n: Int): String =
