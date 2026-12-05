@@ -30,6 +30,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +51,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -57,6 +62,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -120,10 +126,16 @@ fun Composer(
     stop: (() -> Unit)? = null,
     focus: Boolean = false,
     modifier: Modifier = Modifier,
+    /** Where the `/` and `@` pickers over the field read from; none where there is no folder. */
+    assist: AssistSource? = null,
     chips: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val store = LocalStore.current
     val text = store.drafts[draft].orEmpty()
+    val (value, setValue) = rememberCaretValue(text)
+    val edit = { v: TextFieldValue -> setValue(v); if (v.text != text) store.drafts[draft] = v.text }
+    var rowWidth by remember { mutableIntStateOf(0) }
+    var rowTop by remember { mutableFloatStateOf(0f) }
     val state = Dictations.state(draft)
     val dictating = state != Dictation.Idle
     val note = Dictations.notes[draft]
@@ -134,9 +146,14 @@ fun Composer(
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         note?.let { KeptNote(it, draft, Modifier.padding(horizontal = 8.dp)) }
         if (dictating) DictationStrip(draft, text)
-        else Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Field(draft, text, if (busy) "Queue a message" else placeholder, sending, canSend && text.isNotBlank(), send, focus, Modifier.weight(1f))
-            if (busy && stop != null) StopButton(stop)
+        else Box(Modifier.onGloballyPositioned { rowWidth = it.size.width; rowTop = it.positionInWindow().y }) {
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Field(draft, value, edit, if (busy) "Queue a message" else placeholder, sending, canSend && text.isNotBlank(), send, focus, Modifier.weight(1f))
+                if (busy && stop != null) StopButton(stop)
+            }
+            // Floats over the chat rather than pushing it up, as wide as the field and Stop.
+            val top = LocalAssistTop.current
+            with(LocalDensity.current) { AssistMenu(assist, value, edit, above = true, width = rowWidth.toDp(), room = (rowTop - top).toDp()) }
         }
         chips?.let { Row(Modifier.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), content = it) }
     }
@@ -144,8 +161,10 @@ fun Composer(
 
 @Composable
 private fun Field(
-    draft: SessionKey, text: String, placeholder: String, sending: Boolean, sendable: Boolean, send: () -> Unit, focus: Boolean, modifier: Modifier,
+    draft: SessionKey, value: TextFieldValue, change: (TextFieldValue) -> Unit, placeholder: String, sending: Boolean, sendable: Boolean,
+    send: () -> Unit, focus: Boolean, modifier: Modifier,
 ) {
+    val text = value.text
     val store = LocalStore.current
     val focuser = remember { FocusRequester() }
     LaunchedEffect(focus) { if (focus) focuser.requestFocus() }
@@ -157,7 +176,7 @@ private fun Field(
         Box(Modifier.weight(1f).padding(vertical = 14.dp)) {
             if (text.isEmpty()) Text(placeholder, style = Wain.Font.body.copy(lineHeight = 20.sp, color = Wain.tertiary))
             BasicTextField(
-                text, { store.drafts[draft] = it }, Modifier.fillMaxWidth().heightIn(max = 140.dp).focusRequester(focuser),
+                value, change, Modifier.fillMaxWidth().heightIn(max = 140.dp).focusRequester(focuser),
                 textStyle = Wain.Font.body.copy(lineHeight = 20.sp), cursorBrush = SolidColor(Wain.text),
             )
         }

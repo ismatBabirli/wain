@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildTranscript, canOpenTab, drawsSameTurn, hiddenInBotChat, isToolGroup, opensTab, rendersRow, runningRuns, segmentMedia, segmentWork, sessionMedia, type Turn } from "@/lib/transcript";
+import { buildTranscript, canOpenTab, drawsSameTurn, hiddenInBotChat, isToolGroup, opensTab, rendersRow, runningRuns, secretCard, segmentMedia, segmentWork, sessionMedia, type Turn } from "@/lib/transcript";
 import type { AgentEvent, AgentEventPayload, ToolResult } from "@/types/events";
 
 /// Only the envelope fields `buildTranscript` orders and keys by are filled;
@@ -956,6 +956,28 @@ describe("a secret card", () => {
     const rows = [draws("saved"), draws("declined"), draws("used"), draws("replaced"), draws("withdrawn")];
     expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, true, false, false, false]);
     expect(rendersRow(asked(0, "r", true))).toBe(true);
+  });
+
+  it("draws names asked together as one card, led by the first still open", () => {
+    const inGroup = (seq: number, requestId: string, name: string, group?: string) =>
+      event(seq, { type: "secret_requested", requestId, name, reason: "deploy", group });
+    const events = [
+      inGroup(0, "a", "R2_ACCOUNT_ID", "g"),
+      inGroup(1, "b", "R2_ACCESS_KEY_ID", "g"),
+      asked(2, "alone"),
+      inGroup(3, "c", "R2_BUCKET", "g"),
+    ];
+    const cards = (list: AgentEvent[]) => {
+      const asks = buildTranscript(list, true).pendingAsks;
+      return asks.flatMap((ask) => {
+        if (ask.type !== "secret_requested") return [];
+        const card = secretCard(asks, ask);
+        return card.length ? [card.map((a) => a.requestId)] : [];
+      });
+    };
+    expect(cards(events)).toEqual([["a", "b", "c"], ["alone"]]);
+    // One field answered from a phone leaves the card; the rest stay up as one.
+    expect(cards([...events, answered(4, "a", "saved")])).toEqual([["b", "c"], ["alone"]]);
   });
 
   it("keeps its line out of the fold", () => {

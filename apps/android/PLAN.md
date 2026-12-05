@@ -100,7 +100,14 @@ reads and drives it over the same WebSocket the desktop and iOS use
   while held: the field grows into the strip (the words as they come, Cancel,
   the level, the time, Done) and the words land in the field to edit. Under it
   the session's model and stance open **This task** (model, effort, fast mode,
-  stance, each locked mid-turn per `Picks.lockedMidTurn`).
+  stance, each locked mid-turn per `Picks.lockedMidTurn`). A leading `/` lists
+  the agent's commands (`list_slash_commands`) and an `@` word searches the
+  project's files (`search_files`), a card floating over the field
+  (`AssistMenu.kt`, `slash.ts` and `mention.ts` restated in `model/Assist.kt`);
+  no `@` files in a bot's chat. New task has both under its prompt. The newest
+  queued bubble has Cancel (`cancel_queued`), its text back in the field. A
+  session waiting out a usage limit says when it continues, with Cancel and
+  the way back on (`continueAt`, `set_auto_continue`).
 - **Permission and question cards**, answered in place, in the transcript and
   under the row in the list.
 - **Servers** in Settings: state, on/off, Fix, remove, add.
@@ -176,10 +183,14 @@ reads and drives it over the same WebSocket the desktop and iOS use
   `MermaidDemoActivity`.
 - **Secrets** (#69, the desktop's [secrets.md](../desktop/docs/secrets.md)):
   `wain secret request`'s card (`SecretCard.kt`) in the chat, a bot's chat and
-  under the row, answered through `answer_secret_request`; its closed lines in
-  both chats; Settings › Vault (`SecretsSettings.kt`), one machine at a time.
-  A value lives in plain `remember`, never saved state, and is cleared once
-  sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
+  under the row, answered through `answer_secret_request`. Names one request
+  asks together (a shared `group`) draw as one card (`SecretGroupCard`), a row
+  each, led by the group's first open ask; one Share answers them all through
+  `answer_secret_requests`, a declined row going out as its `requestId` alone,
+  so the agent gets one prompt; debug builds draw it in `SecretDemoActivity`.
+  Its closed lines in both chats; Settings › Vault (`SecretsSettings.kt`), one
+  machine at a time. A value lives in plain `remember`, never saved state, and
+  is cleared once sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
   answered card's prompt carries the file's path.
 - **A bot's Library** (#136): a section of its Tasks sheet (`BotLibrary.kt`),
   `list_library` read again on `library_changed`. One-line rows, pinned first;

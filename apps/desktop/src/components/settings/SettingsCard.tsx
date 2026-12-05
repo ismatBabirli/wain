@@ -281,6 +281,48 @@ export function RowIconButton({
   );
 }
 
+/// A switch drawn as its icon alone, for a row with no room for a label:
+/// filled while on, outlined while off, its name in a tooltip. Vault's Auto
+/// and the secret card's Save to Vault and Auto.
+export function IconSwitch({
+  on,
+  icon,
+  tip,
+  onPress,
+  disabled = false,
+  size = "icon",
+  label = tip,
+}: {
+  on: boolean;
+  icon: ReactNode;
+  tip: string;
+  /// What a screen reader hears, where the tip alone would not say which row.
+  label?: string;
+  onPress: () => void;
+  disabled?: boolean;
+  size?: "icon" | "icon-sm";
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant={on ? "default" : "outline"}
+          size={size}
+          aria-pressed={on}
+          aria-label={label}
+          disabled={disabled}
+          onClick={onPress}
+          className={cn("shrink-0 rounded-md [&_svg]:size-4", !on && "text-muted-foreground")}
+        >
+          {icon}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="top">{tip}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 /// The lines under a page: what is worth knowing about all of it.
 export function Notes({ children }: { children: ReactNode }) {
   return <div className="flex flex-col items-start gap-1.5 px-0.5 pt-1 text-xs leading-[17px] text-muted-foreground">{children}</div>;

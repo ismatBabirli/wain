@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.HomeEntry
 import com.wainhq.wain.model.HomeSection
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.cardAsks
 import com.wainhq.wain.model.previewLine
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.HomeItem
@@ -129,7 +130,7 @@ private fun WaitingCard(item: HomeItem, nav: TabNav) {
                     style = CardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(store.where(item.key), style = Small)
             }
-            for (e in item.events) AskCard(item.key, e)
+            for (e in cardAsks(item.events)) AskCard(item.key, e)
         }
         is HomeItem.Merge -> StallCard(item.stall, item.chat, nav, merge = true)
         is HomeItem.Idle -> StallCard(item.stall, item.chat, nav, merge = false)

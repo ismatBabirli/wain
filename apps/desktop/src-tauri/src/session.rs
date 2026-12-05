@@ -2927,6 +2927,8 @@ impl SessionManager {
         // A card drawn here waits on the reader; `bot: true` is one another
         // machine's bot chat draws, and alerts there.
         let ask = match &event.payload {
+            // Names asked together are one card, so one alert.
+            AgentEventPayload::SecretRequested { bot: false, group: Some(group), .. } if !crate::secrets::first_of_group(group) => None,
             AgentEventPayload::SecretRequested { bot: false, reason, .. } => Some(("Needs a secret", reason.clone())),
             AgentEventPayload::BrowserLoginRequested { bot: false, what, .. } => Some(("Needs a login", what.clone())),
             _ => None,
