@@ -165,6 +165,35 @@ describe("instabox", () => {
     await h.provider.snapshot(await h.provider.get(made.id), "wain-task-y");
     assert.equal(await h.provider.snapshotState("wain-task-y"), "saving", "saved live");
   });
+
+  test("exec runs argv with its stdin, out of history, and answers the exit code and output", async () => {
+    h.box.onExec((_m, body) => ({ exitCode: 3, stdout: `got ${body.stdin}`, stderr: body.argv.join(" ") }));
+    const res = await h.provider.exec(await h.provider.get(made.id), ["sh", "-c", "exit 3"], { stdin: "in", timeoutSeconds: 30 });
+    assert.deepEqual(res, { exitCode: 3, stdout: "got in", stderr: "sh -c exit 3" });
+    const call = h.box.calls.filter((c) => c.path === `/v1/machines/${made.id}/exec`).at(-1);
+    assert.deepEqual(call.body, { argv: ["sh", "-c", "exit 3"], stdin: "in", timeoutSeconds: 30, noHistory: true });
+  });
+
+  test("a base build's machine is made with no files: no write and no port", async () => {
+    const before = h.box.calls.length;
+    const m = await h.provider.create([], undefined, { spec: { vcpus: 4, memMiB: 8192 } });
+    await h.settle();
+    const after = h.box.calls.slice(before).filter((c) => c.path.startsWith(`/v1/machines/${m.id}/`));
+    assert.deepEqual(after.filter((c) => c.method === "POST").map((c) => c.path), [], "nothing written, nothing published");
+    assert.equal((await h.provider.get(m.id)).state, "running");
+  });
+
+  test("stop shuts a running machine down, and leaves a stopped one", async () => {
+    const m = await h.provider.get(made.id);
+    assert.equal((await h.provider.stop(m)).state, "stopping");
+    assert.equal(h.box.machines.get(made.id).state, "stopping");
+    h.box.machines.get(made.id).state = "stopped";
+    const stopped = await h.provider.get(made.id);
+    assert.equal(stopped.state, "stopped");
+    const calls = h.box.calls.length;
+    await h.provider.stop(stopped);
+    assert.equal(h.box.calls.length, calls, "no call for a machine already down");
+  });
 });
 
 describe("instabox on a free plan", () => {

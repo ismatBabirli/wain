@@ -36,8 +36,17 @@ const WAKING = 120;
 /// an idle bot stays awake: the wake job's minute and a resume's seconds.
 export const WAKE_LEAD = 120;
 
-/// `boat` is Your Boat as this deployment reaches it, null where it is off.
-export type Cloud = { provider: Provider; secret: string; billing: Billing; vault: Vault; boat?: BoatSetup | null };
+/// `later` runs work after the answer has gone (Next's `after`); without it,
+/// as in tests, the work is awaited in line. `boat` is Your Boat as this
+/// deployment reaches it, null where it is off.
+export type Cloud = {
+  provider: Provider;
+  secret: string;
+  billing: Billing;
+  vault: Vault;
+  later?: (work: () => Promise<void>) => void;
+  boat?: BoatSetup | null;
+};
 
 /// Derived, never stored: each machine's serve token and heartbeat secret
 /// come from `WAIN_CLOUD_SECRET` and the row's id, so one machine's token
@@ -84,6 +93,8 @@ export type Row = {
   userId: string | null;
   kind: "task" | "bot";
   slug: string;
+  /// The repo's GitHub id, null on a machine made before ids were kept.
+  repoId: string | null;
   size: string;
   /// The task's title, or the bot's name.
   title: string | null;
@@ -100,7 +111,7 @@ export type Row = {
   diskFull: boolean;
 };
 
-export const ROW = `id, "organizationId", "userId", kind, slug, size, title, host, "boatAccountId", state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn", "wakeAt", routines, "diskFull"`;
+export const ROW = `id, "organizationId", "userId", kind, slug, "repoId", size, title, host, "boatAccountId", state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn", "wakeAt", routines, "diskFull"`;
 /// `ROW` with every column on `c.`, for a join.
 export const ROW_C = ROW.split(", ")
   .map((c) => `c.${c}`)

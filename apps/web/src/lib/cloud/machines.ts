@@ -1,6 +1,6 @@
 import { capture } from "../capture.ts";
 import { pool } from "../db.ts";
-import { allows, DEFAULT_MACHINE, machineById, type MachineId, PLANS, type PlanId } from "../plans.ts";
+import { allows, DEFAULT_MACHINE, type MachineId, PLANS, type PlanId } from "../plans.ts";
 import { signInFor } from "./accounts.ts";
 import type { Standing } from "./billing.ts";
 import { boatConnection, boatRefusal, CANT_REACH } from "./boat-account.ts";
@@ -23,8 +23,9 @@ import {
 import { installationFor } from "./github-app.ts";
 import { authorFor, bind, type Grant, grantKey, isSlug } from "./github.ts";
 import { githubAccount } from "./github-owners.ts";
-import { admit, BOTS_NEED_PLAN, botsAllowed, cancelRun, closeRun, isSize, machineSpend, moveRun, sizeNotInPlan, specOf } from "./meter.ts";
-import { type File, type Machine, type Provider, ProviderError } from "./provider.ts";
+import { admit, BOTS_NEED_PLAN, botsAllowed, cancelRun, checkOffered, closeRun, isSize, machineSpend, moveRun, sizeNotInPlan, specOf, unavailable } from "./meter.ts";
+import { baseFor, noteProject } from "./projects.ts";
+import { type File, type Machine, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
 /// Wain Cloud as a signed-in user drives it: their machines, a new one for a
@@ -301,19 +302,7 @@ async function filesFor(
       }),
     },
   ];
-  return { files, tag: github?.nonce };
-}
-
-const unavailable = (size: MachineId) => new Refused(409, "size_unavailable", `${machineById(size)!.name} machines aren't available on Wain Cloud yet.`);
-
-/// A size the provider can't make here is the reader's to change, not a failure.
-async function checkOffered(provider: Provider, size: MachineId, host: Host) {
-  const offered = await provider.sizes();
-  const spec = specOf(size);
-  if (offered && !offered.some((o) => o.vcpus === spec.vcpus && o.memMiB === spec.memMiB)) {
-    if (host === "boat") throw new Refused(409, "size_unavailable", `Your Boat doesn't offer ${machineById(size)!.name} machines.`);
-    throw unavailable(size);
-  }
+  return { files, tag: github?.nonce, repo: github?.repo };
 }
 
 /// `work` on the user's Boat, its failures as a task shows them.
@@ -360,7 +349,9 @@ export const countBot = (event: string, properties: Record<string, string> = {},
 /// `host: "boat"` makes a task's machine on the user's own Boat instead,
 /// which Boat bills: still bound to the repo's org for its GitHub access,
 /// but never billed or capped, and refused with Boat's own reason where Boat
-/// says no. A bot's own machine runs on Wain Cloud alone.
+/// says no. A bot's own machine runs on Wain Cloud alone. On Wain's own
+/// provider, a task's repo whose project has a base starts from it (#259),
+/// and a repo with no project yet gets one.
 export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown, by?: Row, headers?: Headers) {
   const b = (body ?? {}) as Record<string, unknown>;
   if (b.kind !== undefined && b.kind !== "task" && b.kind !== "bot") throw new Refused(400, "invalid_kind", "That isn't a kind of Cloud machine.");
@@ -378,27 +369,43 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   const size: MachineId = isSize(b.size) ? b.size : bot ? await botSize(orgId) : DEFAULT_MACHINE;
   const boat = host === "boat" ? await boatToStart(cloud, userId) : null;
   const provider = boat?.provider ?? cloud.provider;
-  await (boat ? onBoat(checkOffered(provider, size, host), userId) : checkOffered(provider, size, host));
+  await (boat ? onBoat(checkOffered(provider, size, host === "boat"), userId) : checkOffered(provider, size, host === "boat"));
   const signIn = await signInFor(userId, b.agent);
   const id = crypto.randomUUID();
   const kind: Row["kind"] = bot ? "bot" : "task";
-  const { files, tag } = await filesFor(cloud, { id, slug, kind }, userId, origin, bot ? zoneOf(b.timezone) : null);
+  const { files, tag, repo } = await filesFor(cloud, { id, slug, kind }, userId, origin, bot ? zoneOf(b.timezone) : null);
   const avatar = b.avatar as { shape?: unknown; hue?: unknown } | null | undefined;
   const face = bot && typeof avatar?.shape === "string" && typeof avatar.hue === "number" ? { shape: avatar.shape.slice(0, 32), hue: avatar.hue } : null;
   await pool.query(
-    `insert into cloud_machine (id, "organizationId", "userId", kind, slug, size, title, avatar, "botId", host, "boatAccountId", state, "resumeTurn", "diskFull", hidden, "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, 'awake', false, false, false, now(), now())`,
-    [id, orgId, userId, kind, slug, size, title, face === null ? null : JSON.stringify(face), bot ? null : (by?.id ?? null), host, boat?.accountId ?? null],
+    `insert into cloud_machine (id, "organizationId", "userId", kind, slug, "repoId", size, title, avatar, "botId", host, "boatAccountId", state, "resumeTurn", "diskFull", hidden, "createdAt", "updatedAt")
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, 'awake', false, false, false, now(), now())`,
+    [id, orgId, userId, kind, slug, repo?.id ?? null, size, title, face === null ? null : JSON.stringify(face), bot ? null : (by?.id ?? null), host, boat?.accountId ?? null],
   );
   let run: { id: string; opened: boolean } | null = null;
   let made: Machine | null = null;
   try {
     if (!boat) run = await admit(cloud.billing, orgId, { machineId: id, userId, size, bot });
-    const create = provider.create(files, tag, { spec: specOf(size), ...(bot && { diskGiB: BOT_DISK_GB[0] }) });
-    made = await (boat ? onBoat(create, userId) : create.catch(sizeRefused(size)));
+    // A base is a snapshot on Wain's own provider, so a task on a Boat starts
+    // bare; a bot's machine has no one repo to have one.
+    let base = boat || bot ? null : await baseFor(orgId, repo!.id);
+    const create = (image?: string) => provider.create(files, tag, { image, spec: specOf(size), ...(bot && { diskGiB: BOT_DISK_GB[0] }) });
+    const onCloud = (image?: string) => create(image).catch(sizeRefused(size));
+    made = await (boat
+      ? onBoat(create(), userId)
+      : base
+        ? onCloud(base).catch((e) => {
+            // A base the provider can't start from costs the task its head start, never the task.
+            if (e instanceof Refused || (e instanceof ProviderError && e.status === 429)) throw e;
+            console.error(`cloud ${id}: not started from ${base}, starting bare:`, e);
+            base = null;
+            return onCloud();
+          })
+        : onCloud());
     await pool.query(`update cloud_machine set "providerId" = $2, "updatedAt" = now() where id = $1`, [id, made.id]);
+    // A project is there to give the repo's tasks a base here; a Boat-only org gets none, nor the lapse clock with it.
+    if (!boat && !bot) await noteProject(cloud, orgId, userId, repo!).catch((e) => console.error(`cloud ${id}: project not noted:`, e));
     if (bot) countBot("cloud_bot_created", { size, device: typeof b.device === "string" && DEVICES.has(b.device) ? b.device : "other" }, headers);
-    return { machine: { id, kind, host, state: made.state, url: made.url, token: serveToken(cloud, id) }, signIn };
+    return { machine: { id, kind, host, state: made.state, url: made.url, token: serveToken(cloud, id), fromBase: base !== null }, signIn };
   } catch (e) {
     if (made) {
       const m = made;
@@ -673,7 +680,7 @@ export async function resizeMachine(cloud: Cloud, userId: string, id: string, bo
   if (row.kind !== "bot") throw new Refused(409, "not_a_bot", "Only a bot's machine changes size.");
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, size, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   if (row.size === size) return view({ state: row.state === "awake" ? "running" : "stopped", url: null });
-  await checkOffered(cloud.provider, size, "cloud");
+  await checkOffered(cloud.provider, size);
   const standing = await cloud.billing.standing(row.organizationId);
   if (standing && !allows(PLANS[standing.plan], size)) throw sizeNotInPlan(size);
   const awake = row.state === "awake";

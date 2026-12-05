@@ -1,11 +1,13 @@
-import type { File, Machine, Plan, Provider, Spec, State } from "./provider.ts";
+import type { ExecResult, File, Machine, Plan, Provider, Spec, State } from "./provider.ts";
 import { ProviderError } from "./provider.ts";
 
 /// An in-memory provider for tests. Machines start `starting` and stay there
-/// until a test moves them with `set`. Every call lands in `calls`.
+/// until a test moves them with `set`. Every call lands in `calls`. `exec`
+/// answers what `onExec` says, or an empty success.
 
 type Held = Machine & { spec?: Spec; diskGiB: number; files: File[]; image: string; awake: number; tag?: string };
 export type Call = { op: string; id?: string; arg?: unknown };
+export type ExecHandler = (id: string, argv: string[], opts: { stdin?: string; timeoutSeconds?: number }) => ExecResult | Promise<ExecResult>;
 
 export function fakeProvider(plan: Plan) {
   const held = new Map<string, Held>();
@@ -15,6 +17,7 @@ export function fakeProvider(plan: Plan) {
   let n = 0;
   let failure: ProviderError | null = null;
   let offered: Spec[] | null = null;
+  let onExec: ExecHandler = () => ({ exitCode: 0, stdout: "", stderr: "" });
 
   const view = ({ id, state, url }: Held): Machine => ({ id, state, url });
 
@@ -48,6 +51,7 @@ export function fakeProvider(plan: Plan) {
 
     async create(files, tag, options = {}) {
       enter("create", undefined, files);
+      if (options.image && !images.has(options.image)) throw new ProviderError(404, "image_not_found", `no image ${options.image}`);
       n++;
       const m: Held = {
         id: `m_${n}`,
@@ -72,6 +76,12 @@ export function fakeProvider(plan: Plan) {
 
     async pause(m) {
       const h = enter("pause", m.id)!;
+      h.state = "stopping";
+      return view(h);
+    },
+
+    async stop(m) {
+      const h = enter("stop", m.id)!;
       h.state = "stopping";
       return view(h);
     },
@@ -123,6 +133,12 @@ export function fakeProvider(plan: Plan) {
       enter("sizes");
       return offered;
     },
+
+    async exec(m, argv, opts = {}) {
+      const h = enter("exec", m.id, argv)!;
+      if (h.state !== "running") throw new ProviderError(409, "machine_not_running", `${m.id} is ${h.state}`);
+      return onExec(m.id, argv, opts);
+    },
   };
 
   return {
@@ -136,6 +152,10 @@ export function fakeProvider(plan: Plan) {
     /// The next call throws this, the way a provider refusing or out of reach does.
     failNext(e: ProviderError) {
       failure = e;
+    },
+    /// What every `exec` answers from now on.
+    onExec(handler: ExecHandler) {
+      onExec = handler;
     },
     /// The sizes the account offers; null, the default, takes any.
     offer(specs: Spec[] | null) {

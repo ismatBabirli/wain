@@ -35,6 +35,9 @@ export type CreateOptions = { image?: string; spec?: Spec; diskGiB?: number };
 
 export type SnapshotState = "saving" | "ready" | "failed";
 
+/// What one command run on a machine came to.
+export type ExecResult = { exitCode: number; stdout: string; stderr: string };
+
 /// A provider's refusal or failure. `status` and `code` reach the client as
 /// the HTTP answer, so a provider picks them for what they mean to the app:
 /// 404 gone, 409 a state conflict, 429 a start limit, anything else 502.
@@ -64,6 +67,9 @@ export interface Provider {
   tagged(tag: string): Promise<Machine | null>;
   /// Pauses the machine, memory and disk kept.
   pause(m: Machine): Promise<Machine>;
+  /// Shuts the machine down, nothing kept in memory: a base's snapshot is of
+  /// a disk at rest, which nothing on it can still write to.
+  stop(m: Machine): Promise<Machine>;
   resume(m: Machine): Promise<Machine>;
   /// Deletes the machine and its disk for good.
   delete(m: Machine): Promise<void>;
@@ -83,4 +89,7 @@ export interface Provider {
   resize(m: Machine, spec: Spec): Promise<Machine>;
   /// The sizes this account may create, or null where it takes any.
   sizes(): Promise<Spec[] | null>;
+  /// Runs `argv` with no shell as the machine's user, in its home, and waits
+  /// for it. `stdin` is kept out of the provider's command history.
+  exec(m: Machine, argv: string[], opts?: { stdin?: string; timeoutSeconds?: number }): Promise<ExecResult>;
 }
