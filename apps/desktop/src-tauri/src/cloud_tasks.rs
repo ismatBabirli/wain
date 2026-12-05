@@ -317,7 +317,7 @@ pub async fn list() -> Result<Value, String> {
     let machines: Vec<Value> = cloud::list()
         .await?
         .into_iter()
-        .filter(|m| m.bot.is_none())
+        .filter(|m| m.view.bot.is_none())
         .map(|m| {
             let mut view = serde_json::to_value(&m.view).unwrap_or_default();
             view["server"] = json!(rows.iter().find(|s| s.cloud.as_deref() == Some(m.view.id.as_str())).map(|s| &s.id));

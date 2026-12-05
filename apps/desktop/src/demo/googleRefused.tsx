@@ -21,7 +21,7 @@ const REFUSED = { url: "https://accounts.google.com/v3/signin/rejected", title: 
 const server = (id: string, name: string, app: boolean): ServerInfo => ({
   id, name, named: true, url: `ws://${id}.test`, ssh: null, on: true, status: "connected", stage: null, error: null,
   fix: null, release: null, beta: false, latest: null, app, transcription: false, restarting: false, boat: null,
-  cloud: false, via: null, liveBrowser: true, botGroups: false, botTemplates: false, alerts: false, kind: "linux", cloudMachine: null, cloudListedAt: null,
+  cloud: false, via: null, liveBrowser: true, botGroups: false, botTemplates: false, alerts: false, kind: "linux", cloudBot: false, cloudMachine: null, cloudListedAt: null,
 });
 const SERVERS = [server(SERVER, "worker-ai", false), server("mac", "Studio-Mac", true)];
 

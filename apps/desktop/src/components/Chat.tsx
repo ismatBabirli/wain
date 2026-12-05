@@ -8,8 +8,11 @@ import { IssueCardChatContext } from "@/components/chat/IssueCard";
 import { MergeCardChatContext } from "@/components/chat/MergeCard";
 import ApiRetryIndicator from "@/components/chat/ApiRetryIndicator";
 import PermissionRequest from "@/components/chat/PermissionRequest";
+import CloudBotLineRow from "@/components/chat/CloudBotLine";
 import CloudStartCard, { ErrorDot } from "@/components/chat/CloudStart";
 import { useCloudDisk, useCloudStart } from "@/lib/cloud";
+import { cloudBotLine } from "@/lib/cloudBots";
+import { useServers } from "@/lib/servers";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
 import LoginRequest from "@/components/chat/LoginRequest";
@@ -492,6 +495,16 @@ export default function Chat({
   // A Cloud task's start stands where the orb would: nothing is thinking yet.
   const cloudStart = useCloudStart(sessionId);
   const diskFull = useCloudDisk(session ? serverOfPath(session.cwd) : null, active);
+  // A bot on its own Cloud machine (#258): the one line its listing carries.
+  useServers();
+  const listed = bot && session ? cloudBotLine(serverOfPath(session.cwd)) : null;
+  // Drawn at the foot only where the log does not end on it already: a
+  // machine paused or deleted cannot post its own line.
+  const lastNotice = useMemo(
+    () => session?.events.filter((e) => e.payload.type === "notice").at(-1)?.payload,
+    [session?.events],
+  );
+  const botLine = listed && !(lastNotice?.type === "notice" && lastNotice.text === listed.text) ? listed : null;
   const orbShown = !!waitingTurn && !cloudStart;
   const orbTokens = working?.tokens ?? 0;
   const liveFooter = useMemo(
@@ -930,6 +943,7 @@ export default function Chat({
                     with the conversation, above the cards waiting on them —
                     "Waiting on you" and any ask — by the composer that answers. */}
                 {queued}
+                {botLine && <CloudBotLineRow line={botLine} />}
                 {botFooter}
               </>
             ) : shownTurns.map((turn, i) => (

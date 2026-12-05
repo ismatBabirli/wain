@@ -84,6 +84,7 @@ import { groupName, members, type SplitGroup } from "@/lib/groups";
 import { sessionBranch } from "@/lib/pr";
 import { checkoutsOf, groupProjects, keyOfPath, leadPath, soleServer } from "@/lib/projectGroups";
 import { cloudServer, offlineLine, projectLabel, serverName, shownOffline, useServers } from "@/lib/servers";
+import { cloudBotLine, lineGlimpse, type BotStart } from "@/lib/cloudBots";
 import { CloudIcon } from "@/components/WainIcons";
 import { LOCAL, serverOfPath, serverOfSession } from "@/lib/transport";
 import { useResizable } from "@/components/ResizeHandle";
@@ -117,6 +118,11 @@ type SidebarProps = {
   onOpenBot?: (bot: Bot) => void;
   onDeleteBot?: (bot: Bot) => void;
   onEditBot?: (bot: Bot) => void;
+  /// Bots on Cloud being made (#258), each a row until its bot exists, and
+  /// the one whose start is on screen.
+  botStarts?: readonly BotStart[];
+  openStartKey?: string;
+  onOpenStart?: (key: string) => void;
   /// New bot, from the strip: the only sidebar control that makes one (#192).
   onNewBot?: () => void;
   /// The bot groups collapsed on this device, by `groupKey` (#183).
@@ -1130,6 +1136,9 @@ export default function Sidebar({
   bots = [],
   newBotId,
   onOpenBot,
+  botStarts = [],
+  openStartKey,
+  onOpenStart,
   onDeleteBot,
   onEditBot,
   onNewBot,
@@ -1576,8 +1585,11 @@ export default function Sidebar({
           to any of them. No heading over the ungrouped run — the face on a row
           is what says it is a bot; a group's name heads its own. New bot sits
           in the strip above, beside the other ways in. */}
-      {bots.length > 0 && <BotList
+      {(bots.length > 0 || botStarts.length > 0) && <BotList
         bots={bots}
+        starts={botStarts}
+        openStartKey={openStartKey}
+        onOpenStart={onOpenStart}
         collapsedGroups={collapsedBotGroups}
         onCollapsedGroupsChange={onCollapsedBotGroupsChange}
         statusBySession={statusBySession}
@@ -2199,6 +2211,9 @@ type BotListProps = {
   onOpenBot?: (bot: Bot) => void;
   onDeleteBot?: (bot: Bot) => void;
   onEditBot?: (bot: Bot) => void;
+  starts: readonly BotStart[];
+  openStartKey?: string;
+  onOpenStart?: (key: string) => void;
   iconOnly: boolean;
 };
 
@@ -2231,7 +2246,7 @@ function BotList({
   collapsedGroups: readonly string[];
   onCollapsedGroupsChange: (next: string[]) => void;
 }) {
-  const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, iconOnly } = props;
+  const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, starts, openStartKey, onOpenStart, iconOnly } = props;
   const sections = useMemo(() => botSections(bots, (b) => b.bot), [bots]);
   const groups = sections.flatMap((s) => (s.name ? [s.name] : []));
   // What a bot's drag passes over, headers included, so a drop reads back as
@@ -2301,7 +2316,20 @@ function BotList({
   // Every group's header leads with the 16px break, so groups are alike to
   // the header drag; the list's own top margin stands in for the first's.
   return (
-    <div ref={list} data-rail-keep className={cn("flex flex-col px-2", !sections[0]?.key && "mt-4")}>
+    <div ref={list} data-rail-keep className={cn("flex flex-col px-2", (!sections[0]?.key || starts.length > 0) && "mt-4")}>
+      {starts.length > 0 && (
+        <div className="flex flex-col gap-px">
+          {starts.map((start) => (
+            <StartingBotRow
+              key={start.key}
+              start={start}
+              active={start.key === openStartKey}
+              iconOnly={iconOnly}
+              onOpen={() => onOpenStart?.(start.key)}
+            />
+          ))}
+        </div>
+      )}
       {sections.map((section, i) => {
         const collapsed = !!section.key && collapsedGroups.includes(section.key);
         const states = section.items.map((entry) => botState(entry, props));
@@ -2391,6 +2419,39 @@ function BotList({
   );
 }
 
+/// A bot on Cloud before its bot exists: its face and name, and what its
+/// start is doing. Opens the start's chat.
+function StartingBotRow({ start, active, iconOnly, onOpen }: { start: BotStart; active: boolean; iconOnly: boolean; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={iconOnly ? start.name : undefined}
+      className={cn(
+        "relative flex h-11 w-full cursor-pointer items-center gap-2 rounded-md text-left",
+        iconOnly ? "justify-center px-1" : "pr-[5px] pl-1",
+        "transition-[color,background-color] focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none",
+        active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50",
+      )}
+    >
+      <BotAvatar seed={start.key} avatar={start.avatar} className="block size-8 shrink-0 scale-[1.18]" />
+      {!iconOnly && (
+        <span data-rail-hide className="flex min-w-0 flex-1 flex-col">
+          <span className="flex items-baseline gap-2">
+            <span className="min-w-0 flex-1 truncate text-ui text-sidebar-foreground">{start.name}</span>
+            <span className="shrink-0 text-[11px] text-muted-foreground/70 tabular-nums">
+              {relativeTime(new Date(start.startedAt).toISOString())}
+            </span>
+          </span>
+          <span className="truncate text-ui text-foreground/70">
+            {start.error ? "Couldn't start its Cloud machine" : "Starting its Cloud machine"}
+          </span>
+        </span>
+      )}
+    </button>
+  );
+}
+
 function BotRow({
   bot,
   label = bot.name,
@@ -2453,7 +2514,10 @@ function BotRow({
   // A server that words the line sends it plain: cleaning it again would eat
   // the reader's own `*`. An older one sends the raw reply.
   const last = preview?.text || (!sessionId && greetingOf(bot).at(-1));
-  const glimpse = last && (preview?.plain && preview.text ? last : previewLine(last));
+  // A bot on Cloud's machine line outranks its last message: it says why the
+  // bot is not answering.
+  const line = cloudBotLine(serverOfPath(bot.path));
+  const glimpse = line ? lineGlimpse(line) : last && (preview?.plain && preview.text ? last : previewLine(last));
   const offline = offlineLine(serverOfPath(bot.path));
   const prefetch = useHoverPrefetch(offline ? null : sessionId);
   // Radix's context menu takes no `open`, so naming a new group closes it by remounting.

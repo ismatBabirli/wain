@@ -3,7 +3,8 @@ import { DEFAULT_MACHINE, MACHINES, PLANS, TRIAL_AWAKE } from "../plans.ts";
 import type { Cloud } from "./cloud.ts";
 import { isSlug } from "./github.ts";
 import { trialOpen } from "./ledger.ts";
-import { noOrgLine, orgsHolding } from "./machines.ts";
+import { botSize, noOrgLine, orgsHolding } from "./machines.ts";
+import { botsAllowed } from "./meter.ts";
 import { blocked, greyed } from "./picker.ts";
 import { Refused } from "./refused.ts";
 
@@ -42,6 +43,9 @@ export async function cloudState(cloud: Cloud, userId: string, repo: string | nu
         manage: manages(o.role),
         blocked: blocked(plan),
         refused: greyed(o.name, standing, awake, cap),
+        // A bot's machine (#258): whether this org may run one, and the size it starts at.
+        bots: botsAllowed(standing),
+        botSize: await botSize(o.id),
       };
     }),
   );

@@ -2,6 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { BotsSection } from "@/components/settings/CloudBots";
 import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
@@ -109,6 +110,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       <SettingsHeaderAction>
         <OrgPicker orgs={orgs.orgs} value={org} onPick={pick} />
       </SettingsHeaderAction>
+      <BotsSection org={org} clock={orgs} />
       <SettingsSection title="GitHub">
         {shown ? (
           <GithubRows card={shown} org={org} orgs={orgs} onChanged={onRefresh} onError={setError} />
@@ -120,6 +122,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       <ProjectsSection org={org} clock={orgs} onOpen={(p) => setOpened({ org: org.id, ...p })} />
       <Notes>
         <Note>Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows.</Note>
+        <Note>Machines are billed only while awake. They pause after 10 idle minutes.</Note>
       </Notes>
     </>
   );

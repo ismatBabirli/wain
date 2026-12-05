@@ -41,10 +41,12 @@ import {
 import { Input } from "@/components/ui/input";
 import Spinner from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { PhoneIcon, RemoteIcon, ShareIcon } from "@/components/WainIcons";
+import { CloudIcon, PhoneIcon, RemoteIcon, ShareIcon } from "@/components/WainIcons";
 import { useCopied } from "@/hooks/useCopied";
 import { useRemoteAccess, useServerOrgs } from "@/hooks/useServerOrgs";
 import { boatAsleep, resumeBoat } from "@/lib/boat";
+import { sizeLabel } from "@/lib/cloud";
+import { botAsks } from "@/lib/cloudBots";
 import { relativeTime } from "@/lib/format";
 import { MACHINE } from "@/lib/platform";
 import { connectsVia, orgsOf, reasonOf, sameHost, serverCards, type OrgFilter } from "@/lib/serverOrgs";
@@ -145,14 +147,21 @@ export default function ServersSettings() {
   const local = useLocalServer();
   // A relayed machine is its own server's to add and remove.
   const servers = all.filter((s) => !s.cloud && !s.via);
+  // A bot's own Cloud machine (#258) links to no org: it is its org's by
+  // being billed there, and takes a row on that org's card.
+  const machines = servers.filter((s) => !s.cloudBot);
   const links = useServerOrgs([
     { id: LOCAL, connected: local?.status === "connected" },
-    ...servers.map((s) => ({ id: s.id, connected: s.status === "connected" })),
+    ...machines.map((s) => ({ id: s.id, connected: s.status === "connected" })),
   ]);
+  const orgOf = (id: ServerId): LinkedOrg | null => {
+    const billed = servers.find((s) => s.id === id && s.cloudBot)?.cloudMachine?.org;
+    return billed ? { ...billed, slug: "" } : links.orgOf(id);
+  };
   const ids = [LOCAL, ...servers.map((s) => s.id)];
-  const orgs = orgsOf(ids.map(links.orgOf), links.orgOf(LOCAL)?.id);
+  const orgs = orgsOf(ids.map(orgOf), links.orgOf(LOCAL)?.id);
   const [filter, setFilter] = useState<OrgFilter>("all");
-  const page = serverCards(ids, links.orgOf, orgs, filter);
+  const page = serverCards(ids, orgOf, orgs, filter);
   const site = links.site ?? DEFAULT_SITE;
 
   const [adding, setAdding] = useState(false);
@@ -246,6 +255,7 @@ export default function ServersSettings() {
         />
       );
     const server = servers.find((s) => s.id === id)!;
+    if (server.cloudBot) return <BotMachineRow key={id} server={server} />;
     const connected = server.status === "connected";
     const state = updates[server.id] ?? {};
     return (
@@ -351,7 +361,7 @@ export default function ServersSettings() {
             <SettingsCard key="all">{group.items.map(row)}</SettingsCard>
           ),
         )}
-        {servers.length > 0 && <ShareServersCard />}
+        {machines.length > 0 && <ShareServersCard />}
         <Notes>
           <Note>Shared servers go down when the server sharing them is off.</Note>
           <Note>You can also ask your bot to add servers.</Note>
@@ -401,6 +411,34 @@ export default function ServersSettings() {
         />
       )}
     </>
+  );
+}
+
+/// A bot's own Cloud machine: awake or paused at its size, and its bot's
+/// chat or delete from the menu, since the machine goes with the bot.
+function BotMachineRow({ server }: { server: ServerInfo }) {
+  const machine = server.cloudMachine;
+  const awake = machine?.phase === "awake";
+  const phase = machine ? machine.phase.charAt(0).toUpperCase() + machine.phase.slice(1) : null;
+  return (
+    <CardRow
+      icon={
+        <IconTile status={awake ? "connected" : "disconnected"}>
+          <CloudIcon />
+        </IconTile>
+      }
+      title={server.name}
+      detail={phase && machine && <span className="tabular-nums">{`${phase} · ${sizeLabel(machine.size)}`}</span>}
+    >
+      <RowMenu name={server.name}>
+        <DropdownMenuItem className="text-ui" onSelect={() => botAsks.emit({ server: server.id })}>
+          Open chat
+        </DropdownMenuItem>
+        <DropdownMenuItem className="text-ui text-destructive" onSelect={() => botAsks.emit({ server: server.id, delete: true })}>
+          Delete bot…
+        </DropdownMenuItem>
+      </RowMenu>
+    </CardRow>
   );
 }
 

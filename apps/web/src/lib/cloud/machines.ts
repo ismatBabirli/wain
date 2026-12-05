@@ -190,7 +190,7 @@ export function botLine(r: Pick<Listed, "title" | "state" | "pausedFor" | "routi
   if (org.deletesAt && now >= org.deletesAt.getTime() - 7 * DAY) {
     return { kind: "deletes", text: `${org.name} has no Cloud plan or credit. ${name}'s Cloud machine will be deleted on ${shortDay(org.deletesAt)}.` };
   }
-  if (!botsAllowed(org.standing)) return { kind: "needs_plan", text: `${BOTS_NEED_PLAN} ${name} stays paused until ${org.name} is back on one.` };
+  if (!botsAllowed(org.standing)) return { kind: "needs_plan", text: `${org.name} is on ${PLANS[org.standing?.plan ?? "free"].name}. ${BOTS_NEED_PLAN}` };
   if (r.pausedFor === "no_credit" || (org.standing?.leftCents ?? 0) <= 0) return { kind: "out_of_time", text: `${org.name} is out of Cloud time.` };
   if (r.routines?.waiting) return { kind: "waiting", text: "Waiting for a free Cloud machine" };
   if (r.diskFull) return { kind: "disk_full", text: diskFullLine() };
@@ -856,8 +856,9 @@ export type BotRow = {
 };
 
 /// Settings → Cloud → Bots for one org, for any member (#258): the default
-/// size for bots, whether the reader may change it, and every bot on Cloud
-/// in the org, a lapsed one too until its starter deletes it.
+/// size for bots, whether the reader may change it, since when its hours
+/// count, and every bot on Cloud in the org, a lapsed one too until its
+/// starter deletes it.
 export async function orgBots(cloud: Cloud, userId: string, orgId: string, now = new Date()) {
   const { manage } = await roleIn(userId, orgId);
   const { rows } = await pool.query<Listed>(
@@ -874,6 +875,8 @@ export async function orgBots(cloud: Cloud, userId: string, orgId: string, now =
   return {
     defaultSize: await botSize(orgId),
     manage,
+    // Where the hours and costs start counting: the billing period's start.
+    since: from.toISOString(),
     bots: rows.map((r): BotRow => {
       const { seconds, cents } = spend.get(r.id)!;
       return {
