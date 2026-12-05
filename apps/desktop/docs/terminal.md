@@ -37,7 +37,7 @@ A shell with none (cmd.exe, a plain `sh`) still runs; its commands are told off 
 
 `wain terminal ls|new|read|run|type|key|wait|stop|end|rename` (protocol v41). Hidden from `wain --help`, and absent from the agents' prompts and the skill, until the app draws terminals.
 
-- **You first** (decision 1). The agent types only when the reader's line is empty and they have paused 2.5 s: at a prompt the screen is read from where `B` left the cursor (a right prompt past a two-space gap is not typing); elsewhere their keystrokes since Enter count. It waits up to 60 s, saying so in the strip, then is told to try later.
+- **You first** (decision 1). The agent types only when the reader's line is empty and they have paused 2.5 s: at a prompt the screen is read from where `B` left the cursor (a right prompt past a two-space gap is not typing); elsewhere their keystrokes since Enter count. It waits up to 60 s, saying so in the strip, then is told to try later. In a terminal it just opened, `run` first waits for the shell's first prompt (5 s at most, since a shell without integration never says): typed ahead, the command's echo stays above the prompt on an emulator that starts each prompt on a fresh line, as SwiftTerm does.
 - **Never a password.** `type`, `key` and `run` refuse while a password is asked, judged again after the you-first wait and before every write, since an earlier line can start a prompt. `run` takes one line for the same reason. A password asked by the agent's command raises a "Needs you" alert and puts the session among the asking ones.
 - **Plan mode reads only** (decision 7), refused by the server: no `run`, `type`, `key`, `stop` or `end`.
 - **Interrupts and ends are the agent's own.** Ctrl-C or Ctrl-D into the reader's command or terminal, and stopping or ending theirs, need `--user-asked`.
@@ -45,3 +45,16 @@ A shell with none (cmd.exe, a plain `sh`) still runs; its commands are told off 
 - A command the agent runs logs `terminal_command` in the chat, and `terminal_command_ended` when the shell says it ended. One nothing waited on is reported to the agent as a hidden prompt 8 s after it ends, unless the agent read the terminal meanwhile.
 - **Stop** is Ctrl-C, then on a second Stop a kill of what the command was made of; whatever of it outlives the command is killed once the command ends, so a stopped dev server frees its port. Every kill, End's included, is a SIGTERM (SIGHUP to the shell) and 5 s before SIGKILL, wind_down's grace, since a `claude` run there and cut off mid-refresh signs the machine out (#161). **Stopping the turn stops only a command the turn is waiting on** (decision 3), never one the agent left running.
 - Reads are plain text: colours dropped, progress bars settled, Vault values shown as `[secret NAME]`, token shapes as `[secret github]` and the like (decision 5).
+
+## Phones
+
+The iPhone and Android apps are clients of the same wire (#271): [TerminalScreen.swift](../../ios/Wain/TerminalScreen.swift) on SwiftTerm, [Terminal.kt](../../android/app/src/main/java/com/wainhq/wain/ui/Terminal.kt) on ConnectBot's termlib (libvterm). The welcome's `terminals: 1` is what shows their terminal button; an older server has none.
+
+- **Every attach is `show: true`, and every size sent is the phone's own**, at its own text size, so typing there hands the terminal that size (decision 2). While another device drives, the phone fits the driver's size by text size, never larger than the reader's own: iOS picks the font, termlib's `forcedSize` does on Android, which also draws termlib's own green frame around it (0.4.0 has no switch).
+- **An emulator answers what a program asks** (device kind, cursor place, a colour), and a phone's answer would be typed into the shell and take the size. So only the driver's goes, and never one to a question in a replayed scrollback. iOS knows an answer by its arriving inside `feed`; termlib posts answers to the main looper, so Android tells them by shape (`isTerminalReply`) and holds a replay open until its answers have drained.
+- **Opening a session opens its needs-you terminal once**, so a password the agent's command asks for needs no new push.
+- **The marks** (agent, stopped, a failed exit) draw in a gutter on iOS; termlib exposes no row map, so Android has none.
+- **Android's open terminal lives in the store** (`TerminalState.shown`), and `App` draws it over the whole window: a turned phone recreates the activity and composes the chat beside the tabs, where the chat's own saved state would not follow, and the terminal gets the full width.
+- **Past the largest standard text size the key row is two rows of five** (board 25), keys at least 44 pt or 48 dp tall; the iPhone's bars stack their buttons under the words there.
+- **Text size, cursor and the extra-key row are per phone** (Settings → Terminal), never synced. The row's order follows Paper's board 18; Shift+Tab is in Settings only (decision 4).
+

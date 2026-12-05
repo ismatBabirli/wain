@@ -53,6 +53,8 @@ const PER_SESSION: usize = 16;
 const PAUSE: Duration = Duration::from_millis(2500);
 /// How long the agent's input waits on the reader before it is told to try later.
 const GATE: Duration = Duration::from_secs(60);
+/// How long `run` in a terminal it opened waits for the shell's first prompt.
+const FIRST_PROMPT: Duration = Duration::from_secs(5);
 /// A command quiet this long on a line that reads like a question is waiting for input.
 const QUIET: Duration = Duration::from_secs(4);
 /// A command that ran at least this long leaves an "exited" line in the scrollback.
@@ -1827,6 +1829,17 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
     }
 }
 
+/// Waits for a new terminal's first prompt. Typed into a shell still starting,
+/// the command's echo lands above the prompt and stays there on an emulator
+/// that starts each prompt on a fresh line, as the phones' do. A shell without
+/// integration never says, hence `cap`.
+async fn first_prompt(term: &Term, cap: Duration) {
+    let started = Instant::now();
+    while !lock(&term.inner).at_prompt && started.elapsed() < cap {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Types `text` as the agent, a line at a time, each line marked, at a pace
 /// the reader can watch. Every write checks for a password prompt first,
 /// since an earlier line may have started one.
@@ -2053,17 +2066,20 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             if command.contains('\n') {
                 bail!("`run` takes one command line. Join commands with `&&` or `;`, or put them in a script.");
             }
-            let term = match (new, terminal) {
-                (true, _) => open(session, Who::Agent, name, None).await?,
-                (false, Some(t)) => find(session, Some(&t))?,
+            let (term, opened) = match (new, terminal) {
+                (true, _) => (open(session, Who::Agent, name, None).await?, true),
+                (false, Some(t)) => (find(session, Some(&t))?, false),
                 (false, None) => match find(session, None) {
-                    Ok(t) => t,
+                    Ok(t) => (t, false),
                     Err(_) if of_session(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
-                        open(session, Who::Agent, name, None).await?
+                        (open(session, Who::Agent, name, None).await?, true)
                     }
                     Err(e) => return Err(e),
                 },
             };
+            if opened {
+                first_prompt(&term, FIRST_PROMPT).await;
+            }
             term.agent_touched();
             let idle = |term: &Term| -> Result<()> {
                 not_a_password(term)?;

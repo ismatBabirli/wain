@@ -424,6 +424,26 @@ async fn the_gate_checks_again_after_waiting() {
     assert_eq!(lock(&term.inner).agent, None, "the strip still says the agent waits");
 }
 
+/// `run` in a terminal it opened waits for the shell's first prompt, and no
+/// longer than its cap where the shell never says.
+#[tokio::test]
+async fn a_new_terminal_is_typed_into_once_its_shell_prompts() {
+    let term = term();
+    let waiting = tokio::spawn({
+        let term = term.clone();
+        async move { first_prompt(&term, Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "typed before the shell prompted");
+    ingest(&term, PROMPT);
+    tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap();
+
+    let silent = term_in("s2", 1);
+    let started = Instant::now();
+    first_prompt(&silent, Duration::from_millis(300)).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
 /// A password prompt that comes up mid-typing stops the rest: neither the
 /// Enter nor any later line goes into it.
 #[tokio::test]
