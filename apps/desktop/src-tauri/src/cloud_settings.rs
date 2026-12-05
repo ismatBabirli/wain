@@ -20,7 +20,7 @@ fn refusal(status: u16, body: &Value) -> String {
     match (status, body["message"].as_str()) {
         (_, Some(message)) => message.into(),
         (401, None) => SIGNED_OUT.into(),
-        // Every GitHub route answers a bare 404 while the site has no GitHub App.
+        // A bare 404: no GitHub App on the site, or Cloud isn't open to the account.
         (404, None) => "Wain Cloud can't reach GitHub on this site yet.".into(),
         (500.., None) => format!("wainhq.com isn't answering right now ({status})."),
         _ => format!("wainhq.com answered {status}."),
@@ -65,20 +65,29 @@ fn owner_path(owner: i64) -> Result<String, String> {
 /// `cloud_orgs`: whether this server is signed in, the reader's orgs
 /// (`{id, name, slug, manage}`), and the pages behind Create organization and
 /// Link GitHub. Signed out, or a sign-in the site no longer takes, answers
-/// `signedIn: false` so a client can draw its own state.
+/// `signedIn: false` so a client can draw its own state; `open: false` says
+/// Cloud isn't here for this account.
 pub async fn orgs() -> Result<Value, String> {
     let held = crate::wain_account::held().await;
     let site = held.as_ref().map_or_else(crate::org_link::site, |h| h.site.clone());
+    // A bare 404: no GitHub App on the site, or Cloud isn't open to this
+    // account yet (`WAIN_CLOUD_ACCOUNTS`); either way there is nothing to show.
+    let mut open = true;
     let orgs = match &held {
         None => None,
         Some(held) => match call(held, reqwest::Method::GET, "/api/app/cloud/orgs").await {
             Ok(body) => Some(body["orgs"].clone()),
             Err((401, _)) => None,
+            Err((404, _)) => {
+                open = false;
+                Some(json!([]))
+            }
             Err((_, e)) => return Err(e),
         },
     };
     Ok(json!({
         "signedIn": orgs.is_some(),
+        "open": open,
         "orgs": orgs.filter(Value::is_array).unwrap_or_else(|| json!([])),
         "siteUrl": site,
         "createOrgUrl": format!("{site}/app/new"),

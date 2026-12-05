@@ -27,6 +27,7 @@ const local = DB && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(DB).hos
 const skip = !DB ? "set WAIN_TEST_DATABASE_URL to a throwaway Postgres" : !local && "WAIN_TEST_DATABASE_URL is not local";
 
 const SECRET = "cloud-routes-secret";
+const AUTH_SECRET = "cloud-routes-secret-cloud-routes-secret";
 const VAULT_KEY = randomBytes(32).toString("base64");
 const CRON = "cron-secret";
 const DODO_KEY = "dodo_test_routes";
@@ -45,6 +46,9 @@ describe("cloud routes", { skip }, () => {
   const REPO = `${OWNER}/app`;
   const [OWNER_ID, INSTALL, REPO_ID, OCTO] = [9_200_001, 9_200_002, 9_200_003, 9_200_004];
   const TOKEN = `app_${randomBytes(16).toString("base64url")}`;
+  // An owner of the same org that WAIN_CLOUD_ACCOUNTS leaves out.
+  const OUTSIDER = `cro-${tag}`;
+  const OUT_TOKEN = `app_${randomBytes(16).toString("base64url")}`;
   let app, db, gh, h, dodo;
 
   const call = (method, path, { token = TOKEN, body } = {}) =>
@@ -53,6 +57,19 @@ describe("cloud routes", { skip }, () => {
       headers: { ...(token && { Authorization: `Bearer ${token}` }), ...(body && { "Content-Type": "application/json" }) },
       body: body && JSON.stringify(body),
     });
+  /// The site's own session cookie for `userId`, signed the way Better Auth
+  /// signs it, for the routes the website's Billing page posts to.
+  async function siteCookie(userId) {
+    const token = randomBytes(24).toString("base64url");
+    await db.query(
+      `insert into session (id, "expiresAt", token, "createdAt", "updatedAt", "userId") values ($1, now() + interval '1 day', $2, now(), now(), $3)`,
+      [crypto.randomUUID(), token, userId],
+    );
+    const signature = createHmac("sha256", AUTH_SECRET).update(token).digest("base64");
+    return `better-auth.session_token=${encodeURIComponent(`${token}.${signature}`)}`;
+  }
+  const site = (path, cookie, body = { credit: 1000 }) =>
+    fetch(app.base + path, { method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie }, body: JSON.stringify(body) });
   const row = async (id) => (await db.query(`select * from cloud_machine where id = $1`, [id])).rows[0];
   const callsTo = (method, path) => h.box.calls.filter((c) => c.method === method && c.path === path);
 
@@ -77,7 +94,7 @@ describe("cloud routes", { skip }, () => {
   }
 
   before(async () => {
-    const env = { DATABASE_URL: DB, BETTER_AUTH_SECRET: "cloud-routes-secret-cloud-routes-secret" };
+    const env = { DATABASE_URL: DB, BETTER_AUTH_SECRET: AUTH_SECRET };
     const migrate = spawnSync("node_modules/.bin/auth", ["migrate", "--config", "src/lib/auth.ts", "-y"], {
       cwd: new URL("..", import.meta.url),
       env: { ...process.env, ...env },
@@ -102,6 +119,16 @@ describe("cloud routes", { skip }, () => {
     ]);
     await db.query(`insert into organization (id, name, slug, "createdAt") values ($1, 'Plorigo', $1, now())`, [ORG]);
     await db.query(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'owner', now())`, [`${ORG}-m`, ORG, USER]);
+    await db.query(`insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt") values ($1, 'O', $2, true, now(), now())`, [
+      OUTSIDER,
+      `${OUTSIDER}@example.com`,
+    ]);
+    await db.query(`insert into app_session (id, "userId", "tokenHash", name, app) values ($1, $2, $3, 'Other Mac', 'desktop')`, [
+      crypto.randomUUID(),
+      OUTSIDER,
+      hash(OUT_TOKEN),
+    ]);
+    await db.query(`insert into member (id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'owner', now())`, [`${ORG}-o`, ORG, OUTSIDER]);
     await db.query(
       `insert into org_github_account (id, "organizationId", "githubAccountId", login, "verifiedAt", "createdAt") values ($1, $2, $3, $4, now(), now())`,
       [`${ORG}-gh`, ORG, OWNER_ID, OWNER],
@@ -133,6 +160,8 @@ describe("cloud routes", { skip }, () => {
       WAIN_CLOUD_PRODUCT_PRO: PRODUCTS.pro,
       WAIN_CLOUD_PRODUCT_CREDIT: PRODUCTS.credit,
       WAIN_CLOUD_PRODUCT_TRIAL: PRODUCTS.trial,
+      // Spaced and cased unlike the stored email, which must still match.
+      WAIN_CLOUD_ACCOUNTS: ` nobody@example.com ,  ${USER.toUpperCase()}@Example.COM `,
     });
   });
 
@@ -143,7 +172,7 @@ describe("cloud routes", { skip }, () => {
     await db?.query(`delete from agent_key where "userId" = $1`, [USER]);
     await db?.query(`delete from organization where id = $1`, [ORG]);
     await db?.query(`delete from "account" where "userId" = $1`, [USER]);
-    await db?.query(`delete from "user" where id = $1`, [USER]);
+    await db?.query(`delete from "user" where id = any($1)`, [[USER, OUTSIDER]]);
     await db?.end();
     await gh?.close();
     await h?.close();
@@ -244,6 +273,56 @@ describe("cloud routes", { skip }, () => {
     // Gone, its run costing nothing, so the billing tests start from an untouched balance.
     await db.query(`update machine_run set "endedAt" = "startedAt" where "machineId" = $1`, [id]);
     await db.query(`update cloud_machine set state = 'deleted', "providerId" = null where id = $1`, [id]);
+  });
+
+  test("WAIN_CLOUD_ACCOUNTS answers every user route 404 for an account it doesn't list, as if Cloud weren't set up", async () => {
+    const machines = h.box.machines.size;
+    const key = `sk-ant-api03-${randomBytes(30).toString("base64url")}`;
+    const someMachine = crypto.randomUUID();
+    const userRoutes = [
+      ["GET", "/api/app/cloud/orgs"],
+      ["GET", "/api/app/cloud/machines"],
+      ["POST", "/api/app/cloud/machines", { repo: REPO, size: "2cpu-4gb" }],
+      ["POST", `/api/app/cloud/machines/${someMachine}/resume`],
+      ["DELETE", `/api/app/cloud/machines/${someMachine}`],
+      ["GET", "/api/app/cloud/accounts"],
+      ["PUT", "/api/app/cloud/accounts/anthropic", { key }],
+      ["PATCH", "/api/app/cloud/accounts/anthropic", { way: "machine" }],
+      ["DELETE", "/api/app/cloud/accounts/anthropic"],
+      ["GET", `/api/app/cloud/orgs/${ORG}/billing`],
+      ["GET", `/api/app/cloud/orgs/${ORG}/github`],
+      ["POST", `/api/app/cloud/orgs/${ORG}/github`, { login: OWNER }],
+      ["POST", `/api/app/cloud/orgs/${ORG}/github/connect`],
+      ["GET", `/api/app/cloud/orgs/${ORG}/github/${OWNER_ID}/repos`],
+      ["DELETE", `/api/app/cloud/orgs/${ORG}/github/${OWNER_ID}`],
+    ];
+    for (const [method, path, body] of userRoutes) {
+      const res = await call(method, path, { token: OUT_TOKEN, body });
+      assert.deepEqual([res.status, await res.text()], [404, ""], `${method} ${path}`);
+    }
+    const outside = await siteCookie(OUTSIDER);
+    for (const path of [`/api/cloud/billing/orgs/${ORG}/checkout`, `/api/cloud/billing/orgs/${ORG}/portal`]) {
+      const res = await site(path, outside);
+      assert.deepEqual([res.status, await res.text()], [404, ""], path);
+    }
+    assert.equal(h.box.machines.size, machines);
+    assert.equal((await db.query(`select 1 from agent_key where "userId" = $1`, [OUTSIDER])).rowCount, 0);
+    assert.equal((await db.query(`select 1 from org_github_account where "organizationId" = $1`, [ORG])).rowCount, 1);
+    // Signed out is still told to sign in, as before.
+    assert.equal((await call("GET", "/api/app/cloud/machines", { token: null })).status, 401);
+
+    // The listed account, an owner of the same org, gets through each wrapper.
+    assert.equal((await call("GET", "/api/app/cloud/orgs")).status, 200);
+    assert.equal((await call("GET", "/api/app/cloud/machines")).status, 200);
+    assert.equal((await call("GET", "/api/app/cloud/accounts")).status, 200);
+    assert.equal((await call("GET", `/api/app/cloud/orgs/${ORG}/billing`)).status, 200);
+    const card = await call("GET", `/api/app/cloud/orgs/${ORG}/github`);
+    assert.equal(card.status, 200, await card.clone().text());
+    const inside = await siteCookie(USER);
+    const checkout = await site(`/api/cloud/billing/orgs/${ORG}/checkout`, inside);
+    assert.deepEqual([checkout.status, (await checkout.json()).error], [400, "terms_not_accepted"]);
+    const portal = await site(`/api/cloud/billing/orgs/${ORG}/portal`, inside);
+    assert.deepEqual([portal.status, (await portal.json()).error], [404, "no_billing"]);
   });
 
   const webhook = (body, headers) =>

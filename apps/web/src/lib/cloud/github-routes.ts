@@ -1,13 +1,14 @@
 import { capture } from "../capture";
 import { pool } from "../db";
 import { bearer, userForAppToken } from "../link";
+import { cloudOpenTo } from "./access";
 import { appConfigured, GitHubError } from "./github-app";
 import { OwnerRefused } from "./github-owners";
 
 /// Wraps an app route of Settings → Cloud's GitHub card (#254): 404 while no
-/// GitHub App is set up here, 401 without a live app sign-in, and a refusal
-/// answered as `{error, message}` with its own status. `connects` counts each
-/// refusal as a failed connect.
+/// GitHub App is set up here or Cloud isn't open to the account, 401 without
+/// a live app sign-in, and a refusal answered as `{error, message}` with its
+/// own status. `connects` counts each refusal as a failed connect.
 export function appGithubRoute<P>(
   handler: (req: Request, userId: string, params: P) => Promise<unknown>,
   { connects = false } = {},
@@ -17,6 +18,7 @@ export function appGithubRoute<P>(
     const token = bearer(req);
     const user = token ? await userForAppToken(token, pool, req) : null;
     if (!user) return Response.json({ error: "invalid_token" }, { status: 401 });
+    if (!cloudOpenTo(user.email)) return new Response(null, { status: 404 });
     try {
       return Response.json(await handler(req, user.id, await ctx.params));
     } catch (e) {

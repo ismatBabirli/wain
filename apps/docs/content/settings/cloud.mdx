@@ -1,0 +1,56 @@
+---
+title: Cloud
+description: Connect your organization's GitHub to Wain Cloud, so a Cloud machine can reach your repos one repo at a time. Link your GitHub account, connect a GitHub account or organization, see its repositories, and disconnect it.
+sidebar:
+  order: 7
+---
+
+Wain Cloud runs tasks on machines of their own. A Cloud machine reaches GitHub through the **Wain GitHub App**, for one repo and an hour at a time, renewed while the task runs. It can't change GitHub Actions workflows, and nothing on the machine keeps a GitHub token on disk.
+
+Cloud belongs to a Wain organization. The **Cloud** tab is where an organization connects its GitHub.
+
+## Where it is
+
+Settings → Cloud. You need to be [signed in](/get-started/install#sign-in) to Wain. If you aren't, the tab says "Sign in to Wain to use Cloud." With no organization yet, it says "Cloud belongs to an organization." and offers **Create organization**, which opens wainhq.com.
+
+With more than one organization, the menu at the top right picks which one you are looking at. It uses the same organization badges as the Servers tab.
+
+{/* screenshot: Settings → Cloud with the GitHub card */}
+
+If Cloud isn't open to your account yet, the tab says "Wain Cloud isn't open to your account yet." and nothing else.
+
+## GitHub
+
+The **GitHub** card has three parts.
+
+**Your GitHub account** is the GitHub account linked to your Wain account. It reads "Linked as" and your GitHub name, or **Link GitHub**, which opens wainhq.com to link one. Its `⋯` menu has **Open on GitHub**.
+
+Below it is one row per GitHub account or organization your Wain organization has connected, with "All repositories" or how many it can reach. A row reading **Not connected** has lost the app on GitHub; an owner or admin can press **Connect again**.
+
+**Connect GitHub** at the end of the card installs the Wain GitHub App. It needs your GitHub account linked first.
+
+## Connect GitHub
+
+Only an owner or admin of the Wain organization can connect or disconnect.
+
+1. Press **Connect GitHub**. Your browser opens GitHub's page for the Wain GitHub App.
+2. Pick your own account or a GitHub organization, and which repositories the app may reach.
+3. GitHub sends you to wainhq.com, which says what was connected, or why it couldn't be. Press **Back to Wain**.
+
+Wain reads the card again when you come back, and at least once a minute while the tab is open.
+
+To connect a GitHub organization, your linked GitHub account must be an admin of it. To connect a personal account, it must be that account. If a GitHub organization's owner has to approve the app first, the page says so; connect it again from Wain once they have.
+
+## A connected owner's menu
+
+Each owner's `⋯` menu has:
+
+- **Manage on GitHub**: GitHub's page for the app on that account, to add or remove repositories.
+- **Show repositories**: the repos a Cloud machine can reach there. Each task gets one of them. **Change on GitHub** opens the same page as Manage.
+- **Disconnect**: Cloud machines lose access to its repos. The Wain GitHub App stays installed on GitHub; remove it there if you want.
+
+A change made on GitHub, such as a repo added or the app removed, shows the next time Wain reads the card.
+
+## When a task loses access
+
+A Cloud task checks its access every time it renews. If your GitHub account is unlinked, you can no longer push to the repo, or the app is removed from it, the task stops reaching GitHub and its chat shows one line saying why, such as "Lost access to acme/app: your GitHub account is no longer linked." The first case has a **Link GitHub** button beside it.
