@@ -221,8 +221,10 @@ struct CloudBotsSection: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(name).font(Theme.Font.body).foregroundStyle(Theme.text)
                         if let phase {
-                            HStack(spacing: 6) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                // On the first line's baseline, so wrapped text leaves it beside the state.
                                 Circle().fill(bot.phase == "awake" ? Theme.add : Theme.tertiary).frame(width: 7, height: 7)
+                                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
                                 Text([phase, CloudText.sizeName(bot.size, store.cloud.state?.sizes ?? [])].compactMap { $0 }
                                     .joined(separator: " · "))
                             }

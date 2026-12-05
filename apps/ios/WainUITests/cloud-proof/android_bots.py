@@ -45,34 +45,9 @@ def open_cloud():
     tap("Cloud", exact=True, timeout=30)
 
 
-def scratch_on_cloud():
-    tap("New bot")
-    check("Start from scratch", "New bot opened no template sheet")
-    for _ in range(4):
-        if find("Start from scratch", timeout=2):
-            break
-        swipe_up()
-    tap("Start from scratch")
-    check("Bot name", "no name field")
-
-
 pair()
 tab("Bots")
 check("Designer", "Designer's Cloud machine never listed its bot", timeout=40)
-
-if LARGE:
-    scratch_on_cloud()
-    for _ in range(6):
-        if find("Runs on", timeout=2):
-            break
-        swipe_up()
-    tap("Runs on")
-    tap("Cloud", exact=True)
-    check("Size, 4 vCPU · 8 GB", "no Size pick on Cloud")
-    swipe_up()
-    shot("bots-largest-text")
-    print("FAILS", len(fails))
-    sys.exit(1 if fails else 0)
 
 check("On Cloud", "no cloud glyph after Designer's name")
 shot("bots-tab")
@@ -85,10 +60,14 @@ check("Morning check · routine", "no routine prompt")
 shot("bots-chat-three-lines")
 
 # The machine posts the deletion warning; then the site deletes it, and its line comes from the listing.
+# A held transcript isn't read again on reopening, so a fresh start reads what the machine wrote.
 append({"type": "notice", "text": DELETES, "model": None})
 scenario({"phases": {"b1": "deleted"}, "botLine": {"kind": "deleted", "text": DELETED}})
-back()
-tap("Designer", exact=True)
+adb("shell", "am", "force-stop", "com.plorigo.wain")
+adb("shell", "am", "start", "-n", "com.plorigo.wain/com.wainhq.wain.MainActivity")
+time.sleep(4)
+tab("Bots")
+tap("Designer", exact=True, timeout=40)
 check(DELETES, "no deletion warning", timeout=30)
 check(DELETED, "no deleted line", timeout=30)
 check("No Cloud machine", "the header still names a machine")
@@ -128,16 +107,33 @@ tab("Bots")
 tap("New bot")
 tap("On MacBook Pro")
 tap("Cloud", exact=True)
+# The menu stays open for the org and size, over the row it names.
+if find("Chatale AI", timeout=3):
+    back()
 check("On Cloud · Plorigo · 4 vCPU · 8 GB", "the machine row doesn't read On Cloud · Plorigo · 4 vCPU · 8 GB")
 shot("bots-template-cloud")
 
 # New bot from scratch, Cloud picked, then made.
+for _ in range(4):
+    if find("Start from scratch", timeout=2):
+        break
+    swipe_up()
 tap("Start from scratch")
 tap("Bot name")
 type_text("Reviewer")
 back()  # the keyboard
+for _ in range(6):
+    if find("Runs on", timeout=2):
+        break
+    swipe_up()
 tap("Runs on")
 tap("Cloud", exact=True)
+if LARGE:
+    # The 200% board: scrolled to the Cloud, Organization and Size rows.
+    for _ in range(6):
+        if find("Size, 4 vCPU · 8 GB", timeout=2):
+            break
+        swipe_up()
 check("Organization, Plorigo", "no Organization pick on Cloud")
 check("Size, 4 vCPU · 8 GB", "Size doesn't start at the org's size")
 shot("bots-new-bot-cloud")

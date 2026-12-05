@@ -14,7 +14,7 @@ final class CloudBotsTests: XCTestCase {
 
     func testBotsOnCloud() throws {
         var app = try paired()
-        if env["TEXT"] == "large" { return largestText(app) }
+        let large = env["TEXT"] == "large"
 
         app.tab("Bots")
         let row = app.buttons["bot.Designer"]
@@ -58,7 +58,7 @@ final class CloudBotsTests: XCTestCase {
                       "the confirm doesn't say the machine goes")
         snap(app, "delete-confirm")
         // Off the popover iOS 26 draws it in.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap()
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.6)).tap()
         XCTAssertTrue(app.buttons["bot.Designer"].waitForExistence(timeout: 5), "dismissing deleted the bot")
 
         settingsCloud(app)
@@ -92,17 +92,29 @@ final class CloudBotsTests: XCTestCase {
         snap(app, "template-cloud")
 
         // New bot from scratch, Cloud picked, then made.
-        app.buttons["Start from scratch"].tap()
+        let scratch = app.buttons["Start from scratch"]
+        for _ in 0..<4 where !scratch.isHittable { app.swipeUp() }
+        scratch.tap()
         let field = app.textFields["Bot name"]
         XCTAssertTrue(field.waitForExistence(timeout: 10), "no name field")
         field.tap()
         field.typeText("Reviewer\n")
-        app.buttons["Runs on"].tap()
+        let runsOn = app.buttons["Runs on"]
+        for _ in 0..<8 where !runsOn.isHittable { app.swipeUp() }
+        runsOn.tap()
         menuItem(app, "Cloud").tap()
         XCTAssertTrue(app.buttons["Organization"].waitForExistence(timeout: 10), "no Organization pick on Cloud")
         XCTAssertEqual(app.buttons["Organization"].value as? String, "Plorigo")
         XCTAssertEqual(app.buttons["Size"].value as? String, "4 vCPU · 8 GB")
-        snap(app, "new-bot-cloud")
+        if large {
+            // The largest-text board: scrolled to the Cloud, Organization and Size rows.
+            for _ in 0..<6 where !app.buttons["Size"].isHittable { app.swipeUp() }
+            app.swipeUp()
+            snap(app, "largest-text")
+            for _ in 0..<6 where !app.buttons["Organization"].isHittable { app.swipeDown() }
+        } else {
+            snap(app, "new-bot-cloud")
+        }
         app.buttons["Organization"].tap()
         XCTAssertFalse(menuItem(app, "Chatale AI").isEnabled, "a Free org can pay for a bot on Cloud")
         snap(app, "new-bot-orgs")
@@ -110,25 +122,6 @@ final class CloudBotsTests: XCTestCase {
         app.navigationBars.buttons["Create"].tap()
         XCTAssertTrue(text(app, "Reviewer").waitForExistence(timeout: 120), "the bot on Cloud's chat never opened")
         snap(app, "new-bot-started")
-    }
-
-    /// The largest-text board: New bot scrolled to its Cloud, Organization and Size rows.
-    private func largestText(_ app: XCUIApplication) {
-        app.tab("Bots")
-        XCTAssertTrue(app.buttons["bot.Designer"].waitForExistence(timeout: 40), "Designer never listed")
-        newBot(app)
-        let scratch = app.buttons["Start from scratch"]
-        for _ in 0..<4 where !scratch.isHittable { app.swipeUp() }
-        scratch.tap()
-        let runsOn = app.buttons["Runs on"]
-        for _ in 0..<8 where !runsOn.isHittable { app.swipeUp() }
-        runsOn.tap()
-        menuItem(app, "Cloud").tap()
-        let size = app.buttons["Size"]
-        XCTAssertTrue(size.waitForExistence(timeout: 10), "no Size pick on Cloud")
-        for _ in 0..<6 where !size.isHittable { app.swipeUp() }
-        app.swipeUp()
-        snap(app, "largest-text")
     }
 
     // MARK: Steps
