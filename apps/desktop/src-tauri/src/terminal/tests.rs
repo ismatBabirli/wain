@@ -329,6 +329,7 @@ fn real_shells_report_their_commands() {
         cmd.env("HOME", &home);
         cmd.env("XDG_CONFIG_HOME", home.join(".config"));
         cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
+        cmd.env("HISTCONTROL", "ignorespace");
         if name == "zsh" {
             cmd.env("WAIN_USER_ZDOTDIR", &home);
         }
@@ -376,6 +377,14 @@ fn real_shells_report_their_commands() {
             i.ring.get(from..).is_some_and(|tail| tail.windows(8).any(|w| w == b"\x1b]133;A\x07"))
         });
         assert_eq!(lock(&term.inner).last_done.as_ref().unwrap().id, done, "{name}: an empty Enter read as a command");
+        if name == "bash" {
+            // Kept out of history, so `history 1` still names `false`.
+            writer.write_all(b" echo spaced\r").unwrap();
+            wait_until("bash to report a command kept out of history", &term, |i| {
+                i.last_done.as_ref().is_some_and(|d| d.id != done) && i.at_prompt
+            });
+            assert_eq!(lock(&term.inner).last_done.as_ref().unwrap().text, "echo spaced");
+        }
         writer.write_all(b"exit\r").unwrap();
         let _ = child.wait();
     }
@@ -408,6 +417,32 @@ async fn the_gate_checks_again_after_waiting() {
     let refused = tokio::time::timeout(Duration::from_secs(2), gated).await.unwrap().unwrap();
     assert_eq!(refused.unwrap_err().to_string(), "busy");
     assert_eq!(lock(&term.inner).agent, None, "the strip still says the agent waits");
+}
+
+/// A password prompt that comes up mid-typing stops the rest: neither the
+/// Enter nor any later line goes into it.
+#[tokio::test]
+async fn typing_stops_at_a_password_prompt() {
+    let term = term();
+    let keys = live(&term);
+    ingest(&term, PROMPT);
+    let typing = tokio::spawn({
+        let term = term.clone();
+        async move { type_in(&term, "sudo true\nhunter2", true).await }
+    });
+    let mut typed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !typed.ends_with(b"sudo true") && Instant::now() < deadline {
+        while let Ok(bytes) = keys.try_recv() {
+            typed.extend(bytes);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    lock(&term.inner).waiting = Some(Waiting::Password);
+    let refused = typing.await.unwrap().unwrap_err().to_string();
+    assert!(refused.contains("password"), "{refused}");
+    typed.extend(keys.try_iter().flatten());
+    assert_eq!(String::from_utf8_lossy(&typed), "sudo true");
 }
 
 /// A save landing after the tab closed must not bring the terminal back at the next start.

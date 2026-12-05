@@ -1821,7 +1821,8 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
 }
 
 /// Types `text` as the agent, a line at a time, each line marked, at a pace
-/// the reader can watch.
+/// the reader can watch. Every write checks for a password prompt first,
+/// since an earlier line may have started one.
 async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {
@@ -1837,10 +1838,12 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
         let chars: Vec<char> = line.chars().collect();
         let step = chars.len().div_ceil(TYPE_STEPS).max(1);
         for chunk in chars.chunks(step) {
+            not_a_password(term)?;
             term.write(chunk.iter().collect::<String>().as_bytes())?;
             tokio::time::sleep(TYPE_STEP).await;
         }
         if i + 1 < lines.len() || enter {
+            not_a_password(term)?;
             term.write(b"\r")?;
         }
     }
@@ -2018,6 +2021,14 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
         }
         TerminalAction::Run { terminal, command, new, name, wait_for, wait_exit, timeout_secs } => {
             may_type(session).await?;
+            let command = command.trim().to_string();
+            if command.is_empty() {
+                bail!("say what to run");
+            }
+            // One line is one command the chat can name; later lines would land in whatever the first started.
+            if command.contains('\n') {
+                bail!("`run` takes one command line. Join commands with `&&` or `;`, or put them in a script.");
+            }
             let term = match (new, terminal) {
                 (true, _) => open(session, Who::Agent, name, None).await?,
                 (false, Some(t)) => find(session, Some(&t))?,
@@ -2043,10 +2054,6 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                 Ok(())
             };
             let waited = gate(&term, idle).await?;
-            let command = command.trim().to_string();
-            if command.is_empty() {
-                bail!("say what to run");
-            }
             let id = uuid::Uuid::now_v7().simple().to_string();
             let (from, name, number) = {
                 let mut inner = lock(&term.inner);
@@ -2054,6 +2061,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                 (inner.end, inner.name(), inner.meta.number)
             };
             if let Err(e) = type_in(&term, &command, true).await {
+                lock(&term.inner).pending = None;
                 term.set_agent(None);
                 return Err(e);
             }

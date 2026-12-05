@@ -38,7 +38,7 @@ A shell with none (cmd.exe, a plain `sh`) still runs; its commands are told off 
 `wain terminal ls|new|read|run|type|key|wait|stop|end|rename` (protocol v41). Hidden from `wain --help`, and absent from the agents' prompts and the skill, until the app draws terminals.
 
 - **You first** (decision 1). The agent types only when the reader's line is empty and they have paused 2.5 s: at a prompt the screen is read from where `B` left the cursor (a right prompt past a two-space gap is not typing); elsewhere their keystrokes since Enter count. It waits up to 60 s, saying so in the strip, then is told to try later.
-- **Never a password.** `type`, `key` and `run` refuse while a password is asked; a password asked by the agent's command raises a "Needs you" alert and puts the session among the asking ones.
+- **Never a password.** `type`, `key` and `run` refuse while a password is asked, judged again after the you-first wait and before every write, since an earlier line can start a prompt. `run` takes one line for the same reason. A password asked by the agent's command raises a "Needs you" alert and puts the session among the asking ones.
 - **Plan mode reads only** (decision 7), refused by the server.
 - **Interrupts and ends are the agent's own.** Ctrl-C or Ctrl-D into the reader's command or terminal, and stopping or ending theirs, need `--user-asked`.
 - **The permission flow is the harness's.** Claude Code's allow list names every `wain` verb but `terminal run`, `type` and `key`, which go through the session's stance like any Bash call. The CLI refuses `--machine` on `terminal`, since `Bash(wain --machine:*)` is allowed.

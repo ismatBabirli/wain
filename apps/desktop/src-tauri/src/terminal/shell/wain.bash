@@ -27,7 +27,10 @@ if [[ -z "$__wain_hooked" ]]; then
   }
   # Armed last thing before the prompt, so the user's own PROMPT_COMMAND
   # never reads as a command they ran.
-  __wain_post() { __wain_armed=1; }
+  __wain_post() {
+    __wain_hist=$(HISTTIMEFORMAT= builtin history 1)
+    __wain_armed=1
+  }
   __wain_debug() {
     [[ -n "$__wain_armed" ]] || return 0
     __wain_armed=
@@ -36,8 +39,14 @@ if [[ -z "$__wain_hooked" ]]; then
     __wain_ran=1
     local line
     line=$(HISTTIMEFORMAT= builtin history 1)
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line#*[0-9][ *] }"
+    if [[ "$line" == "$__wain_hist" ]]; then
+      # Kept out of history (a leading space under ignorespace, set +o
+      # history): the newest entry is an older command.
+      line=$BASH_COMMAND
+    else
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line#*[0-9][ *] }"
+    fi
     builtin printf '\e]633;E;%s\a\e]133;C\a' "${line//[[:cntrl:]]/ }"
   }
   PROMPT_COMMAND="__wain_pre;${PROMPT_COMMAND:+$PROMPT_COMMAND;}__wain_post"
