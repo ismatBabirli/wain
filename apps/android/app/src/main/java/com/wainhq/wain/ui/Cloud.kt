@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -203,10 +204,15 @@ private fun bigText() = LocalDensity.current.fontScale >= 1.6f
 
 /** An org's initial on its own colour, as Settings › Servers shows it on the desktop. */
 @Composable
-fun OrgBadge(org: CloudOrg) {
-    val big = bigText()
-    Box(Modifier.size(if (big) 30.dp else 22.dp).clip(RoundedCornerShape(if (big) 8.dp else 6.dp)).background(badgeColours[CloudText.badge(org.id)]), contentAlignment = Alignment.Center) {
-        Text(org.name.trim().take(1).uppercase(), style = Wain.Font.footnoteStrong.copy(color = Wain.onPrimary, fontSize = 12.sp, lineHeight = 14.sp))
+fun OrgBadge(org: CloudOrg) = OrgBadge(org.id, org.name, if (bigText()) 30.dp else 22.dp)
+
+/** An org's square: its first letter on the colour the desktop's `badgeOf` picks for it. */
+@Composable
+fun OrgBadge(id: String, name: String, side: Dp) {
+    // 12sp from 22dp up, as Settings draws it, 16sp at the payer page's 40dp.
+    val letter = if (side < 22.dp) side.value * 0.6f else maxOf(12f, side.value * 0.4f)
+    Box(Modifier.size(side).clip(RoundedCornerShape(side * 0.27f)).background(badgeColours[CloudText.badge(id)]), contentAlignment = Alignment.Center) {
+        Text(name.trim().take(1).uppercase(), style = Wain.Font.footnoteStrong.copy(color = Wain.onPrimary, fontSize = letter.sp, lineHeight = (letter + 2).sp))
     }
 }
 

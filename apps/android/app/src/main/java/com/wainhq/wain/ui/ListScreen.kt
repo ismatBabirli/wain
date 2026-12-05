@@ -1,5 +1,8 @@
 package com.wainhq.wain.ui
 
+import androidx.compose.material.icons.outlined.Cloud
+import com.wainhq.wain.store.offline
+import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.chatSetting
 import androidx.compose.material.icons.outlined.Circle
 import com.wainhq.wain.wire.decodeList
@@ -317,13 +320,17 @@ private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onCli
         }
         for (level in 0 until row.depth) Elbow(own = level == row.depth - 1, runsOn = runsOn(rows, i, level))
         mark?.let { Box(Modifier.padding(end = 6.dp)) { PrGlyph(it) } }
-        BellTitle(
-            item.title.ifEmpty { "Untitled" }, store.chatSetting(row.key.server, row.key.id),
-            Wain.Font.body.copy(color = Wain.text.copy(alpha = 0.88f)), Modifier.weight(1f),
-        )
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            BellTitle(
+                item.title.ifEmpty { "Untitled" }, store.chatSetting(row.key.server, row.key.id),
+                Wain.Font.body.copy(color = Wain.text.copy(alpha = 0.88f)), Modifier.weight(1f, fill = false),
+            )
+            // It runs on a Wain Cloud machine of its own.
+            if (store.cloudMachine(row.key.server) != null) Icon(Icons.Outlined.Cloud, "Cloud", Modifier.padding(start = 5.dp).size(14.dp), tint = Wain.tertiary)
+        }
         Box(Modifier.widthIn(min = 36.dp), contentAlignment = Alignment.CenterEnd) {
             when {
-                row.key.server in store.lost -> Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(15.dp), tint = Wain.tertiary)
+                store.offline(row.key.server) -> Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(15.dp), tint = Wain.tertiary)
                 mark?.state == "OPEN" && mark.checksState == "RUNNING" -> ChecksSpinner()
                 item.busy -> Orb(OrbKind.Working, label = "Working")
                 else -> parseDate(item.modified)?.let { Text(shortAge(it), style = Wain.Font.footnote.copy(color = Wain.tertiary)) }

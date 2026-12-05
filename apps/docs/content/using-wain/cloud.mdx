@@ -47,6 +47,19 @@ On a Cloud task:
 - When the machine's disk is full, the chat says "The disk is full" with its size.
 - Settling the task deletes its machine. If the machine holds unpushed commits or changed files, Wain asks first: **Keep it** or **Delete anyway**. The task and its chat stay either way.
 
+## On iPhone and Android
+
+Open **New task** and tap the machine. **Cloud** is first in the list, with the organization that pays and what it has left, for example "Plorigo · $31.20 left".
+
+The row is greyed, with the reason in place of the balance, when Cloud can't start the task: the organization has no plan, is out of Cloud time, or already has as many machines awake as it may. When no organization has connected the repository's GitHub owner, the row offers **Connect GitHub**, which opens GitHub to install Wain's app.
+
+With Cloud picked:
+
+- **Project** lists the repositories your organizations have connected, grouped by organization. A repository doesn't need to be cloned on any of your machines.
+- **Size** picks the machine's size. It starts on the default, or on the size you last picked. Sizes past the organization's plan are greyed with the plan they need, for example "Plus and up". The phones show no prices.
+- **Which organization pays?** comes up once, when two of your organizations hold the repository. Wain remembers the answer for that repository.
+- **Worktree** and **Save draft** are not offered: a Cloud task always gets its own worktree, and starts when you send.
+
 ## From the command line
 
 ```bash

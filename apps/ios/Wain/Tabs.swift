@@ -13,6 +13,8 @@ enum AppTab: Hashable {
 enum Route: Hashable {
     case session(SessionKey)
     case botStart(BotStart)
+    /// A Cloud task on its way, by its session id, until it lands on its machine.
+    case cloudStart(String)
 }
 
 /// Where the reader is: the tab, each tab's stack, the one sheet, and which machine
@@ -97,6 +99,7 @@ struct TabStack<Root: View>: View {
                     switch route {
                     case .session(let key): TranscriptView(key: key).id(key)
                     case .botStart(let b): BotStartView(server: b.server, bot: b.bot) { nav.replaceTop(.session($0), on: tab) }
+                    case .cloudStart(let id): CloudStartView(id: id) { nav.replaceTop(.session($0), on: tab) }
                     }
                 }
                 .hidesTabBarBefore18()
@@ -166,7 +169,7 @@ extension Store {
     func machinesHealth(_ servers: [Server]) -> MachinesHealth {
         let health = servers.compactMap { health($0.id) }
         if health.contains(where: \.needsYou) { return .needsYou }
-        if servers.contains(where: { serverState[$0.id] != .connected }) { return .unreachable }
+        if servers.contains(where: { serverState[$0.id] != .connected && cloudMachine(of: $0.id) == nil }) { return .unreachable }
         return .fine
     }
 }
@@ -205,7 +208,8 @@ struct MachinesSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let all = store.machines
+        // A Cloud task's machine comes and goes with its task, so it is never one to pick here.
+        let all = store.machines.filter { store.cloudMachine(of: $0.id) == nil }
         let limited = all.flatMap { store.usage[$0.id] ?? [] }.filter(\.atLimit).count
         NavigationStack {
             ScrollView {

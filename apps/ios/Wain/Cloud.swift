@@ -35,11 +35,6 @@ enum Cloud {
     }
 }
 
-struct CloudOrg: Decodable, Hashable, Identifiable {
-    let id: String
-    let name: String
-}
-
 /// `cloud_github {org}`: the reader's own GitHub account and every owner the org holds.
 struct GitHubCard: Decodable {
     var account: Account?
@@ -80,7 +75,7 @@ struct CloudReposPage: Hashable {
 // MARK: Words
 
 /// Settings → Cloud's lines, apart so a test can read them. The same words as the desktop.
-enum CloudText {
+extension CloudText {
     static let note = "Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows."
     static let noOrg = "Cloud belongs to an organization."
     static let linkFirst = "Link your GitHub account first."
@@ -131,14 +126,20 @@ private let badgeColours: [Color] = [
 
 /// An org's initial on its own colour, as Settings → Servers shows it on the desktop.
 struct OrgBadge: View {
-    let org: CloudOrg
+    let id: String
+    let name: String
+    var side: CGFloat = 20
+
+    init(org: CloudOrg, side: CGFloat = 20) { id = org.id; name = org.name; self.side = side }
+    init(id: String, name: String, side: CGFloat = 20) { self.id = id; self.name = name; self.side = side }
 
     var body: some View {
-        Text(org.name.trimmingCharacters(in: .whitespaces).prefix(1).uppercased())
-            .font(.system(size: 12, weight: .semibold))
+        Text(name.trimmingCharacters(in: .whitespaces).prefix(1).uppercased())
+            // 12pt at Settings' 20pt, half the side above that.
+            .font(.system(size: side < 20 ? side * 0.6 : max(12, side / 2), weight: .semibold))
             .foregroundStyle(.white)
-            .frame(width: 20, height: 20)
-            .background(badgeColours[CloudText.badge(org.id)], in: .rect(cornerRadius: 5, style: .continuous))
+            .frame(width: side, height: side)
+            .background(badgeColours[CloudText.badge(id)], in: .rect(cornerRadius: side / 4, style: .continuous))
             .accessibilityHidden(true)
     }
 }
