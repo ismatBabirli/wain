@@ -434,7 +434,7 @@ describe("cloud bots", { skip }, () => {
   test("the lines before and after the 30-day deletion; Delete takes a deleted bot off the list", async () => {
     const day = 86_400_000;
     const now = Date.parse("2027-01-25T12:00:00Z");
-    const bot = { title: "Designer", state: "paused", pausedFor: "no_credit", routines: null, diskFull: false, deletedAt: null };
+    const bot = { title: "Designer", state: "paused", pausedFor: "no_credit", routines: null, diskFull: false, updatedAt: new Date(now) };
     const org = { name: "Plorigo", standing: null, deletesAt: new Date("2027-01-31T09:00:00Z") };
     assert.deepEqual(plane.botLine(bot, org, now), {
       kind: "deletes",
@@ -451,10 +451,10 @@ describe("cloud bots", { skip }, () => {
     assert.match(view.bot.line.text, /^Designer's Cloud machine was deleted on \d{1,2} [A-Z][a-z]{2}: Plorigo had no Cloud plan or credit for 30 days\.$/);
     const task = await plane.startMachine(cloud, USER, SITE, { repo: REPO });
     await plane.dropRow(cloud, await row(task.machine.id), "lapsed");
-    assert.equal(await listed(task.machine.id), undefined, "a lapsed task isn't listed");
+    assert.equal((await listed(task.machine.id)).phase, "deleted", "a lapsed task is listed until it is settled, as a bot is");
     await plane.deleteMachine(cloud, USER, id);
     assert.equal(await listed(id), undefined);
-    assert.equal((await row(id)).hidden, true);
+    assert.equal((await row(id)).deletedFor, null);
   });
 
   test("deleting a bot deletes its machine, by the app or by the machine itself, and is counted", async () => {
@@ -522,6 +522,17 @@ describe("cloud bots", { skip }, () => {
     await plane.dropBotTask(cloud, botRow, r.id);
     assert.equal((await row(r.id)).state, "deleted");
     await plane.dropBotTask(cloud, botRow, r.id);
+
+    // Only the bot's machine knew its tasks, so they go with it, however it goes.
+    const left = await plane.startMachine(cloud, USER, SITE, { repo: REPO }, botRow);
+    await plane.retireMachine(cloud, botRow);
+    assert.equal((await row(left.machine.id)).state, "deleted");
+    assert.equal(fake.held((await row(left.machine.id)).providerId), undefined);
+    assert.notEqual((await row(mine.machine.id)).state, "deleted", "the user's own task stays");
+    const second = await runningBot({ name: "Second", org: ORG });
+    const secondTask = await plane.startMachine(cloud, USER, SITE, { repo: REPO }, await row(second.id));
+    await plane.deleteMachine(cloud, USER, second.id);
+    assert.equal((await row(secondTask.machine.id)).state, "deleted");
   });
 
   test("the Bots card lists the org's bots on Cloud with size, state and this month's hours and cost", async () => {

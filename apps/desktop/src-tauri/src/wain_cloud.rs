@@ -1,13 +1,14 @@
-//! Wain Cloud's control plane as a server reaches it (#258). Two callers: the
-//! signed-in user, with this server's Wain account, making a bot's own Cloud
-//! machine and waking it; and a bot's own Cloud machine, with its machine
-//! secret, starting, waking and dropping the tasks it runs on new Cloud
-//! machines. The app's Cloud client (`cloud.rs`) is a separate thing.
+//! A bot on Wain Cloud (#258), as a server reaches the control plane for it.
+//! Two callers: the signed-in user, through `cloud.rs` and this server's own
+//! sign-in, making a bot's own Cloud machine and waking it; and a bot's own
+//! Cloud machine, with its machine secret, starting, waking and dropping the
+//! tasks it runs on new Cloud machines, and retiring itself.
 
+use crate::cloud;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
-use wain_proto::CreateBot;
+use wain_proto::{CloudPick, CreateBot};
 
 /// How long a new or waking machine has to take its address and answer.
 const READY: Duration = Duration::from_secs(180);
@@ -23,64 +24,43 @@ pub struct Machine {
     pub token: String,
 }
 
-/// Who asks, and how the control plane knows them.
-enum Caller {
-    /// `<site>/api/app/cloud/…`, with the account's own credential.
-    User { site: String, token: String },
-    /// `<url>/…` from `cloud.json`, with this machine's secret.
-    Machine { url: String, secret: String, sandbox: String },
+/// This server as a bot's own Cloud machine: where its control plane is, its
+/// secret, and its id there.
+struct OnBot {
+    url: String,
+    secret: String,
+    sandbox: String,
 }
 
-const SIGN_IN: &str = "Wain Cloud needs this machine signed in to your Wain account. Sign in from the Wain app, then try again.";
-
-/// This server as a bot's Cloud machine where it is one, else the user.
-async fn caller() -> Result<Caller, String> {
-    if let Some(file) = crate::cloud_machine::bot_file().await {
-        let sandbox = crate::cloud_machine::sandbox().await.ok_or("this machine doesn't know its Wain Cloud id")?;
-        return Ok(Caller::Machine { url: file.url, secret: file.secret, sandbox });
-    }
-    let held = crate::wain_account::held().await.ok_or(SIGN_IN)?;
-    Ok(Caller::User { site: held.site, token: held.token })
+async fn on_bot() -> Result<Option<OnBot>, String> {
+    let Some(file) = crate::cloud_machine::bot_file().await else { return Ok(None) };
+    let sandbox = crate::cloud_machine::sandbox().await.ok_or("this machine doesn't know its Wain Cloud id")?;
+    Ok(Some(OnBot { url: file.url, secret: file.secret, sandbox }))
 }
 
-/// One call. `user` is the route under `/api/app/cloud`, `machine` the one
-/// under the machine's own base, `None` where that caller has no such route.
-async fn call(method: reqwest::Method, user: Option<&str>, machine: Option<&str>, body: Value) -> Result<Value, String> {
-    let request = match caller().await? {
-        Caller::User { site, token } => {
-            let path = user.ok_or("Only the Wain app or a signed-in machine does that on Wain Cloud.")?;
-            crate::http()
-                .request(method, format!("{}/api/app/cloud/{path}", site.trim_end_matches('/')))
-                .bearer_auth(token)
-                .json(&body)
-        }
-        Caller::Machine { url, secret, sandbox } => {
-            let path = machine.ok_or("A bot's Cloud machine can't do that.")?;
-            let mut body = body;
-            body["sandbox"] = json!(sandbox);
-            crate::http()
-                .post(format!("{}/{path}", url.trim_end_matches('/')))
-                .bearer_auth(secret.trim())
-                .json(&body)
-        }
-    };
-    let answer = request.timeout(ASK).send().await.map_err(|e| format!("Wain Cloud is out of reach: {e}"))?;
-    let status = answer.status();
+/// `POST <url>/<path>` as the bot's machine, with its secret.
+async fn as_bot(bot: OnBot, path: &str, mut body: Value) -> Result<Value, String> {
+    body["sandbox"] = json!(bot.sandbox);
+    let answer = crate::http()
+        .post(format!("{}/{path}", bot.url.trim_end_matches('/')))
+        .bearer_auth(bot.secret.trim())
+        .json(&body)
+        .timeout(ASK)
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach Wain Cloud: {e}"))?;
+    let status = answer.status().as_u16();
     let body: Value = answer.json().await.unwrap_or(Value::Null);
-    if status == reqwest::StatusCode::UNAUTHORIZED && user.is_some() {
-        return Err(SIGN_IN.into());
+    match status {
+        200..=299 => Ok(body),
+        _ => Err(line(cloud::refusal(status, body))),
     }
-    if !status.is_success() {
-        return Err(refusal(status, &body));
-    }
-    Ok(body)
 }
 
 /// A refusal as the reader acts on it: the control plane's own line, plus
-/// the orgs to pick from where it asks which pays.
-fn refusal(status: reqwest::StatusCode, body: &Value) -> String {
-    let message = body["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("Wain Cloud answered {status}"));
-    let orgs: Vec<String> = body["orgs"]
+/// the orgs to pick from where it asks which pays for a bot.
+fn line(r: cloud::Refused) -> String {
+    let orgs: Vec<String> = r.details["orgs"]
         .as_array()
         .map(|orgs| {
             orgs.iter()
@@ -95,10 +75,10 @@ fn refusal(status: reqwest::StatusCode, body: &Value) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    match body["error"].as_str() {
-        Some("choose_org") if !orgs.is_empty() => format!("{message} Pass --org with one of: {}.", orgs.join(", ")),
-        Some("bots_need_plan") if !orgs.is_empty() => format!("{message} Yours: {}.", orgs.join(", ")),
-        _ => message,
+    match r.code.as_str() {
+        "choose_org" if !orgs.is_empty() => format!("{} Pass --org with one of: {}.", r.message, orgs.join(", ")),
+        "bots_need_plan" if !orgs.is_empty() => format!("{} Yours: {}.", r.message, orgs.join(", ")),
+        _ => r.message,
     }
 }
 
@@ -106,15 +86,19 @@ fn machine_of(body: Value) -> Result<Machine, String> {
     serde_json::from_value(body["machine"].clone()).map_err(|_| "Wain Cloud answered a machine in a shape this build can't read".to_string())
 }
 
+fn checked(id: &str) -> Result<&str, String> {
+    cloud::valid_id(id).then_some(id).ok_or_else(|| "That isn't a Wain Cloud machine.".to_string())
+}
+
 /// The IANA zone this machine keeps, which a bot's routines on Cloud keep too.
 fn zone() -> Option<String> {
     iana_time_zone::get_timezone().ok()
 }
 
-/// Makes the bot's own Cloud machine for the user (#258): `name` its row's
-/// until its beats say otherwise, billed to `create.org` or the one org of
-/// theirs on Plus or Pro, at `create.size` or the org's size for bots.
-pub async fn start_bot(create: &CreateBot, name: &str) -> Result<Machine, String> {
+/// Makes the bot's own Cloud machine for the signed-in user: `name` its
+/// row's until its beats say otherwise, billed to `pick.org` or the one org
+/// of theirs on Plus or Pro, at `pick.size` or the org's size for bots.
+pub async fn start_bot(create: &CreateBot, pick: Option<&CloudPick>, name: &str) -> Result<Machine, String> {
     let avatar = match (&create.shape, create.hue) {
         (Some(shape), Some(hue)) => json!({ "shape": shape, "hue": hue }),
         _ => Value::Null,
@@ -122,40 +106,50 @@ pub async fn start_bot(create: &CreateBot, name: &str) -> Result<Machine, String
     let body = json!({
         "kind": "bot",
         "name": name,
-        "org": create.org,
-        "size": create.size,
+        "org": pick.and_then(|p| p.org.as_deref()),
+        "size": pick.and_then(|p| p.size.as_deref()),
         "avatar": avatar,
         "timezone": zone(),
         "device": "cli",
     });
-    machine_of(call(reqwest::Method::POST, Some("machines"), None, body).await?)
+    machine_of(cloud::call(reqwest::Method::POST, "/machines", Some(body), cloud::START).await.map_err(line)?)
 }
 
 /// A task on a new Cloud machine, from a bot's own machine: billed to the
-/// bot's org as a task of its own.
-pub async fn start_task(slug: &str) -> Result<Machine, String> {
-    machine_of(call(reqwest::Method::POST, None, Some("machines"), json!({ "repo": slug })).await?)
+/// bot's org as a task of its own, at `size` or the default.
+pub async fn start_task(slug: &str, size: Option<&str>) -> Result<Machine, String> {
+    let bot = on_bot().await?.ok_or("Only a bot's own Cloud machine starts tasks this way.")?;
+    machine_of(as_bot(bot, "machines", json!({ "repo": slug, "size": size })).await?)
 }
 
 /// Wakes machine `id`, or answers where it is if awake: its address may still
 /// be coming while it starts.
 pub async fn wake(id: &str) -> Result<Machine, String> {
-    let user = format!("machines/{id}/resume");
-    machine_of(call(reqwest::Method::POST, Some(&user), Some("machines/wake"), json!({ "id": id })).await?)
+    let id = checked(id)?;
+    let body = match on_bot().await? {
+        Some(bot) => as_bot(bot, "machines/wake", json!({ "id": id })).await?,
+        None => cloud::call(reqwest::Method::POST, &format!("/machines/{id}/resume"), None, cloud::START).await.map_err(line)?,
+    };
+    machine_of(body)
 }
 
 /// Deletes machine `id` for good, best effort: a machine left behind is still
 /// listed in Settings → Cloud for deleting by hand.
 pub async fn drop(id: &str) {
-    let user = format!("machines/{id}");
-    if let Err(e) = call(reqwest::Method::DELETE, Some(&user), Some("machines/drop"), json!({ "id": id })).await {
+    let dropped = match (checked(id), on_bot().await) {
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Ok(id), Ok(Some(bot))) => as_bot(bot, "machines/drop", json!({ "id": id })).await.map(|_| ()),
+        (Ok(id), Ok(None)) => cloud::delete(id).await.map_err(line),
+    };
+    if let Err(e) = dropped {
         eprintln!("[wain cloud] machine {id} not deleted: {e}");
     }
 }
 
 /// This bot's machine deletes itself: its bot is gone (#258).
 pub async fn retire() -> Result<(), String> {
-    call(reqwest::Method::POST, None, Some("retire"), json!({})).await.map(|_| ())
+    let bot = on_bot().await?.ok_or("This isn't a bot's own Cloud machine.")?;
+    as_bot(bot, "retire", json!({})).await.map(|_| ())
 }
 
 /// `machine` once it has an address that admits its token, woken and asked
@@ -185,20 +179,19 @@ mod tests {
 
     #[test]
     fn a_refusal_names_the_orgs_to_pick_from() {
-        let status = reqwest::StatusCode::CONFLICT;
         let body = json!({
             "error": "choose_org",
             "message": "Which organization pays for this bot?",
             "orgs": [{ "name": "Plorigo", "plan": "plus", "bots": true }, { "name": "Side Projects", "plan": "pro", "bots": true }],
         });
-        assert_eq!(refusal(status, &body), "Which organization pays for this bot? Pass --org with one of: Plorigo, Side Projects.");
+        assert_eq!(line(cloud::refusal(409, body)), "Which organization pays for this bot? Pass --org with one of: Plorigo, Side Projects.");
         let body = json!({
             "error": "bots_need_plan",
             "message": "Bots on Cloud need Plus or Pro.",
             "orgs": [{ "name": "Plorigo", "plan": "free", "bots": false }, { "name": "Home", "plan": null, "bots": false }],
         });
-        assert_eq!(refusal(status, &body), "Bots on Cloud need Plus or Pro. Yours: Plorigo (free), Home (no plan).");
-        assert_eq!(refusal(status, &json!({ "message": "Plorigo is out of Cloud time." })), "Plorigo is out of Cloud time.");
-        assert_eq!(refusal(reqwest::StatusCode::BAD_GATEWAY, &Value::Null), "Wain Cloud answered 502 Bad Gateway");
+        assert_eq!(line(cloud::refusal(403, body)), "Bots on Cloud need Plus or Pro. Yours: Plorigo (free), Home (no plan).");
+        assert_eq!(line(cloud::refusal(402, json!({ "message": "Plorigo is out of Cloud time." }))), "Plorigo is out of Cloud time.");
+        assert_eq!(line(cloud::refusal(502, Value::Null)), "Cloud is busy. Try again in a minute.");
     }
 }

@@ -153,7 +153,7 @@ The bot gets a Wain Cloud machine of its own, listed in `wain machine ls` as "Op
 | `--size <size>` | `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`. Your organization's size for bots without it. |
 | `--org <org>` | The organization that pays, by name or slug. Needed only when two of yours are on Plus or Pro. |
 
-Bots on Cloud need an organization on Plus or Pro. The machine pauses when the bot is idle and wakes for its messages and routines, so you pay only for the time it is awake. `wain bot rm` deletes the machine with the bot.
+Bots on Cloud need an organization on Plus or Pro. The machine pauses when the bot is idle and wakes for its routines and for `wain --machine "<name> on Cloud"` commands, so you pay only for the time it is awake. `wain bot rm` deletes the machine with the bot, and any Cloud machines its tasks started.
 
 ## Limits
 

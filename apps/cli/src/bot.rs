@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand};
-use wain_proto::{BotRef, BotSummary, CreateBot, RenameBot, Request, Response, SendToBot, SetBotGroup};
+use wain_proto::{BotRef, BotSummary, CloudPick, CreateBot, RenameBot, Request, Response, SendToBot, SetBotGroup};
 
-use super::{parent_session_id, send, unexpected, MACHINE};
+use super::{parent_session_id, send, send_with, unexpected, MACHINE};
 
 #[derive(Subcommand)]
 pub enum BotCommand {
@@ -131,7 +131,8 @@ pub fn run(command: BotCommand) -> Result<(), String> {
     match command {
         BotCommand::New(args) => {
             let hue = args.colour.as_deref().map(hue).transpose()?;
-            if (args.size.is_some() || args.org.is_some()) && MACHINE.get().map(String::as_str) != Some(CLOUD) {
+            let cloud = (args.size.is_some() || args.org.is_some()).then(|| CloudPick { size: args.size, org: args.org });
+            if cloud.is_some() && MACHINE.get().map(String::as_str) != Some(CLOUD) {
                 return Err("--size and --org are for a bot on Cloud: add --machine cloud".into());
             }
             let request = Request::CreateBot(CreateBot {
@@ -140,10 +141,8 @@ pub fn run(command: BotCommand) -> Result<(), String> {
                 hue,
                 group: args.group,
                 template: args.template,
-                size: args.size,
-                org: args.org,
             });
-            let bot = answered(send(request)?)?;
+            let bot = answered(send_with(request, cloud)?)?;
             println!("{}", bot.id);
             let machine = bot.machine.as_deref().or(MACHINE.get().map(String::as_str)).map(machine_flag).unwrap_or_default();
             eprintln!(

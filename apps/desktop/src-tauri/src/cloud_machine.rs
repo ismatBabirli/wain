@@ -174,17 +174,14 @@ pub async fn heartbeat(home: PathBuf, sandbox: String, sink: crate::sink::Sink) 
 
 /// One `POST <url>/heartbeat`, answering the lines Cloud has for the bot's
 /// chat; `Ok(None)` where this home has no `cloud.json`. `busy` stays beside
-/// the report for a control plane that reads only it. The disk is the
-/// home's, which Cloud grows past 90%.
+/// the report for a control plane that reads only it, and `disk` too, which
+/// Cloud grows past 90%.
 async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport) -> Result<Option<Vec<String>>> {
     let Ok(text) = tokio::fs::read_to_string(home.join(CLOUD_FILE)).await else {
         return Ok(None);
     };
     let cloud: CloudFile = serde_json::from_str(&text).context("cloud.json is not {url, secret}")?;
-    let mut body = serde_json::json!({ "sandbox": sandbox, "busy": !report.idle, "idle": report });
-    if let Some((used, total)) = crate::download::disk_usage(home) {
-        body["disk"] = serde_json::json!({ "usedBytes": used, "totalBytes": total });
-    }
+    let mut body = serde_json::json!({ "sandbox": sandbox, "busy": !report.idle, "idle": report, "disk": report.disk });
     if cloud.bot() {
         let (bot, next) = bot_report().await;
         body["bot"] = bot;
@@ -297,6 +294,7 @@ mod tests {
                 Vec::new()
             },
             last: Default::default(),
+            disk: Some(crate::idle::Disk { used_bytes: 9 << 30, total_bytes: 10 << 30 }),
         }
     }
 
@@ -344,14 +342,7 @@ mod tests {
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("POST /api/cloud/heartbeat HTTP/1.1\r\n"), "{head}");
         assert!(head.to_ascii_lowercase().contains("authorization: bearer machine-secret\r\n"), "{head}");
-        let mut body = serde_json::from_str::<serde_json::Value>(body).unwrap();
-        // The disk is whatever holds this temp home; on Unix it is read.
-        if let Some(disk) = body.as_object_mut().unwrap().remove("disk") {
-            let (used, total) = (disk["usedBytes"].as_u64().unwrap(), disk["totalBytes"].as_u64().unwrap());
-            assert!(total > 0 && used <= total, "{disk}");
-        } else {
-            assert!(cfg!(not(unix)), "a Unix machine reports its disk");
-        }
+        let body = serde_json::from_str::<serde_json::Value>(body).unwrap();
         assert_eq!(
             body,
             serde_json::json!({
@@ -363,7 +354,10 @@ mod tests {
                     "lastActivityAt": "2026-12-03T10:00:00Z",
                     "busy": [{ "kind": "turn", "sessionId": "s1", "waiting": false }],
                     "last": { "agent": null, "terminal": null, "browser": null, "typing": null },
+                    "disk": { "usedBytes": 9u64 << 30, "totalBytes": 10u64 << 30 },
                 },
+                // Where the control plane reads it to grow the disk.
+                "disk": { "usedBytes": 9u64 << 30, "totalBytes": 10u64 << 30 },
             })
         );
         std::fs::remove_dir_all(&home).unwrap();

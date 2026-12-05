@@ -114,8 +114,9 @@ fn repo_of_gh(args: &[String]) -> Option<String> {
                 return Some(repo);
             }
         }
-        ["api", path, ..] => {
-            if let Some(repo) = path.trim_start_matches('/').strip_prefix("repos/").and_then(slug) {
+        // Any positional after `api`, since a flag's value (`-X POST`) reads as one too.
+        ["api", rest @ ..] => {
+            if let Some(repo) = rest.iter().find_map(|p| p.trim_start_matches('/').strip_prefix("repos/").and_then(slug)) {
                 return Some(repo);
             }
         }
@@ -204,6 +205,8 @@ mod tests {
             ("repo view https://github.com/acme/app", Some("acme/app")),
             ("api repos/acme/app/pulls", Some("acme/app")),
             ("api /repos/acme/app", Some("acme/app")),
+            ("api -X POST repos/acme/app/issues", Some("acme/app")),
+            ("api --method PATCH repos/acme/app/pulls/3", Some("acme/app")),
             ("pr view https://github.com/acme/app/pull/4", Some("acme/app")),
             ("pr list", None),
             ("api user", None),

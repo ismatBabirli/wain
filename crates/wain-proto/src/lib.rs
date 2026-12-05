@@ -67,11 +67,14 @@ pub mod login;
 /// answers like success. v37 added `github_token`, a Wain Cloud machine's
 /// GitHub token for git and `gh`, which an older server reads as a broken CLI.
 /// v38 added `wain notify` and `wain session for-user`, which an older app
-/// reads as a broken CLI. v39 added `size` and `org` on a bot made, for
-/// `wain bot new --machine cloud` (#258), and `repo` on `github_token`, a bot
-/// on Cloud's token for one repo: an older server refuses the first as a
-/// session's `--machine cloud`, and answers the second with its one repo.
-pub const PROTOCOL_VERSION: u32 = 39;
+/// reads as a broken CLI. v39 added `cloud` on `on_machine`, the size and
+/// payer of a `--machine cloud` task: an older app ignores it and starts the
+/// default size, billed to whichever org it guesses, which answers like success.
+/// v40 added `wain bot new --machine cloud`, a bot on a Wain Cloud machine of
+/// its own (#258), and `repo` on `github_token`, a bot on Cloud's token for
+/// one repo: an older server refuses the first as a session's `--machine
+/// cloud`, and answers the second with its one repo.
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -121,8 +124,7 @@ impl Request {
     /// as the half to update. No wildcard arm: a new variant has to say which.
     pub fn version(&self) -> u32 {
         match self {
-            Request::CreateBot(create) if create.size.is_some() || create.org.is_some() => 39,
-            Request::GithubToken(token) if token.repo.is_some() => 39,
+            Request::GithubToken(token) if token.repo.is_some() => 40,
             Request::CreateBot(create) if create.template.is_some() => 35,
             Request::CreateBot(create) if create.group.is_some() => 34,
             Request::SendToBot(send) if send.ask => 24,
@@ -154,6 +156,8 @@ impl Request {
             Request::SetRemoteAccess(_) => 11,
             // Its inner request's too: an older app parses that inner request
             // and drops fields it does not know before passing it on.
+            Request::OnMachine(on) if on.machine == "cloud" && matches!(*on.request, Request::CreateBot(_)) => on.request.version().max(40),
+            Request::OnMachine(on) if on.cloud.is_some() => on.request.version().max(39),
             Request::OnMachine(on) => on.request.version().max(12),
             Request::AddVideo(_) => 13,
             Request::ShareMachines(_) => 14,
@@ -625,14 +629,6 @@ pub struct CreateBot {
     /// `senior-software-engineer` or `product-manager`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
-    /// With `--machine cloud` (#258): the size of the bot's own Cloud machine,
-    /// the org's default for bots where absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<String>,
-    /// With `--machine cloud`: the org that pays, by name or id, where the
-    /// user is in more than one on Plus or Pro.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub org: Option<String>,
 }
 
 /// `wain github token [--repo]`. `repo`, `owner/name`, is what a bot's
@@ -790,6 +786,22 @@ pub struct OnMachine {
     /// connected machine and this one.
     pub machine: String,
     pub request: Box<Request>,
+    /// `--size` and `--org` for `--machine cloud` (#256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudPick>,
+}
+
+/// A Wain Cloud machine's size (`4cpu-8gb`) and the org that pays, by name,
+/// slug or id. For a task each left out takes the one last picked; for a
+/// bot's own machine (#258), the org's size for bots and the user's one org
+/// on Plus or Pro.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPick {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 /// Remote access on or off: the server's own listener behind a public
@@ -1874,8 +1886,15 @@ mod tests {
         let elsewhere = Request::OnMachine(OnMachine {
             machine: "vps".into(),
             request: Box::new(Request::ListSessions(Default::default())),
+            cloud: None,
         });
         assert_eq!(Envelope::new(elsewhere.clone()).v, 12);
+        let sized = Request::OnMachine(OnMachine {
+            machine: "cloud".into(),
+            request: Box::new(Request::CreateSession(Default::default())),
+            cloud: Some(CloudPick { size: Some("8cpu-16gb".into()), org: None }),
+        });
+        assert_eq!(Envelope::new(sized.clone()).v, 39);
         // A newer request sent elsewhere keeps its own version, or an older
         // app would drop what it cannot read and pass the rest on.
         let stanced_elsewhere = Request::OnMachine(OnMachine {
@@ -1884,6 +1903,7 @@ mod tests {
                 permission_mode: Some("plan".into()),
                 ..Default::default()
             })),
+            cloud: None,
         });
         assert_eq!(Envelope::new(stanced_elsewhere).v, 32);
         let video = Request::AddVideo(AddVideo { session_id: "s".into(), path: "/v.mov".into(), name: None });
@@ -1989,14 +2009,22 @@ mod tests {
         assert_eq!(Envelope::new(routed.clone()).v, 36);
         let github = Request::GithubToken(Default::default());
         assert_eq!(Envelope::new(github.clone()).v, 37);
-        // A bot on Cloud asks per repo, and makes its machine with a size or an org.
+        // A bot on Cloud asks per repo, and makes its machine on Cloud, with or
+        // without a size or an org.
+        let bot_on = |cloud| {
+            Request::OnMachine(OnMachine {
+                machine: "cloud".into(),
+                request: Box::new(Request::CreateBot(CreateBot { template: Some("designer".into()), ..Default::default() })),
+                cloud,
+            })
+        };
         let cloud = [
             Request::GithubToken(GithubToken { repo: Some("acme/app".into()) }),
-            Request::CreateBot(CreateBot { size: Some("2cpu-4gb".into()), ..Default::default() }),
-            Request::CreateBot(CreateBot { org: Some("Plorigo".into()), template: Some("designer".into()), ..Default::default() }),
+            bot_on(None),
+            bot_on(Some(CloudPick { size: Some("2cpu-4gb".into()), org: Some("Plorigo".into()) })),
         ];
         for request in &cloud {
-            assert_eq!(Envelope::new(request.clone()).v, 39, "{request:?}");
+            assert_eq!(Envelope::new(request.clone()).v, 40, "{request:?}");
         }
         let notify = [Request::SetChatNotify(Default::default()), Request::ListChatNotify, Request::ForUser(Default::default())];
         for request in &notify {
@@ -2024,6 +2052,7 @@ mod tests {
             .chain(&grouped)
             .chain([&templated, &routed, &github])
             .chain(&notify)
+            .chain([&sized])
             .chain(&cloud)
             .map(Request::version)
             .max();
@@ -2039,7 +2068,7 @@ mod tests {
         assert!(matches!(old.request, Request::GithubToken(GithubToken { repo: None })));
         let bare = serde_json::to_value(Envelope::new(Request::GithubToken(Default::default()))).unwrap();
         assert_eq!(bare, serde_json::json!({ "v": 37, "cmd": "github_token" }));
-        let named: Envelope = serde_json::from_str(r#"{"v":39,"cmd":"github_token","repo":"acme/app"}"#).unwrap();
+        let named: Envelope = serde_json::from_str(r#"{"v":40,"cmd":"github_token","repo":"acme/app"}"#).unwrap();
         assert!(matches!(named.request, Request::GithubToken(GithubToken { repo: Some(r) }) if r == "acme/app"));
     }
 
@@ -2057,7 +2086,7 @@ mod tests {
     #[test]
     fn a_request_on_another_machine_round_trips() {
         let send = Request::SendMessage(SendMessage { session_id: "s".into(), prompt: "hi".into(), from_session_id: None });
-        let line = encode_line(&Envelope::new(Request::OnMachine(OnMachine { machine: "vps".into(), request: Box::new(send) }))).unwrap();
+        let line = encode_line(&Envelope::new(Request::OnMachine(OnMachine { machine: "vps".into(), request: Box::new(send), cloud: None }))).unwrap();
         let back: Envelope = serde_json::from_str(&line).unwrap();
         let Request::OnMachine(on) = back.request else { panic!("wrong variant") };
         assert_eq!(on.machine, "vps");

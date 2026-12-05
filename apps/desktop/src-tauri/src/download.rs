@@ -182,30 +182,6 @@ pub fn free_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
-/// Bytes used and in all on the filesystem holding `path`, or `None` where
-/// that cannot be read: a Cloud machine's report, which grows its disk.
-#[cfg(unix)]
-pub fn disk_usage(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: a NUL-terminated path, and a buffer statvfs fills on success.
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: filled, since it answered 0.
-    let stat = unsafe { stat.assume_init() };
-    let block = u64::from(stat.f_frsize);
-    let total = u64::from(stat.f_blocks).saturating_mul(block);
-    let free = u64::from(stat.f_bfree).saturating_mul(block);
-    Some((total.saturating_sub(free), total))
-}
-
-#[cfg(not(unix))]
-pub fn disk_usage(_path: &Path) -> Option<(u64, u64)> {
-    None
-}
-
 /// Lowercase, zero-padded hex: the spelling every pinned hash is written in.
 /// sha2 0.11's digest no longer formats with `{:x}`.
 fn hex(digest: &[u8]) -> String {

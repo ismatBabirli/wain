@@ -561,7 +561,7 @@ async fn announce_task(parent: &str, task: &SessionSummary, app: &Sink) {
 
 async fn route_to(request: Request, app: &Sink) -> Result<Response> {
     if let Request::OnMachine(on) = request {
-        return on_machine(&on.machine, *on.request, app).await;
+        return on_machine(&on.machine, on.cloud, *on.request, app).await;
     }
     // A bot here takes a task from any machine it reaches (`attach_from_afar`),
     // so the attach is this machine's to make.
@@ -584,11 +584,11 @@ async fn route_to(request: Request, app: &Sink) -> Result<Response> {
             if let Some(machine) = known {
                 return match request {
                     Request::SetAside(aside) => elsewhere::set_aside(&machine, aside, app).await,
-                    request => on_machine(&machine, request, app).await,
+                    request => on_machine(&machine, None, request, app).await,
                 };
             }
             match elsewhere::locate(id).await {
-                elsewhere::Located::On(machine) => return on_machine(&machine, request, app).await,
+                elsewhere::Located::On(machine) => return on_machine(&machine, None, request, app).await,
                 // Not asked is not absent, so "no session" says which went unasked.
                 elsewhere::Located::Missing(unasked) if !unasked.is_empty() => {
                     let note = elsewhere::unasked_note(&unasked);
@@ -659,7 +659,7 @@ fn this_machine_only(request: &Request) -> bool {
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
-async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Response> {
+async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request: Request, app: &Sink) -> Result<Response> {
     if this_machine_only(&request) {
         bail!("`wain machine` and `wain server` act on this machine alone — drop --machine");
     }
@@ -692,7 +692,7 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
     };
     if machine == elsewhere::CLOUD {
         if let Request::CreateBot(create) = request {
-            return elsewhere::create_cloud_bot(create).await;
+            return elsewhere::create_cloud_bot(create, cloud).await;
         }
     }
     let creates = matches!(request, Request::CreateSession(_));
@@ -700,6 +700,9 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
     let placing = machine == elsewhere::CLOUD || machine == elsewhere::BOAT;
     if placing && !creates {
         bail!("only `wain session new` takes --machine {machine}, and `wain bot new` --machine cloud — a cloud machine is named on its row");
+    }
+    if cloud.is_some() && machine != elsewhere::CLOUD {
+        bail!("--size and --org take --machine cloud");
     }
     // Machines this server made on Wain Cloud go with what they were for.
     let ends = matches!(request, Request::RemoveBot(_) | Request::SettleSession(_));
@@ -714,7 +717,7 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
         forward.ask = Some(crate::remote_asks::mint());
     }
     let placed = match placing {
-        true => Some(elsewhere::start_cloud(forward.origin.as_deref(), machine).await?),
+        true => Some(elsewhere::start_cloud(forward.origin.as_deref(), machine, cloud.as_ref(), app).await?),
         false => None,
     };
     let machine = placed.as_deref().unwrap_or(machine);
@@ -775,7 +778,7 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
 
 /// A build with no serve wire has no client half to reach one with.
 #[cfg(not(any(feature = "serve", feature = "desktop")))]
-async fn on_machine(_machine: &str, _request: Request, _app: &Sink) -> Result<Response> {
+async fn on_machine(_machine: &str, _cloud: Option<wain_proto::CloudPick>, _request: Request, _app: &Sink) -> Result<Response> {
     bail!("this build reaches no other machines")
 }
 
@@ -930,35 +933,36 @@ pub(crate) mod elsewhere {
     /// which Boat bills.
     pub const BOAT: &str = "boat";
 
-    /// Starts a machine for one task, on Wain Cloud or on `host` `boat`, and
-    /// clones the project there, answering the machine's id. The app starts
-    /// it, since it holds Wain Cloud's key and connections and writes the
-    /// machine into `servers.json` once connected; a bot's own Cloud machine
-    /// has no app and starts it itself, on Wain Cloud alone (#258).
-    pub async fn start_cloud(origin: Option<&str>, host: &str) -> Result<String> {
+    /// Starts a machine for one task, on Wain Cloud or with `machine` `boat`
+    /// on the user's own Boat, and clones the project there, answering the
+    /// machine's id: `place_cloud_task`, as the composer and the phones run it.
+    /// A bot's own Cloud machine has no app or sign-in, so it starts its tasks
+    /// on Wain Cloud with its own secret, billed to its org (#258).
+    pub async fn start_cloud(
+        origin: Option<&str>,
+        machine: &str,
+        pick: Option<&wain_proto::CloudPick>,
+        app: &Sink,
+    ) -> Result<String> {
         let slug = origin
-            .and_then(|o| o.strip_prefix("github.com/"))
-            .filter(|slug| slug.split('/').count() == 2)
+            .and_then(crate::cloud::slug_of)
             .ok_or_else(|| anyhow!("Cloud runs projects with a GitHub remote — pass --project <repo path> for one"))?;
-        let what = if host == BOAT { "a machine on your Boat" } else { "a cloud machine" };
-        let id = match crate::cloud_machine::bot_file().await {
-            Some(_) if host == BOAT => bail!("a bot on Wain Cloud starts its tasks on Wain Cloud — use --machine cloud"),
-            Some(_) => start_for_bot(slug).await?,
-            None => match crate::serve::host_call("start_cloud_machine", json!({ "host": host })).await {
-                Some(Ok(id)) => id.as_str().unwrap_or_default().to_string(),
-                Some(Err(e)) => bail!("couldn't start {what}: {}", e.as_str().unwrap_or(&e.to_string())),
-                None => bail!("Wain Cloud starts machines through the Wain app — open it and try again"),
-            },
-        };
-        let cloned = async {
-            let saved = machines::on(&id).await?;
-            machines::call(&saved, "clone_github_repo", json!({ "slug": slug })).await
-        };
-        if let Err(e) = cloned.await {
-            drop_cloud(&id).await;
-            bail!("couldn't clone {slug} onto its cloud machine: {e}");
+        if crate::cloud_machine::bot_file().await.is_some() {
+            return start_for_bot(slug, machine, pick).await;
         }
-        Ok(id)
+        let place = crate::cloud_tasks::Place {
+            repo: slug.into(),
+            org: pick.and_then(|p| p.org.clone()),
+            size: pick.and_then(|p| p.size.clone()),
+            host: (machine == BOAT).then(|| BOAT.into()),
+            device: Some("cli".into()),
+            ..Default::default()
+        };
+        let what = if machine == BOAT { "a machine on your Boat" } else { "a Cloud machine" };
+        match crate::cloud_tasks::place(app, place).await {
+            Ok(placed) => Ok(placed.machine),
+            Err(why) => bail!("couldn't start {what}: {why}"),
+        }
     }
 
     /// Whether machine `id` answers with no sessions at all. One that does not
@@ -970,18 +974,30 @@ pub(crate) mod elsewhere {
     }
 
     /// A task's machine started from a bot's own Cloud machine: billed to the
-    /// bot's org as a task, and saved here like the app saves one.
-    async fn start_for_bot(slug: &str) -> Result<String> {
-        let machine = crate::wain_cloud::start_task(slug).await.map_err(anyhow::Error::msg)?;
-        let cloud = machine.id.clone();
+    /// bot's org as a task, saved here like the app saves one, and the repo
+    /// cloned there.
+    async fn start_for_bot(slug: &str, machine: &str, pick: Option<&wain_proto::CloudPick>) -> Result<String> {
+        if machine == BOAT {
+            bail!("a bot on Wain Cloud starts its tasks on Wain Cloud — use --machine cloud");
+        }
+        if pick.is_some_and(|p| p.org.is_some()) {
+            bail!("a bot's tasks on Cloud are billed to its own organization — drop --org");
+        }
+        let started = crate::wain_cloud::start_task(slug, pick.and_then(|p| p.size.as_deref())).await.map_err(anyhow::Error::msg)?;
+        let cloud = started.id.clone();
         let name = format!("cloud-{}", cloud.chars().take(8).collect::<String>());
-        match save_cloud(machine, &name).await {
-            Ok(saved) => Ok(saved.id),
+        let saved = match save_cloud(started, &name).await {
+            Ok(saved) => saved,
             Err(e) => {
                 crate::wain_cloud::drop(&cloud).await;
                 bail!("couldn't reach the task's cloud machine: {e}")
             }
+        };
+        if let Err(e) = machines::call(&saved, "clone_github_repo", json!({ "slug": slug })).await {
+            drop_saved(&saved).await;
+            bail!("couldn't clone {slug} onto its cloud machine: {e}");
         }
+        Ok(saved.id)
     }
 
     /// `machine` once it answers, saved here as `name`.
@@ -995,7 +1011,7 @@ pub(crate) mod elsewhere {
     /// for the signed-in user and saved here as "<name> on Cloud", then the bot
     /// made on it, wearing the face the machine was told. A machine that never
     /// got its bot goes.
-    pub async fn create_cloud_bot(mut create: wain_proto::CreateBot) -> Result<Response> {
+    pub async fn create_cloud_bot(mut create: wain_proto::CreateBot, pick: Option<wain_proto::CloudPick>) -> Result<Response> {
         let template = create.template.as_deref().map(bots::templates::find).transpose()?;
         let name = match create.name.trim() {
             "" => template.map(|t| t.name.to_string()).context("a bot needs a name")?,
@@ -1004,7 +1020,7 @@ pub(crate) mod elsewhere {
         let face = bots::face(create.shape.as_deref().or(template.map(|t| t.shape)), create.hue.or(template.map(|t| t.hue)))?;
         create.shape = Some(face.shape);
         create.hue = Some(face.hue);
-        let machine = crate::wain_cloud::start_bot(&create, &name).await.map_err(anyhow::Error::msg)?;
+        let machine = crate::wain_cloud::start_bot(&create, pick.as_ref(), &name).await.map_err(anyhow::Error::msg)?;
         let cloud = machine.id.clone();
         let saved = match save_cloud(machine, &format!("{name} on Cloud")).await {
             Ok(saved) => saved,
@@ -1013,8 +1029,6 @@ pub(crate) mod elsewhere {
                 bail!("couldn't reach the bot's Cloud machine: {e}");
             }
         };
-        create.size = None;
-        create.org = None;
         let forward = prepare(Request::CreateBot(create)).await?;
         let answer = forward_to(&saved, &forward).await;
         if let Ok(Response::Bot { mut bot }) = answer {
@@ -1460,9 +1474,6 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             Attached::There(session) => Ok(Response::Session { session }),
         },
         Request::CreateBot(create) => {
-            if create.size.is_some() || create.org.is_some() {
-                bail!("--size and --org are for a bot on Wain Cloud — add --machine cloud");
-            }
             let template = create.template.as_deref().map(bots::templates::find).transpose()?;
             // The template's face, where `--shape` or `--colour` leaves it.
             let shape = create.shape.as_deref().or(template.map(|t| t.shape));
@@ -1706,14 +1717,16 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
             }
         }
         "island_links" => serde_json::to_value(crate::servers::island_links()).map_err(|e| e.to_string()),
-        // `wain session new --machine cloud` or `boat`, which the server cannot
-        // start itself: the cloud connections and their `servers.json` rows are
-        // the app's. Refused while off, since a machine started then is never
-        // listed and its start would only time out.
-        "start_cloud_machine" => match crate::servers::cloud_info().await.on {
-            true => crate::servers::start_cloud_machine(args["host"].as_str().map(str::to_string)).await.map(serde_json::Value::from),
-            false => Err("Wain Cloud is off. Turn it on in Settings, Servers.".into()),
-        },
+        // A machine the server started for a task (`place_cloud_task`), or
+        // wakes for a client: the app holds the connections while it is open.
+        "start_cloud_machine" => {
+            let sandbox = args["sandbox"].as_str().ok_or("start_cloud_machine wants a sandbox")?.to_string();
+            crate::servers::start_cloud_machine(sandbox).await.map(serde_json::Value::from)
+        }
+        "wake_cloud_machine" => {
+            let sandbox = args["sandbox"].as_str().ok_or("wake_cloud_machine wants a sandbox")?.to_string();
+            crate::servers::wake_cloud_machine(sandbox).await.map(|()| serde_json::Value::Null)
+        }
         "drop_cloud_machine" => {
             let id = args["id"].as_str().ok_or("drop_cloud_machine wants an id")?.to_string();
             crate::servers::drop_cloud_machine(id).await.map(|()| serde_json::Value::Null)
@@ -2189,7 +2202,7 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
     let response = match machine {
         None => settle_session(settle, app).await?,
         #[cfg(any(feature = "serve", feature = "desktop"))]
-        Some(machine) => on_machine(&machine, Request::SettleSession(settle), app).await?,
+        Some(machine) => on_machine(&machine, None, Request::SettleSession(settle), app).await?,
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         Some(_) => unreachable!(),
     };

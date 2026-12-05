@@ -229,10 +229,6 @@ export const wainTables = {
         // settle: `lapsed`, after 30 days with no plan and no credit;
         // `left_on_boat`, settled while its Boat could not be reached.
         deletedFor: { type: "string", required: false },
-        // When it was deleted, which a lapsed bot's line names.
-        deletedAt: { type: "date", required: false },
-        // A lapsed bot the user has deleted since: no longer listed.
-        hidden: { type: "boolean", required: true, defaultValue: false },
         // Whose machine it is: `cloud`, Wain's provider, billed by Wain; or
         // `boat`, the starter's own Boat account (#260), billed by Boat.
         host: { type: "string", required: true, defaultValue: "cloud" },

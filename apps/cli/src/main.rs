@@ -25,7 +25,7 @@ mod upload;
 use draft::DraftCommand;
 use wain_proto::{
     encode_line, AddVideo, AttachSession, BrowserAction, MergeCard, IssueCard, BrowserRequest, CreateSession, Envelope, Get, Is, IssueInput,
-    LinkIssues, ListSessions, Locator, OnMachine, RenameSession, Request, Response, SendMessage, SessionRef,
+    CloudPick, LinkIssues, ListSessions, Locator, OnMachine, RenameSession, Request, Response, SendMessage, SessionRef,
     React, SessionSummary, SetAside, SetModel, SetNeed, SettleSession, ShareAction, ShareRequest,
 };
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -344,6 +344,16 @@ struct New {
     /// looser than the calling session's own; a looser ask is lowered.
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
+
+    /// With --machine cloud: the machine's size, 2cpu-4gb, 4cpu-8gb or
+    /// 8cpu-16gb. Defaults to the size last picked, then 4cpu-8gb.
+    #[arg(long, value_name = "SIZE")]
+    size: Option<String>,
+
+    /// With --machine cloud: the organization that pays, by name, where two
+    /// of yours hold the repo. Defaults to the one picked last for it.
+    #[arg(long, value_name = "NAME")]
+    org: Option<String>,
 
     /// Keep the session out of the sidebar. It shows only in the calling
     /// session's crew, where the user can still open it or show it in the
@@ -706,6 +716,10 @@ fn session(command: SessionCommand) -> Result<(), String> {
 }
 
 fn new(args: New) -> Result<(), String> {
+    let cloud = (args.size.is_some() || args.org.is_some()).then(|| CloudPick { size: args.size, org: args.org });
+    if cloud.is_some() && MACHINE.get().map(String::as_str) != Some("cloud") {
+        return Err("--size and --org take --machine cloud".into());
+    }
     let request = Request::CreateSession(CreateSession {
         prompt: args.prompt,
         project_path: resolve_project(args.project),
@@ -726,7 +740,7 @@ fn new(args: New) -> Result<(), String> {
         permission_mode: args.permission_mode,
     });
 
-    match send(request)? {
+    match send_with(request, cloud)? {
         Response::Created { session, base_ref, warning } => {
             // The id alone on stdout, so `$(wain session new …)` captures something
             // usable; everything a human wants goes to stderr beside it.
@@ -1501,9 +1515,14 @@ fn on_machine(session: &SessionSummary) -> String {
 /// One request, one response, connection closed. With `--machine` the request
 /// rides inside `on_machine`, and this machine's server carries it there.
 fn send(request: Request) -> Result<Response, String> {
+    send_with(request, None)
+}
+
+/// [`send`], with a `--machine cloud` task's size and payer.
+fn send_with(request: Request, cloud: Option<CloudPick>) -> Result<Response, String> {
     let endpoint = wain_proto::endpoint().ok_or("could not work out where Wain is listening")?;
     let request = match MACHINE.get() {
-        Some(machine) => Request::OnMachine(OnMachine { machine: machine.clone(), request: Box::new(request) }),
+        Some(machine) => Request::OnMachine(OnMachine { machine: machine.clone(), request: Box::new(request), cloud }),
         None => request,
     };
     send_to(&endpoint, request)

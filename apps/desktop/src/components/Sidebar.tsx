@@ -83,7 +83,8 @@ import { basename, isToday, relativeTime } from "@/lib/format";
 import { groupName, members, type SplitGroup } from "@/lib/groups";
 import { sessionBranch } from "@/lib/pr";
 import { checkoutsOf, groupProjects, keyOfPath, leadPath, soleServer } from "@/lib/projectGroups";
-import { offlineLine, projectLabel, serverName, shownOffline, useServers } from "@/lib/servers";
+import { cloudServer, offlineLine, projectLabel, serverName, shownOffline, useServers } from "@/lib/servers";
+import { CloudIcon } from "@/components/WainIcons";
 import { LOCAL, serverOfPath, serverOfSession } from "@/lib/transport";
 import { useResizable } from "@/components/ResizeHandle";
 import { useJumpDigit } from "@/lib/digitChords";
@@ -3929,6 +3930,10 @@ function SessionRow({
           )}
         >
           <span className="min-w-0 truncate">{item.title}</span>
+          {/* A task on its own Cloud machine, told apart from a local one (#256). */}
+          {cloudServer(serverOfSession(item.sessionId)) && (
+            <CloudIcon role="img" aria-hidden={false} aria-label="Runs on Cloud" className="size-3 shrink-0 text-muted-foreground" />
+          )}
           <ChatNotifyMark server={serverOfSession(item.sessionId)} sessionId={item.sessionId} />
         </span>
 
