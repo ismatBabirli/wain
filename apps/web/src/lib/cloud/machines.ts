@@ -1,9 +1,10 @@
 import { pool } from "../db.ts";
 import { DEFAULT_MACHINE, type MachineId } from "../plans.ts";
 import { signInFor } from "./accounts.ts";
-import { type Cloud, machineSecret, type PausedFor, ROW_C, type Row, serveToken, sweep } from "./cloud.ts";
+import { boatConnection, boatRefusal, CANT_REACH } from "./boat-account.ts";
+import { type Cloud, type Host, machineSecret, type PausedFor, providerFor, ROW_C, type Row, reachable, serveToken, sweep } from "./cloud.ts";
 import { installationFor } from "./github-app.ts";
-import { bind, grantKey, isSlug } from "./github.ts";
+import { bind, type Grant, grantKey, isSlug } from "./github.ts";
 import { admit, cancelRun, checkOffered, closeRun, isSize, machineSpend, specOf, spentOut, unavailable } from "./meter.ts";
 import { baseFor, noteProject } from "./projects.ts";
 import { type File, type Machine, ProviderError } from "./provider.ts";
@@ -11,25 +12,32 @@ import { Refused } from "./refused.ts";
 
 /// Wain Cloud as a signed-in user drives it: their machines, a new one for a
 /// task, waking one, deleting a settled task's. Every call acts for one user
-/// and the org their repo belongs to.
+/// and the org their repo belongs to. A machine on the user's own Boat
+/// (`host: "boat"`, #260) goes through the same calls with none of Wain's
+/// billing: no plan, credit, size limit or awake cap, and Boat's own refusal
+/// where Boat says no.
 
 const gone = () => new Refused(404, "not_found", "Wain Cloud no longer has that machine.");
 
 /// How the app reads a machine. `state` is the provider's while awake and
 /// `stopped` otherwise, since the app wakes a paused and a saved one the same
 /// way; `phase` and `pausedFor` are what the task's header says. `seconds`
-/// and `cents` are its time awake and cost so far, over every run.
+/// and `cents` are its time awake and cost so far, over every run, and null
+/// on the user's Boat, which Wain doesn't bill. `unreachable` says why a
+/// machine on the user's Boat can't be reached now, as its task shows it.
 export type MachineView = {
   id: string;
   repo: string;
   size: string;
+  host: Host;
   state: string;
   phase: "awake" | "paused" | "saved";
   pausedFor: PausedFor | null;
   url: string | null;
   token: string;
-  seconds: number;
-  cents: number;
+  seconds: number | null;
+  cents: number | null;
+  unreachable: { code: string; message: string } | null;
 };
 
 /// A sweep per user at most this often, riding the app's listing; the cron
@@ -50,26 +58,46 @@ export async function listMachines(cloud: Cloud, userId: string): Promise<{ mach
     `select ${ROW_C} from cloud_machine c where c."userId" = $1 and c.state <> 'deleted' and ${memberOf("$1")} order by c."createdAt"`,
     [userId],
   );
-  const listed = rows.some((r) => r.providerId) ? new Map((await cloud.provider.list()).map((m) => [m.id, m])) : new Map();
+  const listed = rows.some((r) => r.providerId && r.host === "cloud") ? new Map((await cloud.provider.list()).map((m) => [m.id, m])) : new Map();
+  const boat = rows.some((r) => r.host === "boat") ? await boatListing(cloud, userId) : null;
   const spend = await machineSpend(rows.map((r) => r.id));
   return {
-    machines: rows.map((r) => {
-      const m = r.providerId ? listed.get(r.providerId) : undefined;
+    machines: rows.map((r): MachineView => {
+      const onBoat = r.host === "boat";
+      const down = !onBoat
+        ? null
+        : (boat?.down ?? (r.boatAccountId && r.boatAccountId !== boat?.accountId ? { code: "boat_not_connected", message: CANT_REACH } : null));
+      const m = r.providerId && !down ? (onBoat ? boat?.listed : listed)?.get(r.providerId) : undefined;
       const { seconds, cents } = spend.get(r.id)!;
       return {
         id: r.id,
         repo: r.slug,
         size: r.size,
-        state: r.state === "awake" ? (m?.state ?? "starting") : "stopped",
+        host: r.host,
+        state: r.state === "awake" && !down ? (m?.state ?? "starting") : "stopped",
         phase: r.state as MachineView["phase"],
         pausedFor: r.state === "paused" ? r.pausedFor : null,
         url: m?.url ?? null,
         token: serveToken(cloud, r.id),
-        seconds: Math.round(seconds),
-        cents: Math.round(cents * 100) / 100,
+        seconds: onBoat ? null : Math.round(seconds),
+        cents: onBoat ? null : Math.round(cents * 100) / 100,
+        unreachable: down,
       };
     }),
   };
+}
+
+/// The user's Boat machines as Boat lists them, or why their Boat can't be
+/// reached, which fails none of their Cloud machines.
+async function boatListing(cloud: Cloud, userId: string) {
+  try {
+    const conn = await boatConnection(cloud, userId);
+    return { listed: new Map((await conn.provider.list()).map((m) => [m.id, m])), accountId: conn.accountId, down: null };
+  } catch (e) {
+    const why = await boatRefusal(e, userId);
+    if (!(why instanceof Refused)) throw why;
+    return { listed: new Map<string, Machine>(), accountId: null, down: { code: why.code, message: why.message } };
+  }
 }
 
 /// The org that pays for `slug` for `userId`: one of their orgs holding the
@@ -121,6 +149,22 @@ async function filesFor(cloud: Cloud, row: { id: string; slug: string }, actor: 
   return { files, tag: github?.nonce, repo: github?.repo };
 }
 
+/// `work` on the user's Boat, its failures as a task shows them.
+const onBoat = <T>(work: Promise<T>, userId: string | null) =>
+  work.catch(async (e) => {
+    throw await boatRefusal(e, userId);
+  });
+
+/// The user's Boat, to start a task on: refused where tasks on a Boat aren't
+/// set up here, or the user has no working connection.
+async function boatToStart(cloud: Cloud, userId: string) {
+  if (!cloud.boat?.plan.image) throw new Refused(409, "boat_unavailable", "Tasks on your Boat aren't available yet.");
+  return boatConnection(cloud, userId).catch((e) => {
+    if (e instanceof Refused && e.code === "boat_not_connected") throw new Refused(409, e.code, "Connect your Boat first.");
+    throw e;
+  });
+}
+
 function sizeRefused(size: MachineId) {
   return (e: unknown): never => {
     if (e instanceof ProviderError && e.code === "spec_not_allowed") throw unavailable(size);
@@ -128,59 +172,93 @@ function sizeRefused(size: MachineId) {
   };
 }
 
-/// A new machine for one task: `{repo, org?, size?, task?, agent?}`, billed to
-/// the repo's org, `task` its title, `agent` the harness it runs. Refused where
-/// the org can't pay, the size is past its plan, or its awake cap is reached,
-/// and before anything is written where the user can't push to the repo. The
-/// row comes before the provider machine and goes after it: it is the only
-/// record of one. The answer's `signIn` says whether `agent` signs in with the
-/// user's key or on the machine (#257), null for an agent no key serves.
-/// A repo whose project has a base starts from it (#259), and a repo with no
-/// project yet gets one.
+/// A new machine for one task: `{repo, org?, size?, task?, agent?, host?}`,
+/// billed to the repo's org, `task` its title, `agent` the harness it runs.
+/// Refused where the org can't pay, the size is past its plan, or its awake
+/// cap is reached, and before anything is written where the user can't push
+/// to the repo. `host: "boat"` makes it on the user's own Boat instead, which
+/// Boat bills: still bound to the repo's org for its GitHub access, but never
+/// billed or capped, and refused with Boat's own reason where Boat says no.
+/// The row comes before the provider machine and goes after it: it is the
+/// only record of one. The answer's `signIn` says whether `agent` signs in
+/// with the user's key or on the machine (#257), null for an agent no key
+/// serves. On Wain's own provider, a repo whose project has a base starts
+/// from it (#259), and a repo with no project yet gets one.
 export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown) {
   const b = (body ?? {}) as Record<string, unknown>;
   if (!isSlug(b.repo)) throw new Refused(400, "invalid_repo", "That isn't a GitHub repo.");
   if (b.size !== undefined && b.size !== null && !isSize(b.size)) throw new Refused(400, "invalid_size", "That isn't a machine size.");
+  if (b.host !== undefined && b.host !== null && b.host !== "cloud" && b.host !== "boat") throw new Refused(400, "invalid_host", "That isn't a place to run a machine.");
+  const host: Host = b.host === "boat" ? "boat" : "cloud";
   const size: MachineId = isSize(b.size) ? b.size : DEFAULT_MACHINE;
   const title = typeof b.task === "string" ? b.task.slice(0, 200) : null;
   const slug = b.repo;
   const orgId = await orgFor(userId, slug, b.org);
-  await checkOffered(cloud.provider, size);
+  const boat = host === "boat" ? await boatToStart(cloud, userId) : null;
+  const provider = boat?.provider ?? cloud.provider;
+  await (boat ? onBoat(checkOffered(provider, size, host === "boat"), userId) : checkOffered(provider, size, host === "boat"));
   const signIn = await signInFor(userId, b.agent);
   const id = crypto.randomUUID();
   const { files, tag, repo } = await filesFor(cloud, { id, slug }, userId, origin);
   await pool.query(
-    `insert into cloud_machine (id, "organizationId", "userId", slug, "repoId", size, title, state, "resumeTurn", "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, $7, 'awake', false, now(), now())`,
-    [id, orgId, userId, slug, repo!.id, size, title],
+    `insert into cloud_machine (id, "organizationId", "userId", slug, "repoId", size, title, host, "boatAccountId", state, "resumeTurn", "createdAt", "updatedAt")
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'awake', false, now(), now())`,
+    [id, orgId, userId, slug, repo!.id, size, title, host, boat?.accountId ?? null],
   );
   let run: { id: string; opened: boolean } | null = null;
-  let made: Awaited<ReturnType<typeof cloud.provider.create>> | null = null;
+  let made: Machine | null = null;
   try {
-    run = await admit(cloud.billing, orgId, { machineId: id, userId, size });
-    let base = await baseFor(orgId, repo!.id);
-    const create = (image?: string) => cloud.provider.create(files, tag, { image, spec: specOf(size) }).catch(sizeRefused(size));
-    made = await (base
-      ? create(base).catch((e) => {
-          // A base the provider can't start from costs the task its head start, never the task.
-          if (e instanceof Refused || (e instanceof ProviderError && e.status === 429)) throw e;
-          console.error(`cloud ${id}: not started from ${base}, starting bare:`, e);
-          base = null;
-          return create();
-        })
-      : create());
+    if (!boat) run = await admit(cloud.billing, orgId, { machineId: id, userId, size });
+    // A base is a snapshot on Wain's own provider, so a task on a Boat starts bare.
+    let base = boat ? null : await baseFor(orgId, repo!.id);
+    const create = (image?: string) => provider.create(files, tag, { image, spec: specOf(size) });
+    const onCloud = (image?: string) => create(image).catch(sizeRefused(size));
+    made = await (boat
+      ? onBoat(create(), userId)
+      : base
+        ? onCloud(base).catch((e) => {
+            // A base the provider can't start from costs the task its head start, never the task.
+            if (e instanceof Refused || (e instanceof ProviderError && e.status === 429)) throw e;
+            console.error(`cloud ${id}: not started from ${base}, starting bare:`, e);
+            base = null;
+            return onCloud();
+          })
+        : onCloud());
     await pool.query(`update cloud_machine set "providerId" = $2, "updatedAt" = now() where id = $1`, [id, made.id]);
-    await noteProject(cloud, orgId, userId, repo!).catch((e) => console.error(`cloud ${id}: project not noted:`, e));
-    return { machine: { id, state: made.state, url: made.url, token: serveToken(cloud, id), fromBase: base !== null }, signIn };
+    // A project is there to give the repo's tasks a base here; a Boat-only org gets none, nor the lapse clock with it.
+    if (!boat) await noteProject(cloud, orgId, userId, repo!).catch((e) => console.error(`cloud ${id}: project not noted:`, e));
+    return { machine: { id, host, state: made.state, url: made.url, token: serveToken(cloud, id), fromBase: base !== null }, signIn };
   } catch (e) {
     if (made) {
       const m = made;
-      await cloud.provider.delete(m).catch((err) => console.error(`cloud ${id}: could not delete ${m.id} after a failed start`, err));
+      await provider.delete(m).catch((err) => console.error(`cloud ${id}: could not delete ${m.id} after a failed start`, err));
     }
     if (run?.opened) await cancelRun(run.id);
     await pool.query(`delete from cloud_machine where id = $1`, [id]);
     throw e;
   }
+}
+
+/// Whether a GitHub grant's machine is starting or running, for its mint
+/// (#254). Wain's provider is asked by the grant's tag alone. A Boat is the
+/// user's own, where they can label any sandbox, so there the tagged sandbox
+/// must also be the machine of a live task of theirs, on the Boat it was made
+/// on, for the grant's repo. A Boat that can't be reached holds nothing alive.
+export async function machineAlive(cloud: Cloud, grant: Grant) {
+  const live = (m: Machine | null | undefined): m is Machine => m?.state === "starting" || m?.state === "running";
+  if (live(await cloud.provider.tagged(grant.n))) return true;
+  const boat = await boatConnection(cloud, grant.u).catch((e) => {
+    if (e instanceof Refused) return null;
+    throw e;
+  });
+  const m = await boat?.provider.tagged(grant.n);
+  if (!boat || !live(m)) return false;
+  const { rowCount } = await pool.query(
+    `select 1 from cloud_machine
+      where "userId" = $1 and host = 'boat' and state <> 'deleted' and "providerId" = $2 and "boatAccountId" = $3 and lower(slug) = lower($4)`,
+    [grant.u, m.id, boat.accountId, grant.s],
+  );
+  return rowCount === 1;
 }
 
 /// A machine its starter may wake: theirs, in an org they still belong to.
@@ -213,7 +291,52 @@ async function deletableRow(userId: string, id: string): Promise<Row | null> {
 export async function resumeMachine(cloud: Cloud, userId: string, id: string, origin: string) {
   const row = await starterRow(userId, id);
   if (!row || row.state === "deleted") throw gone();
-  return resumeRow(cloud, row, origin);
+  return row.host === "boat" ? onBoat(resumeBoat(cloud, row), row.userId) : resumeRow(cloud, row, origin);
+}
+
+/// Marks a row's task deleted where its machine is gone, ending any run.
+async function lost(id: string) {
+  await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, "updatedAt" = now() where id = $1`, [id]);
+  await closeRun(id, true);
+}
+
+/// [`resumeMachine`] on the user's Boat: the stopped machine started again,
+/// disk as it was. Refused, with Connect again, while their Boat can't be
+/// reached as the account the machine was made on. Two wakes at once wake it
+/// once: each claims the row over the state it read, and a second resume
+/// Boat refuses is answered with the machine the first started.
+async function resumeBoat(cloud: Cloud, row: Row) {
+  const id = row.id;
+  const view = (m: { state: string; url: string | null }) => ({ machine: { id, host: row.host, state: m.state, url: m.url, token: serveToken(cloud, id) } });
+  const provider = await providerFor(cloud, row);
+  const m = row.providerId ? await provider.get(row.providerId) : null;
+  if (!m) {
+    await lost(id);
+    throw gone();
+  }
+  const up = (x: Machine | null) => x?.state === "running" || x?.state === "starting";
+  const from = row.state === "awake" ? null : row.state;
+  if (from) {
+    const { rowCount } = await pool.query(
+      `update cloud_machine set state = 'awake', "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "updatedAt" = now()
+        where id = $1 and state = $2`,
+      [id, from],
+    );
+    if (!rowCount) return view({ state: "starting", url: m.url });
+  }
+  if (up(m)) return view(m);
+  try {
+    return view(await provider.resume(m));
+  } catch (e) {
+    if (e instanceof ProviderError && e.code === "snapshot_data_expired") {
+      await lost(id);
+      throw new Refused(404, "not_found", "Boat no longer keeps that machine's disk.");
+    }
+    const now = await provider.get(m.id).catch(() => null);
+    if (up(now)) return view(now!);
+    if (from) await pool.query(`update cloud_machine set state = $2, "updatedAt" = now() where id = $1 and state = 'awake'`, [id, from]);
+    throw e;
+  }
 }
 
 /// [`resumeMachine`] for a row already read. Two wakes at once (the app and a
@@ -229,8 +352,7 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     if (m && (m.state === "running" || m.state === "starting")) return view(m);
   }
   if (!m && !row.saved?.ready) {
-    await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, "updatedAt" = now() where id = $1`, [id]);
-    await closeRun(id, true);
+    await lost(id);
     throw gone();
   }
   const size = isSize(row.size) ? row.size : DEFAULT_MACHINE;
@@ -280,7 +402,7 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
 /// left the org has nothing woken.
 export async function wakeFunded(cloud: Cloud, origin: string) {
   const { rows } = await pool.query<Row>(
-    `select ${ROW_C} from cloud_machine c where c.state = 'paused' and c."resumeTurn" and ${memberOf(`c."userId"`)} order by c."updatedAt"`,
+    `select ${ROW_C} from cloud_machine c where c.state = 'paused' and c."resumeTurn" and c.host = 'cloud' and ${memberOf(`c."userId"`)} order by c."updatedAt"`,
   );
   const out = new Map<string, boolean>();
   for (const row of rows) {
@@ -297,23 +419,29 @@ export async function wakeFunded(cloud: Cloud, origin: string) {
 /// Deletes a settled task's machine and its snapshot for good, then marks the
 /// row deleted, which stays as its runs' record. Each step answers the same
 /// when already done, so the app asks again after a failure and nothing of
-/// the task is left behind.
+/// the task is left behind. `leftOnBoat` says a machine on the user's Boat
+/// stayed there, since their Boat couldn't be reached as its account.
 export async function deleteMachine(cloud: Cloud, userId: string, id: string) {
   const row = await deletableRow(userId, id);
   if (!row || row.state === "deleted") return {};
-  await dropRow(cloud, row);
-  return {};
+  return dropRow(cloud, row);
 }
 
 /// Deletes a machine and its snapshot at the provider, then marks its row
 /// deleted, `deletedFor` saying why where Wain did it rather than a settle.
+/// A machine on a Boat that can't be reached is left to it (`left_on_boat`):
+/// Boat stops it at its own idle limit, and the task is the user's to let go.
 export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | null = null) {
-  const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
-  if (m) await cloud.provider.delete(m);
-  if (row.saved) await cloud.provider.deleteSnapshot(row.saved.snapshot);
+  const provider = await reachable(cloud, row);
+  if (provider) {
+    const m = row.providerId ? await provider.get(row.providerId) : null;
+    if (m) await provider.delete(m);
+    if (row.saved) await provider.deleteSnapshot(row.saved.snapshot);
+  }
   await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $2, "updatedAt" = now() where id = $1`, [
     row.id,
-    deletedFor,
+    provider ? deletedFor : "left_on_boat",
   ]);
   await closeRun(row.id);
+  return provider ? {} : { leftOnBoat: true };
 }

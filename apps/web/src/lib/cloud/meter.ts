@@ -21,11 +21,15 @@ export function specOf(size: MachineId): Spec {
 export const unavailable = (size: MachineId) =>
   new Refused(409, "size_unavailable", `${machineById(size)!.name} machines aren't available on Wain Cloud yet.`);
 
-/// A size the provider can't make here is the reader's to change, not a failure.
-export async function checkOffered(provider: Provider, size: MachineId) {
+/// A size the provider can't make here is the reader's to change, not a
+/// failure. `onBoat` where the provider is the user's own Boat.
+export async function checkOffered(provider: Provider, size: MachineId, onBoat = false) {
   const offered = await provider.sizes();
   const spec = specOf(size);
-  if (offered && !offered.some((o) => o.vcpus === spec.vcpus && o.memMiB === spec.memMiB)) throw unavailable(size);
+  if (offered && !offered.some((o) => o.vcpus === spec.vcpus && o.memMiB === spec.memMiB)) {
+    if (onBoat) throw new Refused(409, "size_unavailable", `Your Boat doesn't offer ${machineById(size)!.name} machines.`);
+    throw unavailable(size);
+  }
 }
 
 /// How long past its last heartbeat an open run still counts: a beat is a
