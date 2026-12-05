@@ -692,8 +692,9 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     };
     let creates = matches!(request, Request::CreateSession(_));
     let starts = creates || matches!(request, Request::StartDraft(_));
-    if machine == elsewhere::CLOUD && !creates {
-        bail!("only `wain session new` takes --machine cloud — a cloud task's own machine is named on its row");
+    let placing = machine == elsewhere::CLOUD || machine == elsewhere::BOAT;
+    if placing && !creates {
+        bail!("only `wain session new` takes --machine {machine} — a cloud task's own machine is named on its row");
     }
     if cloud.is_some() && machine != elsewhere::CLOUD {
         bail!("--size and --org take --machine cloud");
@@ -708,8 +709,8 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     if asks_bot.is_some() && forward.sender.is_some() {
         forward.ask = Some(crate::remote_asks::mint());
     }
-    let placed = match machine == elsewhere::CLOUD {
-        true => Some(elsewhere::start_cloud(forward.origin.as_deref(), cloud.as_ref(), app).await?),
+    let placed = match placing {
+        true => Some(elsewhere::start_cloud(forward.origin.as_deref(), machine, cloud.as_ref(), app).await?),
         false => None,
     };
     let machine = placed.as_deref().unwrap_or(machine);
@@ -918,9 +919,19 @@ pub(crate) mod elsewhere {
     /// composer's Cloud pick starts one.
     pub const CLOUD: &str = "cloud";
 
-    /// Starts a cloud machine and clones the project there, answering the
+    /// `--machine boat`: the same, on the user's own Boat account (#260),
+    /// which Boat bills.
+    pub const BOAT: &str = "boat";
+
+    /// Starts a machine for one task, on Wain Cloud or with `machine` `boat`
+    /// on the user's own Boat, and clones the project there, answering the
     /// machine's id: `place_cloud_task`, as the composer and the phones run it.
-    pub async fn start_cloud(origin: Option<&str>, pick: Option<&wain_proto::CloudPick>, app: &Sink) -> Result<String> {
+    pub async fn start_cloud(
+        origin: Option<&str>,
+        machine: &str,
+        pick: Option<&wain_proto::CloudPick>,
+        app: &Sink,
+    ) -> Result<String> {
         let slug = origin
             .and_then(crate::cloud::slug_of)
             .ok_or_else(|| anyhow!("Cloud runs projects with a GitHub remote — pass --project <repo path> for one"))?;
@@ -928,12 +939,14 @@ pub(crate) mod elsewhere {
             repo: slug.into(),
             org: pick.and_then(|p| p.org.clone()),
             size: pick.and_then(|p| p.size.clone()),
+            host: (machine == BOAT).then(|| BOAT.into()),
             device: Some("cli".into()),
             ..Default::default()
         };
+        let what = if machine == BOAT { "a machine on your Boat" } else { "a Cloud machine" };
         match crate::cloud_tasks::place(app, place).await {
             Ok(placed) => Ok(placed.machine),
-            Err(why) => bail!("couldn't start a Cloud machine: {why}"),
+            Err(why) => bail!("couldn't start {what}: {why}"),
         }
     }
 

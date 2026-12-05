@@ -316,6 +316,8 @@ mod tests {
         assert_eq!(refusal(404, json!({ "error": "not_found" })).message, "Wain Cloud no longer has that machine.");
         assert_eq!(refusal(502, Value::Null).message, "Cloud is busy. Try again in a minute.");
         assert_eq!(refusal(401, json!({ "error": "unauthorized" })).message, "Sign in to Wain again to use Cloud.");
+        let boat = json!({ "error": "boat_refused", "message": "You've reached your machine limit.", "reason": "limit_reached" });
+        assert_eq!(refusal(429, boat).message, "You've reached your machine limit.");
     }
 
     #[test]

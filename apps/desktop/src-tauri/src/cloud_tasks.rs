@@ -41,6 +41,10 @@ pub struct Place {
     /// `desktop`, `cli`, `iphone`, `ipad` or `android`, for the counts.
     #[serde(default)]
     pub device: Option<String>,
+    /// `boat` for a machine on the user's own Boat (#260), else Wain Cloud's.
+    /// The site counts Boat's starts itself, so these counts leave them out.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,9 +121,12 @@ fn device_of(device: Option<&str>) -> &'static str {
 pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
     step(sink, &p, "machine", "running", None);
     let device = device_of(p.device.as_deref());
+    let counted = p.host.as_deref() != Some("boat");
     let failed = |sink: &Sink, p: &Place, which: &str, code: &str, line: String| {
         step(sink, p, which, "failed", Some(&line));
-        crate::analytics::track("cloud_start_failed", json!({ "reason": code, "device": device }));
+        if counted {
+            crate::analytics::track("cloud_start_failed", json!({ "reason": code, "device": device }));
+        }
         line
     };
     let state = match cloud::state(Some(&p.repo)).await {
@@ -131,7 +138,7 @@ pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
         Err(line) => return Err(failed(sink, &p, "machine", "choose_org", line)),
     };
     let size = p.size.clone().or(cloud::picks().await.size);
-    let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent });
+    let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent, "host": p.host });
     let machine = match cloud::start(body).await {
         Ok(machine) => machine,
         Err(r) => return Err(failed(sink, &p, "machine", reason(&r), r.message.clone())),
@@ -161,7 +168,9 @@ pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
     };
     step(sink, &p, "clone", "done", None);
     cloud::remember(&p.repo, size.as_deref(), org.as_deref()).await;
-    crate::analytics::track("cloud_started", json!({ "size": size.as_deref().unwrap_or("default"), "device": device }));
+    if counted {
+        crate::analytics::track("cloud_started", json!({ "size": size.as_deref().unwrap_or("default"), "device": device }));
+    }
     Ok(Placed { machine: id, path, projects })
 }
 

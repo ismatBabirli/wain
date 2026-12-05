@@ -14,6 +14,11 @@ export type CloudOrgs = {
   linkGithubUrl: string;
 };
 
+/// Whether Settings lists Cloud: signed in, and the site has Cloud for this
+/// account. No answer yet, or a server too old to know `cloud_orgs`, lists
+/// nothing; `open` absent is a server from before the gate, which listed it.
+export const cloudListed = (orgs: CloudOrgs | null): boolean => !!orgs?.signedIn && orgs.open !== false;
+
 export type GithubOwner = {
   id: number;
   login: string;

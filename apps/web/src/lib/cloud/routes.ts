@@ -1,18 +1,35 @@
 import { after } from "next/server";
+import { auth } from "@/lib/auth";
 import { pool } from "@/lib/db";
-import { userForAppToken } from "@/lib/link";
+import { appKindFor, userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
+import { DEFAULT_MACHINE } from "@/lib/plans";
 import { cloudOpenTo } from "./access.ts";
 import { countKeySignIn, listAccounts, machineKeys, removeKey, saveKey, setWay, signInReport } from "./accounts.ts";
+import { BOAT_API, BOAT_OAUTH } from "./boat.ts";
+import {
+  type BoatSetup,
+  boatAuthorize,
+  boatCallback,
+  boatConnectUrl,
+  boatStatus,
+  countBoatRefused,
+  countBoatStart,
+  type Outcome,
+  removeBoat,
+  saveBoatKey,
+  testBoat,
+} from "./boat-account.ts";
 import { resyncEnded } from "./checkout.ts";
 import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, same, sweep } from "./cloud.ts";
 import { dodoFromEnv } from "./dodo.ts";
-import { githubToken, grantKey } from "./github.ts";
+import { type Alive, githubToken, grantKey } from "./github.ts";
 import { appConfigured } from "./github-app.ts";
 import { instaboxProvider } from "./instabox.ts";
 import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
-import { deleteMachine, listMachines, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
+import { deleteMachine, listMachines, machineAlive, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
+import { isSize } from "./meter.ts";
 import { spendNotices } from "./spend.ts";
 import { cloudState } from "./state.ts";
 import { vaultFrom } from "./vault.ts";
@@ -29,7 +46,23 @@ export function cloudFromEnv(): Cloud | null {
   const vault = vaultFrom(process.env.WAIN_VAULT_KEY, process.env.WAIN_VAULT_OLD_KEYS);
   if (!apiKey || !secret || !vault || !appConfigured()) return null;
   const provider = instaboxProvider({ apiKey, apiUrl: process.env.INSTABOX_API_URL, plan: PLAN, background: after });
-  return { provider, secret, billing: ledgerBilling, vault };
+  return { provider, secret, billing: ledgerBilling, vault, boat: boatFromEnv() };
+}
+
+/// Your Boat (#260) as this deployment reaches it. `WAIN_BOAT_IMAGE` is
+/// Wain's image as a Boat share code, without which no task starts on a Boat;
+/// `WAIN_BOAT_CLIENT_ID` and `WAIN_BOAT_CLIENT_SECRET` are Wain's OAuth app on
+/// Boat, without which a Boat connects by API key alone.
+function boatFromEnv(): BoatSetup {
+  const id = process.env.WAIN_BOAT_CLIENT_ID;
+  const secret = process.env.WAIN_BOAT_CLIENT_SECRET;
+  return {
+    apiUrl: process.env.WAIN_BOAT_API_URL || BOAT_API,
+    oauthUrl: process.env.WAIN_BOAT_OAUTH_URL || BOAT_OAUTH,
+    plan: { ...PLAN, image: process.env.WAIN_BOAT_IMAGE || "" },
+    client: id && secret ? { id, secret } : null,
+    background: after,
+  };
 }
 
 /// Wraps a route the signed-in app calls with its own `app_session`
@@ -55,15 +88,29 @@ export const listRoute = userRoute((_req, cloud, userId) => listMachines(cloud, 
 /// greyed in each, and with `?repo=owner/name` which of them hold it.
 export const stateRoute = userRoute((req, cloud, userId) => cloudState(cloud, userId, new URL(req.url).searchParams.get("repo")));
 
-/// A new machine for one task: `{repo, org?, size?, task?, agent?}`. Its
-/// answer's `signIn` says how `agent` signs in there.
+/// A new machine for one task: `{repo, org?, size?, task?, agent?, host?}`.
+/// Its answer's `signIn` says how `agent` signs in there.
 export const startRoute = userRoute(async (req, cloud, userId) => {
-  const started = await startMachine(cloud, userId, requestOrigin(req), await req.json().catch(() => null));
-  countKeySignIn(started.signIn, req.headers);
-  return started;
+  const body = await req.json().catch(() => null);
+  try {
+    const started = await startMachine(cloud, userId, requestOrigin(req), body);
+    countKeySignIn(started.signIn, req.headers);
+    if (started.machine.host === "boat") {
+      countBoatStart(isSize(body?.size) ? body.size : DEFAULT_MACHINE, (await appKindFor(bearer(req))) ?? "unknown", req.headers);
+    }
+    return started;
+  } catch (e) {
+    countBoatRefused(e, req.headers);
+    throw e;
+  }
 });
 
-export const resumeRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) => resumeMachine(cloud, userId, id, requestOrigin(req)));
+export const resumeRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) =>
+  resumeMachine(cloud, userId, id, requestOrigin(req)).catch((e) => {
+    countBoatRefused(e, req.headers);
+    throw e;
+  }),
+);
 
 export const deleteRoute = userRoute<{ id: string }>((_req, cloud, userId, { id }) => deleteMachine(cloud, userId, id));
 
@@ -99,14 +146,66 @@ export const signInReportRoute = machineRoute(cloudFromEnv, async (_cloud, _row,
 /// A machine trades its GitHub grant for an hour's token on its one repo
 /// (#254), only while the machine made with the grant's nonce as its tag is
 /// starting or running: a paused, saved or deleted task's grant buys nothing.
+/// Wain's provider is asked first, then the grant's user's own Boat.
 export async function githubTokenRoute(req: Request) {
   const cloud = cloudFromEnv();
   if (!cloud) return new Response(null, { status: 404 });
-  const alive = async (nonce: string) => {
-    const m = await cloud.provider.tagged(nonce);
-    return m?.state === "starting" || m?.state === "running";
-  };
+  const alive: Alive = (grant) => machineAlive(cloud, grant);
   return answer(cloud.provider.name, () => githubToken(req, { key: grantKey(cloud.secret), alive }));
+}
+
+/// Settings → Cloud → Your accounts → Boat (#260): the user's own Boat as
+/// last checked, the tasks with machines there, and whether sign-in and tasks
+/// on a Boat are set up here.
+export const boatRoute = userRoute((_req, cloud, userId) => boatStatus(cloud, userId));
+
+/// `{key}`: connects the user's Boat by API key, once Boat takes it.
+export const saveBoatKeyRoute = userRoute(async (req, cloud, userId) => saveBoatKey(cloud, userId, await req.json().catch(() => null), req.headers));
+
+/// Test: asks Boat about the connection again.
+export const testBoatRoute = userRoute((_req, cloud, userId) => testBoat(cloud, userId));
+
+/// Remove, `{machines}` or `?machines=`: `delete` or `keep`, asked for
+/// where tasks still have machines on the user's Boat.
+export const removeBoatRoute = userRoute(async (req, cloud, userId) => {
+  const machines = new URL(req.url).searchParams.get("machines");
+  const body = machines ? { machines } : await req.json().catch(() => null);
+  return removeBoat(cloud, userId, body, req.headers);
+});
+
+/// Sign in with Boat, from the app: the site's page to open in the browser.
+export const boatConnectRoute = userRoute((req, cloud, userId) => boatConnectUrl(cloud, userId, requestOrigin(req)));
+
+/// Where a connect lands on the site, as codes, never as text: the site's
+/// pageviews send the URL whole to PostHog.
+const landing = (req: Request, outcome: Outcome) => Response.redirect(`${requestOrigin(req)}/app/account?${new URLSearchParams(outcome)}`, 303);
+
+/// `GET /api/cloud/boat/start?state=`: the site's page between the app's
+/// Sign in with Boat and Boat's own. Signed out, the browser signs in to the
+/// site first and comes back here.
+export async function boatStartRoute(req: Request) {
+  const cloud = cloudFromEnv();
+  if (!cloud) return new Response(null, { status: 404 });
+  const state = new URL(req.url).searchParams.get("state") ?? "";
+  const session = await auth.api.getSession({ headers: req.headers });
+  if (!session) {
+    const next = `/api/cloud/boat/start?${new URLSearchParams({ state })}`;
+    return Response.redirect(`${requestOrigin(req)}/login?${new URLSearchParams({ next })}`, 303);
+  }
+  if (!cloudOpenTo(session.user.email)) return new Response(null, { status: 404 });
+  const to = await boatAuthorize(cloud, state, session.user.id);
+  return "url" in to ? Response.redirect(to.url, 303) : landing(req, to);
+}
+
+/// `GET /api/cloud/boat/callback`: Boat's return after its sign-in, the
+/// redirect URI registered with Boat.
+export async function boatCallbackRoute(req: Request) {
+  const cloud = cloudFromEnv();
+  if (!cloud) return new Response(null, { status: 404 });
+  const session = await auth.api.getSession({ headers: req.headers });
+  if (!session) return landing(req, { boat: "failed", reason: "signed_out" });
+  if (!cloudOpenTo(session.user.email)) return new Response(null, { status: 404 });
+  return landing(req, await boatCallback(cloud, new URL(req.url).searchParams, session.user.id, req.headers));
 }
 
 /// Wraps a scheduled job, called with `CRON_SECRET` as its bearer (Coolify's
