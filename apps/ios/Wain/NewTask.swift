@@ -63,6 +63,18 @@ final class NewTask {
     var draftId: (server: UUID, id: String)?
     /// A repo from another machine, cloned onto the picked one when the task starts; held with that machine.
     private var clonePick: (server: UUID, offer: CloneOffer)?
+    /// Wain Cloud picked as the machine (#256): the task gets a machine of its own.
+    var cloud = UserDefaults.standard.bool(forKey: "new.cloud") {
+        didSet { UserDefaults.standard.set(cloud, forKey: "new.cloud") }
+    }
+    /// The repo a Cloud task clones, `owner/name`.
+    var cloudRepo: String? = UserDefaults.standard.string(forKey: "new.cloudRepo") {
+        didSet { UserDefaults.standard.set(cloudRepo, forKey: "new.cloudRepo") }
+    }
+    /// The size picked here; nil runs the one picked last anywhere, else the default.
+    var cloudSize: String?
+    /// Who pays, where two orgs hold the repo. The server remembers it once a start uses it.
+    var cloudOrg: String?
 
     init(store: Store) { self.store = store }
 
@@ -72,13 +84,47 @@ final class NewTask {
     }
     var hasText: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    var connected: [Server] { store.live.filter { store.serverState[$0.id] == .connected } }
+    /// Machines to start on; a Cloud task's own machine is never one.
+    var connected: [Server] { store.live.filter { store.serverState[$0.id] == .connected && store.cloudMachine(of: $0.id) == nil } }
+
+    /// Cloud is the pick, the account's server is up to place it, and its row shows: an
+    /// account Cloud isn't open to, or in no org, keeps no Cloud pick from before.
+    var onCloud: Bool {
+        guard cloud, bot == nil, let id = store.cloud.server else { return false }
+        return store.serverState[id] == .connected && cloudRow != nil
+    }
+    /// The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo.
+    var cloudAsk: String? { onCloud ? cloudRepo : held.first { $0.path == cwd }.flatMap { CloudText.slug(remote: $0.remote) } }
+    var cloudRow: CloudRow? { CloudText.row(store.cloud.state, pick: cloudOrg) }
+    var size: String? {
+        let s = store.cloud.state
+        return cloudSize ?? s?.lastSize ?? s?.defaultSize
+    }
+    var payer: CloudOrg? { store.cloud.state.flatMap { CloudText.payer($0, pick: cloudOrg) } }
+    /// Two orgs hold the repo and neither is picked or remembered.
+    var asksPayer: Bool { store.cloud.state.map { CloudText.asksPayer($0, pick: cloudOrg) } ?? false }
+
+    /// Picks Cloud, carrying the local project's repo over where it has one on GitHub.
+    func pickCloud() {
+        if let slug = cloudAsk, !cloud { cloudRepo = slug }
+        bot = nil
+        cloud = true
+        failure = nil
+    }
+
+    func pick(cloudRepo slug: String) {
+        if slug != cloudRepo { cloudOrg = nil }
+        cloudRepo = slug
+        failure = nil
+    }
 
     /// The server comes first and the project is picked from what it holds, so a
     /// machine with nothing attached yet is still a place to start: it attaches one.
     var server: UUID? {
         // A bot's folder is on its own machine: down, there is nowhere to send, never another machine.
         if let bot { return connected.contains { $0.id == bot.server } ? bot.server : nil }
+        // The account's server places a Cloud task, and its agents and models stand in for the machine's.
+        if onCloud { return store.cloud.server }
         return connected.first { $0.id == pickedServer }?.id
             ?? connected.first { s in (store.projects[s.id] ?? []).contains { $0.name == projectName } }?.id
             ?? connected.first?.id
@@ -106,7 +152,7 @@ final class NewTask {
     /// The other connected machines' repos the picked one lacks, one row per repo.
     var cloneOffers: [CloneOffer] {
         guard let server else { return [] }
-        let others = store.machines.filter { $0.id != server && store.serverState[$0.id] == .connected }
+        let others = store.machines.filter { $0.id != server && store.serverState[$0.id] == .connected && store.cloudMachine(of: $0.id) == nil }
         return offersToClone(here: held, others: others.map { ($0.name, store.projects[$0.id] ?? []) })
     }
 
@@ -128,10 +174,12 @@ final class NewTask {
 
     func aim(at bot: Bot, on server: UUID) {
         self.bot = (server, bot)
+        cloud = false
     }
 
     func pick(server: UUID?) {
         bot = nil
+        cloud = false
         pickedServer = server
         projectPath = nil
         clonePick = nil
@@ -160,6 +208,7 @@ final class NewTask {
     /// Opens a saved draft with the picks it was saved on, so starting it or saving it again keeps them.
     func open(_ draft: DraftItem, on server: UUID) {
         bot = nil
+        cloud = false
         clonePick = nil
         text = draft.prompt
         draftId = (server, draft.id)
@@ -182,14 +231,20 @@ final class NewTask {
     var list: [Model] { models[modelsKey] ?? [] }
     var model: Model? { list.first { $0.id == modelId } }
     var effort: String? { model.map { Picks.usableEffort($0, effortPicks[modelId]) } ?? effortPicks[modelId] }
-    var available: [AgentAvailability] { server.flatMap { agents[$0] } ?? [] }
+    var available: [AgentAvailability] {
+        // A Cloud machine has every agent Wain supports installed.
+        if onCloud { return Picks.agentLabels.sorted { $0.value < $1.value }.map { AgentAvailability(harness: $0.key, available: true, label: $0.value, reason: "") } }
+        return server.flatMap { agents[$0] } ?? []
+    }
     private var agent: AgentAvailability? { available.first { $0.harness == harness } }
     var stanceLabel: String { Picks.stances.first { $0.0 == Picks.stanceFor(harness, stance) }?.1 ?? "Auto" }
 
     var ready: Bool {
+        let models = models[modelsKey] != nil || modelsFailed.contains(modelsKey)
+        if onCloud { return !sending && hasText && cloudRepo != nil && size != nil && cloudRow?.greyed == false && models }
         // An unread availability lets Start stand: `send_msg` refuses a missing agent itself, in words.
-        !sending && hasText && (checkout != nil || cloning != nil) && (agent?.available == true || server.map(agentsFailed.contains) == true)
-            && (models[modelsKey] != nil || modelsFailed.contains(modelsKey))
+        return !sending && hasText && (checkout != nil || cloning != nil) && (agent?.available == true || server.map(agentsFailed.contains) == true)
+            && models
     }
 
     func pickModel(_ id: String) {
@@ -217,7 +272,7 @@ final class NewTask {
         }
         // A machine without the remembered agent starts on one it has; with only one, no picker shows to fix it.
         // Only while that machine is still the pick: a late answer for another must not move this one's agent.
-        if server == self.server, let held = agents[server], !held.contains(where: { $0.harness == harness && $0.available }),
+        if server == self.server, !onCloud, let held = agents[server], !held.contains(where: { $0.harness == harness && $0.available }),
            let first = held.first(where: \.available) {
             harness = first.harness
         }
@@ -238,8 +293,9 @@ final class NewTask {
 
     /// The argument set `useSessions.ts` sends for a new session, with the
     /// stance and fast mode narrowed to what this agent and model honour.
-    func start() async -> SessionKey? {
+    func start() async -> Route? {
         guard let server, ready else { return nil }
+        if onCloud { return await startCloud(on: server) }
         sending = true
         failure = nil
         defer { sending = false }
@@ -283,12 +339,33 @@ final class NewTask {
             // Words added while the start was out were never sent, so they stay.
             if text == sent { text = "" }
             Haptic.success()
-            return SessionKey(server: server, id: id)
+            return .session(SessionKey(server: server, id: id))
         } catch {
             failure = error.localizedDescription
             Haptic.error()
             return nil
         }
+    }
+
+    /// Hands a Cloud task to the store, which places its machine and sends there. The task
+    /// opens at once on its steps; the words leave this draft, kept on the start until they go.
+    private func startCloud(on server: UUID) async -> Route? {
+        guard let repo = cloudRepo, let size else { return nil }
+        let start = CloudStart(id: UUID().uuidString.lowercased(), server: server, repo: repo, org: payer?.id, size: size,
+                               prompt: text, harness: harness, picks: [
+                                   "harness": .string(harness),
+                                   "model": .string(modelId),
+                                   "effort": JSON(effort),
+                                   "permissionMode": .string(Picks.stanceFor(harness, stance)),
+                                   "fast": .bool(fast && Picks.offersFast(harness, model)),
+                               ])
+        store.cloud.begin(start)
+        Task { await store.runCloudStart(start) }
+        let opened = draftId
+        text = ""
+        await dropDraft(opened)
+        Haptic.success()
+        return .cloudStart(start.id)
     }
 
     /// Clones the picked repo onto `server` and picks the checkout it makes, answering its path.
@@ -315,7 +392,7 @@ final class NewTask {
 
     /// Saves the text as a draft in Wain's sidebar, on these picks, and clears it.
     func saveDraft() async -> Bool {
-        guard !sending else { return false }
+        guard !sending, !onCloud else { return false }
         guard let server, let cwd = checkout, hasText else {
             failure = cloning == nil ? "Pick a project first." : "A draft needs a project on the machine: start it to clone."
             return false

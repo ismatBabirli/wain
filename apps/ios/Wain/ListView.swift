@@ -469,7 +469,7 @@ struct SessionRow: View {
                 rail: store.isAsking(key) ? Theme.accent : item.status == "completed" ? Theme.add : nil,
                 lines: lines, pr: pr, bell: store.chatSetting(key.server, key.id),
                 checks: pr?.state == "OPEN" && pr?.checksState == "RUNNING", working: item.busy,
-                offline: store.lost.contains(key.server))
+                offline: store.offline(key.server), cloud: store.cloudMachine(of: key.server) != nil)
     }
 }
 
@@ -488,6 +488,8 @@ struct RowLine: View {
     var working = false
     /// Its server has been down a while: the row is what it last answered, so nothing on it is live.
     var offline = false
+    /// It runs on a Wain Cloud machine of its own: a small cloud after the title.
+    var cloud = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -506,6 +508,10 @@ struct RowLine: View {
                     .foregroundStyle(Theme.text.opacity(0.88))
                     .lineLimit(1)
                 if let bell { ChatBell(setting: bell) }
+                if cloud {
+                    Image(systemName: "cloud").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.tertiary)
+                        .accessibilityLabel("Cloud")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Group {
