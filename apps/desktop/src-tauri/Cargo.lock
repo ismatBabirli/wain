@@ -6463,8 +6463,10 @@ dependencies = [
  "png",
  "portable-pty",
  "qrcode",
+ "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rubato",
  "rustls",
  "semver",
@@ -6481,7 +6483,9 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "time",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "transcribe-cpp",
  "ts-rs",
@@ -6489,10 +6493,12 @@ dependencies = [
  "uuid",
  "vt100",
  "wain-proto",
+ "wain-relay",
  "windows",
  "windows-sys 0.61.2",
  "x11",
  "x11rb",
+ "x509-parser",
  "zbus 5.19.0",
  "zip",
 ]
@@ -6504,6 +6510,18 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "wain-relay"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]

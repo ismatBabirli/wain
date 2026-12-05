@@ -1,4 +1,4 @@
-# Build context for apps/web/Dockerfile and apps/docs/Dockerfile: an allowlist, or
+# Build context for apps/web/, apps/docs/ and apps/relay/Dockerfile: an allowlist, or
 # every app's assets and Rust target dirs ship to the builder. Every workspace
 # package.json comes along so pnpm's frozen lockfile still sees the whole workspace.
 *
@@ -9,7 +9,11 @@
 !apps/web/
 !apps/docs/
 !apps/desktop/CHANGELOG.md
+!apps/relay/
+!crates/wain-relay/
 apps/web/node_modules
 apps/web/.next
 apps/docs/node_modules
 apps/docs/dist
+apps/relay/target
+crates/wain-relay/target
