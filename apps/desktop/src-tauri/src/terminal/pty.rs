@@ -279,14 +279,28 @@ pub(super) async fn kill_all(pids: Vec<u32>) {
         return;
     }
     #[cfg(unix)]
-    {
-        for &pid in &alive {
-            // SAFETY: plain signal delivery.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+    for &pid in &alive {
+        // SAFETY: plain signal delivery.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     }
-    for pid in alive.into_iter().filter(|&p| crate::platform::pid_alive(p)) {
+    kill_after_grace(alive).await;
+}
+
+/// How long a signalled process gets before SIGKILL: wind_down's grace,
+/// since a `claude` cut off mid-refresh signs the whole machine out (#161).
+const GRACE: Duration = Duration::from_secs(5);
+
+/// SIGKILLs whatever of `pids` is still alive once they had [`GRACE`] to
+/// exit, returning early once all have.
+async fn kill_after_grace(pids: Vec<u32>) {
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + GRACE;
+        while std::time::Instant::now() < deadline && pids.iter().any(|&p| crate::platform::pid_alive(p)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    for pid in pids.into_iter().filter(|&p| crate::platform::pid_alive(p)) {
         crate::platform::kill(pid);
     }
 }
@@ -305,9 +319,6 @@ pub(super) async fn kill_tree(shell: u32) {
             // SAFETY: plain signal delivery.
             unsafe { libc::kill(pid as libc::pid_t, signal) };
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    for pid in tree.into_iter().filter(|&p| crate::platform::pid_alive(p)) {
-        crate::platform::kill(pid);
-    }
+    kill_after_grace(tree).await;
 }

@@ -116,12 +116,14 @@ fn a_waited_command_is_not_reported_twice() {
     {
         let mut inner = lock(&term.inner);
         inner.pending = Some(Pending { text: "make".into(), id: "c".into(), at: Instant::now() });
-        inner.waits = 1;
     }
+    let watch = Watch::new(&term);
     ingest(&term, b"\x1b]133;C\x07");
     let fx = ingest(&term, b"\x1b]133;D;0\x07");
     assert!(fx.report.is_none());
     assert_eq!(lock(&term.inner).last_done.as_ref().and_then(|d| d.agent_id.clone()).as_deref(), Some("c"));
+    drop(watch);
+    assert_eq!(lock(&term.inner).waits, 0);
 }
 
 #[test]
@@ -213,7 +215,11 @@ fn attach_replies_with_the_scrollback_then_streams() {
     let (replies, mut answers) = tokio::sync::mpsc::unbounded_channel();
     let args = json!({ "id": term.id, "cols": 100, "rows": 30, "client": "phone", "label": "iPhone", "show": false });
     call(7, &outbox, &replies, "terminal_attach", args, |answer| serde_json::to_string(&answer.unwrap()).unwrap());
-    let snapshot: Value = serde_json::from_str(&answers.try_recv().unwrap()).unwrap();
+    assert!(answers.try_recv().is_err(), "the attach reply went around the outbox");
+    // Output landing before the writer runs still comes after the snapshot.
+    ingest(&term, b" after");
+    let frames = take(&outbox);
+    let snapshot: Value = serde_json::from_str(&frames[0]).unwrap();
     assert_eq!(snapshot["start"], 0);
     let items = snapshot["items"].as_array().unwrap();
     assert_eq!(items[0]["data"], "before");
@@ -221,8 +227,7 @@ fn attach_replies_with_the_scrollback_then_streams() {
     // Not shown, so the size stays the driver's.
     assert_eq!(snapshot["info"]["cols"], 80);
 
-    ingest(&term, b" after");
-    assert_eq!(output(&events(take(&outbox))), " after");
+    assert_eq!(output(&events(frames[1..].to_vec())), " after");
 
     connection_closed(7);
     ingest(&term, b"!");
@@ -531,4 +536,19 @@ fn answers_to_the_agent_are_masked_whole() {
     };
     assert!(!output.contains(token) && !data.to_string().contains(token), "{output} {data}");
     assert_eq!(data["lastCommand"], "echo [secret GitHub token]");
+}
+
+/// A kill gives the grace only to what is still running: a process that
+/// exits on SIGTERM is not held for all of it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kill_returns_once_everything_exited() {
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    // Reaped as the shell or launchd would, or it lingers as a zombie.
+    let reaper = std::thread::spawn(move || child.wait());
+    let started = Instant::now();
+    pty::kill_all(vec![pid]).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(!reaper.join().unwrap().unwrap().success());
 }

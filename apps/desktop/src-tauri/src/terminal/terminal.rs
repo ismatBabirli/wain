@@ -411,6 +411,9 @@ struct Effects {
 pub struct Outbox {
     pub ready: Notify,
     pending: Mutex<HashMap<String, Sent>>,
+    /// Attach replies, sent ahead of any output: through the writer's own
+    /// channel, output pulled meanwhile could overtake them.
+    first: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1436,13 +1439,6 @@ pub fn call(
                 let mut items = Vec::new();
                 let start = inner.start;
                 let sent = inner.frames(&term.id, start, 0, &mut items).unwrap_or(Sent { at: start, mark: 0 });
-                // Registered with what the snapshot left out, so a split
-                // character still arrives.
-                lock(&outbox.pending).remove(&term.id);
-                if sent.at < inner.end {
-                    lock(&outbox.pending).insert(term.id.clone(), sent);
-                    outbox.ready.notify_one();
-                }
                 let (cols, rows) = (a.cols.unwrap_or(inner.meta.cols), a.rows.unwrap_or(inner.meta.rows));
                 inner.subs.insert(
                     conn,
@@ -1450,7 +1446,18 @@ pub fn call(
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
-                send!(Ok(json!({ "info": info, "start": start, "items": items })));
+                // Queued before the pending entry: `take` drains entries first,
+                // so any entry it finds has its reply waiting to go ahead.
+                lock(&outbox.first).push(reply(Ok(json!({ "info": info, "start": start, "items": items }))));
+                // Registered with what the snapshot left out, so a split
+                // character still arrives.
+                let mut pending = lock(&outbox.pending);
+                pending.remove(&term.id);
+                if sent.at < inner.end {
+                    pending.insert(term.id.clone(), sent);
+                }
+                drop(pending);
+                outbox.ready.notify_one();
                 moved
             };
             if moved {
@@ -1645,7 +1652,7 @@ fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> {
 /// Hands the serve writer every frame pending for its connection.
 pub fn take(outbox: &Outbox) -> Vec<String> {
     let pending: Vec<(String, Sent)> = lock(&outbox.pending).drain().collect();
-    let mut frames = Vec::new();
+    let mut frames = std::mem::take(&mut *lock(&outbox.first));
     for (id, sent) in pending {
         let Some(term) = get(&id) else { continue };
         let mut items = Vec::new();
@@ -1759,11 +1766,11 @@ fn describe(info: &TerminalInfo) -> String {
     line
 }
 
-/// Whether this session may type: never in Plan mode (#270, decision 7).
+/// Whether this session may type, stop or end: never in Plan mode (#270, decision 7).
 async fn may_type(session_id: &str) -> Result<()> {
     let item = store::get_session_index_item(session_id).await?.with_context(|| format!("no session {session_id}"))?;
     if item.permission_mode == crate::events::ApprovalPolicy::Plan {
-        bail!("This session is in Plan mode: you can read terminals but not type into them.");
+        bail!("This session is in Plan mode: you can read terminals, but not type into, stop or end them.");
     }
     Ok(())
 }
@@ -1864,7 +1871,7 @@ enum Settled {
 /// when the command waits on input or the terminal ends.
 async fn wait_on(term: &Arc<Term>, from: u64, text: Option<&str>, target: Option<String>, timeout: Duration) -> Settled {
     let deadline = Instant::now() + timeout;
-    lock(&term.inner).waits += 1;
+    let _watch = Watch::new(term);
     let mut searched = from;
     let settled = loop {
         let notified = term.changed.notified();
@@ -1902,9 +1909,26 @@ async fn wait_on(term: &Arc<Term>, from: u64, text: Option<&str>, target: Option
             () = tokio::time::sleep(left.min(Duration::from_millis(500))) => {}
         }
     };
-    let mut inner = lock(&term.inner);
-    inner.waits = inner.waits.saturating_sub(1);
     settled
+}
+
+/// A wait on a terminal, counted while it lives: a command ending meanwhile
+/// is the wait's to report, not a hidden prompt's, and stopping the turn
+/// stops it. Dropped with a cancelled wait too.
+struct Watch(Arc<Term>);
+
+impl Watch {
+    fn new(term: &Arc<Term>) -> Self {
+        lock(&term.inner).waits += 1;
+        Watch(term.clone())
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.0.inner);
+        inner.waits = inner.waits.saturating_sub(1);
+    }
 }
 
 /// Where a wait for text starts reading: past the line that typed the
@@ -2054,6 +2078,8 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                 Ok(())
             };
             let waited = gate(&term, idle).await?;
+            // Counted before typing: a fast command can end before the wait starts.
+            let _watch = (wait_for.is_some() || wait_exit).then(|| Watch::new(&term));
             let id = uuid::Uuid::now_v7().simple().to_string();
             let (from, name, number) = {
                 let mut inner = lock(&term.inner);
@@ -2183,6 +2209,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             Ok(answer(settled_text(&term, settled, from), json!({ "terminal": term.info() })))
         }
         TerminalAction::Stop { terminal, user_asked } => {
+            may_type(session).await?;
             let term = find(session, terminal.as_deref())?;
             term.agent_touched();
             {
@@ -2201,6 +2228,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             Ok(answer(said, json!({ "terminal": term.info() })))
         }
         TerminalAction::End { terminal, user_asked } => {
+            may_type(session).await?;
             let term = find(session, terminal.as_deref())?;
             let (name, theirs) = {
                 let inner = lock(&term.inner);
