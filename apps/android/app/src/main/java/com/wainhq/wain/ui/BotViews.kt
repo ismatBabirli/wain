@@ -31,7 +31,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.PauseCircle
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,6 +93,8 @@ import com.wainhq.wain.model.verdictOf
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Stall
 import com.wainhq.wain.store.botChat
+import com.wainhq.wain.store.isCloudBot
+import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.botTasks
 import com.wainhq.wain.store.ensureMarks
 import com.wainhq.wain.store.hiddenAsks
@@ -139,8 +147,9 @@ fun BotListRow(
     val asking = (chat?.let { store.isAsking(it) } ?: false) || store.hiddenAsks(store.botTasks(store.botChat(server, bot))).isNotEmpty()
     val isUnread = item?.status == "completed"
     val preview = chat?.let { store.botState.previews[it] }
-    // Faded while its machine is out of reach: the row is the last thing it said.
-    val away = server in store.lost
+    // Faded while its machine is out of reach: the row is the last thing it said. A Cloud machine
+    // asleep is normal, and wakes on a send.
+    val away = store.offline(server)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(Wain.Radius.md))
             .background(if (pressed) Wain.raised else Color.Transparent)
@@ -163,8 +172,11 @@ fun BotListRow(
                 BellTitle(
                     label, store.chatSetting(server, chat?.id, bot.id), Wain.Font.body.copy(fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal),
                     Modifier.weight(1f),
-                )
-                if (server in store.lost) Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(14.dp), tint = Wain.tertiary)
+                ) {
+                    // A bot on its own Cloud machine (#258).
+                    if (store.isCloudBot(server)) Icon(Icons.Outlined.Cloud, "On Cloud", Modifier.padding(start = 6.dp).size(14.dp), tint = Wain.tertiary)
+                }
+                if (away) Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(14.dp), tint = Wain.tertiary)
                 else parseDate(item?.modified)?.let { Text(shortAge(it), style = Wain.Font.footnote.copy(color = Wain.tertiary)) }
             }
             // No line at all with nothing to say, so the name sits level with the face.
@@ -250,6 +262,48 @@ private fun RoutineLabel(tag: com.wainhq.wain.model.RoutineTag, open: () -> Unit
     ) {
         Glyph24(14.dp) { routinesGlyph(Wain.tertiary, false) }
         Text(listOfNotNull(tag.name, at).joinToString(" · "), style = Wain.Font.footnote.copy(fontSize = 12.sp, lineHeight = 16.sp, color = Wain.tertiary), maxLines = 1)
+    }
+}
+
+/** A routine's run (#258): its name over the prompt it was given, in the reader's blue, since the reader wrote it. */
+@Composable
+private fun RoutinePrompt(name: String, prompt: String) {
+    Column(Modifier.fillMaxWidth().padding(start = 56.dp), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("$name · routine", Modifier.padding(end = 6.dp), style = Wain.Font.footnote.copy(fontSize = 12.sp, lineHeight = 16.sp, color = Wain.tertiary))
+        ClampedText(
+            prompt, Wain.Font.body.copy(color = Wain.onSent),
+            Modifier.clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp)).background(Wain.sent).padding(horizontal = 14.dp, vertical = 10.dp),
+        )
+    }
+}
+
+/**
+ * A notice in a bot's chat; on a bot on Cloud, one of its machine's lines (#258), marked by kind:
+ * the deletion warning an amber card, the rest a muted line behind their icon. Others draw plain.
+ */
+@Composable
+fun CloudBotLineRow(text: String, kind: String?) {
+    val words = Wain.Font.subhead.copy(fontSize = 14.sp, lineHeight = 20.sp)
+    if (kind == "deletes") {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Wain.mark.copy(alpha = 0.18f)).padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(Icons.Outlined.WarningAmber, null, Modifier.padding(top = 1.dp).size(18.dp), tint = Wain.mark)
+            Text(text, Modifier.weight(1f), style = words)
+        }
+        return
+    }
+    val icon = when (kind) {
+        "skipped" -> Icons.Outlined.PauseCircle
+        "waiting" -> Icons.Outlined.Schedule
+        "deleted" -> Icons.Outlined.Delete
+        "info" -> Icons.Outlined.Info
+        else -> null
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        icon?.let { Icon(it, null, Modifier.padding(top = 2.dp).size(16.dp), tint = Wain.tertiary) }
+        Text(text, Modifier.weight(1f), style = words.copy(color = Wain.secondary))
     }
 }
 
@@ -423,6 +477,8 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
             is BotItem.Restart -> RestartLine(item.cut)
             is BotItem.Notify -> NotifySetLine(key.server, item.set)
             is BotItem.CloudLost -> CloudLostLine(item.lost)
+            is BotItem.Routine -> RoutinePrompt(item.name, item.prompt)
+            is BotItem.Line -> CloudBotLineRow(item.text, item.kind)
             is BotItem.SignedIn -> SignedInLine(item.harness)
             is BotItem.Sent -> {}
         }

@@ -3,16 +3,17 @@ package com.wainhq.wain.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,12 +24,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.UnfoldMore
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -47,19 +51,36 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.wainhq.wain.model.CloudBots
+import com.wainhq.wain.model.CloudOrg
+import com.wainhq.wain.model.CloudState
+import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.Blobatar
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.AgentPick
+import com.wainhq.wain.store.CloudBotStep
+import com.wainhq.wain.store.botCloud
+import com.wainhq.wain.store.cloudBotStepLine
+import com.wainhq.wain.store.isCloudBot
+import com.wainhq.wain.store.refreshCloud
+import com.wainhq.wain.store.startCloudBot
 import com.wainhq.wain.store.botChat
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.BotAvatar
@@ -98,7 +119,8 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
-    val connected = store.live.filter { store.serverState[it.id] == ConnState.Connected }
+    // Cloud machines are never picked as a machine: Cloud is its own choice.
+    val connected = store.live.filter { store.serverState[it.id] == ConnState.Connected && it.cloud == null }
     val chatOf = editing?.let { (s, b) -> store.botChat(s, b).lastOrNull() }
 
     var name by remember { mutableStateOf(editing?.second?.name ?: "") }
@@ -116,18 +138,31 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
     var agents by remember { mutableStateOf(emptyList<Agent>()) }
     var models by remember { mutableStateOf(emptyList<Model>()) }
     var allModels by remember { mutableStateOf(false) }
-    var serverMenu by remember { mutableStateOf(false) }
-    val target = server
+    // A bot on its own Cloud machine (#258): offered only where the account's server says bots on Cloud exist.
+    LaunchedEffect(Unit) { if (editing == null) store.refreshCloud(null) }
+    val cloudState = if (editing == null) store.botCloud else null
+    var onCloud by remember { mutableStateOf(false) }
+    var cloudOrgId by remember { mutableStateOf<String?>(null) }
+    var cloudSize by remember { mutableStateOf<String?>(null) }
+    var step by remember { mutableStateOf<CloudBotStep?>(null) }
+    val cloudOrg = cloudState?.let { st -> st.orgs.orEmpty().firstOrNull { it.id == cloudOrgId } ?: CloudBots.payer(st) }
+    val size = cloudSize ?: cloudState?.let { st -> cloudOrg?.let { CloudBots.startSize(st, it) } }
+    val cloudPicked = onCloud && cloudState != null
+    // On Cloud the agents and models are read from the account's server: the machine isn't there yet.
+    val target = if (cloudPicked) store.cloud.server else server
 
     // The agents up on the bot's machine, then the picked one's models, each read checked against the pick it was for.
-    LaunchedEffect(target) {
+    LaunchedEffect(target, cloudPicked) {
         target ?: return@LaunchedEffect
         agents = runCatching { store.call(target, "agent_availability").arr }.getOrDefault(emptyList()).mapNotNull {
-            Agent(it["harness"].str ?: return@mapNotNull null, it["label"].str ?: "", it["available"].bool ?: false)
+            val h = it["harness"].str ?: return@mapNotNull null
+            // A Cloud machine carries both, whatever this one has installed.
+            if (cloudPicked) Agent(h, it["label"].str ?: "", true).takeIf { h in cloudAgents }
+            else Agent(h, it["label"].str ?: "", it["available"].bool ?: false)
         }
         if (agents.none { it.harness == harness && it.available }) agents.firstOrNull { it.available }?.let { harness = it.harness; modelId = "" }
     }
-    LaunchedEffect(target, harness) {
+    LaunchedEffect(target, cloudPicked, harness) {
         target ?: return@LaunchedEffect
         val read = runCatching { decodeList<Model>(store.call(target, "list_models", jsonOf("harness" to harness))) }.getOrDefault(emptyList())
         models = read
@@ -142,7 +177,18 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
         error = null
         try {
             val face = jsonOf("shape" to avatar.shape, "hue" to avatar.hue)
-            if (editing != null) {
+            val org = cloudOrg
+            if (editing == null && cloudPicked && org != null && size != null) {
+                val model = models.firstOrNull { it.id == modelId }
+                val onIt = store.startCloudBot(trimmed, avatar, org.id, size, chat = arrayOf(
+                    "harness" to harness, "model" to modelId, "effort" to model?.let { Picks.usableEffort(it, effort) },
+                    "permissionMode" to Picks.stanceFor(harness, "auto"), "fast" to false, "device" to "android",
+                )) { step = it }
+                if (store.connection(onIt.server)?.welcome?.isApp != true) com.wainhq.wain.store.Analytics.botCreated(null, harness)
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                close()
+                onIt.chat?.let { started(SessionKey(onIt.server, it.sessionId)) }
+            } else if (editing != null) {
                 store.call(at, "edit_bot", jsonOf("id" to editing.second.id, "name" to trimmed, "avatar" to face))
                 val item = chatOf?.let { store.items[it] }
                 if (chatOf != null && item != null) {
@@ -182,6 +228,7 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
             error = e.message ?: "Couldn't save the bot."
         } finally {
             busy = false
+            step = null
         }
     }
 
@@ -190,7 +237,8 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Cancel", Modifier.clip(CircleShape).clickable(enabled = !busy, onClick = close).padding(12.dp), style = Wain.Font.body.copy(color = Wain.secondary))
                 Text(if (editing == null) "New bot" else "Edit bot", Modifier.weight(1f), style = Wain.Font.headline, textAlign = TextAlign.Center)
-                val ready = name.isNotBlank() && !busy && target != null && harness.isNotEmpty()
+                val payable = !cloudPicked || (cloudOrg != null && CloudBots.refusal(cloudOrg) == null && size != null)
+                val ready = name.isNotBlank() && !busy && target != null && harness.isNotEmpty() && payable
                 Box(Modifier.clip(CircleShape).clickable(enabled = ready) { scope.launch { submit() } }.padding(12.dp)) {
                     if (busy) CircularProgressIndicator(Modifier.size(18.dp), color = Wain.text, strokeWidth = 2.dp)
                     else Text(if (editing == null) "Create" else "Save", style = Wain.Font.pill.copy(color = if (ready) Wain.text else Wain.tertiary))
@@ -249,27 +297,134 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
                     val current = Picks.usableEffort(model, effort)
                     for (e in model.efforts) BotPickChip(Picks.effortLabels[e] ?: e, e == current) { effort = e }
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Runs on", style = Wain.Font.footnote.copy(color = Wain.tertiary))
-                    val pickable = editing == null && connected.size > 1 && made == null
-                    Box {
-                        Row(
-                            Modifier.clip(CircleShape).clickable(enabled = pickable) { serverMenu = true }.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(Icons.Outlined.Dns, null, Modifier.size(13.dp), tint = Wain.secondary)
-                            Text(target?.let { store.name(it) } ?: "No server connected", style = Wain.Font.subhead.copy(color = Wain.secondary))
-                            if (pickable) Icon(Icons.Filled.UnfoldMore, null, Modifier.size(14.dp), tint = Wain.secondary)
-                        }
-                        DropdownMenu(serverMenu, { serverMenu = false }, containerColor = Wain.raised) {
-                            for (s in connected) DropdownMenuItem({ Text(s.name) }, onClick = { server = s.id; serverMenu = false })
-                        }
-                    }
-                }
+                val editingCloud = editing != null && store.isCloudBot(editing.first)
+                BotWhere(
+                    machines = connected.map { it.id to it.name },
+                    picked = server, machine = if (editingCloud) null else server?.let { store.name(it) },
+                    pickable = editing == null && made == null && !busy && (connected.size > 1 || cloudState != null),
+                    cloud = cloudState, onCloud = cloudPicked || editingCloud, org = cloudOrg, size = size,
+                    pickMachine = { server = it; onCloud = false },
+                    pickCloud = { onCloud = true },
+                    pickOrg = { cloudOrgId = it.id; cloudSize = null },
+                    pickSize = { cloudSize = it },
+                )
+                step?.let { Text(cloudBotStepLine(it, name.trim(), harness), style = Wain.Font.footnote.copy(color = Wain.secondary), textAlign = TextAlign.Center) }
                 error?.let { Text(sentence(it), style = Wain.Font.subhead.copy(color = Wain.destructive), textAlign = TextAlign.Center) }
             }
         }
     }
+}
+
+/** The agents a bot on Cloud can run on. */
+private val cloudAgents = setOf("claude_code", "codex")
+
+/**
+ * Where a new bot runs, under the form: Runs on, and with Cloud picked its Organization and Size,
+ * three inline menus as the board draws them; at the largest text, labelled rows stacked full width.
+ * `machine` null with `onCloud` says Cloud on an edit, which moves nothing.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BotWhere(
+    machines: List<Pair<String, String>>, picked: String?, machine: String?, pickable: Boolean,
+    cloud: CloudState?, onCloud: Boolean, org: CloudOrg?, size: String?,
+    pickMachine: (String) -> Unit, pickCloud: () -> Unit, pickOrg: (CloudOrg) -> Unit, pickSize: (String) -> Unit,
+) {
+    val large = LocalDensity.current.fontScale >= 1.5f
+    val payer = cloud?.let { CloudBots.payer(it) }
+    val cloudLine = cloud?.orgs.orEmpty().firstOrNull()?.let { CloudBots.refusal(it) }
+    val pickers: @Composable () -> Unit = {
+        BotWherePicker("Runs on", if (onCloud) "Cloud" else machine ?: "No server connected", large, pickable,
+            lead = { side -> Icon(if (onCloud) (if (large) Icons.Outlined.Cloud else Icons.Filled.Cloud) else Icons.Outlined.Dns, null, Modifier.size(side), tint = if (onCloud) Wain.text else Wain.secondary) },
+        ) { done ->
+            for ((id, name) in machines) DropdownMenuItem(
+                { Text(name, style = Wain.Font.body) }, { pickMachine(id); done() },
+                leadingIcon = { Icon(Icons.Outlined.Dns, null, Modifier.size(20.dp), tint = Wain.secondary) },
+                trailingIcon = { if (!onCloud && id == picked) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
+            )
+            if (cloud != null) {
+                if (machines.isNotEmpty()) HorizontalDivider(color = Wain.hairline)
+                // Greyed with why where no org can pay for one.
+                MenuChoice("Cloud", if (payer == null) cloudLine else null, enabled = payer != null, chosen = onCloud,
+                    lead = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = if (payer != null) Wain.secondary else Wain.tertiary) }) { pickCloud(); done() }
+            }
+        }
+        if (onCloud && cloud != null && org != null) {
+            BotWherePicker("Organization", org.name, large, true, lead = { side -> OrgBadge(org.id, org.name, side + 2.dp) }) { done ->
+                for (o in cloud.orgs.orEmpty()) {
+                    val why = CloudBots.refusal(o)
+                    MenuChoice(o.name, why, enabled = why == null, chosen = o.id == org.id, lead = { OrgBadge(o.id, o.name, 22.dp) }) { pickOrg(o); done() }
+                }
+            }
+            val sizes = cloud.sizes.orEmpty()
+            BotWherePicker("Size", CloudText.sizeName(size, sizes).orEmpty(), large, true) { done ->
+                for (sz in sizes) {
+                    val why = org.blocked?.get(sz.id)
+                    MenuChoice(sz.name, why, enabled = why == null, chosen = sz.id == size) { pickSize(sz.id); done() }
+                }
+            }
+        }
+    }
+    if (large) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) { pickers() }
+    else FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(12.dp)) { pickers() }
+}
+
+/** One of New bot's where-menus: its label over its pick, or at the largest text a labelled full-width row. TalkBack reads "Size, 4 vCPU · 8 GB". */
+@Composable
+private fun BotWherePicker(
+    label: String, value: String, large: Boolean, enabled: Boolean,
+    lead: (@Composable (Dp) -> Unit)? = null, menu: @Composable ColumnScope.(done: () -> Unit) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    val reads = Modifier.semantics(mergeDescendants = true) {
+        contentDescription = "$label, $value"
+        role = Role.Button
+        if (!enabled) disabled()
+    }
+    if (large) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(label, Modifier.padding(horizontal = 4.dp).clearAndSetSemantics {}, style = Wain.Font.footnote.copy(color = Wain.secondary))
+        Box {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(Wain.Radius.xl)).background(Wain.page)
+                    .border(1.dp, Wain.hairline, RoundedCornerShape(Wain.Radius.xl)).clickable(enabled = enabled) { open = true }
+                    .then(reads).padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                lead?.invoke(28.dp)
+                Text(value, Modifier.weight(1f), style = Wain.Font.subhead.copy(fontFeatureSettings = "tnum"))
+                if (enabled) Glyph24(28.dp) { strokeGlyph("m7 10 5 5 5-5", Wain.secondary, 2f) }
+            }
+            DropdownMenu(open, { open = false }, containerColor = Wain.raised) { menu { open = false } }
+        }
+    } else Box {
+        Column(
+            Modifier.clip(RoundedCornerShape(Wain.Radius.sm)).clickable(enabled = enabled) { open = true }.then(reads).padding(horizontal = 4.dp, vertical = 2.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(label, style = Wain.Font.footnote.copy(color = Wain.secondary, lineHeight = 17.sp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                lead?.invoke(14.dp)
+                Text(value, style = Wain.Font.subhead.copy(lineHeight = 19.sp, fontFeatureSettings = "tnum"))
+                if (enabled) Glyph24(14.dp) { strokeGlyph("m7 10 5 5 5-5", Wain.secondary, 1.8f) }
+            }
+        }
+        DropdownMenu(open, { open = false }, containerColor = Wain.raised) { menu { open = false } }
+    }
+}
+
+/** A menu row with the line saying why it's greyed, and a check on the one picked. */
+@Composable
+fun MenuChoice(label: String, line: String?, enabled: Boolean, chosen: Boolean, lead: (@Composable () -> Unit)? = null, pick: () -> Unit) {
+    DropdownMenuItem(
+        {
+            Column(Modifier.padding(vertical = if (line != null) 6.dp else 0.dp)) {
+                Text(label, style = Wain.Font.body.copy(color = if (enabled) Wain.text else Wain.tertiary))
+                line?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.tertiary)) }
+            }
+        },
+        pick, enabled = enabled, leadingIcon = lead,
+        trailingIcon = { if (chosen) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
+    )
 }
 
 /** When an edit's pick lands: with the next message, another agent moving the chat. */
@@ -301,7 +456,8 @@ private suspend fun create(store: com.wainhq.wain.store.Store, at: String, name:
 private fun BotPickRow(title: String, note: String? = null, chips: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, style = Wain.Font.footnote.copy(color = Wain.tertiary))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { chips() }
+        // Wraps at the largest text, as the 200% board draws it.
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { chips() }
         note?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.tertiary)) }
     }
 }

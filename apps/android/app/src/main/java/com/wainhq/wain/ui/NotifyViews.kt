@@ -66,13 +66,14 @@ fun BellGlyph(muted: Boolean, size: Dp = 14.dp, tint: Color = Wain.secondary) {
  * "Designer, muted"; the name gives way first, so the bell is never cut.
  */
 @Composable
-fun BellTitle(name: String, setting: ChatSetting?, style: TextStyle, modifier: Modifier = Modifier, bell: Dp = 14.dp) {
+fun BellTitle(name: String, setting: ChatSetting?, style: TextStyle, modifier: Modifier = Modifier, bell: Dp = 14.dp, after: @Composable () -> Unit = {}) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Text(name, Modifier.weight(1f, fill = false), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (setting != null) {
             Spacer(Modifier.width(5.dp))
             Column(Modifier.semantics { contentDescription = NotifyWords.label(setting).lowercase() }) { BellGlyph(setting.muted, bell) }
         }
+        after()
     }
 }
 

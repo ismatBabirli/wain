@@ -51,12 +51,19 @@ struct TemplateSheet: View {
     @State private var adding: String?
     @State private var error: String?
     @State private var height: CGFloat = 500
+    /// Cloud picked (#258): who pays and how big. Nil adds the bot on `target`.
+    @State private var cloud: BotCloudPick?
+    @State private var step: CloudBotStep?
 
-    private var connected: [Server] { store.machines.filter { store.serverState[$0.id] == .connected } }
+    /// A Cloud machine is a task's or a bot's own, never one to add a bot to.
+    private var connected: [Server] {
+        store.machines.filter { store.serverState[$0.id] == .connected && store.cloudMachine(of: $0.id) == nil }
+    }
     private var target: UUID? {
         connected.first { $0.id == picked }?.id ?? Store.templateMachine(store.allBots, connected: connected.map(\.id))
     }
-    private var blocked: String? { store.templatesBlocked(target) }
+    private var offersCloud: CloudState? { CloudBotText.shown(store.cloud.state) ? store.cloud.state : nil }
+    private var blocked: String? { cloud == nil ? store.templatesBlocked(target) : nil }
 
     var body: some View {
         ScrollView {
@@ -70,6 +77,10 @@ struct TemplateSheet: View {
                     }
                 }
                 .padding(.horizontal, Theme.Space.l)
+                if let step, adding != nil {
+                    Text(words(step)).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20)
+                }
                 if let error {
                     Text(sentence(error)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20)
@@ -91,6 +102,17 @@ struct TemplateSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.card)
         .interactiveDismissDisabled(adding != nil)
+        .task { await store.cloud.refresh(store, repo: nil) }
+    }
+
+    /// The desktop's start steps, said while Add is out on Cloud.
+    private func words(_ step: CloudBotStep) -> String {
+        let name = botTemplates.first { $0.id == adding }?.name ?? "the bot"
+        switch step {
+        case .machine: return "Making \(name)'s machine"
+        case .copy: return "Copying its instructions and memory"
+        case .agent: return "Starting \(name)"
+        }
     }
 
     private var header: some View {
@@ -114,10 +136,16 @@ struct TemplateSheet: View {
     /// The machine Add makes the bot on: a menu while two or more are up, else said, with why
     /// Add is off where it is.
     @ViewBuilder private var machine: some View {
-        let switchable = connected.count > 1 && adding == nil
+        let switchable = (connected.count > 1 || offersCloud != nil) && adding == nil
+        let words = cloud.map { CloudBotText.on($0, offersCloud?.sizes ?? []) } ?? blocked ?? "On \(target.map(store.name(of:)) ?? "")"
         let line = HStack(spacing: 10) {
-            ServerIcon().frame(width: 18, height: 18).foregroundStyle(Theme.secondary)
-            Text(blocked ?? "On \(target.map(store.name(of:)) ?? "")")
+            if cloud != nil {
+                Image(systemName: "cloud").font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.secondary)
+                    .frame(width: 20, height: 20)
+            } else {
+                ServerIcon().frame(width: 18, height: 18).foregroundStyle(Theme.secondary)
+            }
+            Text(words)
                 .font(TypeStyle(14, 20, .medium, .subheadline))
                 .foregroundStyle(Theme.text)
                 .multilineTextAlignment(.leading)
@@ -130,17 +158,13 @@ struct TemplateSheet: View {
         .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if switchable {
-                Menu {
-                    Picker("Machine", selection: Binding(get: { target }, set: { picked = $0 })) {
-                        ForEach(connected) { Text($0.name).tag(Optional($0.id)) }
-                    }
-                } label: { line }
+                Menu { machineItems } label: { line }
                 .accessibilityLabel("Machine")
-                .accessibilityValue(blocked ?? target.map(store.name(of:)) ?? "")
+                .accessibilityValue(words)
             } else {
                 line.accessibilityElement(children: .combine)
             }
-            if target == nil {
+            if target == nil && cloud == nil {
                 Button("Open Machines", action: machines)
                     .font(TypeStyle(14, 20, .semibold, .subheadline))
                     .foregroundStyle(Theme.text)
@@ -148,6 +172,49 @@ struct TemplateSheet: View {
                     .frame(minHeight: 44)
                     .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.md, style: .continuous))
                     .buttonStyle(.plain)
+            }
+        }
+    }
+
+    /// The machines up, then Cloud with its organization and size once picked. An org that
+    /// can't pay, and a size past its plan, are listed greyed with why.
+    @ViewBuilder private var machineItems: some View {
+        ForEach(connected) { s in
+            Button { cloud = nil; picked = s.id } label: {
+                if cloud == nil && s.id == target { Label(s.name, systemImage: "checkmark") } else { Text(s.name) }
+            }
+        }
+        if let state = offersCloud {
+            if let first = CloudBotText.pick(state) {
+                Button { if cloud == nil { cloud = first } } label: {
+                    if cloud != nil { Label("Cloud", systemImage: "checkmark") } else { Text("Cloud") }
+                }
+            } else {
+                Button {} label: { Text("Cloud"); Text("Bots on Cloud need Plus or Pro") }.disabled(true)
+            }
+            if let pick = cloud {
+                Menu("Organization") {
+                    ForEach(state.orgs ?? []) { org in
+                        if let why = CloudBotText.refusal(org) {
+                            Button {} label: { Text(org.name); Text(why) }.disabled(true)
+                        } else {
+                            Button { cloud = BotCloudPick(org: org, size: CloudBotText.startSize(state, org)) } label: {
+                                if org.id == pick.org.id { Label(org.name, systemImage: "checkmark") } else { Text(org.name) }
+                            }
+                        }
+                    }
+                }
+                Menu("Size") {
+                    ForEach(state.sizes ?? []) { size in
+                        if let why = pick.org.blocked?[size.id] {
+                            Button {} label: { Text(size.name); Text(why) }.disabled(true)
+                        } else {
+                            Button { cloud?.size = size.id } label: {
+                                if size.id == pick.size { Label(size.name, systemImage: "checkmark") } else { Text(size.name) }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -210,6 +277,7 @@ struct TemplateSheet: View {
     }
 
     private func add(_ t: BotTemplate) async {
+        if let pick = cloud { return await addOnCloud(t, pick) }
         guard adding == nil, blocked == nil, let at = target else { return }
         adding = t.id
         error = nil
@@ -224,6 +292,25 @@ struct TemplateSheet: View {
             Haptic.success()
             dismiss()
             added(at, bot)
+        } catch {
+            self.error = error.localizedDescription
+            Haptic.error()
+        }
+    }
+
+    /// The template's bot on its own Cloud machine; its chat starts with its first message.
+    private func addOnCloud(_ t: BotTemplate, _ pick: BotCloudPick) async {
+        guard adding == nil else { return }
+        adding = t.id
+        error = nil
+        defer { adding = nil; step = nil }
+        do {
+            let made = try await store.startCloudBot(name: t.name, avatar: t.avatar, pick: pick, template: t.id) { step = $0 }
+            let bot = store.bots[made.server]?.first { $0.id == made.bot.id } ?? made.bot
+            Analytics.botCreated(template: t.id)
+            Haptic.success()
+            dismiss()
+            added(made.server, bot)
         } catch {
             self.error = error.localizedDescription
             Haptic.error()

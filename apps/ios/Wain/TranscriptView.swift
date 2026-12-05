@@ -78,6 +78,7 @@ struct TranscriptView: View {
                             Task { await store.cancelQueued(key) }
                         } : nil)
                     }
+                    if bot != nil { cloudFoot(chat) }
                     // Turns held but the refresh failed: what is on screen may be missing newer messages.
                     if transcript != nil, let error = store.transcriptErrors[key] {
                         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
@@ -264,11 +265,29 @@ struct TranscriptView: View {
         }
     }
 
+    /// A bot on Cloud's line from its machine's listing, at the chat's foot where the log does not
+    /// end on it already: a machine paused or deleted cannot post its own (#258).
+    @ViewBuilder private func cloudFoot(_ chat: [BotItem]) -> some View {
+        let m = store.cloudBot(of: key.server).flatMap { store.cloud.machines[$0.machine] }
+        let posted = chat.reversed().lazy.compactMap { item -> String? in
+            if case .line(_, _, let text, _) = item { text } else { nil }
+        }.first
+        if let line = m?.bot?.line, posted != line.text {
+            if line.kind == "deleted", let at = m?.deletedAt.flatMap(parseDate) {
+                Text(chatTime(at)).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                    .frame(maxWidth: .infinity).padding(.top, Theme.Space.s)
+            }
+            CloudBotLineRow(kind: CloudBotText.kind(line), text: line.text)
+        }
+    }
+
     /// A task's title over where it runs, its project and its machine; a bot's chip.
     @ViewBuilder private var title: some View {
         if let bot = store.bot(key) {
             let tasks = store.botTasks(store.botChat(key.server, bot)).filter { store.items[$0]?.aside != true }.count
-            BotTitle(bot: bot, subtitle: botSubtitle(machine: store.name(of: key.server), tasks: tasks),
+            let cloud = store.cloudBot(of: key.server)
+            BotTitle(bot: bot, subtitle: cloud.map { CloudBotText.header(store.cloud.machines[$0.machine]) }
+                         ?? botSubtitle(machine: store.name(of: key.server), tasks: tasks),
                      bell: store.chatSetting(key.server, key.id, bot: bot.id),
                      open: { showingTasks = true }, edit: { editingBot = true })
         } else {

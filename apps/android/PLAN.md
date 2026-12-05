@@ -213,6 +213,11 @@ reads and drives it over the same WebSocket the desktop and iOS use
   start steps (`Route.CloudStart`) and lands on the relayed machine. A Cloud
   machine is never offline, a send wakes it, and Machines and Settings leave
   it out. No prices on the phone.
+- **Bots on Wain Cloud** (#258, `StoreCloud.kt`'s `startCloudBot`): New bot
+  and the templates offer Cloud with organization and size, a bot's machine
+  rides `share_machines` marked `bot`, so it is the bot's server and never a
+  machine, and Settings → Cloud has the Bots section. Rules as iOS's
+  `CloudBotText`.
 
 Left for the tasks building on this: creating, editing or running a routine
 from the phone (the wire has list, pause and delete), the rest of Settings,

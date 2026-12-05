@@ -60,7 +60,12 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.cardAsks
 import com.wainhq.wain.model.leadsCard
 import com.wainhq.wain.model.Shot
+import com.wainhq.wain.model.CloudBots
 import com.wainhq.wain.model.botItems
+import com.wainhq.wain.model.withCloudLine
+import com.wainhq.wain.store.cloudMachine
+import com.wainhq.wain.store.isCloudBot
+import com.wainhq.wain.store.loadCloudMachines
 import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.model.botRows
 import com.wainhq.wain.model.botShots
@@ -121,7 +126,13 @@ fun BotChatScreen(
     val complete = store.transcripts[segments[0]]?.olderBefore == null && hidden == null
     // An agent switch draws nothing between them: the reader just picked the agent (#1417).
     val runs = store.items.filter { (k, v) -> k.server == key.server && v.routineRun != null }.keys.map { it.id }.toSet()
-    val items = segments.flatMap { botItems(store.transcripts[it]?.events.orEmpty(), runs) }
+    // A bot on its own Cloud machine (#258): its listing names its org, and carries the one line
+    // a paused or deleted machine can't post itself, added at the foot.
+    val onCloud = store.isCloudBot(key.server)
+    val cloudId = store.cloudMachine(key.server)?.takeIf { onCloud }
+    LaunchedEffect(cloudId) { if (cloudId != null) store.loadCloudMachines(store.servers.firstOrNull { it.id == key.server }?.via?.parent) }
+    val cloudMachine = cloudId?.let { store.cloud.machines[it] }
+    val items = withCloudLine(segments.flatMap { botItems(store.transcripts[it]?.events.orEmpty(), runs) }, cloudMachine)
     val rows = botRows(items)
 
     // Where unread replies begin, settled once so reading the chat never moves it.
@@ -187,7 +198,7 @@ fun BotChatScreen(
                     Column(Modifier.weight(1f).clip(RoundedCornerShape(Wain.Radius.md)).clickable(onClickLabel = "Tasks") { showingTasks = true }
                         .padding(horizontal = 4.dp, vertical = 2.dp)) {
                         BellTitle(bot.name, store.chatSetting(key.server, key.id, bot.id), Wain.Font.body.copy(fontSize = 18.sp, lineHeight = 24.sp))
-                        Text("$machine · ${if (taskCount == 0) "No tasks" else plural(taskCount, "task")}",
+                        Text(if (onCloud) CloudBots.subtitle(cloudMachine) else "$machine · ${if (taskCount == 0) "No tasks" else plural(taskCount, "task")}",
                             style = Wain.Font.footnote.copy(fontSize = 12.sp, lineHeight = 16.sp, color = Wain.secondary), maxLines = 1)
                     }
                     // The list's long press, here too (#196's A1): a bot moves to a group from its chat.

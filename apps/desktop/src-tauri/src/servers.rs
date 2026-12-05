@@ -1853,10 +1853,12 @@ pub async fn start_cloud_machine(sandbox: String) -> Result<String, String> {
     reached
 }
 
-/// Wakes the task machine `sandbox` for a client of the Mac's server
+/// Wakes the task or bot machine `sandbox` for a client of the Mac's server
 /// (`wake_cloud_machine`), through the app's own connection while it is open.
 pub async fn wake_cloud_machine(sandbox: String) -> Result<(), String> {
-    let id = conns().iter().find(|c| c.saved.cloud.as_deref() == Some(sandbox.as_str())).map(|c| c.saved.id.clone());
+    // A bot's own machine too (#258), saved by its `cloud_machine`.
+    let is = |c: &Conn| c.saved.cloud.as_deref().or(c.saved.cloud_machine.as_deref()) == Some(sandbox.as_str());
+    let id = conns().iter().find(|c| is(c)).map(|c| c.saved.id.clone());
     match id {
         Some(id) => wake(id, false).await,
         None => Err("Wain Cloud no longer has that machine.".into()),

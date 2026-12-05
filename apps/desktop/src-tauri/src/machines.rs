@@ -159,9 +159,20 @@ async fn write(list: &[Saved]) -> Result<(), String> {
 /// bot's Tasks tab finds a task one hop further away.
 pub async fn sharing() -> Value {
     let on = crate::settings::read().await.share_machines;
-    let machines: Vec<Value> =
-        relayed(on).await.iter().map(|s| json!({ "id": s.id, "name": s.name, "cloud": s.cloud })).collect();
+    let machines: Vec<Value> = relayed(on).await.iter().map(shared_entry).collect();
     json!({ "on": on, "machines": machines })
+}
+
+/// One machine as [`sharing`] lists it. `cloud` is its Wain Cloud machine's
+/// id either way it was added, and `bot` marks a bot's own (#258), which a
+/// phone draws as that bot's machine and never offers for a task.
+fn shared_entry(s: &Saved) -> Value {
+    let cloud = s.cloud.as_ref().or(s.cloud_machine.as_ref());
+    let mut entry = json!({ "id": s.id, "name": s.name, "cloud": cloud });
+    if s.cloud_machine.is_some() {
+        entry["bot"] = json!(true);
+    }
+    entry
 }
 
 /// The machines a client reaches through this server, with sharing `on` or off.
@@ -174,11 +185,13 @@ async fn relayed(on: bool) -> Vec<Saved> {
 }
 
 /// [`relayed`]'s rule on a list in hand: every machine on with sharing on,
-/// else the ones in `tasks`, and never one turned off. A Wain Cloud task's
-/// machine always: it is the signed-in user's own task, which their phone
-/// reaches through this server whatever sharing says (#256).
+/// else the ones in `tasks`, and never one turned off. A Wain Cloud machine
+/// always, a task's or a bot's own: it is the signed-in user's, which their
+/// phone reaches through this server whatever sharing says (#256, #258).
 fn relayable(list: Vec<Saved>, on: bool, tasks: &std::collections::HashSet<String>) -> Vec<Saved> {
-    list.into_iter().filter(|s| !s.off && (on || tasks.contains(&s.id) || s.cloud.is_some())).collect()
+    list.into_iter()
+        .filter(|s| !s.off && (on || tasks.contains(&s.id) || s.cloud.is_some() || s.cloud_machine.is_some()))
+        .collect()
 }
 
 /// The switch on Settings → Servers and `wain machine share`.
@@ -535,6 +548,18 @@ async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<Socket,
         }
     }
     admit(&url, token).await.map(|(ws, _)| ws)
+}
+
+/// Wakes the Cloud machine this server added as `cloud_machine` (#258), for a
+/// phone's send to a paused bot, once it admits.
+pub async fn wake_added(cloud_machine: &str) -> Result<(), String> {
+    let saved = load()
+        .await
+        .into_iter()
+        .find(|s| s.cloud_machine.as_deref() == Some(cloud_machine))
+        .ok_or("Wain Cloud no longer has that machine.")?;
+    let (_, token) = reach(&saved).await?;
+    wake_cloud(&saved, &token, false).await.map(drop)
 }
 
 /// Whether `token` admits a client at `url`: a Cloud machine's server is up.
@@ -1010,6 +1035,10 @@ mod tests {
         assert_eq!(ids(relayable(list(), true, &Default::default())), ["task", "idle"]);
         let cloud = Saved { cloud: Some("6f1c".into()), ..saved("cloud", false) };
         assert_eq!(ids(relayable(vec![cloud], false, &Default::default())), ["cloud"], "a Cloud task's machine is always the user's own");
+        let bot = Saved { cloud_machine: Some("m1".into()), ..saved("bot", false) };
+        assert_eq!(ids(relayable(vec![bot.clone()], false, &Default::default())), ["bot"], "so is a bot's own Cloud machine");
+        assert_eq!(shared_entry(&bot), json!({ "id": "bot", "name": "bot", "cloud": "m1", "bot": true }));
+        assert_eq!(shared_entry(&saved("box", false)), json!({ "id": "box", "name": "box", "cloud": null }));
     }
 
     /// A stopped machine's tasks can't be settled, so unsettled alone says

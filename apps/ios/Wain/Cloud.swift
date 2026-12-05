@@ -199,11 +199,17 @@ struct CloudSettings: View {
                 if let orgs, org == nil {
                     noOrg(orgs)
                 } else if let org {
-                    RowGroup(fill: Theme.groupFill, radius: Theme.Radius.group) { picker(org) }
-                    if let billing, billing.organization.id == org.id {
-                        CloudPlanCard(billing: billing, manage: manageUrl(org, billing))
-                        if let usage = billing.usage, usage.totalCents > 0 { CloudUsageCard(usage: usage) }
-                        if let usage = billing.usage, !usage.spenders.isEmpty { CloudSpendersCard(org: org.name, usage: usage) }
+                    // The Bots section draws its own gap, so a hidden one leaves none.
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 18) {
+                            RowGroup(fill: Theme.groupFill, radius: Theme.Radius.group) { picker(org) }
+                            if let billing, billing.organization.id == org.id {
+                                CloudPlanCard(billing: billing, manage: manageUrl(org, billing))
+                                if let usage = billing.usage, usage.totalCents > 0 { CloudUsageCard(usage: usage) }
+                                if let usage = billing.usage, !usage.spenders.isEmpty { CloudSpendersCard(org: org.name, usage: usage) }
+                            }
+                        }
+                        if let server { CloudBotsSection(org: org, server: server) }
                     }
                     github(org)
                     accounts(org)
