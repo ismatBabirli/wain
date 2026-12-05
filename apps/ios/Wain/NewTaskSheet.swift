@@ -9,8 +9,6 @@ struct NewTaskSheet: View {
     @Environment(NewTask.self) private var task
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.displayScale) private var displayScale
     let started: (Route) -> Void
     @State private var confirming = false
     /// "Which organization pays?" on screen; `thenStart` where Start asked it.
@@ -190,15 +188,11 @@ struct NewTaskSheet: View {
                 Section {
                     // A Toggle, not a Picker option: a Picker drops the second line.
                     Toggle(isOn: Binding(get: { task.onCloud }, set: { if $0 { pick.wrappedValue = "cloud" } })) {
-                        if row.low {
-                            Label { Text("Cloud") } icon: { Image(uiImage: lowMark()) }
-                        } else {
-                            Label("Cloud", systemImage: "cloud")
-                        }
-                        Text(row.line)
+                        Label("Cloud", systemImage: "cloud")
+                        // A menu item draws no badge and shrinks any image to an icon, so the mark rides the org's line.
+                        Text(row.low ? "\(row.line) · 80% used" : row.line)
                     }
                     .disabled(row.greyed)
-                    .accessibilityLabel(row.low ? "Cloud, \(row.line), 80% used" : "Cloud, \(row.line)")
                     if row.connect { Button("Connect GitHub") { connectGitHub() } }
                 }
             }
@@ -230,21 +224,6 @@ struct NewTaskSheet: View {
     }
 
     /// Picks Cloud; where two orgs hold the repo, who pays is asked as its own step.
-    /// "80% used" then the cloud, as one image: a menu item draws a title, a line and one
-    /// image, so the mark rides in the image (#255). The desktop's words and yellow tint.
-    @MainActor private func lowMark() -> UIImage {
-        let mark = HStack(spacing: 10) {
-            Text("80% used").font(.system(size: 13, weight: .medium)).monospacedDigit().foregroundStyle(Theme.text)
-                .padding(.horizontal, 8).padding(.vertical, 2)
-                .background(Theme.accent.opacity(0.18), in: .rect(cornerRadius: Theme.Radius.md, style: .continuous))
-            Image(systemName: "cloud").font(.system(size: 19)).foregroundStyle(Theme.text)
-        }
-        .environment(\.colorScheme, scheme)
-        let renderer = ImageRenderer(content: mark)
-        renderer.scale = displayScale
-        return renderer.uiImage?.withRenderingMode(.alwaysOriginal) ?? UIImage(systemName: "cloud") ?? UIImage()
-    }
-
     private func pickCloud() {
         task.pickCloud()
         Haptic.select()

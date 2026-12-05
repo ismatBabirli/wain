@@ -15,7 +15,11 @@ final class CloudBillingTests: XCTestCase, CloudProof {
         XCTAssertTrue(text(app, "Renews").exists, "no renewal under the plan")
         XCTAssertFalse(app.buttons["cloud.manage"].exists, "Manage on wainhq.com off the US storefront")
         snap(app, "plus")
-        if env["TEXT"] == "large" { return }
+        if env["TEXT"] == "large" {
+            closeSheet(app)
+            machineMenu80(app)
+            return
+        }
 
         app.swipeUp()
         XCTAssertTrue(text(app, "Biggest spenders").waitForExistence(timeout: 5), "no spenders card")
@@ -51,15 +55,7 @@ final class CloudBillingTests: XCTestCase, CloudProof {
         snap(app, "task-paused")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        // Chatale AI at 80% pays for the repo: its Cloud row carries the mark.
-        scenario(["holds": ["plorigo/wain": ["o2"], "plorigo/site": ["o2"]]])
-        openNewTask(app)
-        pickLocal(app, "wain")
-        app.buttons["row.Machine"].tap()
-        XCTAssertTrue(menuItem(app, "Cloud").waitForExistence(timeout: 20), "no Cloud row")
-        snap(app, "machine-menu-80")
-        dismissMenu(app)
-        app.buttons["Cancel"].firstMatch.tap()
+        machineMenu80(app)
 
         // The US storefront alone links out.
         app.terminate()
@@ -83,7 +79,16 @@ final class CloudBillingTests: XCTestCase, CloudProof {
         XCTAssertTrue(day.waitForExistence(timeout: 40), "no 1-day push")
         snap(springboard, "pushes-7-and-1")
 
+        // A tap on the lock screen waits for an unlock, so unlock and tap it in Notification Center.
+        XCUIDevice.shared.press(.home)
+        sleep(1)
+        if !springboard.icons.firstMatch.isHittable { XCUIDevice.shared.press(.home); sleep(1) }
+        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.005))
+            .press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.7)))
+        XCTAssertTrue(day.waitForExistence(timeout: 10), "no 1-day warning in Notification Center")
         day.tap()
+        // A stack opens out on the first tap and opens the app on the next.
+        if !app.wait(for: .runningForeground, timeout: 3) { day.tap() }
         XCTAssertTrue(app.buttons["Organization, Plorigo"].waitForExistence(timeout: 20), "the push opened no Settings → Cloud on Plorigo")
         XCTAssertTrue(text(app, "Tomorrow,").waitForExistence(timeout: 20), "Settings → Cloud doesn't show the deletion")
         snap(app, "push-opened")
@@ -107,6 +112,19 @@ final class CloudBillingTests: XCTestCase, CloudProof {
         }
         app.launch()
         return app
+    }
+
+    /// Chatale AI at 80% pays for the repo: its Cloud row carries the mark.
+    private func machineMenu80(_ app: XCUIApplication) {
+        scenario(["holds": ["plorigo/wain": ["o2"], "plorigo/site": ["o2"]]])
+        openNewTask(app)
+        pickLocal(app, "wain")
+        app.buttons["row.Machine"].tap()
+        XCTAssertTrue(menuItem(app, "Cloud").waitForExistence(timeout: 20), "no Cloud row")
+        XCTAssertTrue(text(app, "80% used").waitForExistence(timeout: 20), "the Cloud row has no 80% mark")
+        snap(app, "machine-menu-80")
+        dismissMenu(app)
+        app.buttons["Cancel"].firstMatch.tap()
     }
 
     /// Settings sits in the machines sheet, behind the tabs' machines button.
