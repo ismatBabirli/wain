@@ -413,6 +413,11 @@ enum CloudText {
         a.key.map { "API key ····\($0.last4) · in your Vault" } ?? "Signs in on each machine"
     }
 
+    /// A Cloud key's line in Settings → Vault: "····4f2a · Claude Code on your Cloud tasks".
+    static func keyDetail(_ a: CloudAccount) -> String {
+        "····\(a.key?.last4 ?? "") · \(Picks.agentLabels[a.agent] ?? a.agentName) on your Cloud tasks"
+    }
+
     /// "These are yours, not Plorigo's." ahead of the desktop's line, as the phones draw it;
     /// Boat's part only under its row.
     static func accountsNote(org: String?, boat: Bool = false) -> String {

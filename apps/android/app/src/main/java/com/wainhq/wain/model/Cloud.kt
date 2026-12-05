@@ -410,6 +410,9 @@ object CloudText {
     /** "API key ····4f2a · in your Vault", or the way it signs in without one. */
     fun accountLine(a: CloudAccount): String = a.key?.let { "API key ····${it.last4} · in your Vault" } ?: "Signs in on each machine"
 
+    /** A Cloud key's line in Settings › Vault: "····4f2a · Claude Code on your Cloud tasks". */
+    fun keyDetail(a: CloudAccount): String = "····${a.key?.last4.orEmpty()} · ${Picks.agentLabels[a.agent] ?: a.agentName} on your Cloud tasks"
+
     /** "These are yours, not Plorigo's." ahead of the desktop's line, as the phones draw it; Boat's part only under its row. */
     fun accountsNote(org: String?, boat: Boolean = false): String {
         val bills = if (boat) "Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat." else "Anthropic and OpenAI bill you for them."

@@ -255,7 +255,7 @@ private val badgeColours: List<Color>
 
 /** At 200% font the boards grow marks to 32 and stack the organization row. */
 @Composable
-private fun bigText() = LocalDensity.current.fontScale >= 1.6f
+internal fun bigText() = LocalDensity.current.fontScale >= 1.6f
 
 /** An org's initial on its own colour, as Settings › Servers shows it on the desktop. */
 @Composable

@@ -115,6 +115,8 @@ class CloudTest {
         """)
         val words = com.wainhq.wain.model.CloudText
         assertEquals(listOf("API key ····4f2a · in your Vault", "Signs in on each machine"), answer.accounts.map(words::accountLine))
+        // Vault's Cloud keys line names the harness the key serves, not the site's short name.
+        assertEquals("····4f2a · Claude Code on your Cloud tasks", words.keyDetail(answer.accounts[0]))
         assertEquals(
             "These are yours, not Plorigo's. API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.",
             words.accountsNote("Plorigo"),

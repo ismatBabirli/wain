@@ -9,7 +9,8 @@
 # TEST=CloudProjectsTests (iOS) or TEST=projects (Android) runs the Projects pass (#259) instead,
 # TEST=CloudBotsTests (iOS) or TEST=bots (Android) the bots on Cloud pass (#258),
 # TEST=CloudBoatTests (iOS) or TEST=boat (Android) the reader's own Boat (#260), and
-# TEST=CloudBillingTests (iOS) or TEST=billing (Android) plans and spend (#255).
+# TEST=CloudBillingTests (iOS) or TEST=billing (Android) plans and spend (#255), and
+# TEST=CloudTasksTests/testVaultCloudKeys (iOS) or TEST=vault (Android) Cloud keys in Vault (#257).
 # SIGN_IN=1 runs the agent sign-in pass instead (#257): Settings → Cloud's Your accounts and the
 # paste sheet, then a start on the spare machine whose claude is signed out, its card, its login
 # in the task's terminal, and the task once signed in. The machine's claude is fake-agent/claude.
@@ -62,7 +63,7 @@ case $1 in
     grep -E "error:|Test Case .*(passed|failed)" "$LOG" ;;
   android)
     case ${TEST:-} in
-      projects|boat|bots|billing) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
+      projects|boat|bots|billing|vault) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
       *) SIGN_IN=$SIGN_IN python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
     esac ;;
   *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;

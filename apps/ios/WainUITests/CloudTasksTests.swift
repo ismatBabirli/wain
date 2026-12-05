@@ -198,6 +198,83 @@ final class CloudTasksTests: XCTestCase, CloudProof {
         snap(app, "signed-in")
     }
 
+    /// Cloud keys in Settings → Vault (#257): both keys under the machine's secrets, the ⋯ menu,
+    /// Auto and Settings → Cloud's "Cloud tasks use" as one setting, and Remove's confirm. At the
+    /// largest text, the stacked rows.
+    /// `TEST=CloudTasksTests/testVaultCloudKeys cloud-proof/proof.sh ios light|dark [large]` sets it up.
+    func testVaultCloudKeys() throws {
+        let app = try paired()
+        scenario(["accounts": ["anthropic": ["last4": "4f2a", "way": "key"], "openai": ["last4": "9c1e", "way": "machine"]]])
+        let machines = app.buttons["machines"].firstMatch
+        XCTAssertTrue(machines.waitForExistence(timeout: 20), "no machines button")
+        machines.tap()
+        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 5), "no Settings in the machines sheet")
+        app.buttons["Settings"].tap()
+        let vault = app.buttons["Vault"].firstMatch
+        XCTAssertTrue(vault.waitForExistence(timeout: 20), "Settings has no Vault row")
+        vault.tap()
+        let more = app.buttons["Anthropic API key options"]
+        XCTAssertTrue(more.waitForExistence(timeout: 30), "no Cloud keys in Vault")
+        XCTAssertTrue(text(app, "····4f2a · Claude Code on your Cloud tasks").exists, "the key's line isn't as drawn")
+        XCTAssertTrue(app.buttons["OpenAI API key options"].exists, "no OpenAI key row")
+        let auto = text(app, "Let Cloud tasks use your Anthropic API key without asking")
+        XCTAssertEqual(auto.value as? String, "1", "Anthropic's Auto isn't on with its way at key")
+        if env["TEXT"] == "large" {
+            // Below the fold at AX3; a drag from off screen would swipe the app away.
+            let heading = app.staticTexts["Cloud keys"].firstMatch
+            for _ in 0..<8 where !(heading.isHittable && heading.frame.maxY < app.frame.height * 0.7) { app.swipeUp(velocity: .slow) }
+            heading.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)),
+                       withVelocity: .slow, thenHoldForDuration: 0.5)
+            snap(app, "vault-largest-text")
+            return
+        }
+        snap(app, "vault")
+
+        more.tap()
+        XCTAssertTrue(app.buttons["Replace"].waitForExistence(timeout: 5), "no Replace in the key's menu")
+        XCTAssertTrue(app.buttons["Remove"].exists, "no Remove in the key's menu")
+        snap(app, "vault-menu")
+        dismissMenu(app)
+
+        // Auto off here is "Sign in on each machine" there, and API key picked there is Auto on here.
+        auto.tap()
+        XCTAssertTrue(waitFor(auto, value: "0"), "Auto didn't turn off")
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["Cloud"].firstMatch.tap()
+        let way = app.buttons["Cloud tasks use, Sign in on each machine"].firstMatch
+        XCTAssertTrue(way.waitForExistence(timeout: 30), "Settings → Cloud didn't follow Vault's Auto")
+        XCTAssertFalse(app.buttons["Cloud tasks use, API key"].exists, "a way still reads API key")
+        way.tap()
+        let key = menuItem(app, "API key")
+        XCTAssertTrue(key.waitForExistence(timeout: 5), "no API key in Cloud tasks use")
+        key.tap()
+        XCTAssertTrue(app.buttons["Cloud tasks use, API key"].waitForExistence(timeout: 20), "Cloud tasks use didn't take API key")
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["Vault"].firstMatch.tap()
+        XCTAssertTrue(more.waitForExistence(timeout: 20), "no Cloud keys on coming back")
+        XCTAssertEqual(text(app, "Let Cloud tasks use your Anthropic API key without asking").value as? String, "1", "Vault didn't follow Cloud tasks use")
+
+        more.tap()
+        app.buttons["Remove"].tap()
+        let confirm = app.buttons.matching(NSPredicate(format: "label == 'Remove'")).firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "Remove didn't ask first")
+        XCTAssertTrue(text(app, "It goes from Settings → Cloud as well. Your next Cloud task signs in on its machine.").exists, "the confirm's words aren't as drawn")
+        snap(app, "vault-remove")
+        confirm.tap()
+        XCTAssertTrue(waitGone(more), "the removed key stayed in Vault")
+        XCTAssertTrue(app.buttons["OpenAI API key options"].exists, "Remove took the other key too")
+        snap(app, "vault-removed")
+    }
+
+    private func waitFor(_ e: XCUIElement, value: String) -> Bool {
+        XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: e)], timeout: 20) == .completed
+    }
+
+    private func waitGone(_ e: XCUIElement) -> Bool {
+        XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: e)], timeout: 20) == .completed
+    }
+
     private func removeKey(_ app: XCUIApplication, _ more: XCUIElement) {
         more.tap()
         let remove = app.buttons["Remove"]
