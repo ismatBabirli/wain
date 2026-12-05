@@ -400,12 +400,13 @@ fun Store.declineCloudSignIn(start: CloudStart) {
 /** `agent_sign_in` from a machine: signed in sends the held message, anything else puts the card back. */
 internal fun Store.signInEnded(e: SignInEnded) {
     val start = cloud.starts[e.sessionId]?.takeIf { it.harness == e.harness } ?: return
-    signInEnded(start, e.state == "signed_in")
+    // The server leaves a failed login's terminal up to read why; every other end closes it.
+    signInEnded(start, e.state == "signed_in", keepTerminal = e.state == "failed")
 }
 
-private fun Store.signInEnded(start: CloudStart, signedIn: Boolean) {
+private fun Store.signInEnded(start: CloudStart, signedIn: Boolean, keepTerminal: Boolean = false) {
     if (start.signIn != CloudStart.SignIn.SigningIn) return
-    cloudTarget(start)?.let { if (terminals.shown?.first == SessionKey(it, start.id)) terminals.shown = null }
+    if (!keepTerminal) cloudTarget(start)?.let { if (terminals.shown?.first == SessionKey(it, start.id)) terminals.shown = null }
     if (signedIn) scope.launch { runCloudStart(start) } else start.signIn = CloudStart.SignIn.Needed
 }
 

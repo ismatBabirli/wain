@@ -1772,7 +1772,7 @@ final class Store {
         case "agent_sign_in":
             guard let ended = try? decoder.decode(EventFrame<SignInEnded>.self, from: data).payload,
                   let start = cloud.starts[ended.sessionId], start.harness == ended.harness else { return }
-            signInEnded(start, signedIn: ended.state == "signed_in")
+            signInEnded(start, signedIn: ended.state == "signed_in", keepTerminal: ended.state == "failed")
         case "session_created", "session_changed":
             guard let item = try? decoder.decode(EventFrame<SessionItem>.self, from: data).payload,
                   !deleted.contains(SessionKey(server: server, id: item.sessionId)) else { return }
@@ -2079,9 +2079,10 @@ extension Store {
     }
 
     /// A login ended: signed in sends the held message, anything else puts the card back.
-    private func signInEnded(_ start: CloudStart, signedIn: Bool) {
+    /// `keepTerminal` for a failed login, whose terminal the server leaves up to read why.
+    private func signInEnded(_ start: CloudStart, signedIn: Bool, keepTerminal: Bool = false) {
         guard start.signIn == .signingIn else { return }
-        start.signInTerminal = nil
+        if !keepTerminal { start.signInTerminal = nil }
         if signedIn { Task { await runCloudStart(start) } } else { start.signIn = .needed }
     }
 

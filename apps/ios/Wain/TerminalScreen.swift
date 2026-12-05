@@ -460,7 +460,8 @@ struct TerminalScreen: View {
     /// Under the terminal with the keyboard down (boards 17, 20, 21, 23, 24).
     @ViewBuilder private var bottomBar: some View {
         if let signIn {
-            signInBar(signIn)
+            // A failed login's terminal stays to be read, with nothing left to paste into.
+            if signIn.signIn == .signingIn { signInBar(signIn) }
         } else if let t = info {
             let s = t.status(agentName: agentName)
             VStack(alignment: .leading, spacing: 8) {

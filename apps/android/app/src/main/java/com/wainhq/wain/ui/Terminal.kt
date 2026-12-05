@@ -615,7 +615,8 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
             if (info != null && (info.agent != null || info.needsYou)) AgentStrip(info, agent) { stop(info) }
             KeyRow(ExtraKey.parse(terms.keys), ctrl, alt, ::press)
         } else if (signIn != null) {
-            SignInBar(signIn, link, keyboard, { keyboard = !keyboard }) { paste(clip()) }
+            // A failed login's terminal stays to be read, with nothing left to paste into.
+            if (signIn.signIn == CloudStart.SignIn.SigningIn) SignInBar(signIn, link, keyboard, { keyboard = !keyboard }) { paste(clip()) }
         } else if (info != null) {
             BottomBar(info, agent, link, store.name(key.server), landscape, keyboard, stopError, { keyboard = !keyboard }) { stop(info) }
         }
