@@ -270,6 +270,14 @@ final class Connection {
         return data
     }
 
+    /// A call whose answer nobody waits for, sent at once: a terminal's keys,
+    /// which must reach the shell in the order typed. Its reply finds no waiter and is dropped.
+    func send(_ cmd: String, _ args: [String: JSON] = [:]) {
+        guard connected, let t = task, let frame = try? JSONEncoder().encode(Call(id: nextId, cmd: cmd, args: args)) else { return }
+        nextId += 1
+        t.send(.string(String(decoding: frame, as: UTF8.self))) { _ in }
+    }
+
     /// Frame `seq` is painted, so the server may send that tab's next one.
     func ack(_ seq: Int) {
         guard connected else { return }

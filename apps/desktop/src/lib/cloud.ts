@@ -48,7 +48,8 @@ function subscribe(listener: () => void): () => void {
 }
 
 export function useCloud(): CloudInfo {
-  return useSyncExternalStore(subscribe, () => info);
+  const read = () => info;
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /// Signed in to Wain: the only state in which Cloud can be asked anything.
@@ -83,6 +84,11 @@ export type CloudOrgState = {
   /// Sizes above the plan, each with the plan it needs.
   blocked: Record<string, string>;
   refused: Refusal | null;
+  /// May run a bot on its own Cloud machine (#258): Plus or Pro. Absent from
+  /// a site older than bots on Cloud, which offers none.
+  bots?: boolean;
+  /// The size a new bot on Cloud here starts at.
+  botSize?: string;
 };
 /// `cloud_state`'s answer, as the server passes the site's on.
 export type CloudState = {
@@ -104,13 +110,14 @@ const loading = new Set<string>();
 
 /// Asks the server for the picker's state for `repo`, at most once per
 /// `STALE_MS` unless `fresh`. A refusal reads as no Cloud row at all: the site
-/// has no Cloud, or not for this account.
+/// has no Cloud, or not for this account. `ORGS_ALONE` asks with no repo, as
+/// a bot's machine has none.
 export async function loadCloudState(repo: string, fresh = false): Promise<void> {
   const held = states.get(repo);
   if (loading.has(repo) || (!fresh && held && Date.now() - held.at < STALE_MS)) return;
   loading.add(repo);
   try {
-    const state = await invoke<CloudState>("cloud_state", { repo }, LOCAL).catch(() => null);
+    const state = await invoke<CloudState>("cloud_state", repo ? { repo } : {}, LOCAL).catch(() => null);
     states.set(repo, { at: Date.now(), state });
     changed.emit();
   } finally {
@@ -123,10 +130,16 @@ export async function loadCloudState(repo: string, fresh = false): Promise<void>
 export function useCloudState(repo: string | null): CloudState | null {
   const on = useCloud().on;
   useEffect(() => {
-    if (repo && on) void loadCloudState(repo);
+    if (repo !== null && on) void loadCloudState(repo);
   }, [repo, on]);
-  return useSyncExternalStore(subscribe, () => (repo && on ? (states.get(repo)?.state ?? null) : null));
+  const read = () => (repo !== null && on ? (states.get(repo)?.state ?? null) : null);
+  return useSyncExternalStore(subscribe, read, read);
 }
+
+export const ORGS_ALONE = "";
+
+/// The picker's state for a bot's machine: the orgs alone, loaded on first use.
+export const useBotCloudState = (): CloudState | null => useCloudState(ORGS_ALONE);
 
 /// What the Cloud row is for one repo: not drawn, picked from (one payer, or
 /// several to choose between), or greyed with why and what can be done.

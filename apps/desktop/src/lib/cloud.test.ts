@@ -137,6 +137,7 @@ describe("a task's machine", () => {
     deletesAt: null,
     deletedAt: null,
     deletedFor: null,
+    bot: null,
     ...over,
   });
 
