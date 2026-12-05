@@ -60,6 +60,8 @@ data class Welcome(
      * `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
      */
     val alerts: Int? = null,
+    /** It holds built-in terminals (`terminal_*`, #270): the session's terminal button shows (#271). */
+    val terminals: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)
@@ -70,6 +72,10 @@ data class Welcome(
 
 @Serializable
 data class Need(val text: String, val at: String)
+
+/** A restart's cut on an index entry; only that there was one is read. */
+@Serializable
+data class Cut(val at: String = "")
 
 /** One index entry. Fields the phone does not read are left undecoded, so a newer server adding some costs nothing. */
 @Serializable
@@ -102,6 +108,12 @@ data class SessionItem(
     val forkFrom: String? = null,
     /** Issues the task was started on or tagged with. */
     val issues: List<IssueLink> = emptyList(),
+    /** When the server sends `continue` after a usage limit resets, RFC3339; cleared by any send. */
+    val continueAt: String? = null,
+    /** The reader cancelled that continue, and may turn it back on until it is due. */
+    val continueOff: Boolean? = null,
+    /** A server restart cut the turn off, and `continueAt` is its resume rather than a usage limit's. */
+    val cut: Cut? = null,
 ) {
     val busy: Boolean get() = status == "in_progress"
     val project: String get() = projectPath.trimEnd('/').substringAfterLast('/')
@@ -197,6 +209,14 @@ data class DeletedEvent(val sessionId: String)
 @Serializable
 data class Queued(val id: String, val text: String, val attachmentPaths: List<String> = emptyList())
 
+/** A command `list_slash_commands` answers: the harness's own, the reader's and every plugin's. */
+@Serializable
+data class SlashCommand(val name: String, val description: String = "", val argumentHint: String = "", val aliases: List<String> = emptyList())
+
+/** One `search_files` match: the path from the project root, split so the row weights the name. */
+@Serializable
+data class FileMatch(val path: String, val name: String = "", val dir: String = "")
+
 @Serializable
 data class QueueChanged(val sessionId: String, val queued: List<Queued> = emptyList())
 
@@ -266,6 +286,8 @@ data class SecretRequest(
     val closest: String? = null,
     val bot: Boolean = false,
     val task: SecretTask? = null,
+    /** Shared by the names one `wain secret request` asked together, which draw as one card. */
+    val group: String? = null,
 )
 
 /** How a secret card closed, never the value. `replaced` and `withdrawn` draw nothing: the newer card is the row, or the agent took it back. */
@@ -386,6 +408,9 @@ sealed interface Payload {
     data class Reaction(val messageId: String, val emoji: String, val byUser: Boolean = false) : Payload
     /** A task moved to another agent (#1417), wherever it was picked. Draws nothing. */
     data class AgentSwitched(val from: String?, val to: String) : Payload
+    /** The agent ran a command in a shared terminal (#270): a row that opens it. */
+    data class TerminalCommand(val commandId: String, val terminalId: String, val terminal: String, val command: String) : Payload
+    data class TerminalCommandEnded(val commandId: String, val exitCode: Int?, val stopped: Boolean) : Payload
     data class Other(val type: String) : Payload
 
     /** Superseded or running counters the server never logs either. */
@@ -452,6 +477,10 @@ sealed interface Payload {
                 ),
             )
             "cloud_github_lost" -> CloudGitHubLostLine(decodeOrNull<CloudGitHubLost>(o) ?: return null)
+            "terminal_command" -> TerminalCommand(
+                o["commandId"].str ?: return null, o["terminalId"].str ?: return null, o["terminal"].str ?: "Terminal", o["command"].str ?: return null,
+            )
+            "terminal_command_ended" -> TerminalCommandEnded(o["commandId"].str ?: return null, o["exitCode"].int, o["stopped"].bool ?: false)
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)
@@ -479,6 +508,9 @@ data class AgentEvent(
     val subagent: JsonElement?,
     val payload: Payload,
 ) {
+    /** A card's place in a list: names asked together share their group's, so the card keeps what its rows hold when its first one is answered elsewhere. */
+    val slot: String get() = (payload as? Payload.SecretRequested)?.request?.group ?: id
+
     companion object {
         fun decode(e: JsonElement?): AgentEvent? {
             val o = e.obj ?: return null

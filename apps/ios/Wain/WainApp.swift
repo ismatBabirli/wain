@@ -121,7 +121,7 @@ struct RootView: View {
             .sheet(item: $nav.sheet) { s in
                 switch s {
                 case .settings(let server): SettingsView(focus: server)
-                case .cloud: SettingsView(focus: nil, cloud: true)
+                case .cloud: SettingsView(focus: nil, page: .cloud)
                 // Filled in, not added: a link from anywhere should not add a server unasked.
                 case .add(let link, let scan): AddServerView(link: link, scanFirst: scan)
                 case .machines: MachinesSheet()

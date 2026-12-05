@@ -93,22 +93,38 @@ export type SecretRequestedPayload = Extract<
   { type: "secret_requested" }
 >;
 
+/// The secret asks one card draws, led by `ask`: its whole group where it is
+/// the group's first still open, none where another ask leads, and itself
+/// where it was asked alone. Each stays its own pending ask, so a field
+/// answered elsewhere leaves the card and the rest stay up.
+export function secretCard(asks: PendingAsk[], ask: SecretRequestedPayload): SecretRequestedPayload[] {
+  if (!ask.group) return [ask];
+  const group = asks.filter(
+    (a): a is SecretRequestedPayload => a.type === "secret_requested" && a.group === ask.group,
+  );
+  return group[0] === ask ? group : [];
+}
+
 export type LoginRequestedPayload = Extract<
   AgentEvent["payload"],
   { type: "browser_login_requested" }
 >;
+
+export type SignInRequestedPayload = Extract<AgentEvent["payload"], { type: "agent_sign_in_requested" }>;
 
 /// Something the agent is blocked on until the user answers. The first two
 /// arrive on the same channel, share a `requestId` space, and are retired by
 /// the same `permission_decided`, so splitting them would mean two pending
 /// sets that have to stay ordered against each other. A secret card is
 /// logged and retired by its own `secret_answered`, so it outlives its turn,
-/// and a login card by its `browser_login_answered` the same way.
+/// and a login card by its `browser_login_answered` the same way, as is a
+/// bot's Cloud sign-in card by its `agent_sign_in_answered`.
 export type PendingAsk =
   | PermissionRequestPayload
   | QuestionsAskedPayload
   | SecretRequestedPayload
-  | LoginRequestedPayload;
+  | LoginRequestedPayload
+  | SignInRequestedPayload;
 
 export function isToolGroup(item: WorkItem): item is ToolGroup {
   return "kind" in item && item.kind === "tool_group";
@@ -369,9 +385,12 @@ const RENDERS = new Set([
   "notice",
   "secret_answered",
   "browser_login_answered",
+  "agent_sign_in_answered",
   "restart_cut",
   "notify_set",
   "cloud_github_lost",
+  "agent_signed_in",
+  "terminal_command",
 ]);
 
 /// A card a newer one replaced closes silently: the newer card is the row.
@@ -384,11 +403,17 @@ export function drawsLoginAnswer(outcome: string): boolean {
   return outcome === "done" || outcome === "declined";
 }
 
+/// A Cloud sign-in card for a task settled meanwhile closes silently.
+export function drawsSignInAnswer(outcome: string): boolean {
+  return outcome === "started" || outcome === "declined" || outcome === "failed";
+}
+
 /// A secret's line: a closed card, or a task's ask its bot's chat on another
 /// machine answers. Never folded behind tool calls.
 function drawsSecretLine(payload: AgentEvent["payload"]): boolean {
   if (payload.type === "secret_answered") return drawsSecretAnswer(payload.outcome);
   if (payload.type === "browser_login_answered") return drawsLoginAnswer(payload.outcome);
+  if (payload.type === "agent_sign_in_answered") return drawsSignInAnswer(payload.outcome);
   return (payload.type === "secret_requested" || payload.type === "browser_login_requested") && !!payload.bot;
 }
 
@@ -409,7 +434,8 @@ export function rendersRow(item: WorkItem): boolean {
     payload.type === "secret_answered" ||
     payload.type === "secret_requested" ||
     payload.type === "browser_login_answered" ||
-    payload.type === "browser_login_requested"
+    payload.type === "browser_login_requested" ||
+    payload.type === "agent_sign_in_answered"
   )
     return drawsSecretLine(payload);
   return RENDERS.has(payload.type);
@@ -735,6 +761,7 @@ function groupTurns(events: AgentEvent[], subagentIds: Set<string>): Turn[] {
       event.payload.type === "issue_card" ||
       event.payload.type === "restart_cut" ||
       event.payload.type === "cloud_github_lost" ||
+      event.payload.type === "agent_signed_in" ||
       drawsSecretLine(event.payload)
     ) {
       current.cards.push(event);
@@ -888,6 +915,19 @@ function build(
       open.delete(event.payload.callId);
       resultByCallId.set(event.payload.callId, event.payload.result);
     }
+    // A terminal command's end joins its row through this same map, by its
+    // own id, so no second map rides every prop chain down to the row.
+    if (event.payload.type === "terminal_command_ended") {
+      const p = event.payload;
+      resultByCallId.set(p.commandId, {
+        text: "",
+        isError: !!p.exitCode,
+        structured: { stopped: !!p.stopped, stoppedBy: p.stoppedBy ?? null },
+        exitCode: p.exitCode,
+        durationMs: null,
+        images: [],
+      });
+    }
     // A patch reworked mid-turn sends its edits again under the same call id;
     // the newest is the one that describes the file as it now stands.
     if (event.payload.type === "file_edits" && event.payload.callId) {
@@ -925,10 +965,12 @@ function build(
     if (
       event.payload.type === "permission_decided" ||
       event.payload.type === "secret_answered" ||
-      event.payload.type === "browser_login_answered"
+      event.payload.type === "browser_login_answered" ||
+      event.payload.type === "agent_sign_in_answered"
     ) {
       asks.delete(event.payload.requestId);
     }
+    if (event.payload.type === "agent_sign_in_requested") asks.set(event.payload.requestId, event.payload);
     // A task's ask of its bot on another machine is that chat's card, not this one's.
     if ((event.payload.type === "secret_requested" || event.payload.type === "browser_login_requested") && !event.payload.bot)
       asks.set(event.payload.requestId, event.payload);

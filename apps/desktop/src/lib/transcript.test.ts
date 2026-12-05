@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { buildTranscript, canOpenTab, drawsSameTurn, hiddenInBotChat, isToolGroup, opensTab, rendersRow, runningRuns, segmentMedia, segmentWork, sessionMedia, type Turn } from "@/lib/transcript";
-import type { AgentEvent, AgentEventPayload, ToolResult } from "@/types/events";
+import { buildTranscript, canOpenTab, drawsSameTurn, hiddenInBotChat, isToolGroup, opensTab, rendersRow, runningRuns, secretCard, segmentMedia, segmentWork, sessionMedia, type Turn } from "@/lib/transcript";
+import type { AgentEvent, AgentEventPayload, SignInOutcome, ToolResult } from "@/types/events";
 
 /// Only the envelope fields `buildTranscript` orders and keys by are filled;
 /// the rest has no bearing on the two rules under test.
@@ -958,6 +958,28 @@ describe("a secret card", () => {
     expect(rendersRow(asked(0, "r", true))).toBe(true);
   });
 
+  it("draws names asked together as one card, led by the first still open", () => {
+    const inGroup = (seq: number, requestId: string, name: string, group?: string) =>
+      event(seq, { type: "secret_requested", requestId, name, reason: "deploy", group });
+    const events = [
+      inGroup(0, "a", "R2_ACCOUNT_ID", "g"),
+      inGroup(1, "b", "R2_ACCESS_KEY_ID", "g"),
+      asked(2, "alone"),
+      inGroup(3, "c", "R2_BUCKET", "g"),
+    ];
+    const cards = (list: AgentEvent[]) => {
+      const asks = buildTranscript(list, true).pendingAsks;
+      return asks.flatMap((ask) => {
+        if (ask.type !== "secret_requested") return [];
+        const card = secretCard(asks, ask);
+        return card.length ? [card.map((a) => a.requestId)] : [];
+      });
+    };
+    expect(cards(events)).toEqual([["a", "b", "c"], ["alone"]]);
+    // One field answered from a phone leaves the card; the rest stay up as one.
+    expect(cards([...events, answered(4, "a", "saved")])).toEqual([["b", "c"], ["alone"]]);
+  });
+
   it("keeps its line out of the fold", () => {
     const { turns } = buildTranscript([prompt(0, "log in", false), asked(1, "r"), answered(2, "r", "saved"), completed(3)], false);
     expect(turns[0].cards.map((c) => c.payload.type)).toEqual(["secret_answered"]);
@@ -997,6 +1019,29 @@ describe("a login card", () => {
     expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, false, false, false]);
     const { turns } = buildTranscript([prompt(0, "go", false), asked(1, "r"), answered(2, "r", "done"), completed(3)], false);
     expect(turns[0].cards.map((c) => c.payload.type)).toEqual(["browser_login_answered"]);
+  });
+});
+
+describe("a Cloud sign-in card in a bot's chat", () => {
+  const task = { sessionId: "t", title: "Redo the settings cards", machine: "cloud-1", machineId: "m", requestId: "tr" };
+  const asked = (seq: number, requestId: string) =>
+    event(seq, { type: "agent_sign_in_requested", requestId, harness: "claude_code", task });
+  const answered = (seq: number, requestId: string, outcome: SignInOutcome) =>
+    event(seq, { type: "agent_sign_in_answered", requestId, harness: "claude_code", outcome, task });
+  const pending = (events: AgentEvent[]) => buildTranscript(events, false).pendingAsks.map((a) => a.requestId);
+
+  it("stays open past its turn and closes on its own answer", () => {
+    expect(pending([prompt(0, "redo them on Cloud", false), asked(1, "r"), completed(2)])).toEqual(["r"]);
+    for (const outcome of ["started", "declined", "gone"] as const) {
+      expect(pending([asked(0, "r"), answered(1, "r", outcome)])).toEqual([]);
+    }
+  });
+
+  it("draws a line when the task started, failed or the reader declined, out of the fold", () => {
+    const rows = (["started", "failed", "declined", "gone"] as const).map((o) => rendersRow(answered(0, "r", o)));
+    expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, true, false, false]);
+    const { turns } = buildTranscript([prompt(0, "go", false), asked(1, "r"), answered(2, "r", "started"), completed(3)], false);
+    expect(turns[0].cards.map((c) => c.payload.type)).toEqual(["agent_sign_in_answered"]);
   });
 });
 

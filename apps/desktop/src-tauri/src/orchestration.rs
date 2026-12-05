@@ -703,8 +703,8 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     if placing && !creates {
         bail!("only `wain session new` takes --machine {machine}, and `wain bot new` --machine cloud — a cloud machine is named on its row");
     }
-    if cloud.is_some() && machine != elsewhere::CLOUD {
-        bail!("--size and --org take --machine cloud");
+    if cloud.is_some() && !placing {
+        bail!("--size and --org take --machine cloud or --machine boat");
     }
     // Machines this server made on Wain Cloud go with what they were for.
     let ends = matches!(request, Request::RemoveBot(_) | Request::SettleSession(_));
@@ -816,6 +816,10 @@ pub struct Caller {
     /// older one, whose tasks report nowhere.
     #[serde(default)]
     pub bot_tree: bool,
+    /// The forwarding server draws a sign-in card for a task its Cloud machine
+    /// holds (#257). Absent from an older one, whose tasks are refused there.
+    #[serde(default)]
+    pub sign_ins: bool,
 }
 
 /// The serve command `orchestrate`: a request a Mac forwarded, answered as the
@@ -1022,15 +1026,7 @@ pub(crate) mod elsewhere {
         let face = bots::face(create.shape.as_deref().or(template.map(|t| t.shape)), create.hue.or(template.map(|t| t.hue)))?;
         create.shape = Some(face.shape);
         create.hue = Some(face.hue);
-        let machine = crate::wain_cloud::start_bot(&create, pick.as_ref(), &name).await.map_err(anyhow::Error::msg)?;
-        let cloud = machine.id.clone();
-        let saved = match save_cloud(machine, &format!("{name} on Cloud")).await {
-            Ok(saved) => saved,
-            Err(e) => {
-                crate::wain_cloud::drop(&cloud).await;
-                bail!("couldn't reach the bot's Cloud machine: {e}");
-            }
-        };
+        let saved = bot_machine(&create, pick.as_ref(), &name, "cli").await.map_err(anyhow::Error::msg)?;
         let forward = prepare(Request::CreateBot(create)).await?;
         let answer = forward_to(&saved, &forward).await;
         if let Ok(Response::Bot { mut bot }) = answer {
@@ -1045,6 +1041,58 @@ pub(crate) mod elsewhere {
             Err(e) => Err(e),
             Ok(other) => bail!("{} answered the new bot with {other:?}", saved.name),
         }
+    }
+
+    /// A bot's own Cloud machine, started for `name`, saved here as "<name> on
+    /// Cloud" once it answers, or deleted where it never does.
+    async fn bot_machine(create: &wain_proto::CreateBot, pick: Option<&wain_proto::CloudPick>, name: &str, device: &str) -> Result<machines::Saved, String> {
+        let machine = crate::wain_cloud::start_bot(create, pick, name, device).await?;
+        let cloud = machine.id.clone();
+        match save_cloud(machine, &format!("{name} on Cloud")).await {
+            Ok(saved) => Ok(saved),
+            Err(e) => {
+                crate::wain_cloud::drop(&cloud).await;
+                Err(format!("couldn't reach the bot's Cloud machine: {e}"))
+            }
+        }
+    }
+
+    /// The app's New bot on Cloud (#258), its first step: the bot's own
+    /// machine, made and saved here, answering its row's id. The app then
+    /// makes the bot there over its own connection, as for any server, and
+    /// drops the machine with [`drop_cloud_bot`] where that fails.
+    pub async fn start_cloud_bot(
+        name: String,
+        avatar: Option<crate::bots::BotAvatar>,
+        org: Option<String>,
+        size: Option<String>,
+        device: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("a bot needs a name".into());
+        }
+        let create = wain_proto::CreateBot {
+            name: name.clone(),
+            shape: avatar.as_ref().map(|a| a.shape.clone()),
+            hue: avatar.map(|a| a.hue),
+            ..Default::default()
+        };
+        let pick = wain_proto::CloudPick { size, org };
+        let saved = bot_machine(&create, Some(&pick), &name, device.as_deref().unwrap_or("other")).await?;
+        Ok(json!({ "server": saved.id, "name": saved.name }))
+    }
+
+    /// Deletes a bot's own Cloud machine and its row here (#258): its bot was
+    /// deleted, or never made, or its machine already went with its org's
+    /// lapse. Only a row this server made for a Cloud machine.
+    pub async fn drop_cloud_bot(server: String) -> Result<(), String> {
+        let saved = machines::find(&machines::load().await, &server)?;
+        if saved.cloud_machine.is_none() {
+            return Err(format!("{} isn't a bot's Cloud machine", saved.name));
+        }
+        drop_saved(&saved).await;
+        Ok(())
     }
 
     /// Whether `saved` answers with no bots on it. One that does not answer
@@ -1315,11 +1363,8 @@ pub(crate) mod elsewhere {
 
     async fn caller(parent: Option<&SessionIndexItem>) -> Result<Option<Caller>> {
         let Some(parent) = parent else { return Ok(None) };
-        Ok(Some(Caller {
-            session: parent.clone(),
-            depth: depth_of(parent).await?,
-            bot_tree: crate::bots::in_bot_tree(parent).await,
-        }))
+        let bot_tree = crate::bots::in_bot_tree(parent).await;
+        Ok(Some(Caller { session: parent.clone(), depth: depth_of(parent).await?, bot_tree, sign_ins: bot_tree }))
     }
 
     /// A `--base` naming a session here means its branch there, which the far
@@ -1591,7 +1636,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         }
         #[cfg(any(feature = "serve", feature = "desktop"))]
         Request::SetRemoteAccess(set) => {
-            let now = crate::remote_access::set_remote_access(app.clone(), set.on).await.map_err(anyhow::Error::msg)?;
+            let now = crate::remote_access::set_remote_access(app.clone(), set.on, set.tailscale).await.map_err(anyhow::Error::msg)?;
             Ok(Response::RemoteAccess { on: now.on })
         }
         #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -2063,7 +2108,7 @@ async fn attach_from_afar(id: &str, bot: &bots::Bot) -> Result<SessionSummary> {
     let mut forward = elsewhere::prepare(Request::AttachSession(attach)).await?;
     // What a forwarded create carries, read the same way there: the chat the
     // task now reports to, which that machine holds no row for.
-    forward.caller = Some(Caller { session: chat.clone(), depth: 0, bot_tree: true });
+    forward.caller = Some(Caller { session: chat.clone(), depth: 0, bot_tree: true, sign_ins: true });
     let session = match elsewhere::forward(&machine, &forward).await? {
         Response::Session { session } => session,
         // Only an older server looks the bot up; this one's far half never does.
@@ -2850,6 +2895,16 @@ async fn apply_issue(link: &LinkIssues, input: &IssueInput) -> Result<Vec<IssueR
 }
 
 async fn create_session(create: CreateSession, caller: Option<&Caller>, app: &Sink) -> Result<Response> {
+    create_session_as(create, caller, None, app).await
+}
+
+/// Makes a start its Cloud machine held for the agent's sign-in (#257), under
+/// the id its create was answered with.
+pub(crate) async fn start_held(create: CreateSession, caller: Caller, session_id: String, app: &Sink) -> Result<()> {
+    create_session_as(create, Some(&caller), Some(session_id), app).await.map(|_| ())
+}
+
+async fn create_session_as(create: CreateSession, caller: Option<&Caller>, held: Option<String>, app: &Sink) -> Result<Response> {
     if create.prompt.trim().is_empty() {
         bail!("a session needs a prompt");
     }
@@ -2915,10 +2970,48 @@ async fn create_session(create: CreateSession, caller: Option<&Caller>, app: &Si
         (a, b) => a.or(b),
     };
 
-    let session_id = uuid::Uuid::now_v7().to_string();
+    let holds = held.is_none();
+    let session_id = held.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
     // Before the spawn, which reads it for the task's own prompt.
     if caller.is_some_and(|c| c.bot_tree) {
         crate::remote_reports::owe(&session_id).await?;
+    }
+    // A bot's task on a new Cloud machine whose agent can't sign in waits for
+    // the user rather than failing, where its bot's server draws the card.
+    if let Some(caller) = caller.filter(|c| holds && c.bot_tree && c.sign_ins) {
+        if crate::cloud_agents::refusal(harness).await.is_some() {
+            let mut item = crate::store::SessionIndexItem::new(
+                &session_id,
+                harness,
+                &project_path,
+                &project_path,
+                None,
+                None,
+                &create.prompt,
+                model,
+                effort,
+                permission_mode,
+                fast,
+                create.parent_session_id.as_deref(),
+            );
+            item.hidden = hidden;
+            if let Some(title) = create.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                item.title = title.to_string();
+                item.title_locked = true;
+            }
+            crate::cloud_held::hold(item.clone(), create, caller.clone()).await?;
+            app.emit(SESSION_CREATED, &item).ok();
+            let waits = format!(
+                "\"{}\" waits on its Cloud machine until the user signs {} in there, or adds an API key. A card asking them is in your chat, and the task starts on its own once they answer.",
+                item.title,
+                harness.label(),
+            );
+            return Ok(Response::Created {
+                session: summarize(item),
+                base_ref: base.map(|b| b.name().to_string()),
+                warning: Some(warning.map_or(waits.clone(), |w| format!("{w}\n{waits}"))),
+            });
+        }
     }
     let manager = manager();
 
@@ -3751,7 +3844,7 @@ async fn stamp_bot_message(from: &mut MessageSender, to: &bots::Bot, text: &str,
         if let Some(text) = refusal.notice(&from.title, &to.name) {
             let harness =
                 store::get_session_index_item(&from.session_id).await?.map_or(Harness::ClaudeCode, |i| i.harness);
-            let payload = crate::events::AgentEventPayload::Notice { text, model: None };
+            let payload = crate::events::AgentEventPayload::Notice { text, model: None, routine: None };
             if let Err(e) = manager().post_event(&from.session_id, harness, payload, app).await {
                 eprintln!("[bot guard notice err] {e:#}");
             }
@@ -4248,13 +4341,15 @@ async fn sender(from_session_id: Option<&str>) -> Option<MessageSender> {
     let item = store::get_session_index_item(from).await.ok().flatten()?;
     // A routine's run sits in its bot's folder but is not the bot: named as the
     // routine, so the bot reads its own scheduled work rather than a colleague.
-    if item.routine_run.is_some() {
+    if let Some(routine) = &item.routine_run {
+        let prompt = crate::routines::list(None).await.ok().and_then(|all| all.into_iter().find(|r| &r.id == routine)).map(|r| r.prompt);
         return Some(MessageSender {
             session_id: item.session_id,
             title: item.title,
             machine: None,
             bot_id: None,
             routine: Some(true),
+            prompt,
             ..Default::default()
         });
     }

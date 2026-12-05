@@ -133,10 +133,28 @@ pub(super) async fn spawn(cwd: &str, cols: u16, rows: u16, session_id: &str) -> 
     for key in ["TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "ITERM_SESSION_ID", "VSCODE_INJECTION", "VSCODE_SHELL_INTEGRATION"] {
         cmd.env_remove(key);
     }
+    start(cmd, cols, rows).await
+}
+
+/// Runs one program on a new pty in `cwd`, with no shell around it and none
+/// of the session's own environment: an agent's sign-in, which must not
+/// reach this server as the session (#257).
+pub(super) async fn spawn_program(mut cmd: CommandBuilder, cwd: &str, cols: u16, rows: u16) -> Result<Spawned> {
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "Wain");
+    for key in ["WAIN_SESSION_ID", "WAIN_ENDPOINT", "WAIN_TOKEN"] {
+        cmd.env_remove(key);
+    }
+    start(cmd, cols, rows).await
+}
+
+async fn start(cmd: CommandBuilder, cols: u16, rows: u16) -> Result<Spawned> {
     let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
     tokio::task::spawn_blocking(move || {
         let pair = NativePtySystem::default().openpty(size).context("could not open a pty")?;
-        let child = pair.slave.spawn_command(cmd).context("could not start the shell")?;
+        let child = pair.slave.spawn_command(cmd).context("could not start the program")?;
         // The slave stays open only in the child, so the shell's exit reads as EOF.
         drop(pair.slave);
         let reader = pair.master.try_clone_reader().context("could not read the pty")?;

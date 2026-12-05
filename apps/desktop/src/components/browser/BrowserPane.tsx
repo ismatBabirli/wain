@@ -20,7 +20,8 @@ import {
   Unplug,
   X,
 } from "lucide-react";
-import { DocumentPlusIcon } from "@heroicons/react/16/solid";
+import { CommandLineIcon, DocumentPlusIcon } from "@heroicons/react/16/solid";
+import ShortcutKeys from "@/components/ShortcutKeys";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
@@ -1053,6 +1054,7 @@ function ChromiumState({ status, cards }: { status: ChromiumStatus; cards?: Reac
 const TURN_CARDS: { kind: TurnKind; label: string; icon: React.ReactNode }[] = [
   { kind: "changes", label: "Diff", icon: <DocumentPlusIcon className="size-4 shrink-0 text-muted-foreground" /> },
   { kind: "files", label: "Files", icon: <Folder className="size-3.5 shrink-0 fill-current text-muted-foreground" /> },
+  { kind: "terminal", label: "Terminal", icon: <CommandLineIcon className="size-4 shrink-0 text-muted-foreground" /> },
 ];
 
 /// Diff and Files, for a new tab that wanted a view rather than a page.
@@ -1062,19 +1064,32 @@ function TurnCards({ sessionId }: { sessionId: string }) {
   const cards = TURN_CARDS.filter((c) => kinds.includes(c.kind));
   if (cards.length === 0) return null;
   return (
-    <section className={cn("grid gap-2", cards.length > 1 && "grid-cols-2")}>
-      {cards.map((c) => (
-        <button
-          key={c.kind}
-          type="button"
-          onClick={() => turn(c.kind)}
-          className="flex flex-col items-start gap-1.5 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-foreground/5"
-        >
-          {/* The two marks differ in size; one box keeps the labels level. */}
-          <span className="flex size-4 items-center justify-center">{c.icon}</span>
-          {c.label}
-        </button>
-      ))}
+    <section className={cn("grid gap-2", cards.length === 2 && "grid-cols-2", cards.length > 2 && "grid-cols-3")}>
+      {cards.map((c) => {
+        const card = (
+          <button
+            key={c.kind}
+            type="button"
+            onClick={() => turn(c.kind)}
+            className="flex flex-col items-start gap-1.5 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-foreground/5"
+          >
+            {/* The marks differ in size; one box keeps the labels level. */}
+            <span className="flex size-4 items-center justify-center">{c.icon}</span>
+            {c.label}
+          </button>
+        );
+        return c.kind === "terminal" ? (
+          <Tooltip key={c.kind}>
+            <TooltipTrigger asChild>{card}</TooltipTrigger>
+            <TooltipContent side="top">
+              Terminal
+              <ShortcutKeys ids={["terminal.toggle"]} />
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          card
+        );
+      })}
     </section>
   );
 }

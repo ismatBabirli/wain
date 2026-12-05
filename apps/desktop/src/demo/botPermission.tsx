@@ -112,6 +112,7 @@ function Demo() {
         }
         pick={{ harness, model: "default", effort: null, fast: false }}
         onStarted={() => {}}
+        onCloudStart={() => {}}
       />
     </TooltipProvider>
   );

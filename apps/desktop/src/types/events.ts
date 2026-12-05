@@ -371,7 +371,11 @@ automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUse
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+model: ModelId | null, 
+/**
+ * The routine this notice skipped (#258), drawn above it as its prompt.
+ */
+routine?: RoutineNote, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "agent_signed_in", harness: Harness, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
 /**
  * What the stopped background subagents were doing, as their spawn
  * described it. Shells are left out: a restart takes them by design.
@@ -435,7 +439,13 @@ bot?: boolean,
  * Set on the bot's side: the card answers this task on another
  * machine, which gets the value as a one-time file there.
  */
-task?: SecretTask, } | { "type": "secret_answered", requestId: string, name: string, outcome: SecretOutcome, 
+task?: SecretTask, 
+/**
+ * Shared by the names one `wain secret request` asked together, which
+ * draw as one card with a field each. Each is still its own ask, so a
+ * client that knows no groups draws one card per name and answers it.
+ */
+group?: string, } | { "type": "secret_answered", requestId: string, name: string, outcome: SecretOutcome, 
 /**
  * Kept on this machine under `name` rather than deleted after a day.
  */
@@ -484,7 +494,7 @@ app?: boolean,
  * Set on the bot's side: the card is this task's on another machine,
  * whose browser Log in drives.
  */
-task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "notify_set", 
+task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "agent_sign_in_requested", requestId: string, harness: Harness, task: SecretTask, } | { "type": "agent_sign_in_answered", requestId: string, harness: Harness, outcome: SignInOutcome, task: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "notify_set", 
 /**
  * A session id, or `bot:<id>`.
  */
@@ -622,6 +632,11 @@ transcription: TranscriptionSettings,
  * Rust starts it at launch, before any webview exists to ask.
  */
 remoteAccess: boolean, 
+/**
+ * Whether Remote access goes over the reader's tailnet rather than
+ * Wain's relay. One or the other, never both.
+ */
+remoteTailscale: boolean, 
 /**
  * Whether a client holding this server's token reaches the machines it
  * lists through it (#847). Off by default: it hands that token every
@@ -974,6 +989,18 @@ export type ChromiumStatus = { "state": "absent" } | { "state": "downloading", r
 export type CloneProgress = { slug: string, line: string, };
 
 /**
+ * What a bot's machine says of its bot: its name as its beats last said, and
+ * the one line its chat and sidebar row show, if any holds.
+ */
+export type CloudBot = { name: string | null, line: CloudBotLine | null, };
+
+/**
+ * `kind` is the site's: `deleted`, `deletes`, `needs_plan`, `out_of_time`,
+ * `waiting` or `disk_full`. A string, so a new one still draws its text.
+ */
+export type CloudBotLine = { kind: string, text: string, };
+
+/**
  * Whether Wain Cloud is reachable from here: on while this machine is signed
  * in to Wain (#256). The machines themselves ride `servers_changed`, each a
  * server marked `cloud`.
@@ -1007,7 +1034,12 @@ state: string, phase: string,
  */
 pausedFor: string | null, 
 /**
- * Time awake and cost so far, as of the listing.
+ * `cloud`, or `boat` on the reader's own Boat account (#260).
+ */
+host: string, 
+/**
+ * Time awake and cost so far, as of the listing. On a Boat, which
+ * bills it, no cost and only this stretch awake, both null otherwise.
  */
 seconds: number, cents: number, 
 /**
@@ -1021,12 +1053,29 @@ deletesAt: string | null, deletedAt: string | null,
 /**
  * `lapsed` where Wain deleted it because the org paid nothing for 30 days.
  */
-deletedFor: string | null, };
+deletedFor: string | null, 
+/**
+ * Set on a bot's own machine (#258), which the server that made the bot
+ * keeps as a machine of its own (`Saved::cloud_machine`): never a task's
+ * connection, nor one a settle deletes.
+ */
+bot: CloudBot | null, 
+/**
+ * Set on a Boat machine while Wain can't use that Boat: removed, or its
+ * key or sign-in refused.
+ */
+unreachable: CloudUnreachable | null, };
 
 /**
  * The org a machine bills, by name for "Plorigo pays".
  */
 export type CloudOrg = { id: string, name: string, };
+
+/**
+ * Why a machine on the reader's Boat can't be reached, `code` being
+ * `boat_not_connected`, `boat_key_refused` or `boat_sign_in_ended`.
+ */
+export type CloudUnreachable = { code: string, message: string, };
 
 /**
  * What kind of entry a timeline row is. A review carries a verdict where a
@@ -1803,9 +1852,15 @@ machine: string | null,
 botId?: string, 
 /**
  * A bot's routine woke it (#972): `session_id` is then the routine's id
- * and `title` its name. Hidden in the bot's chat, like a task's report.
+ * and `title` its name. Hidden in the bot's chat, like a task's report,
+ * unless `prompt` says what the routine asks.
  */
 routine?: boolean, 
+/**
+ * With `routine`, the routine's own prompt (#258), which the bot's chat
+ * draws under the routine's name in place of the report.
+ */
+prompt?: string, 
 /**
  * The bot-to-bot exchange a bot's message belongs to, and how many
  * messages deep it is. Written by the server alone, so no bot can reset it.
@@ -2383,13 +2438,28 @@ hidden?: boolean, };
  */
 export type RemoteAccess = { on: boolean, 
 /**
+ * Over Tailscale rather than Wain's relay. An older server sends none,
+ * which a client reads as the relay.
+ */
+tailscale: boolean, 
+/**
  * `wss://…`, once the relay has it attached.
  */
 address: string | null, 
 /**
  * Why this Mac is not answering, while on.
  */
-error: string | null, };
+error: string | null, 
+/**
+ * What Tailscale still wants on this machine, while on over it.
+ */
+need: TailscaleNeed | null, 
+/**
+ * Remote access has been on here before, so a device may have connected
+ * over the way it last used. An older server sends none, which a client
+ * reads as used.
+ */
+used: boolean, };
 
 export type ReviewerState = "requested" | "approved" | "changes_requested" | "commented";
 
@@ -2398,6 +2468,11 @@ export type Routine = { id: string, botId: string, name: string, prompt: string,
  * RFC3339. `None` while paused.
  */
 nextRun: string | null, lastResult: RunResult | null, };
+
+/**
+ * A routine by what a bot's chat draws of it: its name and its prompt.
+ */
+export type RoutineNote = { name: string, prompt: string, };
 
 /**
  * How a run ended. `outcome` is a string, not an enum, for [`Schedule`]'s
@@ -2550,6 +2625,12 @@ boat: BoatStatus | null,
  * "Cloud" wherever a machine is named.
  */
 cloud: boolean, 
+/**
+ * A bot's own Wain Cloud machine (#258), "<name> on Cloud": a row of its
+ * own in Settings, but parked while paused and woken by a send, as a
+ * task's machine is.
+ */
+cloudBot: boolean, 
 /**
  * The Cloud machine as its task's header draws it (#256), as of
  * `cloudListedAt` (ms since the epoch), from which the menu counts on.
@@ -3010,6 +3091,11 @@ approvalPolicy: PermissionMode | null, sandbox: string | null, writableRoots: Ar
 export type SignInMethod = "github" | "google" | "email";
 
 /**
+ * How a Cloud sign-in card closed. `gone` draws no line.
+ */
+export type SignInOutcome = "started" | "declined" | "gone" | "failed" | "other";
+
+/**
  * What [`start`] answers: the page the app opens in the browser.
  */
 export type SignInStarted = { url: string, };
@@ -3176,6 +3262,12 @@ distinctId: string,
 personProperties: Record<string, string | number | boolean>, };
 
 /**
+ * What stands between this machine and serving on its tailnet. `fix` is
+ * whether [`fix`] can see to it here; where it can't, the row shows a guide.
+ */
+export type TailscaleNeed = { "kind": "install", fix: boolean, } | { "kind": "start", fix: boolean, } | { "kind": "sign_in", fix: boolean, url: string | null, } | { "kind": "https", url: string | null, } | { "kind": "operator", user: string, } | { "kind": "taken", target: string, };
+
+/**
  * See [`SessionIndexItem::need`].
  */
 export type TaskNeed = { text: string, 
@@ -3211,7 +3303,12 @@ end: number,
 /**
  * Whether the shell reports its commands (zsh, bash, fish, PowerShell).
  */
-integrated: boolean, };
+integrated: boolean, 
+/**
+ * An agent's own sign-in on a Wain Cloud machine (#257): the reader's
+ * alone, kept on no disk and out of the agent's reach.
+ */
+private: boolean, };
 
 /**
  * The four switches, on unless turned off. `at` is when they were last set,

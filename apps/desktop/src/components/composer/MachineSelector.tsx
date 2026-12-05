@@ -18,7 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { CloudIcon } from "@/components/WainIcons";
+import { BoatIcon, CloudIcon } from "@/components/WainIcons";
 import {
   cloudRow,
   githubConnectUrl,
@@ -38,6 +38,7 @@ import {
   type CloudPick,
   type CloudState,
 } from "@/lib/cloud";
+import { askCloudSettings, boatRow, boatStartingSize, loadBoat, useBoat } from "@/lib/cloudBoat";
 import { basename } from "@/lib/format";
 import { checkoutsOf, nextCheckout, soleServer } from "@/lib/projectGroups";
 import { localServer, pickable, remoteServers, serverConnected, serverName, useServers } from "@/lib/servers";
@@ -46,7 +47,8 @@ import { cn } from "@/lib/utils";
 import type { Project, ServerKind } from "@/types/events";
 
 /// Where a new task runs: Wain Cloud first where the repo's organization can
-/// pay for it (#256), then the picked project's checkouts. A project only on
+/// pay for it (#256), the reader's own Boat beside it once connected (#260),
+/// then the picked project's checkouts. A project only on
 /// This Mac with no Cloud row draws nothing, since no name is what says local.
 export default function MachineSelector({
   projects,
@@ -63,6 +65,7 @@ export default function MachineSelector({
   const slug = githubSlug(current?.remote);
   const state = useCloudState(slug);
   const row = cloudRow(state);
+  const boat = boatRow(useBoat(), state);
   const pick = useCloudPick(current?.remote);
   if (!current) return null;
   const checkouts = all.filter((p) => pickable(serverOfPath(p.path)));
@@ -70,7 +73,7 @@ export default function MachineSelector({
   // or one on a relayed machine. It is named but not listed, so the reader can
   // move off it and never onto one.
   const stranded = !checkouts.includes(current);
-  const cloud = row.kind !== "hidden";
+  const cloud = row.kind !== "hidden" || boat.kind !== "hidden";
   if (stranded && !checkouts.length && !cloud) return null;
   const only = !stranded && checkouts.length === 1;
   if (only && serverOfPath(current.path) === LOCAL && !cloud) return null;
@@ -99,14 +102,22 @@ export default function MachineSelector({
   );
 
   return (
-    <DropdownMenu onOpenChange={(open) => open && slug && void loadCloudState(slug, true)}>
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (!open || !slug) return;
+        void loadCloudState(slug, true);
+        void loadBoat();
+      }}
+    >
       <Tooltip>
         <TooltipTrigger asChild>
           <DropdownMenuTrigger asChild>{button}</DropdownMenuTrigger>
         </TooltipTrigger>
         {pick ? (
           <TooltipContent side="top" className="max-w-none whitespace-nowrap">
-            Cloud · {sizeLabel(pick.size)} · {pick.org.name} pays
+            {pick.host === "boat"
+              ? `Your Boat · ${sizeLabel(pick.size)} · Billed by Boat`
+              : `Cloud · ${sizeLabel(pick.size)} · ${pick.org.name} pays`}
           </TooltipContent>
         ) : (
           // Same test as the chord's own gate in `App`, so the hint never names
@@ -121,7 +132,7 @@ export default function MachineSelector({
       </Tooltip>
 
       <DropdownMenuContent align="start" className="w-[300px] p-[5px]">
-        {state && row.kind !== "hidden" && (
+        {state && cloud && (
           <>
             {row.kind === "one" && (
               <DropdownMenuSub>
@@ -155,7 +166,7 @@ export default function MachineSelector({
                       <DropdownMenuSub key={org.id}>
                         <DropdownMenuSubTrigger
                           className={ROW}
-                          trailingIcon={pick?.org.id === org.id ? <Tick /> : <More />}
+                          trailingIcon={pick && !pick.host && pick.org.id === org.id ? <Tick /> : <More />}
                         >
                           <OrgBadge org={org} />
                           <Lines title={org.name} detail={orgLine(org)} />
@@ -171,6 +182,30 @@ export default function MachineSelector({
               </DropdownMenuSub>
             )}
             {row.kind === "greyed" && <GreyedCloud state={state} org={row.org} reason={row.reason} action={row.action} />}
+            {boat.kind === "ready" && (
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className={ROW} trailingIcon={<More />}>
+                  <BoatIcon className="size-4 shrink-0" />
+                  <Lines title="Your Boat" detail="Billed by Boat" />
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-[230px] p-[5px]" sideOffset={6}>
+                  <BoatSizes state={state} org={boat.org} repo={slug!} sizes={boat.sizes} pick={pick} />
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            )}
+            {boat.kind === "greyed" && (
+              <div className="flex items-start gap-2.5 rounded-md px-2 py-[7px] text-ui">
+                <BoatIcon className="mt-px size-4 shrink-0 text-muted-foreground opacity-70" />
+                <span className="flex min-w-0 grow flex-col items-start gap-px">
+                  <Lines title="Your Boat" muted detail={<span className="whitespace-normal">{boat.reason}</span>} />
+                  {boat.fix && (
+                    <Button variant="outline" size="xs" className="mt-1.5 h-[22px] px-2 text-ui font-medium" onClick={askCloudSettings}>
+                      Fix
+                    </Button>
+                  )}
+                </span>
+              </div>
+            )}
             {checkouts.length > 0 && <DropdownMenuSeparator className="mx-0 my-1" />}
           </>
         )}
@@ -232,7 +267,7 @@ function LowMark() {
 /// The size menu: each size with its rate, the default marked, sizes above
 /// the plan greyed with the plan they need. Picking one picks Cloud.
 function Sizes({ state, org, repo, pick }: { state: CloudState; org: CloudOrgState; repo: string; pick: CloudPick | null }) {
-  const ticked = pick?.org.id === org.id ? pick.size : startingSize(state, org);
+  const ticked = pick && !pick.host && pick.org.id === org.id ? pick.size : startingSize(state, org);
   return state.sizes.map((size) => {
     const needs = org.blocked[size.id];
     return (
@@ -257,6 +292,34 @@ function Sizes({ state, org, repo, pick }: { state: CloudState; org: CloudOrgSta
       </DropdownMenuItem>
     );
   });
+}
+
+/// The sizes Boat offers this account, of Cloud's, with no rate: Boat bills
+/// them. Picking one picks Your Boat.
+function BoatSizes({
+  state,
+  org,
+  repo,
+  sizes,
+  pick,
+}: {
+  state: CloudState;
+  org: CloudOrgState;
+  repo: string;
+  sizes: string[];
+  pick: CloudPick | null;
+}) {
+  const ticked = pick?.host === "boat" ? pick.size : boatStartingSize(state, sizes);
+  return sizes.map((size) => (
+    <DropdownMenuItem
+      key={size}
+      className="flex items-center gap-2.5 rounded-md p-2 text-ui"
+      onSelect={() => setCloudPick({ repo, org, size, host: "boat" })}
+    >
+      <span className="grow font-medium text-foreground tabular-nums">{sizeLabel(size)}</span>
+      {ticked === size ? <Tick /> : <span className="size-3.5 shrink-0" />}
+    </DropdownMenuItem>
+  ));
 }
 
 /// Cloud that can't be picked: the reason in place of the balance, and the
@@ -304,13 +367,14 @@ function GreyedCloud({
   );
 }
 
-/// The button with Cloud picked: the size as a CPU and a memory chip.
+/// The button with Cloud or Your Boat picked: the size as a CPU and a memory chip.
 function PickedCloud({ pick }: { pick: CloudPick }) {
   const parts = sizeParts(pick.size);
+  const Icon = pick.host === "boat" ? BoatIcon : CloudIcon;
   return (
     <>
-      <CloudIcon className="size-3.5 shrink-0" />
-      <span className="text-foreground">Cloud</span>
+      <Icon className="size-3.5 shrink-0" />
+      <span className="text-foreground">{pick.host === "boat" ? "Your Boat" : "Cloud"}</span>
       {parts && (
         <span className="flex items-center gap-1 text-foreground tabular-nums">
           <Cpu className="size-3 shrink-0 opacity-70" strokeWidth={2.2} />

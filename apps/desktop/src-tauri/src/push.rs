@@ -337,6 +337,9 @@ pub fn alert_json(payload: &AgentEventPayload, said: Option<&str>) -> Option<Val
         // card is answered in the chat, which the alert opens.
         AgentEventPayload::SecretRequested { reason, .. } => Some(json!({ "kind": "done", "body": first_line(reason) })),
         AgentEventPayload::BrowserLoginRequested { what, .. } => Some(json!({ "kind": "done", "body": first_line(what) })),
+        AgentEventPayload::AgentSignInRequested { harness, .. } => {
+            Some(json!({ "kind": "done", "body": format!("Sign in to {}", crate::cloud_agents::sign_in_name(*harness)) }))
+        }
         _ => None,
     }
 }

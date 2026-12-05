@@ -2,19 +2,24 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowDown } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
-import BotTranscript, { type BotTask } from "@/components/chat/BotTranscript";
+import BotTranscript, { type BotTask, TimeLabel } from "@/components/chat/BotTranscript";
 import BackgroundTasksIndicator from "@/components/chat/BackgroundTasksIndicator";
 import { IssueCardChatContext } from "@/components/chat/IssueCard";
 import { MergeCardChatContext } from "@/components/chat/MergeCard";
 import ApiRetryIndicator from "@/components/chat/ApiRetryIndicator";
 import PermissionRequest from "@/components/chat/PermissionRequest";
+import CloudBotLineRow from "@/components/chat/CloudBotLine";
 import CloudPaused from "@/components/chat/CloudPaused";
 import CloudStartCard, { ErrorDot } from "@/components/chat/CloudStart";
 import { useCloudDisk, useCloudStart } from "@/lib/cloud";
+import { cloudBotDeletedAt, cloudBotLine } from "@/lib/cloudBots";
+import { useServers } from "@/lib/servers";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
+import TerminalNeedsYou from "@/components/chat/TerminalNeedsYou";
 import LoginRequest from "@/components/chat/LoginRequest";
-import SecretRequest from "@/components/chat/SecretRequest";
+import { TaskSignInCard } from "@/components/chat/CloudStart";
+import { SecretCard } from "@/components/chat/SecretRequest";
 import { ReactionsContext, type Reactions } from "@/components/chat/Reactions";
 import Reasoning from "@/components/chat/Reasoning";
 import WorkingIndicator, { OrbLine } from "@/components/chat/WorkingIndicator";
@@ -34,7 +39,7 @@ import { useStreamingBlock, useStreamingKind } from "@/hooks/useStreamingBlock";
 import { RANK_OWN } from "@/lib/cardKeys";
 import { planAsked, setPlan } from "@/lib/plan";
 import { toolArgument } from "@/lib/tools";
-import { buildTranscript, type PendingAsk } from "@/lib/transcript";
+import { buildTranscript, secretCard, type PendingAsk } from "@/lib/transcript";
 import { drawnSegments, earlierTurns, lastTurns } from "@/lib/botTranscript";
 import { readerMessagesAfter } from "@/lib/mergeCard";
 import { isProvisional, rowId } from "@/lib/provisional";
@@ -391,7 +396,9 @@ export default function Chat({
   const asks = useMemo(
     () =>
       archived
-        ? pendingAsks.filter((a) => a.type !== "secret_requested" && a.type !== "browser_login_requested")
+        ? pendingAsks.filter(
+            (a) => a.type !== "secret_requested" && a.type !== "browser_login_requested" && a.type !== "agent_sign_in_requested",
+          )
         : pendingAsks,
     [archived, pendingAsks],
   );
@@ -493,6 +500,17 @@ export default function Chat({
   // A Cloud task's start stands where the orb would: nothing is thinking yet.
   const cloudStart = useCloudStart(sessionId);
   const diskFull = useCloudDisk(session ? serverOfPath(session.cwd) : null, active);
+  // A bot on its own Cloud machine (#258): the one line its listing carries.
+  useServers();
+  const listed = bot && session ? cloudBotLine(serverOfPath(session.cwd)) : null;
+  // Drawn at the foot only where the log does not end on it already: a
+  // machine paused or deleted cannot post its own line.
+  const lastNotice = useMemo(
+    () => session?.events.filter((e) => e.payload.type === "notice").at(-1)?.payload,
+    [session?.events],
+  );
+  const botLine = listed && !(lastNotice?.type === "notice" && lastNotice.text === listed.text) ? listed : null;
+  const deletedAt = botLine?.kind === "deleted" && session ? cloudBotDeletedAt(serverOfPath(session.cwd)) : null;
   const orbShown = !!waitingTurn && !cloudStart;
   const orbTokens = working?.tokens ?? 0;
   const liveFooter = useMemo(
@@ -931,6 +949,8 @@ export default function Chat({
                     with the conversation, above the cards waiting on them —
                     "Waiting on you" and any ask — by the composer that answers. */}
                 {queued}
+                {deletedAt && <TimeLabel at={deletedAt} />}
+                {botLine && <CloudBotLineRow line={botLine} />}
                 {botFooter}
               </>
             ) : shownTurns.map((turn, i) => (
@@ -966,19 +986,11 @@ export default function Chat({
 
             {cards.map((ask) =>
               ask.type === "secret_requested" ? (
-                <SecretRequest
-                  key={ask.requestId}
-                  sessionId={session.sessionId}
-                  requestId={ask.requestId}
-                  name={ask.name}
-                  label={ask.label}
-                  reason={ask.reason}
-                  url={ask.url}
-                  savedNames={ask.savedNames}
-                  closest={ask.closest}
-                  task={ask.task}
-                  autoFocus={active}
-                />
+                // Names asked together are one card, drawn where the first open one stands, and
+                // keyed by its group so a row answered elsewhere keeps what the others hold.
+                secretCard(cards, ask).length > 0 && (
+                  <SecretCard key={ask.group ?? ask.requestId} sessionId={session.sessionId} asks={secretCard(cards, ask)} autoFocus={active} />
+                )
               ) : ask.type === "browser_login_requested" ? (
                 <LoginRequest
                   key={ask.requestId}
@@ -989,6 +1001,14 @@ export default function Chat({
                   site={ask.site}
                   url={ask.url}
                   app={ask.app}
+                  task={ask.task}
+                />
+              ) : ask.type === "agent_sign_in_requested" ? (
+                <TaskSignInCard
+                  key={ask.requestId}
+                  chatId={session.sessionId}
+                  requestId={ask.requestId}
+                  harness={ask.harness}
                   task={ask.task}
                 />
               ) : ask.type === "questions_asked" ? (
@@ -1029,6 +1049,8 @@ export default function Chat({
                 />
               ),
             )}
+
+            <TerminalNeedsYou sessionId={session.sessionId} />
 
             {!bot && queued}
 

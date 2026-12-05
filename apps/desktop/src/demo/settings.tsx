@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import React, { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
@@ -5,11 +6,13 @@ import ReactDOM from "react-dom/client";
 import SettingsPage from "@/components/SettingsPage";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { projectsMock } from "@/demo/cloudProjects";
+import type { BoatAccount, BoatState } from "@/lib/cloudBoat";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
 import { refreshBots } from "@/lib/bots";
+import { TAILNET_ONLY } from "@/lib/serverOrgs";
 import { ALL_SETTINGS_TABS, type SettingsTab } from "@/lib/settingsTabs";
-import type { Bot, LinkState, ServerInfo, ServerKind } from "@/types/events";
+import type { Bot, LinkState, RemoteAccess, ServerInfo, ServerKind, TailscaleNeed } from "@/types/events";
 import "../App.css";
 
 /// The real Settings page, every tab, with Rust answered in the page: the
@@ -24,8 +27,57 @@ import "../App.css";
 /// Plans and spend (#255): `?plan=plus|try|low|credit|out|ending|lapse7|lapse1|deleted`
 /// picks the shown org's plan card, dated off today; `try` reads best with
 /// `?org=side` and `low` with `?org=chatale`, as their boards are drawn.
+/// Bots on Cloud (#258): `?bots=1` adds two bots' Cloud machines, on Servers
+/// and Cloud's Bots card; `?bots=deletes` and `?bots=deleted` are the card a
+/// week before its machine's deletion and after it.
+/// Your own Boat (#260): `?boat=none|connected|tasks|key_refused|sign_in_ended|unreachable`,
+/// none by default; `tasks` has two tasks with machines there, for Remove's
+/// dialog. A key not starting `boat_` is refused, for the key dialog's error.
+/// Remote access (#312), on This Mac: `?remote=off|tailscale|starting`, or
+/// `?need=install|start|sign_in|https|operator|taken` (`&fix=1` for one Wain
+/// fixes) for what Tailscale still wants. Picking a way starts it a moment
+/// later, as a server does. `starting` starts Studio Mac on the relay too,
+/// `?old=1` makes Studio Mac a server from before Tailscale, and
+/// `?tailnet=1` puts the unreachable Windows PC on a tailnet address.
 
 const params = new URLSearchParams(location.search);
+
+const boatAccount = (over: Partial<BoatAccount>): BoatAccount => ({
+  way: "key",
+  account: { id: "acct_demo", name: "plorigo-boat" },
+  broken: null,
+  unreachable: false,
+  checkedAt: new Date().toISOString(),
+  connectedAt: new Date().toISOString(),
+  sizes: ["2cpu-4gb", "4cpu-8gb", "8cpu-16gb"],
+  tasks: [],
+  ...over,
+});
+let boatState: BoatState = {
+  signIn: true,
+  available: true,
+  boat: (() => {
+    switch (params.get("boat")) {
+      case "connected":
+        return boatAccount({});
+      case "tasks":
+        return boatAccount({
+          tasks: [
+            { id: "m1", repo: "plorigo/wain", title: "Onboarding copy pass", state: "awake" },
+            { id: "m2", repo: "plorigo/wain", title: "Stripe webhook retries", state: "paused" },
+          ],
+        });
+      case "key_refused":
+        return boatAccount({ broken: { reason: "key_refused", message: "Boat refused the key. It may have been revoked." }, sizes: null });
+      case "sign_in_ended":
+        return boatAccount({ way: "sign_in", broken: { reason: "sign_in_ended", message: "Your Boat sign-in ended." }, sizes: null });
+      case "unreachable":
+        return boatAccount({ unreachable: true, sizes: null });
+      default:
+        return null;
+    }
+  })(),
+};
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
   ? (params.get("tab") as SettingsTab)
   : "servers";
@@ -56,17 +108,59 @@ const server = (id: string, name: string, kind: ServerKind, extra: Partial<Serve
   botTemplates: true,
   alerts: true,
   kind,
+  cloudBot: false,
   cloudMachine: null,
   cloudListedAt: null,
   ...extra,
 });
 
 const LOCAL_INFO = server("local", "Ismat's MacBook Pro", "mac", { url: "", app: true });
+const botsShown = params.get("bots");
+const botLine =
+  botsShown === "deletes"
+    ? { kind: "deletes", text: "Plorigo has no Cloud plan or credit. Designer's Cloud machine will be deleted on 31 Jan." }
+    : botsShown === "deleted"
+      ? { kind: "deleted", text: "Designer's Cloud machine was deleted on 31 Jan: Plorigo had no Cloud plan or credit for 30 days." }
+      : null;
+/// A bot's own Cloud machine as This Mac's server lists it.
+const botServer = (id: string, name: string, phase: string, size: string, seconds: number, cents: number) =>
+  server(id, `${name} on Cloud`, "linux", {
+    cloudBot: true,
+    cloudListedAt: Date.now(),
+    cloudMachine: {
+      id: `m-${id}`,
+      repo: "",
+      host: "cloud",
+      unreachable: null,
+      size,
+      state: phase === "awake" ? "running" : "stopped",
+      phase,
+      pausedFor: phase === "paused" ? "idle" : null,
+      seconds,
+      cents,
+      perHourCents: 10,
+      org: { id: "o1", name: "Acme" },
+      deletesAt: null,
+      deletedAt: null,
+      deletedFor: null,
+      bot: { name, line: id === "designer" ? botLine : null },
+    },
+  });
+const BOT_SERVERS = !botsShown
+  ? []
+  : botsShown === "1"
+    ? [botServer("designer", "Designer", "awake", "4cpu-8gb", 31 * 3600, 310), botServer("docs", "Docs", "paused", "2cpu-4gb", 12 * 3600, 60)]
+    : [botServer("designer", "Designer", botsShown === "deleted" ? "deleted" : "paused", "4cpu-8gb", 0, 0)];
 const REMOTES = [
   server("build", "build-box", "linux", { ssh: "ssh build-box" }),
   server("studio", "Studio Mac", "mac", { url: "wss://studio.opentunnel.xyz" }),
-  server("win", "Windows PC", "windows", { status: "disconnected", error: "Not reachable" }),
+  params.get("tailnet")
+    ? server("win", "Dev server", "linux", { url: "wss://dev-server.tail1a2b.ts.net", status: "disconnected", error: TAILNET_ONLY })
+    : server("win", "Windows PC", "windows", { status: "disconnected", error: "Not reachable" }),
+  ...BOT_SERVERS,
 ];
+const AVATARS: Record<string, { shape: string; hue: number }> = { designer: { shape: "round", hue: 80 }, docs: { shape: "round", hue: 340 } };
+const SINCE: Record<string, string> = { "1": "2026-12-01", deletes: "2027-01-01", deleted: "2027-02-01" };
 const ACME = { id: "o1", name: "Acme", slug: "acme" };
 const SIDE = { id: "o2", name: "Side project", slug: "side" };
 const ORG_OF: Record<string, typeof ACME | null> = withOrgs
@@ -82,6 +176,36 @@ const CLOUD_ORGS = [
 if (params.get("org")) localStorage.setItem("wain.cloudOrg", params.get("org")!);
 else localStorage.removeItem("wain.cloudOrg");
 const SITE = "https://www.wainhq.com";
+// Your accounts (#257): `?accounts=none` has no keys, `claude` a Claude key in
+// use and Codex on each machine. The site's own rules: a save makes the key
+// the way, and a refused paste never echoes it.
+const PROVIDERS = [
+  { provider: "anthropic", name: "Anthropic", agent: "claude_code", agentName: "Claude", fits: /^sk-ant-[A-Za-z0-9_-]{20,}$/ },
+  { provider: "openai", name: "OpenAI", agent: "codex", agentName: "Codex", fits: /^sk-(?!ant-)[A-Za-z0-9_-]{20,}$/ },
+] as const;
+const keys: Record<string, { last4: string; addedAt: string; on: boolean }> =
+  params.get("accounts") === "claude" ? { anthropic: { last4: "4f2a", addedAt: "2026-12-01T10:00:00Z", on: true } } : {};
+const accountView = (p: (typeof PROVIDERS)[number]) => {
+  const k = keys[p.provider];
+  const { fits: _, ...rest } = p;
+  return { ...rest, key: k ? { last4: k.last4, addedAt: k.addedAt } : null, way: k?.on ? "key" : "machine" };
+};
+function accountsMock(cmd: string, args: Record<string, unknown>) {
+  if (cmd === "cloud_accounts") return { accounts: PROVIDERS.map(accountView) };
+  const p = PROVIDERS.find((p) => p.provider === args.provider);
+  if (!p) throw "Wain Cloud takes no API key for that.";
+  if (cmd === "cloud_account_save") {
+    const key = String(args.key ?? "").trim();
+    if (!p.fits.test(key)) throw `That isn't an ${p.name} API key.`;
+    keys[p.provider] = { last4: key.slice(-4), addedAt: new Date().toISOString(), on: true };
+  } else if (cmd === "cloud_account_way") {
+    if (!keys[p.provider] && args.way === "key") throw `Add an ${p.name} API key first.`;
+    if (keys[p.provider]) keys[p.provider].on = args.way === "key";
+  } else if (cmd === "cloud_account_remove") {
+    delete keys[p.provider];
+  }
+  return { account: accountView(p) };
+}
 const owner = (id: number, login: string, repos: "all" | number, extra = {}) => ({
   id,
   login,
@@ -259,6 +383,65 @@ let bots: Bot[] = [
   { id: "designer", name: "Designer", path: "/Users/ismat/bots/designer", created: "2026-11-03T10:00:00Z" },
 ];
 
+const RELAY_AT = (id: string) => `wss://${id}-7f3a.relay.wainhq.com`;
+const TAILNET_AT = (id: string) => `https://${id}.tail1a2b.ts.net`;
+const wanted = params.get("need") as TailscaleNeed["kind"] | null;
+const fixable = params.get("fix") === "1";
+const NEED: TailscaleNeed | null = (() => {
+  switch (wanted) {
+    case "install":
+    case "start":
+      return { kind: wanted, fix: fixable };
+    case "sign_in":
+      return { kind: "sign_in", fix: fixable, url: null };
+    case "https":
+      return { kind: "https", url: null };
+    case "operator":
+      return { kind: "operator", user: "ismat" };
+    case "taken":
+      return { kind: "taken", target: "http://127.0.0.1:3000" };
+    default:
+      return null;
+  }
+})();
+const remoteMode = params.get("remote");
+const remotes: Record<string, RemoteAccess> = {
+  local: (() => {
+    if (NEED) return { on: true, tailscale: true, address: null, error: null, need: NEED, used: true };
+    switch (remoteMode) {
+      case "off":
+        return { on: false, tailscale: false, address: null, error: null, need: null, used: true };
+      case "tailscale":
+        return { on: true, tailscale: true, address: TAILNET_AT("ismat-mbp"), error: null, need: null, used: true };
+      case "starting":
+        return { on: true, tailscale: true, address: null, error: null, need: null, used: true };
+      default:
+        return { on: true, tailscale: false, address: RELAY_AT("ismat-mbp"), error: null, need: null, used: true };
+    }
+  })(),
+  build: { on: false, tailscale: false, address: null, error: null, need: null, used: false },
+  studio:
+    remoteMode === "starting"
+      ? { on: true, tailscale: false, address: null, error: null, need: null, used: true }
+      : { on: false, tailscale: false, address: null, error: null, need: null, used: true },
+};
+// A server from before Tailscale answers the three fields it had.
+const answer = (id: string) => {
+  const now = remotes[id] ?? { on: false, tailscale: false, address: null, error: null, need: null, used: true };
+  return id === "studio" && params.get("old") ? { on: now.on, address: now.address, error: now.error } : now;
+};
+const announce = (id: string) => {
+  const payload = answer(id);
+  void (id === "local" ? emit("remote_access_changed", payload) : emit("server_event", { server: id, event: "remote_access_changed", payload }));
+};
+const serve = (id: string) =>
+  setTimeout(() => {
+    const now = remotes[id];
+    if (!now?.on || now.address || now.need) return;
+    remotes[id] = { ...now, address: now.tailscale ? TAILNET_AT(id) : RELAY_AT(id) };
+    announce(id);
+  }, 1500);
+
 mockIPC(async (cmd, args) => {
   const call =
     cmd === "server_invoke"
@@ -272,9 +455,25 @@ mockIPC(async (cmd, args) => {
     case "org_link_state":
       return link(call.server);
     case "get_remote_access":
-      return call.server === "local"
-        ? { on: true, address: "wss://ismat-mbp.relay.wainhq.com", error: null }
-        : { on: false, address: null, error: null };
+      return answer(call.server);
+    case "set_remote_access": {
+      const was = remotes[call.server];
+      const on = Boolean(call.args.on);
+      const tailscale = params.get("old") && call.server === "studio" ? false : ((call.args.tailscale as boolean | undefined) ?? was?.tailscale ?? false);
+      remotes[call.server] = { on, tailscale, address: null, error: null, need: on && tailscale && call.server === "local" ? NEED : null, used: (was?.used ?? true) || on };
+      // As the server does: every view of it hears the switch, not just the caller.
+      setTimeout(() => announce(call.server));
+      if (on) serve(call.server);
+      return answer(call.server);
+    }
+    case "remote_access_fix":
+      await new Promise((done) => setTimeout(done, 2000));
+      remotes[call.server] = { ...remotes[call.server], need: null };
+      announce(call.server);
+      serve(call.server);
+      return null;
+    case "remote_access_qr":
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="white"/><rect x="1" y="1" width="3" height="3"/><rect x="6" y="1" width="3" height="3"/><rect x="1" y="6" width="3" height="3"/></svg>`;
     case "share_machines":
     case "set_share_machines":
       return { on: Boolean(call.args?.on ?? false) };
@@ -377,8 +576,69 @@ mockIPC(async (cmd, args) => {
         createOrgUrl: `${SITE}/app/new`,
         linkGithubUrl: `${SITE}/app/link-github`,
       };
+    case "cloud_info":
+      return { on: cloud !== "signedout", error: null };
+    case "cloud_boat":
+    case "cloud_boat_test":
+      return boatState;
+    case "cloud_boat_key":
+      if (!/^boat_/.test(String(call.args.key ?? ""))) throw "Boat refused the key. Check it and try again.";
+      return (boatState = { ...boatState, boat: boatAccount({}) });
+    case "cloud_boat_connect":
+      return { url: `${SITE}/api/cloud/boat/start` };
+    case "cloud_boat_remove":
+      return (boatState = { ...boatState, boat: null });
     case "cloud_github":
       return CLOUD_CARDS[String(call.args.org)];
+    case "cloud_info":
+      return { on: true, error: null };
+    case "cloud_state":
+      return {
+        signedIn: true,
+        sizes: [
+          { id: "2cpu-4gb", name: "Small", vcpu: 2, memoryGb: 4, perHourCents: 5 },
+          { id: "4cpu-8gb", name: "Medium", vcpu: 4, memoryGb: 8, perHourCents: 10 },
+          { id: "8cpu-16gb", name: "Large", vcpu: 8, memoryGb: 16, perHourCents: 20 },
+          { id: "16cpu-32gb", name: "Extra large", vcpu: 16, memoryGb: 32, perHourCents: 40 },
+        ],
+        defaultSize: "4cpu-8gb",
+        lastSize: null,
+        orgs: CLOUD_ORGS.map((o) => ({
+          ...o,
+          plan: { id: "plus", name: "Plus" },
+          trial: { open: false, on: false },
+          leftCents: 3120,
+          awake: 1,
+          awakeCap: 10,
+          largest: "8cpu-16gb",
+          blocked: { "16cpu-32gb": "Pro" },
+          refused: null,
+          bots: true,
+          botSize: "4cpu-8gb",
+        })),
+        repo: null,
+      };
+    case "cloud_org_bots":
+      if (!botsShown) throw "Not found";
+      return {
+        defaultSize: "4cpu-8gb",
+        manage: cloud !== "member",
+        since: `${SINCE[botsShown]}T00:00:00.000Z`,
+        bots: BOT_SERVERS.map((s) => ({
+          id: s.cloudMachine!.id,
+          name: s.cloudMachine!.bot!.name,
+          avatar: AVATARS[s.id],
+          size: s.cloudMachine!.size,
+          phase: s.cloudMachine!.phase,
+          pausedFor: s.cloudMachine!.pausedFor,
+          line: s.cloudMachine!.bot!.line,
+          seconds: s.cloudMachine!.seconds,
+          cents: s.cloudMachine!.cents,
+          mine: true,
+        })),
+      };
+    case "set_cloud_bot_size":
+      return { defaultSize: call.args.size };
     case "cloud_github_repos":
       return CLOUD_REPOS[Number(call.args.owner)];
     case "cloud_github_connect":
@@ -398,12 +658,17 @@ mockIPC(async (cmd, args) => {
     case "cloud_project_cancel":
     case "cloud_repo_projects":
       return projectsMock(call.cmd, call.args);
+    case "cloud_accounts":
+    case "cloud_account_save":
+    case "cloud_account_way":
+    case "cloud_account_remove":
+      return accountsMock(call.cmd, call.args);
     case "notify_state":
       return { toggles: { asks: true, messages: true, ready: true, failures: false, at: null }, chats: [] };
     default:
       return null;
   }
-});
+}, { shouldMockEvents: true });
 
 void refreshBots();
 

@@ -1,0 +1,30 @@
+# The relay's route on node 2: Traefik's file provider, installed as
+# /data/coolify/proxy/dynamic/wain-relay.yaml. Traefik watches that folder, so a
+# copy takes effect without a restart, and Coolify never writes to it.
+#
+# Raw TLS passed through on 443, never ended here: a visitor's TLS ends in its own
+# wain-serve, and the relay answers its own name and CAs' TLS-ALPN-01 checks
+# itself. A TCP router wins over every HTTP router on the same entry point when
+# its HostSNI matches, so nothing else on the node moves.
+#
+# The PROXY v2 header tells the relay each visitor's real address, which its
+# per-address limits key on; the relay refuses a connection without one.
+tcp:
+  routers:
+    wain-relay:
+      entryPoints: [https]
+      rule: 'HostSNI(`relay.wainhq.com`) || HostSNIRegexp(`^[a-z0-9-]+\.relay\.wainhq\.com$`)'
+      service: wain-relay
+      tls:
+        passthrough: true
+  services:
+    wain-relay:
+      loadBalancer:
+        serversTransport: wain-relay
+        servers:
+          # The Coolify app's network alias, its "Custom Container Name".
+          - address: wain-relay:8443
+  serversTransports:
+    wain-relay:
+      proxyProtocol:
+        version: 2

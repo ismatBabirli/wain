@@ -87,7 +87,7 @@ Remote access lets another Mac running Wain, or your iPhone, connect to this Mac
 
 <Steps>
   <Step title="Turn it on">
-    Press **Turn on remote access**. The row says "Starting remote access. The first time takes about 30 seconds." **Pair a phone** opens at the same time and shows its code once the address is up, so you can scan it with your iPhone right away. Close it if you are adding another Mac.
+    Press **Remote** on the row, then pick **Wain relay**, or **Tailscale** to keep it on your own tailnet (see [Over Tailscale](#over-tailscale)). The pick turns Remote on, and **Cancel** leaves it off. Over the relay the row says "Starting remote access. The first time takes about 30 seconds." **Pair a phone** opens at the same time and shows its code once the address is up, so you can scan it with your iPhone right away. Close it if you are adding another Mac.
   </Step>
   <Step title="Copy the address and token">
     Once it is up, the row shows the address (`wss://….opentunnel.xyz`) and a hidden token. Use **Copy address** and **Copy token**.
@@ -103,11 +103,30 @@ What to know:
 
 - **The address stays the same.** It survives restarts of the server and of your Mac, so a Mac that added it once keeps working.
 - **Wain open or closed.** The background server answers, not the app, so other Macs can reach this one while it is awake even with Wain quit. Not while it sleeps.
-- **It stays on.** Wain remembers the setting and turns Remote access back on whenever the server starts. **Stop remote access** turns it off and drops every connected Mac.
+- **It stays on.** Wain remembers the setting and turns Remote access back on whenever the server starts. To turn it off, press **Remote**, then **Turn off Remote Access**. That drops every connected Mac. Escape or a click elsewhere keeps it on.
 - **The token is the key.** Anyone with the address and the token can use your sessions, run agents and read your code. Share it only with machines you own. The token is kept in `~/.wain/serve-token`. To change it, delete that file and restart the server (Quit → **Quit completely**, then open Wain). Every Mac that used the old token then needs the new one.
 - **The relay cannot read your traffic.** The address is served through OpenTunnel. The encrypted connection ends on your Mac, so the relay passes bytes it cannot read.
 
 If the connection to the relay drops, the row says it is reconnecting and the same address comes back. Each connect, drop, reconnect and visitor is written, with the time, to the server log. See [Logs](/reference/troubleshooting#logs-and-parse-failures).
+
+### Over Tailscale
+
+Tailscale keeps the server on your own tailnet, at `https://<machine>.<tailnet>.ts.net`. Only your devices on that tailnet can connect. The relay is off, and nothing falls back to it.
+
+**Set up Tailscale first.** The server and every device you connect from must be on the same tailnet. The info button on the Tailscale choice, and **Tailscale setup guide** at the foot of Settings → Servers, show these steps too.
+
+1. Install Tailscale on the server: [Mac](https://tailscale.com/download/mac), [Linux](https://tailscale.com/download/linux), [Windows](https://tailscale.com/download/windows).
+2. Install it on each device you connect from: [iPhone](https://tailscale.com/download/ios), [Android](https://tailscale.com/download/android), [Mac](https://tailscale.com/download/mac), [Windows](https://tailscale.com/download/windows).
+3. Sign in to the same tailnet on all of them.
+4. Turn on HTTPS certificates for the tailnet, in Tailscale's [DNS settings](https://login.tailscale.com/admin/dns).
+5. Pick Tailscale in Wain, then pair each device from its QR.
+
+What to know:
+
+- **What is missing.** If Tailscale on the server is not installed, not running or signed out, or the tailnet has HTTPS certificates off, the row says so, with a button where Wain can fix it (on Linux with sudo it installs Tailscale too). Where it can't, the row offers the guide and **Copy agent prompt**, a prompt for your coding agent to set Tailscale up. The copy button on the Tailscale choice copies the same prompt.
+- **Every device needs Tailscale on.** A phone or Mac with Tailscale off cannot reach the server, and Wain says the server is only reachable over Tailscale.
+- **Switching.** Turn Remote off, then pick the other way. Wain asks first, since the address changes and every device must pair again.
+- Wain uses `tailscale serve` on HTTPS port 443. If something else is already served there, Wain leaves it alone and says what it found.
 
 ### Pair your iPhone
 

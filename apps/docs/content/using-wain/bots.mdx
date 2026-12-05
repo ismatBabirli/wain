@@ -2,7 +2,7 @@
 title: Bots
 description: Make a bot you run your work from in one chat. It starts tasks in any project, hears back from each one, brings you what needs you, merges with one click, learns from corrections and runs its own scheduled checks.
 sidebar:
-  order: 6
+  order: 7
 ---
 
 A bot is one ongoing chat you run your work from. You tell it what you want; it starts tasks in any of your projects, keeps them moving, and comes back to you only when something needs you: a question, a pull request to merge, a result. It keeps its own instructions and memory, so it knows its job the next time you write.
@@ -70,6 +70,8 @@ Right-click a bot's row:
 
 - **Edit…** changes its name and face. The bot is told its new name before your next message.
 - **Delete bot…** asks first: "Its instructions and memory go with it, and its chat is settled." Wain then opens your first bot left.
+
+A bot on Wain Cloud also shows its machine's size in **Edit…**, and deleting it deletes its machine. See [Bots on Wain Cloud](#bots-on-wain-cloud).
 
 To change its agent or model, use its composer, as in any session. Picking another agent's model moves the chat to that agent with everything said so far. See [Switch to another agent](/using-wain/composer#switch-to-another-agent).
 
@@ -244,7 +246,7 @@ A bot adds rules to `AGENTS.md` but never removes one you wrote. To change its j
 
 ## Routines
 
-A routine is a check a bot runs on its own, on a schedule. Ask for one in plain words: "every morning, list what merged yesterday", or "tell me when CI on #970 goes green". The bot makes it. Each run starts on time with Wain's window closed too, as a fresh session hidden from the chat, and reports to the bot. The bot tells you only what you need.
+A routine is a check a bot runs on its own, on a schedule. Ask for one in plain words: "every morning, list what merged yesterday", or "tell me when CI on #970 goes green". The bot makes it. Each run starts on time with Wain's window closed too, as a fresh session hidden from the chat, and reports to the bot. The bot tells you only what you need. When a run reports back, or is skipped, the chat shows the routine's instructions under its name, like "Morning check · routine".
 
 A routine can run every so often (every 30 minutes, every 2 hours, at least every 5 minutes) or at a local time on chosen days. A routine watching for a change runs a quick command first and wakes the bot only when its output changed, so a quiet watch costs nothing, and it can run as often as every minute: handy for something that won't wait, like an item coming back in stock.
 
@@ -276,6 +278,29 @@ A bot lives on the machine it was made on: its folder, chat and tasks are all th
 
 A bot can start a task on another machine you have added, such as a Linux server or a sandbox. Ask it to: "run this on vps". The task runs hidden there like any of its tasks and reports back a few seconds after each turn ends, videos and screenshots included. Its row in the Tasks tab and its tab carry a server mark, and the titlebar names the machine while it is open. A task that changes no repository, like setting up a machine, runs in a folder there with no worktree.
 
+### Bots on Wain Cloud
+
+A bot can have a [Wain Cloud](/using-wain/cloud) machine of its own, so it keeps working, and its routines keep running, with your computer off. Each bot gets its own machine. Bots on Cloud need an organization on Plus or Pro, which pays for the time the machine is awake. Cloud shows only once you're signed in to Wain and Cloud is open to your account.
+
+**Make one.** In **New bot**, click the machine under the colours and pick **Cloud**. Two more choices appear beside it: the organization that pays and the machine's size, for example "Cloud · Plorigo · 4 vCPU · 8 GB". The size starts at the organization's default for bots. An organization off Plus or Pro is greyed with "Bots on Cloud need Plus or Pro". In **Browse templates**, the same choices sit on a **Runs on** row above the templates.
+
+**Its first chat** opens at once and shows the start in three steps: "Making Designer's machine", "Copying its instructions and memory", and "Starting Claude Code". Write to it meanwhile: your message waits and is sent once the bot is ready. The model, effort and stance under the message box are what the bot starts on, and you can change them until its last step begins. If a step fails, the chat says "Couldn't start" and why, with **Retry** and **Cancel**. Retry keeps your message.
+
+**While it lives.** The machine pauses after 10 idle minutes and is billed only while awake. A message or a routine wakes it. Its disk grows as it needs, up to 20 GB. When Cloud holds the bot back, its chat says so in one line:
+
+- "Waiting for a free Cloud machine": the organization has as many machines awake as it may. The routine runs once one pauses.
+- "Skipped: Plorigo is out of Cloud time.": a routine that didn't run.
+- "Plorigo is on Free. Bots on Cloud need Plus or Pro.": the bot stays paused, never deleted for it, until the organization is back on a plan.
+- "This bot's disk is full": ask it to delete what it no longer needs.
+
+With no Cloud plan and no credit for 30 days, the machine is deleted. A week before, the chat warns: "Plorigo has no Cloud plan or credit. Designer's Cloud machine will be deleted on 31 Jan." Afterwards it says when and why. The bot stays in your list until you delete it.
+
+**Change its size** in **Edit…**: pick a size and click **Save**. The machine restarts at the new size. If the bot is working, Wain asks first: "Restart its machine at 8 vCPU · 16 GB now?"
+
+**Delete it** as any bot. The confirm adds "Its Cloud machine and everything on it go too."
+
+Its machine is listed in **Settings → Servers** on its organization's card, as "Designer on Cloud", and on the [Bots card](/settings/cloud#bots) in Settings → Cloud. A bot on Cloud starts its tasks on its own machine, or on new Cloud machines its organization pays for. From a terminal, see [`wain --machine cloud bot new`](/cli/bots#on-wain-cloud).
+
 ### Sandboxes
 
 If you work in sandboxes, like Boat or Daytona, tell your bot. It can keep one base sandbox with your repositories, logins and Wain set up, fork it for each task, and add each fork as a Wain machine itself, so you never add one by hand. Better, it can write a skill with a small script that does all three, so every task starts in a fresh sandbox. It cleans up sandboxes after a merge only once you say yes.
@@ -294,6 +319,7 @@ What you ask for wins. Tasks record only where they touch nothing of yours: a sa
 ## Limits
 
 - A bot cannot move to another machine.
+- A bot cannot move onto Wain Cloud, or off it.
 - A task can be attached only to a bot on its own machine.
 - You can change your reaction, not remove it.
 - You see a task's reports only through the bot's reply. Open the task to read it whole.

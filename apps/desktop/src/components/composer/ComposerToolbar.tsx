@@ -19,11 +19,11 @@ import { invoke, serverOfPath, type ServerId } from "@/lib/transport";
 import { serverName } from "@/lib/servers";
 import ShortcutKeys from "@/components/ShortcutKeys";
 import { leftBehind, useCloudPick } from "@/lib/cloud";
+import { accountOf, loadCloudAccounts, SIGN_IN_NAME, useCloudAccounts } from "@/lib/cloudAccounts";
 import { lockedMidTurn } from "@/lib/liveControls";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
   ApprovalPolicy,
-  Bot,
   BranchList,
   Effort,
   Harness,
@@ -98,9 +98,10 @@ type ComposerToolbarProps = {
   /// A bot's chat, which can move to another agent mid-conversation: the next
   /// send starts a new session there with the conversation handed over.
   agentSwitch?: boolean;
-  /// A bot's first chat, which draws no project pickers: it runs in its own
-  /// folder rather than in a repo, and the header already names the bot.
-  bot?: Bot;
+  /// A bot's first chat, or a bot on Cloud still starting, which draws no
+  /// project pickers: it runs in its own folder rather than in a repo, and
+  /// the header already names the bot.
+  bot?: boolean;
 
   /// Whether this session's turn is in flight. Only the fx provider switch
   /// reads it — it is the one control here that moves the child on the click
@@ -158,6 +159,7 @@ export default function ComposerToolbar({
   const project = projects.find((p) => p.path === projectPath);
   const cloud = !!useCloudPick(isNewSession && !bot ? project?.remote : null);
   const behind = useLeftBehind(cloud ? projectPath : null);
+  const signInHint = useSignInHint(cloud, harness);
   const row = (
     <div className="flex min-w-0 items-center gap-0.5 px-1">
       {/* No radius override: `icon-sm` already carries the app's rounded-square,
@@ -282,18 +284,44 @@ export default function ComposerToolbar({
       )}
     </div>
   );
-  if (!behind) return row;
+  if (!behind && !signInHint) return row;
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       {row}
-      <p className="flex min-w-0 items-start gap-1.5 px-2.5 text-xs text-muted-foreground">
-        <svg viewBox="0 0 24 24" className="mt-px size-[13px] shrink-0" aria-hidden>
-          <path fillRule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm-1 4.8h2v2h-2Zm0 3.7h2v6.5h-2Z" fill="currentColor" />
-        </svg>
-        <span className="min-w-0">{behind}</span>
-      </p>
+      {behind && (
+        <p className="flex min-w-0 items-start gap-1.5 px-2.5 text-xs text-muted-foreground">
+          <svg viewBox="0 0 24 24" className="mt-px size-[13px] shrink-0" aria-hidden>
+            <path fillRule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm-1 4.8h2v2h-2Zm0 3.7h2v6.5h-2Z" fill="currentColor" />
+          </svg>
+          <span className="min-w-0">{behind}</span>
+        </p>
+      )}
+      {signInHint && <SignInHint text={signInHint} />}
     </div>
   );
+}
+
+/// The hint's line under the toolbar.
+export function SignInHint({ text }: { text: string }) {
+  return (
+    <p className="flex min-w-0 items-start gap-1.5 px-2.5 text-xs text-muted-foreground">
+      <svg viewBox="0 0 24 24" className="mt-px size-[13px] shrink-0" aria-hidden>
+        <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+      <span className="min-w-0">{text}</span>
+    </p>
+  );
+}
+
+/// Where a Cloud task's agent will sign in (#257), while Cloud is picked and
+/// the reader's account for it holds no key in use: on the machine, by them.
+export function useSignInHint(cloud: boolean, harness: Harness): string | null {
+  const accounts = useCloudAccounts();
+  useEffect(() => {
+    if (cloud && SIGN_IN_NAME[harness]) loadCloudAccounts().catch(() => {});
+  }, [cloud, harness]);
+  const account = cloud ? accountOf(accounts, harness) : null;
+  return account?.way === "machine" ? `You'll sign in to ${account.agentName} on this machine.` : null;
 }
 
 /// What a Cloud task leaves behind in the checkout it was picked from, read

@@ -5,14 +5,15 @@ import { Button } from "@/components/ui/button";
 import PermissionRequest from "@/components/chat/PermissionRequest";
 import QuestionRequest from "@/components/chat/QuestionRequest";
 import LoginRequest from "@/components/chat/LoginRequest";
-import SecretRequest from "@/components/chat/SecretRequest";
+import { TaskSignInCard } from "@/components/chat/CloudStart";
+import { SecretCard } from "@/components/chat/SecretRequest";
 import type { PaneChat } from "@/components/SplitView";
 import type { PaneState } from "@/hooks/useSessions";
 import { RANK_CREW } from "@/lib/cardKeys";
 import type { CrewRow } from "@/lib/crew";
 import { truncate } from "@/lib/format";
 import { toolArgument } from "@/lib/tools";
-import { buildTranscript } from "@/lib/transcript";
+import { buildTranscript, secretCard } from "@/lib/transcript";
 import { cn } from "@/lib/utils";
 import type { AgentEvent } from "@/types/events";
 
@@ -130,7 +131,8 @@ function PendingCard({
   // `buildTranscript`'s own pairing rather than a walk of our own: it is what
   // matches a request to its decision, drops one the CLI took back, and knows
   // that a `questions_asked` rides the same channel.
-  const ask = useMemo(() => buildTranscript(events ?? [], true).pendingAsks[0], [events]);
+  const pending = useMemo(() => buildTranscript(events ?? [], true).pendingAsks, [events]);
+  const ask = pending[0];
 
   // `announce` takes a drawn crew as the reader having seen the question, so a
   // card below the fold would hold the agent's turn with nobody told. `nearest`
@@ -157,23 +159,12 @@ function PendingCard({
   }
 
   return (
-    // Keyed by request: the next ask from this session takes this one's place,
-    // and without a key it inherits the answered card's state, Sharing… and all.
-    <div key={ask.requestId} ref={cardRef} className="px-3 pb-3">
+    // Keyed by request, or by group for names asked together: the next ask from this session
+    // takes this one's place, and without a key it inherits the answered card's state, Sharing… and all.
+    <div key={(ask.type === "secret_requested" && ask.group) || ask.requestId} ref={cardRef} className="px-3 pb-3">
       {ask.type === "secret_requested" ? (
         // `autoFocus` off for the reason the question card's is below.
-        <SecretRequest
-          sessionId={sessionId}
-          requestId={ask.requestId}
-          name={ask.name}
-          label={ask.label}
-          reason={ask.reason}
-          url={ask.url}
-          savedNames={ask.savedNames}
-          closest={ask.closest}
-          task={ask.task}
-          autoFocus={false}
-        />
+        <SecretCard sessionId={sessionId} asks={secretCard(pending, ask)} autoFocus={false} />
       ) : ask.type === "browser_login_requested" ? (
         <LoginRequest
           sessionId={sessionId}
@@ -185,6 +176,8 @@ function PendingCard({
           app={ask.app}
           task={ask.task}
         />
+      ) : ask.type === "agent_sign_in_requested" ? (
+        <TaskSignInCard chatId={sessionId} requestId={ask.requestId} harness={ask.harness} task={ask.task} />
       ) : ask.type === "questions_asked" ? (
         // `autoFocus` off: this card arrives in a column the reader was not
         // looking at, and taking the caret would put their next keystroke in

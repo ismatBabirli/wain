@@ -151,4 +151,71 @@ final class CloudTaskTests: XCTestCase {
         XCTAssertEqual(CloudText.notice(deleted)?.deleted, true)
         XCTAssertNil(CloudText.notice(try machine(#""phase": "saved""#)), "no notice before the 7-day warning")
     }
+
+    // MARK: Your Boat (#260)
+
+    private func boat(_ account: String, available: Bool = true) throws -> BoatState {
+        try JSONDecoder().decode(BoatState.self, from: Data("""
+        {"signIn": true, "available": \(available), "terms": {"version": "2026-12-04", "accepted": true}, "boat": \(account)}
+        """.utf8))
+    }
+
+    private let connected = """
+    {"way": "key", "account": {"id": "usr_1", "name": "plorigo-boat"}, "broken": null, "unreachable": false,
+     "sizes": ["2cpu-4gb", "4cpu-8gb"], "tasks": []}
+    """
+
+    /// Settings' Boat row says who it is, why it broke, or that Boat didn't answer.
+    func testBoatDetail() throws {
+        XCTAssertEqual(CloudText.boatDetail(nil), "Not connected")
+        XCTAssertEqual(CloudText.boatDetail(try boat(connected).boat), "Connected as plorigo-boat")
+        let quiet = connected.replacingOccurrences(of: #""unreachable": false"#, with: #""unreachable": true"#)
+        XCTAssertEqual(CloudText.boatDetail(try boat(quiet).boat), "Connected as plorigo-boat · Couldn't reach Boat")
+        let broken = connected.replacingOccurrences(of: #""broken": null"#, with: #""broken": {"reason": "key_refused", "message": "Boat refused the key. It may have been revoked."}"#)
+        XCTAssertEqual(CloudText.boatDetail(try boat(broken).boat), "Boat refused the key. It may have been revoked.")
+        XCTAssertEqual(CloudText.removeBoat([BoatTask(id: "m1", repo: "plorigo/wain", title: "Fix it", state: "paused")]),
+                       "1 task has its machine on your Boat.\nFix it\n\n" + CloudText.removeOnly)
+    }
+
+    /// Billed by Boat whatever the org's plan or credit; hidden with no Boat, Boat off on the
+    /// site, or a repo no org holds; greyed with Fix only where connecting again helps.
+    func testBoatRow() throws {
+        let held = #"{"slug": "plorigo/wain", "orgIds": ["o2"], "payer": null, "refused": null}"#
+        let s = try cloud(repo: held)
+        let row = try XCTUnwrap(CloudText.boatRow(try boat(connected), s))
+        XCTAssertEqual([row.line, row.org?.name], ["Billed by Boat", "Chatale AI"])
+        XCTAssertEqual([row.greyed, row.fix], [false, false])
+        XCTAssertNil(CloudText.boatRow(try boat("null"), s))
+        XCTAssertNil(CloudText.boatRow(try boat(connected, available: false), s))
+        XCTAssertNil(CloudText.boatRow(try boat(connected), try cloud(repo: #"{"slug": "x/y", "orgIds": [], "refused": {"code": "no_org", "message": "m"}}"#)))
+        XCTAssertNotNil(CloudText.boatRow(try boat(connected), try cloud()), "no repo picked yet still shows the row")
+
+        let broken = connected.replacingOccurrences(of: #""broken": null"#, with: #""broken": {"reason": "sign_in_ended", "message": "Your Boat sign-in ended."}"#)
+        let fix = try XCTUnwrap(CloudText.boatRow(try boat(broken), s))
+        XCTAssertEqual([fix.line], ["Your Boat sign-in ended."])
+        XCTAssertEqual([fix.greyed, fix.fix], [true, true])
+        let quiet = try XCTUnwrap(CloudText.boatRow(try boat(connected.replacingOccurrences(of: #""unreachable": false"#, with: #""unreachable": true"#)), s))
+        XCTAssertEqual([quiet.line], ["Couldn't reach Boat"])
+        XCTAssertEqual([quiet.greyed, quiet.fix], [true, false])
+    }
+
+    /// The last size picked on the Boat where Boat still offers it, else Cloud's default, else the first.
+    func testBoatStartingSize() throws {
+        let s = try state(#"{"signedIn": true, "defaultSize": "4cpu-8gb", "lastBoatSize": "8cpu-16gb"}"#)
+        XCTAssertEqual(CloudText.boatSize(s, ["2cpu-4gb", "8cpu-16gb"]), "8cpu-16gb")
+        XCTAssertEqual(CloudText.boatSize(s, ["2cpu-4gb", "4cpu-8gb"]), "4cpu-8gb")
+        XCTAssertEqual(CloudText.boatSize(s, ["2cpu-4gb"]), "2cpu-4gb")
+    }
+
+    /// A machine on the Boat shows no cost, and why it can't be reached once removed.
+    func testBoatMachineWords() throws {
+        let read = Date(timeIntervalSince1970: 1_800_000_000)
+        let awake = try machine(#""phase": "awake", "state": "running", "host": "boat", "seconds": 7800, "cents": null"#)
+        XCTAssertEqual(CloudText.spend(awake, since: read, now: read + 60), "Awake 2 h 11 min")
+        let paused = try machine(#""phase": "paused", "host": "boat""#)
+        XCTAssertEqual(CloudText.spend(paused, since: read), "Wakes on your next message")
+        let gone = try machine(#""phase": "paused", "host": "boat", "unreachable": {"code": "boat_not_connected", "message": "Can't reach your Boat."}"#)
+        XCTAssertEqual(CloudText.state(gone), "Can't reach")
+        XCTAssertEqual(CloudText.spend(gone, since: read), "Can't reach your Boat.")
+    }
 }

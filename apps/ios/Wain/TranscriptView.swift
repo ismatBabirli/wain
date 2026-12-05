@@ -70,8 +70,13 @@ struct TranscriptView: View {
                     }
                     if bot != nil { BotChatRows(key: key, items: chat, newFrom: newFrom ?? nil) }
                     ForEach(turns) { TurnView(key: key, turn: $0).heldRow($0.id) }
-                    ForEach(store.queued[key] ?? [], id: \.id) { q in
-                        UserBubble(text: q.text, from: nil, queued: true)
+                    // Cancel on the newest alone: `cancel_queued` takes back the newest, as the desktop's Esc does.
+                    let queued = store.queued[key] ?? []
+                    ForEach(queued, id: \.id) { q in
+                        UserBubble(text: q.text, from: nil, queued: true, cancel: q.id == queued.last?.id ? {
+                            Haptic.tap()
+                            Task { await store.cancelQueued(key) }
+                        } : nil)
                     }
                     // Turns held but the refresh failed: what is on screen may be missing newer messages.
                     if transcript != nil, let error = store.transcriptErrors[key] {
@@ -107,9 +112,9 @@ struct TranscriptView: View {
                     if let paused = store.cloudMachine(of: key.server).flatMap({ CloudText.paused(store.cloud.machines[$0]) }) {
                         CloudPausedLine(text: paused)
                     }
-                    ForEach(asks) { AskCard(key: key, event: $0) }
+                    ForEach(asks, id: \.slot) { AskCard(key: key, event: $0) }
                     // Answered by the task's own key, so the reply reaches its server, not this chat's.
-                    ForEach(taskAsks, id: \.event.id) { t in
+                    ForEach(taskAsks, id: \.event.slot) { t in
                         let title = store.items[t.key]?.title ?? "Task"
                         // A secret or login card names its asker inside, beside its Decline.
                         if t.event.payload.cardId != nil {
@@ -164,6 +169,8 @@ struct TranscriptView: View {
         // A card arriving is the agent stopping to ask: felt, once per card.
         .onChange(of: asks.count + taskAsks.count) { old, new in if new > old { Haptic.warning() } }
         .safeAreaInset(edge: .bottom, spacing: 0) { if !readOnly { ReplyDock(key: key) } }
+        // Read with the dock inside, so the dock's pickers learn where the bar ends.
+        .assistBand()
         .overlay(alignment: .top) {
             // The bar draws no shade here, so rows fade out under the clock rather than sit on it.
             if bot != nil {
@@ -212,6 +219,7 @@ struct TranscriptView: View {
             }
         }
         .modifier(LocalServersButton(key: key, shown: bot == nil))
+        .modifier(TerminalsButton(key: key, shown: bot == nil))
         .task { await open() }
         // A reply landing in front of the reader is read; tabs keep hidden chats alive, so only the one on screen.
         .onChange(of: "\(store.items[key]?.status ?? "") \(phase)") {
@@ -280,7 +288,9 @@ struct TranscriptView: View {
             if let machine = store.cloudMachine(of: key.server) {
                 // A Cloud task names its machine's state, never an offline mark; the line opens the machine.
                 Button { showingMachine = true } label: {
-                    CloudLine(word: CloudText.state(store.cloud.machines[machine], local: store.cloud.waking[machine]))
+                    let m = store.cloud.machines[machine]
+                    CloudLine(word: CloudText.state(m, local: store.cloud.waking[machine]), failed: m?.unreachable != nil && m?.phase != "deleted",
+                              boat: m?.host == "boat")
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("cloudMachine")
@@ -599,7 +609,42 @@ struct ItemView: View {
             UserBubble(text: text, from: from, images: images)
         case .failure(_, let text):
             FailureRow(text: text)
+        case .terminal(_, let run):
+            TerminalRunRow(run: run)
         }
+    }
+}
+
+/// "Running npm test in Terminal 2 · Open": a command the agent ran in a shared terminal (board 16).
+struct TerminalRunRow: View {
+    @Environment(\.openTerminal) private var openTerminal
+    let run: TerminalRun
+
+    var body: some View {
+        Button { openTerminal?(run.terminalId) } label: {
+            HStack(spacing: 6) {
+                if !run.ended {
+                    RunningRing()
+                } else if run.stopped || (run.exitCode ?? 0) != 0 {
+                    Image(systemName: run.stopped ? "stop.circle" : "exclamationmark.circle.fill")
+                        .font(.system(size: 13)).foregroundStyle(run.stopped ? Theme.secondary : Theme.destructive)
+                } else {
+                    Image(systemName: "checkmark.circle").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                }
+                Text(run.ended ? (run.stopped ? "Stopped" : "Ran") : "Running").foregroundStyle(Theme.secondary)
+                Text(run.command).font(Theme.Font.code).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
+                Text("in \(run.terminal)\(run.exitCode.map { $0 == 0 ? "" : " · exit \($0)" } ?? "")\(openTerminal == nil ? "" : " ·")")
+                    .foregroundStyle(Theme.secondary).lineLimit(1)
+                if openTerminal != nil { Text("Open").fontWeight(.semibold).foregroundStyle(Theme.text) }
+            }
+            .font(Theme.Font.footnote)
+            .frame(minHeight: 22, alignment: .leading)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(openTerminal == nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(openTerminal == nil ? "" : "Opens the terminal")
     }
 }
 
@@ -642,8 +687,35 @@ struct UserBubble: View {
     var queued = false
     /// A bot's emoji on this message, beside the bubble's top corner.
     var reaction: String? = nil
+    /// Takes a queued prompt back into the composer; set on the newest alone.
+    var cancel: (() -> Void)? = nil
 
     var body: some View {
+        // The message dims, the line under it doesn't: Cancel there is a control.
+        VStack(alignment: .trailing, spacing: 2) {
+            message.opacity(queued ? 0.55 : 1)
+            if queued {
+                HStack(spacing: Theme.Space.xs) {
+                    Text("Queued").foregroundStyle(Theme.tertiary)
+                    if let cancel {
+                        Button("Cancel", action: cancel)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(Theme.text)
+                            .padding(.leading, Theme.Space.s)
+                            .padding(.trailing, Theme.Space.xs)
+                            .frame(minHeight: 44)
+                            .buttonStyle(RowButtonStyle())
+                            .accessibilityLabel("Cancel queued message")
+                    }
+                }
+                .font(Theme.Font.footnote)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 48)
+    }
+
+    private var message: some View {
         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
             if let from {
                 Label("From \(from)", systemImage: "arrow.turn.down.right")
@@ -662,13 +734,7 @@ struct UserBubble: View {
             } else if images.isEmpty, let reaction {
                 ReactionBadge(emoji: reaction)
             }
-            if queued {
-                Text("Queued").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
-            }
         }
-        .opacity(queued ? 0.55 : 1)
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 48)
     }
 }
 

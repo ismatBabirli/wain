@@ -284,7 +284,13 @@ class Connection(
         frame["event"].str?.let { onEvent(it, frame) }
     }
 
-    /** Says a browser frame was painted, so the server sends the next. */
+    /** Sends a command and waits for nothing: terminal keys, in the order typed (#271). */
+    fun send(cmd: String, args: JsonObject = JsonObject(emptyMap())) {
+        if (!connected) return
+        socket?.send(jsonOf("id" to nextId++, "cmd" to cmd, "args" to args).toString())
+    }
+
+        /** Says a browser frame was painted, so the server sends the next. */
     fun ack(seq: Long) {
         if (connected) socket?.send("{\"ack\":$seq}")
     }

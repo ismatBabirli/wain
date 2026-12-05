@@ -178,6 +178,8 @@ struct Welcome: Decodable {
     /// It decides every alert and keeps the reader's switches and chats' own settings (#224):
     /// `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
     var alerts: Int? = nil
+    /// Its sessions have terminals, reached over the `terminal_*` commands (#270, #271).
+    var terminals: Int? = nil
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }
@@ -219,9 +221,20 @@ struct SessionItem: Codable, Hashable {
     let routineRun: String?
     /// A lazy fork the CLI has not carried out yet: it has run no turn, so there is nothing to mark unread.
     let forkFrom: String?
+    /// When the server sends `continue` after a usage limit resets, RFC3339; cleared by any send.
+    let continueAt: String?
+    /// The reader cancelled that continue, kept so it can be turned back on.
+    let continueOff: Bool?
+    /// A server restart cut the turn off, and `continueAt` is its resume rather than a usage limit's.
+    let cut: Cut?
 
     var busy: Bool { status == "in_progress" }
     var project: String { (projectPath as NSString).lastPathComponent }
+}
+
+/// A restart's cut on an index entry; only that there was one is read.
+struct Cut: Codable, Hashable {
+    let at: String
 }
 
 /// A bot task's need: drawn only while written after the task last moved.
@@ -573,6 +586,22 @@ struct SendOutcome: Decodable {
     let queued: Queued?
 }
 
+/// One of `list_slash_commands`' answer: what `/` offers in a session.
+struct SlashCommand: Decodable, Hashable {
+    let name: String
+    let description: String
+    /// What the command takes after its name, `<model>`; empty for most.
+    let argumentHint: String?
+    let aliases: [String]?
+}
+
+/// One of `search_files`' answer: a path in the project, its name split from its folder.
+struct FileMatch: Decodable, Hashable {
+    let path: String
+    let name: String
+    let dir: String
+}
+
 struct Queued: Decodable, Hashable {
     let id: String
     let text: String
@@ -599,6 +628,17 @@ struct AgentEvent: Decodable, Identifiable {
     /// Set on a subagent's own events, which the chat does not draw.
     let subagent: JSON?
     let payload: Payload
+
+    /// A card's place in a list: names asked together share their group's, so the card keeps
+    /// what its rows hold when its first one is answered elsewhere.
+    var slot: String { if case .secretRequested(let r) = payload, let g = r.group { g } else { id } }
+}
+
+/// A session's cards with names asked together listed once, at the group's first open ask, so a
+/// list keyed on `slot` keeps one card, and what its rows hold, as rows are answered elsewhere.
+func oneCardEach(_ cards: [AgentEvent]) -> [AgentEvent] {
+    var seen = Set<String>()
+    return cards.filter { seen.insert($0.slot).inserted }
 }
 
 struct PermissionOption: Decodable, Hashable {
@@ -654,6 +694,8 @@ struct SecretRequest: Decodable, Hashable {
     let bot: Bool?
     /// Set in a bot's chat: the task on another machine the card answers.
     let task: SecretTask?
+    /// Shared by the names one `wain secret request` asked together, which draw as one card.
+    let group: String?
 }
 
 /// The task on another machine a bot's secret card answers.
@@ -892,6 +934,9 @@ enum Payload: Decodable {
     case cloudGitHubLost(CloudGitHubLost)
     /// A bot set or cleared a chat's own notification setting (#224), logged where the reader asked.
     case notifySet(NotifySet)
+    /// The agent ran a command in one of the session's terminals (#270), and how it ended.
+    case terminalCommand(commandId: String, terminalId: String, terminal: String, command: String)
+    case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool)
     case error(String)
     case other(String)
 
@@ -989,6 +1034,15 @@ enum Payload: Decodable {
                 self = .cloudGitHubLost(try CloudGitHubLost(from: decoder))
             case "notify_set":
                 self = .notifySet(try NotifySet(from: decoder))
+            case "terminal_command":
+                self = .terminalCommand(commandId: try c.decode(String.self, forKey: "commandId"),
+                                        terminalId: try c.decode(String.self, forKey: "terminalId"),
+                                        terminal: (try? c.decode(String.self, forKey: "terminal")) ?? "Terminal",
+                                        command: try c.decode(String.self, forKey: "command"))
+            case "terminal_command_ended":
+                self = .terminalCommandEnded(commandId: try c.decode(String.self, forKey: "commandId"),
+                                             exitCode: try? c.decodeIfPresent(Int.self, forKey: "exitCode"),
+                                             stopped: (try? c.decode(Bool.self, forKey: "stopped")) ?? false)
             default:
                 self = .other(type)
             }

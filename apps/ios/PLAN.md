@@ -70,7 +70,13 @@ phone reads and drives it over the same WebSocket the desktop uses
   far, Cancel and Done; holding it talks while held. The words land in the
   field to edit. Words come back once the recording is read, not as they are
   spoken, since neither engine streams. Where nothing can transcribe the mic
-  is hidden. In a
+  is hidden. A leading `/` lists the agent's commands (`list_slash_commands`)
+  and an `@` word searches the project's files (`search_files`), a card over
+  the field (`Assist.swift`, `slash.ts` and `mention.ts` restated); no `@`
+  files in a bot's chat. New task has both under its prompt. The newest
+  queued bubble has Cancel (`cancel_queued`), its words back in the field. A
+  session waiting out a usage limit says when it continues, with Cancel and
+  the way back on (`continueAt`, `set_auto_continue`). In a
   bot's chat a swipe in from the right edge opens its Tasks sheet, the button
   being a reach to the top of the screen. The model chip and
   "···" open **This task**: the session's model, effort, fast mode and
@@ -96,7 +102,10 @@ phone reads and drives it over the same WebSocket the desktop uses
   leads the turn its answer opens, and Wain's own prompt carrying the path
   draws no bubble, queued or not. Settings › Vault lists, adds, replaces and
   deletes saved ones per machine. `SecretCardTests` runs against real agents
-  started by `scripts/secret_seed.py`.
+  started by `scripts/secret_seed.py`. Names one request asks together draw as
+  one card (`SecretGroupCard`, #296), a row each, answered whole by one Share;
+  `testSeveralInOneCard` drives it in a bot's chat, against a task there and one
+  on another machine.
 - **Reactions in a bot's chat** (#1416), never a task's: a long press on the
   bot's message opens the seven emoji and nothing else, so its words cannot be
   copied there while the chat is open (`react_to_message`). The pick is a badge
@@ -179,6 +188,12 @@ phone reads and drives it over the same WebSocket the desktop uses
   set and its lookup from `apps/desktop`). Every file opens a unified diff
   built on the phone from `file_change`'s two sides, lines wrapping. Only
   calls `wain-serve` has had from the start. Reads only, like the repo view.
+- **Terminals** (#271), a button beside Local servers with the session's
+  count: the list, then a terminal full screen on SwiftTerm, typing and the
+  extra-key row and Add to chat included, and a transcript row per agent command. The rules
+  it shares with Android are in `apps/desktop/docs/terminal.md`'s Phones.
+  SwiftTerm is pinned at 1.18.0: later ones add a build plugin xcodebuild
+  must be told to trust.
 - **Dictation**, transcribed on the Mac or on the phone: the phone records a
   16kHz mono WAV, then either uploads it through `POST /upload` and calls
   `transcribe_upload` — only the Mac's server has that command, and its

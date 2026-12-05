@@ -19,11 +19,15 @@ struct Composer: View {
     var form = false
     var send: () -> Void = {}
     var stop: () -> Void = {}
+    /// Where the `/` and `@` pickers look: over the field in a chat, under it in the form.
+    var assist: AssistScope? = nil
     @AppStorage(Dictations.serverKey) private var dictationPick = ""
     @FocusState private var focused: Bool
     @State private var hint: String?
     /// The mic is held down: it stays where it is until let go, or its release is never heard.
     @State private var holding = false
+    @Environment(\.assistBand) private var band
+    @State private var fieldFrame: CGRect = .zero
 
     private var text: Binding<String> {
         Binding(get: { store.drafts[draft] ?? "" }, set: { store.drafts[draft] = $0.isEmpty ? nil : $0 })
@@ -53,6 +57,16 @@ struct Composer: View {
                     .buttonStyle(RowButtonStyle())
                     .accessibilityLabel("Stop")
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                }
+            }
+            // Floats over the chat rather than pushing it up, a gap above the field. Hung off a
+            // zero-height edge: an alignment guide lifting it was ignored, and it covered the field.
+            .overlay(alignment: .top) {
+                Color.clear.frame(height: 0).overlay(alignment: .bottom) {
+                    if let assist, !form, !listening {
+                        Assist(scope: assist, text: text, room: fieldFrame.minY - band.top - 2 * Theme.Space.s)
+                            .padding(.bottom, Theme.Space.s)
+                    }
                 }
             }
         }
@@ -97,6 +111,16 @@ struct Composer: View {
         .background(Theme.card, in: .rect(cornerRadius: form || listening ? Theme.Radius.xl : 22, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: form || listening ? Theme.Radius.xl : 22, style: .continuous)
             .strokeBorder(Theme.hairline))
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { fieldFrame = $0 }
+        // The form's picker hangs under its field, over the picks below it.
+        .overlay(alignment: .bottom) {
+            Color.clear.frame(height: 0).overlay(alignment: .top) {
+                if let assist, form, !listening {
+                    Assist(scope: assist, text: text, room: band.bottom - fieldFrame.maxY - 2 * Theme.Space.s)
+                        .padding(.top, Theme.Space.s)
+                }
+            }
+        }
     }
 
     /// Send once there are words, else the mic; nothing where neither can go.

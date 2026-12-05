@@ -721,7 +721,8 @@ async fn fire(
     if let Some((slot, _)) = late {
         if let Some(line) = crate::cloud_machine::routine_skipped(slot.with_timezone(&Utc)).await {
             record(&routine.id, result("skipped", Some(line.clone())), None, sink).await;
-            let payload = crate::events::AgentEventPayload::Notice { text: line, model: None };
+            let note = Some(crate::events::RoutineNote { name: routine.name.clone(), prompt: routine.prompt.clone() });
+            let payload = crate::events::AgentEventPayload::Notice { text: line, model: None, routine: note };
             if let Err(e) = crate::session::manager().post_event(&chat.session_id, chat.harness, payload, sink).await {
                 eprintln!("[routine {}] {e:#}", routine.id);
             }

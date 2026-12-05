@@ -94,6 +94,7 @@ pub mod remote_reports;
 pub mod remote_asks;
 pub mod secrets;
 pub mod browser_ask;
+pub mod cloud_held;
 pub mod held_flags;
 pub mod library;
 pub mod routines;
@@ -107,6 +108,10 @@ pub mod launchd;
 pub mod serve;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod remote_access;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod relay;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod tailscale;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod stalls;
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -175,6 +180,22 @@ pub fn is_dev() -> bool {
     #[cfg(not(feature = "desktop"))]
     let dev = false;
     dev
+}
+
+/// Each runtime thread's stack in a debug build, against tokio's 2 MiB. At
+/// opt-level 0 an async fn's poll frame holds a slot for every `match` arm's
+/// future at once, so the socket's dispatchers took about 1.85 MB to create a
+/// session and an arm64 build went over (#315). Optimized frames overlap.
+const DEBUG_THREAD_STACK: usize = 8 << 20;
+
+/// The runtime `wain-serve` and the app's binary both run on.
+pub fn runtime() -> tokio::runtime::Runtime {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if cfg!(debug_assertions) {
+        builder.thread_stack_size(DEBUG_THREAD_STACK);
+    }
+    builder.build().expect("could not start the async runtime")
 }
 
 pub(crate) static SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -676,6 +697,37 @@ fn track_side_panel(event: SidePanelEvent) {
 #[cfg_attr(feature = "desktop", tauri::command)]
 fn track_alert(kind: String, surface: String) {
     analytics::alert_shown(&kind, &surface, "desktop");
+}
+
+/// Reports what the app alone sees of a terminal (#270): the reader opening
+/// one, in a tab or the drawer, on This Mac or a server; terminals coming back
+/// after a reconnect; one kept running at close. The server counts what the
+/// agent does. Closed tags, never what was typed or shown.
+#[cfg_attr(feature = "desktop", tauri::command)]
+fn track_terminal(event: TerminalUse) {
+    let props = match event {
+        TerminalUse::Opened { place, remote } => {
+            serde_json::json!({ "feature": "terminal_open", "by": "user", "place": place, "remote": remote })
+        }
+        TerminalUse::Reconnected => serde_json::json!({ "feature": "terminal_reconnected" }),
+        TerminalUse::Kept => serde_json::json!({ "feature": "terminal_kept" }),
+    };
+    analytics::track("feature_used", props);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum TerminalUse {
+    Opened { place: TerminalPlace, remote: bool },
+    Reconnected,
+    Kept,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TerminalPlace {
+    Tab,
+    Drawer,
 }
 
 #[derive(serde::Deserialize)]
@@ -1508,5 +1560,25 @@ mod tests {
         let detached = with_push_line(prompt, "fix", "upstream", true);
         assert!(detached.contains("`git push upstream HEAD:fix`"), "{detached}");
         assert!(!detached.contains("This tree is on fix"));
+    }
+
+    /// Takes about `levels` × 32 KiB of stack: each frame's array stays alive
+    /// across the call below it.
+    #[cfg(debug_assertions)]
+    fn deep(levels: usize) -> u8 {
+        let frame = [levels as u8; 32 << 10];
+        let below = if levels == 0 { 0 } else { deep(levels - 1) };
+        below ^ std::hint::black_box(&frame)[0]
+    }
+
+    /// A debug build's workers have room past tokio's default 2 MiB, which the
+    /// socket's dispatchers alone come close to when creating a session (#315).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_runtime_gives_its_workers_room_past_tokios_default_stack() {
+        let three_mib = 96;
+        // Spawned, so it runs on a worker rather than the test's own thread.
+        let ran = super::runtime().block_on(async { tokio::spawn(async move { deep(three_mib) }).await });
+        assert!(ran.is_ok());
     }
 }

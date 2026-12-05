@@ -72,6 +72,8 @@ final class Store {
     private(set) var transcripts: [SessionKey: Transcript] = [:]
     private(set) var asks: [SessionKey: [AgentEvent]] = [:] { didSet { asksChanged() } }
     private(set) var queued: [SessionKey: [Queued]] = [:]
+    /// Sessions whose newest queued prompt is being taken back.
+    @ObservationIgnored private var cancelling: Set<SessionKey> = []
     /// Counts the phone's own sends per session: a send brings its chat back to the bottom.
     private(set) var sends: [SessionKey: Int] = [:]
     private(set) var boatAlerts: [BoatAlert] = [] { didSet { boatChanged() } }
@@ -122,6 +124,8 @@ final class Store {
     let cloud = CloudModel()
     /// Server sessions' own browsers, watched and driven (#168).
     let browsers = ServerBrowsers()
+    /// Sessions' terminals, and the ones on screen here (#271).
+    let terminals = TerminalHub()
     /// Each server's bots: any server can hold them (#887).
     private(set) var bots: [UUID: [Bot]] = [:] { didSet { keepList() } }
     /// Servers whose index was read since this launch: before that, an empty list
@@ -197,6 +201,7 @@ final class Store {
         }
         for s in servers where s.on { start(s) }
         watchNetwork()
+        terminals.bind(self)
     }
 
     /// One server, read through `read` at every connect rather than the
@@ -206,6 +211,7 @@ final class Store {
         home = s.id
         start(s, read: read, client: "island")
         watchNetwork()
+        terminals.bind(self)
     }
 
     /// The network coming back retries every server at once, rather than each
@@ -886,8 +892,9 @@ final class Store {
         tasks.compactMap { k in items[k]?.hidden == true ? cards(k).first.map { (k, $0) } : nil }
     }
 
-    /// Every card a session is stopped on: permission and question cards, then secret ones.
-    func cards(_ key: SessionKey) -> [AgentEvent] { (asks[key] ?? []) + (secretAsks[key] ?? []) }
+    /// Every card a session is stopped on: permission and question cards, then secret ones,
+    /// names asked together once.
+    func cards(_ key: SessionKey) -> [AgentEvent] { oneCardEach((asks[key] ?? []) + (secretAsks[key] ?? [])) }
 
     /// Whether the session's agent waits on a login card of its own (#168).
     func asksLogin(_ key: SessionKey) -> Bool {
@@ -1584,6 +1591,32 @@ final class Store {
         }
     }
 
+    /// Takes back the newest queued prompt and puts its words back in the composer, after whatever is typed there.
+    func cancelQueued(_ key: SessionKey) async {
+        // One at a time: a second tap before the answer would take back the next prompt too.
+        guard cancelling.insert(key).inserted else { return }
+        defer { cancelling.remove(key) }
+        do {
+            let cancelled = try await call(key.server, "cancel_queued", ["sessionId": .string(key.id)], as: Queued?.self)
+            // Nothing to take back: the flush won, or the queue died with its child. The bubble is drawn for nothing.
+            guard let cancelled else { queued[key] = nil; return }
+            queued[key]?.removeAll { $0.id == cancelled.id }
+            let before = drafts[key] ?? ""
+            drafts[key] = before.isEmpty ? cancelled.text : before + "\n" + cancelled.text
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// The auto-continue after a usage limit, off or back on. `session_changed` redraws the line.
+    func setAutoContinue(_ key: SessionKey, on: Bool) async {
+        do {
+            _ = try await call(key.server, "set_auto_continue", ["sessionId": .string(key.id), "on": .bool(on)], as: JSON.self)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     func respond(_ key: SessionKey, requestId: String, optionId: String) async {
         do {
             _ = try await connections[key.server]?.call("respond_permission", [
@@ -1636,6 +1669,7 @@ final class Store {
 
     private func handle(_ server: UUID, _ name: String, _ data: Data) {
         browsers.handle(server, name, data, connection: connections[server])
+        terminals.handle(server, name, data, connection: connections[server])
         let decoder = JSONDecoder()
         switch name {
         case "agent_event":
@@ -1935,7 +1969,7 @@ extension Store {
                 let placed: PlacedCloudTask = try await call(start.server, "place_cloud_task", [
                     "repo": .string(start.repo), "org": JSON(start.org), "size": .string(start.size),
                     "task": .string(start.title), "agent": .string(start.harness), "sessionId": .string(start.id),
-                    "device": .string(sendingDevice),
+                    "device": .string(sendingDevice), "host": JSON(start.host),
                 ], timeout: .seconds(900))
                 start.placed = placed
                 start.move(.machine, .done)

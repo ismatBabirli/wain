@@ -58,6 +58,8 @@ sealed interface Route {
     data class BotStart(val server: String, val botId: String) : Route
     /** Settings opened on one server's page, as a banner's Fix does. */
     data class ServerSettings(val id: String) : Route
+    /** Settings opened on Cloud, as the machine menu's Fix for a broken Boat does (#260). */
+    data object CloudSettings : Route
     data object Notifications : Route
     data object Dictation : Route
     data object Pulls : Route
@@ -66,8 +68,6 @@ sealed interface Route {
     data class Issue(val server: String, val id: String, val identifier: String) : Route
     /** A Cloud task from Start until it lands on its machine, by its session id. */
     data class CloudStart(val id: String) : Route
-    /** Settings → Cloud, from a tapped Cloud warning (#255); a new one per tap, so a second tap opens on its own org. */
-    data class CloudSettings(val nonce: Long = System.nanoTime()) : Route
 
     /** A chat or a page of one: drawn beside the tabs on a tablet rather than over them. */
     val inPane: Boolean get() = this is Session || this is Changes || this is BotStart || this is Pull || this is Issue || this is CloudStart
@@ -82,6 +82,7 @@ sealed interface Route {
         Settings -> listOf("settings")
         is BotStart -> listOf("bot-start", server, botId)
         is ServerSettings -> listOf("server-settings", id)
+        CloudSettings -> listOf("cloud-settings")
         Notifications -> listOf("notifications")
         Dictation -> listOf("dictation")
         Pulls -> listOf("pulls")
@@ -89,7 +90,6 @@ sealed interface Route {
         Issues -> listOf("issues")
         is Issue -> listOf("issue", server, id, identifier)
         is CloudStart -> listOf("cloud-start", id)
-        is CloudSettings -> listOf("cloud-settings", nonce.toString())
     }
 
     companion object {
@@ -101,6 +101,7 @@ sealed interface Route {
             "settings" -> Settings
             "bot-start" -> BotStart(s[1], s[2])
             "server-settings" -> ServerSettings(s[1])
+            "cloud-settings" -> CloudSettings
             "notifications" -> Notifications
             "dictation" -> Dictation
             "pulls" -> Pulls
@@ -108,7 +109,6 @@ sealed interface Route {
             "issues" -> Issues
             "issue" -> Issue(s[1], s[2], s[3])
             "cloud-start" -> CloudStart(s[1])
-            "cloud-settings" -> CloudSettings(s[1].toLong())
             else -> null
         }
 
@@ -171,7 +171,12 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         Push.openingCloud = null
         appContext.getSharedPreferences("cloud", android.content.Context.MODE_PRIVATE).edit().putString("org", org).apply()
         stack.removeAll { it != Route.List }
-        push(Route.CloudSettings())
+        push(Route.CloudSettings)
+    }
+    // A terminal goes with its chat: an alert or a link that takes the chat off the stack closes it.
+    LaunchedEffect(stack.toList()) {
+        val shown = store.terminals.shown ?: return@LaunchedEffect
+        if (stack.none { it is Route.Session && it.key == shown.first }) store.terminals.shown = null
     }
     LaunchedEffect(stack.last()) {
         Push.viewing = (stack.last() as? Route.Session)?.key
@@ -212,6 +217,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         startBot = { server, bot -> push(Route.BotStart(server, bot)) },
         openCloudStart = { push(Route.CloudStart(it)) },
         openSettings = { push(it?.let(Route::ServerSettings) ?: Route.Settings) },
+        openCloudSettings = { push(Route.CloudSettings) },
         addServer = { push(Route.Add(scan = it)) },
         openPulls = { push(Route.Pulls) },
         openIssues = { push(Route.Issues) },
@@ -242,7 +248,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
             is Route.Add -> AddServerScreen(route.link, route.scan, ::pop)
             Route.Settings -> SettingsScreen(null, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }) { push(Route.Add()) }
             is Route.ServerSettings -> SettingsScreen(route.id, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }) { push(Route.Add()) }
-            is Route.CloudSettings -> SettingsScreen(null, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }, cloudFirst = true) { push(Route.Add()) }
+            Route.CloudSettings -> SettingsScreen(null, ::pop, openCloud = true) { push(Route.Add()) }
             Route.Notifications -> NotificationSettings(::pop)
             Route.Dictation -> DictationSettings(::pop)
             Route.Pulls -> PullsScreen(::pop) { row ->
@@ -278,6 +284,9 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
             },
             label = "route",
         ) { route -> Screen(route) }
+        store.terminals.shown?.let { (key, id) ->
+            TerminalScreen(key, id, switchTo = { store.terminals.shown = key to it }) { store.terminals.shown = null }
+        }
         Box(Modifier.align(Alignment.TopCenter).statusBarsPadding()) { ErrorToast() }
     } }
 }

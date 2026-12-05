@@ -42,6 +42,8 @@ struct LocalServersView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     let key: SessionKey
+    /// The port a terminal's `localhost` link named: its row is ringed (#271).
+    var focus: Int? = nil
 
     @State private var servers: [LocalServer]?
     @State private var readError: String?
@@ -155,6 +157,11 @@ struct LocalServersView: View {
         .padding(.horizontal, Theme.Space.l)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .overlay {
+            if s.port == focus {
+                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.secondary, lineWidth: 1)
+            }
+        }
     }
 
     /// The share's wait, and past half a minute what it is waiting on, so a

@@ -1711,6 +1711,10 @@ impl SessionManager {
         let issues = &expanded.mentioned;
         let linked_issues = &expanded.linked;
 
+        // No child has ever run for it, so a send would resume nothing.
+        if !is_new_session && crate::cloud_held::holds(session_id) {
+            bail!("This task hasn't started: it waits for the user to sign its agent in on its Cloud machine, or add an API key.");
+        }
         if is_new_session {
             // Refused before anything is written, and that ordering is the
             // whole of it. The index entry lands before spawn on purpose, so a
@@ -2927,8 +2931,13 @@ impl SessionManager {
         // A card drawn here waits on the reader; `bot: true` is one another
         // machine's bot chat draws, and alerts there.
         let ask = match &event.payload {
+            // Names asked together are one card, so one alert.
+            AgentEventPayload::SecretRequested { bot: false, group: Some(group), .. } if !crate::secrets::first_of_group(group) => None,
             AgentEventPayload::SecretRequested { bot: false, reason, .. } => Some(("Needs a secret", reason.clone())),
             AgentEventPayload::BrowserLoginRequested { bot: false, what, .. } => Some(("Needs a login", what.clone())),
+            AgentEventPayload::AgentSignInRequested { harness, task, .. } => {
+                Some(("Needs a sign-in", format!("Sign in to {} for {}", crate::cloud_agents::sign_in_name(*harness), task.title)))
+            }
             _ => None,
         };
         if let Some((label, body)) = ask {
@@ -2988,6 +2997,7 @@ impl SessionManager {
     pub async fn settle(&self, session_id: &str) -> Result<()> {
         crate::secrets::forget(session_id).await;
         crate::browser_ask::forget(session_id).await;
+        crate::cloud_held::forget(session_id).await;
         // Before the worktree goes: a shell in it would hold the folder.
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::end_session(session_id).await;
@@ -4540,6 +4550,7 @@ async fn deliver_prompt(
         app.emit("agent_event", &event)?;
         append_session_event(session_id, event).await?;
     }
+    let counter = seq;
     let seq = seq.fetch_add(1, Relaxed);
     let wain = crate::bots::take_wain_prompt(session_id, prompt);
     crate::bots::learn::note_prompt(session_id, prompt, from.as_ref(), wain);
@@ -4587,6 +4598,15 @@ async fn deliver_prompt(
     app.emit("agent_event", &agent_event)?;
 
     append_session_event(session_id, agent_event).await?;
+
+    // The reader signed the agent in on this Wain Cloud machine for this very
+    // prompt (#257), which waited on it.
+    if crate::cloud_agents::take_signed_in(session_id) {
+        let payload = AgentEventPayload::AgentSignedIn { harness };
+        let event = AgentEvent::mint(session_id.to_string(), harness, counter.fetch_add(1, Relaxed), None, None, payload);
+        app.emit("agent_event", &event)?;
+        append_session_event(session_id, event).await?;
+    }
 
     // Logged, not sent: the caller holds the text and opens the turn itself.
     if !send {

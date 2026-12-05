@@ -1,22 +1,26 @@
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, isBotPath, keepBots, refreshBots, useBots } from "@/lib/bots";
-import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers } from "@/lib/servers";
+import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
 import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, withKept } from "@/lib/serverCache";
 import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptPrMark, prMarksChanged } from "@/hooks/usePrMarks";
 import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import {
+  askSignIn,
   beginStart,
   cloudPickFor,
   endStart,
   askSettle,
   failStart,
   isCloud,
+  needsSignIn,
   notePlaced,
   placeCloudTask,
   setStep,
+  recheckSignIns,
+  signInEnded,
   startOf,
   unpushedWork,
 } from "@/lib/cloud";
@@ -31,6 +35,7 @@ import { useDockBadge } from "@/hooks/useDockBadge";
 import { readLocalStorage, useLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import { forgetOpenFiles } from "@/hooks/useOpenFiles";
 import { forgetClosedTabs } from "@/lib/tabOrder";
+import { useAllTerminals } from "@/lib/terminals";
 import { forgetParkedTabs } from "@/lib/browser";
 import {
   ANSWERED_BY_OPENING,
@@ -1029,7 +1034,7 @@ const handleSendMsg = async (
   const before = navGen.current;
   const provisional = provisionalId();
   const pick = retrying
-    ? { repo: retrying.repo, org: retrying.org, size: retrying.size }
+    ? { repo: retrying.repo, org: retrying.org, size: retrying.size, host: retrying.host }
     : isNewSession && !switching
       ? cloudPickFor(projects.find((p) => p.path === cwd)?.remote)
       : null;
@@ -1094,6 +1099,7 @@ const handleSendMsg = async (
       repo: pick.repo,
       size: pick.size,
       org: { id: pick.org.id, name: pick.org.name },
+      host: pick.host,
       harness,
       projectPath: cwd,
       eventId: retrying?.eventId ?? provisional,
@@ -1106,7 +1112,7 @@ const handleSendMsg = async (
     try {
       const where =
         already ??
-        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id }));
+        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id, host: pick.host }));
       setStep(id, "machine", "done");
       setStep(id, "clone", "done");
       setStep(id, "agent", "running");
@@ -1114,6 +1120,13 @@ const handleSendMsg = async (
       noteSession(id, where.machine);
       placed = cwd = where.path;
       notePlaced(id, where);
+      // The agent's own sign-in waits on the reader (#257): the prompt stays
+      // held and the card asks, rather than the machine refusing the send.
+      if (await needsSignIn(where.machine, harness)) {
+        setStep(id, "agent", "done");
+        askSignIn(id);
+        return true;
+      }
     } catch (e) {
       failStart(id, e instanceof Error ? e.message : String(e));
       return true;
@@ -1172,7 +1185,7 @@ const handleSendMsg = async (
   // cloud machine that is merely unreachable is asked back the same way: the
   // listing that would say it stopped can be 30s behind.
   const target = serverOfPath(cwd);
-  const asleep = boatAsleepById(target) || (isCloud(target) && !serverConnected(target));
+  const asleep = boatAsleepById(target) || (wokenBySend(target) && !serverConnected(target));
   const letGo = asleep ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
 
   if (isNewSession) {
@@ -1223,7 +1236,7 @@ const handleSendMsg = async (
         await ahead;
         if (asleep) {
           await resumeBoat(server).catch((e) => {
-            throw isCloud(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
+            throw wokenBySend(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
         }
         return remote ? Promise.all(attachments.map((a) => upload(server, a.path, a.size))) : attachmentPaths;
@@ -1412,11 +1425,30 @@ const handleSendMsg = async (
 };
 
 /// Starts a Cloud task's machine again after its start failed, sending the
-/// prompt it kept once the agent is up.
+/// prompt it kept once the agent is up. Also how a held prompt goes once its
+/// agent is signed in.
 const retryCloudStart = (sessionId: string) => {
   const start = startOf(sessionId);
   if (start) void handleSendMsg(start.message, start.attachments, start.baseRef, sessionId);
 };
+const retryCloudRef = useRef(retryCloudStart);
+retryCloudRef.current = retryCloudStart;
+
+// A Cloud task's agent signed in on its machine (#257): the held prompt goes.
+useEffect(() => {
+  const listenerPromise = listen<{ harness: Harness; state: string; sessionId: string }>("agent_sign_in", ({ payload }) => {
+    const start = startOf(payload.sessionId);
+    if (!start || start.harness !== payload.harness) return;
+    if (payload.state === "signed_in") retryCloudRef.current(start.sessionId);
+    else signInEnded(start.sessionId);
+  });
+  // Every connect opens with `live_state`, after a drop that may have hidden the event above.
+  const connectPromise = listen("live_state", ({ server }) => void recheckSignIns(server, (id) => retryCloudRef.current(id)));
+  return () => {
+    listenerPromise.then((unlisten) => unlisten());
+    connectPromise.then((unlisten) => unlisten());
+  };
+}, []);
 
 // Takes back the newest prompt still waiting on the backend and hands its text
 // to the caller, which is the composer putting it back where it was typed.
@@ -1535,10 +1567,18 @@ const handleAnswerQuestions = async (
 /// The empty composer pointed at a bot's folder, for a bot with no chat yet.
 /// Not `handleSelectProject`: that remembers the pick, and a bot is no project.
 /// `stance` is the bot's own, set without becoming the reader's default.
-const handleNewBotSession = (path: string, stance?: ApprovalPolicy) => {
+/// A bot's first chat, aimed at its folder. `controls` are the picks a bot on
+/// Cloud's start carries, set through the raw setters as a session's are; a
+/// start itself has no folder yet.
+const handleNewBotSession = (
+  path: string | null,
+  stance?: ApprovalPolicy,
+  controls?: Pick<SessionIndexItem, "harness" | "model" | "effort" | "permissionMode" | "fast">,
+) => {
   handleNewSession();
-  setProjectPath(path);
-  if (stance) setPermissionModeState(stance);
+  if (path) setProjectPath(path);
+  if (controls) restoreSessionControls({ ...controls, sessionId: "" });
+  else if (stance) setPermissionModeState(stance);
 };
 
 const handleNewSession = () => {
@@ -2875,7 +2915,19 @@ useEffect(() => {
               // Counted here because a Linux server sends no analytics of its own.
               void invoke("track_feature", { feature: "browser_login_asked" }).catch(() => {});
             }
-            if (agentEvent.payload.type === "secret_answered" || agentEvent.payload.type === "browser_login_answered") {
+            if (agentEvent.payload.type === "agent_sign_in_requested") {
+              const { requestId } = agentEvent.payload;
+              setSecretAsks((prev) => {
+                const cur = prev[agentEvent.sessionId] ?? [];
+                return cur.includes(requestId) ? prev : { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
+              });
+              announceAsk(agentEvent.sessionId, "Needs a sign-in");
+            }
+            if (
+              agentEvent.payload.type === "secret_answered" ||
+              agentEvent.payload.type === "browser_login_answered" ||
+              agentEvent.payload.type === "agent_sign_in_answered"
+            ) {
               const { requestId } = agentEvent.payload;
               setSecretAsks((prev) => {
                 const cur = prev[agentEvent.sessionId];
@@ -3155,7 +3207,7 @@ const missedFromTail = async (sessionId: string, held: AgentEvent[]) => {
 /// statuses are that server's to say, and its socket never dropped.
 useEffect(() => {
   const listenerPromise = listen<LiveState>("live_state", ({ payload, server }) => {
-    const { asks, tasks, secrets = [], logins = [] } = payload;
+    const { asks, tasks, secrets = [], logins = [], signIns = [] } = payload;
     for (const e of [...asks, ...tasks]) noteSession(e.sessionId, server);
     const ours = (sessionId: string) => serverOfSession(sessionId) === server;
     const without = <T,>(map: Record<string, T>): Record<string, T> =>
@@ -3180,9 +3232,13 @@ useEffect(() => {
       }
     }
     const secretOpen: Record<string, string[]> = {};
-    for (const card of [...secrets, ...logins]) {
+    for (const card of [...secrets, ...logins, ...signIns]) {
       noteSession(card.sessionId, server);
-      if (card.payload.type === "secret_requested" || card.payload.type === "browser_login_requested")
+      if (
+        card.payload.type === "secret_requested" ||
+        card.payload.type === "browser_login_requested" ||
+        card.payload.type === "agent_sign_in_requested"
+      )
         (secretOpen[card.sessionId] ??= []).push(card.payload.requestId);
     }
     for (const id of new Set([...Object.keys(asksBySessionRef.current), ...Object.keys(secretAsksRef.current)])) {
@@ -3384,7 +3440,7 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   // catches up once a send brings the machine back.
   const item = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
   const server = item ? serverOfPath(item.cwd) : serverOfSession(sessionId);
-  const kept = isCloud(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
+  const kept = wokenBySend(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
   const abort = new AbortController();
   const as = readAs(server, item?.cwd);
   const above = (before: number) =>
@@ -3649,7 +3705,7 @@ const evictSessions = (force?: { sessionId: string; status?: SessionStatus }) =>
 useEffect(() => {
   for (const s of sessions) {
     const server = serverOfSession(s.sessionId);
-    if (isCloud(server) && statusBySession[s.sessionId] !== "in_progress") keepCloudTranscript(server, s);
+    if (wokenBySend(server) && statusBySession[s.sessionId] !== "in_progress") keepCloudTranscript(server, s);
   }
 }, [sessions, statusBySession]);
 const evictSessionsRef = useRef(evictSessions);
@@ -4211,11 +4267,16 @@ const busy = selectedStatus === "in_progress";
 // The sessions standing still behind a card the reader has to answer. A set
 // rather than the id lists themselves: the sidebar only asks whether a row is
 // waiting, and passing the lists would re-render every row on each request.
+const terminals = useAllTerminals();
 const allAsks = useMemo(() => {
   const merged: Record<string, string[]> = { ...asksBySession };
   for (const [id, ids] of Object.entries(secretAsks)) merged[id] = [...(merged[id] ?? []), ...ids];
+  // A password prompt in a terminal holds the agent the way a card does.
+  for (const t of terminals) {
+    if (t.needsYou && !t.ended) merged[t.sessionId] = [...(merged[t.sessionId] ?? []), `terminal:${t.id}`];
+  }
   return merged;
-}, [asksBySession, secretAsks]);
+}, [asksBySession, secretAsks, terminals]);
 const askingSessions = useMemo(
   () =>
     new Set(

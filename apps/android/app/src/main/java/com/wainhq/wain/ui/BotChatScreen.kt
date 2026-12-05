@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +57,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.BotItem
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.cardAsks
+import com.wainhq.wain.model.leadsCard
 import com.wainhq.wain.model.Shot
 import com.wainhq.wain.model.botItems
 import com.wainhq.wain.model.groupKey
@@ -98,6 +103,7 @@ fun BotChatScreen(
     val queued = store.queued[key].orEmpty()
     val running = store.tasks[key].orEmpty()
     var showingTasks by remember { mutableStateOf(false) }
+    var assistTop by remember { mutableFloatStateOf(0f) }
     var editing by remember { mutableStateOf(false) }
     var gallery by remember { mutableStateOf<Pair<List<Shot>, Int>?>(null) }
 
@@ -199,7 +205,7 @@ fun BotChatScreen(
                             .background(Wain.page).padding(2.dp).clip(CircleShape).background(Wain.accent))
                     }
                 }
-                Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f).onGloballyPositioned { assistTop = it.positionInWindow().y }) {
                     SelectionContainer {
                         LazyColumn(
                             Modifier.fillMaxSize(),
@@ -211,8 +217,8 @@ fun BotChatScreen(
                             // Built bottom up: the list is reversed, so it rests on its newest row.
                             item("stalls") { MaxWidth { StalledCard(key, bot.id, tasks, openTask) } }
                             // Answered by the task's own key, so the reply reaches its server, not this chat's.
-                            taskAsks.reversed().forEach { (k, e) ->
-                                item("task-ask-${e.id}") {
+                            taskAsks.filter { (k, e) -> leadsCard(store.asks[k].orEmpty(), e) }.reversed().forEach { (k, e) ->
+                                item("task-ask-${e.slot}") {
                                     MaxWidth {
                                         // A secret card names its task inside it, on its asker row.
                                         if (e.payload is Payload.SecretRequested || e.payload is Payload.LoginRequested) AskCard(k, e, asker = store.secretSessionParty(k))
@@ -223,7 +229,7 @@ fun BotChatScreen(
                                     }
                                 }
                             }
-                            asks.reversed().forEach { ask -> item("ask-${ask.id}") { MaxWidth { AskCard(key, ask) } } }
+                            cardAsks(asks).reversed().forEach { ask -> item("ask-${ask.slot}") { MaxWidth { AskCard(key, ask) } } }
                             item("status") {
                                 MaxWidth {
                                     val events = transcript?.events.orEmpty()
@@ -281,7 +287,7 @@ fun BotChatScreen(
                     }
                     Box(Modifier.align(Alignment.TopCenter)) { SessionBanner(key.server) { openSettings(key.server) } }
                 }
-                if (item != null) ReplyDock(key)
+                if (item != null) CompositionLocalProvider(LocalAssistTop provides assistTop) { ReplyDock(key) }
             }
             gallery?.let { (shots, at) -> ImageViewer(shots, at) { gallery = null } }
         }

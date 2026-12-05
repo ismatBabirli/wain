@@ -37,6 +37,14 @@
    ]
   },
   {
+   "name": "ConnectBot Terminal",
+   "licence": "Apache-2.0",
+   "copyright": "Copyright 2025 Kenny Root",
+   "covers": [
+    "org.connectbot"
+   ]
+  },
+  {
    "name": "Firebase",
    "licence": "Apache-2.0",
    "copyright": "Copyright Google LLC",
@@ -87,6 +95,20 @@
    ]
   },
   {
+   "name": "libvterm",
+   "licence": "MIT",
+   "copyright": "Copyright (c) 2008 Paul Evans <leonerd@leonerd.org.uk>",
+   "covers": []
+  },
+  {
+   "name": "Material Components for Android",
+   "licence": "Apache-2.0",
+   "copyright": "Copyright The Android Open Source Project",
+   "covers": [
+    "com.google.android.material"
+   ]
+  },
+  {
    "name": "Material Icon Theme file icons",
    "licence": "MIT",
    "copyright": "Copyright (c) 2025 Material Extensions\nCopyright (c) 2024 Matěj Chalk",
@@ -104,6 +126,14 @@
    "copyright": "Copyright Square, Inc.",
    "covers": [
     "com.squareup."
+   ]
+  },
+  {
+   "name": "SLF4J API",
+   "licence": "MIT",
+   "copyright": "Copyright (c) 2004-2025 QOS.ch Sarl (Switzerland)",
+   "covers": [
+    "org.slf4j"
    ]
   },
   {

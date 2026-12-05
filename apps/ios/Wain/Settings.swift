@@ -4,7 +4,7 @@ import UIKit
 import UserNotifications
 
 /// Where Settings can go: a server's page, every server, Cloud and an owner's repos,
-/// Dictation, Notifications, Privacy, Vault, the licences.
+/// Dictation, Notifications, Terminal, Privacy, Vault, the licences.
 enum SettingsPage: Hashable {
     case server(UUID)
     case servers
@@ -13,6 +13,7 @@ enum SettingsPage: Hashable {
     case cloudSpenders(CloudSpendersPage)
     case dictation
     case notifications
+    case terminal
     case privacy
     case vault
     case licences
@@ -20,7 +21,8 @@ enum SettingsPage: Hashable {
 }
 
 /// The one Settings screen: a card per server, then Add server, Cloud, Dictation, Notifications,
-/// Privacy, Vault and about. Opened on one server's page when a banner's Fix asks.
+/// Terminal, Privacy, Vault and about. Opened on one server's page when a banner's Fix asks,
+/// or on Cloud when the machine menu's Your Boat row asks.
 struct SettingsView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -32,8 +34,8 @@ struct SettingsView: View {
     /// not answered yet, Settings has no Cloud at all.
     @State private var cloud = false
 
-    init(focus: UUID?, cloud: Bool = false) {
-        _path = State(initialValue: cloud ? [.cloud] : focus.map { [.server($0)] } ?? [])
+    init(focus: UUID?, page: SettingsPage? = nil) {
+        _path = State(initialValue: page.map { [$0] } ?? focus.map { [.server($0)] } ?? [])
     }
 
     var body: some View {
@@ -55,6 +57,8 @@ struct SettingsView: View {
                         NavigationLink(value: SettingsPage.notifications) {
                             SettingsRow("Notifications", icon: "bell", value: notify ? "On" : "Off")
                         }
+                        RowDivider(inset: 48)
+                        NavigationLink(value: SettingsPage.terminal) { SettingsRow("Terminal", icon: "apple.terminal") }
                         RowDivider(inset: 48)
                         NavigationLink(value: SettingsPage.privacy) { SettingsRow("Privacy", icon: "hand.raised") }
                         RowDivider(inset: 48)
@@ -112,6 +116,7 @@ struct SettingsView: View {
                 case .cloudSpenders(let page): CloudSpenders(page: page)
                 case .dictation: DictationSettings()
                 case .notifications: NotificationSettings()
+                case .terminal: TerminalSettings()
                 case .privacy: PrivacySettings()
                 case .vault: SecretsSettings()
                 case .licences: LicencesView()

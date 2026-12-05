@@ -255,6 +255,11 @@ const ChatRow = memo(function ChatRow({ item, time, tight, isNew, bots, taskOf, 
           fallback={{ id: item.bot, title: item.bot }}
           onOpenBot={onOpenBot}
         />
+      ) : item.kind === "routine" ? (
+        <div className="flex flex-col items-end gap-1">
+          <span className="pr-1 text-[12px] text-muted-foreground">{item.name} · routine</span>
+          <UserMessage text={item.prompt} onOpenSession={onOpenSession} onOpenBot={onOpenBot} />
+        </div>
       ) : item.kind === "talk" ? (
         <TalkLine items={item.items} taskOf={taskOf} onOpenSession={onOpenSession} onOpenBot={onOpenBot} />
       ) : item.kind === "task" ? (
@@ -388,7 +393,7 @@ function TalkLine({
 }
 
 /// The time a run of messages began, centred and quiet, as a messenger draws it.
-function TimeLabel({ at }: { at: string }) {
+export function TimeLabel({ at }: { at: string }) {
   // `data-bot-passing`: a page landing above can take it away, so the chat
   // never keeps the reader's place on it.
   return (

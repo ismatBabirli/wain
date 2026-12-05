@@ -38,6 +38,8 @@ object Wain {
     val card get() = pick(0xFF1A1A1A, 0xFFF2F2F2)
     val raised get() = pick(0xFF262626, 0xFFE6E6E6)
     val selected get() = pick(0xFF2B2B2B, 0xFFDEDEDE)
+    /** A menu floating over the page: the composer's `/` and `@` pickers. A card on dark, the page itself on light. */
+    val menu get() = pick(0xFF1A1A1A, 0xFFFFFFFF)
     val tile get() = pick(0xFF333333, 0xFFE6E6E6)
     val off get() = pick(0xFF3A3A3A, 0xFFD4D4D4)
     val dim get() = pick(0xFF525252, 0xFFBDBDBD)

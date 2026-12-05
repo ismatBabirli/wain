@@ -188,6 +188,7 @@ class Store(private val context: Context) {
     val cloud = CloudModel()
     /** Server sessions' own browsers, watched and driven (#168): StoreBrowser.kt. */
     val browserState = BrowserState()
+    val terminals = TerminalState(context.getSharedPreferences("terminal", Context.MODE_PRIVATE))
 
     /** Each alert-deciding server's switches and chats' own settings (#224): StoreNotify.kt. */
     val notify = mutableStateMapOf<String, NotifyState>()
@@ -1099,6 +1100,12 @@ class Store(private val context: Context) {
         retire(key, requestId)
     }
 
+    /** Answers a grouped secret card whole, one `secretReply` per row, so the agent gets one prompt. */
+    suspend fun answerSecrets(key: SessionKey, answers: List<Map<String, Any>>) {
+        call(key.server, "answer_secret_requests", jsonOf("sessionId" to key.id, "answers" to answers))
+        answers.forEach { retire(key, it["requestId"] as String) }
+    }
+
     private fun retire(key: SessionKey, requestId: String) {
         asks[key]?.let { list -> asks[key] = list.filter { it.payload.askId != requestId } }
     }
@@ -1117,6 +1124,7 @@ class Store(private val context: Context) {
         val payload = frame["payload"]
         botFrame(server, name, payload)
         browserEvent(server, name, payload)
+        terminalEvent(server, name, payload)
         when (name) {
             "agent_event" -> AgentEvent.decode(payload)?.let { apply(SessionKey(server, it.sessionId), it) }
             "live_state" -> {

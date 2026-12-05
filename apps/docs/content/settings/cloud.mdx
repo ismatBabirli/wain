@@ -41,6 +41,17 @@ Once the month has spent anything, the **Usage** card shows it in dollars and ho
 
 Wain tells owners and admins once when the organization reaches 80% of its month and when it reaches $0, and anyone with a Cloud task there 7 days and 1 day before its saved work is deleted. A member whose task paused at $0 hears about that too. Each shows once: as a card in the window, or as a notification while Wain is in the background. **Open** goes to this tab. They follow the **Messages to me** switch in [Notifications](/settings/notifications).
 
+## Bots
+
+The **Bots** card shows while your organization is on Plus or Pro, or still has bots on Cloud. Its corner names the month its hours and costs count from.
+
+- **Default size for bots**: the size a new [bot on Cloud](/using-wain/bots#bots-on-wain-cloud) starts at. Owners and admins change it.
+- Each of the organization's bots on Cloud: its face and name, its machine's state and size, and its hours and cost this month, for example "31 h · $3.10".
+
+A bot's **⋯** menu opens its chat or deletes it. A bot started on another device or by someone else is listed, and opened from there. Before its machine is deleted for no plan or credit, the row says when; once deleted, it reads "No Cloud machine" and **Remove** takes it off.
+
+Machines are billed only while awake. They pause after 10 idle minutes.
+
 ## GitHub
 
 The **GitHub** card has three parts.
@@ -76,6 +87,18 @@ A change made on GitHub, such as a repo added or the app removed, shows the next
 ## When a task loses access
 
 A Cloud task checks its access every time it renews. If your GitHub account is unlinked, you can no longer push to the repo, or the app is removed from it, the task stops reaching GitHub and its chat shows one line saying why, such as "Lost access to acme/app: your GitHub account is no longer linked." The first case has a **Link GitHub** button beside it.
+
+## Your accounts
+
+How the agents on your Cloud tasks' machines sign in. These are yours, not the organization's: the same in every organization, and no other member's. There is one row for **Claude (Anthropic)** and one for **Codex (OpenAI)**.
+
+- **Signs in on each machine**: no key. Each new task asks you to sign in on its machine, and that sign-in stays there. See [Sign in to the agent](/using-wain/cloud#sign-in-to-the-agent).
+- **Add API key** opens "Add an Anthropic API key" (or OpenAI). Paste the key and press **Save**; **Get a key from Anthropic** opens the page that makes one. The key is kept sealed in your Vault on wainhq.com and never on your computer. Afterwards the row reads "API key ····4f2a · in your Vault", with **Replace** and **Remove**.
+- **Cloud tasks use**: with a key added, pick **API key** or **Sign in on each machine**. Switching keeps the key.
+
+API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.
+
+The card's last row is your Boat; see [Your Boat](#your-boat).
 
 ## Projects
 
@@ -116,10 +139,36 @@ To remove a project, open its `⋯` menu and press **Remove project**. Its setup
 
 When Cloud is picked for a new task and the repo has no base, a line above the composer says so: Cloud tasks start from a bare machine and install as they go. **Start anyway** sends the task. **Set up** opens the project in Settings → Cloud, adding it first if needed. **Don't ask for this project** hides the notice for that repo on this computer.
 
+## Your Boat
+
+Under **Your accounts**, the **Boat** row connects your own [Boat](https://boat.dev) account, so you can run Cloud tasks on machines there, billed by Boat. See [On your own Boat](/using-wain/cloud#on-your-own-boat). It is yours, not the organization's: the row reads the same whichever organization's page is open.
+
+Connect it one of two ways:
+
+- **Use an API key**: paste a key from Boat and press **Save**. **Get a key from Boat** opens Boat's API keys page. Wain checks the key with Boat first; a key Boat refuses is not saved, and the box says "Boat refused the key. Check it and try again."
+- **Sign in with Boat**, where offered: your browser opens Boat to allow Wain, then wainhq.com says "Boat connected" with your Boat account's name. Press **Back to Wain**. If you stop on Boat, nothing changes.
+
+Wain keeps the key or sign-in sealed on wainhq.com and uses it only to make and run your tasks' machines on Boat. It never reaches the desktop app, a phone or a machine.
+
+Once connected, the row reads "Connected as" and your Boat account's name:
+
+- **Test** asks Boat again now.
+- "Couldn't reach Boat" after the name means Boat didn't answer just now. Nothing needs fixing.
+- When Boat stops taking the connection, the row says why in red, "Boat refused the key. It may have been revoked." or "Your Boat sign-in ended.", and offers **Connect again**.
+
+**Remove** disconnects it. When tasks still have machines on your Boat, Wain asks first, listing each task with its machine's state:
+
+- **Remove only** keeps those machines on Boat. The tasks can't reach them until you connect again.
+- **Delete their machines and remove** deletes them on Boat first.
+
 ## On iPhone and Android
 
-Settings → Cloud's Plan, Usage and GitHub cards are on the phones too: open the machines menu, then Settings → Cloud. Projects are on the desktop app for now. The phone has no Wain account of its own, so it reads Cloud through the first paired machine that is signed in to Wain. Settings shows the Cloud row only once such a machine says Cloud is open to its account. The card, menus and words are the desktop's. Connect GitHub and Link GitHub open GitHub or wainhq.com in the browser, and the card updates when you come back to the app.
+Settings → Cloud's Plan, Usage and GitHub cards and Projects are on the phones too: open the machines menu, then Settings → Cloud. The phone has no Wain account of its own, so it reads Cloud through the first paired machine that is signed in to Wain. Settings shows the Cloud row only once such a machine says Cloud is open to its account. The cards, menus and words are the desktop's. Connect GitHub and Link GitHub open GitHub or wainhq.com in the browser, and the card updates when you come back to the app.
 
 The phones show the plan's name without its price, when it renews, what is left in dollars and hours, the bar, credit, the day bars, hours by size and the biggest spenders, with the same strip at 80%, at $0, and 7 days and 1 day before a deletion. Nothing on a phone is for buying: no prices, no Change plan, Add credit or trial. On an iPhone set to the US App Store, an owner or admin gets **Manage on wainhq.com**, which opens the organization's Billing page in the browser. Android and other App Stores show no link.
 
 The same warnings reach your phone as notifications, sent by the paired Mac or server that is signed in to Wain, while you are away from your computer. Tapping one opens Settings → Cloud on that organization. They follow the phone's own **Messages to me** switch.
+
+A project's page on the phone has the same base, steps, log, setup and Activity as on the desktop, one part under the other. Press a variable to paste a new value, edit commands as text, and pick a version from the Runtime menu. The phone's Detect again lists what changed with a tick beside each. New task shows the no-base notice under the picks, and its button reads **Start anyway** while the notice is up; **Set up** opens the project inside New task, and **Don't ask for this project** hides it for that repo on this phone.
+
+**Your accounts** with the Boat row is on the phones too, with the desktop's words. **Use an API key** asks for the key in a box of its own; Sign in with Boat opens Boat in the browser, and the row updates when you come back to the app. The row's menu holds **Test** and **Remove**, and Remove asks the desktop's question when tasks still have machines on your Boat. Connecting needs the Wain Cloud terms accepted first; until you have, the phone says so and connects nothing.

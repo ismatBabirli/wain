@@ -1,0 +1,186 @@
+package com.wainhq.wain.model
+
+import java.time.Duration
+import java.time.OffsetDateTime
+import kotlinx.serialization.Serializable
+
+// The built-in terminal on the phone (#271): the iPhone's Terminals.swift.
+
+/** One of a session's terminals, as the core's `TerminalInfo` sends it. Lenient past the id, as every decode is. */
+@Serializable
+data class TerminalInfo(
+    val id: String,
+    val sessionId: String,
+    val number: Int = 1,
+    /** "Terminal 2", or the reader's name for it. */
+    val name: String = "Terminal",
+    val customName: Boolean = false,
+    /** `user` or `agent`. */
+    val openedBy: String = "user",
+    val cwd: String = "",
+    val createdAt: String = "",
+    val ended: Ended? = null,
+    val command: Running? = null,
+    val lastCommand: String? = null,
+    val lastExit: Int? = null,
+    val ports: List<Int> = emptyList(),
+    /** `password` or `input`: a prompt is waiting on the reader. */
+    val waiting: String? = null,
+    val needsYou: Boolean = false,
+    val agent: Activity? = null,
+    val stopPending: Boolean = false,
+    val cols: Int = 120,
+    val rows: Int = 32,
+    val driver: Driver? = null,
+    val end: Long = 0,
+) {
+    @Serializable data class Ended(val reason: String = "exit", val code: Int? = null)
+    @Serializable data class Running(val text: String = "", val by: String = "user", val since: String = "")
+    @Serializable data class Activity(val state: String = "running", val command: String? = null)
+    @Serializable data class Driver(val client: String = "", val label: String = "")
+
+    val isEnded: Boolean get() = ended != null
+    val byAgent: Boolean get() = openedBy == "agent"
+
+    /** A name it was given, else what runs or ran last, else "Terminal 2". */
+    val title: String get() = if (customName) name else command?.text ?: lastCommand ?: name
+
+    /** The bar's left side, by what matters most: the agent busy here, a command running, the last one failing, or nothing. */
+    fun status(agentName: String, now: OffsetDateTime = OffsetDateTime.now()): TerminalStatus {
+        ended?.let {
+            val why = if (it.reason == "restart") "Ended when its server restarted" else "Ended"
+            return TerminalStatus(TerminalStatus.Kind.Ended, it.code?.let { c -> "$why · code $c" } ?: why, lastCommand)
+        }
+        agent?.let {
+            val verb = when (it.state) {
+                "typing" -> "is typing"
+                "waiting_for_user" -> "is waiting for you"
+                else -> "is running"
+            }
+            return TerminalStatus(TerminalStatus.Kind.Agent, "$agentName $verb", it.command ?: command?.text)
+        }
+        command?.let { c ->
+            val took = elapsed(c.since, now)
+            return if (c.by == "agent") TerminalStatus(TerminalStatus.Kind.Running, "$agentName started it", took?.let { "${c.text} · $it" } ?: c.text)
+            else TerminalStatus(TerminalStatus.Kind.Running, took?.let { "Running · $it" } ?: "Running", c.text)
+        }
+        if (lastExit != null && lastExit != 0) return TerminalStatus(TerminalStatus.Kind.Failed, "Exited · code $lastExit", lastCommand)
+        return TerminalStatus(TerminalStatus.Kind.Idle, if (lastCommand == null) "Ready" else "Done", lastCommand ?: shortPath(cwd))
+    }
+
+    /** A list row's second line: who started what, how it ended, or whose shell it is. */
+    fun subtitle(agentName: String, now: OffsetDateTime = OffsetDateTime.now()): String {
+        if (needsYou) return "Needs you"
+        if (ended != null) return status(agentName, now).title
+        command?.let { c ->
+            val who = if (c.by == "agent") "$agentName started it" else "Running"
+            return elapsed(c.since, now)?.let { "$who · $it" } ?: who
+        }
+        if (lastExit != null && lastExit != 0) return "Exited · code $lastExit"
+        return "${if (byAgent) agentName else "Yours"} · ${shortPath(cwd)}"
+    }
+
+    /** What TalkBack reads for a row: "npm run dev, running, port 5173". */
+    fun spoken(agentName: String): String = buildList {
+        add(title)
+        when {
+            needsYou -> add("needs you")
+            ended != null -> add("ended")
+            command != null -> add("running")
+            lastExit != null && lastExit != 0 -> add("exited, code $lastExit")
+        }
+        ports.firstOrNull()?.let { add("port $it") }
+        if (byAgent) add("opened by $agentName")
+    }.joinToString(", ")
+}
+
+data class TerminalStatus(val kind: Kind, val title: String, val detail: String?) {
+    enum class Kind { Agent, Running, Failed, Idle, Ended }
+}
+
+/** "12 min", "2 h": how long a command has run, from its RFC 3339 start; null under a minute. */
+fun elapsed(since: String, now: OffsetDateTime = OffsetDateTime.now()): String? {
+    val start = runCatching { OffsetDateTime.parse(since) }.getOrNull() ?: return null
+    val minutes = Duration.between(start, now).toMinutes()
+    return when {
+        minutes < 1 -> null
+        minutes < 60 -> "$minutes min"
+        else -> "${minutes / 60} h"
+    }
+}
+
+/** `/home/dev/app` as `~/app`, the way a shell prompt shows it. */
+fun shortPath(path: String): String {
+    val parts = path.split("/")
+    return if (parts.size >= 3 && parts[0].isEmpty() && parts[1] in setOf("Users", "home")) (listOf("~") + parts.drop(3)).joinToString("/") else path
+}
+
+/** What needs the reader, then what runs, then the rest by number. */
+fun sortedTerminals(list: Collection<TerminalInfo>): List<TerminalInfo> =
+    list.sortedWith(compareBy({ if (it.needsYou) 0 else if (it.isEnded) 3 else if (it.command != null) 1 else 2 }, { it.number }))
+
+/**
+ * Where a terminal's output stands on this phone: the offset fed up to, so a frame that repeats
+ * what an attach already replayed is fed once. A gap feeds what came, as the desktop does.
+ */
+class OutputCursor(var fed: Long = 0) {
+    fun take(at: Long, end: Long, data: String): ByteArray {
+        if (end <= fed) return ByteArray(0)
+        val bytes = data.toByteArray()
+        val skip = (fed - at).coerceIn(0, bytes.size.toLong()).toInt()
+        fed = end
+        return bytes.copyOfRange(skip, bytes.size)
+    }
+}
+
+// Device kind, cursor place, status, a mode, kitty key flags, window reports; then OSC and DCS answers.
+// Never a key's shape: `ESC [97;5u`, kitty's Ctrl+A, must still type and take the size.
+private val reply = Regex("""(?:\u001b\[[?>][\d;]*c|\u001b\[\??\d+;\d+(?:;\d+)?R|\u001b\[\d+n|\u001b\[\??[\d;]+\${'$'}y|\u001b\[\?[\d;]*u|\u001b\[\d+(?:;\d+)*t|\u001b][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001bP[^\u001b]*\u001b\\)+""")
+
+/**
+ * Whether bytes the emulator sends are its answer to a program's question (device kind, cursor place,
+ * a mode, a colour) rather than a key. A watching phone must not type those into the shell.
+ */
+fun isTerminalReply(bytes: ByteArray): Boolean = bytes.firstOrNull() == 0x1b.toByte() && reply.matches(String(bytes, Charsets.UTF_8))
+
+/** A paste that asks first, as the desktop does: more than one line, or a very long one. */
+fun pasteNeedsAsk(text: String): Boolean = text.trim('\n', '\r').contains('\n') || text.length > 1000
+
+/**
+ * Add to chat (board 20): the draft with the selected lines quoted under it, fenced and named by their
+ * terminal, as the desktop's `terminalQuote` writes them.
+ */
+fun addingQuote(draft: String?, name: String, text: String): String {
+    val fence = if ("```" in text) "````" else "```"
+    val quote = "From $name:\n$fence\n${text.trimEnd()}\n$fence\n"
+    val before = draft.orEmpty().trimEnd()
+    return if (before.isEmpty()) quote else "$before\n\n$quote"
+}
+
+/** The keys a phone keyboard lacks (#271, one row, F1). `key` is libvterm's for the ones it encodes. */
+enum class ExtraKey(val label: String, val spoken: String) {
+    Esc("esc", "Escape"), Tab("tab", "Tab"), Ctrl("ctrl", "Control"), Alt("alt", "Alt"),
+    Left("←", "Left arrow"), Up("↑", "Up arrow"), Down("↓", "Down arrow"), Right("→", "Right arrow"),
+    Pipe("|", "Vertical bar"), Tilde("~", "Tilde"), Slash("/", "Slash"), Dash("-", "Dash"),
+    Paste("paste", "Paste"), ShiftTab("⇧tab", "Shift Tab");
+
+    val isModifier: Boolean get() = this == Ctrl || this == Alt
+    val repeats: Boolean get() = this in setOf(Left, Up, Down, Right)
+    /** The character it types, for the four that are one. */
+    val char: Char? get() = when (this) { Pipe -> '|'; Tilde -> '~'; Slash -> '/'; Dash -> '-'; else -> null }
+    val id: String get() = name.replaceFirstChar { it.lowercase() }
+
+    companion object {
+        /** The board's ten, then three past the edge; Shift+Tab waits in Settings (decision 4). */
+        val defaults = listOf(Esc, Tab, Ctrl, Alt, Left, Up, Down, Right, Pipe, Tilde, Slash, Dash, Paste)
+
+        fun parse(saved: String): List<ExtraKey> =
+            if (saved.isEmpty()) defaults else saved.split(",").mapNotNull { s -> entries.firstOrNull { it.id == s } }.distinct()
+
+        fun save(keys: List<ExtraKey>): String = keys.joinToString(",") { it.id }
+    }
+}
+
+/** The core's place in the output a screen annotates: a line the agent typed, a Stop, a command's exit. */
+@Serializable
+data class TerminalMark(val seq: Long = 0, val at: Long = 0, val kind: String = "agent", val command: String? = null, val code: Int? = null)

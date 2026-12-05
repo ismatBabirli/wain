@@ -72,6 +72,9 @@ export const WindowsIcon = glyph(
 export const CloudIcon = glyph(
   "M7 19.5a5 5 0 0 1-.7-9.95A6.5 6.5 0 0 1 18.6 9a4.75 4.75 0 0 1-.6 10.5Z",
 );
+export const BoatIcon = glyph(
+  "M11.2 2.8v12H4.6Z M12.8 5.6v9.2h5.6Z M2.6 16.6h18.8l-2.3 3.6a1.6 1.6 0 0 1-1.35.75H6.25a1.6 1.6 0 0 1-1.35-.75Z",
+);
 export const OrganizationIcon = glyph(
   "M4 3h10.5v18H4Zm2.5 2.8v1.8h1.8V5.8Zm3.7 0v1.8H12V5.8ZM6.5 9.4v1.8h1.8V9.4Zm3.7 0v1.8H12V9.4ZM6.5 13v1.8h1.8V13Zm3.7 0v1.8H12V13ZM8 17v4h2.5v-4ZM15.8 8.5H20V21h-4.2Z", true,
 );
@@ -172,6 +175,30 @@ export const WarningIcon = glyph(
   "M10.3 3.4a2 2 0 0 1 3.4 0l8.1 14.1a2 2 0 0 1-1.7 3H3.9a2 2 0 0 1-1.7-3ZM11 9v5.2h2V9Zm1 6.7a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5Z", true,
 );
 /// Tailscale's mark in ink: its faint dots at a third, the rest full.
+export const TerminalIcon = glyph(
+  "M5 3.5h14a3 3 0 0 1 3 3V8H2V6.5a3 3 0 0 1 3-3ZM2 9.6h20v7.9a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Zm4.3 2.6 2.4 2.4-2.4 2.4 1.2 1.2 3.6-3.6-3.6-3.6Zm5.9 4.3v1.7h5.4v-1.7Z", true,
+);
+export const DrawerIcon = glyph(
+  "M5 3.5h14A2.5 2.5 0 0 1 21.5 6v12a2.5 2.5 0 0 1-2.5 2.5H5A2.5 2.5 0 0 1 2.5 18V6A2.5 2.5 0 0 1 5 3.5Zm-.5 11v4h15v-4Z", true,
+);
+export const FontIcon = glyph("M4 4h16v4h-2V6.2h-5v11.6h2.2V20H8.8v-2.2H11V6.2H6V8H4Z");
+export const FontSizeIcon = glyph(
+  "M7.6 4h2.3l5.3 15.5h-2.1l-1.4-4.2H5.8l-1.4 4.2H2.3Zm1.15 3.3L6.4 13.5h4.7ZM17.8 9.5h1.9l3.3 10h-1.9l-.8-2.4h-3.1l-.8 2.4h-1.9Zm.95 2.8-1 3h2Z", true,
+);
+export const CursorIcon = glyph("M5 4h7v16H5ZM14 18.2h5V20h-5Z");
+export const ScrollbackIcon = glyph("M4 4.5h16v1.8H4ZM4 9.2h16V11H4ZM4 13.9h16v1.8H4ZM4 18.6h10v1.8H4Z");
+export const CopyIcon = glyph(
+  "M9.5 3h9A2.5 2.5 0 0 1 21 5.5v9a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 7 14.5v-9A2.5 2.5 0 0 1 9.5 3ZM3 8h1.8v10.5c0 .4.3.7.7.7H16V21H5.5A2.5 2.5 0 0 1 3 18.5Z",
+);
+export const CloseIcon = glyph(
+  "M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19ZM8.6 7.3 7.3 8.6l3.4 3.4-3.4 3.4 1.3 1.3 3.4-3.4 3.4 3.4 1.3-1.3-3.4-3.4 3.4-3.4-1.3-1.3-3.4 3.4Z", true,
+);
+export const PasteIcon = glyph(
+  "M9 2.5h6a1 1 0 0 1 1 1V5h1.5A2.5 2.5 0 0 1 20 7.5V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V7.5A2.5 2.5 0 0 1 6.5 5H8V3.5a1 1 0 0 1 1-1Zm.8 1.8v2h4.4v-2ZM7.5 10.5v1.8h9v-1.8Zm0 3.6v1.8h9v-1.8Zm0 3.6v1.6h5.5v-1.6Z", true,
+);
+export const HideIcon = glyph(
+  "m3.6 2.3 18.1 18.1-1.3 1.3-3.3-3.3A10.4 10.4 0 0 1 12 19.5c-4.6 0-8.3-3-10-7.5a11.8 11.8 0 0 1 3.7-5L2.3 3.6Zm5 7.6a3.5 3.5 0 0 0 4.9 4.9ZM12 4.5c4.6 0 8.3 3 10 7.5a11.8 11.8 0 0 1-2.7 4.1l-3.8-3.8a3.5 3.5 0 0 0-3.8-3.8L9.1 5A10.6 10.6 0 0 1 12 4.5Z", true,
+);
 export function TailscaleIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden {...props}>
@@ -199,6 +226,7 @@ export const WAIN_ICONS: { name: string; category: (typeof ICON_CATEGORIES)[numb
   { name: "bell", category: "Sidebar", Icon: BellIcon },
   { name: "island", category: "Sidebar", Icon: IslandIcon },
   { name: "composer", category: "Sidebar", Icon: ComposerIcon },
+  { name: "terminal", category: "Sidebar", Icon: TerminalIcon },
   { name: "cup", category: "Sidebar", Icon: CupIcon },
   { name: "shield", category: "Sidebar", Icon: ShieldIcon },
   { name: "changelog", category: "Sidebar", Icon: ChangelogIcon },
@@ -207,6 +235,7 @@ export const WAIN_ICONS: { name: string; category: (typeof ICON_CATEGORIES)[numb
   { name: "linux", category: "Servers", Icon: LinuxIcon },
   { name: "windows", category: "Servers", Icon: WindowsIcon },
   { name: "cloud", category: "Servers", Icon: CloudIcon },
+  { name: "boat", category: "Servers", Icon: BoatIcon },
   { name: "organization", category: "Servers", Icon: OrganizationIcon },
   { name: "remote", category: "Servers", Icon: RemoteIcon },
   { name: "share", category: "Servers", Icon: ShareIcon },
@@ -240,5 +269,14 @@ export const WAIN_ICONS: { name: string; category: (typeof ICON_CATEGORIES)[numb
   { name: "feedback", category: "Rows", Icon: FeedbackIcon },
   { name: "question", category: "Rows", Icon: QuestionIcon },
   { name: "warning", category: "Rows", Icon: WarningIcon },
+  { name: "drawer", category: "Rows", Icon: DrawerIcon },
+  { name: "font", category: "Rows", Icon: FontIcon },
+  { name: "font-size", category: "Rows", Icon: FontSizeIcon },
+  { name: "cursor", category: "Rows", Icon: CursorIcon },
+  { name: "scrollback", category: "Rows", Icon: ScrollbackIcon },
+  { name: "copy", category: "Rows", Icon: CopyIcon },
+  { name: "close", category: "Rows", Icon: CloseIcon },
+  { name: "paste", category: "Rows", Icon: PasteIcon },
+  { name: "hide", category: "Rows", Icon: HideIcon },
   { name: "tailscale", category: "Servers", Icon: TailscaleIcon },
 ];

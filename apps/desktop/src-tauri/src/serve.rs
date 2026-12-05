@@ -202,7 +202,7 @@ pub async fn run(port: u16) -> Result<()> {
     let beat_sink = sink.clone();
     tokio::spawn(async move {
         if let Some(sandbox) = crate::cloud_machine::sandbox().await {
-            tokio::spawn(crate::cloud_agents::keep_keys());
+            tokio::spawn(crate::cloud_agents::keep_keys(beat_sink.clone()));
             crate::cloud_machine::heartbeat(beat_home, sandbox, beat_sink).await;
         }
     });
@@ -505,8 +505,9 @@ fn restart_now() {
 }
 
 /// Ends the server and everything under it: the Remote access address file,
-/// which would name a server that is gone, and every session's tree, which a
-/// dev server or watcher would otherwise outlive.
+/// which would name a server that is gone, the tailnet handler `--bg` leaves
+/// in tailscaled, which would proxy a freed port to the whole tailnet, and
+/// every session's tree, which a dev server or watcher would otherwise outlive.
 ///
 /// Agents get 3s to exit the way a settle ends them, since pi and fx release
 /// locks on a clean exit and a killed one stalls the next start. Then
@@ -525,7 +526,7 @@ async fn shut_down(code: i32, cause: CutCause) -> ! {
     // Each browser closed cleanly beside the agents, so its cookies are kept.
     let browsers = crate::headless::close_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        tokio::join!(crate::session::manager().stop_all(), browsers)
+        tokio::join!(crate::session::manager().stop_all(), browsers, crate::tailscale::unserve())
     })
     .await;
     // Again, for whatever a send already under way started meanwhile.
@@ -699,6 +700,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::remote_asks::forget_unanswered(&held).await;
     crate::secrets::start().await;
     crate::browser_ask::start().await;
+    crate::cloud_held::start().await;
     // Awaited, so a client connecting next is sent the terminals it left.
     crate::terminal::start(sink.clone()).await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
@@ -1183,13 +1185,14 @@ impl Live {
         // transcript: these are already there, and only mark who is waiting.
         let secrets = crate::secrets::open_cards();
         let logins = crate::browser_ask::open_cards();
+        let sign_ins = crate::cloud_held::open_cards();
         let browsers: Vec<&Value> = self.browsers.values().collect();
         // Whether this machine's sessions browse in its app's own browser right
         // now, which no client can see from here (#210); `app_browser` moves it.
         let app_browser = host_browser();
         // Held by the terminal module, which outlives every connection.
         let terminals = crate::terminal::infos();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers, "appBrowser": app_browser, "terminals": terminals })
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "signIns": sign_ins, "browsers": browsers, "appBrowser": app_browser, "terminals": terminals })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -1201,6 +1204,7 @@ impl Live {
                 .filter_map(|a| a["sessionId"].as_str().map(String::from))
                 .chain(crate::secrets::asking())
                 .chain(crate::browser_ask::asking())
+                .chain(crate::cloud_held::asking())
                 .chain(crate::terminal::asking())
                 .collect(),
             tasks: ids(&self.tasks),
@@ -1863,6 +1867,9 @@ async fn connection(
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
         // in the browser.
         "issueLinks": 1,
+        // It holds built-in terminals (`terminal_*`, #270), so a phone shows
+        // its terminal button (#271). An older one answers `unknown command`.
+        "terminals": 1,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -2316,18 +2323,27 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::cloud_tasks::place(&sink, crate::cloud_tasks::Place { repo, org, size, task, agent, session_id, device, host }).await;
         wake_cloud_machine(id: String) => crate::cloud_tasks::wake(id).await;
         cloud_machines() => crate::cloud_tasks::list().await;
+        // A bot's own Cloud machine (#258): made and saved here for New bot,
+        // which then makes the bot on it; deleted with its row once its bot
+        // goes; resized; and Settings → Cloud's Bots card and its default size.
+        start_cloud_bot(name: String, avatar: Option<crate::bots::BotAvatar>, org: Option<String>, size: Option<String>, device: Option<String>) =>
+            crate::orchestration::elsewhere::start_cloud_bot(name, avatar, org, size, device).await;
+        drop_cloud_bot(server: String) => crate::orchestration::elsewhere::drop_cloud_bot(server).await;
+        resize_cloud_bot(id: String, size: String, restart: bool) => crate::cloud::resize(&id, &size, restart).await;
+        cloud_org_bots(org: String) => crate::cloud::org_bots(&org).await.map_err(String::from);
+        set_cloud_bot_size(org: String, size: String) => crate::cloud::set_bot_size(&org, &size).await.map_err(String::from);
         // How Claude Code and Codex sign in on a Wain Cloud machine (#257), and
         // their own sign-in, run here for the user: the link and code go out,
         // Claude's code comes in, and the credential stays on this disk.
         cloud_agent_sign_ins() => crate::cloud_agents::sign_ins().await;
-        cloud_agent_sign_in(harness: Harness) => crate::cloud_agents::sign_in(harness, sink).await;
-        cloud_agent_sign_in_code(harness: Harness, code: String) => crate::cloud_agents::sign_in_code(harness, code).await;
+        cloud_agent_sign_in(harness: Harness, session_id: String) => crate::cloud_agents::sign_in(harness, session_id, sink).await;
         cloud_agent_sign_in_cancel(harness: Harness) => crate::cloud_agents::cancel_sign_in(harness).await;
         note_typing(session_id: String) => ok(crate::idle::note_typing(session_id));
         // Remote access on every server, so an app can pair a phone with a
         // `wain-serve` straight (#23). Only a client holding the token gets here.
         get_remote_access() => ok(crate::remote_access::get_remote_access());
-        set_remote_access(on: bool) => crate::remote_access::set_remote_access(sink, on).await;
+        set_remote_access(on: bool, tailscale: Option<bool>) => crate::remote_access::set_remote_access(sink, on, tailscale).await;
+        remote_access_fix() => crate::remote_access::remote_access_fix().await;
         remote_access_token() => crate::remote_access::remote_access_token().await;
         remote_access_qr(name: Option<String>) => crate::remote_access::remote_access_qr(name).await;
         // Transcription, on whatever this server holds: a phone's or a
@@ -2384,6 +2400,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             session_id: String, request_id: String, value: Option<String>, keep: bool,
             use_saved: Option<bool>, always: Option<bool>, from: Option<String>,
         ) => crate::secrets::answer_secret_request(session_id, request_id, value, keep, use_saved, always, from, sink).await;
+        // A card asking for several names, answered whole.
+        answer_secret_requests(session_id: String, answers: Vec<crate::secrets::SecretReply>) =>
+            crate::secrets::answer_secret_requests(session_id, answers, sink).await;
         set_secret_always(name: String, on: bool) => crate::secrets::set_secret_always(name, on, sink).await;
         list_secrets() => crate::secrets::list_secrets().await;
         save_secret(name: String, value: String) => crate::secrets::save_secret(name, value, sink).await;
@@ -2391,6 +2410,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Log in is the live view's take; Done answers the card there.
         decline_browser_login(session_id: String, request_id: String) =>
             crate::browser_ask::decline_browser_login(session_id, request_id, sink).await;
+        // A bot's task held on a new Cloud machine for its agent's sign-in (#257).
+        decline_cloud_sign_in(session_id: String, request_id: String) =>
+            crate::cloud_held::decline_cloud_sign_in(session_id, request_id, sink).await;
+        check_cloud_sign_in(session_id: String, request_id: String) =>
+            crate::cloud_held::check_cloud_sign_in(session_id, request_id).await;
         // A card asking for the app's own browser: Done is the app's to send.
         finish_browser_login(session_id: String) => crate::browser_ask::finish_browser_login(session_id, sink).await;
         approve_issue(session_id: String, card_id: String, number: u64) =>
@@ -2447,10 +2471,15 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // A bot's server declining its task's ask to log in (#168).
         browser_login_deliver(session_id: String, request_id: String) =>
             crate::browser_ask::deliver_decline(session_id, request_id, sink).await;
+        // A bot's server passing on the user's decline of a held start (#257).
+        cloud_sign_in_deliver(session_id: String, request_id: String) =>
+            crate::cloud_held::deliver_decline(session_id, request_id).await;
         // A bot's server answering its task's ask for a secret: the value
         // rides this call alone and goes straight to a one-time file.
         secret_deliver(session_id: String, request_id: String, value: Option<String>) =>
             crate::secrets::deliver(session_id, request_id, value, sink).await;
+        secret_deliver_many(session_id: String, answers: Vec<crate::secrets::Delivery>) =>
+            crate::secrets::deliver_many(session_id, answers, sink).await;
         // An asking server collecting its questions' answers here (#1463).
         bot_answers(asks: Vec<String>, ack: Vec<String>, undelivered: Vec<String>) =>
             crate::remote_asks::take(asks, ack, undelivered, &sink).await;
@@ -2505,6 +2534,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
             ok(crate::track_issue_link(kind, bare, destination));
         track_side_panel(event: crate::SidePanelEvent) => ok(crate::track_side_panel(event));
+        track_terminal(event: crate::TerminalUse) => ok(crate::track_terminal(event));
         track_alert(kind: String, surface: String) => ok(crate::track_alert(kind, surface));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
@@ -2613,6 +2643,17 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
         cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
         cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        // Your accounts (#257): the reader's own keys for Cloud's agents.
+        cloud_accounts() => crate::cloud_settings::accounts().await;
+        cloud_account_save(provider: String, key: String) => crate::cloud_settings::save_account(provider, key).await;
+        cloud_account_way(provider: String, way: String) => crate::cloud_settings::account_way(provider, way).await;
+        cloud_account_remove(provider: String) => crate::cloud_settings::remove_account(provider).await;
+        // The reader's own Boat account (#260).
+        cloud_boat() => crate::cloud_settings::boat().await;
+        cloud_boat_key(key: String, terms: Option<String>) => crate::cloud_settings::boat_key(key, terms).await;
+        cloud_boat_connect(terms: Option<String>) => crate::cloud_settings::boat_connect(terms).await;
+        cloud_boat_test() => crate::cloud_settings::boat_test().await;
+        cloud_boat_remove(machines: Option<String>) => crate::cloud_settings::boat_remove(machines).await;
         read_doc(path: String) => crate::docs::read_doc(path).await;
         save_doc(path: String, text: String, expect: Option<String>) => crate::docs::save_doc(path, text, expect).await;
         watch_docs(scope: String, paths: Vec<String>) => {
@@ -3219,6 +3260,29 @@ mod tests {
         }
     }
 
+    /// A terminal count (#270) takes closed tags and a bool, so a path or a
+    /// command in their place is refused rather than reported.
+    #[tokio::test]
+    async fn a_terminal_count_takes_closed_tags_alone() {
+        let sink = Sink::new(|_, _| {});
+        for event in [
+            json!({ "action": "opened", "place": "drawer", "remote": false }),
+            json!({ "action": "reconnected" }),
+            json!({ "action": "kept" }),
+        ] {
+            assert!(dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.is_ok());
+        }
+        for event in [
+            json!({ "action": "opened", "place": "npm run dev", "remote": false }),
+            json!({ "action": "opened", "place": "tab", "remote": "/Users/me" }),
+            json!({ "action": "typed", "text": "ls" }),
+        ] {
+            let err = dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.unwrap_err();
+            let err: Value = serde_json::from_str(&err.0).unwrap();
+            assert!(err.as_str().unwrap().starts_with("invalid arguments to track_terminal"));
+        }
+    }
+
     /// A phone routes issue links to its own issue screen only where the
     /// welcome says this server names the Linear workspace (#191).
     #[cfg(feature = "desktop")]
@@ -3239,6 +3303,8 @@ mod tests {
         assert_eq!(welcome["alerts"], 1);
         // And that it makes bots from templates, which an older one refuses (#192).
         assert_eq!(welcome["botTemplates"], 1);
+        // And that it holds terminals, which a phone's terminal button waits on (#271).
+        assert_eq!(welcome["terminals"], 1);
     }
 
     /// Add in the template gallery reaches a remote server as a command of

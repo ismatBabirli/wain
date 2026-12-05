@@ -27,10 +27,9 @@ fn main() {
     ade_lib::cloud_machine::prepare();
     #[cfg(unix)]
     ade_lib::cloud_github::prepare();
-    serve(port);
+    ade_lib::runtime().block_on(serve(port));
 }
 
-#[tokio::main]
 async fn serve(port: u16) {
     ade_lib::analytics::install_panic_hook();
     if let Err(e) = ade_lib::serve::run(port).await {
