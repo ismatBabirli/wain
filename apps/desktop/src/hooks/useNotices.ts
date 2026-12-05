@@ -38,7 +38,10 @@ export type NoticeKind =
   | "failed"
   // ⌘S emptied the composer, so this says where the text went. Its subject is
   // the draft's id, not a session.
-  | "draft-saved";
+  | "draft-saved"
+  // A Wain Cloud org's spend or its 30-day clock (#255). Its subject is the
+  // org's id, not a session.
+  | "cloud";
 
 /// How long each kind stays on screen. Read by the card to time its own progress
 /// bar, which is also what dismisses it — see [NoticeStack](../components/NoticeStack.tsx).
@@ -65,6 +68,8 @@ export const NOTICE_TTL_MS: Record<NoticeKind, number> = {
   failed: 15_000,
   // Confirms a key the reader just pressed, with the row already in the sidebar.
   "draft-saved": 4_000,
+  // Money the reader may have to act on, kept up as long as a failure.
+  cloud: 15_000,
 };
 
 /// One in-app notice — something happened in a session the reader was not

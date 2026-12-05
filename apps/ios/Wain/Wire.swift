@@ -250,6 +250,8 @@ struct Bot: Codable, Hashable {
     var created: String? = nil
     /// The template it was made from (#192), as `wain bot new --template` names it.
     var template: String? = nil
+    /// Its Auto merge switch (#295); absent where its agent takes no such permission, or from an older server.
+    var autoMerge: Bool? = nil
 }
 
 /// `bot_previews`' answer per chat: its row's line, worded by the server ("You: …", "Reacted 👍 to …", or the newest reply), and how many replies came since the reader last wrote.
@@ -1084,6 +1086,13 @@ struct Lesson: Decodable, Hashable {
     /// `added`, `changed` or `removed`.
     let change: String
     let summary: String
+}
+
+/// One file of a Learned row, before and after, as `bot_learned_diff` answers it; empty where it did not exist.
+struct LearnedDiff: Decodable {
+    let path: String
+    let before: String
+    let after: String
 }
 
 /// `cloud_github_lost`: a Cloud machine's GitHub access stopped at a renewal (#254).

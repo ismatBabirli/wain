@@ -128,6 +128,7 @@ export default function MachineSelector({
                 <DropdownMenuSubTrigger className={ROW} trailingIcon={<More />}>
                   <CloudIcon className="size-4 shrink-0" />
                   <Lines title="Cloud" badge={row.org} detail={`${money(row.org.leftCents)} left`} />
+                  {row.org.low && <LowMark />}
                 </DropdownMenuSubTrigger>
                 <DropdownMenuSubContent className="w-[270px] p-[5px]" sideOffset={6}>
                   <Sizes state={state} org={row.org} repo={slug!} pick={pick} />
@@ -158,6 +159,7 @@ export default function MachineSelector({
                         >
                           <OrgBadge org={org} />
                           <Lines title={org.name} detail={orgLine(org)} />
+                          {org.low && <LowMark />}
                         </DropdownMenuSubTrigger>
                         <DropdownMenuSubContent className="w-[270px] p-[5px]" sideOffset={6}>
                           <Sizes state={state} org={org} repo={slug!} pick={pick} />
@@ -214,6 +216,15 @@ function Lines({ title, detail, badge, muted }: { title: string; detail: ReactNo
         {badge && <OrgBadge org={badge} small className={cn(muted && "opacity-55")} />}
       </span>
       <span className="truncate text-xs leading-[15px] text-muted-foreground tabular-nums">{detail}</span>
+    </span>
+  );
+}
+
+/// "80% used" at the end of a Cloud row (#255): the org is at its 80% warning.
+function LowMark() {
+  return (
+    <span className="flex h-5 shrink-0 items-center rounded-md bg-accent-command/18 px-[7px] text-xs leading-[15px] font-medium text-foreground tabular-nums">
+      80% used
     </span>
   );
 }

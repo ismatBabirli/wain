@@ -32,10 +32,12 @@ export type Account = {
   nextPlan: PlanId | null;
   outSince: Date | null;
   lapsedAt: Date | null;
+  endedPlan: PlanId | null;
+  endedAt: Date | null;
 };
 
 const COLUMNS = `"organizationId", plan, status, "periodStart", "periodEnd", "includedCents", "includedPlan", "includedUsedCents",
-  "creditUsedCents", "settledAt", "dodoCustomerId", "dodoSubscriptionId", "cancelAtPeriodEnd", "nextPlan", "outSince", "lapsedAt"`;
+  "creditUsedCents", "settledAt", "dodoCustomerId", "dodoSubscriptionId", "cancelAtPeriodEnd", "nextPlan", "outSince", "lapsedAt", "endedPlan", "endedAt"`;
 
 /// The UTC month holding `at`: a month on Free, and a paid plan's while its
 /// renewal is still to come.
@@ -147,7 +149,7 @@ async function writeAccount(db: Db, a: Account) {
   await db.query(
     `update cloud_billing set plan = $2, status = $3, "periodStart" = $4, "periodEnd" = $5, "includedCents" = $6, "includedPlan" = $7,
        "includedUsedCents" = $8, "creditUsedCents" = $9, "settledAt" = $10, "dodoCustomerId" = $11, "dodoSubscriptionId" = $12,
-       "cancelAtPeriodEnd" = $13, "nextPlan" = $14, "outSince" = $15, "lapsedAt" = $16, "updatedAt" = now()
+       "cancelAtPeriodEnd" = $13, "nextPlan" = $14, "outSince" = $15, "lapsedAt" = $16, "endedPlan" = $17, "endedAt" = $18, "updatedAt" = now()
      where "organizationId" = $1`,
     [
       a.organizationId,
@@ -166,6 +168,8 @@ async function writeAccount(db: Db, a: Account) {
       a.nextPlan,
       a.outSince,
       a.lapsedAt,
+      a.endedPlan,
+      a.endedAt,
     ],
   );
 }
@@ -339,6 +343,8 @@ export async function syncPlan(db: Db, orgId: string, sub: Subscription, now = n
     const { to } = month(now);
     a = {
       ...a,
+      endedPlan: a.plan === "free" ? a.endedPlan : a.plan,
+      endedAt: a.plan === "free" ? a.endedAt : now,
       plan: "free",
       status: "active",
       dodoSubscriptionId: null,
@@ -436,12 +442,22 @@ export async function takeBack(db: Db, orgId: string, paymentId: string, share: 
 /// Records what a payment bought, once.
 export async function recordPayment(
   db: Db,
-  p: { id: string; orgId: string; userId: string | null; kind: "plan" | "credit" | "trial"; boughtCents: number; totalCents: number; currency: string; paidAt: Date },
+  p: {
+    id: string;
+    orgId: string;
+    userId: string | null;
+    kind: "plan" | "credit" | "trial";
+    plan?: PlanId | null;
+    boughtCents: number;
+    totalCents: number;
+    currency: string;
+    paidAt: Date;
+  },
 ) {
   const { rowCount } = await db.query(
-    `insert into cloud_payment (id, "organizationId", "userId", kind, "boughtCents", "totalCents", currency, "paidAt", "takenBackCents")
-     values ($1, $2, $3, $4, $5, $6, $7, $8, 0) on conflict (id) do nothing`,
-    [p.id, p.orgId, p.userId, p.kind, p.boughtCents, p.totalCents, p.currency, p.paidAt],
+    `insert into cloud_payment (id, "organizationId", "userId", kind, plan, "boughtCents", "totalCents", currency, "paidAt", "takenBackCents")
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0) on conflict (id) do nothing`,
+    [p.id, p.orgId, p.userId, p.kind, p.plan ?? null, p.boughtCents, p.totalCents, p.currency, p.paidAt],
   );
   return !!rowCount;
 }

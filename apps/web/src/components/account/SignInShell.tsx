@@ -7,8 +7,9 @@ import { Tiles } from "./SignInParts";
 /// The whole page around one sign-in step: the site's own nav up top, the
 /// step in the 960 column, the gate's tiles along the bottom. Its own file
 /// because `SiteNav` is an async server component, and the client steps
-/// import `SignInParts`.
-export function SignInShell({ children }: { children: ReactNode }) {
+/// import `SignInParts`. `top` starts a long page under the nav rather than
+/// centring it.
+export function SignInShell({ children, top = false }: { children: ReactNode; top?: boolean }) {
   return (
     <div
       data-home
@@ -20,7 +21,7 @@ export function SignInShell({ children }: { children: ReactNode }) {
           <SiteNav bare />
         </div>
       </div>
-      <main className="relative flex flex-1 items-center justify-center px-5 pt-16 pb-[200px] sm:px-8 sm:pb-[240px]">
+      <main className={`relative flex flex-1 justify-center px-5 pt-16 pb-[200px] sm:px-8 sm:pb-[240px] ${top ? "items-start" : "items-center"}`}>
         <div className="flex w-full max-w-[960px] flex-col">{children}</div>
       </main>
     </div>

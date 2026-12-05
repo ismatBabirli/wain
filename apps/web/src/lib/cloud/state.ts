@@ -2,10 +2,11 @@ import { pool } from "../db.ts";
 import { DEFAULT_MACHINE, MACHINES, PLANS, TRIAL_AWAKE } from "../plans.ts";
 import type { Cloud } from "./cloud.ts";
 import { isSlug } from "./github.ts";
-import { trialOpen } from "./ledger.ts";
+import { balance, trialOpen } from "./ledger.ts";
 import { noOrgLine, orgsHolding } from "./machines.ts";
 import { blocked, greyed } from "./picker.ts";
 import { Refused } from "./refused.ts";
+import { isLow } from "./spend.ts";
 
 /// What the machine picker draws before a start (#256): the sizes, every org
 /// of the user's with its plan, balance and why Cloud is greyed there, and
@@ -36,6 +37,8 @@ export async function cloudState(cloud: Cloud, userId: string, repo: string | nu
         plan: { id: plan.id, name: plan.name },
         trial: { open: await trialOpen(pool, o.id, userId), on: !!standing?.trial },
         leftCents: Math.max(0, Math.round(standing?.leftCents ?? 0)),
+        // At the 80% warning: the Cloud row's "80% used" mark (#255).
+        low: !!standing && isLow(await balance(pool, o.id), o.name),
         awake,
         awakeCap: cap,
         largest: plan.largest,
