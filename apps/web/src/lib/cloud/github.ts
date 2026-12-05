@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
+import { capture } from "../capture";
 import { appConfigured, canPush, GitHubError, installationFor, mintToken, repoInfo, revoke } from "./github-app";
 
 /// Repo access for Wain Cloud machines (#254). At create a machine is bound
@@ -156,6 +157,20 @@ export function refusalResponse(e: unknown): Response | null {
   return null;
 }
 
+/// Machines whose lost access was counted, by grant nonce. Git asks again on
+/// every run, so this counts a task's line once per reason, as the machine
+/// shows it, and a good mint clears it. shortcut: per process and capped, so a
+/// site restart may count a machine twice; fine for a count.
+const lostCounted = new Map<string, Refusal>();
+export function lostOnce(nonce: string, reason: Refusal | null): boolean {
+  const was = lostCounted.get(nonce);
+  lostCounted.delete(nonce);
+  if (reason === null) return false;
+  lostCounted.set(nonce, reason);
+  if (lostCounted.size > 1000) lostCounted.delete(lostCounted.keys().next().value!);
+  return was !== reason;
+}
+
 function bearer(req: Request) {
   const auth = req.headers.get("authorization") ?? "";
   return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -168,8 +183,13 @@ export async function githubToken(req: Request, { key, alive }: { key: string; a
   const grant = readGrant(bearer(req), key);
   if (!grant) return Response.json({ error: "unauthorized" }, { status: 401 });
   try {
-    return Response.json(await mint(grant, alive));
+    const minted = await mint(grant, alive);
+    lostOnce(grant.n, null);
+    return Response.json(minted);
   } catch (e) {
+    if (e instanceof RepoRefused && lostOnce(grant.n, e.reason)) {
+      void capture("cloud_github_lost", { reason: e.reason }, req.headers);
+    }
     const res = refusalResponse(e);
     if (res) return res;
     throw e;
