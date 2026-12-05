@@ -70,7 +70,13 @@ phone reads and drives it over the same WebSocket the desktop uses
   far, Cancel and Done; holding it talks while held. The words land in the
   field to edit. Words come back once the recording is read, not as they are
   spoken, since neither engine streams. Where nothing can transcribe the mic
-  is hidden. In a
+  is hidden. A leading `/` lists the agent's commands (`list_slash_commands`)
+  and an `@` word searches the project's files (`search_files`), a card over
+  the field (`Assist.swift`, `slash.ts` and `mention.ts` restated); no `@`
+  files in a bot's chat. New task has both under its prompt. The newest
+  queued bubble has Cancel (`cancel_queued`), its words back in the field. A
+  session waiting out a usage limit says when it continues, with Cancel and
+  the way back on (`continueAt`, `set_auto_continue`). In a
   bot's chat a swipe in from the right edge opens its Tasks sheet, the button
   being a reach to the top of the screen. The model chip and
   "···" open **This task**: the session's model, effort, fast mode and

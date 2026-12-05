@@ -72,6 +72,8 @@ final class Store {
     private(set) var transcripts: [SessionKey: Transcript] = [:]
     private(set) var asks: [SessionKey: [AgentEvent]] = [:] { didSet { asksChanged() } }
     private(set) var queued: [SessionKey: [Queued]] = [:]
+    /// Sessions whose newest queued prompt is being taken back.
+    @ObservationIgnored private var cancelling: Set<SessionKey> = []
     /// Counts the phone's own sends per session: a send brings its chat back to the bottom.
     private(set) var sends: [SessionKey: Int] = [:]
     private(set) var boatAlerts: [BoatAlert] = [] { didSet { boatChanged() } }
@@ -1579,6 +1581,32 @@ final class Store {
     func interrupt(_ key: SessionKey) async {
         do {
             _ = try await connections[key.server]?.call("interrupt_session", ["sessionId": .string(key.id)], as: JSON.self)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Takes back the newest queued prompt and puts its words back in the composer, after whatever is typed there.
+    func cancelQueued(_ key: SessionKey) async {
+        // One at a time: a second tap before the answer would take back the next prompt too.
+        guard cancelling.insert(key).inserted else { return }
+        defer { cancelling.remove(key) }
+        do {
+            let cancelled = try await call(key.server, "cancel_queued", ["sessionId": .string(key.id)], as: Queued?.self)
+            // Nothing to take back: the flush won, or the queue died with its child. The bubble is drawn for nothing.
+            guard let cancelled else { queued[key] = nil; return }
+            queued[key]?.removeAll { $0.id == cancelled.id }
+            let before = drafts[key] ?? ""
+            drafts[key] = before.isEmpty ? cancelled.text : before + "\n" + cancelled.text
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// The auto-continue after a usage limit, off or back on. `session_changed` redraws the line.
+    func setAutoContinue(_ key: SessionKey, on: Bool) async {
+        do {
+            _ = try await call(key.server, "set_auto_continue", ["sessionId": .string(key.id), "on": .bool(on)], as: JSON.self)
         } catch {
             lastError = error.localizedDescription
         }
