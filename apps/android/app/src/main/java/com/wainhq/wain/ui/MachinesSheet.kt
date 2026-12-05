@@ -56,8 +56,10 @@ fun MachinesSheet(nav: TabNav, openUsage: () -> Unit, dismiss: () -> Unit) {
             Text("Machines", Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 12.dp), style = TitleStyle())
             Text("Show tasks and bots from", Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
                 style = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = Wain.secondary))
-            Choice(picked == null, "All machines", { Text("${store.live.size} paired", style = Detail) }) { store.showMachine(null); dismiss() }
-            for (s in store.live) MachineChoice(s, picked == s.id, nav) { store.showMachine(s.id); dismiss() }
+            // A Cloud task's machine is the task's own, never one to pick.
+            val machines = store.live.filter { it.cloud == null }
+            Choice(picked == null, "All machines", { Text("${machines.size} paired", style = Detail) }) { store.showMachine(null); dismiss() }
+            for (s in machines) MachineChoice(s, picked == s.id, nav) { store.showMachine(s.id); dismiss() }
             HorizontalDivider(color = Wain.hairline)
             val worst = usageChips(store.shownUsage).firstOrNull()
             val spent = store.atLimit

@@ -452,7 +452,12 @@ struct BoatAlert: Decodable, Hashable {
 /// What `share_machines` answers and `machines_shared` carries: the machines a
 /// server lets this phone reach through it (#847). None while it shares none.
 struct Sharing: Decodable {
-    struct Machine: Decodable { let id: String; let name: String }
+    struct Machine: Decodable {
+        let id: String
+        let name: String
+        /// The Wain Cloud machine this is (#256), by its `cloud_machines` id: a task's own, never offline.
+        var cloud: String? = nil
+    }
     let on: Bool
     let machines: [Machine]
 }

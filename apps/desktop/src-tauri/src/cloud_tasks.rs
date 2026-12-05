@@ -13,7 +13,10 @@
 use crate::{cloud, machines, projects::Project, sink::Sink};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 /// A machine just made answers within this once it has an address.
 const REACH: Duration = Duration::from_secs(120);
@@ -47,7 +50,7 @@ pub struct Place {
     pub host: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Placed {
     /// The machine's id on this server's machine list.
@@ -118,10 +121,34 @@ fn device_of(device: Option<&str>) -> &'static str {
     }
 }
 
-/// Starts a machine for one task and clones its repo there. Each step is told
-/// as `cloud_task_step`; a failed one carries its line, which is also the
-/// error. A machine whose clone failed is deleted, so a retry starts clean.
+/// Starts by the client's session id. A phone that loses its connection
+/// mid-start is told the start failed while it runs on here, so its Retry
+/// must get this start's machine back, never start a second one.
+// shortcut: one entry per placed task for the server's life, a few hundred bytes; prune if a server ever places thousands.
+static PLACING: LazyLock<Mutex<HashMap<String, Arc<OnceCell<Placed>>>>> = LazyLock::new(Default::default);
+
+/// Runs `start` once per `key`: a repeat waits for the first and gets its
+/// answer. A failed start leaves nothing behind, so the next call runs again.
+async fn once_per<T: Clone>(
+    cells: &Mutex<HashMap<String, Arc<OnceCell<T>>>>,
+    key: Option<&str>,
+    start: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let Some(key) = key else { return start.await };
+    let cell = cells.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).or_default().clone();
+    cell.get_or_try_init(|| start).await.cloned()
+}
+
+/// Starts a machine for one task and clones its repo there, once per session
+/// id. Each step is told as `cloud_task_step`; a failed one carries its line,
+/// which is also the error. A machine whose clone failed is deleted, so a
+/// retry starts clean.
 pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
+    let key = p.session_id.clone();
+    once_per(&PLACING, key.as_deref(), place_once(sink, p)).await
+}
+
+async fn place_once(sink: &Sink, p: Place) -> Result<Placed, String> {
     step(sink, &p, "machine", "running", None);
     let device = device_of(p.device.as_deref());
     let counted = p.host.as_deref() != Some("boat");
@@ -233,6 +260,7 @@ async fn reach_here(sandbox: &str) -> Result<String, String> {
                 ignored: None,
                 boat: None,
                 cloud: Some(sandbox.into()),
+                cloud_machine: None,
                 os: None,
                 unknown: Default::default(),
             };
@@ -289,6 +317,7 @@ pub async fn list() -> Result<Value, String> {
     let machines: Vec<Value> = cloud::list()
         .await?
         .into_iter()
+        .filter(|m| m.bot.is_none())
         .map(|m| {
             let mut view = serde_json::to_value(&m.view).unwrap_or_default();
             view["server"] = json!(rows.iter().find(|s| s.cloud.as_deref() == Some(m.view.id.as_str())).map(|s| &s.id));
@@ -301,6 +330,27 @@ pub async fn list() -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_repeat_start_gets_the_first_answer() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let cells = Mutex::new(HashMap::new());
+        let runs = AtomicU32::new(0);
+        let start = || async {
+            runs.fetch_add(1, SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok::<u32, String>(7)
+        };
+        let both = tokio::join!(once_per(&cells, Some("s1"), start()), once_per(&cells, Some("s1"), start()));
+        assert_eq!(both, (Ok(7), Ok(7)));
+        assert_eq!(once_per(&cells, Some("s1"), start()).await, Ok(7));
+        assert_eq!(runs.load(SeqCst), 1);
+
+        assert_eq!(once_per(&cells, Some("s2"), async { Err::<u32, _>("busy".to_string()) }).await, Err("busy".into()));
+        assert_eq!(once_per(&cells, Some("s2"), start()).await, Ok(7), "a failed start is run again");
+        assert_eq!(once_per(&cells, None, start()).await, Ok(7), "no session id, no sharing");
+        assert_eq!(runs.load(SeqCst), 3);
+    }
 
     #[test]
     fn a_device_is_counted_only_as_one_wain_knows() {
