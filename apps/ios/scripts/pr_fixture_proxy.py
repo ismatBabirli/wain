@@ -1,6 +1,7 @@
 """Sits between the phone and an isolated wain-serve. Forwards everything, but
 answers the PR commands itself from fixtures keyed on the session's repo
 (`pr-<state>` in cwd), so every sheet state shows and no real PR is touched.
+`pr_marks` too, so a bot chat's merge card reads its PR as open.
 A merge flips that repo's fixture to MERGED; restart the proxy to reset it.
 What `PrPanelTests` runs against.
 
@@ -76,6 +77,11 @@ def answer(msg):
         if name in ERRORS:
             return {"id": rid, "err": ERRORS[name]}
         return {"id": rid, "ok": FIXTURES.get(name, [])}
+    if cmd == "pr_marks" and name in FIXTURES:
+        # The sidebar's marks, which merge cards read (auto_merge_seed.py).
+        return {"id": rid, "ok": [{k: p[k] for k in ("number", "url", "isDraft", "reviewDecision", "state",
+                                                     "mergeable", "mergeStateStatus")}
+                                  | {"headRefName": "fix-login", "checksState": "CLEAR"} for p in FIXTURES[name]]}
     if cmd == "merge_pr" and name in FIXTURES:
         print("merge_pr", name, args.get("method"), flush=True)
         FIXTURES[name] = [dict(p, state="MERGED") for p in FIXTURES[name]]
