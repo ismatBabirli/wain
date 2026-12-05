@@ -114,12 +114,15 @@ export async function bind(userId: string, slug: string, key: string) {
 
 const lost = (reason: Refusal, repo: string, why: string) => new RepoRefused(reason, repo, `Lost access to ${repo}: ${why}`);
 
+/// Whether the grant's machine is starting or running.
+export type Alive = (grant: Grant) => Promise<boolean>;
+
 /// An hour-long token for the grant's one repo. Checked afresh each time, so
 /// a deleted machine, an unlinked GitHub account, lost push access or an app
 /// taken off the repo all stop the next mint.
-export async function mint(grant: Grant, alive: (nonce: string) => Promise<boolean>) {
+export async function mint(grant: Grant, alive: Alive) {
   const owner = grant.s.split("/")[0];
-  if (!(await alive(grant.n))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
+  if (!(await alive(grant))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
   if (!(await linkedGitHub(grant.u)).includes(grant.g)) {
     throw lost("unlinked", grant.s, "your GitHub account is no longer linked.");
   }
@@ -179,7 +182,7 @@ function bearer(req: Request) {
 /// `POST /api/cloud/github/token`: trades a machine's grant for a token on
 /// its one repo. `alive` answers whether the machine tagged with a nonce is
 /// starting or running; a stopped or deleted one's grant is dead.
-export async function githubToken(req: Request, { key, alive }: { key: string; alive: (nonce: string) => Promise<boolean> }) {
+export async function githubToken(req: Request, { key, alive }: { key: string; alive: Alive }) {
   const grant = readGrant(bearer(req), key);
   if (!grant) return Response.json({ error: "unauthorized" }, { status: 401 });
   try {
