@@ -26,10 +26,11 @@ import type { Vault } from "./vault.ts";
 /// parts — environment variables, runtime, install, apps — and its base. Each
 /// part is filled from the repo and marked Detected until someone edits it;
 /// Detect again reads the repo again and changes only the parts still marked.
-/// Any member of the org sees and reveals; changing the setup and building
-/// take push access to the repo, as a task does. Env values are
-/// sealed in the Vault and revealed one at a time, each reveal and each save
-/// written to the project's activity, names only. Plain Node, so tests load it.
+/// Any member of the org sees the setup, env names alone; changing it,
+/// building and revealing a value take push access to the repo, as a task
+/// does. Env values are sealed in the Vault and revealed one at a time, each
+/// reveal and each save written to the project's activity, names only. Plain
+/// Node, so tests load it.
 
 export const PARTS = ["env", "runtime", "install", "apps"] as const;
 export type Part = (typeof PARTS)[number];
@@ -97,7 +98,8 @@ async function projectOf(userId: string, orgId: string, projectId: string): Prom
 /// Asked of whatever changes what a task of the repo runs: the env reaches
 /// every member's task with no build, the rest through the next base. Someone
 /// who can push already runs code in those tasks through the repo itself; no
-/// list of names could stop anyone else (#259).
+/// list of names could stop anyone else (#259). Asked of a reveal too: a
+/// value is what those tasks run with, so it goes to whoever can change it.
 async function pushAccess(userId: string, p: ProjectRow) {
   const access = await repoAccess(userId, p.slug);
   if (access.repo.id !== Number(p.repoId)) {
@@ -660,10 +662,11 @@ export async function saveProject(cloud: Cloud, userId: string, orgId: string, p
   return getProject(cloud, userId, orgId, projectId);
 }
 
-/// The eye: one value, opened. Logged before it leaves, so a reveal the
-/// activity list can't hold doesn't happen.
+/// The eye: one value, opened, for someone who can push to the repo. Logged
+/// before it leaves, so a reveal the activity list can't hold doesn't happen.
 export async function revealEnv(cloud: Cloud, userId: string, orgId: string, projectId: string, body: unknown, headers?: Headers) {
   const p = await projectOf(userId, orgId, projectId);
+  await pushAccess(userId, p);
   const name = (body as { name?: unknown } | null)?.name;
   if (typeof name !== "string" || !p.envNames.includes(name)) throw new Refused(404, "no_variable", "That variable isn't in this project.");
   const env = openEnv(cloud.vault, p.id, p.env);

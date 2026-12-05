@@ -370,7 +370,7 @@ esac
     for (const [body, line] of bad) await assert.rejects(projects.saveProject(cloud, USER, ORG, projectId, body), (e) => e.status === 400 && line.test(e.message));
   });
 
-  test("env values are sealed, revealed one at a time, and each save and reveal is logged by name alone", async () => {
+  test("env values are sealed, revealed one at a time to someone who can push, and each save and reveal is logged by name alone", async () => {
     await projects.saveProject(cloud, USER, ORG, projectId, {
       env: [{ name: "DATABASE_URL", value: "postgres://hidden-db" }, { name: "API_TOKEN", value: "tok-0123456789" }],
     });
@@ -384,22 +384,26 @@ esac
     // A value left out keeps what is saved; a name left out goes.
     await projects.saveProject(cloud, USER, ORG, projectId, { env: [{ name: "DATABASE_URL" }, { name: "API_TOKEN", value: "tok-0123456789" }, { name: "EXTRA" }] });
     await projects.saveProject(cloud, USER, ORG, projectId, { env: [{ name: "DATABASE_URL" }, { name: "API_TOKEN" }] });
-    assert.deepEqual(await projects.revealEnv(cloud, MEMBER, ORG, projectId, { name: "DATABASE_URL" }), { name: "DATABASE_URL", value: "postgres://hidden-db" });
-    await assert.rejects(projects.revealEnv(cloud, MEMBER, ORG, projectId, { name: "NOPE" }), refusal("no_variable"));
+    assert.deepEqual(await projects.revealEnv(cloud, USER, ORG, projectId, { name: "DATABASE_URL" }), { name: "DATABASE_URL", value: "postgres://hidden-db" });
+    await assert.rejects(projects.revealEnv(cloud, USER, ORG, projectId, { name: "NOPE" }), refusal("no_variable"));
     await assert.rejects(projects.revealEnv(cloud, OUTSIDER, ORG, projectId, { name: "DATABASE_URL" }), refusal("not_found"));
+    // A member who can't push sees the names, never a value: the same refusal a save gets.
+    const refused = await projects.revealEnv(cloud, MEMBER, ORG, projectId, { name: "DATABASE_URL" }).catch((e) => e);
+    assert.ok(refusal("no_push")(refused));
+    assert.ok(!JSON.stringify({ message: refused.message, ...refused }).includes("hidden-db"));
 
     p = (await projects.getProject(cloud, USER, ORG, projectId)).project;
     assert.deepEqual(
       p.activity.map((a) => [a.who.name, a.action, a.names]),
       [
-        ["Mona", "reveal", ["DATABASE_URL"]],
+        ["Octo", "reveal", ["DATABASE_URL"]],
         ["Octo", "remove", ["EXTRA"]],
         ["Octo", "set", ["EXTRA"]],
         ["Octo", "set", ["API_TOKEN", "DATABASE_URL"]],
       ],
     );
     assert.ok(!JSON.stringify(p.activity).includes("hidden-db"));
-    assert.equal(counts("cloud_env_revealed").length, 1);
+    assert.equal(counts("cloud_env_revealed").length, 1, "a refused reveal isn't counted");
     for (const c of counted) assert.ok(!/DATABASE_URL|hidden-db|tok-0123456789/.test(c.raw), `${c.event} carries no name or value`);
   });
 
