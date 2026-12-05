@@ -2326,7 +2326,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Remote access on every server, so an app can pair a phone with a
         // `wain-serve` straight (#23). Only a client holding the token gets here.
         get_remote_access() => ok(crate::remote_access::get_remote_access());
-        set_remote_access(on: bool) => crate::remote_access::set_remote_access(sink, on).await;
+        set_remote_access(on: bool, tailscale: Option<bool>) => crate::remote_access::set_remote_access(sink, on, tailscale).await;
+        remote_access_fix() => crate::remote_access::remote_access_fix().await;
         remote_access_token() => crate::remote_access::remote_access_token().await;
         remote_access_qr(name: Option<String>) => crate::remote_access::remote_access_qr(name).await;
         // Transcription, on whatever this server holds: a phone's or a
