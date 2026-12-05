@@ -877,7 +877,7 @@ pub enum LoginOutcome {
     Other,
 }
 
-/// How a Cloud sign-in card closed. Only `started` and `declined` draw a line.
+/// How a Cloud sign-in card closed. `gone` draws no line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "events.ts")]
 #[serde(rename_all = "snake_case")]
@@ -887,6 +887,8 @@ pub enum SignInOutcome {
     Declined,
     /// The task was settled or deleted while it waited.
     Gone,
+    /// The agent could sign in, but the task's start failed.
+    Failed,
     #[serde(other)]
     Other,
 }

@@ -596,7 +596,7 @@ mod collect {
             }
         }
         crate::browser_ask::close_vanished(saved, &taken.logins, &taken.logins_answered, app).await;
-        for ask in &taken.sign_ins {
+        for ask in taken.sign_ins.iter().filter(|a| !a.failed) {
             if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.session_id) {
                 crate::cloud_held::relay(saved, ask.clone(), to, app).await;
             }

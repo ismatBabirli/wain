@@ -405,7 +405,7 @@ export function drawsLoginAnswer(outcome: string): boolean {
 
 /// A Cloud sign-in card for a task settled meanwhile closes silently.
 export function drawsSignInAnswer(outcome: string): boolean {
-  return outcome === "started" || outcome === "declined";
+  return outcome === "started" || outcome === "declined" || outcome === "failed";
 }
 
 /// A secret's line: a closed card, or a task's ask its bot's chat on another

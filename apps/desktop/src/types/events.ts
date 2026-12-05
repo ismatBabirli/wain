@@ -3091,9 +3091,9 @@ approvalPolicy: PermissionMode | null, sandbox: string | null, writableRoots: Ar
 export type SignInMethod = "github" | "google" | "email";
 
 /**
- * How a Cloud sign-in card closed. Only `started` and `declined` draw a line.
+ * How a Cloud sign-in card closed. `gone` draws no line.
  */
-export type SignInOutcome = "started" | "declined" | "gone" | "other";
+export type SignInOutcome = "started" | "declined" | "gone" | "failed" | "other";
 
 /**
  * What [`start`] answers: the page the app opens in the browser.

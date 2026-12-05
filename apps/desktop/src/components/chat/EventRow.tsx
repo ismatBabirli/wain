@@ -209,9 +209,11 @@ export function TaskSignInLine({ harness, outcome, task }: { harness: Harness; o
   return (
     <div className="flex max-w-full items-center gap-0.5 self-start text-ui text-muted-foreground">
       <SignInGlyph className="mr-1 size-3.5" />
-      <span className="shrink-0">{outcome === "declined" ? `Didn't sign in to ${name} for` : `Signed in to ${name} ·`}</span>
+      <span className="shrink-0">
+        {outcome === "declined" ? `Didn't sign in to ${name} for` : outcome === "failed" ? "Couldn't start" : `Signed in to ${name} ·`}
+      </span>
       {chip}
-      {outcome !== "declined" && <span className="shrink-0">started</span>}
+      {outcome === "started" && <span className="shrink-0">started</span>}
     </div>
   );
 }

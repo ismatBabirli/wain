@@ -185,7 +185,7 @@ const signedIn: AgentEvent = {
 } as AgentEvent;
 
 const TASK = { sessionId: "task", title: "Redo the settings cards", machine: "cloud-3f2c9a1b", machineId: MACHINE, requestId: "r1" };
-const answered = (id: string, outcome: "started" | "declined"): AgentEvent =>
+const answered = (id: string, outcome: "started" | "declined" | "failed"): AgentEvent =>
   ({
     id,
     sessionId: "bot",
@@ -246,6 +246,7 @@ function Chat({ scene }: { scene: Scene }) {
         <>
           <EventRow event={answered("a1", "started")} resultByCallId={new Map()} />
           <EventRow event={answered("a2", "declined")} resultByCallId={new Map()} />
+          <EventRow event={answered("a3", "failed")} resultByCallId={new Map()} />
         </>
       ) : scene === "signed" ? (
         <>

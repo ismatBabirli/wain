@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { buildTranscript, canOpenTab, drawsSameTurn, hiddenInBotChat, isToolGroup, opensTab, rendersRow, runningRuns, secretCard, segmentMedia, segmentWork, sessionMedia, type Turn } from "@/lib/transcript";
-import type { AgentEvent, AgentEventPayload, ToolResult } from "@/types/events";
+import type { AgentEvent, AgentEventPayload, SignInOutcome, ToolResult } from "@/types/events";
 
 /// Only the envelope fields `buildTranscript` orders and keys by are filled;
 /// the rest has no bearing on the two rules under test.
@@ -1026,7 +1026,7 @@ describe("a Cloud sign-in card in a bot's chat", () => {
   const task = { sessionId: "t", title: "Redo the settings cards", machine: "cloud-1", machineId: "m", requestId: "tr" };
   const asked = (seq: number, requestId: string) =>
     event(seq, { type: "agent_sign_in_requested", requestId, harness: "claude_code", task });
-  const answered = (seq: number, requestId: string, outcome: "started" | "declined" | "gone") =>
+  const answered = (seq: number, requestId: string, outcome: SignInOutcome) =>
     event(seq, { type: "agent_sign_in_answered", requestId, harness: "claude_code", outcome, task });
   const pending = (events: AgentEvent[]) => buildTranscript(events, false).pendingAsks.map((a) => a.requestId);
 
@@ -1037,9 +1037,9 @@ describe("a Cloud sign-in card in a bot's chat", () => {
     }
   });
 
-  it("draws a line when the task started or the reader declined, out of the fold", () => {
-    const rows = (["started", "declined", "gone"] as const).map((o) => rendersRow(answered(0, "r", o)));
-    expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, false, false]);
+  it("draws a line when the task started, failed or the reader declined, out of the fold", () => {
+    const rows = (["started", "failed", "declined", "gone"] as const).map((o) => rendersRow(answered(0, "r", o)));
+    expect([...rows, rendersRow(asked(0, "r"))]).toEqual([true, true, true, false, false]);
     const { turns } = buildTranscript([prompt(0, "go", false), asked(1, "r"), answered(2, "r", "started"), completed(3)], false);
     expect(turns[0].cards.map((c) => c.payload.type)).toEqual(["agent_sign_in_answered"]);
   });

@@ -34,6 +34,10 @@ struct Held {
     /// key arrives later, but asks no more.
     #[serde(default)]
     declined: bool,
+    /// Its start failed once released. Never tried again, since a try can
+    /// leave a worktree behind; the task is a session like any failed start.
+    #[serde(default)]
+    failed: bool,
 }
 
 /// Held over every read-modify-write of either file.
@@ -58,14 +62,14 @@ async fn read_held() -> Vec<Held> {
 
 async fn write_held(held: Vec<Held>) -> Result<()> {
     store::write_atomic(&held_path().await?, serde_json::to_string(&held)?).await?;
-    *HELD.lock().unwrap() = held.into_iter().map(|h| h.session_id).collect();
+    *HELD.lock().unwrap() = held.into_iter().filter(|h| !h.failed).map(|h| h.session_id).collect();
     Ok(())
 }
 
 /// Loads the held starts and the open cards.
 pub async fn start() {
     let held = read_held().await;
-    *HELD.lock().unwrap() = held.into_iter().map(|h| h.session_id).collect();
+    *HELD.lock().unwrap() = held.into_iter().filter(|h| !h.failed).map(|h| h.session_id).collect();
     if let Ok(open) = read_cards().await {
         *OPEN.lock().unwrap() = open;
     }
@@ -98,6 +102,7 @@ pub async fn hold(item: SessionIndexItem, create: wain_proto::CreateSession, cal
         create,
         caller,
         declined: false,
+        failed: false,
     });
     write_held(held).await
 }
@@ -109,23 +114,34 @@ pub async fn release(app: &Sink) {
         let _held = LOCK.lock().await;
         let mut ready = Vec::new();
         for h in read_held().await {
-            if !STARTING.lock().unwrap().contains(&h.session_id) && crate::cloud_agents::refusal(h.harness).await.is_none() {
+            let starting = h.failed || STARTING.lock().unwrap().contains(&h.session_id);
+            if !starting && crate::cloud_agents::refusal(h.harness).await.is_none() {
                 ready.push(h);
             }
         }
         STARTING.lock().unwrap().extend(ready.iter().map(|h| h.session_id.clone()));
         ready
     };
-    // Each stays held until it has started, so a failed start is still
-    // reported, its card stays open, and the next release tries again.
+    // Each stays held until it has started, so the card never reads as
+    // started for a task that didn't; a failure is reported as one.
     for h in ready {
         match crate::orchestration::start_held(h.create, h.caller, h.session_id.clone(), app).await {
             Ok(()) => forget(&h.session_id).await,
-            // shortcut: a start that keeps failing is tried on every release and
-            // said only here; tell the bot if one is ever seen failing for good.
-            Err(e) => eprintln!("[cloud held] {} didn't start: {e:#}", h.session_id),
+            Err(e) => {
+                eprintln!("[cloud held] {} didn't start: {e:#}", h.session_id);
+                mark_failed(&h.session_id).await;
+            }
         }
         STARTING.lock().unwrap().retain(|id| *id != h.session_id);
+    }
+}
+
+async fn mark_failed(session_id: &str) {
+    let _held = LOCK.lock().await;
+    let mut held = read_held().await;
+    held.iter_mut().filter(|h| h.session_id == session_id).for_each(|h| h.failed = true);
+    if let Err(e) = write_held(held).await {
+        eprintln!("[cloud held] could not mark {session_id} failed: {e:#}");
     }
 }
 
@@ -157,6 +173,9 @@ pub struct SignInAsk {
     pub session_id: String,
     pub title: String,
     pub harness: Harness,
+    /// It was released and failed to start: the card closes, and none is drawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// The held starts among `children` the user has not turned down, for `parent_reports`.
@@ -167,7 +186,7 @@ pub async fn asks_for(children: &[String]) -> Vec<SignInAsk> {
 fn open_asks(held: Vec<Held>, children: &[String]) -> Vec<SignInAsk> {
     held.into_iter()
         .filter(|h| !h.declined && children.contains(&h.session_id))
-        .map(|h| SignInAsk { request_id: h.request_id, session_id: h.session_id, title: h.title, harness: h.harness })
+        .map(|h| SignInAsk { request_id: h.request_id, session_id: h.session_id, title: h.title, harness: h.harness, failed: h.failed })
         .collect()
 }
 
@@ -302,11 +321,14 @@ async fn close_where(app: &Sink, outcome: impl Fn(&SecretTask) -> Option<SignInO
 }
 
 /// How a card for `task` closes after a collect from `machine`, or `None`
-/// while it stays: still reported, another machine's, or a task not asked
-/// about, as under a settled chat.
+/// while it stays: still held, another machine's, or a task not asked about,
+/// as under a settled chat.
 fn vanished(task: &SecretTask, machine: &str, asks: &[SignInAsk], children: &[String], gone: &[String]) -> Option<SignInOutcome> {
-    if task.machine_id != machine || asks.iter().any(|a| a.request_id == task.request_id) {
+    if task.machine_id != machine {
         return None;
+    }
+    if let Some(ask) = asks.iter().find(|a| a.request_id == task.request_id) {
+        return ask.failed.then_some(SignInOutcome::Failed);
     }
     if gone.contains(&task.session_id) {
         Some(SignInOutcome::Gone)
@@ -412,6 +434,7 @@ mod tests {
                 sign_ins: true,
             },
             declined,
+            failed: false,
         }
     }
 
@@ -440,6 +463,14 @@ mod tests {
         assert_eq!(vanished(&task("b", "m"), "m", &[], &children, &["b".into()]), Some(SignInOutcome::Gone));
         assert_eq!(vanished(&task("b", "other"), "m", &[], &children, &[]), None, "another machine's");
         assert_eq!(vanished(&task("z", "m"), "m", &[], &children, &[]), None, "not asked about");
+    }
+
+    #[test]
+    fn a_start_that_failed_closes_its_card_as_failed_and_is_never_carded_again() {
+        let failed = Held { failed: true, ..held("a", false) };
+        let reported = open_asks(vec![failed], &["a".into()]);
+        assert!(reported[0].failed);
+        assert_eq!(vanished(&task("a", "m"), "m", &reported, &["a".into()], &[]), Some(SignInOutcome::Failed));
     }
 
     #[test]
