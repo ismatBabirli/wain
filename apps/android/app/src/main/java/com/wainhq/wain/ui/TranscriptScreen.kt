@@ -82,11 +82,20 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     var runs by remember { mutableStateOf<String?>(null) }
     var showingRuns by remember { mutableStateOf(false) }
     var subagent by remember { mutableStateOf<String?>(null) }
+    // The list the title bar's button opens, and what it opens: App draws the terminal (#271).
+    var listing by remember { mutableStateOf(false) }
+    val showing = store.terminals.shown?.first == key
+    val show = { id: String -> store.terminals.shown = key to id }
+    val needsYou = store.terminals.list(key).firstOrNull { it.needsYou }?.id
     var assistTop by remember { mutableFloatStateOf(0f) }
     // One take-back at a time: a second tap before the answer would take the next prompt back too.
     var cancelling by remember(key) { mutableStateOf(false) }
 
     LaunchedEffect(key) { store.open(key) }
+    // A password the agent's command asks for opens its terminal once (board 24); closing it keeps it closed.
+    LaunchedEffect(needsYou) {
+        if (needsYou != null && store.bot(key) == null && !showing && !listing && store.terminals.raised.add(needsYou)) show(needsYou)
+    }
 
     val list = rememberLazyListState()
     // Pinned while within 40dp of the end; only the reader's own scroll moves it.
@@ -125,6 +134,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                 else -> { runs = id; showingRuns = true; true }
             }
         },
+        LocalOpenTerminal provides (if (store.bot(key) == null) show else null),
         LocalOpenImage provides { ref: ImageRef ->
             val shots = shotsOf(turns, ref) ?: listOf(com.wainhq.wain.model.Shot(ref, "Image", ref.path ?: ref.url))
             gallery = shots to shots.indexOfFirst { it.ref == ref }.coerceAtLeast(0)
@@ -132,7 +142,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     ) {
         Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
-            TitleBar(key, back, openChanges)
+            TitleBar(key, back, openChanges) { listing = true }
             Box(Modifier.weight(1f).onGloballyPositioned { assistTop = it.positionInWindow().y }) {
                 SelectionContainer {
                     LazyColumn(
@@ -177,6 +187,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
         subagent?.let { SubagentChat(key, it) { subagent = null } }
         gallery?.let { (shots, at) -> ImageViewer(shots, at) { gallery = null } }
         if (showingRuns) RunsSheet(key, runs, openChat = { showingRuns = false; subagent = it }) { showingRuns = false }
+        if (listing) TerminalListSheet(key, null, pick = { listing = false; show(it) }) { listing = false }
         }
     }
 }
@@ -247,7 +258,7 @@ private fun RefreshError(err: String, retry: () -> Unit) {
 
 /** The title, then the project and the machine it runs on — never the branch. */
 @Composable
-private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit) {
+private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit, openTerminals: () -> Unit) {
     val store = LocalStore.current
     val item = store.items[key]
     Row(Modifier.fillMaxWidth().height(56.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -280,6 +291,7 @@ private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit)
             var servers by remember { mutableStateOf(false) }
             IconButton({ servers = true }) { Icon(Icons.Outlined.Language, "Local servers", tint = Wain.text) }
             if (servers) LocalServersSheet(key) { servers = false }
+            TerminalsButton(key, openTerminals)
         }
     }
 }

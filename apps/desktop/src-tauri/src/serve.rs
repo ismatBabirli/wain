@@ -1862,6 +1862,9 @@ async fn connection(
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
         // in the browser.
         "issueLinks": 1,
+        // It holds built-in terminals (`terminal_*`, #270), so a phone shows
+        // its terminal button (#271). An older one answers `unknown command`.
+        "terminals": 1,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -3282,6 +3285,8 @@ mod tests {
         assert_eq!(welcome["alerts"], 1);
         // And that it makes bots from templates, which an older one refuses (#192).
         assert_eq!(welcome["botTemplates"], 1);
+        // And that it holds terminals, which a phone's terminal button waits on (#271).
+        assert_eq!(welcome["terminals"], 1);
     }
 
     /// Add in the template gallery reaches a remote server as a command of
