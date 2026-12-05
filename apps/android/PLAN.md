@@ -29,8 +29,10 @@ reads and drives it over the same WebSocket the desktop and iOS use
   what waits; Bots' red one counts bots with unread replies.
 - **Terminals** (#271), a button beside Local servers: the session's list,
   then a terminal over the chat on ConnectBot's termlib (`ui/Terminal.kt`,
-  `store/StoreTerminals.kt`), with the extra-key row and Settings → Terminal.
-  The rules it shares with iOS are in `apps/desktop/docs/terminal.md`'s Phones.
+  `store/StoreTerminals.kt`), with the extra-key row, Add to chat, Read as text
+  under TalkBack and Settings → Terminal. No gutter marks: termlib keeps what
+  they need internal. The rules it shares with iOS are in
+  `apps/desktop/docs/terminal.md`'s Phones.
 - **Machines**, where the gear was: the button leading every top bar, its dot
   the worst of the shown machines, opening a sheet that shows every machine or
   exactly one (`Store.machine`, kept per device), each with its health and

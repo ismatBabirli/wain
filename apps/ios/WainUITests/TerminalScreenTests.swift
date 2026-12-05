@@ -76,6 +76,41 @@ final class TerminalScreenTests: XCTestCase {
         snap(app, "18-typed")
     }
 
+    /// Touch and hold selects; the menu's Add to chat quotes the lines into the task's reply box (board 20).
+    func testAddToChat() throws {
+        let app = try launch()
+        openTask(app)
+        app.buttons["Terminals"].firstMatch.tap()
+        let tests = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH './test.sh'")).firstMatch
+        XCTAssertTrue(tests.waitForExistence(timeout: 10), "the tests' terminal is not in the list")
+        tests.tap()
+        XCTAssertTrue(app.buttons["Close terminal"].waitForExistence(timeout: 10))
+        sleep(2)
+        let term = app.descendants(matching: .any)["terminal"].firstMatch
+        // test.sh's failing line and the two under it, from the top of the terminal: the
+        // prompt, the command, a blank line and two passing files come first.
+        func cell(_ col: Double, _ row: Double) -> XCUICoordinate {
+            term.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 22 + col * 7.8, dy: 12 + row * 15.5))
+        }
+        cell(4, 5.5).press(forDuration: 1)
+        XCTAssertTrue(app.menuItems["Select"].waitForExistence(timeout: 5), "touch and hold drew no menu")
+        app.menuItems["Select"].tap()
+        sleep(1)
+        cell(4, 5.5).press(forDuration: 0.2, thenDragTo: cell(30, 7.5))
+        sleep(1)
+        if !app.menuItems["Add to chat"].exists { cell(10, 6.5).press(forDuration: 1) }
+        XCTAssertTrue(app.menuItems["Add to chat"].waitForExistence(timeout: 5), "the selection's menu has no Add to chat")
+        XCTAssertFalse(app.menuItems["Paste"].exists, "Paste shows over a selection")
+        snap(app, "20-selected")
+        app.menuItems["Add to chat"].tap()
+        let field = app.textViews["composer"].exists ? app.textViews["composer"] : app.textFields["composer"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10), "the chat did not come back")
+        let quoted = (field.value as? String) ?? ""
+        XCTAssertTrue(quoted.hasPrefix("From ./test.sh:\n```\n"), "the reply box holds \(quoted.debugDescription)")
+        sleep(1)
+        snap(app, "20-quoted")
+    }
+
     /// A password the agent's command asks for opens its terminal on its own (board 24).
     func testNeedsYou() throws {
         let app = try launch()

@@ -265,6 +265,7 @@ struct RunningRing: View {
 
 struct TerminalScreen: View {
     @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var vertical
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -303,7 +304,7 @@ struct TerminalScreen: View {
             if link != .up { linkBanner }
             TerminalHost(model: host, key: key, id: id, live: link == .up && info?.isEnded == false,
                          driving: info.map(drivesHere) ?? true, size: info.map { ($0.cols, $0.rows) },
-                         openLink: openLink, paste: paste)
+                         openLink: openLink, paste: paste, addToChat: addToChat)
                 .id(id)
                 .accessibilityIdentifier("terminal")
                 .opacity(link == .up ? 1 : 0.45)
@@ -566,6 +567,13 @@ struct TerminalScreen: View {
     private func paste(_ text: String) {
         guard !text.isEmpty else { return }
         if pasteNeedsAsk(text) { pasting = text } else { host.paste(text) }
+    }
+
+    /// Add to chat (board 20): the lines go under the task's draft as a quote, and the chat comes back to type in.
+    private func addToChat(_ text: String) {
+        store.drafts[key] = addingQuote(to: store.drafts[key], from: info?.title ?? "Terminal", text)
+        nav.focus = key
+        dismiss()
     }
 
     private func pasteSummary(_ text: String) -> String {
