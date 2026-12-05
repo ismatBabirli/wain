@@ -180,6 +180,7 @@ struct CloudSettings: View {
                     RowGroup { picker(org) }
                     if let server { CloudBotsSection(org: org, server: server) }
                     github(org)
+                    if let server { CloudProjectsGroup(server: server, org: org) }
                 }
                 if let error {
                     Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).padding(.horizontal, Theme.Space.m)

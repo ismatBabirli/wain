@@ -7,6 +7,8 @@
 #   TEST=CloudBotsTests ... proof.sh ios ...   bots on Cloud (#258) in place of Cloud tasks
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
+# TEST=CloudProjectsTests (iOS) or TEST=projects (Android) runs the Projects pass (#259) instead.
+#
 # WAIN_SERVE is `cargo build --no-default-features --features serve --bin wain-serve` from
 # apps/desktop/src-tauri. Android wants the debug app installed on the one running emulator,
 # which reaches the servers at 10.0.2.2. Homes, logs and shots go to $WAIN_PROOF
@@ -35,14 +37,17 @@ case $1 in
   ios)
     : "${SIM:?set SIM to a booted simulator id}"
     cd "$HERE/../.." && xcodegen generate -q || exit 1
+    LOG="$R/logs/ios-$(echo "${TEST:-tasks}" | tr / -)-$2${3:-}.log"
+    # A fresh app: no org, skipped notice or pairing left from a pass before.
+    xcrun simctl uninstall "$SIM" com.plorigo.wain.ios 2>/dev/null
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       TEST_RUNNER_PROOF="$R" \
       ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
-      -only-testing:WainUITests/${TEST:-CloudTasksTests} > "$R/logs/ios-$2${3:-}.log" 2>&1
-    grep -E "error:|Test Case .*(passed|failed)" "$R/logs/ios-$2${3:-}.log" ;;
+      -only-testing:WainUITests/${TEST:-CloudTasksTests} > "$LOG" 2>&1
+    grep -E "error:|Test Case .*(passed|failed)" "$LOG" ;;
   android)
-    python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
+    if [ "${TEST:-}" = projects ]; then python3 "$HERE/android_projects.py" "$2" ${3:+"$3"}; else python3 "$HERE/android.py" "$2" ${3:+"$3"}; fi ;;
   *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;
 esac
