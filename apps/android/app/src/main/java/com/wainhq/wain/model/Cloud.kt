@@ -5,7 +5,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.max
 
 // Wain Cloud tasks on the phone (#256): the machine menu's Cloud row, its sizes and who
@@ -182,13 +181,6 @@ object CloudText {
     /** "two organizations": the number in words up to ten. */
     fun count(n: Int): String =
         listOf("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten").getOrNull(n) ?: "$n"
-
-    /** Which of the six badge colours an org takes: the desktop's `badgeOf`, the same hash over its id. */
-    fun badgeIndex(id: String): Int {
-        var hash = 0
-        for (c in id) hash = hash * 31 + c.code
-        return (abs(hash.toLong()) % 6).toInt()
-    }
 }
 
 /** One org's repos for the Project page, read through Settings → Cloud's GitHub card. */

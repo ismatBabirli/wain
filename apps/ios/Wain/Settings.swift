@@ -3,10 +3,13 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// Where Settings can go: a server's page, every server, Dictation, Notifications, Privacy, Vault, the licences.
+/// Where Settings can go: a server's page, every server, Cloud and an owner's repos,
+/// Dictation, Notifications, Privacy, Vault, the licences.
 enum SettingsPage: Hashable {
     case server(UUID)
     case servers
+    case cloud
+    case cloudRepos(CloudReposPage)
     case dictation
     case notifications
     case privacy
@@ -15,7 +18,7 @@ enum SettingsPage: Hashable {
     case licence(Licences.Component)
 }
 
-/// The one Settings screen: a card per server, then Add server, Dictation, Notifications,
+/// The one Settings screen: a card per server, then Add server, Cloud, Dictation, Notifications,
 /// Privacy, Vault and about. Opened on one server's page when a banner's Fix asks.
 struct SettingsView: View {
     @Environment(Store.self) private var store
@@ -24,6 +27,9 @@ struct SettingsView: View {
     @AppStorage(Dictations.serverKey) private var dictationPick = ""
     @AppStorage(Push.allowKey) private var notify = true
     @AppStorage(LaunchBot.key) private var launchBot = ""
+    /// Shown only once a server says Cloud is open to its account (#254); closed, signed out or
+    /// not answered yet, Settings has no Cloud at all.
+    @State private var cloud = false
 
     init(focus: UUID?) { _path = State(initialValue: focus.map { [.server($0)] } ?? []) }
 
@@ -34,6 +40,10 @@ struct SettingsView: View {
                     ServerCards(limit: 5)
 
                     RowGroup {
+                        if cloud {
+                            NavigationLink(value: SettingsPage.cloud) { SettingsRow("Cloud", icon: "cloud") }
+                            RowDivider(inset: 48)
+                        }
                         NavigationLink(value: SettingsPage.dictation) {
                             SettingsRow("Dictation", icon: "mic",
                                         value: store.dictationEngine(dictationPick).map { store.name(of: $0) } ?? "None")
@@ -79,6 +89,11 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() }.fontWeight(.semibold) }
+            // Again on every return to this screen, so a page closed by Cloud closing takes the row too.
+            .task(id: Cloud.servers(store)) {
+                let answers = await Cloud.answers(store)
+                if !answers.isEmpty { cloud = answers.contains { $0.orgs.available } }
+            }
             .navigationDestination(for: SettingsPage.self) { page in
                 switch page {
                 case .server(let id): ServerDetail(id: id)
@@ -87,6 +102,8 @@ struct SettingsView: View {
                         .background(Theme.card.ignoresSafeArea())
                         .navigationTitle("Servers")
                         .navigationBarTitleDisplayMode(.inline)
+                case .cloud: CloudSettings()
+                case .cloudRepos(let page): CloudRepos(page: page)
                 case .dictation: DictationSettings()
                 case .notifications: NotificationSettings()
                 case .privacy: PrivacySettings()

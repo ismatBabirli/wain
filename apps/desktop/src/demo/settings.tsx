@@ -14,6 +14,10 @@ import "../App.css";
 /// stills the redesign (#274) is judged by beside its "Settings — …" boards.
 /// `?tab=` opens a tab; `?orgs=0` is a reader with no organization linked
 /// (one plain Servers card), the default two orgs and an unlinked server.
+/// Cloud (#254): `?cloud=notlinked|notconnected|member|none` picks the GitHub
+/// card's state, `?org=chatale` opens Chatale AI; `signedout` and `closed` list
+/// no Cloud tab, so `?tab=cloud` lands on Servers. `?cloudWait=2000` holds the
+/// answer back, for the tab while the site hasn't answered.
 
 const params = new URLSearchParams(location.search);
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
@@ -46,6 +50,8 @@ const server = (id: string, name: string, kind: ServerKind, extra: Partial<Serve
   botTemplates: true,
   alerts: true,
   kind,
+  cloudMachine: null,
+  cloudListedAt: null,
   ...extra,
 });
 
@@ -60,6 +66,47 @@ const SIDE = { id: "o2", name: "Side project", slug: "side" };
 const ORG_OF: Record<string, typeof ACME | null> = withOrgs
   ? { local: ACME, build: ACME, studio: SIDE, win: null }
   : {};
+
+const cloud = params.get("cloud");
+const CLOUD_ORGS = [
+  { id: "plorigo", name: "Plorigo", slug: "plorigo", manage: cloud !== "member" },
+  { id: "chatale", name: "Chatale AI", slug: "chatale-ai", manage: true },
+  { id: "side", name: "Side Projects", slug: "side-projects", manage: true },
+];
+if (params.get("org")) localStorage.setItem("wain.cloudOrg", params.get("org")!);
+else localStorage.removeItem("wain.cloudOrg");
+const SITE = "https://www.wainhq.com";
+const owner = (id: number, login: string, repos: "all" | number, extra = {}) => ({
+  id,
+  login,
+  type: "Organization",
+  avatar: `https://avatars.githubusercontent.com/u/${id}`,
+  state: "connected",
+  repos,
+  manageUrl: `https://github.com/organizations/${login}/settings/installations/${id + 1}`,
+  ...extra,
+});
+const CLOUD_CARDS: Record<string, unknown> = {
+  plorigo: {
+    account: cloud === "notlinked" ? null : { id: 42, login: "ismatBabirli" },
+    canManage: cloud !== "member",
+    owners: [
+      owner(500, "plorigo", "all", cloud === "notconnected" ? { type: null, state: "not_installed", repos: null, manageUrl: null } : {}),
+    ],
+  },
+  chatale: { account: { id: 42, login: "ismatBabirli" }, canManage: true, owners: [owner(600, "chatale-ai", 2)] },
+  side: { account: { id: 42, login: "ismatBabirli" }, canManage: true, owners: [] },
+};
+const CLOUD_REPOS: Record<number, unknown> = {
+  500: { selection: "all", repos: [{ id: 1, fullName: "plorigo/wain", private: false }, { id: 2, fullName: "plorigo/infra", private: true }] },
+  600: {
+    selection: "selected",
+    repos: [
+      { id: 3, fullName: "chatale-ai/chatale-app", private: true },
+      { id: 4, fullName: "chatale-ai/chatale-api", private: true },
+    ],
+  },
+};
 
 const link = (id: string): LinkState => {
   const org = ORG_OF[id] ?? null;
@@ -174,6 +221,24 @@ mockIPC(async (cmd, args) => {
         github: null,
         linearWorkspace: null,
       };
+    case "cloud_orgs":
+      await new Promise((done) => setTimeout(done, Number(params.get("cloudWait") ?? 0)));
+      return {
+        signedIn: cloud !== "signedout",
+        open: cloud !== "closed",
+        orgs: cloud === "none" || cloud === "signedout" || cloud === "closed" ? [] : CLOUD_ORGS,
+        siteUrl: SITE,
+        createOrgUrl: `${SITE}/app/new`,
+        linkGithubUrl: `${SITE}/app/link-github`,
+      };
+    case "cloud_github":
+      return CLOUD_CARDS[String(call.args.org)];
+    case "cloud_github_repos":
+      return CLOUD_REPOS[Number(call.args.owner)];
+    case "cloud_github_connect":
+      return { url: "https://github.com/apps/wain-cloud/installations/new?state=demo" };
+    case "cloud_github_disconnect":
+      return { removed: true };
     case "notify_state":
       return { toggles: { asks: true, messages: true, ready: true, failures: false, at: null }, chats: [] };
     default:

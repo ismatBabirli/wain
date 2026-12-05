@@ -1,4 +1,5 @@
 import { KeyIcon } from "@heroicons/react/16/solid";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { LogIn } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
@@ -13,10 +14,11 @@ import { PartyChip, type Party } from "@/components/chat/PartyChip";
 import { useSecretParties } from "@/hooks/useSecretParties";
 import { compactTokens, resetTime } from "@/lib/format";
 import { isModClick } from "@/lib/platform";
+import { lostParts } from "@/lib/cloudGithub";
 import { restartLine } from "@/lib/restartCut";
 import { cloudServer, serverName } from "@/lib/servers";
 import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer } from "@/lib/transcript";
-import { LOCAL, serverOfSession } from "@/lib/transport";
+import { invoke, LOCAL, serverOfSession } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type { AgentEvent, Bot, FileEdit, SecretTask, ToolResult } from "@/types/events";
 
@@ -42,6 +44,43 @@ function Notice({
       )}
     >
       <span className={wrap ? "min-w-0 wrap-anywhere" : "truncate"}>{children}</span>
+    </p>
+  );
+}
+
+/// A Cloud machine cut off from GitHub (#254), in Wain Cloud's own words with
+/// the repo in mono. An unlinked GitHub account is the one cause the reader
+/// fixes from here, so only that line carries Link GitHub.
+function CloudGithubLost({ repo, reason, message }: { repo: string; reason: string; message: string }) {
+  const parts = lostParts(message, repo);
+  const linkGithub = () =>
+    void invoke<{ linkGithubUrl: string }>("cloud_orgs", {}, LOCAL)
+      .then(({ linkGithubUrl }) => openUrl(linkGithubUrl))
+      .catch(console.error);
+  return (
+    <p className="flex items-start gap-2 text-chat text-foreground">
+      <svg viewBox="0 0 24 24" aria-hidden className="mt-0.5 size-4 shrink-0 fill-destructive">
+        <path fillRule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm-1 5h2v6.2h-2Zm0 8h2v2h-2Z" />
+      </svg>
+      <span className="min-w-0 wrap-anywhere">
+        {parts ? (
+          <>
+            {parts[0]}
+            <span className="font-mono text-code">{parts[1]}</span>
+            {parts[2]}
+          </>
+        ) : (
+          message
+        )}
+        {reason === "unlinked" && (
+          <>
+            {" "}
+            <button type="button" onClick={linkGithub} className="cursor-pointer font-semibold underline underline-offset-2">
+              Link GitHub
+            </button>
+          </>
+        )}
+      </span>
     </p>
   );
 }
@@ -307,6 +346,9 @@ export default function EventRow({
 
     case "notice":
       return <Notice wrap>{payload.text}</Notice>;
+
+    case "cloud_github_lost":
+      return <CloudGithubLost repo={payload.repo} reason={payload.reason} message={payload.message} />;
 
     case "notify_set":
       return (

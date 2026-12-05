@@ -376,6 +376,8 @@ struct SecretLine: View {
     var body: some View {
         if case .notifySet(let set) = event.payload {
             NotifySetLine(server: key.server, set: set)
+        } else if case .cloudGitHubLost(let lost) = event.payload {
+            CloudLostLine(lost: lost)
         } else if case .restartCut(let cut) = event.payload, let line = cut.line() {
             // A restart's line in this shape, with no glyph (#165). Only a resume is
             // short enough to hold to one line; a reason not to wraps.

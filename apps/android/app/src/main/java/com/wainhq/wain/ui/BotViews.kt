@@ -428,6 +428,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
             is BotItem.Login -> LoginAnswerLine(item.answer, key.server)
             is BotItem.Restart -> RestartLine(item.cut)
             is BotItem.Notify -> NotifySetLine(key.server, item.set)
+            is BotItem.CloudLost -> CloudLostLine(item.lost)
             is BotItem.Sent -> {}
         }
     }

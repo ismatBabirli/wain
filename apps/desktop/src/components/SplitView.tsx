@@ -31,6 +31,7 @@ export type PaneChat = Pick<
   | "onRespondPermission"
   | "onAnswerQuestions"
   | "onSendNow"
+  | "onRetryCloud"
 >;
 
 type SplitViewProps = {

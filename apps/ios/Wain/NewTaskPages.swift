@@ -247,7 +247,7 @@ struct PayerPage: View {
                 OrgBadge(org: org, side: 30)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(org.name).font(Theme.Font.body).foregroundStyle(Theme.text)
-                    Text(CloudText.badge(org)).font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.secondary)
+                    Text(CloudText.planLine(org)).font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if on { Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.link) }
@@ -257,24 +257,6 @@ struct PayerPage: View {
         }
         .accessibilityAddTraits(on ? .isSelected : [])
         .accessibilityIdentifier("payer.\(org.name)")
-    }
-}
-
-/// An org's square: its first letter on the colour the desktop's `badgeOf` picks for it.
-struct OrgBadge: View {
-    let org: CloudOrg.Ref
-    var side: CGFloat = 30
-
-    init(org: CloudOrg, side: CGFloat = 30) { self.org = CloudOrg.Ref(id: org.id, name: org.name); self.side = side }
-    init(id: String, name: String, side: CGFloat = 16) { org = CloudOrg.Ref(id: id, name: name); self.side = side }
-
-    var body: some View {
-        Text(org.name.prefix(1).uppercased())
-            .font(.system(size: side / 2, weight: .semibold))
-            .foregroundStyle(Theme.onBadge)
-            .frame(width: side, height: side)
-            .background(Theme.orgBadges[CloudText.badgeIndex(org.id)], in: .rect(cornerRadius: side * 0.27, style: .continuous))
-            .accessibilityHidden(true)
     }
 }
 

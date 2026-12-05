@@ -120,10 +120,14 @@ pub mod cloud_machine;
 pub mod archive;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_github;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod cloud_settings;
 #[cfg(feature = "desktop")]
 pub mod boat;
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod cloud_tasks;
 #[cfg(feature = "desktop")]
 pub mod file_picker;
 #[cfg(feature = "desktop")]
@@ -1377,9 +1381,6 @@ pub fn run() {
             servers::resume_boat,
             servers::extend_boat,
             servers::cloud_info,
-            servers::set_cloud_key,
-            servers::set_cloud_on,
-            servers::start_cloud_machine,
             servers::drop_cloud_machine,
             servers::save_cloud_transcript,
             servers::cloud_transcript,

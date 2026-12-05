@@ -886,6 +886,8 @@ enum Payload: Decodable {
     case loginRequested(LoginRequest)
     case loginAnswered(LoginAnswer)
     case restartCut(RestartCut)
+    /// A Cloud machine's GitHub access stopped (#254), logged once per reason.
+    case cloudGitHubLost(CloudGitHubLost)
     /// A bot set or cleared a chat's own notification setting (#224), logged where the reader asked.
     case notifySet(NotifySet)
     case error(String)
@@ -981,6 +983,8 @@ enum Payload: Decodable {
                 self = .loginAnswered(try LoginAnswer(from: decoder))
             case "restart_cut":
                 self = .restartCut(try RestartCut(from: decoder))
+            case "cloud_github_lost":
+                self = .cloudGitHubLost(try CloudGitHubLost(from: decoder))
             case "notify_set":
                 self = .notifySet(try NotifySet(from: decoder))
             default:
@@ -1080,4 +1084,12 @@ struct Lesson: Decodable, Hashable {
     /// `added`, `changed` or `removed`.
     let change: String
     let summary: String
+}
+
+/// `cloud_github_lost`: a Cloud machine's GitHub access stopped at a renewal (#254).
+/// `reason` is `unlinked`, `no_push`, `app_removed` or `machine_gone`.
+struct CloudGitHubLost: Decodable, Hashable {
+    let repo: String
+    let reason: String
+    let message: String
 }

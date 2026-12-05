@@ -50,7 +50,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.CloudMachine
@@ -68,17 +67,6 @@ import kotlinx.coroutines.launch
 // Wain Cloud's screens on the phone (#256): a task's start in steps, the header's machine line
 // and its sheet, and the notice a saved or deleted task carries. Paper's "Cloud 3 · Cloud
 // machines" group on "Android — tabs". iOS's CloudViews.swift.
-
-/** An org's badge colours, by `CloudText.badgeIndex`: the desktop's mention, command and add accents, violet, pink, cyan. */
-private val orgBadges = listOf(0xFF0077C7, 0xFFBD8200, 0xFF009A5D, 0xFF8B5CF6, 0xFFEC4899, 0xFF0891B2).map { Color(it) }
-
-/** An org's square: its first letter on the colour the desktop's `badgeOf` picks for it. */
-@Composable
-fun OrgBadge(id: String, name: String, side: Dp) {
-    Box(Modifier.size(side).clip(RoundedCornerShape(side * 0.27f)).background(orgBadges[CloudText.badgeIndex(id)]), contentAlignment = Alignment.Center) {
-        Text(name.take(1).uppercase(), style = Wain.Font.body.copy(color = Wain.onColor, fontWeight = FontWeight.SemiBold, fontSize = (side.value * 0.42f).sp))
-    }
-}
 
 /**
  * A Cloud task from Start until it lands on its machine: the reader's words waiting, the steps,

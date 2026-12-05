@@ -182,7 +182,7 @@ const SANDBOX_INFO: ServerInfo = {
   cloud: false,
   via: null,
   liveBrowser: false,
-  botGroups: false, botTemplates: false, alerts: false, kind: "linux",
+  botGroups: false, botTemplates: false, alerts: false, kind: "linux", cloudMachine: null, cloudListedAt: null,
 };
 
 // ── the chat ──────────────────────────────────────────────────────────────────

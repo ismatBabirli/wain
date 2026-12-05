@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
+import { capture } from "../capture";
 import { appConfigured, canPush, GitHubError, installationFor, mintToken, repoInfo, revoke } from "./github-app";
 
 /// Repo access for Wain Cloud machines (#254). At create a machine is bound
@@ -79,16 +80,21 @@ export async function linkedGitHub(userId: string): Promise<number[]> {
   return rows.map((r) => Number(r.accountId)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
-/// Checks `userId` may run `slug` on Cloud and makes the machine's grant.
-/// The answer's `nonce` must be put on the machine where `alive` can find it,
-/// and `grant` and `author` into its `cloud.json`.
-export async function bind(userId: string, slug: string, key: string) {
-  if (!appConfigured()) throw new Error("bind called with no GitHub App configured");
+/// The repo as GitHub names it today, by its id, which outlives a rename.
+export type RepoRef = { id: number; fullName: string; defaultBranch: string };
+
+/// Checks `userId` may work on `slug` on Cloud: the Wain GitHub App is on the
+/// repo and the GitHub account they linked can push to it. Answers the
+/// installation, the GitHub owner it is on (`ownerId`, as `org_github_account`
+/// keys it), that account, and the repo. Refused, worded for them, otherwise.
+export async function repoAccess(userId: string, slug: string) {
+  if (!appConfigured()) throw new Error("repoAccess called with no GitHub App configured");
   const [githubId] = await linkedGitHub(userId);
   if (!githubId) throw new RepoRefused("unlinked", slug, "Link GitHub to your Wain account to run tasks on Cloud.");
   const notInstalled = new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
-  const installation = (await installationFor(slug))?.id;
-  if (installation === undefined) throw notInstalled;
+  const found = await installationFor(slug);
+  if (!found) throw notInstalled;
+  const installation = found.id;
   // Metadata alone: this token only reads the repo's id and who may push.
   // Refused where the app is on the account but this repo isn't picked.
   const look = await mintToken(installation, { name: slug.split("/")[1] }, { metadata: "read" }).catch((e) => {
@@ -98,27 +104,40 @@ export async function bind(userId: string, slug: string, key: string) {
     const repo = await repoInfo(look.token, slug);
     const { login, push } = await canPush(look.token, repo.full_name, githubId);
     if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
-    const nonce = randomBytes(12).toString("hex");
-    const grant: Grant = { v: 1, u: userId, g: githubId, i: installation, r: repo.id, s: repo.full_name, n: nonce };
-    return {
-      nonce,
-      grant: signGrant(grant, key),
-      // Commits on the machine are the user's; pushes and PRs are the app's.
-      author: { name: login, email: `${githubId}+${login}@users.noreply.github.com` },
-    };
+    const ref: RepoRef = { id: repo.id, fullName: repo.full_name, defaultBranch: repo.default_branch };
+    return { installation, ownerId: found.account.id, githubId, login, repo: ref };
   } finally {
     await revoke(look.token);
   }
 }
 
+/// Checks `userId` may run `slug` on Cloud and makes the machine's grant.
+/// The answer's `nonce` must be put on the machine where `alive` can find it,
+/// and `grant` and `author` into its `cloud.json`.
+export async function bind(userId: string, slug: string, key: string) {
+  const { installation, githubId, login, repo } = await repoAccess(userId, slug);
+  const nonce = randomBytes(12).toString("hex");
+  const grant: Grant = { v: 1, u: userId, g: githubId, i: installation, r: repo.id, s: repo.fullName, n: nonce };
+  return {
+    nonce,
+    grant: signGrant(grant, key),
+    // Commits on the machine are the user's; pushes and PRs are the app's.
+    author: { name: login, email: `${githubId}+${login}@users.noreply.github.com` },
+    repo,
+  };
+}
+
 const lost = (reason: Refusal, repo: string, why: string) => new RepoRefused(reason, repo, `Lost access to ${repo}: ${why}`);
+
+/// Whether the grant's machine is starting or running.
+export type Alive = (grant: Grant) => Promise<boolean>;
 
 /// An hour-long token for the grant's one repo. Checked afresh each time, so
 /// a deleted machine, an unlinked GitHub account, lost push access or an app
 /// taken off the repo all stop the next mint.
-export async function mint(grant: Grant, alive: (nonce: string) => Promise<boolean>) {
+export async function mint(grant: Grant, alive: Alive) {
   const owner = grant.s.split("/")[0];
-  if (!(await alive(grant.n))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
+  if (!(await alive(grant))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
   if (!(await linkedGitHub(grant.u)).includes(grant.g)) {
     throw lost("unlinked", grant.s, "your GitHub account is no longer linked.");
   }
@@ -156,6 +175,20 @@ export function refusalResponse(e: unknown): Response | null {
   return null;
 }
 
+/// Machines whose lost access was counted, by grant nonce. Git asks again on
+/// every run, so this counts a task's line once per reason, as the machine
+/// shows it, and a good mint clears it. shortcut: per process and capped, so a
+/// site restart may count a machine twice; fine for a count.
+const lostCounted = new Map<string, Refusal>();
+export function lostOnce(nonce: string, reason: Refusal | null): boolean {
+  const was = lostCounted.get(nonce);
+  lostCounted.delete(nonce);
+  if (reason === null) return false;
+  lostCounted.set(nonce, reason);
+  if (lostCounted.size > 1000) lostCounted.delete(lostCounted.keys().next().value!);
+  return was !== reason;
+}
+
 function bearer(req: Request) {
   const auth = req.headers.get("authorization") ?? "";
   return auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -164,12 +197,17 @@ function bearer(req: Request) {
 /// `POST /api/cloud/github/token`: trades a machine's grant for a token on
 /// its one repo. `alive` answers whether the machine tagged with a nonce is
 /// starting or running; a stopped or deleted one's grant is dead.
-export async function githubToken(req: Request, { key, alive }: { key: string; alive: (nonce: string) => Promise<boolean> }) {
+export async function githubToken(req: Request, { key, alive }: { key: string; alive: Alive }) {
   const grant = readGrant(bearer(req), key);
   if (!grant) return Response.json({ error: "unauthorized" }, { status: 401 });
   try {
-    return Response.json(await mint(grant, alive));
+    const minted = await mint(grant, alive);
+    lostOnce(grant.n, null);
+    return Response.json(minted);
   } catch (e) {
+    if (e instanceof RepoRefused && lostOnce(grant.n, e.reason)) {
+      void capture("cloud_github_lost", { reason: e.reason }, req.headers);
+    }
     const res = refusalResponse(e);
     if (res) return res;
     throw e;

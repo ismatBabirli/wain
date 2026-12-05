@@ -82,9 +82,6 @@ enum Theme {
     static let link = Color(dark: 0x5AD3FF, light: 0x0077C7)
     /// Linear's urgent priority, its own orange.
     static let urgent = Color(hex: 0xF2994A)
-    /// An org's badge, by `CloudText.badgeIndex`: the desktop's mention, command and add accents, violet, pink, cyan.
-    static let orgBadges = [0x0077C7, 0xBD8200, 0x009A5D, 0x8B5CF6, 0xEC4899, 0x0891B2].map { Color(hex: $0) }
-
     /// `--radius` 10pt and its rungs: never a sharp rectangle. Pills are
     /// capsules, not a rung.
     enum Radius {

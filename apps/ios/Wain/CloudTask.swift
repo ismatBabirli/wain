@@ -96,13 +96,13 @@ struct CloudRow: Equatable {
 }
 
 /// The words every Cloud surface draws, kept apart from the views so both phones agree.
-enum CloudText {
+extension CloudText {
     static func dollars(_ cents: Double) -> String {
         String(format: "$%.2f", max(0, cents) / 100)
     }
 
     /// "Plus · $31.20 left", or "Free trial · $0.90 left" while the trial is all it has.
-    static func badge(_ org: CloudOrg) -> String {
+    static func planLine(_ org: CloudOrg) -> String {
         let plan = org.trial?.on == true ? "Free trial" : org.plan?.name ?? "Free"
         return "\(plan) · \(dollars(org.leftCents ?? 0)) left"
     }
@@ -113,13 +113,6 @@ enum CloudText {
         f.numberStyle = .spellOut
         f.locale = Locale(identifier: "en")
         return n <= 10 ? f.string(from: NSNumber(value: n)) ?? "\(n)" : "\(n)"
-    }
-
-    /// Which of the six badge colours an org takes: the desktop's `badgeOf`, the same hash over its id.
-    static func badgeIndex(_ id: String) -> Int {
-        var hash: Int32 = 0
-        for unit in id.utf16 { hash = hash &* 31 &+ Int32(unit) }
-        return abs(Int(hash)) % 6
     }
 
     /// A size by its name, else spelled from its id ("8cpu-16gb" → "8 vCPU · 16 GB").

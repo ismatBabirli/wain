@@ -32,7 +32,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useDragReorder } from "@/hooks/useDragReorder";
 import { useHoverPrefetch } from "@/hooks/useHoverPrefetch";
-import { serverName, useServers } from "@/lib/servers";
+import { cloudServer, serverName, useServers } from "@/lib/servers";
 import { LOCAL, serverOfSession, type ServerId } from "@/lib/transport";
 import { useDigitHotkey, useHotkey } from "@/hooks/useHotkey";
 import {
@@ -360,6 +360,8 @@ export default function ViewTabs({
   // Read for the re-render alone: a server renamed moves the name in the tab.
   useServers();
   const server = machine && machine !== LOCAL ? serverName(machine) : null;
+  // A Cloud task's machine is named by its own chip at the titlebar's end.
+  const rowMachine = server && !cloudServer(machine!) ? server : null;
   const loadedPages = useBrowserTabs(browserId);
   // Only the browser the agent drives has tabs here (#210): a server's are its
   // server tabs, another machine's app's are on that machine.
@@ -1100,9 +1102,9 @@ export default function ViewTabs({
         </span>
       )}
       {/* At the row's far end, where it gives way before any tab does. */}
-      {server && <RowMachine name={server} />}
+      {rowMachine && <RowMachine name={rowMachine} />}
       {branch && cwd && (
-        <span className={cn("flex min-w-6.5 shrink-[999] pl-2 text-ui animate-in fade-in duration-200", !server && "ml-auto")}>
+        <span className={cn("flex min-w-6.5 shrink-[999] pl-2 text-ui animate-in fade-in duration-200", !rowMachine && "ml-auto")}>
           <BranchButton branch={branch} cwd={cwd} />
         </span>
       )}

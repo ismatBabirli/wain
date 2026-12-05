@@ -366,7 +366,7 @@ automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUse
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+model: ModelId | null, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
 /**
  * What the stopped background subagents were doing, as their spawn
  * described it. Shells are left out: a restart takes them by design.
@@ -949,18 +949,59 @@ export type ChromiumStatus = { "state": "absent" } | { "state": "downloading", r
 export type CloneProgress = { slug: string, line: string, };
 
 /**
- * The Wain Cloud row in Settings. The machines themselves ride
- * `servers_changed`, each a server marked `cloud`.
+ * Whether Wain Cloud is reachable from here: on while this machine is signed
+ * in to Wain (#256). The machines themselves ride `servers_changed`, each a
+ * server marked `cloud`.
  */
 export type CloudInfo = { on: boolean, 
-/**
- * A key is saved. The key itself never leaves Rust.
- */
-keyed: boolean, 
 /**
  * Why the last listing failed.
  */
 error: string | null, };
+
+/**
+ * A task's machine as its header and menu draw it, never its address or
+ * token. `phase` is the site's (`awake`, `paused`, `saved`, `deleted`);
+ * waking and restoring are the client's own, while its wake is out.
+ */
+export type CloudMachine = { 
+/**
+ * The control plane's id, which `Saved::cloud` holds.
+ */
+id: string, repo: string, 
+/**
+ * `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`.
+ */
+size: string, 
+/**
+ * The provider's state while awake (`starting`, `running`), else `stopped`.
+ */
+state: string, phase: string, 
+/**
+ * `idle`, `silent` or `no_credit`, while paused.
+ */
+pausedFor: string | null, 
+/**
+ * Time awake and cost so far, as of the listing.
+ */
+seconds: number, cents: number, 
+/**
+ * The open run's rate, null while not awake.
+ */
+perHourCents: number | null, org: CloudOrg, 
+/**
+ * Set once the org is inside the last 7 days before its saved tasks go.
+ */
+deletesAt: string | null, deletedAt: string | null, 
+/**
+ * `lapsed` where Wain deleted it because the org paid nothing for 30 days.
+ */
+deletedFor: string | null, };
+
+/**
+ * The org a machine bills, by name for "Plorigo pays".
+ */
+export type CloudOrg = { id: string, name: string, };
 
 /**
  * What kind of entry a timeline row is. A review carries a verdict where a
@@ -2446,6 +2487,11 @@ boat: BoatStatus | null,
  * "Cloud" wherever a machine is named.
  */
 cloud: boolean, 
+/**
+ * The Cloud machine as its task's header draws it (#256), as of
+ * `cloudListedAt` (ms since the epoch), from which the menu counts on.
+ */
+cloudMachine: CloudMachine | null, cloudListedAt: number | null, 
 /**
  * The server this machine is reached through (#53), which lists it: no
  * row in Settings, since it is that server's to add and remove.

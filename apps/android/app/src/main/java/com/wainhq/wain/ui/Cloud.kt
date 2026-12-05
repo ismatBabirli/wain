@@ -1,0 +1,539 @@
+package com.wainhq.wain.ui
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.wainhq.wain.net.ConnState
+import com.wainhq.wain.store.Store
+import com.wainhq.wain.wire.CloudGitHubLost
+import com.wainhq.wain.wire.decodeOrNull
+import com.wainhq.wain.wire.double
+import com.wainhq.wain.wire.get
+import com.wainhq.wain.wire.jsonOf
+import com.wainhq.wain.wire.str
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+
+// Cloud.swift, restated: Settings › Cloud (#254). The phone holds no Wain account, so every read
+// goes through a server's own sign-in.
+
+/** `cloud_orgs`: whether the server is signed in to Wain, the reader's orgs, and the pages Create organization and Link GitHub open. */
+@Serializable
+data class CloudOrgs(
+    val signedIn: Boolean = false,
+    /** False while the site keeps Wain Cloud closed to this account; an older server sends none, which reads as open. */
+    val open: Boolean = true,
+    val orgs: List<CloudOrg> = emptyList(),
+    val createOrgUrl: String? = null,
+    val linkGithubUrl: String? = null,
+) {
+    /** Signed in, and the site lets this account use Cloud: the only case Settings shows Cloud in. */
+    val available: Boolean get() = signedIn && open
+}
+
+/** Which servers can speak for Cloud (#254). The phone holds no Wain account of its own. */
+fun cloudServers(store: Store) = store.live.filter { store.serverState[it.id] == ConnState.Connected }.map { it.id }
+
+/** Every connected server's `cloud_orgs`, in order; one that didn't answer is left out, so an empty list means "no answer yet", never "closed". */
+suspend fun cloudAnswers(store: Store, servers: List<String>): List<Pair<String, CloudOrgs>> =
+    servers.mapNotNull { id -> runCatching { decodeOrNull<CloudOrgs>(store.call(id, "cloud_orgs")) }.getOrNull()?.let { id to it } }
+
+@Serializable
+data class CloudOrg(val id: String, val name: String)
+
+/** `cloud_github {org}`: the reader's own GitHub account and every owner the org holds. */
+@Serializable
+data class GitHubCard(val account: GitHubAccount? = null, val canManage: Boolean = false, val owners: List<GitHubOwner> = emptyList())
+
+@Serializable
+data class GitHubAccount(val login: String? = null)
+
+/** `repos` is `"all"`, a count of the chosen repos, or null while the app isn't reaching the owner. */
+@Serializable
+data class GitHubOwner(
+    val id: Long,
+    val login: String,
+    val type: String? = null,
+    val avatar: String? = null,
+    val state: String? = null,
+    val repos: JsonElement? = null,
+    val manageUrl: String? = null,
+) {
+    val connected: Boolean get() = state == "connected"
+}
+
+@Serializable
+data class GitHubRepo(val id: Long, val fullName: String)
+
+@Serializable
+data class GitHubRepos(val repos: List<GitHubRepo> = emptyList())
+
+/** Settings › Cloud's lines, apart so a test can read them. The same words as the desktop and iPhone. */
+object CloudText {
+    const val NOTE = "Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows."
+    const val NO_ORG = "Cloud belongs to an organization."
+    const val LINK_FIRST = "Link your GitHub account first."
+    const val DISCONNECT = "Cloud machines lose access to its repos. The Wain GitHub App stays installed on GitHub; remove it there if you want."
+    /** The phone knows no site of its own; this is the page every server's `cloud_orgs` names. */
+    const val LINK_GITHUB = "https://wainhq.com/app/link-github"
+
+    fun account(account: GitHubAccount?): String = when {
+        account == null -> "Not linked"
+        account.login != null -> "Linked as ${account.login}"
+        else -> "Linked"
+    }
+
+    /** "GitHub organization · All repositories", or Not connected once the app stops reaching it. */
+    fun owner(o: GitHubOwner): String {
+        if (!o.connected) return "Not connected"
+        val kind = if (o.type == "Organization") "GitHub organization" else "GitHub account"
+        val n = o.repos.double?.toInt()
+        return when {
+            o.repos.str == "all" -> "$kind · All repositories"
+            n != null -> "$kind · $n ${if (n == 1) "repository" else "repositories"}"
+            else -> kind
+        }
+    }
+
+    fun disconnect(owner: String, org: String) = "Disconnect $owner from $org?"
+
+    fun reposNote(org: String, count: Int) =
+        if (count == 1) "$org's Cloud machines can reach this one. Each task gets one of them."
+        else "$org's Cloud machines can reach these $count. Each task gets one of them."
+
+    /** A repo under its owner's heading, without the owner. */
+    fun repoName(fullName: String, owner: String) =
+        if (fullName.startsWith("$owner/", ignoreCase = true)) fullName.drop(owner.length + 1) else fullName
+
+    /** The desktop's hash of the org's id, so one org wears one colour everywhere. */
+    fun badge(id: String): Int {
+        var hash = 0
+        for (c in id) hash = hash * 31 + c.code
+        return (kotlin.math.abs(hash.toLong()) % 6).toInt()
+    }
+
+    /** The server's message, its repo in mono, and Link GitHub where unlinking was why. */
+    fun lost(lost: CloudGitHubLost, repoStyle: SpanStyle = SpanStyle(), linkStyle: SpanStyle = SpanStyle()): AnnotatedString = buildAnnotatedString {
+        val at = if (lost.repo.isEmpty()) -1 else lost.message.indexOf(lost.repo)
+        if (at < 0) append(lost.message) else {
+            append(lost.message.take(at))
+            withStyle(repoStyle.merge(SpanStyle(fontFamily = FontFamily.Monospace))) { append(lost.repo) }
+            append(lost.message.drop(at + lost.repo.length))
+        }
+        if (lost.reason == "unlinked") {
+            append(" ")
+            withLink(LinkAnnotation.Url(LINK_GITHUB, TextLinkStyles(linkStyle))) { append("Link GitHub") }
+        }
+    }
+}
+
+/** The desktop's six org badge colours, in its order. */
+private val badgeColours: List<Color>
+    get() = listOf(Wain.link, Wain.mark, Wain.add, Color(0xFF8E51FF), Color(0xFFF6339A), Color(0xFF0092B8))
+
+/** At 200% font the boards grow marks to 32 and stack the organization row. */
+@Composable
+private fun bigText() = LocalDensity.current.fontScale >= 1.6f
+
+/** An org's initial on its own colour, as Settings › Servers shows it on the desktop. */
+@Composable
+fun OrgBadge(org: CloudOrg) = OrgBadge(org.id, org.name, if (bigText()) 30.dp else 22.dp)
+
+/** An org's square: its first letter on the colour the desktop's `badgeOf` picks for it. */
+@Composable
+fun OrgBadge(id: String, name: String, side: Dp) {
+    Box(Modifier.size(side).clip(RoundedCornerShape(side * 0.27f)).background(badgeColours[CloudText.badge(id)]), contentAlignment = Alignment.Center) {
+        Text(name.trim().take(1).uppercase(), style = Wain.Font.footnoteStrong.copy(color = Wain.onPrimary, fontSize = (side.value * 0.55f).sp, lineHeight = (side.value * 0.64f).sp))
+    }
+}
+
+private fun open(context: Context, url: String?) {
+    url?.let { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it))) }
+}
+
+/** What Show repositories opens: one owner's repos, as one org sees them. */
+data class CloudReposPick(val server: String, val org: CloudOrg, val owner: GitHubOwner)
+
+/**
+ * Settings › Cloud: which Wain org, and its GitHub card. Read through the first connected server
+ * signed in to Wain; read again on coming back to the app, so a connect finished in the browser
+ * shows by itself, and every minute while open.
+ */
+@Composable
+fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
+    val store = LocalStore.current
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("cloud", Context.MODE_PRIVATE) }
+    val connected = cloudServers(store)
+    var server by remember { mutableStateOf<String?>(null) }
+    var orgs by remember { mutableStateOf<CloudOrgs?>(null) }
+    var picked by remember { mutableStateOf(prefs.getString("org", null)) }
+    var card by remember { mutableStateOf<GitHubCard?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var disconnecting by remember { mutableStateOf<GitHubOwner?>(null) }
+    var resumed by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    val org = orgs?.orgs?.let { all -> all.firstOrNull { it.id == picked } ?: all.firstOrNull() }
+
+    // The first connected server Cloud is open to. Servers answering with none (signed out, or closed to
+    // the account) close the page, as Settings then shows no Cloud; no answer, as while sockets come back
+    // from the browser, keeps what is shown.
+    LaunchedEffect(connected, resumed) {
+        val answers = cloudAnswers(store, connected)
+        val hit = answers.firstOrNull { it.second.available }
+        if (hit != null) {
+            server = hit.first
+            orgs = hit.second
+        } else if (answers.isNotEmpty()) back()
+    }
+    suspend fun read() {
+        val s = server ?: return
+        val o = org ?: return
+        runCatching { decodeOrNull<GitHubCard>(store.call(s, "cloud_github", jsonOf("org" to o.id))) }
+            .onSuccess { card = it; error = null }
+            .onFailure { error = sentence(it.message ?: "Couldn't read GitHub") }
+    }
+    // Every minute while open: a repo added on GitHub shows without a reopen.
+    LaunchedEffect(server, org?.id, resumed) {
+        while (true) {
+            read()
+            delay(60_000)
+        }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumed++ }
+
+    fun connect() {
+        val s = server ?: return
+        val o = org ?: return
+        busy = true
+        scope.launch {
+            runCatching { store.call(s, "cloud_github_connect", jsonOf("org" to o.id))["url"].str }
+                .onSuccess { open(context, it); error = null }
+                .onFailure { error = sentence(it.message ?: "Couldn't start the connect") }
+            busy = false
+        }
+    }
+
+    SettingsPage("Cloud", back) {
+        val got = orgs
+        when {
+            got != null && org == null -> NoOrg(got)
+            org != null -> {
+                RowGroup { OrgPicker(org, got?.orgs.orEmpty()) { picked = it; prefs.edit().putString("org", it).apply(); card = null; error = null } }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("GitHub", Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    val c = card
+                    if (c != null) RowGroup {
+                        AccountRow(c.account, link = { open(context, orgs?.linkGithubUrl) })
+                        for (owner in c.owners) {
+                            HorizontalDivider(color = Wain.hairline)
+                            OwnerRow(
+                                owner, c.canManage, busy,
+                                manage = { open(context, owner.manageUrl) },
+                                show = { server?.let { repos(CloudReposPick(it, org, owner)) } },
+                                disconnect = { disconnecting = owner },
+                                connect = ::connect,
+                            )
+                        }
+                        if (c.canManage) {
+                            HorizontalDivider(color = Wain.hairline)
+                            ConnectRow(linked = c.account != null, busy = busy, connect = ::connect)
+                        }
+                    } else if (error == null) {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 52.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(Modifier.size(20.dp), color = Wain.secondary, strokeWidth = 2.dp)
+                        }
+                    }
+                    Text(CloudText.NOTE, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                }
+            }
+        }
+        error?.let { Text(it, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+    }
+
+    disconnecting?.let { owner ->
+        AlertDialog(
+            onDismissRequest = { disconnecting = null },
+            containerColor = Wain.well,
+            title = { Text(CloudText.disconnect(owner.login, org?.name.orEmpty()), style = Wain.Font.body.copy(fontSize = 24.sp, lineHeight = 32.sp)) },
+            text = { Text(CloudText.DISCONNECT, style = Wain.Font.subhead.copy(color = Wain.secondary, fontSize = 14.sp)) },
+            confirmButton = {
+                TextButton({
+                    disconnecting = null
+                    val s = server
+                    val o = org
+                    if (s != null && o != null) scope.launch {
+                        runCatching { store.call(s, "cloud_github_disconnect", jsonOf("org" to o.id, "owner" to owner.id)) }
+                            .onSuccess { read() }
+                            .onFailure { error = sentence(it.message ?: "Couldn't disconnect") }
+                    }
+                }) { Text("Disconnect", style = Wain.Font.subhead.copy(color = Wain.destructive, fontSize = 14.sp, fontWeight = FontWeight.Medium)) }
+            },
+            dismissButton = { TextButton({ disconnecting = null }) { Text("Cancel", style = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)) } },
+        )
+    }
+}
+
+/** In no org: one card and the way on. */
+@Composable
+private fun NoOrg(orgs: CloudOrgs) {
+    val context = LocalContext.current
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(start = 20.dp, end = 20.dp, top = 28.dp, bottom = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(CloudText.NO_ORG, style = Wain.Font.body, textAlign = TextAlign.Center)
+        orgs.createOrgUrl?.let { url -> RowPill("Create organization", wide = true) { open(context, url) } }
+    }
+}
+
+@Composable
+private fun OrgPicker(org: CloudOrg, orgs: List<CloudOrg>, pick: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    // At 200% the name moves under its label, as the board draws it.
+    val stacked = bigText()
+    val picked: @Composable () -> Unit = {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OrgBadge(org)
+            Text(org.name, style = Wain.Font.body.copy(color = Wain.secondary))
+            Icon(Icons.Filled.ArrowDropDown, null, Modifier.size(20.dp), tint = Wain.secondary)
+        }
+    }
+    Box {
+        val row = Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable { open = true }
+            .semantics { contentDescription = "Organization, ${org.name}" }
+            .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 12.dp)
+        if (stacked) Column(row, verticalArrangement = Arrangement.spacedBy(4.dp)) { Text("Organization", style = Wain.Font.body); picked() }
+        else Row(row, verticalAlignment = Alignment.CenterVertically) { Text("Organization", Modifier.weight(1f), style = Wain.Font.body); picked() }
+        DropdownMenu(open, { open = false }, Modifier.width(204.dp), offset = DpOffset(176.dp, 0.dp), containerColor = Wain.well, shape = RoundedCornerShape(12.dp)) {
+            for (o in orgs) DropdownMenuItem(
+                text = { Text(o.name, style = Wain.Font.body) },
+                onClick = { open = false; pick(o.id) },
+                modifier = if (o.id == org.id) Modifier.background(Wain.text.copy(alpha = 0.1f)) else Modifier,
+                leadingIcon = { OrgBadge(o) },
+                trailingIcon = if (o.id == org.id) ({ Icon(Icons.Filled.Check, "Chosen", Modifier.size(20.dp), tint = Wain.text) }) else null,
+            )
+        }
+    }
+}
+
+/**
+ * One GitHub row: a 24dp mark (32 at 200%), a title over its state, and what it offers. `end` is
+ * 4 beside a 48dp button, so its icon lines up 16 in, as the board draws it.
+ */
+@Composable
+private fun GitHubRow(title: String, detail: String?, alarm: Boolean = false, dim: Boolean = false, end: Int = 4, onClick: (() -> Unit)? = null,
+                      lead: @Composable (Int) -> Unit, trailing: @Composable () -> Unit = {}) {
+    val big = bigText()
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = if (detail != null) 64.dp else 56.dp).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .alpha(if (dim) 0.38f else 1f).padding(start = 16.dp, end = end.dp, top = 12.dp, bottom = 12.dp),
+        verticalAlignment = if (big) Alignment.Top else Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Box(Modifier.padding(top = if (big) 4.dp else 0.dp), contentAlignment = Alignment.Center) { lead(if (big) 32 else 24) }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = Wain.Font.body)
+            detail?.let { Text(it, style = Wain.Font.footnote.copy(color = if (alarm) Wain.destructive else Wain.tertiary)) }
+        }
+        trailing()
+    }
+}
+
+@Composable
+private fun AccountRow(account: GitHubAccount?, link: () -> Unit) {
+    val context = LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    GitHubRow("Your GitHub account", CloudText.account(account), lead = {
+        Icon(Icons.Outlined.Person, null, Modifier.size(it.dp), tint = Wain.secondary)
+    }) {
+        // One link per Wain account: the site reads the first, so there is no "link another".
+        val login = account?.login
+        if (account == null) RowPill("Link GitHub", onClick = link)
+        else if (login != null) Box {
+            MoreButton("Your GitHub account options") { menu = true }
+            DropdownMenu(menu, { menu = false }, Modifier.width(220.dp), containerColor = Wain.well, shape = RoundedCornerShape(12.dp)) {
+                DropdownMenuItem(
+                    text = { Text("Open on GitHub", style = Wain.Font.body) },
+                    trailingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp), tint = Wain.secondary) },
+                    onClick = { menu = false; open(context, "https://github.com/$login") },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OwnerRow(owner: GitHubOwner, canManage: Boolean, busy: Boolean, manage: () -> Unit, show: () -> Unit, disconnect: () -> Unit, connect: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    GitHubRow(owner.login, CloudText.owner(owner), alarm = !owner.connected, lead = { Avatar(owner.avatar, it, owner.login) }) {
+        when {
+            owner.connected -> Box {
+                MoreButton("${owner.login} options") { menu = true }
+                DropdownMenu(menu, { menu = false }, Modifier.width(220.dp), containerColor = Wain.well, shape = RoundedCornerShape(12.dp)) {
+                    if (owner.manageUrl != null) DropdownMenuItem(
+                        text = { Text("Manage on GitHub", style = Wain.Font.body) },
+                        trailingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp), tint = Wain.secondary) },
+                        onClick = { menu = false; manage() },
+                    )
+                    DropdownMenuItem(text = { Text("Show repositories", style = Wain.Font.body) }, onClick = { menu = false; show() })
+                    if (canManage) {
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Wain.hairline)
+                        DropdownMenuItem(text = { Text("Disconnect", style = Wain.Font.body.copy(color = Wain.destructive)) }, onClick = { menu = false; disconnect() })
+                    }
+                }
+            }
+            canManage -> RowPill("Connect again", enabled = !busy, onClick = connect)
+        }
+    }
+}
+
+@Composable
+private fun ConnectRow(linked: Boolean, busy: Boolean, connect: () -> Unit) {
+    GitHubRow(
+        "Connect GitHub", if (linked) null else CloudText.LINK_FIRST, dim = !linked, end = 16,
+        onClick = if (linked && !busy) connect else null,
+        lead = { Icon(Icons.Filled.Add, null, Modifier.size(it.dp), tint = Wain.text) },
+    )
+}
+
+/** The row's ⋮: a 48dp target, its dots 32 at 200% as the board draws them. */
+@Composable
+private fun MoreButton(label: String, onClick: () -> Unit) {
+    IconButton(onClick) { Icon(Icons.Filled.MoreVert, label, Modifier.size(if (bigText()) 32.dp else 24.dp), tint = Wain.secondary) }
+}
+
+/** The near-white pill: Link GitHub and Connect again inside a row (12 in from its 4dp edge), Create organization wide in a card. */
+@Composable
+private fun RowPill(label: String, wide: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        Modifier.padding(end = if (wide) 0.dp else 12.dp).heightIn(min = 40.dp).clip(CircleShape).background(Wain.primary).clickable(enabled = enabled, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.38f).padding(horizontal = if (wide) 24.dp else 20.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = Wain.Font.subhead.copy(color = Wain.onPrimary, fontWeight = FontWeight.Medium, fontSize = 14.sp))
+    }
+}
+
+/** Show repositories: what the Wain GitHub App reaches on one owner, and GitHub's page for changing it. */
+@Composable
+fun CloudRepos(pick: CloudReposPick, back: () -> Unit) {
+    val store = LocalStore.current
+    val context = LocalContext.current
+    var repos by remember { mutableStateOf<List<GitHubRepo>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(pick) {
+        runCatching { decodeOrNull<GitHubRepos>(store.call(pick.server, "cloud_github_repos", jsonOf("org" to pick.org.id, "owner" to pick.owner.id)))?.repos.orEmpty() }
+            .onSuccess { repos = it }
+            .onFailure { error = sentence(it.message ?: "Couldn't read the repositories") }
+    }
+    SettingsPage("Repositories", back) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(pick.owner.login, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
+            val list = repos
+            when {
+                list != null -> {
+                    if (list.isNotEmpty()) RowGroup {
+                        list.forEachIndexed { i, r ->
+                            if (i > 0) HorizontalDivider(color = Wain.hairline)
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                Icon(Icons.Outlined.Folder, null, Modifier.size(24.dp), tint = Wain.secondary)
+                                Text(CloudText.repoName(r.fullName, pick.owner.login), style = Wain.Font.body.copy(fontFamily = FontFamily.Monospace, fontSize = 15.sp))
+                            }
+                        }
+                    }
+                    Text(CloudText.reposNote(pick.org.name, list.size), Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                }
+                error != null -> Text(error!!, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.destructive))
+                else -> Box(Modifier.fillMaxWidth().heightIn(min = 52.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(20.dp), color = Wain.secondary, strokeWidth = 2.dp)
+                }
+            }
+        }
+        pick.owner.manageUrl?.let { url -> RowGroup { SettingsRow("Change on GitHub", external = true) { open(context, url) } } }
+    }
+}
+
+/** A task's one line saying why GitHub stopped (#254): the repo in mono, Link GitHub where unlinking was why. */
+@Composable
+fun CloudLostLine(lost: CloudGitHubLost) {
+    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(Icons.Filled.Error, null, Modifier.padding(top = 1.dp).size(18.dp), tint = Wain.destructive)
+        Text(
+            CloudText.lost(lost, SpanStyle(color = Wain.text), SpanStyle(color = Wain.text, fontWeight = FontWeight.SemiBold, textDecoration = TextDecoration.Underline)),
+            style = Wain.Font.footnote.copy(color = Wain.secondary, lineHeight = 20.sp),
+        )
+    }
+}
