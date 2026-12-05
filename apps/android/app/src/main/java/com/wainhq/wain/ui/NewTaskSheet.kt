@@ -312,13 +312,20 @@ private fun BranchLine(task: NewTask, branches: BranchList, set: (BranchList) ->
     }
     switching?.let { b ->
         val n = branches.dirty
+        val label = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)
         AlertDialog(
             onDismissRequest = { switching = null },
-            containerColor = Wain.card,
-            title = { Text(if (n == 1) "1 uncommitted file" else "$n uncommitted files", style = Wain.Font.headline) },
-            text = { Text("Switching to $b. Bring moves them with you; Stash keeps them here, saved for later.", style = Wain.Font.subhead.copy(color = Wain.secondary)) },
-            confirmButton = { TextButton({ switching = null; checkout(b, false) }) { Text("Bring changes", color = Wain.text) } },
-            dismissButton = { TextButton({ switching = null; checkout(b, true) }) { Text("Stash changes", color = Wain.text) } },
+            containerColor = Wain.raised,
+            title = { Text(if (n == 1) "1 uncommitted file" else "$n uncommitted files", style = Wain.Font.body.copy(fontSize = 24.sp, lineHeight = 32.sp)) },
+            text = { Text("Switching to $b. Bring moves them with you; Stash keeps them here, saved for later.", style = Wain.Font.subhead.copy(color = Wain.secondary, fontSize = 14.sp)) },
+            // Stacked, as the board draws them: side by side, two long labels and Cancel crowd the row.
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    for ((text, stash) in listOf("Bring changes" to false, "Stash changes" to true, "Cancel" to null)) {
+                        TextButton({ switching = null; stash?.let { checkout(b, it) } }, Modifier.heightIn(min = 48.dp)) { Text(text, style = label) }
+                    }
+                }
+            },
         )
     }
 }

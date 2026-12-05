@@ -189,6 +189,13 @@ reads and drives it over the same WebSocket the desktop and iOS use
   refused and named), a picture in the image viewer, a video in place after
   `read_file` lets `/file` stream it, and anything else is shared out: its
   bytes where the server hands them over, else its path.
+- **A bot's attachments** (#301): under the Library (`BotAttachments.kt`),
+  every picture and recording in its chat, read back ten at a time with
+  `list_attachments`, newest session first; All, You and AI only where both
+  sides sent some. `model/Attachments.kt` is iOS's `attachments` and the
+  desktop's `sessionMedia` restated, so keep the three in step. A tool's
+  picture is named "Image" in a bot's chat: the bot read blanks the call that
+  named the file, and the kept copy is named by an id.
 
 Left for the tasks building on this: creating, editing or running a routine
 from the phone (the wire has list, pause and delete), the rest of Settings,
