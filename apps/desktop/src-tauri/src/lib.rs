@@ -135,6 +135,8 @@ pub mod boat;
 pub mod cloud;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_tasks;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod cloud_alerts;
 #[cfg(feature = "desktop")]
 pub mod file_picker;
 #[cfg(feature = "desktop")]

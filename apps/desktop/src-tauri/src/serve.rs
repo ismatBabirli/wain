@@ -705,6 +705,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
     tokio::spawn(crate::notify::run(sink.clone()));
+    tokio::spawn(crate::cloud_alerts::run());
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
     crate::org_link::keep_alive(sink.clone());
@@ -2597,6 +2598,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // card, asked of wainhq.com with this server's sign-in.
         cloud_orgs() => crate::cloud_settings::orgs().await;
         cloud_github(org: String) => crate::cloud_settings::github(org).await;
+        cloud_billing(org: String) => crate::cloud_settings::billing(org).await;
         cloud_github_connect(org: String) => crate::cloud_settings::connect(org).await;
         cloud_github_disconnect(org: String, owner: i64) => crate::cloud_settings::disconnect(org, owner).await;
         cloud_github_repos(org: String, owner: i64) => crate::cloud_settings::repos(org, owner).await;
