@@ -332,13 +332,15 @@ function PlanOption({
   const ring = here ? "shadow-[inset_0_0_0_1px_#FFFFFF59] light:shadow-[inset_0_0_0_1px_#00000040]" : "";
   // A move on a plan already paid for charges or schedules at once, with no
   // checkout page between, so it asks first.
+  // A cancelled plan has no renewal but still charges: the move undoes the cancel.
   const from = PLANS[current];
+  const until = renewsAt ?? endsAt;
   const ask =
-    !ctx?.subscribed || here || !renewsAt
+    !ctx?.subscribed || here || !until
       ? undefined
       : plan.priceCents > from.priceCents
         ? `Move ${org} to ${plan.name} now? It's charged at once, less what's left of ${from.name}, and ${plan.name}'s ${price(plan.includedCents)} of machine time is there straight away.`
-        : `Move ${org} to ${plan.name} on ${day(renewsAt)}? ${from.name} stays until then.`;
+        : `Move ${org} to ${plan.name} on ${day(until)}? ${from.name} stays until then.`;
   if (action && ctx) {
     return (
       <BuyCard ctx={ctx} purchase={{ plan: id }} ask={ask} className={`${blue ? BLUE : `${CARD} ${HOVER}`} ${ring} ${shape}`}>
