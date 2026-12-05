@@ -7,11 +7,21 @@ from droid import *  # noqa: F403
 AUTO = "Let Cloud tasks use your Anthropic API key without asking"
 
 
+def switch_on(words):
+    """The switch's state: the dump puts its name on a child of the checkable node, which TalkBack merges."""
+    held = None
+    for n in nodes():
+        if n.get("checkable") == "true":
+            held = n
+        elif words in (n.get("content-desc") or "") and held is not None:
+            return held.get("checked") == "true"
+    return None
+
+
 def wait_checked(words, want, timeout=20):
     end = time.time() + timeout
     while time.time() < end:
-        n = find(words, timeout=2)
-        if n is not None and n is not True and (n.get("checked") == "true") == want:
+        if switch_on(words) == want:
             return True
         time.sleep(1)
     return False

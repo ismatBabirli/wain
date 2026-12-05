@@ -293,15 +293,11 @@ private fun CloudKeyRow(account: CloudAccount, big: Boolean, setAuto: (Boolean) 
             Text(CloudText.keyDetail(account), style = Wain.Font.footnote.copy(color = Wain.tertiary))
         }
     }
-    // One node for TalkBack, named for its key, since "Auto" alone says nothing of which.
+    // The switch is named for its key, since "Auto" alone says nothing of which.
     val auto: @Composable () -> Unit = {
-        Row(
-            Modifier.semantics(mergeDescendants = true) { contentDescription = "Let Cloud tasks use your $title without asking" },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (big) 12.dp else 8.dp),
-        ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (big) 12.dp else 8.dp)) {
             Text("Auto", style = Wain.Font.subhead.copy(color = Wain.secondary))
-            PickSwitch(account.way == "key", set = setAuto)
+            PickSwitch(account.way == "key", modifier = Modifier.semantics { contentDescription = "Let Cloud tasks use your $title without asking" }, set = setAuto)
         }
     }
     val more: @Composable () -> Unit = {
