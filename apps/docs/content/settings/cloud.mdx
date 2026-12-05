@@ -1,13 +1,13 @@
 ---
 title: Cloud
-description: Connect your organization's GitHub to Wain Cloud, so a Cloud machine can reach your repos one repo at a time, and set up projects whose base lets Cloud tasks start installed and ready.
+description: See your organization's Wain Cloud plan, what it has left and what it spent this month, connect its GitHub so a Cloud machine can reach your repos one repo at a time, and set up projects whose base lets Cloud tasks start installed and ready.
 sidebar:
   order: 7
 ---
 
 Wain Cloud runs tasks on machines of their own. A Cloud machine reaches GitHub through the **Wain GitHub App**, for one repo and an hour at a time, renewed while the task runs. It can't change GitHub Actions workflows, and nothing on the machine keeps a GitHub token on disk.
 
-Cloud belongs to a Wain organization. The **Cloud** tab is where an organization connects its GitHub and sets up its projects.
+Cloud belongs to a Wain organization. The **Cloud** tab shows its plan and spend, and is where it connects its GitHub and sets up its projects.
 
 ## Where it is
 
@@ -16,6 +16,30 @@ Settings → Cloud. The tab shows once you're [signed in](/get-started/install#s
 With more than one organization, the menu at the top right picks which one you are looking at. It uses the same organization badges as the Servers tab.
 
 {/* screenshot: Settings → Cloud with the GitHub card */}
+
+## Plan
+
+The **Plan** card names the organization's plan and its price, for example "Plus · $20 a month, plus tax", with when it renews. Under it is what is left, in dollars and in hours at 4 vCPU, for example "$11.60 left" and "about 116 hours at 4 vCPU". On a paid plan a bar shows how much of the month's included time is used. Credit, if any, is shown beside it; it is spent once the included time is used up, and never expires.
+
+**Change plan** and **Add credit** open the organization's Billing page on wainhq.com. Buying happens there, never in the app. Only an owner or admin of the organization has these buttons; a member sees the same card with "Ask an admin of Plorigo to change the plan."
+
+An organization on Free with its trial unused gets **Try Cloud: $5 free** instead, with "A $1 card check, refunded at once."
+
+The card warns in one strip at a time:
+
+- At 80% of the month's time: how much is left and about how many hours.
+- At $0: the organization is out of Cloud time and its Cloud machines are paused.
+- With no plan and no credit, 7 days and then 1 day before the organization's saved Cloud tasks and bots on Cloud are deleted. A plan or credit before then keeps them.
+
+When a plan is set to end, the card says so, for example "Plus ends 31 Dec. Plorigo moves to Free and keeps its credit."
+
+## Usage
+
+Once the month has spent anything, the **Usage** card shows it in dollars and hours, with a bar per day. Below that is the time and cost on each machine size, then the three tasks or bots that spent the most. **Show all** lists every one.
+
+## Alerts
+
+Wain tells owners and admins once when the organization reaches 80% of its month and when it reaches $0, and anyone with a Cloud task there 7 days and 1 day before its saved work is deleted. A member whose task paused at $0 hears about that too. Each shows once: as a card in the window, or as a notification while Wain is in the background. **Open** goes to this tab. They follow the **Messages to me** switch in [Notifications](/settings/notifications).
 
 ## GitHub
 
@@ -94,4 +118,4 @@ When Cloud is picked for a new task and the repo has no base, a line above the c
 
 ## On iPhone and Android
 
-Settings → Cloud's GitHub card is on the phones too: open the machines menu, then Settings → Cloud. Projects are on the desktop app for now. The phone has no Wain account of its own, so it reads Cloud through the first paired machine that is signed in to Wain. Settings shows the Cloud row only once such a machine says Cloud is open to its account. The card, menus and words are the desktop's. Connect GitHub and Link GitHub open GitHub or wainhq.com in the browser, and the card updates when you come back to the app.
+Settings → Cloud's GitHub card is on the phones too: open the machines menu, then Settings → Cloud. The Plan and Usage cards, their alerts and Projects are on the desktop app for now. The phone has no Wain account of its own, so it reads Cloud through the first paired machine that is signed in to Wain. Settings shows the Cloud row only once such a machine says Cloud is open to its account. The card, menus and words are the desktop's. Connect GitHub and Link GitHub open GitHub or wainhq.com in the browser, and the card updates when you come back to the app.

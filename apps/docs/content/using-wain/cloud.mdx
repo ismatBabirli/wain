@@ -37,6 +37,8 @@ Open **New task** and click the machine, just after **+** under the message box.
 - **Which organization pays?** comes up when two of your organizations hold the repository: Cloud reads "2 organizations", and pointing at it lists each with its plan and what it has left. Wain remembers the answer for that repository.
 - With Cloud picked, the button shows the size, for example "Cloud 8 16" for 8 vCPUs and 16 GB.
 
+When the organization has used 80% of its month, the Cloud row ends with **80% used**.
+
 The Cloud row is greyed, with the reason in place of the balance, when Cloud can't start the task: the organization has no plan, is out of Cloud time, or already has as many machines awake as it may. A manager of the organization gets **See plans** beside "No plan", or **Try Cloud: $5 free** while its trial is open. When no organization has connected the repository's GitHub owner, the row offers **Connect GitHub**, which opens GitHub to install Wain's app.
 
 When the checkout you are on holds work GitHub doesn't, a line under the message box says so, for example "2 unpushed commits and 3 changed files on This Mac won't come along." Push first if the task needs them.
@@ -45,6 +47,7 @@ On a Cloud task:
 
 - The machine's size and state sit at the right of the title bar. Click them to see who pays and the time and cost so far.
 - When the machine's disk is full, the chat says "The disk is full" with its size.
+- When the organization runs out of Cloud time, the machine pauses and the chat ends with "Paused: Plorigo is out of Cloud time." An owner or admin gets **Add credit** and **Change plan** beside it, which open wainhq.com. The task carries on once the organization has time again.
 - Settling the task deletes its machine. If the machine holds unpushed commits or changed files, Wain asks first: **Keep it** or **Delete anyway**. The task and its chat stay either way.
 
 ## On iPhone and Android

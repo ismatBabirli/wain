@@ -124,6 +124,11 @@ function Demo() {
     pushNotice({ sessionId: "c", kind: "completed", label: "Ready to merge" });
     pushNotice({ sessionId: "d", kind: "failed", label: "Crashed" });
   };
+  // The texts `billingAlert` gives for Chatale AI at 80% and Plorigo a day before deletion.
+  const raiseCloud = () => {
+    pushNotice({ sessionId: "org-chatale", kind: "cloud", label: "Chatale AI", detail: "Chatale AI has used 80% of its Cloud time this month: $0.90 left, about 9 hours at 4 vCPU." });
+    pushNotice({ sessionId: "org-plorigo", kind: "cloud", label: "Plorigo", detail: "Tomorrow, 5 Jan, Plorigo's saved Cloud tasks and bots on Cloud will be deleted." });
+  };
 
   return (
     <TooltipProvider>
@@ -202,11 +207,14 @@ function Demo() {
           <button type="button" data-testid="raise" className="rounded-md border border-border px-2 py-1 text-ui" onClick={raise}>
             Raise one of each kind
           </button>
+          <button type="button" data-testid="raise-cloud" className="rounded-md border border-border px-2 py-1 text-ui" onClick={raiseCloud}>
+            Raise Cloud alerts
+          </button>
         </section>
 
         <pre data-testid="log" className="text-xs text-muted-foreground">{lines.join("\n") || "no writes yet"}</pre>
       </div>
-      <NoticeStack onSelect={() => {}} onOpenPr={() => {}} onOpenDrafts={() => {}} onDeleteWorktree={() => {}} />
+      <NoticeStack onSelect={() => {}} onOpenPr={() => {}} onOpenDrafts={() => {}} onOpenCloud={() => {}} onDeleteWorktree={() => {}} />
     </TooltipProvider>
   );
 }
