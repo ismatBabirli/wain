@@ -6,7 +6,8 @@
 #   WAIN_SERVE=<wain-serve> SIM=<simulator id> apps/ios/WainUITests/cloud-proof/proof.sh ios light|dark [large]
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
-# TEST=CloudProjectsTests (iOS) or TEST=projects (Android) runs the Projects pass (#259) instead.
+# TEST=CloudProjectsTests (iOS) or TEST=projects (Android) runs the Projects pass (#259) instead,
+# and TEST=CloudBoatTests (iOS) or TEST=boat (Android) the reader's own Boat (#260).
 #
 # WAIN_SERVE is `cargo build --no-default-features --features serve --bin wain-serve` from
 # apps/desktop/src-tauri. Android wants the debug app installed on the one running emulator,
@@ -46,6 +47,9 @@ case $1 in
       -only-testing:WainUITests/${TEST:-CloudTasksTests} > "$LOG" 2>&1
     grep -E "error:|Test Case .*(passed|failed)" "$LOG" ;;
   android)
-    if [ "${TEST:-}" = projects ]; then python3 "$HERE/android_projects.py" "$2" ${3:+"$3"}; else python3 "$HERE/android.py" "$2" ${3:+"$3"}; fi ;;
+    case ${TEST:-} in
+      projects|boat) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
+      *) python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
+    esac ;;
   *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;
 esac

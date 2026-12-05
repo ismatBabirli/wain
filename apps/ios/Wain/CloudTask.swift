@@ -6,7 +6,8 @@ import Observation
 // no Wain account, so it asks the server that does (`cloud_state`,
 // `place_cloud_task`, `cloud_machines`, `wake_cloud_machine`, and Settings →
 // Cloud's `cloud_github`/`cloud_github_repos`), and reaches each task's machine
-// through that server's relay, where `machines_shared` marks it `cloud`.
+// through that server's relay, where `machines_shared` marks it `cloud`. The
+// reader's own Boat (#260) comes the same way, as `cloud_boat`.
 
 struct CloudRefusal: Decodable, Hashable {
     let code: String
@@ -46,8 +47,43 @@ struct CloudState: Decodable {
     let sizes: [CloudSize]?
     let defaultSize: String?
     let lastSize: String?
+    /// The size last picked on the reader's own Boat (#260).
+    let lastBoatSize: String?
     let orgs: [CloudOrg]?
     let repo: CloudRepoState?
+}
+
+/// `cloud_boat` (#260): the reader's own Boat account, null until one is connected, whether
+/// Sign in with Boat and tasks on a Boat are set up on the site, and the Cloud terms in force
+/// with whether the reader accepted them. A site from before the terms sends none.
+struct BoatState: Decodable {
+    struct Terms: Decodable { let version: String; let accepted: Bool }
+    let signIn: Bool?
+    let available: Bool?
+    let terms: Terms?
+    let boat: BoatAccount?
+}
+
+struct BoatAccount: Decodable, Hashable {
+    struct Account: Decodable, Hashable { let id: String; let name: String }
+    /// Boat refused the key, or the sign-in ended: only connecting again helps.
+    struct Broken: Decodable, Hashable { let reason: String; let message: String }
+    let way: String
+    let account: Account
+    let broken: Broken?
+    /// Boat didn't answer just now, which changes nothing on the connection.
+    let unreachable: Bool?
+    /// Cloud's sizes Boat offers this account, or null where it didn't say.
+    let sizes: [String]?
+    let tasks: [BoatTask]?
+}
+
+/// A task with its machine on the reader's Boat, as Remove lists it.
+struct BoatTask: Decodable, Hashable, Identifiable {
+    let id: String
+    let repo: String
+    let title: String?
+    let state: String
 }
 
 /// One task's machine as `cloud_machines` lists it: never its address or token.
@@ -63,6 +99,10 @@ struct CloudMachine: Decodable, Hashable, Identifiable {
     let state: String?
     let phase: String
     let pausedFor: String?
+    /// `boat` on the reader's own Boat account (#260), which bills it.
+    let host: String?
+    /// Set on a Boat machine while Wain can't use that Boat: removed, or its key or sign-in refused.
+    let unreachable: CloudRefusal?
     let seconds: Double?
     let cents: Double?
     let perHourCents: Double?
@@ -93,6 +133,17 @@ struct CloudRow: Equatable {
     /// The repo's owner is held by none of the reader's orgs: Connect GitHub.
     let connect: Bool
     let org: CloudOrg?
+}
+
+/// The machine menu's Your Boat row (#260): its second line, whether it can be picked, and
+/// whether Fix, which opens Settings → Cloud, is what helps. `org` is whose GitHub access
+/// clones the repo; Boat bills nobody, so an org's plan or credit never greys it.
+struct BoatRow: Equatable {
+    let line: String
+    let greyed: Bool
+    let fix: Bool
+    let org: CloudOrg?
+    let sizes: [String]
 }
 
 /// The words every Cloud surface draws, kept apart from the views so both phones agree.
@@ -176,10 +227,54 @@ enum CloudText {
         return CloudRow(line: "\(org.name) · \(dollars(org.leftCents ?? 0)) left", greyed: false, connect: false, org: org)
     }
 
+    static let billedByBoat = "Billed by Boat"
+    static let couldntReachBoat = "Couldn't reach Boat"
+    static let removeOnly = "Remove only keeps those machines on Boat, and the tasks can't reach them until you connect again."
+    // TODO(#260): the Cloud terms step, once its boards are drawn: show the terms and send their
+    // version with the connect. Until then a reader who hasn't accepted them is told this.
+    static let termsFirst = "Accept the Wain Cloud terms to connect your Boat."
+
+    /// Settings → Cloud's Boat row: who it is connected as, why it broke, or not connected.
+    static func boatDetail(_ a: BoatAccount?) -> String {
+        guard let a else { return "Not connected" }
+        if let broken = a.broken { return broken.message }
+        let who = "Connected as \(a.account.name)"
+        return a.unreachable == true ? "\(who) · \(couldntReachBoat)" : who
+    }
+
+    /// "2 tasks have machines on your Boat.": the Remove confirm's line.
+    static func boatTasks(_ n: Int) -> String {
+        n == 1 ? "1 task has its machine on your Boat." : "\(n) tasks have machines on your Boat."
+    }
+
+    /// The Your Boat row, the desktop's `boatRow`: hidden with no connection, Boat not set up on
+    /// the site, or a repo none of the reader's orgs holds (the Cloud row says why); greyed with
+    /// Fix where only connecting again helps; greyed alone while Boat doesn't answer.
+    static func boatRow(_ b: BoatState?, _ s: CloudState?) -> BoatRow? {
+        guard let account = b?.boat, b?.available == true, let s, s.signedIn, s.repo?.refused == nil else { return nil }
+        let orgs = s.orgs ?? []
+        let holders = s.repo.map { r in orgs.filter { (r.orgIds ?? []).contains($0.id) } } ?? orgs
+        guard let first = holders.first else { return nil }
+        let org = holders.first { $0.id == s.repo?.payer } ?? first
+        if let broken = account.broken { return BoatRow(line: broken.message, greyed: true, fix: true, org: org, sizes: []) }
+        guard account.unreachable != true, let sizes = account.sizes else {
+            return BoatRow(line: couldntReachBoat, greyed: true, fix: false, org: org, sizes: [])
+        }
+        if sizes.isEmpty { return BoatRow(line: "Boat offers none of Cloud's sizes", greyed: true, fix: false, org: org, sizes: []) }
+        return BoatRow(line: billedByBoat, greyed: false, fix: false, org: org, sizes: sizes)
+    }
+
+    /// The size a Boat pick starts on: the last picked on the Boat where Boat still offers it,
+    /// else Cloud's default where offered, else the first.
+    static func boatSize(_ s: CloudState?, _ sizes: [String]) -> String? {
+        [s?.lastBoatSize, s?.defaultSize].compactMap { $0 }.first { sizes.contains($0) } ?? sizes.first
+    }
+
     /// The header's state word. `local` is the phone's own: a wake or a start under way.
     static func state(_ m: CloudMachine?, local: String? = nil) -> String {
         if let local { return local }
         guard let m else { return "Starting" }
+        if m.unreachable != nil, m.phase != "deleted" { return "Can't reach" }
         switch m.phase {
         case "awake": return m.state == "starting" ? "Starting" : "Awake"
         case "paused": return m.pausedFor == "no_credit" ? "Paused: out of Cloud time" : "Paused"
@@ -190,11 +285,15 @@ enum CloudText {
     }
 
     /// Time awake and cost so far, counted on from the read while it runs: "Awake 2 h 10 min · $0.43".
+    /// On the reader's Boat, which bills it, no cost, and only while awake.
     static func spend(_ m: CloudMachine, since read: Date, now: Date = .now) -> String {
+        if let unreachable = m.unreachable { return unreachable.message }
         let running = m.phase == "awake" && m.state != "starting"
         let extra = running ? max(0, now.timeIntervalSince(read)) : 0
+        let awake = "Awake \(duration((m.seconds ?? 0) + extra))"
+        if m.host == "boat" { return m.phase == "awake" ? awake : "Wakes on your next message" }
         let cents = (m.cents ?? 0) + (m.perHourCents ?? 0) * extra / 3600
-        return "Awake \(duration((m.seconds ?? 0) + extra)) · \(dollars(cents))"
+        return "\(awake) · \(dollars(cents))"
     }
 
     /// A saved task's line once its org is inside the 7-day warning, or a deleted one's.
@@ -249,6 +348,8 @@ final class CloudStart: Identifiable {
     let repo: String
     let org: String?
     let size: String
+    /// `boat` for a task on the reader's own Boat (#260), nil on Wain Cloud.
+    let host: String?
     let prompt: String
     let title: String
     let harness: String
@@ -260,12 +361,14 @@ final class CloudStart: Identifiable {
     var placed: PlacedCloudTask?
     var landed: SessionKey?
 
-    init(id: String, server: UUID, repo: String, org: String?, size: String, prompt: String, harness: String, picks: [String: JSON]) {
+    init(id: String, server: UUID, repo: String, org: String?, size: String, host: String? = nil, prompt: String, harness: String,
+         picks: [String: JSON]) {
         self.id = id
         self.server = server
         self.repo = repo
         self.org = org
         self.size = size
+        self.host = host
         self.prompt = prompt
         self.harness = harness
         self.picks = picks
@@ -320,6 +423,9 @@ final class CloudModel {
     /// "Waking" or "Restoring" while a wake is out, by machine id.
     private(set) var waking: [String: String] = [:]
     private(set) var starts: [String: CloudStart] = [:]
+    /// The reader's own Boat (#260), as the account's server last told it.
+    private(set) var boat: BoatState?
+    private var boatRead = Date.distantPast
 
     /// Asks each direct server for `cloud_state` until one is signed in. A server from before
     /// Cloud answers `unknown command`, and one whose account Cloud isn't open to answers the
@@ -331,11 +437,29 @@ final class CloudModel {
             if let read: CloudState = try? await store.call(id, "cloud_state", args, timeout: .seconds(30)), read.signedIn {
                 server = id
                 state = read
+                await loadBoat(store)
                 return
             }
         }
         server = nil
         state = nil
+        boat = nil
+    }
+
+    /// The reader's own Boat (#260), from `on` or the account's server, at most every 30 seconds
+    /// unless `fresh`, since a revoked key moves nothing here. A refusal (an older server, Cloud
+    /// not open to the account) reads as no Boat, so nothing Boat is drawn.
+    func loadBoat(_ store: Store, on: UUID? = nil, fresh: Bool = false) async {
+        guard let id = on ?? server else { return }
+        guard fresh || Date.now.timeIntervalSince(boatRead) > 30 else { return }
+        boatRead = .now
+        boat = try? await store.call(id, "cloud_boat", timeout: .seconds(30))
+    }
+
+    /// An answer the server gave elsewhere: a key saved, a test, a remove.
+    func setBoat(_ next: BoatState?) {
+        boat = next
+        boatRead = .now
     }
 
     /// Every org's repos, through each connected owner on its GitHub card. A failed org lists none.

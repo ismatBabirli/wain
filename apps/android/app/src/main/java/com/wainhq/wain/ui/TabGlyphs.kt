@@ -107,3 +107,7 @@ fun DrawScope.gearGlyph(c: Color) {
     drawCircle(c, 3f, Offset(12f, 12f), style = Stroke(1.8f))
     line("M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1", c)
 }
+
+/** The reader's own Boat (#260): two sails over a hull, filled, as iOS's `BoatGlyph`. */
+fun DrawScope.boatGlyph(c: Color) =
+    drawPath(path("M11.2 2.8V14.8H4.6ZM12.8 5.6V14.8H18.4ZM2.6 16.6H21.4L19.1 20.2Q18.6 20.95 17.75 20.95H6.25Q5.4 20.95 4.9 20.2Z"), c)

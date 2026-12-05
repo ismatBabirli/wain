@@ -99,6 +99,16 @@ extension CloudText {
 
     static func disconnect(_ owner: String, from org: String) -> String { "Disconnect \(owner) from \(org)?" }
 
+    static let boatKeyNote = "It's kept in your Vault. Tasks you run on your Boat use it, and Boat bills you for them."
+
+    /// Under Your accounts: the Boat is the reader's, whichever org's page is open.
+    static func yours(_ org: String) -> String { "These are yours, not \(org)'s. Boat bills you for tasks on your Boat." }
+
+    /// The Remove confirm's message: how many tasks, each by name, and what Remove only means.
+    static func removeBoat(_ tasks: [BoatTask]) -> String {
+        ([boatTasks(tasks.count)] + tasks.map { $0.title ?? $0.repo } + ["", removeOnly]).joined(separator: "\n")
+    }
+
     static func reposNote(org: String, count: Int) -> String {
         count == 1 ? "\(org)'s Cloud machines can reach this one. Each task gets one of them."
             : "\(org)'s Cloud machines can reach these \(count). Each task gets one of them."
@@ -163,6 +173,10 @@ struct CloudSettings: View {
     @State private var error: String?
     @State private var busy = false
     @State private var disconnecting: GitHubOwner?
+    @State private var askingKey = false
+    @State private var boatKey = ""
+    /// Remove's keep-or-delete question, with the tasks whose machines are on the Boat.
+    @State private var removing: [BoatTask]?
 
     private var org: CloudOrg? {
         let all = orgs?.orgs ?? []
@@ -179,6 +193,7 @@ struct CloudSettings: View {
                 } else if let org {
                     RowGroup { picker(org) }
                     github(org)
+                    boat(org)
                     if let server { CloudProjectsGroup(server: server, org: org) }
                 }
                 if let error {
@@ -194,6 +209,7 @@ struct CloudSettings: View {
         .navigationTitle("Cloud")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: connectedServers) { await loadOrgs() }
+        .task(id: server) { await store.cloud.loadBoat(store, on: server, fresh: true) }
         .task(id: "\(server?.uuidString ?? "")|\(org?.id ?? "")") {
             // Every minute while open: a repo added on GitHub shows without a reopen.
             while !Task.isCancelled {
@@ -202,7 +218,23 @@ struct CloudSettings: View {
             }
         }
         .onChange(of: phase) { _, now in
-            if now == .active { Task { await loadOrgs(); await loadCard() } }
+            // Sign in with Boat ends in the browser too.
+            if now == .active { Task { await loadOrgs(); await loadCard(); await store.cloud.loadBoat(store, on: server, fresh: true) } }
+        }
+        .alert("Add a Boat API key", isPresented: $askingKey) {
+            SecureField("API key", text: $boatKey)
+            Button("Cancel", role: .cancel) { boatKey = "" }
+            Button("Save") { Task { await saveBoatKey() } }
+        } message: {
+            Text(CloudText.boatKeyNote)
+        }
+        .confirmationDialog("Remove your Boat?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            titleVisibility: .visible, presenting: removing) { _ in
+            Button("Delete their machines and remove", role: .destructive) { Task { await removeBoat("delete") } }
+            Button("Remove only") { Task { await removeBoat("keep") } }
+            Button("Cancel", role: .cancel) {}
+        } message: { tasks in
+            Text(CloudText.removeBoat(tasks))
         }
         .confirmationDialog(CloudText.disconnect(disconnecting?.login ?? "", from: org?.name ?? ""),
                             isPresented: Binding(get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }),
@@ -285,6 +317,65 @@ struct CloudSettings: View {
             }
             Text(CloudText.note).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m)
         }
+    }
+
+    /// Your accounts (#260): the reader's own Boat, drawn to "Cloud 7 · Your own Boat" on
+    /// "iPhone — tabs". Nothing until the server answers, and nothing where it won't (an older
+    /// server, Cloud not open to the account).
+    @ViewBuilder private func boat(_ org: CloudOrg) -> some View {
+        if let state = store.cloud.boat {
+            let account = state.boat
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                Text("Your accounts").font(Theme.Font.footnote).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.m)
+                RowGroup {
+                    row(title: "Boat", detail: CloudText.boatDetail(account), alarm: account?.broken != nil) {
+                        BoatGlyph().fill(Theme.secondary).frame(width: 22, height: 22)
+                    } trailing: {
+                        if account != nil {
+                            Menu {
+                                Button { Task { await testBoat() } } label: { Label("Test", systemImage: "checkmark.circle") }
+                                Button(role: .destructive) { Task { await askRemove() } } label: { Label("Remove", systemImage: "trash") }
+                            } label: { moreGlyph }
+                            .accessibilityLabel("Boat options")
+                            .disabled(busy)
+                        }
+                    }
+                    if account == nil {
+                        if state.signIn == true {
+                            RowDivider(inset: 0)
+                            boatAction("Sign in with Boat") { SignInGlyph().stroke(Theme.text, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)) } do: {
+                                Task { await signInBoat() }
+                            }
+                        }
+                        RowDivider(inset: 0)
+                        boatAction("Use an API key") { Image(systemName: "plus").font(.system(size: 18)) } do: { askKey() }
+                    } else if account?.broken != nil {
+                        RowDivider(inset: 0)
+                        boatAction("Connect again") { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .medium)) } do: {
+                            if account?.way == "sign_in" { Task { await signInBoat() } } else { askKey() }
+                        }
+                    }
+                }
+                Text(CloudText.yours(org.name)).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m)
+            }
+        }
+    }
+
+    /// A row that is one action: its 22pt mark and its words, 44pt as the board draws it.
+    private func boatAction<Mark: View>(_ title: String, @ViewBuilder mark: () -> Mark, do action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Space.m) {
+                mark().foregroundStyle(Theme.text).frame(width: 22, height: 22)
+                Text(title).font(Theme.Font.body).foregroundStyle(Theme.text).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, Theme.Space.l)
+            .padding(.trailing, 14)
+            .padding(.vertical, 11)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(RowButtonStyle())
+        .disabled(busy)
     }
 
     private func accountRow(_ account: GitHubCard.Account?) -> some View {
@@ -426,11 +517,105 @@ struct CloudSettings: View {
         }
     }
 
+    // MARK: Your Boat
+
+    /// Connecting needs the Cloud terms accepted first (#260); a site from before them sends none.
+    private func termsAccepted() -> Bool {
+        guard store.cloud.boat?.terms?.accepted == false else { return true }
+        // TODO(#260): the terms step goes here once its boards are drawn (see CloudText.termsFirst).
+        error = CloudText.termsFirst
+        Haptic.error()
+        return false
+    }
+
+    private func askKey() {
+        guard termsAccepted() else { return }
+        boatKey = ""
+        askingKey = true
+    }
+
+    /// The key goes to the site's Vault through the server and is never kept here. Boat refusing
+    /// it saves nothing, and the site's line says why.
+    private func saveBoatKey() async {
+        let key = boatKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        boatKey = ""
+        guard let server, !key.isEmpty else { return }
+        await boatCall { store.cloud.setBoat(try await store.call(server, "cloud_boat_key", ["key": .string(key)], as: BoatState.self)) }
+    }
+
+    /// Boat's sign-in in the browser; coming back reads the Boat again.
+    private func signInBoat() async {
+        guard termsAccepted(), let server else { return }
+        struct Started: Decodable { let url: String }
+        await boatCall {
+            let started = try await store.call(server, "cloud_boat_connect", as: Started.self)
+            if let url = URL(string: started.url) { openURL(url) }
+        }
+    }
+
+    private func testBoat() async {
+        guard let server else { return }
+        await boatCall { store.cloud.setBoat(try await store.call(server, "cloud_boat_test", as: BoatState.self)) }
+    }
+
+    /// With tasks on the Boat, asks whether to keep their machines. The held list can be 30
+    /// seconds old, so a refusal reads the Boat again and asks where tasks turned up.
+    private func askRemove() async {
+        if let tasks = store.cloud.boat?.boat?.tasks, !tasks.isEmpty {
+            removing = tasks
+            return
+        }
+        await removeBoat(nil)
+        if error != nil, let tasks = store.cloud.boat?.boat?.tasks, !tasks.isEmpty {
+            error = nil
+            removing = tasks
+        }
+    }
+
+    private func removeBoat(_ machines: String?) async {
+        guard let server else { return }
+        await boatCall { _ = try await store.call(server, "cloud_boat_remove", ["machines": JSON(machines)], as: JSON.self) }
+        await store.cloud.loadBoat(store, on: server, fresh: true)
+    }
+
+    private func boatCall(_ work: () async throws -> Void) async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await work()
+            error = nil
+        } catch let e {
+            Haptic.error()
+            error = sentence(e.localizedDescription)
+        }
+    }
+
     /// A menu's icon is an image, so the badge is drawn into one.
     @MainActor private func badgeImage(_ org: CloudOrg) -> UIImage {
         let renderer = ImageRenderer(content: OrgBadge(org: org).environment(\.colorScheme, scheme))
         renderer.scale = 3
         return renderer.uiImage?.withRenderingMode(.alwaysOriginal) ?? UIImage()
+    }
+}
+
+/// Sign in with Boat's mark: an arrow into a door, on a 24-unit grid, stroked by the caller.
+struct SignInGlyph: Shape {
+    func path(in r: CGRect) -> Path {
+        let s = r.width / 24
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + x * s, y: r.minY + y * s) }
+        var p = Path()
+        p.move(to: pt(14, 4))
+        p.addLine(to: pt(17.5, 4))
+        p.addQuadCurve(to: pt(20, 6.5), control: pt(20, 4))
+        p.addLine(to: pt(20, 17.5))
+        p.addQuadCurve(to: pt(17.5, 20), control: pt(20, 20))
+        p.addLine(to: pt(14, 20))
+        p.move(to: pt(4, 12))
+        p.addLine(to: pt(14.5, 12))
+        p.move(to: pt(10.5, 8))
+        p.addLine(to: pt(14.5, 12))
+        p.addLine(to: pt(10.5, 16))
+        return p
     }
 }
 

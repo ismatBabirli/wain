@@ -12,6 +12,7 @@ import {
   boatAuthorize,
   boatCallback,
   boatConnectUrl,
+  boatDevice,
   boatStatus,
   countBoatRefused,
   countBoatStart,
@@ -126,7 +127,7 @@ export const startRoute = userRoute(async (req, cloud, userId) => {
     const started = await startMachine(cloud, userId, requestOrigin(req), body, undefined, req.headers);
     countKeySignIn(started.signIn, req.headers);
     if (started.machine.host === "boat") {
-      countBoatStart(isSize(body?.size) ? body.size : DEFAULT_MACHINE, (await appKindFor(bearer(req))) ?? "unknown", req.headers);
+      countBoatStart(isSize(body?.size) ? body.size : DEFAULT_MACHINE, boatDevice(body?.device, await appKindFor(bearer(req))), req.headers);
     }
     return started;
   } catch (e) {

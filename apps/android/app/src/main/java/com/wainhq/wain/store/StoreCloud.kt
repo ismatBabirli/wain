@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.wainhq.wain.model.BoatState
 import com.wainhq.wain.model.CloudMachine
 import com.wainhq.wain.model.CloudOrgRepos
 import com.wainhq.wain.model.CloudState
@@ -40,6 +41,8 @@ class CloudStart(
     val prompt: String,
     val harness: String,
     val picks: Array<Pair<String, Any?>>,
+    /** `boat` for a task on the reader's own Boat (#260), null on Wain Cloud. */
+    val host: String? = null,
 ) {
     enum class Step(val wire: String) { Machine("machine"), Clone("clone"), Agent("agent") }
     enum class StepState { Waiting, Running, Done, Failed }
@@ -113,11 +116,24 @@ class CloudModel {
     /** "Waking" or "Restoring" while a wake is out, by machine id. */
     val waking = mutableStateMapOf<String, String>()
     val starts = mutableStateMapOf<String, CloudStart>()
+    /** The reader's own Boat (#260), as the account's server last told it. */
+    var boat by mutableStateOf<BoatState?>(null)
+        private set
+    private var boatRead = 0L
 
     internal fun found(id: String?, read: CloudState?) {
         server = id
         state = read
+        if (id == null) boat = null
     }
+
+    /** An answer the server gave: a read, a key saved, a test, a remove. */
+    fun heardBoat(next: BoatState?) {
+        boat = next
+        boatRead = System.currentTimeMillis()
+    }
+
+    internal fun boatStale(): Boolean = System.currentTimeMillis() - boatRead > 30_000
 
     internal fun listed(read: List<CloudMachine>) {
         machines.clear()
@@ -156,9 +172,23 @@ suspend fun Store.refreshCloud(repo: String?) {
     val order = (listOfNotNull(cloud.server) + direct.map { it.id }).distinct()
     for (id in order) {
         val read = runCatching { decodeOrNull<CloudState>(call(id, "cloud_state", jsonOf("repo" to repo), 30_000)) }.getOrNull()
-        if (read?.signedIn == true) return cloud.found(id, read)
+        if (read?.signedIn == true) {
+            cloud.found(id, read)
+            return loadBoat()
+        }
     }
     cloud.found(null, null)
+}
+
+/**
+ * The reader's own Boat (#260), from `on` or the account's server, at most every 30 seconds unless
+ * `fresh`, since a revoked key moves nothing here. A refusal (an older server, Cloud not open to the
+ * account) reads as no Boat, so nothing Boat is drawn.
+ */
+suspend fun Store.loadBoat(on: String? = null, fresh: Boolean = false) {
+    val id = on ?: cloud.server ?: return
+    if (!fresh && !cloud.boatStale()) return
+    cloud.heardBoat(runCatching { decodeOrNull<BoatState>(call(id, "cloud_boat", timeoutMs = 30_000)) }.getOrNull())
 }
 
 /** Every org's repos, through each connected owner on its GitHub card. A failed org lists none. */
@@ -231,7 +261,7 @@ suspend fun Store.runCloudStart(start: CloudStart) {
         try {
             val reply = call(start.server, "place_cloud_task", jsonOf(
                 "repo" to start.repo, "org" to start.org, "size" to start.size, "task" to start.title,
-                "agent" to start.harness, "sessionId" to start.id, "device" to "android",
+                "agent" to start.harness, "sessionId" to start.id, "device" to "android", "host" to start.host,
             ), 900_000)
             start.placed = decodeOrNull<PlacedCloudTask>(reply) ?: throw WainError("Cloud didn't say where the task went.")
             start.move(CloudStart.Step.Machine, CloudStart.StepState.Done)

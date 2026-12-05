@@ -93,7 +93,7 @@ fun CloudStartScreen(id: String, back: () -> Unit, landed: (SessionKey) -> Unit)
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
             Column(Modifier.weight(1f)) {
                 Text(start.title.ifEmpty { "Untitled" }, style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                CloudLine(if (failed) "Couldn't start" else "Starting", failed)
+                CloudLine(if (failed) "Couldn't start" else "Starting", failed, boat = start.host == "boat")
             }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
@@ -164,13 +164,14 @@ fun CloudSteps(start: CloudStart) {
     }
 }
 
-/** "Cloud · Awake" under a task's title, with the chevron that says it opens. */
+/** "Cloud · Awake" under a task's title, or "Your Boat · Awake" on the reader's own Boat, with the chevron that says it opens. */
 @Composable
-fun CloudLine(word: String, failed: Boolean = false, modifier: Modifier = Modifier) {
+fun CloudLine(word: String, failed: Boolean = false, boat: Boolean = false, modifier: Modifier = Modifier) {
     val tint = if (failed) Wain.destructive else Wain.tertiary
-    Row(modifier.semantics(mergeDescendants = true) { contentDescription = "Cloud, $word" }, verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.Cloud, null, Modifier.size(12.dp), tint = tint)
-        Text(" Cloud · $word", style = Wain.Font.footnote.copy(color = tint), maxLines = 1)
+    val name = if (boat) "Your Boat" else "Cloud"
+    Row(modifier.semantics(mergeDescendants = true) { contentDescription = "$name, $word" }, verticalAlignment = Alignment.CenterVertically) {
+        if (boat) Glyph24(12.dp) { boatGlyph(tint) } else Icon(Icons.Outlined.Cloud, null, Modifier.size(12.dp), tint = tint)
+        Text(" $name · $word", style = Wain.Font.footnote.copy(color = tint), maxLines = 1)
         Icon(Icons.Filled.ExpandMore, null, Modifier.size(14.dp), tint = tint)
     }
 }
@@ -185,16 +186,20 @@ fun CloudMachineSheet(machine: String, parent: String?, dismiss: () -> Unit) {
     LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
     val m = store.cloud.machines[machine]
     val word = CloudText.state(m, store.cloud.waking[machine])
+    val boat = m?.host == "boat"
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Wain.page,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp)) {
             Text("Machine", Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 16.dp), style = TitleStyle())
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Icon(Icons.Outlined.Cloud, null, Modifier.size(24.dp), tint = Wain.text)
+                if (boat) Glyph24 { boatGlyph(Wain.text) } else Icon(Icons.Outlined.Cloud, null, Modifier.size(24.dp), tint = Wain.text)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(listOfNotNull("Cloud", CloudText.sizeName(m?.size, store.cloud.state?.sizes.orEmpty())).joinToString(" · "), style = Wain.Font.body)
-                    m?.org?.let { org ->
+                    Text(listOfNotNull(if (boat) "Your Boat" else "Cloud", CloudText.sizeName(m?.size, store.cloud.state?.sizes.orEmpty())).joinToString(" · "),
+                        style = Wain.Font.body)
+                    // Boat bills a task on the reader's own Boat; no org pays for it.
+                    if (boat) Text(CloudText.BILLED_BY_BOAT, style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    else m?.org?.let { org ->
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OrgBadge(org.id, org.name, 16.dp)
                             Text("${org.name} pays", style = Wain.Font.footnote.copy(color = Wain.secondary))
@@ -220,6 +225,7 @@ fun CloudMachineSheet(machine: String, parent: String?, dismiss: () -> Unit) {
 @Composable
 private fun dot(m: CloudMachine?): Color =
     when {
+        m?.unreachable != null && m.phase != "deleted" -> Wain.destructive
         m?.phase == "awake" -> Wain.add
         m?.phase == "deleted" -> Wain.destructive
         m?.phase == "paused" && m.pausedFor == "no_credit" -> Wain.mark

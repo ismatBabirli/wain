@@ -68,6 +68,24 @@ function machine(s, id) {
 
 let placed = false;
 
+// The reader's own Boat (#260), by the scenario's `boat`: absent is not connected, else
+// `connected`, `key_refused`, `sign_in_ended` or `unreachable`. `boatTasks` lists tasks with
+// machines there, `boatOff` turns Boat off on the site, `termsUnaccepted` leaves the terms open.
+const BROKEN = {
+  key_refused: { reason: "key_refused", message: "Boat refused the key. It may have been revoked." },
+  sign_in_ended: { reason: "sign_in_ended", message: "Your Boat sign-in ended." },
+};
+function boat(s) {
+  const kind = s.boat;
+  const account = kind && {
+    way: kind === "sign_in_ended" ? "sign_in" : "key", account: { id: "usr_1", name: "plorigo-boat" },
+    broken: BROKEN[kind] ?? null, unreachable: kind === "unreachable",
+    checkedAt: "2026-12-05T09:00:00.000Z", connectedAt: "2026-12-01T09:00:00.000Z",
+    sizes: kind === "unreachable" ? null : ["2cpu-4gb", "4cpu-8gb"], tasks: s.boatTasks ?? [],
+  };
+  return { signIn: true, available: !s.boatOff, terms: { version: "2026-12-04", accepted: !s.termsUnaccepted }, boat: account ?? null };
+}
+
 // Cloud projects (#259), as apps/web/src/lib/cloud/projects.ts answers them. Kept in memory so a
 // save, reveal or build lands; `projects` in the scenario picks the build states and who can edit.
 const ENV = ["DATABASE_URL", "STRIPE_SECRET_KEY", "NEXT_PUBLIC_SITE_URL"];
@@ -204,6 +222,16 @@ function answer(req, body) {
     }) }];
   }
   if (path.match(/^\/api\/app\/cloud\/orgs\/\w+\/github\/connect$/)) return [200, { url: "https://github.com/apps/wain-cloud/installations/new?state=proof" }];
+  if (path === "/api/app/cloud/boat" && req.method === "GET") return [200, boat(s)];
+  if (path === "/api/app/cloud/boat" && req.method === "PUT") return [200, boat({ ...s, boat: "connected" })];
+  if (path === "/api/app/cloud/boat/test") return [200, boat(s)];
+  if (path === "/api/app/cloud/boat/connect") return [200, { url: "http://127.0.0.1:47310/boat/authorize?state=proof" }];
+  if (path === "/api/app/cloud/boat" && req.method === "DELETE") {
+    if ((s.boatTasks ?? []).length && !url.searchParams.get("machines")) {
+      return [409, { error: "has_tasks", message: "Tasks still have machines on your Boat." }];
+    }
+    return [200, {}];
+  }
   if (path === "/api/app/cloud/machines" && req.method === "GET") {
     const ids = ["c1", "c2", ...(placed ? ["c3"] : [])];
     return [200, { machines: ids.map((id) => machine(s, id)) }];
