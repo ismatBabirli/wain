@@ -31,6 +31,8 @@ if [[ -z "$__wain_hooked" ]]; then
   __wain_debug() {
     [[ -n "$__wain_armed" ]] || return 0
     __wain_armed=
+    # An empty Enter runs PROMPT_COMMAND straight away: nothing was run.
+    [[ "$BASH_COMMAND" == __wain_pre* ]] && return 0
     __wain_ran=1
     local line
     line=$(HISTTIMEFORMAT= builtin history 1)

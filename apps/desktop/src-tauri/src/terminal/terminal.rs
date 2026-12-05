@@ -388,6 +388,9 @@ pub struct Term {
     inner: Mutex<Inner>,
     /// Wakes waits on output and on every state change.
     changed: Notify,
+    /// True once removed. Held across each meta write and the delete, so a
+    /// late save can never bring a closed terminal back at the next start.
+    disk: Mutex<bool>,
 }
 
 /// What a change under the lock leaves to do once it is released.
@@ -839,9 +842,16 @@ impl Term {
         }
     }
 
-    fn save(&self) {
-        let meta = lock(&self.inner).meta.clone();
+    /// Writes the meta off the async threads, reading it under `disk` so the
+    /// newest always lands last and nothing lands once the terminal is removed.
+    fn save(self: &Arc<Self>) {
+        let term = self.clone();
         tokio::task::spawn_blocking(move || {
+            let removed = lock(&term.disk);
+            if *removed {
+                return;
+            }
+            let meta = lock(&term.inner).meta.clone();
             if let Some(path) = meta_path(&meta.id) {
                 let _ = write_atomic(&path, &serde_json::to_vec(&meta).unwrap_or_default());
             }
@@ -1024,6 +1034,7 @@ impl Term {
                 ending: false,
             }),
             changed: Notify::new(),
+            disk: Mutex::new(false),
         }
     }
 }
@@ -1153,7 +1164,14 @@ async fn remove(term: &Arc<Term>) {
         inner.log = None;
     }
     term.changed.notify_waiters();
-    forget_files(&term.id).await;
+    let gone = term.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        *lock(&gone.disk) = true;
+        for path in [meta_path(&gone.id), log_path(&gone.id)].into_iter().flatten() {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+    .await;
     emit(REMOVED, json!({ "id": term.id, "sessionId": term.session_id }));
 }
 
@@ -1771,10 +1789,18 @@ fn not_a_password(term: &Term) -> Result<()> {
 }
 
 /// "You first": waits until the reader's line is empty and they have paused.
-async fn gate(term: &Arc<Term>) -> Result<Option<Duration>> {
+/// `check` runs on every pass, so what it refuses (a password prompt, the
+/// reader's own command) is judged when the agent types, not when it asked.
+async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<Option<Duration>> {
     let started = Instant::now();
     let mut said = false;
     loop {
+        if let Err(e) = check(term) {
+            if said {
+                term.set_agent(None);
+            }
+            return Err(e);
+        }
         let (busy, name) = {
             let inner = lock(&term.inner);
             (inner.user_busy(), inner.name())
@@ -2004,8 +2030,8 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                 },
             };
             term.agent_touched();
-            not_a_password(&term)?;
-            {
+            let idle = |term: &Term| -> Result<()> {
+                not_a_password(term)?;
                 let inner = lock(&term.inner);
                 if let Some(running) = &inner.command {
                     bail!(
@@ -2014,8 +2040,9 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                         running.text
                     );
                 }
-            }
-            let waited = gate(&term).await?;
+                Ok(())
+            };
+            let waited = gate(&term, idle).await?;
             let command = command.trim().to_string();
             if command.is_empty() {
                 bail!("say what to run");
@@ -2063,8 +2090,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             may_type(session).await?;
             let term = find(session, terminal.as_deref())?;
             term.agent_touched();
-            not_a_password(&term)?;
-            let waited = gate(&term).await?;
+            let waited = gate(&term, not_a_password).await?;
             let result = type_in(&term, &text, enter).await;
             let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
             if !keep {
@@ -2084,25 +2110,32 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             term.agent_touched();
             let bytes: Vec<u8> = keys.iter().map(|k| text::key_bytes(k)).collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::msg)?.concat();
             // An interrupt cancels a password prompt rather than answering it.
-            if !bytes.iter().all(|b| matches!(b, 0x03 | 0x04 | 0x1a | 0x1c)) {
-                not_a_password(&term)?;
-            }
-            if text::interrupts(&bytes) && !user_asked {
-                let inner = lock(&term.inner);
-                let theirs = match &inner.command {
-                    Some(c) => c.by == Who::User,
-                    None => inner.meta.opened_by == Who::User,
-                };
-                if theirs {
-                    bail!(
-                        "That would interrupt what the user runs in {}. Send it only when they ask you to, with --user-asked.",
-                        inner.name()
-                    );
+            let interrupt_only = bytes.iter().all(|b| matches!(b, 0x03 | 0x04 | 0x1a | 0x1c));
+            let interrupts = text::interrupts(&bytes);
+            let check = |term: &Term| -> Result<()> {
+                if !interrupt_only {
+                    not_a_password(term)?;
                 }
-            }
+                if interrupts && !user_asked {
+                    let inner = lock(&term.inner);
+                    let theirs = match &inner.command {
+                        Some(c) => c.by == Who::User,
+                        None => inner.meta.opened_by == Who::User,
+                    };
+                    if theirs {
+                        bail!(
+                            "That would interrupt what the user runs in {}. Send it only when they ask you to, with --user-asked.",
+                            inner.name()
+                        );
+                    }
+                }
+                Ok(())
+            };
             // Stopping its own command is a Stop, which never waits on the reader.
-            if !(text::interrupts(&bytes) && lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent)) {
-                gate(&term).await?;
+            if interrupts && lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent) {
+                check(&term)?;
+            } else {
+                gate(&term, &check).await?;
             }
             term.write(&bytes)?;
             let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);

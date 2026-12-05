@@ -365,11 +365,67 @@ fn real_shells_report_their_commands() {
         writer.write_all(b"false\r").unwrap();
         wait_until(&format!("{name} to report false"), &term, |i| i.last_done.as_ref().is_some_and(|d| d.text == "false"));
         assert_eq!(lock(&term.inner).last_done.as_ref().unwrap().code, Some(1), "{name}");
+        // An empty Enter runs nothing, so it must not report `false` again.
+        let (done, before) = {
+            let inner = lock(&term.inner);
+            (inner.last_done.as_ref().unwrap().id.clone(), inner.end)
+        };
+        writer.write_all(b"\r").unwrap();
+        wait_until(&format!("{name}'s prompt after an empty Enter"), &term, |i| {
+            let from = before.saturating_sub(i.start) as usize;
+            i.ring.get(from..).is_some_and(|tail| tail.windows(8).any(|w| w == b"\x1b]133;A\x07"))
+        });
+        assert_eq!(lock(&term.inner).last_done.as_ref().unwrap().id, done, "{name}: an empty Enter read as a command");
         writer.write_all(b"exit\r").unwrap();
         let _ = child.wait();
     }
     assert!(tried > 0, "no shell to test with");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The gate judges its refusals again after waiting: a command the reader
+/// starts while the agent waits must refuse the agent's, not take its keys.
+#[tokio::test]
+async fn the_gate_checks_again_after_waiting() {
+    let term = term();
+    let _keys = live(&term);
+    ingest(&term, PROMPT);
+    lock(&term.inner).user_key_at = Some(Instant::now());
+    let idle = |term: &Term| -> Result<()> {
+        if lock(&term.inner).command.is_some() {
+            bail!("busy");
+        }
+        Ok(())
+    };
+    let gated = tokio::spawn({
+        let term = term.clone();
+        async move { gate(&term, idle).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!gated.is_finished(), "the gate let the agent in while the reader typed");
+    ingest(&term, b"\x1b]633;E;ssh prod\x07\x1b]133;C\x07");
+    lock(&term.inner).user_key_at = None;
+    let refused = tokio::time::timeout(Duration::from_secs(2), gated).await.unwrap().unwrap();
+    assert_eq!(refused.unwrap_err().to_string(), "busy");
+    assert_eq!(lock(&term.inner).agent, None, "the strip still says the agent waits");
+}
+
+/// A save landing after the tab closed must not bring the terminal back at the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_terminal_stays_off_disk() {
+    let dir = DIR.get_or_init(tempdir).clone();
+    let term = term();
+    let path = dir.join(format!("{}.json", term.id));
+    term.save();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(path.exists(), "the first save never landed");
+    remove(&term).await;
+    term.save();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!path.exists(), "a save after remove wrote the terminal back");
 }
 
 /// The agent's own command line, echoed as it types, must not satisfy its
