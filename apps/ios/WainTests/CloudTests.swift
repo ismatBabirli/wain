@@ -98,6 +98,8 @@ final class CloudTests: XCTestCase {
         """#, as: CloudAccounts.self)
         XCTAssertEqual(answer.accounts.map(\.id), ["anthropic", "openai"])
         XCTAssertEqual(answer.accounts.map(CloudText.accountLine), ["API key ····4f2a · in your Vault", "Signs in on each machine"])
+        // Vault's Cloud keys line names the harness the key serves, not the site's short name.
+        XCTAssertEqual(CloudText.keyDetail(answer.accounts[0]), "····4f2a · Claude Code on your Cloud tasks")
         XCTAssertEqual(CloudText.accountsNote(org: "Plorigo"),
                        "These are yours, not Plorigo's. API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.")
         XCTAssertTrue(CloudText.accountsNote(org: "Plorigo", boat: true).hasSuffix("Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat."))

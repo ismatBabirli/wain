@@ -235,9 +235,9 @@ private fun MenuItem(text: String, checked: Boolean, leading: (@Composable () ->
 
 /** The picks' switch: light with a dark knob when on, grey when off, as the iOS frames draw it. */
 @Composable
-fun PickSwitch(on: Boolean, enabled: Boolean = true, set: (Boolean) -> Unit) {
+fun PickSwitch(on: Boolean, enabled: Boolean = true, modifier: Modifier = Modifier, set: (Boolean) -> Unit) {
     val haptics = LocalHapticFeedback.current
-    Switch(on, { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); set(it) }, enabled = enabled, colors = SwitchDefaults.colors(
+    Switch(on, { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); set(it) }, modifier, enabled = enabled, colors = SwitchDefaults.colors(
         checkedTrackColor = Wain.primary, checkedThumbColor = Wain.onPrimary, uncheckedTrackColor = Wain.off,
         uncheckedThumbColor = Wain.secondary, uncheckedBorderColor = Wain.off))
 }

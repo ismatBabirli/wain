@@ -88,6 +88,13 @@ write(f"{h}/credentials.json", {"server:cm1": TOKENS["m1"], "server:cm2": TOKENS
 # One phone asking for alerts, so Cloud's warnings (#255) go to the stand-in relay.
 write(f"{h}/push.json", [{"handle": "proof-handle", "tag": "proof-phone", "off": [], "device": "proof-phone"}])
 write(f"{h}/projects.json", [{"path": f"{h}/user/{p}", "name": p, "lastSelected": stamp(now)} for p in ("wain", "site", "infra")])
+# Vault's saved secrets as the Cloud keys boards draw them (#257): made-up values, dated as drawn.
+os.makedirs(f"{h}/secrets/saved", mode=0o700)
+for name, day in (("GITHUB_TOKEN", "2026-12-01"), ("OPENAI_API_KEY", "2026-11-28"), ("NPM_TOKEN", "2026-11-14")):
+    write(f"{h}/secrets/saved/{name}", "proof-only-not-a-secret")
+    t = datetime.fromisoformat(f"{day}T12:00:00+00:00").timestamp()
+    os.utime(f"{h}/secrets/saved/{name}", (t, t))
+write(f"{h}/secrets/always.json", ["GITHUB_TOKEN", "NPM_TOKEN"])
 for p in ("wain", "site", "infra"):
     os.system(f"git -C {h}/user/{p} init -q && git -C {h}/user/{p} remote add origin https://github.com/plorigo/{p}.git")
 write(f"{h}/sessions/index.json", [

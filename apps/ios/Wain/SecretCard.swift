@@ -887,6 +887,8 @@ struct SecretsSettings: View {
     /// The sheet open: no secret adds, a secret replaces that one.
     @State private var editing: Editing?
     @State private var deleting: SecretSummary?
+    /// The first connected server Cloud is open to, which Cloud keys read through; none hides them.
+    @State private var cloudServer: UUID?
 
     struct Editing: Identifiable {
         var secret: SecretSummary?
@@ -905,9 +907,11 @@ struct SecretsSettings: View {
                     GroupLabel("Saved on each machine. Values can't be read back.").padding(.horizontal, Theme.Space.m)
                 }
                 list
+                if let cloudServer { VaultCloudKeys(server: cloudServer) }
             }
             .padding(.horizontal, Theme.Space.l)
             .padding(.top, Theme.Space.m)
+            .padding(.bottom, Theme.Space.xl)
         }
         .background(Theme.card.ignoresSafeArea())
         .foregroundStyle(Theme.text)
@@ -919,6 +923,13 @@ struct SecretsSettings: View {
                 .accessibilityLabel("Add secret")
         }
         .task(id: "\(server?.uuidString ?? "")|\(store.secretsRevision)") { await read() }
+        .task(id: Cloud.servers(store)) {
+            // As Settings → Cloud picks its server. No answer yet keeps what is shown.
+            let answers = await Cloud.answers(store)
+            guard !answers.isEmpty else { return }
+            cloudServer = answers.first { $0.orgs.available }?.server
+            if let cloudServer { try? await store.cloud.loadAccounts(store, via: cloudServer) }
+        }
         .sheet(item: $editing) { e in
             if let server { SecretSheet(server: server, secret: e.secret, saved: secrets ?? []) }
         }
@@ -1007,6 +1018,132 @@ struct SecretsSettings: View {
         f.dateFormat = "yyyy-MM-dd"
         f.locale = Locale(identifier: "en_US_POSIX")
         return f.date(from: String(iso.prefix(10)))?.formatted(date: .abbreviated, time: .omitted) ?? ""
+    }
+}
+
+/// Cloud keys under the machine's secrets (#257): the API keys Settings → Cloud → Your accounts
+/// keeps sealed on the site, by their last four alone, the same whichever machine is picked.
+/// Auto is Your accounts' "Cloud tasks use", one `way` in the one `store.cloud.accounts`, so
+/// either page shows the other's change.
+private struct VaultCloudKeys: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let server: UUID
+    @State private var replacing: CloudAccount?
+    @State private var removing: CloudAccount?
+    @State private var error: String?
+
+    var body: some View {
+        let kept = (store.cloud.accounts ?? []).filter { $0.key != nil }
+        if !kept.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                header
+                RowGroup {
+                    ForEach(Array(kept.enumerated()), id: \.element.id) { i, a in
+                        if i > 0 { RowDivider() }
+                        row(a)
+                    }
+                }
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                    if let error { Text(error).foregroundStyle(Theme.destructive) }
+                    Text("Your API keys for Cloud tasks, from Settings → Cloud. Only the last four characters are shown.")
+                    Text("Auto lets Cloud tasks use a key without asking. With it off, each new machine asks you to sign in.")
+                }
+                .font(Theme.Font.footnote)
+                .foregroundStyle(Theme.tertiary)
+                .padding(.horizontal, Theme.Space.m)
+            }
+            .sheet(item: $replacing) { CloudKeySheet(account: $0, server: server) }
+        }
+    }
+
+    /// The row with its Remove confirm, which iOS 26 draws as a popover pointing at what it hangs off.
+    private func row(_ a: CloudAccount) -> some View {
+        rowBody(a).confirmationDialog("Remove your \(a.name) API key?",
+                                      isPresented: Binding(get: { removing?.id == a.id }, set: { if !$0 { removing = nil } }),
+                                      titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { act { try await store.cloud.removeKey(store, via: server, provider: a.provider) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("It goes from Settings → Cloud as well. Your next Cloud task signs in on its machine.")
+        }
+    }
+
+    @ViewBuilder private var header: some View {
+        let title = Text("Cloud keys").foregroundStyle(Theme.secondary)
+        let note = Text("On every Cloud machine you start").foregroundStyle(Theme.tertiary)
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 0) { title; note }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
+                    title
+                    Spacer(minLength: 0)
+                    note.multilineTextAlignment(.trailing)
+                }
+            }
+        }
+        .font(Theme.Font.footnote)
+        .padding(.horizontal, Theme.Space.m)
+    }
+
+    /// Name and detail, Auto, ⋯; stacked under them at the accessibility sizes, as the AX3 board draws it.
+    @ViewBuilder private func rowBody(_ a: CloudAccount) -> some View {
+        let title = "\(a.name) API key"
+        let words = VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(Theme.Font.body)
+            Text(CloudText.keyDetail(a)).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+        }
+        let auto = Toggle(isOn: Binding(get: { a.way == "key" }, set: { on in
+            Haptic.select()
+            act { try await store.cloud.setWay(store, via: server, provider: a.provider, way: on ? "key" : "machine") }
+        })) {
+            Text("Auto").font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+        }
+        .toggleStyle(SwitchStyle())
+        .fixedSize()
+        .accessibilityLabel("Let Cloud tasks use your \(title) without asking")
+        let more = Menu {
+            Button("Replace") { replacing = a }
+            Button("Remove", role: .destructive) { removing = a }
+        } label: {
+            Image(systemName: "ellipsis").font(Theme.Font.body.font).foregroundStyle(Theme.secondary)
+                .frame(width: typeSize.isAccessibilitySize ? 44 : 32, height: 44).contentShape(.rect)
+        }
+        .accessibilityLabel("\(title) options")
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 10) {
+                words
+                HStack { auto; Spacer(minLength: 0); more }
+            }
+            .padding(.leading, Theme.Space.l)
+            .padding(.trailing, Theme.Space.s)
+            .padding(.top, Theme.Space.m)
+            .padding(.bottom, 10)
+        } else {
+            HStack(spacing: Theme.Space.m) {
+                words.frame(maxWidth: .infinity, alignment: .leading)
+                auto
+                more
+            }
+            .padding(.leading, Theme.Space.l)
+            .padding(.trailing, Theme.Space.s)
+            .padding(.vertical, Theme.Space.s)
+            .frame(minHeight: 60)
+        }
+    }
+
+    /// A change through the account's server; a refusal says why under the keys.
+    private func act(_ run: @escaping () async throws -> Void) {
+        Task {
+            do {
+                try await run()
+                error = nil
+            } catch let e {
+                Haptic.error()
+                error = sentence(e.localizedDescription)
+            }
+        }
     }
 }
 
