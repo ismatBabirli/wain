@@ -1,59 +1,34 @@
-import { X } from "lucide-react";
+import { cn } from "@/lib/utils";
 
-import Orb from "@/components/Orb";
-import { Button } from "@/components/ui/button";
-import type { PlaceStep } from "@/lib/cloud";
-
-const SAID: Record<PlaceStep, [string, string]> = {
-  starting: ["Starting a cloud machine", "This can take a minute. The task goes when it's up."],
-  cloning: ["Cloning onto its cloud machine", "The task goes once the clone lands."],
-};
-
-/// A new task getting its own cloud machine. Sits where `BoatNotice` does, in
-/// the same shape.
-export function CloudNotice({ step }: { step: PlaceStep }) {
-  const [title, detail] = SAID[step];
+/// A Cloud task's standing line (#256): over the composer while the org pays
+/// nothing and its saved task counts down to deletion (`warn`), or in place of
+/// the composer once Wain deleted it (`gone`), since nothing sent there could run.
+export function CloudBanner({ tone, text }: { tone: "warn" | "gone"; text: string }) {
   return (
-    <div className="mb-2 flex min-h-7 items-center gap-2 px-1">
-      <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
-        <Orb state="searching" variant="lighthouse" speed={3} label={title} />
-      </span>
-      <p className="min-w-0 flex-1 truncate text-ui text-foreground">
-        {title}
-        <span className="text-muted-foreground">
-          {" · "}
-          {detail}
-        </span>
-      </p>
-    </div>
-  );
-}
-
-/// A cloud step that failed — no machine started, a clone or a resume that
-/// didn't land — said in full, with Retry sending the composer's text again.
-export function CloudFailedNotice({
-  message,
-  onRetry,
-  onDismiss,
-}: {
-  message: string;
-  onRetry: () => void;
-  onDismiss: () => void;
-}) {
-  return (
-    <div className="mb-2 flex min-h-7 items-start gap-2 px-1">
-      <p className="min-w-0 flex-1 py-1 text-ui break-words text-destructive">{message}</p>
-      <Button variant="secondary" size="sm" onClick={onRetry}>
-        Retry
-      </Button>
-      <button
-        type="button"
-        onClick={onDismiss}
-        aria-label="Dismiss"
-        className="mt-1.5 shrink-0 rounded p-0.5 text-destructive opacity-70 transition-opacity hover:opacity-100"
-      >
-        <X className="size-3.5" strokeWidth={2} />
-      </button>
+    <div
+      className={cn(
+        "flex items-center gap-2.5 rounded-lg px-4 text-ui text-foreground",
+        tone === "warn"
+          ? "mb-2 min-h-9 bg-[color-mix(in_oklab,var(--color-accent-command)_16%,transparent)] py-2"
+          : "min-h-11 rounded-xl bg-accent py-3",
+      )}
+    >
+      <svg viewBox="0 0 24 24" className="size-3.5 shrink-0" aria-hidden>
+        {tone === "warn" ? (
+          <path
+            fillRule="evenodd"
+            d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm-1 5h2v6.2h-2Zm0 8h2v2h-2Z"
+            fill="var(--color-accent-command)"
+          />
+        ) : (
+          <path
+            fillRule="evenodd"
+            d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm-1 4.5h2v2h-2Zm0 3.8h2v6.7h-2Z"
+            fill="var(--muted-foreground)"
+          />
+        )}
+      </svg>
+      <p className="min-w-0">{text}</p>
     </div>
   );
 }

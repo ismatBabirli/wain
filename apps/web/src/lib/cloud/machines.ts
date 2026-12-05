@@ -1,5 +1,5 @@
 import { pool } from "../db.ts";
-import { DEFAULT_MACHINE, type MachineId } from "../plans.ts";
+import { DEFAULT_MACHINE, MACHINES, type MachineId } from "../plans.ts";
 import { signInFor } from "./accounts.ts";
 import { boatConnection, boatRefusal, CANT_REACH } from "./boat-account.ts";
 import { type Cloud, type Host, machineSecret, type PausedFor, providerFor, ROW_C, type Row, reachable, serveToken, sweep } from "./cloud.ts";
@@ -22,23 +22,37 @@ const gone = () => new Refused(404, "not_found", "Wain Cloud no longer has that 
 /// How the app reads a machine. `state` is the provider's while awake and
 /// `stopped` otherwise, since the app wakes a paused and a saved one the same
 /// way; `phase` and `pausedFor` are what the task's header says. `seconds`
-/// and `cents` are its time awake and cost so far, over every run, and null
-/// on the user's Boat, which Wain doesn't bill. `unreachable` says why a
-/// machine on the user's Boat can't be reached now, as its task shows it.
+/// and `cents` are its time awake and cost so far, over every run, and
+/// `perHourCents` the open run's rate, so the menu can count on between
+/// listings; all three are null on the user's Boat, which Wain doesn't bill.
+/// `deletesAt` is set once the org is inside its last 7 days with no plan or
+/// credit (#255); a task deleted for that is listed, `deleted`, until its
+/// task is settled, so it can say why. `unreachable` says why a machine on
+/// the user's Boat can't be reached now, as its task shows it.
 export type MachineView = {
   id: string;
   repo: string;
   size: string;
   host: Host;
   state: string;
-  phase: "awake" | "paused" | "saved";
+  phase: "awake" | "paused" | "saved" | "deleted";
   pausedFor: PausedFor | null;
   url: string | null;
   token: string;
   seconds: number | null;
   cents: number | null;
+  perHourCents: number | null;
+  org: { id: string; name: string };
+  deletesAt: Date | null;
+  deletedAt: Date | null;
+  deletedFor: string | null;
   unreachable: { code: string; message: string } | null;
 };
+
+/// How long before a lapsed org's deletion its saved tasks say the date: the
+/// first warning's (#255).
+const WARN_BEFORE = 7 * 86_400_000;
+const LAPSE = 30 * 86_400_000;
 
 /// A sweep per user at most this often, riding the app's listing; the cron
 /// sweeps everyone.
@@ -54,13 +68,19 @@ export async function listMachines(cloud: Cloud, userId: string): Promise<{ mach
     swept.set(userId, Date.now());
     await sweep(cloud, userId).catch((e) => console.error(`cloud sweep for ${userId}:`, e));
   }
-  const { rows } = await pool.query<Row>(
-    `select ${ROW_C} from cloud_machine c where c."userId" = $1 and c.state <> 'deleted' and ${memberOf("$1")} order by c."createdAt"`,
+  const { rows } = await pool.query<Row & { updatedAt: Date; deletedFor: string | null }>(
+    `select ${ROW_C}, c."updatedAt", c."deletedFor" from cloud_machine c
+      where c."userId" = $1 and (c.state <> 'deleted' or c."deletedFor" = 'lapsed') and ${memberOf("$1")} order by c."createdAt"`,
     [userId],
   );
   const listed = rows.some((r) => r.providerId && r.host === "cloud") ? new Map((await cloud.provider.list()).map((m) => [m.id, m])) : new Map();
   const boat = rows.some((r) => r.host === "boat") ? await boatListing(cloud, userId) : null;
   const spend = await machineSpend(rows.map((r) => r.id));
+  const { rows: orgs } = await pool.query<{ id: string; name: string; outSince: Date | null }>(
+    `select o.id, o.name, b."outSince" from organization o left join cloud_billing b on b."organizationId" = o.id where o.id = any($1)`,
+    [[...new Set(rows.map((r) => r.organizationId))]],
+  );
+  const now = Date.now();
   return {
     machines: rows.map((r): MachineView => {
       const onBoat = r.host === "boat";
@@ -68,7 +88,10 @@ export async function listMachines(cloud: Cloud, userId: string): Promise<{ mach
         ? null
         : (boat?.down ?? (r.boatAccountId && r.boatAccountId !== boat?.accountId ? { code: "boat_not_connected", message: CANT_REACH } : null));
       const m = r.providerId && !down ? (onBoat ? boat?.listed : listed)?.get(r.providerId) : undefined;
-      const { seconds, cents } = spend.get(r.id)!;
+      const { seconds, cents, perHourCents } = spend.get(r.id)!;
+      const org = orgs.find((o) => o.id === r.organizationId);
+      const deletes = org?.outSince ? org.outSince.getTime() + LAPSE : null;
+      const deleted = r.state === "deleted";
       return {
         id: r.id,
         repo: r.slug,
@@ -81,6 +104,11 @@ export async function listMachines(cloud: Cloud, userId: string): Promise<{ mach
         token: serveToken(cloud, r.id),
         seconds: onBoat ? null : Math.round(seconds),
         cents: onBoat ? null : Math.round(cents * 100) / 100,
+        perHourCents: onBoat ? null : perHourCents,
+        org: { id: r.organizationId, name: org?.name ?? "" },
+        deletesAt: !onBoat && deletes !== null && !deleted && deletes - now <= WARN_BEFORE ? new Date(deletes) : null,
+        deletedAt: deleted ? r.updatedAt : null,
+        deletedFor: deleted ? r.deletedFor : null,
         unreachable: down,
       };
     }),
@@ -100,26 +128,32 @@ async function boatListing(cloud: Cloud, userId: string) {
   }
 }
 
-/// The org that pays for `slug` for `userId`: one of their orgs holding the
-/// repo's GitHub owner (#254). Two ask which, unless `org` names one of them.
-/// The owner is matched by the app installation's account id, since a renamed
-/// owner's stored login is stale until someone opens its GitHub card.
-async function orgFor(userId: string, slug: string, org: unknown): Promise<string> {
-  const owner = slug.split("/")[0];
+/// The user's orgs holding `slug`'s GitHub owner (#254), by name. The owner
+/// is matched by the app installation's account id, since a renamed owner's
+/// stored login is stale until someone opens its GitHub card.
+export async function orgsHolding(userId: string, slug: string): Promise<{ id: string; name: string }[]> {
   const account = (await installationFor(slug))?.account.id;
-  const { rows } =
-    account === undefined
-      ? { rows: [] }
-      : await pool.query<{ id: string; name: string }>(
-          `select distinct o.id, o.name from member m join organization o on o.id = m."organizationId"
-            where m."userId" = $1 and exists (
-              select 1 from org_github_account g where g."organizationId" = o.id and g."githubAccountId" = $2)
-            order by o.name`,
-          [userId, account],
-        );
+  if (account === undefined) return [];
+  const { rows } = await pool.query<{ id: string; name: string }>(
+    `select distinct o.id, o.name from member m join organization o on o.id = m."organizationId"
+      where m."userId" = $1 and exists (
+        select 1 from org_github_account g where g."organizationId" = o.id and g."githubAccountId" = $2)
+      order by o.name`,
+    [userId, account],
+  );
+  return rows;
+}
+
+/// The line a repo no org of the user's holds is refused with, picker and start alike.
+export const noOrgLine = (slug: string) => `Connect ${slug.split("/")[0]}'s GitHub to use Cloud.`;
+
+/// The org that pays for `slug` for `userId`: one of their orgs holding the
+/// repo's GitHub owner. Two ask which, unless `org` names one of them.
+async function orgFor(userId: string, slug: string, org: unknown): Promise<string> {
+  const rows = await orgsHolding(userId, slug);
   if (typeof org === "string" && rows.some((r) => r.id === org)) return org;
   if (rows.length === 1) return rows[0].id;
-  if (!rows.length) throw new Refused(403, "no_org", `Connect ${owner}'s GitHub to use Cloud.`);
+  if (!rows.length) throw new Refused(403, "no_org", noOrgLine(slug));
   throw new Refused(409, "choose_org", "Which organization pays?", { orgs: rows });
 }
 
@@ -187,7 +221,9 @@ function sizeRefused(size: MachineId) {
 export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown) {
   const b = (body ?? {}) as Record<string, unknown>;
   if (!isSlug(b.repo)) throw new Refused(400, "invalid_repo", "That isn't a GitHub repo.");
-  if (b.size !== undefined && b.size !== null && !isSize(b.size)) throw new Refused(400, "invalid_size", "That isn't a machine size.");
+  if (b.size !== undefined && b.size !== null && !isSize(b.size)) {
+    throw new Refused(400, "invalid_size", `That isn't a machine size. Pick ${MACHINES.map((m) => m.id).join(", ")}.`);
+  }
   if (b.host !== undefined && b.host !== null && b.host !== "cloud" && b.host !== "boat") throw new Refused(400, "invalid_host", "That isn't a place to run a machine.");
   const host: Host = b.host === "boat" ? "boat" : "cloud";
   const size: MachineId = isSize(b.size) ? b.size : DEFAULT_MACHINE;
@@ -423,6 +459,8 @@ export async function wakeFunded(cloud: Cloud, origin: string) {
 /// stayed there, since their Boat couldn't be reached as its account.
 export async function deleteMachine(cloud: Cloud, userId: string, id: string) {
   const row = await deletableRow(userId, id);
+  // A task deleted for its org's lapse is listed until it is settled: this.
+  if (row?.state === "deleted") await pool.query(`update cloud_machine set "deletedFor" = null where id = $1`, [id]);
   if (!row || row.state === "deleted") return {};
   return dropRow(cloud, row);
 }

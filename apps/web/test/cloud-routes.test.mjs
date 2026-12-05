@@ -204,6 +204,22 @@ describe("cloud routes", { skip }, () => {
     assert.deepEqual(await listed.json(), { machines: [] });
   });
 
+  test("the picker's state names each org's plan and why Cloud is greyed, and which orgs hold a repo", async () => {
+    assert.equal((await call("GET", "/api/app/cloud/state", { token: null })).status, 401);
+    const state = await (await call("GET", `/api/app/cloud/state?repo=${REPO}`)).json();
+    assert.deepEqual(state.sizes.map((s) => s.id), ["2cpu-4gb", "4cpu-8gb", "8cpu-16gb"]);
+    assert.equal(state.defaultSize, "4cpu-8gb");
+    const org = state.orgs.find((o) => o.id === ORG);
+    assert.deepEqual(org.refused, { code: "no_plan", message: "No plan on Plorigo" });
+    assert.deepEqual(org.blocked, { "8cpu-16gb": "Plus and up" });
+    assert.equal(org.trial.open, true);
+    assert.equal(org.manage, true);
+    assert.deepEqual(state.repo, { slug: REPO, owner: OWNER, orgIds: [ORG], refused: null });
+    const stranger = await (await call("GET", "/api/app/cloud/state?repo=nobody-holds/app")).json();
+    assert.deepEqual(stranger.repo.refused, { code: "no_org", message: "Connect nobody-holds's GitHub to use Cloud." });
+    assert.equal((await call("GET", "/api/app/cloud/state?repo=not a repo")).status, 400);
+  });
+
   test("a start is refused until billing says the org can pay, and makes nothing", async () => {
     const before = h.box.machines.size;
     const res = await call("POST", "/api/app/cloud/machines", { body: { repo: REPO, size: "2cpu-4gb" } });
@@ -460,5 +476,25 @@ describe("cloud routes", { skip }, () => {
     assert.equal((await row(id)).state, "deleted");
     const { machines } = await (await call("GET", "/api/app/cloud/machines")).json();
     assert.ok(!machines.some((m) => m.id === id), "a deleted task's machine is no longer listed");
+  });
+
+  test("a listing names the org and the open run's rate, and a task its org lapsed stays listed as deleted until settled", async () => {
+    const { id } = await machine();
+    let { machines } = await (await call("GET", "/api/app/cloud/machines")).json();
+    const awake = machines.find((m) => m.id === id);
+    assert.equal(awake.perHourCents, 5);
+    assert.deepEqual(awake.org, { id: ORG, name: "Plorigo" });
+    assert.equal(awake.deletedAt, null);
+    await db.query(`update cloud_machine set state = 'deleted', "providerId" = null, "deletedFor" = 'lapsed' where id = $1`, [id]);
+    await db.query(`update machine_run set "endedAt" = now() where "machineId" = $1`, [id]);
+    ({ machines } = await (await call("GET", "/api/app/cloud/machines")).json());
+    const gone = machines.find((m) => m.id === id);
+    assert.equal(gone.phase, "deleted");
+    assert.equal(gone.deletedFor, "lapsed");
+    assert.ok(gone.deletedAt);
+    assert.equal(gone.perHourCents, null);
+    assert.equal((await call("DELETE", `/api/app/cloud/machines/${id}`)).status, 200);
+    ({ machines } = await (await call("GET", "/api/app/cloud/machines")).json());
+    assert.ok(!machines.some((m) => m.id === id), "settling it takes it off the list");
   });
 });
