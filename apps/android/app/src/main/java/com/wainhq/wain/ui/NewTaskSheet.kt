@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -66,6 +68,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
@@ -81,6 +84,7 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.cloneOffers
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.NEW_SESSION
+import com.wainhq.wain.store.Analytics
 import com.wainhq.wain.store.NewTask
 import com.wainhq.wain.model.CloudOrg
 import com.wainhq.wain.model.CloudText
@@ -99,7 +103,7 @@ import kotlinx.coroutines.launch
 val LocalNewTask = compositionLocalOf<NewTask> { error("No NewTask provided") }
 
 /** What the sheet shows: the picks, or one of the pages a pick swaps it to. */
-private enum class TaskPage { Main, Project, Agent, Base, Clone, Attach, Models, CloudProject, Payer }
+private enum class TaskPage { Main, Project, Agent, Base, Clone, Attach, Models, CloudProject, Payer, Setup }
 
 /**
  * New task, from the FAB or the rail (#35): the prompt and its mic, then Run by, Machine,
@@ -125,6 +129,19 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     LaunchedEffect(task.cloudAsk) { store.refreshCloud(task.cloudAsk) }
     // "Which organization pays?" opened by Start goes on to start once answered.
     var thenStart by remember { mutableStateOf(false) }
+    // The no-base notice's target while one is due (#259), and the project Set up opened.
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("cloud", Context.MODE_PRIVATE) }
+    var notice by remember { mutableStateOf<BaseNoticeTarget?>(null) }
+    var setting by remember { mutableStateOf<CloudProjectRef?>(null) }
+    // Asked again on coming back from Set up, and whenever the repo or who pays moves.
+    LaunchedEffect(task.onCloud, task.cloudRepo, task.payer?.id, page == TaskPage.Setup) {
+        if (page != TaskPage.Setup) {
+            // The old repo's target must not sit behind the new repo's name while this is asked.
+            notice = null
+            notice = if (task.onCloud) BaseNotice.due(store, prefs, store.cloud.server, task.cloudRepo, task.payer?.id) else null
+        }
+    }
     // The checkout the branch row speaks for; read again whenever the place moves.
     LaunchedEffect(server, cwd, task.bot, task.clone) {
         branches = null
@@ -164,7 +181,11 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         // A page takes Back for itself, to step out to the picks.
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = page == TaskPage.Main),
     ) {
-        val back = { page = when (page) { TaskPage.Models -> TaskPage.Agent; TaskPage.Clone, TaskPage.Attach -> TaskPage.Project; else -> TaskPage.Main } }
+        val back = {
+            // Leaving who pays without a pick must not start the task on a later pick.
+            if (page == TaskPage.Payer) thenStart = false
+            page = when (page) { TaskPage.Models -> TaskPage.Agent; TaskPage.Clone, TaskPage.Attach -> TaskPage.Project; else -> TaskPage.Main }
+        }
         val pickCloud = {
             task.pickCloud()
             // Two orgs hold the repo: who pays is asked as its own step.
@@ -172,7 +193,28 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         }
         BackHandler(page != TaskPage.Main) { back() }
         when (page) {
-            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud, ::start, dismiss)
+            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud,
+                {
+                    // Counted on the press: start() runs again once who pays is picked.
+                    if (notice != null && task.onCloud) Analytics.feature("cloud_base_notice_start")
+                    start()
+                }, dismiss,
+                notice = notice.takeIf { task.onCloud },
+                setUp = {
+                    Analytics.feature("cloud_base_notice_setup")
+                    val s = store.cloud.server
+                    val repo = task.cloudRepo
+                    val target = notice
+                    if (s != null && repo != null && target != null) scope.launch {
+                        val ref = BaseNotice.open(store, s, repo, target)
+                        if (ref != null) { setting = ref; page = TaskPage.Setup } else task.failure = "Couldn't add $repo to Cloud projects."
+                    }
+                },
+                skip = {
+                    Analytics.feature("cloud_base_notice_skip")
+                    task.cloudRepo?.let { ProjectText.skip(prefs, it) }
+                    notice = null
+                })
             TaskPage.Project -> if (task.onCloud) CloudProjectPage(task, back) else ProjectPage(task, back) { page = it }
             TaskPage.CloudProject -> CloudProjectPage(task, back)
             TaskPage.Payer -> PayerPage(task, back) {
@@ -181,6 +223,7 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
                 thenStart = false
             }
             TaskPage.Agent -> AgentPage(task, back) { page = TaskPage.Models }
+            TaskPage.Setup -> setting?.let { ref -> Box(Modifier.fillMaxSize()) { CloudProjectSetup(ref, back) } } ?: LaunchedEffect(Unit) { page = TaskPage.Main }
             TaskPage.Base -> branches?.let { BasePage(task, it, back) } ?: LaunchedEffect(Unit) { page = TaskPage.Main }
             TaskPage.Models -> Pane { ModelLibrary(task.list, task.harness, back) }
             TaskPage.Clone, TaskPage.Attach -> server?.let { s ->
@@ -206,6 +249,7 @@ private fun Pane(content: @Composable () -> Unit) {
 private fun Picks(
     task: NewTask, branches: BranchList?, branchError: String?, setBranches: (BranchList) -> Unit, setError: (String?) -> Unit,
     open: (TaskPage) -> Unit, pickCloud: () -> Unit, start: () -> Unit, dismiss: () -> Unit,
+    notice: BaseNoticeTarget?, setUp: () -> Unit, skip: () -> Unit,
 ) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
@@ -347,6 +391,10 @@ private fun Picks(
         PickLine({ AgentMark(task.harness, 20.dp, Wain.secondary) }, "Agent",
             listOfNotNull(task.model?.label ?: task.modelId.ifEmpty { Picks.agentLabels[task.harness] ?: task.harness }, task.effort?.let { Picks.effortLabels[it] ?: it })
                 .joinToString(" · ")) { open(TaskPage.Agent) }
+        val noticeRepo = task.cloudRepo
+        if (notice != null && noticeRepo != null) Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
+            BaseNoticeCard(noticeRepo, !task.sending, setUp, skip)
+        }
 
         task.failure?.let {
             Text(it,
@@ -371,7 +419,11 @@ private fun Picks(
                     CircularProgressIndicator(Modifier.size(16.dp), color = Wain.onPrimary, strokeWidth = 2.dp)
                     // `clone_progress` while the clone runs: git's own lines, which say how far it is.
                     task.cloneLine?.takeIf { task.clone != null }?.let { Text(it, style = ink, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                } else Text(if (task.clone != null && !onCloud) "Clone and start" else "Start task", style = ink)
+                } else Text(when {
+                    task.clone != null && !onCloud -> "Clone and start"
+                    notice != null -> "Start anyway"
+                    else -> "Start task"
+                }, style = ink)
             }
         }
     }
