@@ -323,6 +323,13 @@ suspend fun Store.startCloudBot(
 suspend fun Store.orgBots(server: String, org: String): OrgBots? =
     runCatching { decodeOrNull<OrgBots>(call(server, "cloud_org_bots", jsonOf("org" to org), 30_000)) }.getOrNull()
 
+/** Drops the account server's row for a bot whose Cloud machine is already deleted. */
+suspend fun Store.removeCloudBot(server: String) {
+    val via = servers.firstOrNull { it.id == server }?.via ?: return
+    call(via.parent, "drop_cloud_bot", jsonOf("server" to via.machine))
+    loadShared(via.parent)
+}
+
 /** The bot's own relayed server, by its Cloud machine's id: where its chat lives. */
 fun Store.serverOfCloudBot(machine: String): String? = servers.firstOrNull { it.cloudBot && it.cloud == machine }?.id
 

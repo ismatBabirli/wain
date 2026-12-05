@@ -134,7 +134,8 @@ class CloudBotTest {
         assertEquals("deletes", CloudBots.rowLine(docs)?.kind)
         assertEquals("deleted", CloudBots.rowLine(old)?.kind)
         assertNull(CloudBots.rowLine(quiet))
-        assertEquals("December", CloudBots.month(card.since, ZoneOffset.UTC))
+        // Midnight UTC on the 1st is still December west of UTC.
+        assertEquals("December", CloudBots.month(card.since))
         assertNull(CloudBots.month(null))
     }
 

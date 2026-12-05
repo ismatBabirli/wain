@@ -112,6 +112,7 @@ import com.wainhq.wain.store.botChat
 import com.wainhq.wain.store.loadBoat
 import com.wainhq.wain.store.loadCloudAccounts
 import com.wainhq.wain.store.orgBots
+import com.wainhq.wain.store.removeCloudBot
 import com.wainhq.wain.store.removeCloudKey
 import com.wainhq.wain.store.saveCloudKey
 import com.wainhq.wain.store.serverOfCloudBot
@@ -527,6 +528,7 @@ private fun BotsSection(server: String, org: String, resumed: Int) {
     var state by remember { mutableStateOf<CloudState?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var reread by remember { mutableIntStateOf(0) }
+    var removing by remember { mutableStateOf<Pair<OrgBot, String>?>(null) }
     LaunchedEffect(server, org, resumed, reread) {
         while (true) {
             card = store.orgBots(server, org)
@@ -554,10 +556,29 @@ private fun BotsSection(server: String, org: String, resumed: Int) {
             }
             for (bot in c.bots) {
                 HorizontalDivider(color = Wain.hairline)
-                OrgBotRow(bot, sizes)
+                OrgBotRow(bot, sizes) { srv -> removing = bot to srv }
             }
         }
         error?.let { Text(it, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+    }
+    removing?.let { (bot, srv) ->
+        val button = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            containerColor = Wain.well,
+            title = { Text("Remove ${bot.name}?", style = Wain.Font.body.copy(fontSize = 24.sp, lineHeight = 32.sp)) },
+            confirmButton = {
+                TextButton({
+                    removing = null
+                    scope.launch {
+                        runCatching { store.removeCloudBot(srv) }
+                            .onSuccess { error = null; reread++ }
+                            .onFailure { error = sentence(it.message ?: "Couldn't remove it") }
+                    }
+                }) { Text("Remove", style = button.copy(color = Wain.destructive)) }
+            },
+            dismissButton = { TextButton({ removing = null }) { Text("Cancel", style = button) } },
+        )
     }
 }
 
@@ -595,19 +616,28 @@ private fun DefaultBotSize(card: OrgBots, org: com.wainhq.wain.model.CloudOrg?, 
     }
 }
 
-/** One bot on Cloud: its face, its machine's state and this month's spend, and a deletion line under it. Opens the reader's own bot's chat. */
+/**
+ * One bot on Cloud: its face, its machine's state and this month's spend, and a deletion line under it.
+ * Opens the reader's own bot's chat, or once its machine is deleted, asks to [remove] its row.
+ */
 @Composable
-private fun OrgBotRow(bot: OrgBot, sizes: List<CloudSize>) {
+private fun OrgBotRow(bot: OrgBot, sizes: List<CloudSize>, remove: (String) -> Unit) {
     val store = LocalStore.current
     val openSession = LocalOpenSession.current
     val phase = CloudBots.phase(bot)
+    val server = store.serverOfCloudBot(bot.id)?.takeIf { bot.mine }
     // The reader's own bot opens where its machine is, once the relay lists it.
-    val chat = store.serverOfCloudBot(bot.id)?.takeIf { bot.mine && phase != null }?.let { srv ->
+    val chat = server?.takeIf { phase != null }?.let { srv ->
         store.bots[srv]?.firstNotNullOfOrNull { store.botChat(srv, it).lastOrNull() }
+    }
+    val tap: Modifier = when {
+        phase == null && server != null -> Modifier.clickable(onClickLabel = "Remove") { remove(server) }
+        chat != null && openSession != null -> Modifier.clickable(onClickLabel = "Open chat") { openSession(chat) }
+        else -> Modifier
     }
     val line = CloudBots.rowLine(bot)
     Column(
-        Modifier.fillMaxWidth().then(if (chat != null && openSession != null) Modifier.clickable(onClickLabel = "Open chat") { openSession(chat) } else Modifier)
+        Modifier.fillMaxWidth().then(tap)
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (line != null) 16.dp else 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {

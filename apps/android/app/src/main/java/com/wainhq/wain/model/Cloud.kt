@@ -3,6 +3,7 @@ package com.wainhq.wain.model
 import kotlinx.serialization.Serializable
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.max
@@ -415,8 +416,8 @@ object CloudBots {
     /** This month's hours and cost: "31 h · $3.10", whole hours only. */
     fun spend(bot: OrgBot): String = "${(bot.seconds / 3600).toInt()} h · ${CloudText.dollars(bot.cents)}"
 
-    /** The card's month, from `since` alone: "December". */
-    fun month(since: String?, zone: ZoneId = ZoneId.systemDefault()): String? {
+    /** The card's month, from `since` alone: "December". In UTC, since the site's month starts at midnight UTC. */
+    fun month(since: String?, zone: ZoneId = ZoneOffset.UTC): String? {
         val at = since?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return null
         return DateTimeFormatter.ofPattern("MMMM", Locale.UK).format(at.atZone(zone))
     }

@@ -98,6 +98,11 @@ for name, state, line in [
     tap("Cloud", exact=True, timeout=30)
     check(line, f"no {name} line", timeout=30)
     shot(name)
+    if state["orgBots"][0]["phase"] == "deleted":
+        # The reader's own bot, its machine gone: tapping asks to remove its row.
+        tap("Designer", exact=True)
+        check("Remove Designer?", "a deleted bot doesn't ask to remove it")
+        tap("Cancel", exact=True)
 scenario({})
 back()
 back()
