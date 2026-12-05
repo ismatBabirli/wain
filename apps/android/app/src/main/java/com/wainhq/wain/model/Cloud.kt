@@ -70,7 +70,8 @@ data class CloudState(
 /**
  * `cloud_boat` (#260): the reader's own Boat account, null until one is connected, whether Sign in
  * with Boat and tasks on a Boat are set up on the site, and the Cloud terms in force with whether
- * the reader accepted them. A site from before the terms sends none.
+ * the reader accepted them, their page and what changed in them. A site from before the terms
+ * sends none.
  */
 @Serializable
 data class BoatState(
@@ -80,7 +81,7 @@ data class BoatState(
     val boat: BoatAccount? = null,
 ) {
     @Serializable
-    data class Terms(val version: String, val accepted: Boolean)
+    data class Terms(val version: String, val accepted: Boolean, val url: String? = null, val changes: String? = null)
 }
 
 @Serializable
@@ -316,16 +317,31 @@ object CloudText {
     const val BILLED_BY_BOAT = "Billed by Boat"
     const val COULDNT_REACH_BOAT = "Couldn't reach Boat"
     const val REMOVE_ONLY = "Remove only keeps those machines on Boat, and the tasks can't reach them until you connect again."
-    // TODO(#260): the Cloud terms step, once its boards are drawn: show the terms and send their
-    // version with the connect. Until then a reader who hasn't accepted them is told this.
-    const val TERMS_FIRST = "Accept the Wain Cloud terms to connect your Boat."
 
-    /** Settings → Cloud's Boat row: who it is connected as, why it broke, or not connected. */
-    fun boatDetail(a: BoatAccount?): String {
-        a ?: return "Not connected"
+    /** The Cloud terms step (#260), "Cloud 7 · Your own Boat". The In short lines are draft copy, to be checked before launch. */
+    const val TERMS_INTRO = "They cover tasks on your own Boat too."
+    val termsInShort = listOf(
+        "Tasks on your Boat follow the same use rules as Wain Cloud.",
+        "Each task gets its own machine on your Boat, on your Boat bill. It's deleted when the task is settled.",
+        "Your Boat key or sign-in is kept sealed, and used only for your machines.",
+    )
+    const val TERMS_NOT_ACCEPTED = "Cloud terms not accepted"
+
+    /** Connected, but not on the terms in force: their Boat tasks keep running, and opening Settings → Cloud asks again. */
+    fun renewsTerms(b: BoatState?): Boolean = b?.boat != null && b.terms?.accepted == false
+
+    fun termsTitle(b: BoatState?): String = if (renewsTerms(b)) "The Cloud terms changed" else "Accept the Cloud terms"
+
+    /**
+     * Settings → Cloud's Boat row: who it is connected as, why it broke, or not connected, and that
+     * the terms weren't accepted where the reader said Not now to them.
+     */
+    fun boatDetail(a: BoatAccount?, declined: Boolean = false): String {
+        a ?: return if (declined) "Not connected · $TERMS_NOT_ACCEPTED" else "Not connected"
         a.broken?.let { return it.message }
         val who = "Connected as ${a.account.name}"
-        return if (a.unreachable == true) "$who · $COULDNT_REACH_BOAT" else who
+        if (a.unreachable == true) return "$who · $COULDNT_REACH_BOAT"
+        return if (declined) "$who · $TERMS_NOT_ACCEPTED" else who
     }
 
     /** "2 tasks have machines on your Boat.": the Remove confirm's line. */

@@ -194,6 +194,27 @@ class CloudTaskTest {
         assertEquals(listOf(true, false), listOf(quiet.greyed, quiet.fix))
     }
 
+    /** The terms step's title, and the line Not now leaves: changed only for someone already connected. */
+    @Test fun boatTerms() {
+        val open = """{"signIn": true, "available": true, "terms": {"version": "2026-12-04", "accepted": false,
+            "url": "https://www.wainhq.com/docs/reference/cloud-terms", "changes": "https://www.wainhq.com/docs/reference/cloud-terms#changes"}, "boat": """
+        val first = wireJson.decodeFromString<BoatState>(open + "null}")
+        assertEquals("https://www.wainhq.com/docs/reference/cloud-terms#changes", first.terms?.changes)
+        assertEquals(false, CloudText.renewsTerms(first))
+        assertEquals("Accept the Cloud terms", CloudText.termsTitle(first))
+        val renew = wireJson.decodeFromString<BoatState>(open + connected + "}")
+        assertEquals(true, CloudText.renewsTerms(renew))
+        assertEquals("The Cloud terms changed", CloudText.termsTitle(renew))
+        assertEquals(false, CloudText.renewsTerms(boat(connected)))
+        assertEquals(false, CloudText.renewsTerms(null))
+        assertNull("a site from before the links sends none", boat("null").terms?.url)
+
+        assertEquals("Not connected · Cloud terms not accepted", CloudText.boatDetail(null, declined = true))
+        assertEquals("Connected as plorigo-boat · Cloud terms not accepted", CloudText.boatDetail(renew.boat, declined = true))
+        val broken = connected.replace(""""broken": null""", """"broken": {"reason": "key_refused", "message": "Boat refused the key. It may have been revoked."}""")
+        assertEquals("Boat refused the key. It may have been revoked.", CloudText.boatDetail(boat(broken).boat, declined = true))
+    }
+
     /** The last size picked on the Boat where Boat still offers it, else Cloud's default, else the first. */
     @Test fun boatStartingSize() {
         val s = state("""{"signedIn": true, "defaultSize": "4cpu-8gb", "lastBoatSize": "8cpu-16gb"}""")
