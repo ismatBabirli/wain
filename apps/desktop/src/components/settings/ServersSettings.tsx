@@ -455,7 +455,7 @@ function ShareServersCard() {
 }
 
 /// An org's initial on its own colour, or a dash for the servers linked to none.
-function OrgBadge({ org }: { org: LinkedOrg | null }) {
+export function OrgBadge({ org }: { org: LinkedOrg | null }) {
   return (
     <span
       aria-hidden
@@ -960,7 +960,7 @@ function Row({
 /// A row's ⋯. Items that put focus somewhere new — the name field, an in-row
 /// question — would have it taken straight back by the menu returning focus
 /// to ⋯ as it closes, so the menu never returns it.
-function RowMenu({ name, children }: { name: string; children: ReactNode }) {
+export function RowMenu({ name, children }: { name: string; children: ReactNode }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

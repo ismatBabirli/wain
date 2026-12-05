@@ -169,6 +169,13 @@ pub async fn signed_in_user() -> Option<WainUser> {
     read().await.map(|h| h.user)
 }
 
+/// The app's sign-in, for a call made to the site on the reader's behalf:
+/// Settings → Cloud's reads, which every client asks this server for.
+pub(crate) async fn held() -> Option<Held> {
+    let _file = FILE.lock().await;
+    read().await
+}
+
 async fn read() -> Option<Held> {
     serde_json::from_slice(&tokio::fs::read(path().await.ok()?).await.ok()?).ok()
 }

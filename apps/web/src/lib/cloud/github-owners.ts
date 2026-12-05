@@ -10,6 +10,7 @@ import {
   ownerInstallation,
 } from "./github-app";
 import { linkedGitHub } from "./github";
+import type { SetupOwner } from "./github-setup";
 
 /// Which GitHub owners a Wain org holds (#254), and the one writer of
 /// `github_installation` and `org_github_account`. A repo under a held owner
@@ -36,6 +37,9 @@ const STATE_PREFIX = "github-install:";
 
 type Org = { id: string; name: string; slug: string; manage: boolean };
 
+// Better Auth keeps several roles comma-separated.
+const manages = (role: string) => role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin");
+
 /// The org as `userId` sees it, or a 404 for anyone not in it, so nobody
 /// learns it exists.
 async function memberOf(userId: string, orgId: string): Promise<Org> {
@@ -45,9 +49,18 @@ async function memberOf(userId: string, orgId: string): Promise<Org> {
     [userId, orgId],
   );
   if (!rows[0]) throw new OwnerRefused(404, "not_found", "No such organization.");
-  // Better Auth keeps several roles comma-separated.
-  const manage = rows[0].role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin");
-  return { id: orgId, name: rows[0].name, slug: rows[0].slug, manage };
+  return { id: orgId, name: rows[0].name, slug: rows[0].slug, manage: manages(rows[0].role) };
+}
+
+/// Every org `userId` is in, oldest membership first, as the organization
+/// picker lists them.
+export async function userOrgs(userId: string): Promise<Org[]> {
+  const { rows } = await pool.query<{ id: string; name: string; slug: string; role: string }>(
+    `select o.id, o.name, o.slug, m.role from member m join organization o on o.id = m."organizationId"
+      where m."userId" = $1 order by m."createdAt", o.name`,
+    [userId],
+  );
+  return rows.map((r) => ({ id: r.id, name: r.name, slug: r.slug, manage: manages(r.role) }));
 }
 
 function mustManage(org: Org): Org {
@@ -88,8 +101,9 @@ export async function connectUrl(userId: string, orgId: string): Promise<{ url: 
 }
 
 /// What GitHub's return to the setup URL came to: the org it was for, where
-/// the state named one, and the owner linked or why not.
-export type Finished = { org: string | null; refused: OwnerRefused | null };
+/// the state named one, the owner GitHub named once it was read back, and
+/// the refusal, if any.
+export type Finished = { org: Pick<Org, "slug" | "name"> | null; owner: SetupOwner | null; refused: OwnerRefused | null };
 
 /// GitHub's return after an install: claims `state` once, then proves the
 /// user may hold the installation's owner and links it. GitHub hands
@@ -101,27 +115,30 @@ export async function finishInstall(state: string, installationId: number): Prom
     [STATE_PREFIX + hashSecret(state)],
   );
   if (!rows[0]?.live) {
-    return { org: null, refused: new OwnerRefused(400, "expired", "This connect has expired. Start it again from Wain.") };
+    return { org: null, owner: null, refused: new OwnerRefused(400, "expired", "This connect has expired. Start it again from Wain.") };
   }
   const { userId, orgId } = JSON.parse(rows[0].value) as { userId: string; orgId: string };
   let org: Org | null = null;
+  let owner: SetupOwner | null = null;
+  const done = (refused: OwnerRefused | null): Finished => ({ org, owner, refused });
   try {
     org = await memberOf(userId, orgId);
     mustManage(org);
     const found = Number.isSafeInteger(installationId) && installationId > 0 ? await installation(installationId) : null;
     if (!found) throw new OwnerRefused(404, "not_installed", "The Wain GitHub App isn't installed there.");
+    owner = { login: found.account.login, type: found.account.type, repos: null };
     await link(userId, org, found);
-    return { org: org.slug, refused: null };
+    // Only for the page's line: a GitHub hiccup here mustn't undo the link.
+    owner.repos =
+      found.selection === "all" ? "all" : ((await installationRepos(found.id, false).catch(() => null))?.total ?? null);
+    return done(null);
   } catch (e) {
-    if (e instanceof OwnerRefused) return { org: org?.slug ?? null, refused: e };
+    if (e instanceof OwnerRefused) return done(e);
     // The state is spent by now, so GitHub failing must still land the
     // browser somewhere that says to start again, not on a bare 500.
     if (e instanceof GitHubError) {
       console.error(`github ${e.status}: ${e.message}`);
-      return {
-        org: org?.slug ?? null,
-        refused: new OwnerRefused(502, "github_unavailable", "GitHub didn't answer. Start the connect again from Wain."),
-      };
+      return done(new OwnerRefused(502, "github_unavailable", "GitHub didn't answer. Start the connect again from Wain."));
     }
     throw e;
   }
@@ -219,11 +236,13 @@ export async function unlinkOwner(userId: string, orgId: string, githubAccountId
 }
 
 /// One owner row as Settings → Cloud shows it. `repos` is `"all"`, a count
-/// of the chosen ones, or null while the app isn't reaching it. `manageUrl`
+/// of the chosen ones, or null while the app isn't reaching it. `type` is
+/// null while it isn't installed, since only the install says. `manageUrl`
 /// is GitHub's page for choosing repos and for uninstalling.
 export type OwnerView = {
   id: number;
   login: string;
+  type: "User" | "Organization" | null;
   avatar: string;
   state: "connected" | "not_installed" | "suspended";
   repos: "all" | number | null;
@@ -277,6 +296,7 @@ export async function listOwners(userId: string, orgId: string) {
       return {
         id,
         login: found?.account.login ?? row.login,
+        type: found?.account.type ?? null,
         avatar: `https://avatars.githubusercontent.com/u/${id}`,
         state,
         repos,

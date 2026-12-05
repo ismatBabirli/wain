@@ -2,6 +2,7 @@ import { after } from "next/server";
 import { pool } from "@/lib/db";
 import { userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
+import { cloudOpenTo } from "./access.ts";
 import { countKeySignIn, listAccounts, machineKeys, removeKey, saveKey, setWay, signInReport } from "./accounts.ts";
 import { resyncEnded } from "./checkout.ts";
 import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, same, sweep } from "./cloud.ts";
@@ -44,8 +45,8 @@ export function cloudFromEnv(): Cloud | null {
 }
 
 /// Wraps a route the signed-in app calls with its own `app_session`
-/// credential: 404 where Cloud isn't set up, 401 signed out, and a refusal
-/// turned into its answer.
+/// credential: 404 where Cloud isn't set up or isn't open to the account,
+/// 401 signed out, and a refusal turned into its answer.
 function userRoute<P>(handler: (req: Request, cloud: Cloud, userId: string, params: P) => Promise<unknown>) {
   return async (req: Request, ctx: { params: Promise<P> }) => {
     const cloud = cloudFromEnv();
@@ -53,6 +54,7 @@ function userRoute<P>(handler: (req: Request, cloud: Cloud, userId: string, para
     const token = bearer(req);
     const user = token ? await userForAppToken(token, pool, req) : null;
     if (!user) return error(401, "unauthorized");
+    if (!cloudOpenTo(user.email)) return new Response(null, { status: 404 });
     const params = (await ctx?.params) ?? ({} as P);
     return answer(cloud.provider.name, async () => Response.json(await handler(req, cloud, user.id, params)));
   };

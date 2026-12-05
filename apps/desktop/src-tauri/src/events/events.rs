@@ -418,6 +418,17 @@ pub enum AgentEventPayload {
         model: Option<crate::models::ModelId>,
     },
 
+    /// A Wain Cloud machine lost its GitHub access (#254): Wain Cloud refused
+    /// it a token for `repo`. `message` is Wain Cloud's own line, "Lost access
+    /// to acme/app: you can't push to it any more."; `reason` (`unlinked`,
+    /// `no_push`, `app_removed`, `machine_gone`) picks the line's action.
+    /// Logged once per reason until a token is minted again.
+    CloudGithubLost {
+        repo: String,
+        reason: String,
+        message: String,
+    },
+
     /// A server restart cut this session's turn off (#165), logged by the next
     /// start: just before the hidden prompt that resumes it, or at once where
     /// it does not resume. One per cut.
