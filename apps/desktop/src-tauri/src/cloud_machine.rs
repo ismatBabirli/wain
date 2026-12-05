@@ -224,7 +224,7 @@ async fn bot_report() -> (serde_json::Value, Option<String>) {
 async fn tell_bot(text: String, sink: &crate::sink::Sink) {
     let Some(bot) = crate::bots::list_bots().await.ok().and_then(|bots| bots.into_iter().next()) else { return };
     let Some(chat) = crate::bots::chat_of(&bot).await else { return };
-    let payload = crate::events::AgentEventPayload::Notice { text, model: None };
+    let payload = crate::events::AgentEventPayload::Notice { text, model: None, routine: None };
     if let Err(e) = crate::session::manager().post_event(&chat.session_id, chat.harness, payload, sink).await {
         eprintln!("[cloud] could not tell the bot: {e:#}");
     }

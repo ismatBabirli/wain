@@ -371,7 +371,11 @@ automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUse
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+model: ModelId | null, 
+/**
+ * The routine this notice skipped (#258), drawn above it as its prompt.
+ */
+routine?: RoutineNote, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
 /**
  * What the stopped background subagents were doing, as their spawn
  * described it. Shells are left out: a restart takes them by design.
@@ -1843,9 +1847,15 @@ machine: string | null,
 botId?: string, 
 /**
  * A bot's routine woke it (#972): `session_id` is then the routine's id
- * and `title` its name. Hidden in the bot's chat, like a task's report.
+ * and `title` its name. Hidden in the bot's chat, like a task's report,
+ * unless `prompt` says what the routine asks.
  */
 routine?: boolean, 
+/**
+ * With `routine`, the routine's own prompt (#258), which the bot's chat
+ * draws under the routine's name in place of the report.
+ */
+prompt?: string, 
 /**
  * The bot-to-bot exchange a bot's message belongs to, and how many
  * messages deep it is. Written by the server alone, so no bot can reset it.
@@ -2438,6 +2448,11 @@ export type Routine = { id: string, botId: string, name: string, prompt: string,
  * RFC3339. `None` while paused.
  */
 nextRun: string | null, lastResult: RunResult | null, };
+
+/**
+ * A routine by what a bot's chat draws of it: its name and its prompt.
+ */
+export type RoutineNote = { name: string, prompt: string, };
 
 /**
  * How a run ended. `outcome` is a string, not an enum, for [`Schedule`]'s
