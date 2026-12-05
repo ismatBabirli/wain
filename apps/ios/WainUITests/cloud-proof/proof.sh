@@ -54,8 +54,6 @@ case $1 in
     LOG="$R/logs/ios-$(echo "$test" | tr / -)-$2${3:-}.log"
     # A fresh app: no org, skipped notice or pairing left from a pass before.
     xcrun simctl uninstall "$SIM" com.plorigo.wain.ios 2>/dev/null
-    # XCUIDevice's appearance switch alone leaves a fresh simulator light.
-    xcrun simctl ui "$SIM" appearance "$2"
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       TEST_RUNNER_PROOF="$R" \
