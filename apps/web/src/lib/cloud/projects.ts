@@ -26,7 +26,8 @@ import type { Vault } from "./vault.ts";
 /// parts — environment variables, runtime, install, apps — and its base. Each
 /// part is filled from the repo and marked Detected until someone edits it;
 /// Detect again reads the repo again and changes only the parts still marked.
-/// Any member of the org sees, edits, builds and reveals. Env values are
+/// Any member of the org sees and reveals; changing the setup and building
+/// take push access to the repo, as a task does. Env values are
 /// sealed in the Vault and revealed one at a time, each reveal and each save
 /// written to the project's activity, names only. Plain Node, so tests load it.
 
@@ -92,6 +93,19 @@ async function projectOf(userId: string, orgId: string, projectId: string): Prom
   return rows[0];
 }
 
+/// Checks `userId` can push to the project's repo, the one it was added for.
+/// Asked of whatever changes what a task of the repo runs: the env reaches
+/// every member's task with no build, the rest through the next base. Someone
+/// who can push already runs code in those tasks through the repo itself; no
+/// list of names could stop anyone else (#259).
+async function pushAccess(userId: string, p: ProjectRow) {
+  const access = await repoAccess(userId, p.slug);
+  if (access.repo.id !== Number(p.repoId)) {
+    throw new Refused(409, "repo_replaced", `${p.slug} on GitHub isn't the repo this project was added for. Remove the project and add it again.`);
+  }
+  return access;
+}
+
 // ── the setup's rules ────────────────────────────────────────────────────────
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -105,9 +119,9 @@ const RESERVED = new Set([
 ]);
 const RESERVED_PREFIX = ["GIT_", "WAIN_", "XDG_", "ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"];
 /// Names a shell, a loader or a tool runs as code, or reads options from that
-/// can run some. Any member may change the env and it reaches every member's
-/// task with no build, so one of these would run its value under another
-/// member's keys, which Build base's push check is there to stop.
+/// can run some. Only someone who can push changes the env (`pushAccess`), but
+/// one of these would run its value in every shell of every member's task,
+/// which the repo's own code never does on its own.
 const RUNS_CODE = new Set([
   "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "SHELLOPTS", "BASHOPTS",
   "EDITOR", "VISUAL", "PAGER", "MANPAGER", "LESSOPEN", "LESSCLOSE",
@@ -549,7 +563,7 @@ async function log(db: { query: typeof pool.query }, projectId: string, userId: 
 /// Detected mark and moves `setupAt`, which puts a built base out of date.
 /// Each env name given a new value is logged as set, each dropped as removed.
 export async function saveProject(cloud: Cloud, userId: string, orgId: string, projectId: string, body: unknown, headers?: Headers) {
-  await projectOf(userId, orgId, projectId);
+  await pushAccess(userId, await projectOf(userId, orgId, projectId));
   const b = (body ?? {}) as Record<string, unknown>;
   const client = await pool.connect();
   const edited: Part[] = [];
@@ -623,6 +637,7 @@ export async function revealEnv(cloud: Cloud, userId: string, orgId: string, pro
 export async function detectAgain(cloud: Cloud, userId: string, orgId: string, projectId: string, body: unknown, headers?: Headers) {
   const p = await projectOf(userId, orgId, projectId);
   const apply = (body as { apply?: unknown } | null)?.apply === true;
+  if (apply) await pushAccess(userId, p);
   const { repo, detected } = await readRepo(p.slug, Number(p.repoId));
   const changes = detectedChanges(p, detected);
   if (apply) await applyDetected(p.id, repo, detected);
@@ -639,10 +654,7 @@ export async function detectAgain(cloud: Cloud, userId: string, orgId: string, p
 /// they can run its tasks.
 export async function startBuild(cloud: Cloud, userId: string, orgId: string, projectId: string) {
   const p = await projectOf(userId, orgId, projectId);
-  const access = await repoAccess(userId, p.slug);
-  if (access.repo.id !== Number(p.repoId)) {
-    throw new Refused(409, "repo_replaced", `${p.slug} on GitHub isn't the repo this project was added for. Remove the project and add it again.`);
-  }
+  const access = await pushAccess(userId, p);
   await checkOffered(cloud.provider, DEFAULT_MACHINE);
   const runningRefusal = () => new Refused(409, "build_running", `A base build of ${p.slug} is already running.`);
   // Said before a slot is taken, so a full cap doesn't hide the reason.

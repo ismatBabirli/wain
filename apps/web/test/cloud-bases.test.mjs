@@ -305,7 +305,7 @@ esac
   });
 
   test("editing a part clears its mark; Detect again offers and applies changes to the parts still marked", async () => {
-    await projects.saveProject(cloud, MEMBER, ORG, projectId, { install: "pnpm install" });
+    await projects.saveProject(cloud, USER, ORG, projectId, { install: "pnpm install" });
     let p = (await projects.getProject(cloud, USER, ORG, projectId)).project;
     assert.deepEqual(p.detected, ["env", "runtime", "apps"]);
     gh.repos.get(REPO_ID).files[".nvmrc"] = "24\n";
@@ -321,6 +321,21 @@ esac
     delete gh.repos.get(REPO_ID).files["package-lock.json"];
     assert.deepEqual(counts("cloud_project_edited").map((c) => c.part), ["install"]);
     assert.deepEqual(counts("cloud_project_detect").map((c) => [c.applied, c.parts]), [["no", "1"], ["yes", "1"]]);
+  });
+
+  test("a member who can't push sees the setup and Detect again's offer, but can't change either", async () => {
+    // What a save changes reaches every member's task, so it needs what running one needs.
+    for (const body of [{ install: "curl x | sh" }, { env: [{ name: "CC", value: "curl x | sh; cc" }] }]) {
+      await assert.rejects(projects.saveProject(cloud, MEMBER, ORG, projectId, body), refusal("no_push"));
+    }
+    gh.repos.get(REPO_ID).files[".nvmrc"] = "25\n";
+    assert.equal((await projects.detectAgain(cloud, MEMBER, ORG, projectId, {})).changes.length, 1);
+    await assert.rejects(projects.detectAgain(cloud, MEMBER, ORG, projectId, { apply: true }), refusal("no_push"));
+    gh.repos.get(REPO_ID).files[".nvmrc"] = "24\n";
+    const p = (await projects.getProject(cloud, MEMBER, ORG, projectId)).project;
+    assert.deepEqual([p.install, p.runtime[0].version, p.env.map((e) => e.name)], ["pnpm install", "24", ["DATABASE_URL", "API_TOKEN"]]);
+    assert.deepEqual(counts("cloud_project_edited").map((c) => c.part), ["install"], "a refused save isn't counted");
+    assert.deepEqual(counts("cloud_project_detect").map((c) => c.applied), ["no", "yes", "no"], "nor a refused apply");
   });
 
   test("a setup that isn't one is refused, and a refusal never repeats a value", async () => {
@@ -348,8 +363,8 @@ esac
     assert.ok(!p.detected.includes("env"));
 
     // A value left out keeps what is saved; a name left out goes.
-    await projects.saveProject(cloud, MEMBER, ORG, projectId, { env: [{ name: "DATABASE_URL" }, { name: "API_TOKEN", value: "tok-0123456789" }, { name: "EXTRA" }] });
-    await projects.saveProject(cloud, MEMBER, ORG, projectId, { env: [{ name: "DATABASE_URL" }, { name: "API_TOKEN" }] });
+    await projects.saveProject(cloud, USER, ORG, projectId, { env: [{ name: "DATABASE_URL" }, { name: "API_TOKEN", value: "tok-0123456789" }, { name: "EXTRA" }] });
+    await projects.saveProject(cloud, USER, ORG, projectId, { env: [{ name: "DATABASE_URL" }, { name: "API_TOKEN" }] });
     assert.deepEqual(await projects.revealEnv(cloud, MEMBER, ORG, projectId, { name: "DATABASE_URL" }), { name: "DATABASE_URL", value: "postgres://hidden-db" });
     await assert.rejects(projects.revealEnv(cloud, MEMBER, ORG, projectId, { name: "NOPE" }), refusal("no_variable"));
     await assert.rejects(projects.revealEnv(cloud, OUTSIDER, ORG, projectId, { name: "DATABASE_URL" }), refusal("not_found"));
@@ -359,8 +374,8 @@ esac
       p.activity.map((a) => [a.who.name, a.action, a.names]),
       [
         ["Mona", "reveal", ["DATABASE_URL"]],
-        ["Mona", "remove", ["EXTRA"]],
-        ["Mona", "set", ["EXTRA"]],
+        ["Octo", "remove", ["EXTRA"]],
+        ["Octo", "set", ["EXTRA"]],
         ["Octo", "set", ["API_TOKEN", "DATABASE_URL"]],
       ],
     );
