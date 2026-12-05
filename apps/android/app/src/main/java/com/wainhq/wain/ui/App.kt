@@ -160,6 +160,11 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         stack.removeAll { it != Route.List }
         push(route)
     }
+    // A terminal goes with its chat: an alert or a link that takes the chat off the stack closes it.
+    LaunchedEffect(stack.toList()) {
+        val shown = store.terminals.shown ?: return@LaunchedEffect
+        if (stack.none { it is Route.Session && it.key == shown.first }) store.terminals.shown = null
+    }
     LaunchedEffect(stack.last()) {
         Push.viewing = (stack.last() as? Route.Session)?.key
         Presence.show(Push.viewing)
@@ -264,6 +269,9 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
             },
             label = "route",
         ) { route -> Screen(route) }
+        store.terminals.shown?.let { (key, id) ->
+            TerminalScreen(key, id, switchTo = { store.terminals.shown = key to it }) { store.terminals.shown = null }
+        }
         Box(Modifier.align(Alignment.TopCenter).statusBarsPadding()) { ErrorToast() }
     } }
 }

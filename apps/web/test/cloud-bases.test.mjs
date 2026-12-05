@@ -514,17 +514,21 @@ esac
     assert.deepEqual(counts("cloud_base_build").at(-1), { outcome: "failed", step: "install", seconds: counts("cloud_base_build").at(-1).seconds, source: "site", $process_person_profile: false });
   });
 
-  test("the runtime step fetches the Node.js or Go the setup names, built for the machine's arch", async () => {
-    // A curl that answers the release lists and records the download it is asked for.
-    bins.curl = `#!/bin/sh
-for a; do url=$a; done
+  /// A curl that answers the release lists, records each URL it is asked for,
+  /// and answers any other with `download`, a line of shell that may write `$out`.
+  const fakeCurl = (download) => `#!/bin/sh
+out=
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; *) url=$1 ;; esac; shift; done
 echo "$url" >>"$HOME/curl.log"
 case "$url" in
   */index.json) echo '[{"version":"v99.1.0"}]' ;;
   *mode=json*) echo '[{"version":"go1.99.0","stable":true}]' ;;
-  *) exit 22 ;;
+  *) ${download} ;;
 esac
 `;
+
+  test("the runtime step fetches the Node.js or Go the setup names, built for the machine's arch", async () => {
+    bins.curl = fakeCurl("exit 22");
     const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
     try {
       for (const [tool, version, url] of [
@@ -537,6 +541,59 @@ esac
         assert.deepEqual([b.status, b.steps[2].name, b.steps[2].state], ["failed", "Runtime", "failed"]);
         const log = readFileSync(join(rootOf((await buildRow(project.build.id)).providerId), "home/curl.log"), "utf8").trim().split("\n");
         assert.equal(log.at(-1), url, tool);
+      }
+    } finally {
+      bins = {};
+    }
+  });
+
+  test("a download that arrives is unpacked into the Node.js or Go the setup names", async () => {
+    const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
+    const nodeDir = `node-v99.1.0-linux-${arch === "amd64" ? "x64" : arch}`;
+    const src = join(tmp, "releases");
+    for (const [path, says] of [[`${nodeDir}/bin/node`, "v99.1.0"], ["go/bin/go", `go version go1.99.0 linux/${arch}`], ["go/bin/gofmt", ""]]) {
+      mkdirSync(join(src, path, ".."), { recursive: true });
+      writeFileSync(join(src, path), `#!/bin/sh\necho "${says}"\n`);
+      chmodSync(join(src, path), 0o755);
+    }
+    const nodeTar = join(tmp, "node.tar.xz");
+    const goTar = join(tmp, "go.tar.gz");
+    for (const [flags, file, dir] of [["-cJf", nodeTar, nodeDir], ["-czf", goTar, "go"]]) {
+      assert.equal(spawnSync("tar", [flags, file, "-C", src, dir]).status, 0);
+    }
+    bins.curl = fakeCurl(`case "$url" in *.tar.xz) cp '${nodeTar}' "$out" ;; *) cp '${goTar}' "$out" ;; esac`);
+    try {
+      for (const [tool, version, says] of [["node", "99", "Node.js v99.1.0"], ["go", "1.99", `go version go1.99.0 linux/${arch}`]]) {
+        await projects.saveProject(cloud, USER, ORG, projectId, { runtime: [{ tool, version }] });
+        const { project } = await projects.startBuild(cloud, USER, ORG, projectId);
+        const b = await until(project.build.id, (b) => b.status !== "building");
+        assert.deepEqual([b.steps[2].name, b.steps[2].state, b.steps[2].log.at(-1)], ["Runtime", "done", says], tool);
+      }
+    } finally {
+      bins = {};
+    }
+  });
+
+  test("a download that comes back empty fails the runtime step, whatever tar the machine has", async () => {
+    // An empty 200 for every download, and a tar that takes an empty archive
+    // as success the way macOS's bsdtar does, so GNU tar can't fail it for us.
+    bins.curl = fakeCurl('if [ -n "$out" ]; then : >"$out"; fi');
+    bins.tar = `#!/bin/sh\necho "$@" >>"$HOME/tar.log"\n`;
+    const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
+    try {
+      for (const [tool, version, url] of [
+        ["node", "99", `https://nodejs.org/dist/v99.1.0/node-v99.1.0-linux-${arch === "amd64" ? "x64" : arch}.tar.xz`],
+        ["go", "1.99", `https://go.dev/dl/go1.99.0.linux-${arch}.tar.gz`],
+        ["bun", "9.9.9", "https://bun.sh/install"],
+        ["uv", "9.9.9", "https://astral.sh/uv/9.9.9/install.sh"],
+      ]) {
+        await projects.saveProject(cloud, USER, ORG, projectId, { runtime: [{ tool, version }] });
+        const { project } = await projects.startBuild(cloud, USER, ORG, projectId);
+        const b = await until(project.build.id, (b) => b.status !== "building");
+        assert.deepEqual([b.status, b.steps[2].name, b.steps[2].state], ["failed", "Runtime", "failed"], tool);
+        assert.ok(b.steps[2].log.includes(`Got an empty download from ${url}.`), `${tool}: ${b.steps[2].log.join(" | ")}`);
+        const home = join(rootOf((await buildRow(project.build.id)).providerId), "home");
+        assert.equal(existsSync(join(home, "tar.log")), false, `${tool}: tar never sees it`);
       }
     } finally {
       bins = {};

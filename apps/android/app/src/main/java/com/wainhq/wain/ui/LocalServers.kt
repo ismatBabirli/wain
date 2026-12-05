@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -76,7 +77,7 @@ data class LocalServer(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LocalServersSheet(key: SessionKey, dismiss: () -> Unit) {
+fun LocalServersSheet(key: SessionKey, focus: Int? = null, dismiss: () -> Unit) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
     var servers by remember { mutableStateOf<List<LocalServer>?>(null) }
@@ -142,7 +143,7 @@ fun LocalServersSheet(key: SessionKey, dismiss: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (browserShown && !list.isNullOrEmpty()) SectionLabel("Running on $name")
-                    for (s in list.orEmpty()) ServerRow(s, sharing, settingUp, failures[s.port], { share(s.port) }, { stop(s.port) })
+                    for (s in list.orEmpty()) ServerRow(s, sharing, settingUp, failures[s.port], s.port == focus, { share(s.port) }, { stop(s.port) })
                     if (browserShown) ServerBrowserSection(key, Modifier.padding(top = if (list.isNullOrEmpty()) 0.dp else 8.dp))
                     if (!list.isNullOrEmpty()) Text("A public link is one anyone can open, until you stop it.",
                         Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary))
@@ -172,9 +173,12 @@ private fun Empty(icon: ImageVector, title: String, message: String, action: @Co
 }
 
 @Composable
-private fun ServerRow(s: LocalServer, sharing: Pair<Int, Long>?, settingUp: Boolean, failure: String?, share: () -> Unit, stop: () -> Unit) {
+private fun ServerRow(s: LocalServer, sharing: Pair<Int, Long>?, settingUp: Boolean, failure: String?, focused: Boolean, share: () -> Unit, stop: () -> Unit) {
+    // Ringed when a terminal's localhost link opened the sheet on it (#271, board 21).
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(horizontal = 16.dp, vertical = 14.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised)
+            .then(if (focused) Modifier.border(1.dp, Wain.secondary, RoundedCornerShape(Wain.Radius.lg)) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

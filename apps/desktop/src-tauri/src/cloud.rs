@@ -148,10 +148,35 @@ pub struct CloudMachine {
     /// `lapsed` where Wain deleted it because the org paid nothing for 30 days.
     #[serde(default)]
     pub deleted_for: Option<String>,
+    /// Set on a bot's own machine (#258), which the server that made the bot
+    /// keeps as a machine of its own (`Saved::cloud_machine`): never a task's
+    /// connection, nor one a settle deletes.
+    #[serde(default)]
+    pub bot: Option<CloudBot>,
     /// Set on a Boat machine while Wain can't use that Boat: removed, or its
     /// key or sign-in refused.
     #[serde(default)]
     pub unreachable: Option<CloudUnreachable>,
+}
+
+/// What a bot's machine says of its bot: its name as its beats last said, and
+/// the one line its chat and sidebar row show, if any holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+pub struct CloudBot {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub line: Option<CloudBotLine>,
+}
+
+/// `kind` is the site's: `deleted`, `deletes`, `needs_plan`, `out_of_time`,
+/// `waiting` or `disk_full`. A string, so a new one still draws its text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+pub struct CloudBotLine {
+    pub kind: String,
+    pub text: String,
 }
 
 /// Why a machine on the reader's Boat can't be reached, `code` being
@@ -174,11 +199,6 @@ pub struct Listed {
     /// Its own serve token, derived per machine.
     #[serde(default)]
     pub token: Option<String>,
-    /// Set on a bot's own machine (#258), which the server that made the bot
-    /// keeps as a machine of its own (`Saved::cloud_machine`): never a task's
-    /// connection, nor one a settle deletes.
-    #[serde(default)]
-    pub bot: Option<Value>,
 }
 
 impl Listed {
@@ -217,6 +237,37 @@ pub async fn delete(id: &str) -> Result<(), Refused> {
 
 pub async fn resume(id: &str) -> Result<Machine, Refused> {
     one(call(reqwest::Method::POST, &format!("/machines/{id}/resume"), None, START).await?)
+}
+
+/// Restarts a bot's machine at `size` (#258). A busy bot answers `{busy}`
+/// with the site's line rather than failing, so the app can ask first and
+/// send it again with `restart`.
+pub async fn resize(id: &str, size: &str, restart: bool) -> Result<Value, String> {
+    if !valid_id(id) {
+        return Err("That isn't a Wain Cloud machine.".into());
+    }
+    let body = json!({ "size": size, "restart": restart });
+    match call(reqwest::Method::PATCH, &format!("/machines/{id}"), Some(body), START).await {
+        Err(r) if r.code == "bot_busy" => Ok(json!({ "busy": r.message })),
+        other => other.map_err(String::from),
+    }
+}
+
+/// Settings → Cloud's Bots card for one org (#258): its size for bots,
+/// whether the reader may change it, and each bot on Cloud there.
+pub async fn org_bots(org: &str) -> Result<Value, Refused> {
+    let org = org_id(org)?;
+    call(reqwest::Method::GET, &format!("/orgs/{org}/bots"), None, READ).await
+}
+
+/// The size a new bot on Cloud in `org` starts at. Owners and admins alone.
+pub async fn set_bot_size(org: &str, size: &str) -> Result<Value, Refused> {
+    let org = org_id(org)?;
+    call(reqwest::Method::PUT, &format!("/orgs/{org}/bots"), Some(json!({ "defaultSize": size })), READ).await
+}
+
+fn org_id(org: &str) -> Result<&str, Refused> {
+    valid_id(org).then_some(org).ok_or_else(|| refused(400, "invalid_org", "That isn't an organization."))
 }
 
 fn one(body: Value) -> Result<Machine, Refused> {
@@ -355,6 +406,7 @@ mod tests {
         assert_eq!(listed[0].view.per_hour_cents, Some(20.0));
         assert_eq!(listed[1].state(), State::Unknown);
         assert_eq!(listed[1].url, None);
+        assert_eq!(listed[0].view.bot, None);
         let out = serde_json::to_value(&listed[0].view).unwrap();
         assert!(out.get("url").is_none() && out.get("token").is_none(), "a view never carries the address or token");
     }

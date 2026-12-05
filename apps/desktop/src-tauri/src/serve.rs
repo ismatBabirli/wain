@@ -1862,6 +1862,9 @@ async fn connection(
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
         // in the browser.
         "issueLinks": 1,
+        // It holds built-in terminals (`terminal_*`, #270), so a phone shows
+        // its terminal button (#271). An older one answers `unknown command`.
+        "terminals": 1,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -2315,6 +2318,15 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::cloud_tasks::place(&sink, crate::cloud_tasks::Place { repo, org, size, task, agent, session_id, device, host }).await;
         wake_cloud_machine(id: String) => crate::cloud_tasks::wake(id).await;
         cloud_machines() => crate::cloud_tasks::list().await;
+        // A bot's own Cloud machine (#258): made and saved here for New bot,
+        // which then makes the bot on it; deleted with its row once its bot
+        // goes; resized; and Settings → Cloud's Bots card and its default size.
+        start_cloud_bot(name: String, avatar: Option<crate::bots::BotAvatar>, org: Option<String>, size: Option<String>, device: Option<String>) =>
+            crate::orchestration::elsewhere::start_cloud_bot(name, avatar, org, size, device).await;
+        drop_cloud_bot(server: String) => crate::orchestration::elsewhere::drop_cloud_bot(server).await;
+        resize_cloud_bot(id: String, size: String, restart: bool) => crate::cloud::resize(&id, &size, restart).await;
+        cloud_org_bots(org: String) => crate::cloud::org_bots(&org).await.map_err(String::from);
+        set_cloud_bot_size(org: String, size: String) => crate::cloud::set_bot_size(&org, &size).await.map_err(String::from);
         // How Claude Code and Codex sign in on a Wain Cloud machine (#257), and
         // their own sign-in, run here for the user: the link and code go out,
         // Claude's code comes in, and the credential stays on this disk.
@@ -3274,6 +3286,8 @@ mod tests {
         assert_eq!(welcome["alerts"], 1);
         // And that it makes bots from templates, which an older one refuses (#192).
         assert_eq!(welcome["botTemplates"], 1);
+        // And that it holds terminals, which a phone's terminal button waits on (#271).
+        assert_eq!(welcome["terminals"], 1);
     }
 
     /// Add in the template gallery reaches a remote server as a command of

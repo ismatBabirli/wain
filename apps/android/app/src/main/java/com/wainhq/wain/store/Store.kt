@@ -188,6 +188,7 @@ class Store(private val context: Context) {
     val cloud = CloudModel()
     /** Server sessions' own browsers, watched and driven (#168): StoreBrowser.kt. */
     val browserState = BrowserState()
+    val terminals = TerminalState(context.getSharedPreferences("terminal", Context.MODE_PRIVATE))
 
     /** Each alert-deciding server's switches and chats' own settings (#224): StoreNotify.kt. */
     val notify = mutableStateMapOf<String, NotifyState>()
@@ -1123,6 +1124,7 @@ class Store(private val context: Context) {
         val payload = frame["payload"]
         botFrame(server, name, payload)
         browserEvent(server, name, payload)
+        terminalEvent(server, name, payload)
         when (name) {
             "agent_event" -> AgentEvent.decode(payload)?.let { apply(SessionKey(server, it.sessionId), it) }
             "live_state" -> {

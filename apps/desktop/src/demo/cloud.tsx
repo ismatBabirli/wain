@@ -277,6 +277,7 @@ async function place(a: Record<string, unknown>) {
     deletesAt: null,
     deletedAt: null,
     deletedFor: null,
+    bot: null,
   };
   setState(spare, "starting");
   await sleep(WAKE_MS);
@@ -462,7 +463,7 @@ ports.forEach((port, i) => {
       cloud: true,
       via: null,
       liveBrowser: false,
-      botGroups: false, botTemplates: false, alerts: false, kind: "cloud", cloudMachine: null, cloudListedAt: null,
+      botGroups: false, botTemplates: false, alerts: false, kind: "cloud", cloudBot: false, cloudMachine: null, cloudListedAt: null,
     },
     conn: connect(
       `ws://127.0.0.1:${port}`,
