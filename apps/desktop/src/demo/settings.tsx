@@ -6,8 +6,9 @@ import SettingsPage from "@/components/SettingsPage";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
+import { refreshBots } from "@/lib/bots";
 import { ALL_SETTINGS_TABS, type SettingsTab } from "@/lib/settingsTabs";
-import type { LinkState, ServerInfo, ServerKind } from "@/types/events";
+import type { Bot, LinkState, ServerInfo, ServerKind } from "@/types/events";
 import "../App.css";
 
 /// The real Settings page, every tab, with Rust answered in the page: the
@@ -115,6 +116,15 @@ const link = (id: string): LinkState => {
   };
 };
 
+// Auto merge's group on Accounts (#295): Senior Engineer is on, and the
+// Codex bot (no `autoMerge`) is left out.
+let bots: Bot[] = [
+  { id: "wain", name: "Wain Bot", path: "/Users/ismat/bots/wain", created: "2026-10-01T10:00:00Z", autoMerge: false },
+  { id: "manager", name: "Wain ADE: Manager", group: "Wain ADE", path: "/Users/ismat/bots/manager", created: "2026-11-01T10:00:00Z", autoMerge: false },
+  { id: "engineer", name: "Wain ADE: Senior Engineer", group: "Wain ADE", path: "/Users/ismat/bots/engineer", created: "2026-11-02T10:00:00Z", autoMerge: true },
+  { id: "designer", name: "Designer", path: "/Users/ismat/bots/designer", created: "2026-11-03T10:00:00Z" },
+];
+
 mockIPC(async (cmd, args) => {
   const call =
     cmd === "server_invoke"
@@ -183,8 +193,12 @@ mockIPC(async (cmd, args) => {
     case "check_agent_updates":
     case "mcp_assistants":
     case "list_local_servers":
-    case "list_bots":
       return [];
+    case "list_bots":
+      return call.server === "local" ? bots : [];
+    case "set_bot_auto_merge":
+      bots = bots.map((b) => (b.id === call.args.id ? { ...b, autoMerge: Boolean(call.args.on) } : b));
+      return null;
     case "list_secrets":
       return [
         { name: "GITHUB_TOKEN", modified: new Date(Date.now() - 3 * 86400e3).toISOString(), always: true },
@@ -243,6 +257,8 @@ mockIPC(async (cmd, args) => {
       return null;
   }
 });
+
+void refreshBots();
 
 function Demo() {
   const integrations = useIntegrations(true);

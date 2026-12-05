@@ -128,6 +128,8 @@ data class Bot(
     val created: String? = null,
     /** The template it was made from (#192), absent for a blank bot. */
     val template: String? = null,
+    /** Whether it may merge PRs itself (`set_bot_auto_merge`, #295); absent where its agent takes no such permission, or the server is older. */
+    val autoMerge: Boolean? = null,
 )
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */
