@@ -126,7 +126,11 @@ pub async fn react_to_message(session_id: String, message_id: String, emoji: Str
     let payload = AgentEventPayload::Reaction { message_id, emoji: picked.to_string(), by_user: true };
     manager().log_event(&session_id, item.harness, payload, &sink).await?;
     // Read when the 👍 lands, so a switch flipped since the bot's spawn counts.
-    let merges = picked == "👍" && super::auto_merge::is_on(std::path::Path::new(&item.cwd)).await;
+    // Only for an agent that takes the permission: a chat moved to another
+    // agent keeps the file, but hides the switch that would turn it off.
+    let merges = picked == "👍"
+        && super::auto_merge::speaks(to.harness)
+        && super::auto_merge::is_on(std::path::Path::new(&item.cwd)).await;
     crate::orchestration::send_review(to.session_id, user_reaction_prompt(picked, &reacted, merges), sink).await?;
     Ok(())
 }
