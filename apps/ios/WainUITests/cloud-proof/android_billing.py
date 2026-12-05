@@ -23,10 +23,10 @@ def pick_local(name):
 
 
 def swipe(up=True):
-    """Scrolls the page a screen's half, from its middle."""
+    """Scrolls the page a screen's half, from its middle: slowly, so it doesn't fling past a card."""
     w, h = map(int, re.findall(r"(\d+)x(\d+)", adb("shell", "wm", "size"))[-1])
     a, b = (h * 3 // 4, h // 4) if up else (h // 4, h * 3 // 4)
-    adb("shell", "input", "swipe", str(w // 2), str(a), str(w // 2), str(b), "400")
+    adb("shell", "input", "swipe", str(w // 2), str(a), str(w // 2), str(b), "1500")
     time.sleep(1.2)
 
 
@@ -147,7 +147,6 @@ def billing_pass():
     swipe(up=True)
     check("Biggest spenders", "no spenders card", timeout=5)
     shot("plus-usage")
-    swipe(up=True)
     tap("Show all", exact=True)
     check("across 5 tasks", "Show all lists no spenders", timeout=5)
     shot("spenders")
