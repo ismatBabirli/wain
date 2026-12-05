@@ -2091,7 +2091,8 @@ extension Store {
         for start in cloud.starts.values where start.signIn == .signingIn {
             guard let placed = start.placed, relayedId(start.server, placed.machine) == machine,
                   let now = await signInOf(machine, start.harness), start.signIn == .signingIn else { continue }
-            if now.way != nil { signInEnded(start, signedIn: true) } else if !now.signingIn { signInEnded(start, signedIn: false) }
+            // Can't tell a failed login from a gone one here; a terminal the server ended closes itself.
+            if now.way != nil { signInEnded(start, signedIn: true) } else if !now.signingIn { signInEnded(start, signedIn: false, keepTerminal: true) }
         }
     }
 

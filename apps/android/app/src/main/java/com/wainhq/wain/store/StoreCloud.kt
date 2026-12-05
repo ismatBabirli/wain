@@ -416,7 +416,8 @@ internal suspend fun Store.recheckSignIns(machine: String) {
         if (start.signIn != CloudStart.SignIn.SigningIn || cloudTarget(start) != machine) continue
         val now = signInOf(machine, start.harness) ?: continue
         if (start.signIn != CloudStart.SignIn.SigningIn) continue
-        if (now.way != null) signInEnded(start, true) else if (!now.signingIn) signInEnded(start, false)
+        // Can't tell a failed login from a gone one here; a terminal the server ended closes itself.
+        if (now.way != null) signInEnded(start, true) else if (!now.signingIn) signInEnded(start, false, keepTerminal = true)
     }
 }
 
