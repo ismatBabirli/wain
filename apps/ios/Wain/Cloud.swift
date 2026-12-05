@@ -177,8 +177,11 @@ struct CloudSettings: View {
                 if let orgs, org == nil {
                     noOrg(orgs)
                 } else if let org {
-                    RowGroup { picker(org) }
-                    if let server { CloudBotsSection(org: org, server: server) }
+                    // The Bots section draws its own gap, so a hidden one leaves none.
+                    VStack(alignment: .leading, spacing: 0) {
+                        RowGroup { picker(org) }
+                        if let server { CloudBotsSection(org: org, server: server) }
+                    }
                     github(org)
                     if let server { CloudProjectsGroup(server: server, org: org) }
                 }

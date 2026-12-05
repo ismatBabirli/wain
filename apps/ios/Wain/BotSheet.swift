@@ -304,6 +304,7 @@ struct BotSheet: View {
             Text(value).font(big ? Theme.Font.title : Theme.Font.subhead).foregroundStyle(Theme.text)
                 .monospacedDigit()
                 .lineLimit(big ? nil : 1)
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: big ? .infinity : nil, alignment: .leading)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: big ? 18 : 10, weight: .semibold))

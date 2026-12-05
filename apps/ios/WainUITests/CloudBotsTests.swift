@@ -13,7 +13,7 @@ final class CloudBotsTests: XCTestCase {
     private let deleted = "Designer's Cloud machine was deleted on 31 Jan: Plorigo had no Cloud plan or credit for 30 days."
 
     func testBotsOnCloud() throws {
-        let app = try paired()
+        var app = try paired()
         if env["TEXT"] == "large" { return largestText(app) }
 
         app.tab("Bots")
@@ -26,15 +26,20 @@ final class CloudBotsTests: XCTestCase {
         XCTAssertTrue(text(app, "Waiting for a free Cloud machine").waitForExistence(timeout: 30), "no waiting line")
         XCTAssertTrue(text(app, "Skipped: Plorigo is out of Cloud time.").exists, "no skipped line")
         XCTAssertTrue(text(app, "Plorigo is on Free. Bots on Cloud need Plus or Pro.").exists, "no plan line")
-        XCTAssertEqual(app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Morning check · routine'")).count, 3,
-                       "each run's prompt draws once")
+        // A combined row is listed beside its own text, so count rows by where they sit.
+        let prompts = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Morning check · routine'"))
+        XCTAssertEqual(Set(prompts.allElementsBoundByIndex.map { Int($0.frame.minY) }).count, 3, "each run's prompt draws once")
         XCTAssertTrue(text(app, "Cloud · Plorigo").waitForExistence(timeout: 20), "the header doesn't name the payer")
         snap(app, "chat-three-lines")
 
         // The machine posts the deletion warning; then the site deletes it, and its line comes from the listing.
+        // A held transcript isn't read again on reopening, so a fresh launch reads what the machine wrote.
         append(["type": "notice", "text": deletes, "model": NSNull()])
         scenario(["phases": ["b1": "deleted"], "botLine": ["kind": "deleted", "text": deleted]])
-        back(app)
+        app.terminate()
+        app = try paired(fresh: false)
+        app.tab("Bots")
+        XCTAssertTrue(app.buttons["bot.Designer"].waitForExistence(timeout: 40), "Designer never listed after a relaunch")
         app.buttons["bot.Designer"].tap()
         XCTAssertTrue(text(app, deletes).waitForExistence(timeout: 30), "no deletion warning")
         XCTAssertTrue(text(app, deleted).waitForExistence(timeout: 30), "no deleted line")
@@ -52,7 +57,8 @@ final class CloudBotsTests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH 'Its Cloud machine and everything on it go too.'")).firstMatch.exists,
                       "the confirm doesn't say the machine goes")
         snap(app, "delete-confirm")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+        // Off the popover iOS 26 draws it in.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap()
         XCTAssertTrue(app.buttons["bot.Designer"].waitForExistence(timeout: 5), "dismissing deleted the bot")
 
         settingsCloud(app)
@@ -90,13 +96,12 @@ final class CloudBotsTests: XCTestCase {
         let field = app.textFields["Bot name"]
         XCTAssertTrue(field.waitForExistence(timeout: 10), "no name field")
         field.tap()
-        field.typeText("Reviewer")
+        field.typeText("Reviewer\n")
         app.buttons["Runs on"].tap()
         menuItem(app, "Cloud").tap()
         XCTAssertTrue(app.buttons["Organization"].waitForExistence(timeout: 10), "no Organization pick on Cloud")
         XCTAssertEqual(app.buttons["Organization"].value as? String, "Plorigo")
         XCTAssertEqual(app.buttons["Size"].value as? String, "4 vCPU · 8 GB")
-        app.swipeUp()
         snap(app, "new-bot-cloud")
         app.buttons["Organization"].tap()
         XCTAssertFalse(menuItem(app, "Chatale AI").isEnabled, "a Free org can pay for a bot on Cloud")
@@ -133,11 +138,11 @@ final class CloudBotsTests: XCTestCase {
          "pausedFor": phase == "paused" ? "no_credit" : NSNull(), "line": line, "seconds": 0, "cents": 0, "mine": true]
     }
 
-    private func paired() throws -> XCUIApplication {
+    private func paired(fresh: Bool = true) throws -> XCUIApplication {
         guard let url = env["WAIN_URL"], let token = env["WAIN_TOKEN"], env["CLOUD_SCENARIO"] != nil, env["PROOF"] != nil else {
             throw XCTSkip("set TEST_RUNNER_WAIN_URL, TEST_RUNNER_WAIN_TOKEN, TEST_RUNNER_CLOUD_SCENARIO and TEST_RUNNER_PROOF")
         }
-        scenario([:])
+        if fresh { scenario([:]) }
         XCUIDevice.shared.appearance = env["MODE"] == "dark" ? .dark : .light
         let app = XCUIApplication()
         // No relay: the simulator's token must not reach wainhq.com.

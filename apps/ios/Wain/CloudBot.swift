@@ -116,7 +116,8 @@ struct CloudBotsSection: View {
     var body: some View {
         let state = store.cloud.state
         let allowed = state?.orgs?.first { $0.id == org.id }
-        Group {
+        // A real stack, so the read below runs while nothing is drawn yet.
+        VStack(alignment: .leading, spacing: 0) {
             if let card, cardOrg == org.id, allowed?.bots == true || !card.bots.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
                     HStack {
@@ -137,6 +138,7 @@ struct CloudBotsSection: View {
                         Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).padding(.horizontal, 12)
                     }
                 }
+                .padding(.top, 18)
             }
         }
         .task(id: "\(server)|\(org.id)") {
