@@ -96,6 +96,11 @@ providerFreeform: boolean, loginHint: string | null,
  */
 error: string | null, };
 
+/**
+ * What the strip says the agent is doing in this terminal.
+ */
+export type AgentActivity = { state: AgentState, command: string | null, };
+
 export type AgentAvailability = { harness: Harness, available: boolean, label: string, 
 /**
  * The sentence the composer's notice draws. Built here for the reason the
@@ -505,7 +510,19 @@ messageId: string, emoji: string,
  * The user reacted, not the agent. A build from before this reads the
  * line as a bot's reaction on a message it never finds, and draws none.
  */
-byUser?: boolean, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number, 
+byUser?: boolean, } | { "type": "terminal_command", commandId: string, terminalId: string, 
+/**
+ * The terminal's name when it ran: the row outlives a rename.
+ */
+terminal: string, command: string, } | { "type": "terminal_command_ended", commandId: string, terminalId: string, 
+/**
+ * Where the shell said: a shell without integration reports none.
+ */
+exitCode: number | null, 
+/**
+ * Stopped from Wain or with Ctrl-C.
+ */
+stopped?: boolean, stoppedBy?: string, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number, 
 /**
  * HTTP status, where the harness knew one. 529 (overloaded) and 500
  * are the only two observed.
@@ -527,6 +544,8 @@ message: string | null, } | { "type": "context_compacted",
  * `manual` or `auto`.
  */
 trigger: string | null, preTokens: number | null, postTokens: number | null, durationMs: number | null, } | { "type": "error", source: ErrorSource, message: string, fatal: boolean, } | { "type": "unrecognized" };
+
+export type AgentState = "typing" | "running" | "waiting_for_user";
 
 export type AgentUpdate = { harness: Harness, label: string, current: string, latest: string, };
 
@@ -955,18 +974,59 @@ export type ChromiumStatus = { "state": "absent" } | { "state": "downloading", r
 export type CloneProgress = { slug: string, line: string, };
 
 /**
- * The Wain Cloud row in Settings. The machines themselves ride
- * `servers_changed`, each a server marked `cloud`.
+ * Whether Wain Cloud is reachable from here: on while this machine is signed
+ * in to Wain (#256). The machines themselves ride `servers_changed`, each a
+ * server marked `cloud`.
  */
 export type CloudInfo = { on: boolean, 
-/**
- * A key is saved. The key itself never leaves Rust.
- */
-keyed: boolean, 
 /**
  * Why the last listing failed.
  */
 error: string | null, };
+
+/**
+ * A task's machine as its header and menu draw it, never its address or
+ * token. `phase` is the site's (`awake`, `paused`, `saved`, `deleted`);
+ * waking and restoring are the client's own, while its wake is out.
+ */
+export type CloudMachine = { 
+/**
+ * The control plane's id, which `Saved::cloud` holds.
+ */
+id: string, repo: string, 
+/**
+ * `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`.
+ */
+size: string, 
+/**
+ * The provider's state while awake (`starting`, `running`), else `stopped`.
+ */
+state: string, phase: string, 
+/**
+ * `idle`, `silent` or `no_credit`, while paused.
+ */
+pausedFor: string | null, 
+/**
+ * Time awake and cost so far, as of the listing.
+ */
+seconds: number, cents: number, 
+/**
+ * The open run's rate, null while not awake.
+ */
+perHourCents: number | null, org: CloudOrg, 
+/**
+ * Set once the org is inside the last 7 days before its saved tasks go.
+ */
+deletesAt: string | null, deletedAt: string | null, 
+/**
+ * `lapsed` where Wain deleted it because the org paid nothing for 30 days.
+ */
+deletedFor: string | null, };
+
+/**
+ * The org a machine bills, by name for "Plorigo pays".
+ */
+export type CloudOrg = { id: string, name: string, };
 
 /**
  * What kind of entry a timeline row is. A review carries a verdict where a
@@ -1074,7 +1134,18 @@ error: string | null,
  */
 cancelled: boolean, };
 
+/**
+ * The device whose size the terminal has: the one that last opened it or
+ * typed in it. `client` is the id the client chose, `label` what the strip
+ * reads ("Ismat's iPhone").
+ */
+export type Driver = { client: string, label: string, };
+
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+
+export type EndReason = "exit" | "restart";
+
+export type Ended = { reason: EndReason, code: number | null, at: string, };
 
 export type ErrorSource = "harness" | "parser" | "process";
 
@@ -1666,6 +1737,31 @@ export type LinkedOrg = { id: string, name: string, slug: string, };
  * agent says why it took one back, and a newer card is its own row.
  */
 export type LoginOutcome = "done" | "declined" | "withdrawn" | "replaced" | "other";
+
+/**
+ * `at` is a byte offset into the terminal's output, always where a frame
+ * begins: the line holding the cursor once the output before it is written
+ * is the line marked. `seq` orders marks, for a client to apply each once.
+ */
+export type Mark = { seq: number, at: number, kind: MarkKind, 
+/**
+ * Stopped: the agent, or the user and their name where known.
+ */
+who?: Who | null, by?: string | null, 
+/**
+ * Exited: the command that exited.
+ */
+command?: string | null, 
+/**
+ * Exited: its code, where the shell said.
+ */
+code?: number | null, };
+
+/**
+ * A place in a terminal's output that clients annotate: a line the agent
+ * typed (the gutter mark), a command stopped, a long command's exit.
+ */
+export type MarkKind = "agent" | "stopped" | "exited";
 
 /**
  * Shared with the harness parsers rather than duplicated — the wire shape
@@ -2310,6 +2406,8 @@ nextRun: string | null, lastResult: RunResult | null, };
  */
 export type RunResult = { outcome: string, text?: string, at: string, };
 
+export type RunningCommand = { text: string, by: Who, since: string, };
+
 /**
  * What a save did. `Stale` is not an error: the file moved under the reader,
  * so their text is still in the editor and theirs to force through.
@@ -2452,6 +2550,11 @@ boat: BoatStatus | null,
  * "Cloud" wherever a machine is named.
  */
 cloud: boolean, 
+/**
+ * The Cloud machine as its task's header draws it (#256), as of
+ * `cloudListedAt` (ms since the epoch), from which the menu counts on.
+ */
+cloudMachine: CloudMachine | null, cloudListedAt: number | null, 
 /**
  * The server this machine is reached through (#53), which lists it: no
  * row in Settings, since it is that server's to add and remove.
@@ -3082,6 +3185,35 @@ export type TaskNeed = { text: string,
 at: string, };
 
 /**
+ * One terminal as every client draws it.
+ */
+export type TerminalInfo = { id: string, sessionId: string, number: number, 
+/**
+ * "Terminal", "Terminal 2", or the name it was given.
+ */
+name: string, customName: boolean, openedBy: Who, cwd: string, createdAt: string, 
+/**
+ * Its tab was closed with Keep running: listed under Running terminals.
+ */
+kept: boolean, ended: Ended | null, command: RunningCommand | null, lastCommand: string | null, lastExit: number | null, ports: Array<number>, waiting: Waiting | null, 
+/**
+ * The agent's command waits on a password only the reader can type.
+ */
+needsYou: boolean, agent: AgentActivity | null, 
+/**
+ * Stop was pressed and the command has not ended: the next Stop kills it.
+ */
+stopPending: boolean, cols: number, rows: number, driver: Driver | null, 
+/**
+ * Bytes written so far, the offset the next output starts at.
+ */
+end: number, 
+/**
+ * Whether the shell reports its commands (zsh, bash, fish, PowerShell).
+ */
+integrated: boolean, };
+
+/**
  * The four switches, on unless turned off. `at` is when they were last set,
  * so a client holding several servers carries the newest to the others.
  */
@@ -3357,6 +3489,17 @@ image: string | null,
  * build a mark rather than the whole account.
  */
 providers: Array<string>, };
+
+/**
+ * What a running command waits on. `Password` is read off the pty itself:
+ * echo off with line editing on is what `sudo`, `ssh` and `read -s` set.
+ */
+export type Waiting = "password" | "input";
+
+/**
+ * Who opened a terminal, started a command or typed a line.
+ */
+export type Who = "user" | "agent";
 
 /**
  * What the composer's action row needs to decide which buttons it has, in one

@@ -1,5 +1,6 @@
 import { OrgTabs } from "@/components/account/AppNav";
 import { AppShell } from "@/components/account/AppShell";
+import { cloudOpenTo } from "@/lib/cloud/access";
 import { pool } from "@/lib/db";
 import { listOrgs, loadOrg } from "@/lib/session";
 
@@ -26,7 +27,7 @@ export default async function OrgLayout({
 
   return (
     <AppShell org={org} orgs={orgs} user={session.user}>
-      <OrgTabs slug={org.slug} />
+      <OrgTabs slug={org.slug} billing={cloudOpenTo(session.user.email)} />
       {children}
     </AppShell>
   );

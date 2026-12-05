@@ -170,16 +170,16 @@ private struct ServerCards: View {
 
     var body: some View {
         // The full page leads with Add server; Settings keeps it under its few.
-        let addCard = Button { adding = true } label: { AddServerCard(first: store.servers.isEmpty) }
+        let addCard = Button { adding = true } label: { AddServerCard(first: store.listedServers.isEmpty) }
         VStack(spacing: Theme.Space.s) {
             if limit == nil { addCard }
-            ForEach(store.servers.prefix(limit ?? .max)) { s in
+            ForEach(store.listedServers.prefix(limit ?? .max)) { s in
                 NavigationLink(value: SettingsPage.server(s.id)) { ServerCard(server: s) }
             }
-            if let limit, store.servers.count > limit {
+            if let limit, store.listedServers.count > limit {
                 RowGroup {
                     NavigationLink(value: SettingsPage.servers) {
-                        SettingsRow("All servers", value: "\(store.servers.count)")
+                        SettingsRow("All servers", value: "\(store.listedServers.count)")
                     }
                 }
                 .accessibilityIdentifier("settings.allServers")
@@ -824,7 +824,7 @@ struct DictationSettings: View {
                     GroupLabel("Transcribe on").padding(.horizontal, Theme.Space.m)
                     RowGroup {
                         appleRow
-                        ForEach(store.servers, id: \.id) { s in
+                        ForEach(store.listedServers, id: \.id) { s in
                             RowDivider(inset: 48)
                             serverRow(s)
                         }

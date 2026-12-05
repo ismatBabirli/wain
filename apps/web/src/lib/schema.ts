@@ -159,16 +159,17 @@ export const wainTables = {
       },
       indexes: [{ fields: ["serverId", "userId"], unique: true }],
     },
-    // One Wain Cloud task's machine (`lib/cloud/`). Its id outlives the
-    // provider's machine under it: a task idle a day is saved as a snapshot,
-    // its machine deleted, and made again from the snapshot at the next
-    // message. Its serve token and heartbeat secret derive from the id.
+    // One Wain Cloud machine (`lib/cloud/`): a task's, or a bot's own (#258).
+    // Its id outlives the provider's machine under it: a task idle a day is
+    // saved as a snapshot, its machine deleted, and made again from the
+    // snapshot at the next message; a bot's only ever pauses. Its serve token
+    // and heartbeat secret derive from the id.
     cloudMachine: {
       modelName: "cloud_machine",
       fields: {
-        // The org holding the repo's GitHub owner, which pays. Restrict: the
-        // row is the only record of a provider machine and its snapshot, so
-        // it goes only after them.
+        // The org holding the repo's GitHub owner, or the bot's org, which
+        // pays. Restrict: the row is the only record of a provider machine and
+        // its snapshot, so it goes only after them.
         organizationId: {
           type: "string",
           required: true,
@@ -182,12 +183,33 @@ export const wainTables = {
           index: true,
           references: { model: "user", field: "id", onDelete: "set null" },
         },
-        // `owner/name` on GitHub.
+        // `task`, one task's machine, or `bot`, a bot's own, which is never
+        // saved for being idle and wakes for its routines.
+        kind: { type: "string", required: true, defaultValue: "task" },
+        // `owner/name` on GitHub; empty for a bot's, which no one repo owns.
         slug: { type: "string", required: true },
+        // The repo's GitHub id, which outlives a rename: how the machine finds
+        // its project's env (#259). Null on rows from before it was kept.
+        repoId: { type: "number", bigint: true, required: false },
         // A `MACHINES` id in `lib/plans.ts`.
         size: { type: "string", required: true },
-        // The task's title at start, for usage lists.
+        // The task's title at start, or the bot's name, kept current by its
+        // machine's heartbeat, for usage lists and the bot's server row.
         title: { type: "string", required: false },
+        // A bot's face, `{shape, hue}`, as its machine last reported it.
+        avatar: { type: "json", required: false },
+        // A bot's next routine, off its heartbeat: a paused bot is woken just
+        // before it. Cleared at every wake until a heartbeat names one again.
+        wakeAt: { type: "date", required: false },
+        // A bot's routines Cloud held back: `{waiting, skipped}`, the time of
+        // one waiting for a free machine and the ones skipped for money, each
+        // with the line its chat shows, until the machine takes them.
+        routines: { type: "json", required: false },
+        // A bot's disk is at its largest and full.
+        diskFull: { type: "boolean", required: true, defaultValue: false },
+        // On a task's machine, the bot's own machine that started it (#258),
+        // which alone may wake or delete it.
+        botId: { type: "string", required: false },
         // `awake`, `paused`, `saved` or `deleted`.
         state: { type: "string", required: true },
         // The provider's machine; null while saved or deleted.
@@ -197,15 +219,39 @@ export const wainTables = {
         saved: { type: "json", required: false },
         // Since when its idle report says idle: starts the pause and save clocks.
         idleSince: { type: "date", required: false },
-        // Why it is paused: `idle`, `silent` or `no_credit`.
+        // Why it is paused: `idle`, `silent`, `no_credit`, or `plan` for a
+        // bot whose org left Plus or Pro.
         pausedFor: { type: "string", required: false },
         // Paused for no credit mid-turn: woken by itself once the org can pay,
         // to finish the turn, and never saved meanwhile.
         resumeTurn: { type: "boolean", required: true, defaultValue: false },
         // Why a deleted row was deleted by Wain rather than by its task's
-        // settle: `lapsed`, after 30 days with no plan and no credit.
+        // settle: `lapsed`, after 30 days with no plan and no credit;
+        // `left_on_boat`, settled while its Boat could not be reached.
         deletedFor: { type: "string", required: false },
+        // Whose machine it is: `cloud`, Wain's provider, billed by Wain; or
+        // `boat`, the starter's own Boat account (#260), billed by Boat.
+        host: { type: "string", required: true, defaultValue: "cloud" },
+        // The Boat account a `boat` machine was made on, so a connection to
+        // another account never reaches it.
+        boatAccountId: { type: "string", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // An org's Cloud choices that aren't billing: the size a bot made on
+    // Cloud starts at (#258). No row reads as every default.
+    cloudSettings: {
+      modelName: "cloud_settings",
+      fields: {
+        organizationId: {
+          type: "string",
+          required: true,
+          unique: true,
+          references: { model: "organization", field: "id", onDelete: "cascade" },
+        },
+        // A `MACHINES` id; null for `DEFAULT_MACHINE`.
+        botSize: { type: "string", required: false },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
     },
@@ -234,6 +280,34 @@ export const wainTables = {
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
       indexes: [{ fields: ["userId", "provider"], unique: true }],
+    },
+    // A user's own Boat account for Your Boat (#260), by API key or Boat's
+    // sign-in, sealed by `lib/cloud/vault.ts`; written and read by
+    // `lib/cloud/boat-account.ts` alone. The user's, never an org's.
+    boatAccount: {
+      modelName: "boat_account",
+      fields: {
+        userId: {
+          type: "string",
+          required: true,
+          unique: true,
+          references: { model: "user", field: "id", onDelete: "cascade" },
+        },
+        // `key` or `sign_in`.
+        way: { type: "string", required: true },
+        // `{key}` or `{access, refresh}`, sealed.
+        sealed: { type: "string", required: true },
+        // When a sign-in's access token runs out; refreshed shortly before.
+        accessExpiresAt: { type: "date", required: false },
+        // Boat's own id and name for the account, as `GET /me` gives them.
+        accountId: { type: "string", required: true },
+        accountName: { type: "string", required: true },
+        // Why Boat stopped taking it: `key_refused` or `sign_in_ended`.
+        brokenFor: { type: "string", required: false },
+        checkedAt: { type: "date", required: true, defaultValue: () => new Date() },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
     },
     // An org's Wain Cloud billing (#255, `lib/cloud/ledger.ts`): its plan, the
     // month it is in, and how much of the month's included time and of its
@@ -325,6 +399,9 @@ export const wainTables = {
         },
         // `plan`, `credit` or `trial`.
         kind: { type: "string", required: true },
+        // A plan payment's `PLANS` id, for its receipt's line; null on rows
+        // from before it was kept.
+        plan: { type: "string", required: false },
         boughtCents: { type: "number", required: true },
         // What Dodo charged, tax included, in `currency`: a refund's share is
         // its amount over this.
@@ -415,6 +492,108 @@ export const wainTables = {
       },
       indexes: [{ fields: ["organizationId", "kind", "key"], unique: true }],
     },
+    // A repo an org uses on Wain Cloud, and its setup (#259, `lib/cloud/projects.ts`):
+    // env, runtime, install and apps, each filled from the repo and marked
+    // Detected until someone edits it. Its base is its newest `ready` build.
+    // Cascade: a base needs Cloud history to exist, which keeps the org itself.
+    cloudProject: {
+      modelName: "cloud_project",
+      fields: {
+        // No index of its own: the unique pair below leads with it.
+        organizationId: {
+          type: "string",
+          required: true,
+          references: { model: "organization", field: "id", onDelete: "cascade" },
+        },
+        // GitHub's id, which outlives a rename; `slug` follows GitHub's name.
+        repoId: { type: "number", bigint: true, required: true },
+        slug: { type: "string", required: true },
+        // The default branch, as last read from GitHub: what a build clones.
+        branch: { type: "string", required: true },
+        // The env values as one JSON object, sealed by `lib/cloud/vault.ts`;
+        // null with none. `envNames` lists them without opening anything.
+        env: { type: "string", required: false },
+        envNames: { type: "json", required: true },
+        // `[{tool, version}]`, a `TOOLS` id in `lib/cloud/detect.ts` each.
+        runtime: { type: "json", required: true },
+        install: { type: "string", required: true },
+        // `[{name, path, build, test, enabled}]`.
+        apps: { type: "json", required: true },
+        // The parts still as Wain read them: some of `env`, `runtime`,
+        // `install`, `apps`. Detect again changes only these.
+        detected: { type: "json", required: true },
+        // When the setup last changed: a base built before it is out of date.
+        setupAt: { type: "date", required: true, defaultValue: () => new Date() },
+        createdBy: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+      indexes: [{ fields: ["organizationId", "repoId"], unique: true }],
+    },
+    // One build of a project's base (`lib/cloud/bases.ts`): a machine runs the
+    // setup, and once every step passes its disk is saved as `snapshot`. Its
+    // machine is metered as a `machine_run` named by `buildId`.
+    cloudBaseBuild: {
+      modelName: "cloud_base_build",
+      fields: {
+        projectId: {
+          type: "string",
+          required: true,
+          index: true,
+          references: { model: "cloud_project", field: "id", onDelete: "cascade" },
+        },
+        // `building`, `ready`, `failed`, `cancelled` or `stopped` (out of credit).
+        status: { type: "string", required: true },
+        // While building: `machine` (starting it), `running`, or `saving` its disk.
+        phase: { type: "string", required: false },
+        // `[{kind, name, app, state, ms, log}]`, `log` its newest lines, masked.
+        steps: { type: "json", required: true },
+        // `{branch, runtime, install, apps}` as they were at the start, which
+        // the steps were planned from.
+        setup: { type: "json", required: true },
+        // Why it ended other than a step failing: a timeout, no credit.
+        reason: { type: "string", required: false },
+        // The commit it built, once cloned.
+        commit: { type: "string", required: false },
+        // The provider's machine while it builds.
+        providerId: { type: "string", required: false },
+        // The provider snapshot it saved; cleared once a newer base replaces it.
+        snapshot: { type: "string", required: false },
+        startedBy: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        startedAt: { type: "date", required: true, defaultValue: () => new Date() },
+        // Moved whenever its machine shows something new: an hour still ends it.
+        progressAt: { type: "date", required: true, defaultValue: () => new Date() },
+        endedAt: { type: "date", required: false },
+      },
+    },
+    // Who revealed or changed which env names on a project, and when. Never a value.
+    cloudProjectActivity: {
+      modelName: "cloud_project_activity",
+      fields: {
+        projectId: {
+          type: "string",
+          required: true,
+          index: true,
+          references: { model: "cloud_project", field: "id", onDelete: "cascade" },
+        },
+        userId: {
+          type: "string",
+          required: false,
+          references: { model: "user", field: "id", onDelete: "set null" },
+        },
+        // `reveal`, `set` or `remove`.
+        action: { type: "string", required: true },
+        names: { type: "json", required: true },
+        createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
     // One Cloud machine's awake period, start to end: the one record usage
     // and billing read. An open run counts to `lastSeenAt` plus a grace, never
     // to now, so a machine that went quiet stops costing. `perHourCents` is
@@ -437,13 +616,16 @@ export const wainTables = {
           references: { model: "user", field: "id", onDelete: "set null" },
         },
         // The `cloud_machine` it woke, so one task's runs stay together across
-        // a restore onto a new provider machine.
+        // a restore onto a new provider machine. Null on a base build's run.
         machineId: {
           type: "string",
-          required: true,
+          required: false,
           index: true,
           references: { model: "cloud_machine", field: "id", onDelete: "restrict" },
         },
+        // The `cloud_base_build` whose machine it is (#259). No reference: a
+        // build goes with its project, and what it cost must not.
+        buildId: { type: "string", required: false, index: true },
         size: { type: "string", required: true },
         startedAt: { type: "date", required: true, defaultValue: () => new Date() },
         // Null while it runs.

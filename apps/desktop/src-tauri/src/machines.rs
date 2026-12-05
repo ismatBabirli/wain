@@ -62,6 +62,12 @@ pub struct Saved {
     /// control plane, never added by hand, and drawn as no row of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<String>,
+    /// The Wain Cloud machine this server is, by the control plane's own id,
+    /// where this server added it: a bot's own machine (#258), or a task's a
+    /// bot on Cloud started. Woken through the control plane when it doesn't
+    /// answer, since a paused machine has no server to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_machine: Option<String>,
     /// The `os` its last welcome said, so Settings draws the right machine
     /// while it is off or unreachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,7 +159,8 @@ async fn write(list: &[Saved]) -> Result<(), String> {
 /// bot's Tasks tab finds a task one hop further away.
 pub async fn sharing() -> Value {
     let on = crate::settings::read().await.share_machines;
-    let machines: Vec<Value> = relayed(on).await.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect();
+    let machines: Vec<Value> =
+        relayed(on).await.iter().map(|s| json!({ "id": s.id, "name": s.name, "cloud": s.cloud })).collect();
     json!({ "on": on, "machines": machines })
 }
 
@@ -167,9 +174,11 @@ async fn relayed(on: bool) -> Vec<Saved> {
 }
 
 /// [`relayed`]'s rule on a list in hand: every machine on with sharing on,
-/// else the ones in `tasks`, and never one turned off.
+/// else the ones in `tasks`, and never one turned off. A Wain Cloud task's
+/// machine always: it is the signed-in user's own task, which their phone
+/// reaches through this server whatever sharing says (#256).
 fn relayable(list: Vec<Saved>, on: bool, tasks: &std::collections::HashSet<String>) -> Vec<Saved> {
-    list.into_iter().filter(|s| !s.off && (on || tasks.contains(&s.id))).collect()
+    list.into_iter().filter(|s| !s.off && (on || tasks.contains(&s.id) || s.cloud.is_some())).collect()
 }
 
 /// The switch on Settings → Servers and `wain machine share`.
@@ -484,6 +493,9 @@ async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
     refuse_plain(private, &url)?;
     match admit(&url, &token).await {
         Ok((ws, _)) => Ok(ws),
+        // Paused, as a Cloud machine is after ten idle minutes: woken, then
+        // admitted wherever it answers.
+        Err(e) if saved.cloud_machine.is_some() => wake_cloud(saved, &token, private).await.map_err(|woke| format!("{e} ({woke})")),
         Err(e) => {
             drop_login(&saved.id, &url);
             if !was_kept {
@@ -494,6 +506,60 @@ async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
             admit(&url, &token).await.map(|(ws, _)| ws).inspect_err(|_| drop_login(&saved.id, &url))
         }
     }
+}
+
+/// Wakes a Cloud machine this server added through the control plane, and
+/// admits once it answers. An address the wake moved is kept.
+async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<Socket, String> {
+    let id = saved.cloud_machine.as_deref().unwrap_or_default();
+    let machine = crate::wain_cloud::ready(crate::wain_cloud::wake(id).await?).await?;
+    let url = machine.url.unwrap_or_default();
+    refuse_plain(private, &url)?;
+    if url != saved.url {
+        let _guard = SAVE.lock().await;
+        let mut list = load().await;
+        if let Some(row) = list.iter_mut().find(|s| s.id == saved.id) {
+            row.url = url.clone();
+            write(&list).await?;
+        }
+    }
+    admit(&url, token).await.map(|(ws, _)| ws)
+}
+
+/// Whether `token` admits a client at `url`: a Cloud machine's server is up.
+pub async fn admit_token(url: &str, token: &str) -> Result<(), String> {
+    admit(url, token).await.map(|(ws, _)| drop(ws))
+}
+
+/// Saves a Cloud machine this server made, admitted already: a bot's own
+/// (#258), or a task's a bot on Cloud started. Named `name`, numbered where
+/// another machine has it, since `--machine` picks by name.
+pub async fn add_cloud(name: &str, url: String, token: &str, cloud_machine: &str) -> Result<Saved, String> {
+    let _guard = SAVE.lock().await;
+    let mut list = load().await;
+    let taken = |n: &str| list.iter().any(|s| s.name == n);
+    let name = std::iter::once(name.to_string())
+        .chain((2..).map(|n| format!("{name} {n}")))
+        .find(|n| !taken(n))
+        .expect("an unbounded count finds a free name");
+    let saved = Saved {
+        id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+        name,
+        url,
+        ssh: None,
+        off: false,
+        beta: false,
+        ignored: None,
+        boat: None,
+        cloud: None,
+        cloud_machine: Some(cloud_machine.to_string()),
+        os: None,
+        unknown: Default::default(),
+    };
+    crate::issues::set_credential(&credential_name(&saved.id), Some(token)).await?;
+    list.push(saved.clone());
+    write(&list).await?;
+    Ok(saved)
 }
 
 fn refuse_plain(private: bool, url: &str) -> Result<(), String> {
@@ -671,6 +737,7 @@ pub async fn add(name: String, address: String, token: Option<String>) -> Result
                 ignored: None,
                 boat: None,
                 cloud: None,
+                cloud_machine: None,
                 os: None,
                 unknown: Default::default(),
             };
@@ -698,6 +765,7 @@ pub async fn add(name: String, address: String, token: Option<String>) -> Result
                 ignored: None,
                 boat: None,
                 cloud: None,
+                cloud_machine: None,
                 os: None,
                 unknown: Default::default(),
             };
@@ -888,6 +956,7 @@ mod tests {
             ignored: None,
             boat: None,
             cloud: None,
+            cloud_machine: None,
             os: None,
             unknown: Default::default(),
         };
@@ -912,6 +981,7 @@ mod tests {
             ignored: None,
             boat: None,
             cloud: None,
+            cloud_machine: None,
             os: None,
             unknown: Default::default(),
         };
@@ -920,6 +990,8 @@ mod tests {
         let ids = |l: Vec<Saved>| l.into_iter().map(|s| s.id).collect::<Vec<_>>();
         assert_eq!(ids(relayable(list(), false, &tasks)), ["task"]);
         assert_eq!(ids(relayable(list(), true, &Default::default())), ["task", "idle"]);
+        let cloud = Saved { cloud: Some("6f1c".into()), ..saved("cloud", false) };
+        assert_eq!(ids(relayable(vec![cloud], false, &Default::default())), ["cloud"], "a Cloud task's machine is always the user's own");
     }
 
     /// A stopped machine's tasks can't be settled, so unsettled alone says
@@ -961,6 +1033,7 @@ mod tests {
             ignored: None,
             boat: None,
             cloud: None,
+            cloud_machine: None,
             os: None,
             unknown: Default::default(),
         };

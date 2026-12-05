@@ -1,5 +1,7 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.offline
+import com.wainhq.wain.store.cloudMachine
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -69,6 +71,8 @@ data class Health(
 
 /** Nil while the server is fine, or still on its first try, which is quick and would only flash. */
 fun Store.health(id: String): Health? {
+    // A Cloud machine is never drawn as offline: paused and saved are normal, and a send wakes it.
+    if (cloudMachine(id) != null) return null
     val name = name(id)
     return when (val state = serverState[id]) {
         ConnState.Connected -> loadErrors[id]?.let { Health("Couldn't load sessions from $name", sentence(it), action = Health.Action.Retry) }
@@ -162,7 +166,7 @@ fun HealthBanner(health: Health, floating: Boolean = false, retry: () -> Unit = 
 @Composable
 fun SessionBanner(server: String, fix: () -> Unit) {
     val store = LocalStore.current
-    val lost = server in store.lost
+    val lost = store.offline(server)
     val health = when {
         !lost -> null
         !store.online -> Health.offline("The task keeps running on ${store.name(server)}.")

@@ -124,6 +124,35 @@ pub struct IdleReport {
     pub last_activity_at: String,
     pub busy: Vec<Busy>,
     pub last: LastSeen,
+    /// The home disk, which Wain Cloud grows past 90% and a task says is
+    /// full at the last size (#256). `None` where it can't be read.
+    pub disk: Option<Disk>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// The disk holding `$HOME`, read off `statvfs`.
+#[cfg(unix)]
+fn disk() -> Option<Disk> {
+    let home = std::ffi::CString::new(std::env::home_dir()?.into_os_string().into_encoded_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a zeroed struct statvfs fills.
+    if unsafe { libc::statvfs(home.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let block = stat.f_frsize as u64;
+    let total = stat.f_blocks as u64 * block;
+    Some(Disk { used_bytes: total.saturating_sub(stat.f_bavail as u64 * block), total_bytes: total })
+}
+
+#[cfg(not(unix))]
+fn disk() -> Option<Disk> {
+    None
 }
 
 fn rfc3339(at: SystemTime) -> String {
@@ -165,6 +194,7 @@ fn compose(seen: &mut Seen, mut busy: Vec<Busy>, terminal_at: Option<SystemTime>
             browser: seen.browser.map(rfc3339),
             typing: seen.typing.map(rfc3339),
         },
+        disk: None,
     }
 }
 
@@ -211,7 +241,9 @@ pub async fn report() -> IdleReport {
     let (terminals, terminal_at) = tokio::task::spawn_blocking(terminal::scan).await.unwrap_or_default();
     busy.extend(terminals);
     busy.extend(browser_busy());
-    compose(&mut seen(), busy, terminal_at, SystemTime::now())
+    let mut report = compose(&mut seen(), busy, terminal_at, SystemTime::now());
+    report.disk = disk();
+    report
 }
 
 /// Login shells on this machine's ptys, read off `/proc`.

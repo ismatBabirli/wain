@@ -1,4 +1,4 @@
-import { createVerify, randomBytes } from "node:crypto";
+import { createHash, createVerify, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 
 /// A stand-in for the GitHub REST calls the Wain GitHub App makes
@@ -9,8 +9,10 @@ import { createServer } from "node:http";
 ///
 /// State a test sets:
 /// - `installations`: id → {account: {id, login, type}, selection, suspended?, noMembers?}
-/// - `repos`: id → {name, installation, unpicked?}, `unpicked` being on the
-///   installation's account but left out of its chosen list
+/// - `repos`: id → {name, installation, unpicked?, branch?, files?, empty?},
+///   `unpicked` being on the installation's account but left out of its chosen
+///   list, `files` path → text on its default branch (`main` unless `branch`
+///   says), `empty` a repo with no commits yet
 /// - `users`: id → {login, push: Set of repo ids, admin: Set of org logins}
 
 const APP_PERMISSIONS = {
@@ -62,6 +64,8 @@ export async function fakeGitHub({ appId, publicKey }) {
       html_url: `https://github.com/${settings}/installations/${id}`,
     };
   };
+  const repoView = (id) => ({ id, full_name: repos.get(id).name, default_branch: repos.get(id).branch ?? "main" });
+  const blobSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
   // What an installation reaches: every repo on it but the unpicked.
   const reach = (installation) => [...repos.entries()].filter(([, r]) => r.installation === installation && !r.unpicked);
 
@@ -145,7 +149,7 @@ export async function fakeGitHub({ appId, publicKey }) {
     }
     if ((m = path.match(/^\/repositories\/(\d+)$/)) && req.method === "GET") {
       const id = Number(m[1]);
-      return reachable(id) ? ok(res, 200, { id, full_name: repos.get(id).name }) : fail(res, 404, "Not Found");
+      return reachable(id) ? ok(res, 200, repoView(id)) : fail(res, 404, "Not Found");
     }
     if (path === "/installation/repositories" && req.method === "GET") {
       const all = reach(held.installation).filter(([id]) => reachable(id));
@@ -158,7 +162,27 @@ export async function fakeGitHub({ appId, publicKey }) {
     }
     if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)$/)) && req.method === "GET") {
       const found = byName(m[1]);
-      return found && reachable(found[0]) ? ok(res, 200, { id: found[0], full_name: found[1].name }) : fail(res, 404, "Not Found");
+      return found && reachable(found[0]) ? ok(res, 200, repoView(found[0])) : fail(res, 404, "Not Found");
+    }
+    if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/git\/(trees|blobs)\/([^/]+)$/)) && req.method === "GET") {
+      const found = byName(m[1]);
+      if (!found || !reachable(found[0])) return fail(res, 404, "Not Found");
+      if (!held.permissions.contents) return fail(res, 403, "Resource not accessible by integration");
+      const r = found[1];
+      if (r.empty) return fail(res, 409, "Git Repository is empty.");
+      const files = Object.entries(r.files ?? {});
+      if (m[2] === "trees") {
+        if (decodeURIComponent(m[3]) !== (r.branch ?? "main")) return fail(res, 404, "Not Found");
+        const dirs = new Set(files.flatMap(([p]) => p.split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/"))));
+        const tree = [
+          ...[...dirs].map((p) => ({ path: p, mode: "040000", type: "tree", sha: blobSha(p) })),
+          ...files.map(([p, text]) => ({ path: p, mode: "100644", type: "blob", sha: blobSha(text), size: Buffer.byteLength(text) })),
+        ];
+        return ok(res, 200, { sha: blobSha(r.name), tree, truncated: false });
+      }
+      const file = files.find(([, text]) => blobSha(text) === m[3]);
+      if (!file) return fail(res, 404, "Not Found");
+      return ok(res, 200, { sha: m[3], encoding: "base64", content: Buffer.from(file[1]).toString("base64"), size: Buffer.byteLength(file[1]) });
     }
     if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/collaborators\/([^/]+)\/permission$/)) && req.method === "GET") {
       const found = byName(m[1]);

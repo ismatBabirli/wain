@@ -101,7 +101,10 @@ targets:
   WainUITests:
     type: bundle.ui-testing
     platform: iOS
-    sources: [WainUITests]
+    sources:
+      # The Cloud proof's scripts run on the Mac, never in the bundle.
+      - path: WainUITests
+        excludes: ["cloud-proof/**"]
     dependencies:
       - target: Wain
     settings:

@@ -76,7 +76,7 @@ import AccountCard from "@/components/settings/AccountCard";
 import AccountsSettings from "@/components/settings/AccountsSettings";
 import AppShell from "@/components/layout/AppShell";
 import WindowControls from "@/components/layout/WindowControls";
-import SettingsHeaderAction, { SettingsHeaderSlot } from "@/components/settings/headerAction";
+import SettingsHeaderAction, { type SettingsHeading, SettingsHeaderSlot, SettingsHeadingSlot } from "@/components/settings/headerAction";
 import CloudSettings from "@/components/settings/CloudSettings";
 import ServersSettings from "@/components/settings/ServersSettings";
 import SecretsSettings from "@/components/settings/SecretsSettings";
@@ -1395,6 +1395,7 @@ function SettingsTabs({
   // State rather than a ref, since a portal needs the node during render and a
   // ref holds nothing on the first one.
   const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [heading, setHeading] = useState<SettingsHeading | null>(null);
 
   const index = tabs.findIndex((t) => t.id === tab);
   const { refs, onKeyDown } = useRovingGroup(tabs.length, index, (next) => setTab(tabs[next].id));
@@ -1505,9 +1506,21 @@ function SettingsTabs({
               the title. */}
           {/* No line under the title: what a tab is for is said in its notes,
               under its cards. */}
-          <div className="flex h-8 items-center gap-2">
-            <h1 className="text-xl leading-[26px] font-semibold">{tabs[index].label}</h1>
-            <div ref={setSlot} className="contents" />
+          <div className="flex flex-col gap-1.5">
+            {heading && (
+              <button
+                type="button"
+                onClick={heading.back.onBack}
+                className="flex h-[18px] w-fit cursor-pointer items-center gap-1 rounded-sm text-ui leading-4 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+              >
+                <ChevronLeft className="size-3" strokeWidth={2.4} />
+                {heading.back.label}
+              </button>
+            )}
+            <div className="flex h-8 items-center gap-2">
+              <h1 className="truncate text-xl leading-[26px] font-semibold">{heading?.title ?? tabs[index].label}</h1>
+              <div ref={setSlot} className="contents" />
+            </div>
           </div>
           <div
             role="tabpanel"
@@ -1515,7 +1528,9 @@ function SettingsTabs({
             aria-labelledby={`${id}-${tab}`}
             className="flex flex-col gap-6 [&>*]:shrink-0"
           >
-            <SettingsHeaderSlot.Provider value={slot}>{children(setTab)[tab]}</SettingsHeaderSlot.Provider>
+            <SettingsHeadingSlot.Provider value={setHeading}>
+              <SettingsHeaderSlot.Provider value={slot}>{children(setTab)[tab]}</SettingsHeaderSlot.Provider>
+            </SettingsHeadingSlot.Provider>
           </div>
         </div>
       </div>

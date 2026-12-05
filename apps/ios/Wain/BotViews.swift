@@ -199,7 +199,7 @@ struct BotStartView: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             let canSend = task.ready && task.bot?.bot.id == bot.id
-            let send = { Task { if let key = await task.start() { started(key) } } }
+            let send = { Task { if case .session(let key)? = await task.start() { started(key) } } }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if let failure = task.failure {
                     // The first send is what starts the agent; the bot is already made, so Retry sends again.

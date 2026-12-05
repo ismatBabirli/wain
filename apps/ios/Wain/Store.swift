@@ -118,6 +118,8 @@ final class Store {
     private(set) var stallCards: [UUID: [String: BotStalls]] = [:]
     /// Each server's usage readings, one per agent (`live_state.usage`, `usage_changed`).
     private(set) var usage: [UUID: [UsageReading]] = [:]
+    /// Wain Cloud as the account's server tells it (#256).
+    let cloud = CloudModel()
     /// Server sessions' own browsers, watched and driven (#168).
     let browsers = ServerBrowsers()
     /// Each server's bots: any server can hold them (#887).
@@ -1479,6 +1481,7 @@ final class Store {
               model: String? = nil, effort: String? = nil, stance: String? = nil, fast: Bool? = nil) async -> SessionKey? {
         guard let c = connections[key.server] else { return nil }
         do {
+            try await wakeIfCloud(key.server)
             let fresh: SessionItem? = try await c.call("get_session_by_id", ["sessionId": .string(key.id), "turns": 0])
             guard let item = fresh else { throw WainError("Session not found") }
             store(key, item)
@@ -1727,6 +1730,9 @@ final class Store {
         case "machines_shared":
             guard let sharing = try? decoder.decode(EventFrame<Sharing>.self, from: data).payload else { return }
             share(server, sharing.machines)
+        case "cloud_task_step":
+            guard let step = try? decoder.decode(EventFrame<CloudStepEvent>.self, from: data).payload else { return }
+            cloud.heard(step)
         case "session_created", "session_changed":
             guard let item = try? decoder.decode(EventFrame<SessionItem>.self, from: data).payload,
                   !deleted.contains(SessionKey(server: server, id: item.sessionId)) else { return }
@@ -1882,3 +1888,99 @@ extension Store {
     }
 }
 #endif
+
+// MARK: Wain Cloud
+
+extension Store {
+    /// Paired servers up now: one of them holds the Wain sign-in Cloud runs on.
+    var direct: [Server] { live.filter { $0.via == nil && serverState[$0.id] == .connected } }
+
+    /// The Cloud machine a relayed server is, by its `cloud_machines` id, where it is one.
+    func cloudMachine(of server: UUID) -> String? {
+        guard let via = servers.first(where: { $0.id == server })?.via else { return nil }
+        return shared[via.parent]?.first { $0.id == via.machine }?.cloud
+    }
+
+    /// Settings → Servers and the Machines sheet: a Cloud task's machine is listed in neither.
+    var listedServers: [Server] { servers.filter { cloudMachine(of: $0.id) == nil } }
+
+    /// A Cloud machine is never drawn as offline: paused and saved are normal, and a send wakes it.
+    func offline(_ server: UUID) -> Bool { lost.contains(server) && cloudMachine(of: server) == nil }
+
+    /// A send to a paused or saved Cloud task wakes its machine first, then waits for the relay.
+    func wakeIfCloud(_ server: UUID) async throws {
+        guard let machine = cloudMachine(of: server), serverState[server] != .connected,
+              let parent = servers.first(where: { $0.id == server })?.via?.parent else { return }
+        try await cloud.wake(self, machine, via: parent)
+        connections[server]?.retryNow()
+        try await waitConnected(server)
+    }
+
+    private func waitConnected(_ server: UUID, for limit: Duration = .seconds(90)) async throws {
+        let until = ContinuousClock.now + limit
+        while serverState[server] != .connected {
+            guard ContinuousClock.now < until else { throw WainError("Its Cloud machine didn't answer. Try again.") }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+    }
+
+    /// Places a Cloud task's machine, then sends its first message there through the relay.
+    /// A retry starts again at the step that failed, so a placed machine is never placed twice.
+    func runCloudStart(_ start: CloudStart) async {
+        start.failure = nil
+        if start.placed == nil {
+            start.move(.machine, .running)
+            if start.state(.clone) == .failed { start.move(.clone, .waiting) }
+            do {
+                let placed: PlacedCloudTask = try await call(start.server, "place_cloud_task", [
+                    "repo": .string(start.repo), "org": JSON(start.org), "size": .string(start.size),
+                    "task": .string(start.title), "agent": .string(start.harness), "sessionId": .string(start.id),
+                    "device": .string(sendingDevice),
+                ], timeout: .seconds(900))
+                start.placed = placed
+                start.move(.machine, .done)
+                start.move(.clone, .done)
+            } catch {
+                return cloudFailed(start, error)
+            }
+        }
+        guard let placed = start.placed else { return }
+        start.move(.agent, .running)
+        let target = relayedId(start.server, placed.machine)
+        do {
+            await loadShared(start.server)
+            try await waitConnected(target)
+            guard let c = connections[target] else { throw WainError("Its Cloud machine didn't answer. Try again.") }
+            // A reply lost on the way: the session is there already, so the words went.
+            let made: SessionItem? = (try? await c.call("get_session_by_id", ["sessionId": .string(start.id), "turns": 0])) ?? nil
+            if let made {
+                created(target, made)
+            } else {
+                let outcome: SendOutcome = try await c.call("send_msg", start.picks.merging([
+                    "sessionId": .string(start.id),
+                    "prompt": .string(start.prompt),
+                    "attachmentPaths": [],
+                    "cwd": .string(placed.path),
+                    "branch": nil,
+                    "useWorktree": true,
+                    "worktreeName": nil,
+                    "baseRef": nil,
+                    "isNewSession": true,
+                    "device": .string(sendingDevice),
+                    "sentAt": sentAt(),
+                ]) { $1 }, timeout: .seconds(180))
+                if let item = outcome.snapshot { created(target, item) }
+            }
+            start.move(.agent, .done)
+            start.landed = SessionKey(server: target, id: start.id)
+            Task { await cloud.loadMachines(self) }
+        } catch {
+            cloudFailed(start, error)
+        }
+    }
+
+    private func cloudFailed(_ start: CloudStart, _ error: Error) {
+        start.move(start.current, .failed)
+        start.failure = start.failure ?? error.localizedDescription
+    }
+}

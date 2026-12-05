@@ -4,10 +4,10 @@ import { createServer } from "node:http";
 /// A stand-in for the Dodo Payments calls Wain Cloud billing makes
 /// (https://docs.dodopayments.com/api-reference): customers, hosted
 /// checkouts, the customer portal, subscriptions and their plan changes,
-/// payments and refunds. It wants the API key on every call, refuses a
-/// second refund of a payment as Dodo does, and refuses `refundFailures`
-/// refunds first, as Dodo does while its balance is short. `calls` holds
-/// every call.
+/// payments and refunds, saved cards and invoice PDFs. It wants the API key
+/// on every call, refuses a second refund of a payment as Dodo does, and
+/// refuses `refundFailures` refunds first, as Dodo does while its balance is
+/// short. `calls` holds every call.
 ///
 /// Dodo's side of a purchase is played by the test: `pay` turns a checkout
 /// into the payment Dodo would send, `payLink` makes one with no checkout,
@@ -22,6 +22,8 @@ export async function fakeDodo({ key }) {
   const subscriptions = new Map();
   const payments = new Map();
   const refunds = [];
+  /// Saved cards by customer, as Dodo's payment-methods list answers them.
+  const cards = new Map();
   const calls = [];
   const state = { refundFailures: 0 };
   let n = 0;
@@ -81,6 +83,15 @@ export async function fakeDodo({ key }) {
         changeNow(sub, body.product_id, body.proration_billing_mode);
         return send(200, { payment_id: null });
       }
+    }
+    if (req.method === "GET" && (m = p.match(/^\/customers\/([^/]+)\/payment-methods$/))) {
+      if (!customers.has(m[1])) return send(404, { code: "NOT_FOUND", message: "customer" });
+      return send(200, { items: cards.get(m[1]) ?? [] });
+    }
+    if (req.method === "GET" && (m = p.match(/^\/invoices\/payments\/([^/]+)$/))) {
+      if (!payments.has(m[1])) return send(404, { code: "NOT_FOUND", message: "payment" });
+      res.writeHead(200, { "Content-Type": "application/pdf" });
+      return res.end(`%PDF-1.4 invoice ${m[1]}`);
     }
     if (req.method === "GET" && (m = p.match(/^\/payments\/([^/]+)$/))) {
       const pay = payments.get(m[1]);
@@ -214,6 +225,7 @@ export async function fakeDodo({ key }) {
     subscriptions,
     payments,
     refunds,
+    cards,
     calls,
     state,
     pay,

@@ -29,10 +29,14 @@ export type Plan = {
 export type Spec = { vcpus: number; memMiB: number };
 
 /// What one create may set apart from the plan: the saved image (a task's
-/// own snapshot, on a restore) and a size.
-export type CreateOptions = { image?: string; spec?: Spec };
+/// own snapshot, on a restore), a size, and a disk size in GiB, which a
+/// provider whose disks come at one fixed size leaves out.
+export type CreateOptions = { image?: string; spec?: Spec; diskGiB?: number };
 
 export type SnapshotState = "saving" | "ready" | "failed";
+
+/// What one command run on a machine came to.
+export type ExecResult = { exitCode: number; stdout: string; stderr: string };
 
 /// A provider's refusal or failure. `status` and `code` reach the client as
 /// the HTTP answer, so a provider picks them for what they mean to the app:
@@ -63,6 +67,9 @@ export interface Provider {
   tagged(tag: string): Promise<Machine | null>;
   /// Pauses the machine, memory and disk kept.
   pause(m: Machine): Promise<Machine>;
+  /// Shuts the machine down, nothing kept in memory: a base's snapshot is of
+  /// a disk at rest, which nothing on it can still write to.
+  stop(m: Machine): Promise<Machine>;
   resume(m: Machine): Promise<Machine>;
   /// Deletes the machine and its disk for good.
   delete(m: Machine): Promise<void>;
@@ -77,6 +84,12 @@ export interface Provider {
   deleteSnapshot(name: string): Promise<void>;
   /// Grows the machine's disk to `gib`, while it runs.
   resizeDisk(m: Machine, gib: number): Promise<void>;
+  /// Restarts the machine at another size, from running, paused or stopped
+  /// alike; its disk is kept and its memory isn't. Answers it starting.
+  resize(m: Machine, spec: Spec): Promise<Machine>;
   /// The sizes this account may create, or null where it takes any.
   sizes(): Promise<Spec[] | null>;
+  /// Runs `argv` with no shell as the machine's user, in its home, and waits
+  /// for it. `stdin` is kept out of the provider's command history.
+  exec(m: Machine, argv: string[], opts?: { stdin?: string; timeoutSeconds?: number }): Promise<ExecResult>;
 }
