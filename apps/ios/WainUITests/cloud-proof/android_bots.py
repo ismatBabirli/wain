@@ -53,8 +53,9 @@ check("On Cloud", "no cloud glyph after Designer's name")
 shot("bots-tab")
 
 tap("Designer", exact=True)
-check("Waiting for a free Cloud machine", "no waiting line", timeout=30)
-check("Skipped: Plorigo is out of Cloud time.", "no skipped line")
+if not LARGE:  # at 200% it sits above the chat's tail
+    check("Waiting for a free Cloud machine", "no waiting line", timeout=30)
+check("Skipped: Plorigo is out of Cloud time.", "no skipped line", timeout=30)
 check("Cloud · Plorigo", "the header doesn't name the payer")
 check("Morning check · routine", "no routine prompt")
 shot("bots-chat-three-lines")
@@ -108,14 +109,14 @@ tap("New bot")
 tap("On MacBook Pro")
 tap("Cloud", exact=True)
 # The menu stays open for the org and size, over the row it names.
-if find("Chatale AI", timeout=3):
+if find("Chatale AI", timeout=3) is not None:
     back()
 check("On Cloud · Plorigo · 4 vCPU · 8 GB", "the machine row doesn't read On Cloud · Plorigo · 4 vCPU · 8 GB")
 shot("bots-template-cloud")
 
 # New bot from scratch, Cloud picked, then made.
 for _ in range(4):
-    if find("Start from scratch", timeout=2):
+    if find("Start from scratch", timeout=2) is not None:
         break
     swipe_up()
 tap("Start from scratch")
@@ -123,7 +124,7 @@ tap("Bot name")
 type_text("Reviewer")
 back()  # the keyboard
 for _ in range(6):
-    if find("Runs on", timeout=2):
+    if find("Runs on", timeout=2) is not None:
         break
     swipe_up()
 tap("Runs on")
@@ -131,7 +132,7 @@ tap("Cloud", exact=True)
 if LARGE:
     # The 200% board: scrolled to the Cloud, Organization and Size rows.
     for _ in range(6):
-        if find("Size, 4 vCPU · 8 GB", timeout=2):
+        if find("Size, 4 vCPU · 8 GB", timeout=2) is not None:
             break
         swipe_up()
 check("Organization, Plorigo", "no Organization pick on Cloud")

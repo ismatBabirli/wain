@@ -462,9 +462,13 @@ private fun OrgBotRow(bot: OrgBot, sizes: List<CloudSize>) {
             BotFace(bot.id, bot.avatar, 36.dp, Modifier.alpha(if (phase == null) 0.45f else 1f))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(bot.name, style = Wain.Font.body.copy(lineHeight = 20.sp))
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (phase != null) Box(Modifier.size(7.dp).clip(CircleShape).background(if (bot.phase == "awake") Wain.add else Wain.tertiary))
-                    Text(CloudBots.state(bot, sizes), style = Wain.Font.footnote.copy(color = Wain.tertiary, fontFeatureSettings = "tnum"))
+                // The dot sits on the first line's baseline, so wrapped text leaves it beside the state.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (phase != null) Box(
+                        Modifier.alignBy { it.measuredHeight }.size(7.dp).clip(CircleShape)
+                            .background(if (bot.phase == "awake") Wain.add else Wain.tertiary),
+                    )
+                    Text(CloudBots.state(bot, sizes), Modifier.alignByBaseline(), style = Wain.Font.footnote.copy(color = Wain.tertiary, fontFeatureSettings = "tnum"))
                 }
             }
             if (phase != null) Text(CloudBots.spend(bot), style = Wain.Font.footnote.copy(color = Wain.secondary, fontFeatureSettings = "tnum"))
