@@ -479,7 +479,7 @@ export function ProjectPage({
       </SettingsHeaderAction>
       {!canEdit && (
         <p className="-mt-3 px-0.5 text-ui leading-4 text-muted-foreground">
-          Only someone who can push to {project.repo} can change its setup or build its base.
+          Only someone who can push to {project.repo} can change its setup, build its base or see its values.
         </p>
       )}
       {error && <Failure text={error} />}
@@ -756,16 +756,18 @@ function EnvSection({
                   <EnvValue value={revealed[name]} />
                 </span>
               )}
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="rounded-md text-muted-foreground hover:text-foreground"
-                onClick={() => reveal(name)}
-                aria-label={name in revealed ? `Hide value of ${name}` : `Show value of ${name}`}
-                aria-pressed={name in revealed}
-              >
-                {name in revealed ? <EyeOff className="size-4" strokeWidth={1.8} /> : <Eye className="size-4" strokeWidth={1.8} />}
-              </Button>
+              {canEdit && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="rounded-md text-muted-foreground hover:text-foreground"
+                  onClick={() => reveal(name)}
+                  aria-label={name in revealed ? `Hide value of ${name}` : `Show value of ${name}`}
+                  aria-pressed={name in revealed}
+                >
+                  {name in revealed ? <EyeOff className="size-4" strokeWidth={1.8} /> : <Eye className="size-4" strokeWidth={1.8} />}
+                </Button>
+              )}
             </div>
           ),
         )}
