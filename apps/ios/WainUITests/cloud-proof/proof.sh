@@ -6,6 +6,10 @@
 #   WAIN_SERVE=<wain-serve> SIM=<simulator id> apps/ios/WainUITests/cloud-proof/proof.sh ios light|dark [large]
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
+# SIGN_IN=1 runs the agent sign-in pass instead (#257): Settings → Cloud's Your accounts and the
+# paste sheet, then a start on the spare machine whose claude is signed out, its card, its login
+# in the task's terminal, and the task once signed in. The machine's claude is fake-agent/claude.
+#
 # WAIN_SERVE is `cargo build --no-default-features --features serve --bin wain-serve` from
 # apps/desktop/src-tauri. Android wants the debug app installed on the one running emulator,
 # which reaches the servers at 10.0.2.2. Homes, logs and shots go to $WAIN_PROOF
@@ -16,14 +20,18 @@ export WAIN_PROOF=${WAIN_PROOF:-/tmp/wain-cloud-proof}
 R=$WAIN_PROOF
 : "${WAIN_SERVE:?set WAIN_SERVE to a wain-serve binary}"
 mkdir -p "$R/logs" "$R/shots/ios"
+rm -f "$R/sign-in-go"
 python3 "$HERE/seed.py" > /dev/null && echo '{}' > "$R/scenario.json" || exit 1
+SIGN_IN=${SIGN_IN:-}
 
 PIDS=""
 node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
 for spec in acct:47301 m1:47303 m2:47304 m3:47305; do
   n=${spec%%:*}; p=${spec##*:}
-  path=$PATH; [ "$n" = m3 ] && path=$HERE/slow-gh:$PATH
-  env HOME="$R/homes/$n/user" WAIN_HOME="$R/homes/$n" WAIN_NO_ANALYTICS=1 PATH="$path" \
+  path=$PATH; boat=
+  [ "$n" = m3 ] && path=$HERE/slow-gh:$PATH
+  [ "$n" = m3 ] && [ -n "$SIGN_IN" ] && { path=$HERE/fake-agent:$PATH; boat=c3; }
+  env HOME="$R/homes/$n/user" WAIN_HOME="$R/homes/$n" WAIN_NO_ANALYTICS=1 PATH="$path" ${boat:+BOAT_ID=$boat} WAIN_PROOF="$R" \
     "$WAIN_SERVE" --port "$p" > "$R/logs/$n.log" 2>&1 &
   PIDS="$PIDS $!"
 done
@@ -34,13 +42,14 @@ case $1 in
   ios)
     : "${SIM:?set SIM to a booted simulator id}"
     cd "$HERE/../.." && xcodegen generate -q || exit 1
+    test=testCloudTasks; [ -n "$SIGN_IN" ] && test=testAgentSignIn
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
-      ${3:+TEST_RUNNER_TEXT=$3} \
+      TEST_RUNNER_SIGN_IN_GO="$R/sign-in-go" ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
-      -only-testing:WainUITests/CloudTasksTests > "$R/logs/ios-$2${3:-}.log" 2>&1
+      -only-testing:WainUITests/CloudTasksTests/$test > "$R/logs/ios-$2${3:-}.log" 2>&1
     grep -E "error:|Test Case .*(passed|failed)" "$R/logs/ios-$2${3:-}.log" ;;
   android)
-    python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
+    SIGN_IN=$SIGN_IN python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
   *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;
 esac

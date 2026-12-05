@@ -48,6 +48,8 @@ class TerminalTest {
         val bare = info("""{"id":"t2","sessionId":"s","ended":{"reason":"exit","code":0}}""")
         assertEquals("Terminal", bare.name)
         assertTrue(bare.isEnded)
+        assertFalse(bare.isPrivate)
+        assertTrue("a Cloud sign-in's terminal", info("""{"id":"t3","sessionId":"s","private":true}""").isPrivate)
     }
 
     @Test fun theBarSaysWhatMattersMost() {

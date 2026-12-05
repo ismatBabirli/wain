@@ -86,4 +86,45 @@ final class CloudTests: XCTestCase {
         XCTAssertEqual(turns.count, 1)
         XCTAssertEqual(turns[0].lead.map(\.id), ["l"])
     }
+
+    // MARK: Agent sign-in (#257)
+
+    func testAccountsDecodeAndSayHowEachSignsIn() throws {
+        let answer = try decode(#"""
+        {"accounts":[
+          {"provider":"anthropic","name":"Anthropic","agent":"claude_code","agentName":"Claude","key":{"last4":"4f2a","addedAt":"2026-12-01T10:00:00.000Z"},"way":"key"},
+          {"provider":"openai","name":"OpenAI","agent":"codex","agentName":"Codex","key":null,"way":"machine","aNewerField":1}
+        ]}
+        """#, as: CloudAccounts.self)
+        XCTAssertEqual(answer.accounts.map(\.id), ["anthropic", "openai"])
+        XCTAssertEqual(answer.accounts.map(CloudText.accountLine), ["API key ····4f2a · in your Vault", "Signs in on each machine"])
+        XCTAssertEqual(CloudText.accountsNote(org: "Plorigo"),
+                       "These are yours, not Plorigo's. API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.")
+        XCTAssertEqual(CloudText.keyPage("openai")?.host, "platform.openai.com")
+    }
+
+    func testSignInWordsAndAnswers() throws {
+        XCTAssertEqual(CloudText.signInName("claude_code"), "Claude")
+        XCTAssertNil(CloudText.signInName("grok"), "only agents a key serves get a card")
+        XCTAssertEqual(CloudText.program("codex"), "codex")
+        XCTAssertEqual(CloudText.signInBody("claude_code"),
+                       "Claude Code on this Cloud machine needs you to sign in. Your sign-in stays on this machine. Wain never sees or keeps it.")
+        let states = try decode(#"[{"harness":"claude_code","way":null,"signingIn":false,"needed":true}]"#, as: [AgentSignIn].self)
+        XCTAssertEqual(states.first?.needed, true)
+        // No terminal means the agent is already signed in: the message goes.
+        let started = try decode(#"{"terminal":null,"url":null}"#, as: SignInStarted.self)
+        XCTAssertNil(started.terminal)
+        let ended = try decode(#"{"harness":"claude_code","state":"signed_in","sessionId":"s1"}"#, as: SignInEnded.self)
+        XCTAssertEqual(ended.state, "signed_in")
+    }
+
+    /// The signed-in line sits under its turn, as the lost-access line does.
+    func testSignedInLine() throws {
+        let events = try [("p", #"{"type":"user_message","text":"fix it"}"#), ("l", #"{"type":"agent_signed_in","harness":"claude_code"}"#)].map { id, payload in
+            try decode(#"{"id":"\#(id)","sessionId":"s","ts":null,"subagent":null,"payload":\#(payload)}"#, as: AgentEvent.self)
+        }
+        guard case .agentSignedIn(let harness) = events[1].payload else { return XCTFail("not decoded") }
+        XCTAssertEqual(harness, "claude_code")
+        XCTAssertEqual(buildTurns(events, busy: false)[0].lead.map(\.id), ["l"])
+    }
 }
