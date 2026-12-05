@@ -88,7 +88,20 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
     );
   }
   if (opened?.org === org.id) {
-    return <ProjectPage key={opened.id} org={org} site={orgs.siteUrl} id={opened.id} repo={opened.repo} onBack={() => setOpened(null)} />;
+    return (
+      <ProjectPage
+        key={opened.id}
+        org={org}
+        site={orgs.siteUrl}
+        id={opened.id}
+        repo={opened.repo}
+        onBack={() => {
+          // The composer's Set up may have opened another org's project.
+          setPicked(opened.org);
+          setOpened(null);
+        }}
+      />
+    );
   }
   const shown = card?.org === org.id ? card : null;
   return (
