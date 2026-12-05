@@ -162,13 +162,14 @@ describe("your boat", { skip }, () => {
 
   test("a key Boat refuses isn't saved; one it takes is sealed and shows its account", async () => {
     await assert.rejects(account.saveBoatKey(cloud, USER, { key: "sk-nope" }), refused("invalid_key"));
-    await assert.rejects(account.saveBoatKey(cloud, USER, { key: "boat_revoked0000" }), refused("key_refused", { message: "Boat refused that key." }));
+    await assert.rejects(account.saveBoatKey(cloud, USER, { key: "boat_revoked0000" }), refused("key_refused", { message: "Boat refused the key. Check it and try again." }));
     boat.dropNext();
     await assert.rejects(account.saveBoatKey(cloud, USER, { key: KEY }), refused("boat_unreachable", { status: 502, message: "Couldn't reach Boat." }));
     assert.equal(await connection(), undefined);
     const status = await account.saveBoatKey(cloud, USER, { key: KEY });
     assert.deepEqual([status.boat.way, status.boat.account, status.boat.broken, status.signIn, status.available], ["key", { id: "usr_1", name: "ada" }, null, true, true]);
     assert.deepEqual(status.boat.sizes, ["2cpu-4gb", "4cpu-8gb", "8cpu-16gb"], "xlarge has no Cloud size");
+    assert.equal(status.boat.unreachable, false);
     const saved = await connection();
     assert.ok(!saved.sealed.includes(KEY), "the key is kept sealed");
     assert.equal(vault.open(saved.sealed, `boat-account:${USER}`), JSON.stringify({ key: KEY }));
@@ -199,10 +200,16 @@ describe("your boat", { skip }, () => {
     assert.equal((await conn.provider.tagged(grant.n))?.id, r.providerId);
     const [listed] = (await plane.listMachines(cloud, USER)).machines;
     assert.deepEqual(
-      [listed.host, listed.state, listed.url, listed.seconds, listed.cents, listed.unreachable],
+      [listed.host, listed.state, listed.url, listed.cents, listed.perHourCents, listed.unreachable],
       ["boat", "running", `wss://${made.subdomain}-7417.on.boat.dev`, null, null, null],
     );
+    await db.query(`update cloud_machine set "awakeSince" = now() - interval '2 hours 10 minutes' where id = $1`, [machine.id]);
+    const [awake] = (await plane.listMachines(cloud, USER)).machines;
+    assert.ok(Math.abs(awake.seconds - 7800) < 5, "its menu says how long it has been awake, with no run behind it");
     await assert.rejects(start({ size: "nope" }), refused("invalid_size"));
+    cloud.boat.portUrl = "ws://127.0.0.1:9/{subdomain}?port={port}";
+    const [moved] = (await plane.listMachines(cloud, USER)).machines;
+    assert.equal(moved.url, `ws://127.0.0.1:9/${made.subdomain}?port=7417`, "a stand-in Boat moves where the port answers");
   });
 
   test("Boat's refusal of a start shows Boat's own line and reason, and leaves nothing", async () => {
@@ -256,13 +263,16 @@ describe("your boat", { skip }, () => {
     boat.dropNext();
     await assert.rejects(account.testBoat(cloud, USER), refused("boat_unreachable"));
     assert.equal((await connection()).brokenFor, null, "out of reach isn't broken");
+    boat.dropNext();
+    const down = (await account.boatStatus(cloud, USER)).boat;
+    assert.deepEqual([down.unreachable, down.broken, down.sizes], [true, null, null], "Settings says Couldn't reach Boat");
     boat.revoke(KEY);
     await db.query(`update cloud_machine set state = 'paused' where id = $1`, [id]);
     const message = "Boat refused the key. It may have been revoked.";
     await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), refused("boat_key_refused", { message }));
     assert.equal((await connection()).brokenFor, "key_refused");
     const status = await account.testBoat(cloud, USER);
-    assert.deepEqual(status.boat.broken, { reason: "key_refused", message });
+    assert.deepEqual([status.boat.broken, status.boat.unreachable], [{ reason: "key_refused", message }, false]);
     const [listed] = (await plane.listMachines(cloud, USER)).machines;
     assert.deepEqual([listed.state, listed.unreachable], ["stopped", { code: "boat_key_refused", message }]);
     assert.equal((await beat(p, id, { busy: true })).status, 204, "a beat keeps nothing awake on a broken Boat");
@@ -327,7 +337,7 @@ describe("your boat", { skip }, () => {
     const first = await running({ task: "One" });
     await assert.rejects(
       account.removeBoat(cloud, USER, {}),
-      refused("has_tasks", { message: "1 task has its machine on your Boat.", tasks: [{ id: first.id, repo: REPO, title: "One" }] }),
+      refused("has_tasks", { message: "1 task has its machine on your Boat.", tasks: [{ id: first.id, repo: REPO, title: "One", state: "awake" }] }),
     );
     assert.deepEqual(await account.removeBoat(cloud, USER, { machines: "keep" }), { boat: null });
     assert.equal(await connection(), undefined);

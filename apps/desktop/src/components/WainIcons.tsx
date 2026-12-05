@@ -72,6 +72,9 @@ export const WindowsIcon = glyph(
 export const CloudIcon = glyph(
   "M7 19.5a5 5 0 0 1-.7-9.95A6.5 6.5 0 0 1 18.6 9a4.75 4.75 0 0 1-.6 10.5Z",
 );
+export const BoatIcon = glyph(
+  "M11.2 2.8v12H4.6Z M12.8 5.6v9.2h5.6Z M2.6 16.6h18.8l-2.3 3.6a1.6 1.6 0 0 1-1.35.75H6.25a1.6 1.6 0 0 1-1.35-.75Z",
+);
 export const OrganizationIcon = glyph(
   "M4 3h10.5v18H4Zm2.5 2.8v1.8h1.8V5.8Zm3.7 0v1.8H12V5.8ZM6.5 9.4v1.8h1.8V9.4Zm3.7 0v1.8H12V9.4ZM6.5 13v1.8h1.8V13Zm3.7 0v1.8H12V13ZM8 17v4h2.5v-4ZM15.8 8.5H20V21h-4.2Z", true,
 );
@@ -207,6 +210,7 @@ export const WAIN_ICONS: { name: string; category: (typeof ICON_CATEGORIES)[numb
   { name: "linux", category: "Servers", Icon: LinuxIcon },
   { name: "windows", category: "Servers", Icon: WindowsIcon },
   { name: "cloud", category: "Servers", Icon: CloudIcon },
+  { name: "boat", category: "Servers", Icon: BoatIcon },
   { name: "organization", category: "Servers", Icon: OrganizationIcon },
   { name: "remote", category: "Servers", Icon: RemoteIcon },
   { name: "share", category: "Servers", Icon: ShareIcon },

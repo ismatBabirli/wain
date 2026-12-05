@@ -352,13 +352,14 @@ struct New {
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
 
-    /// With --machine cloud: the machine's size, 2cpu-4gb, 4cpu-8gb or
-    /// 8cpu-16gb. Defaults to the size last picked, then 4cpu-8gb.
+    /// With --machine cloud or boat: the machine's size, 2cpu-4gb, 4cpu-8gb
+    /// or 8cpu-16gb. Defaults to the size last picked there, then 4cpu-8gb.
     #[arg(long, value_name = "SIZE")]
     size: Option<String>,
 
-    /// With --machine cloud: the organization that pays, by name, where two
-    /// of yours hold the repo. Defaults to the one picked last for it.
+    /// With --machine cloud or boat: the organization whose GitHub access it
+    /// uses, by name, where two of yours hold the repo; on Cloud it pays.
+    /// Defaults to the one picked last for it.
     #[arg(long, value_name = "NAME")]
     org: Option<String>,
 
@@ -729,8 +730,8 @@ fn session(command: SessionCommand) -> Result<(), String> {
 
 fn new(args: New) -> Result<(), String> {
     let cloud = (args.size.is_some() || args.org.is_some()).then(|| CloudPick { size: args.size, org: args.org });
-    if cloud.is_some() && MACHINE.get().map(String::as_str) != Some("cloud") {
-        return Err("--size and --org take --machine cloud".into());
+    if cloud.is_some() && !matches!(MACHINE.get().map(String::as_str), Some("cloud" | "boat")) {
+        return Err("--size and --org take --machine cloud or --machine boat".into());
     }
     let request = Request::CreateSession(CreateSession {
         prompt: args.prompt,

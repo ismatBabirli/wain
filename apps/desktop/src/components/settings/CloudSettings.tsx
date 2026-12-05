@@ -2,6 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { BoatSection } from "@/components/settings/CloudBoat";
 import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
@@ -121,6 +122,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       <Notes>
         <Note>Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows.</Note>
       </Notes>
+      <BoatSection orgName={org.name} />
     </>
   );
 }

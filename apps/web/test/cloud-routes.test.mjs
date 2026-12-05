@@ -238,6 +238,8 @@ describe("cloud routes", { skip }, () => {
     const put = await call("PUT", "/api/app/cloud/boat", { body: { key: "boat_test_key" } });
     assert.equal(put.status, 200);
     assert.deepEqual((await put.json()).boat.account, { id: "usr_1", name: "ada" });
+    const shown = await (await fetch(`${app.base}/cloud/boat?boat=connected`, { headers: { Cookie: await siteCookie(USER) } })).text();
+    assert.match(shown, /Your tasks can now run on your Boat account\.[\s\S]*ada[\s\S]*Boat account · Billed by Boat/, "the return page names the account");
     const tested = await call("POST", "/api/app/cloud/boat/test");
     assert.equal((await tested.json()).boat.broken, null);
     const started = await call("POST", "/api/app/cloud/machines", { body: { repo: REPO, host: "boat", size: "2cpu-4gb" } });
@@ -266,7 +268,9 @@ describe("cloud routes", { skip }, () => {
     assert.equal(login.searchParams.get("next"), new URL(url).pathname + new URL(url).search, "signed out, the browser signs in and comes back");
     const back = await fetch(`${app.base}/api/cloud/boat/callback?code=x&state=y`, { redirect: "manual" });
     const landed = new URL(back.headers.get("location"));
-    assert.deepEqual([landed.pathname, landed.search], ["/app/account", "?boat=failed&reason=signed_out"], "codes only, never text");
+    assert.deepEqual([landed.pathname, landed.search], ["/cloud/boat", "?boat=failed&reason=signed_out"], "codes only, never text");
+    const page = await (await fetch(landed)).text();
+    assert.match(page, /Couldn(&#x27;|')t connect Boat[\s\S]*Sign in to Wain in this browser/);
   });
 
   test("a heartbeat wants the machine's own secret; with no billing it pauses the machine to finish later", async () => {

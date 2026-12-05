@@ -1029,7 +1029,7 @@ const handleSendMsg = async (
   const before = navGen.current;
   const provisional = provisionalId();
   const pick = retrying
-    ? { repo: retrying.repo, org: retrying.org, size: retrying.size }
+    ? { repo: retrying.repo, org: retrying.org, size: retrying.size, host: retrying.host }
     : isNewSession && !switching
       ? cloudPickFor(projects.find((p) => p.path === cwd)?.remote)
       : null;
@@ -1094,6 +1094,7 @@ const handleSendMsg = async (
       repo: pick.repo,
       size: pick.size,
       org: { id: pick.org.id, name: pick.org.name },
+      host: pick.host,
       harness,
       projectPath: cwd,
       eventId: retrying?.eventId ?? provisional,
@@ -1106,7 +1107,7 @@ const handleSendMsg = async (
     try {
       const where =
         already ??
-        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id }));
+        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id, host: pick.host }));
       setStep(id, "machine", "done");
       setStep(id, "clone", "done");
       setStep(id, "agent", "running");
