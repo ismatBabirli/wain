@@ -310,6 +310,13 @@ def billing_pass():
     time.sleep(1)
     adb("shell", "cmd", "statusbar", "expand-notifications")
     time.sleep(1.5)
+    # The shade bundles an app's alerts, Wain's on top; a tap on the bundle opens the app with no
+    # alert behind it, so open the bundle out and tap the warning itself.
+    bundle = next((n for n in nodes() if n.get("resource-id") == "android:id/expand_button"), None)
+    if bundle is not None:
+        x, y = center(bundle)
+        adb("shell", "input", "tap", str(x), str(y))
+        time.sleep(1.5)
     tap("Tomorrow,")
     check("Organization, Plorigo", "the push opened no Settings → Cloud on Plorigo")
     check("Tomorrow,", "Settings → Cloud doesn't show the deletion")
