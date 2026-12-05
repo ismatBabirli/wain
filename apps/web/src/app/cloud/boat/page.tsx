@@ -22,6 +22,7 @@ const FAILED: Record<string, string> = {
   account_unusable: "Boat says your account can't be used right now.",
   boat_unreachable: "Couldn't reach Boat. Try again from Wain in a minute.",
   sign_in_unavailable: "Sign in with Boat isn't set up yet. Use an API key in Wain.",
+  terms_not_accepted: "Accept the Wain Cloud terms in Wain, then connect again.",
 };
 
 /// Where the browser lands after Boat's sign-in (#260): connected, with the
