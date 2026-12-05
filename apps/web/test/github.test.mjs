@@ -291,6 +291,25 @@ describe("with the GitHub App", { skip }, () => {
     }
   });
 
+  test("the organization picker lists the user's own orgs alone", async () => {
+    assert.equal((await call("GET", "/api/app/cloud/orgs", { as: "nobody" })).status, 401);
+    const mine = await call("GET", "/api/app/cloud/orgs");
+    assert.equal(mine.status, 200, JSON.stringify(mine.json));
+    assert.deepEqual(mine.json.orgs, [
+      { id: ORGS.acme, name: ORGS.acme, slug: ORGS.acme, manage: true },
+      { id: ORGS.second, name: ORGS.second, slug: ORGS.second, manage: true },
+    ]);
+    const mona = await call("GET", "/api/app/cloud/orgs", { as: "mona" });
+    assert.deepEqual(
+      mona.json.orgs.map((o) => [o.id, o.manage]),
+      [
+        [ORGS.acme, false],
+        [ORGS.mona, true],
+      ],
+    );
+    assert.deepEqual((await call("GET", "/api/app/cloud/orgs", { as: "stranger" })).json, { orgs: [] });
+  });
+
   test("the card answers members alone, with the user's own GitHub account", async () => {
     assert.equal((await call("GET", `/api/app/cloud/orgs/${ORGS.acme}/github`, { as: "nobody" })).status, 401);
     assert.equal((await call("GET", `/api/app/cloud/orgs/${ORGS.acme}/github`, { as: "stranger" })).status, 404);
@@ -406,6 +425,7 @@ describe("with the GitHub App", { skip }, () => {
       {
         id: ACME,
         login: "acme",
+        type: "Organization",
         avatar: `https://avatars.githubusercontent.com/u/${ACME}`,
         state: "connected",
         repos: "all",
@@ -414,6 +434,7 @@ describe("with the GitHub App", { skip }, () => {
       {
         id: OCTO,
         login: "octo",
+        type: "User",
         avatar: `https://avatars.githubusercontent.com/u/${OCTO}`,
         state: "connected",
         repos: 2,
@@ -449,7 +470,7 @@ describe("with the GitHub App", { skip }, () => {
     acme.suspended = false;
     gh.installations.delete(INSTALL.acme);
     const gone = await owner();
-    assert.deepEqual([gone.state, gone.repos, gone.manageUrl], ["not_installed", null, null]);
+    assert.deepEqual([gone.state, gone.repos, gone.manageUrl, gone.type], ["not_installed", null, null, null]);
     gh.installations.set(INSTALL.acme, acme);
     assert.equal((await owner()).state, "connected");
   });
