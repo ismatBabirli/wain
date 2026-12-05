@@ -374,7 +374,7 @@ function DeviceCodeNote() {
   );
 }
 
-export function CloudGlyph({ className }: { className?: string }) {
+function CloudGlyph({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" className={cn("shrink-0", className)} aria-hidden>
       <path

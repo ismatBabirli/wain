@@ -6,9 +6,7 @@ import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import ServerPicker from "@/components/settings/ServerPicker";
 import { NewBotIcon } from "@/components/icons/SidebarIcons";
-import { CloudGlyph } from "@/components/chat/CloudStart";
-import { ApiKeyDialog } from "@/components/settings/CloudAccounts";
-import { CardRow, IconSwitch, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
+import { CardRow, IconSwitch, IconTile, Note, Notes, SettingsCard } from "@/components/settings/SettingsCard";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -19,11 +17,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { AGENT_LABELS } from "@/lib/model";
-import { loadCloudAccounts, removeCloudKey, useCloudAccounts, type CloudAccount } from "@/lib/cloudAccounts";
 import { serverName, useServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, type ServerId } from "@/lib/transport";
-import type { Harness } from "@/types/events";
 
 type SecretSummary = { name: string; modified: string; always?: boolean };
 
@@ -101,79 +96,7 @@ function Machine({ server, machines, onPick }: { server: ServerId; machines: Ser
       {editing && (
         <SecretDialog server={server} secret={editing.secret} saved={secrets ?? []} onClose={() => setEditing(null)} />
       )}
-      <CloudKeys />
     </>
-  );
-}
-
-/// The API keys the reader keeps for Wain Cloud's agents (#257): sealed by
-/// Wain, not on any machine, so the same whichever machine is picked above.
-/// Drawn only where one is kept, and never where Cloud isn't open to the
-/// account. Drawn to "Settings — Vault, Cloud keys" in Paper ("Wain — Design
-/// System" › Desktop, 4GAA-1 and 4GEN-1).
-function CloudKeys() {
-  const accounts = useCloudAccounts();
-  const [replacing, setReplacing] = useState<CloudAccount | null>(null);
-  useEffect(() => {
-    loadCloudAccounts().catch(() => {});
-  }, []);
-  const kept = accounts?.filter((a) => a.key) ?? [];
-  if (!kept.length) return null;
-  return (
-    <SettingsSection icon={<CloudGlyph />} title="Wain Cloud" className="pt-2">
-      <SettingsCard>
-        {kept.map((a) => (
-          <CloudKeyRow key={a.provider} account={a} onReplace={() => setReplacing(a)} />
-        ))}
-      </SettingsCard>
-      <Notes>
-        <Note>Yours on every machine, kept sealed by Wain. Settings → Cloud picks how your Cloud tasks sign in.</Note>
-      </Notes>
-      {replacing && <ApiKeyDialog account={replacing} onClose={() => setReplacing(null)} />}
-    </SettingsSection>
-  );
-}
-
-function CloudKeyRow({ account, onReplace }: { account: CloudAccount; onReplace: () => void }) {
-  const [removing, setRemoving] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const label = `${account.name} API key`;
-  const remove = () => {
-    setBusy(true);
-    removeCloudKey(account.provider)
-      .catch((e) => {
-        setError(String(e));
-        setRemoving(false);
-      })
-      .finally(() => setBusy(false));
-  };
-  return (
-    <CardRow
-      icon={<IconTile><KeyIcon /></IconTile>}
-      title={label}
-      detail={
-        error ? <span className="text-destructive">{error}</span> : `····${account.key?.last4} · ${AGENT_LABELS[account.agent as Harness] ?? account.agentName} on your Cloud tasks`
-      }
-    >
-      {removing ? (
-        <CancelOrConfirm verb="Remove" busy={busy} autoFocus onCancel={() => setRemoving(false)} onConfirm={remove} />
-      ) : (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon-sm" className="rounded-md text-muted-foreground" aria-label={`${label} options`}>
-              <MoreHorizontal className="size-4" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-36">
-            <DropdownMenuItem onSelect={onReplace}>Replace</DropdownMenuItem>
-            <DropdownMenuItem variant="destructive" onSelect={() => setRemoving(true)}>
-              Remove
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
-    </CardRow>
   );
 }
 
