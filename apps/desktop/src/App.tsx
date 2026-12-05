@@ -239,7 +239,7 @@ import TerminalDrawer from "@/components/terminal/TerminalDrawer";
 import TerminalPane from "@/components/terminal/TerminalPane";
 import TerminalQuestions from "@/components/terminal/TerminalQuestions";
 import { existingScreen } from "@/lib/terminalScreen";
-import { listenForTerminals, terminalsOf, useTerminal } from "@/lib/terminals";
+import { listenForTerminals, terminal, terminalsOf, useTerminal } from "@/lib/terminals";
 import {
   drawerOf,
   newTerminal,
@@ -247,6 +247,7 @@ import {
   setDrawer,
   setTerminalOpener,
   setTerminalQuoter,
+  setTerminalReporter,
   showTerminal,
   terminalQuote,
   usePlaces,
@@ -3083,6 +3084,7 @@ function App() {
       // After the pane mounts, so the cursor is at the prompt.
       requestAnimationFrame(() => requestAnimationFrame(() => existingScreen(id)?.focus()));
     });
+    setTerminalReporter(setError);
     setTerminalQuoter((sessionId, name, text) => {
       const current = readDraft(sessionId);
       writeDraft(sessionId, (current ? `${current.replace(/\s*$/, "")}\n\n` : "") + terminalQuote(name, text));
@@ -3991,6 +3993,10 @@ function App() {
       if (key.startsWith("page:")) return !rowPages || rowPages.some((p) => `page:${p.id}` === key);
       if (key.startsWith("task:")) return !tasksOpen || tasksOpen.some((t) => `task:${t.sessionId}` === key);
       if (key.startsWith("pick:")) return !picksOpen || picksOpen.some((t) => `pick:${t.id}` === key);
+      if (key.startsWith("terminal:")) {
+        const t = terminal(key.slice("terminal:".length));
+        return !!t && !t.kept && placeOf(t.id) === "tab";
+      }
       return true;
     });
   });

@@ -196,10 +196,24 @@ export function terminalQuote(name: string, text: string): string {
 
 // ── opening ───────────────────────────────────────────────────────────────────
 
+/// Says why a terminal would not open, like the session's cap or an offline
+/// server. `App` installs it.
+let report: (message: string) => void = () => {};
+export function setTerminalReporter(next: (message: string) => void) {
+  report = next;
+}
+
 /// Opens a terminal in the session's folder and puts it on screen: in a tab
-/// or the drawer as `place` says, else as Settings says. Answers its id.
-export async function newTerminal(sessionId: string, place?: "tab" | "drawer"): Promise<string> {
-  const t = await openTerminal(sessionId);
+/// or the drawer as `place` says, else as Settings says. Answers its id, or
+/// null once the refusal is reported.
+export async function newTerminal(sessionId: string, place?: "tab" | "drawer"): Promise<string | null> {
+  let t;
+  try {
+    t = await openTerminal(sessionId);
+  } catch (e) {
+    report(String(e));
+    return null;
+  }
   const where = place ?? settings.place;
   setPlace(t.id, where);
   showTerminal(sessionId, t.id);

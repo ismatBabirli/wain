@@ -35,18 +35,23 @@ export function appOwnsKey(e: KeyboardEvent): boolean {
 
 /// One terminal: the strip saying who acts in it, the screen, and the bars
 /// for a lost connection or an ended shell. `active` while on screen.
-export default function TerminalPane({
-  id,
-  active,
-  agent,
-  className,
-}: {
+type PaneProps = {
   id: string;
   active: boolean;
   /// The session's agent by name, for the strip.
   agent: string;
   className?: string;
-}) {
+};
+
+/// Nothing for a terminal kept behind + or gone: a render past this point
+/// makes its screen, and nothing would drop one made for a closed terminal.
+export default function TerminalPane(props: PaneProps) {
+  const t = useTerminal(props.id);
+  if (!t || t.kept) return null;
+  return <OpenPane {...props} />;
+}
+
+function OpenPane({ id, active, agent, className }: PaneProps) {
   const t = useTerminal(id);
   const settings = useTerminalSettings();
   const host = useRef<HTMLDivElement>(null);

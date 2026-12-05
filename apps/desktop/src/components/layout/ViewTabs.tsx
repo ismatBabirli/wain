@@ -976,6 +976,7 @@ export default function ViewTabs({
     if (kind === "terminal") {
       // Opened first, so the blank hands its slot straight to the terminal.
       void newTerminal(sessionId, "tab").then((id) => {
+        if (!id) return;
         const at = `blank:${blank}`;
         orders.set(sessionId, (orders.get(sessionId) ?? order).map((k) => (k === at ? `terminal:${id}` : k)));
         closeBlankTab(browserId, blank, false);
