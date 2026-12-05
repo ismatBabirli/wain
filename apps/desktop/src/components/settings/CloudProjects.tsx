@@ -405,14 +405,20 @@ export function ProjectPage({
   const [removing, setRemoving] = useState(false);
   const reading = useRef(false);
   const saving = useRef<Promise<unknown>>(Promise.resolve());
+  // Saves started and saves not yet answered: an answer from before the newest
+  // edit would take it off the page, and the next edit would build on that.
+  const edits = useRef(0);
+  const queued = useRef(0);
 
   useSettingsHeading({ title: project?.repo ?? (repo || "Project"), back: { label: "Cloud", onBack } });
 
   const load = useCallback(() => {
     if (reading.current) return;
     reading.current = true;
+    const at = edits.current;
     invoke<{ project: CloudProject }>("cloud_project", { org: org.id, id }, LOCAL)
       .then(({ project }) => {
+        if (queued.current || edits.current !== at) return;
         setProject(project);
         setError(null);
       })
@@ -430,13 +436,14 @@ export function ProjectPage({
     return () => clearInterval(timer);
   }, [building, load]);
 
-  /// Runs one change the site answers with the project as it now stands.
-  const act = (command: string, args: Record<string, unknown> = {}) => {
+  /// Runs one change the site answers with the project as it now stands,
+  /// drawn unless `stale` says a newer edit is still on its way.
+  const act = (command: string, args: Record<string, unknown> = {}, stale?: () => boolean) => {
     setBusy(true);
     setError(null);
     return invoke<{ project: CloudProject }>(command, { org: org.id, id, ...args }, LOCAL)
       .then(({ project }) => {
-        setProject(project);
+        if (!stale?.()) setProject(project);
         return true;
       })
       .catch((e) => {
@@ -451,10 +458,15 @@ export function ProjectPage({
   const save = (changes: Partial<Record<Part, unknown>>) => {
     const shown = changes.env ? { ...changes, env: (changes.env as { name: string }[]).map(({ name }) => ({ name })) } : changes;
     setProject((p) => p && { ...p, ...(shown as Partial<CloudProject>) });
-    const run = saving.current.then(() => act("cloud_project_save", { changes })).then((ok) => {
-      if (!ok) load();
-      return ok;
-    });
+    edits.current += 1;
+    queued.current += 1;
+    const run = saving.current
+      .then(() => act("cloud_project_save", { changes }, () => queued.current > 1))
+      .then((ok) => {
+        queued.current -= 1;
+        if (!ok && !queued.current) load();
+        return ok;
+      });
     saving.current = run;
     return run;
   };
