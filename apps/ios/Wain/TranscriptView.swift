@@ -13,6 +13,8 @@ struct TranscriptView: View {
     @State private var runFocus: String?
     @State private var subagent: SubagentRoute?
     @State private var editingBot = false
+    /// The Cloud machine sheet, opened from the title's machine line.
+    @State private var showingMachine = false
     @Environment(\.openTask) private var openTask
     @Environment(\.readOnly) private var readOnly
     @Environment(\.scenePhase) private var phase
@@ -240,6 +242,15 @@ struct TranscriptView: View {
         }
         .sheet(isPresented: $fixing) { SettingsView(focus: key.server) }
         .sheet(isPresented: $editingBot) { if let bot { BotSheet(editing: (key.server, bot)) } }
+        .sheet(isPresented: $showingMachine) {
+            if let machine = store.cloudMachine(of: key.server) {
+                CloudMachineSheet(machine: machine, parent: store.servers.first { $0.id == key.server }?.via?.parent)
+            }
+        }
+        .task(id: store.cloudMachine(of: key.server)) {
+            guard store.cloudMachine(of: key.server) != nil else { return }
+            await store.cloud.loadMachines(store, from: store.servers.first { $0.id == key.server }?.via?.parent)
+        }
     }
 
     /// A task's title over where it runs, its project and its machine; a bot's chip.
@@ -263,7 +274,14 @@ struct TranscriptView: View {
                     .lineLimit(1)
                 if let bell = store.chatSetting(key.server, key.id) { ChatBell(setting: bell) }
             }
-            if let item {
+            if let machine = store.cloudMachine(of: key.server) {
+                // A Cloud task names its machine's state, never an offline mark; the line opens the machine.
+                Button { showingMachine = true } label: {
+                    CloudLine(word: CloudText.state(store.cloud.machines[machine], local: store.cloud.waking[machine]))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("cloudMachine")
+            } else if let item {
                 HStack(spacing: 10) {
                     HStack(spacing: 4) {
                         // Boxed like the server glyph beside it: a symbol at a font size draws larger than 11pt.
