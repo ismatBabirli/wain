@@ -1912,6 +1912,7 @@ extension Store {
                 let placed: PlacedCloudTask = try await call(start.server, "place_cloud_task", [
                     "repo": .string(start.repo), "org": JSON(start.org), "size": .string(start.size),
                     "task": .string(start.title), "agent": .string(start.harness), "sessionId": .string(start.id),
+                    "device": .string(sendingDevice),
                 ], timeout: .seconds(900))
                 start.placed = placed
                 start.move(.machine, .done)
