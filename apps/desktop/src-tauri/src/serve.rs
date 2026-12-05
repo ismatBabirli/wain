@@ -2618,6 +2618,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
         cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
         cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        // The reader's own Boat account (#260).
+        cloud_boat() => crate::cloud_settings::boat().await;
+        cloud_boat_key(key: String) => crate::cloud_settings::boat_key(key).await;
+        cloud_boat_connect() => crate::cloud_settings::boat_connect().await;
+        cloud_boat_test() => crate::cloud_settings::boat_test().await;
+        cloud_boat_remove(machines: Option<String>) => crate::cloud_settings::boat_remove(machines).await;
         read_doc(path: String) => crate::docs::read_doc(path).await;
         save_doc(path: String, text: String, expect: Option<String>) => crate::docs::save_doc(path, text, expect).await;
         watch_docs(scope: String, paths: Vec<String>) => {

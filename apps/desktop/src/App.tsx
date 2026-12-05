@@ -205,12 +205,13 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
+import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
+import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoat";
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
@@ -644,6 +645,8 @@ function App() {
   const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud);
   // A saved Cloud task counting down to deletion, or one already deleted.
   const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
+  // A task whose machine sits on a Boat Wain can't use now (#260).
+  const boatGone = !!selectedSessionId && !!machineOf(activeServer)?.unreachable;
   useCloudBillingAlerts(useCloud().on);
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
@@ -937,6 +940,18 @@ function App() {
     setSettingsTab("servers");
     setNamingSpace(false);
   }, []);
+  // The picker's Fix and a Boat task's Connect again (#260), which land on
+  // the Boat row; it is read again on the way, since that is what changed.
+  useEffect(
+    () =>
+      onCloudSettingsAsked(() => {
+        void loadBoat(true);
+        setSettingsTab("cloud");
+        setSettingsOpen(true);
+      }),
+    [],
+  );
+
   /// Settings → Cloud on one org: where a Wain Cloud alert goes.
   const openCloudSettings = useCallback((orgId: string) => {
     localStorage.setItem(CLOUD_ORG_KEY, orgId);
@@ -5195,6 +5210,10 @@ function App() {
           pending={
             cloudBanner?.tone === "warn" ? (
               <CloudBanner tone="warn" text={cloudBanner.text} />
+            ) : boatGone ? (
+              <BoatUnreachable onConnect={askCloudSettings} />
+            ) : cloudTask && cloudPick?.host === "boat" ? (
+              <BoatBaseNotice pick={cloudPick} onStart={sendComposer} />
             ) : cloudTask && cloudPick ? (
               <CloudBaseNotice
                 repo={cloudPick.repo}

@@ -126,10 +126,14 @@ pub struct CloudMachine {
     /// `idle`, `silent` or `no_credit`, while paused.
     #[serde(default)]
     pub paused_for: Option<String>,
-    /// Time awake and cost so far, as of the listing.
+    /// `cloud`, or `boat` on the reader's own Boat account (#260).
     #[serde(default)]
+    pub host: String,
+    /// Time awake and cost so far, as of the listing. On a Boat, which
+    /// bills it, no cost and only this stretch awake, both null otherwise.
+    #[serde(default, deserialize_with = "crate::harness::null_as_default")]
     pub seconds: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::harness::null_as_default")]
     pub cents: f64,
     /// The open run's rate, null while not awake.
     #[serde(default)]
@@ -144,6 +148,19 @@ pub struct CloudMachine {
     /// `lapsed` where Wain deleted it because the org paid nothing for 30 days.
     #[serde(default)]
     pub deleted_for: Option<String>,
+    /// Set on a Boat machine while Wain can't use that Boat: removed, or its
+    /// key or sign-in refused.
+    #[serde(default)]
+    pub unreachable: Option<CloudUnreachable>,
+}
+
+/// Why a machine on the reader's Boat can't be reached, `code` being
+/// `boat_not_connected`, `boat_key_refused` or `boat_sign_in_ended`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+pub struct CloudUnreachable {
+    pub code: String,
+    pub message: String,
 }
 
 /// A listed machine, with what connects to it.
@@ -222,8 +239,25 @@ fn shape(e: serde_json::Error) -> Refused {
 pub struct Picks {
     #[serde(default)]
     pub size: Option<String>,
+    /// The size last picked on the reader's Boat, which Boat bills.
+    #[serde(default)]
+    pub boat_size: Option<String>,
     #[serde(default)]
     pub payers: HashMap<String, String>,
+}
+
+impl Picks {
+    /// Takes one start's picks. A start on the reader's Boat keeps its size
+    /// apart and names no payer: Boat bills nobody, and a payer it picked
+    /// without asking would bill the next Cloud start of the repo.
+    fn note(&mut self, repo: &str, size: Option<&str>, org: Option<&str>, boat: bool) {
+        if let Some(size) = size {
+            *(if boat { &mut self.boat_size } else { &mut self.size }) = Some(size.into());
+        }
+        if let (Some(org), false) = (org, boat) {
+            self.payers.insert(repo.into(), org.into());
+        }
+    }
 }
 
 async fn picks_path() -> Option<std::path::PathBuf> {
@@ -236,16 +270,11 @@ pub async fn picks() -> Picks {
 }
 
 /// Remembers a start's picks. A failed write costs only the memory of them.
-pub async fn remember(repo: &str, size: Option<&str>, org: Option<&str>) {
+pub async fn remember(repo: &str, size: Option<&str>, org: Option<&str>, boat: bool) {
     static FILE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _file = FILE.lock().await;
     let mut picks = picks().await;
-    if let Some(size) = size {
-        picks.size = Some(size.into());
-    }
-    if let Some(org) = org {
-        picks.payers.insert(repo.into(), org.into());
-    }
+    picks.note(repo, size, org, boat);
     let (Some(path), Ok(bytes)) = (picks_path().await, serde_json::to_vec_pretty(&picks)) else { return };
     if let Err(e) = crate::store::write_private_atomic(&path, &bytes) {
         eprintln!("[cloud] could not remember picks: {e}");
@@ -264,7 +293,7 @@ pub async fn state(repo: Option<&str>) -> Result<Value, Refused> {
     };
     let mut body = match call(reqwest::Method::GET, &path, None, READ).await {
         Err(r) if r.code == "signed_out" => {
-            return Ok(json!({ "signedIn": false, "sizes": [], "defaultSize": null, "lastSize": null, "orgs": [], "repo": null }))
+            return Ok(json!({ "signedIn": false, "sizes": [], "defaultSize": null, "lastSize": null, "lastBoatSize": null, "orgs": [], "repo": null }))
         }
         other => other?,
     };
@@ -273,6 +302,7 @@ pub async fn state(repo: Option<&str>) -> Result<Value, Refused> {
     // Where See plans opens: the site this machine is signed in to.
     body["site"] = json!(crate::wain_account::app_session().await.map(|(_, site)| site));
     body["lastSize"] = json!(picks.size);
+    body["lastBoatSize"] = json!(picks.boat_size);
     if let (Some(repo), Some(held)) = (repo, body.get_mut("repo").filter(|r| r.is_object())) {
         let payer = picks.payers.get(repo).filter(|org| held["orgIds"].as_array().is_some_and(|ids| ids.iter().any(|id| id == *org)));
         held["payer"] = json!(payer);
@@ -295,14 +325,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_boat_start_keeps_its_size_apart_and_names_no_payer() {
+        let mut picks = Picks::default();
+        picks.note("plorigo/wain", Some("8cpu-16gb"), Some("o1"), false);
+        picks.note("plorigo/wain", Some("2cpu-4gb"), Some("o2"), true);
+        picks.note("plorigo/site", Some("4cpu-8gb"), Some("o2"), true);
+        assert_eq!((picks.size.as_deref(), picks.boat_size.as_deref()), (Some("8cpu-16gb"), Some("4cpu-8gb")));
+        assert_eq!(picks.payers.get("plorigo/wain").map(String::as_str), Some("o1"));
+        assert_eq!(picks.payers.get("plorigo/site"), None);
+    }
+
+    #[test]
     fn reads_the_sites_listing() {
         let listed: Vec<Listed> = serde_json::from_value(json!([
             { "id": "6f1c", "repo": "plorigo/wain", "size": "8cpu-16gb", "state": "running", "phase": "awake",
               "pausedFor": null, "url": "wss://m-7417.instabox.dev", "token": "ab", "seconds": 7800, "cents": 43.3,
               "perHourCents": 20, "org": { "id": "o1", "name": "Plorigo" }, "deletesAt": null, "deletedAt": null, "deletedFor": null },
             { "id": "7a2d", "repo": "plorigo/wain", "size": "4cpu-8gb", "state": "hibernating", "phase": "saved", "url": null },
+            { "id": "8b3e", "repo": "plorigo/wain", "size": "2cpu-4gb", "state": "stopped", "phase": "paused", "host": "boat",
+              "seconds": null, "cents": null, "perHourCents": null,
+              "unreachable": { "code": "boat_not_connected", "message": "Can't reach your Boat." } },
         ]))
         .unwrap();
+        assert_eq!((listed[2].view.host.as_str(), listed[2].view.seconds, listed[2].view.cents), ("boat", 0.0, 0.0));
+        assert_eq!(listed[2].view.unreachable.as_ref().map(|u| u.code.as_str()), Some("boat_not_connected"));
+        assert_eq!((listed[0].view.host.as_str(), listed[0].view.unreachable.as_ref()), ("", None));
         assert_eq!(listed[0].state(), State::Running);
         assert_eq!(listed[0].view.org.name, "Plorigo");
         assert_eq!(listed[0].view.per_hour_cents, Some(20.0));

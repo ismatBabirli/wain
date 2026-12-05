@@ -2,6 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { BoatSection } from "@/components/settings/CloudBoat";
 import { PlanSection, UsageSection } from "@/components/settings/CloudBilling";
 import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
@@ -133,6 +134,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       <Notes>
         <Note>Machines are billed only while awake. They pause after 10 idle minutes.</Note>
       </Notes>
+      <BoatSection orgName={org.name} />
     </>
   );
 }
