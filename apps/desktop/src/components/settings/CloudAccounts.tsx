@@ -2,7 +2,6 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
-import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
 import { BoatRow } from "@/components/settings/CloudBoat";
 import { CardRow, IconTile, SegmentedRadio, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import { Button } from "@/components/ui/button";
@@ -61,7 +60,6 @@ export function AccountsSection({ orgName }: { orgName: string }) {
 }
 
 function AccountRow({ account, onAdd, onError }: { account: CloudAccount; onAdd: () => void; onError: (e: string | null) => void }) {
-  const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
   const label = useId();
   const act = (run: () => Promise<void>) => {
@@ -102,20 +100,13 @@ function AccountRow({ account, onAdd, onError }: { account: CloudAccount; onAdd:
         <Button variant="outline" size="sm" onClick={onAdd}>
           Add API key
         </Button>
-      ) : removing ? (
-        <CancelOrConfirm
-          verb="Remove"
-          autoFocus
-          busy={busy}
-          onCancel={() => setRemoving(false)}
-          onConfirm={() => act(() => removeCloudKey(account.provider).then(() => setRemoving(false)))}
-        />
       ) : (
         <>
-          <Button variant="outline" size="sm" onClick={onAdd}>
+          <Button variant="outline" size="sm" onClick={onAdd} disabled={busy}>
             Replace
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setRemoving(true)}>
+          {/* No confirm, here or in Vault (#257). */}
+          <Button variant="outline" size="sm" onClick={() => act(() => removeCloudKey(account.provider))} disabled={busy}>
             Remove
           </Button>
         </>

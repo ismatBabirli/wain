@@ -97,6 +97,9 @@ How the agents on your Cloud tasks' machines sign in. These are yours, not the o
 - **Signs in on each machine**: no key. Each new task asks you to sign in on its machine, and that sign-in stays there. See [Sign in to the agent](/using-wain/cloud#sign-in-to-the-agent).
 - **Add API key** opens "Add an Anthropic API key" (or OpenAI). Paste the key and press **Save**; **Get a key from Anthropic** opens the page that makes one. The key is kept sealed in your Vault on wainhq.com and never on your computer. Afterwards the row reads "API key ····4f2a · in your Vault", with **Replace** and **Remove**.
 - **Cloud tasks use**: with a key added, pick **API key** or **Sign in on each machine**. Switching keeps the key.
+- **Remove** deletes the key at once, without asking. Your next Cloud task asks you to sign in.
+
+Your keys also show in [Settings → Vault](/cli/secrets#the-vault) under **Cloud keys**, where the bot button is the same setting as **Cloud tasks use**.
 
 API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.
 

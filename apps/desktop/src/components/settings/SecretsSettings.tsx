@@ -6,7 +6,8 @@ import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import ServerPicker from "@/components/settings/ServerPicker";
 import { NewBotIcon } from "@/components/icons/SidebarIcons";
-import { CardRow, IconSwitch, IconTile, Note, Notes, SettingsCard } from "@/components/settings/SettingsCard";
+import { ApiKeyDialog } from "@/components/settings/CloudAccounts";
+import { CardRow, IconSwitch, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -17,8 +18,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { loadCloudAccounts, removeCloudKey, setCloudWay, useCloudAccounts, type CloudAccount } from "@/lib/cloudAccounts";
+import { AGENT_LABELS } from "@/lib/model";
 import { serverName, useServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, type ServerId } from "@/lib/transport";
+import type { Harness } from "@/types/events";
 
 type SecretSummary = { name: string; modified: string; always?: boolean };
 
@@ -33,7 +37,97 @@ export default function SecretsSettings() {
   const [picked, setPicked] = useState<ServerId>(LOCAL);
   // A machine that went away takes the pick back to this one.
   const server = machines.includes(picked) ? picked : LOCAL;
-  return <Machine key={server} server={server} machines={machines} onPick={setPicked} />;
+  return (
+    <>
+      <Machine key={server} server={server} machines={machines} onPick={setPicked} />
+      <CloudKeys />
+    </>
+  );
+}
+
+/// The reader's API keys for Wain Cloud's agents (#257), the ones Settings →
+/// Cloud → Your accounts keeps sealed on the site: on no machine, so the same
+/// whichever is picked above. The bot button is Your accounts' "Cloud tasks
+/// use", one value on the site. Drawn only where a key is kept. "Wain —
+/// Design System" › Desktop › "Settings — Vault with Cloud keys" (4GAA-1, 4GEN-1).
+function CloudKeys() {
+  const accounts = useCloudAccounts();
+  const [replacing, setReplacing] = useState<CloudAccount | null>(null);
+  useEffect(() => {
+    // Your accounts says why a read failed; here the section just stays away.
+    loadCloudAccounts().catch(() => {});
+  }, []);
+  const kept = accounts?.filter((a) => a.key) ?? [];
+  if (!kept.length) return null;
+  return (
+    <>
+      <SettingsSection
+        title="Cloud keys"
+        action={<span className="text-xs leading-[15px] text-muted-foreground">On every Cloud machine you start</span>}
+      >
+        <SettingsCard>
+          {kept.map((a) => (
+            <CloudKeyRow key={a.provider} account={a} onReplace={() => setReplacing(a)} />
+          ))}
+        </SettingsCard>
+      </SettingsSection>
+      <Notes>
+        <Note>Your API keys for Cloud tasks, from Settings → Cloud. Only the last four characters are shown.</Note>
+        <Note>The bot button lets Cloud tasks use a key without asking. With it off, each new machine asks you to sign in.</Note>
+      </Notes>
+      {replacing && <ApiKeyDialog account={replacing} onClose={() => setReplacing(null)} />}
+    </>
+  );
+}
+
+function CloudKeyRow({ account, onReplace }: { account: CloudAccount; onReplace: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const title = `${account.name} API key`;
+  const act = (run: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    run()
+      .catch((e) => setError(String(e)))
+      .finally(() => setBusy(false));
+  };
+  const on = account.way === "key";
+  return (
+    <CardRow
+      icon={<IconTile><KeyIcon /></IconTile>}
+      title={title}
+      detail={
+        error ? (
+          <span className="text-destructive">{error}</span>
+        ) : (
+          `····${account.key?.last4} · ${AGENT_LABELS[account.agent as Harness] ?? account.agentName} on your Cloud tasks`
+        )
+      }
+    >
+      <IconSwitch
+        size="icon-sm"
+        on={on}
+        disabled={busy}
+        tip="Let Cloud tasks use it without asking you"
+        label={`Let Cloud tasks use it without asking you, ${title}`}
+        icon={<NewBotIcon />}
+        onPress={() => act(() => setCloudWay(account.provider, on ? "machine" : "key"))}
+      />
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon-sm" className="rounded-md text-muted-foreground" aria-label={`${title} options`} disabled={busy}>
+            <MoreHorizontal className="size-4" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-40">
+          <DropdownMenuItem onSelect={onReplace}>Replace…</DropdownMenuItem>
+          <DropdownMenuItem variant="destructive" onSelect={() => act(() => removeCloudKey(account.provider))}>
+            Remove
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </CardRow>
+  );
 }
 
 function Machine({ server, machines, onPick }: { server: ServerId; machines: ServerId[]; onPick: (s: ServerId) => void }) {
