@@ -290,6 +290,15 @@ describe("your boat", { skip }, () => {
     assert.equal(moved.url, `ws://127.0.0.1:9/${made.subdomain}?port=7417`, "a stand-in Boat moves where the port answers");
   });
 
+  test("a Boat start counts the client the app's server names, else the app its sign-in is for", () => {
+    assert.deepEqual(
+      [["iphone", "desktop"], ["ipad", "desktop"], ["android", "desktop"], ["cli", null], [undefined, "desktop"], ["toString", "ios"], ["ghp_x", null]].map(
+        ([sent, kind]) => account.boatDevice(sent, kind),
+      ),
+      ["ios", "ios", "android", "cli", "desktop", "ios", "unknown"],
+    );
+  });
+
   test("Boat's refusal of a start shows Boat's own line and reason, and leaves nothing", async () => {
     await account.saveBoatKey(cloud, USER, { key: KEY });
     boat.refuseNext("create", 429, "limit_reached", "You've reached your machine limit.");

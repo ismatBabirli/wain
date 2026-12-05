@@ -20,7 +20,8 @@ enum SettingsPage: Hashable {
 }
 
 /// The one Settings screen: a card per server, then Add server, Cloud, Dictation, Notifications,
-/// Terminal, Privacy, Vault and about. Opened on one server's page when a banner's Fix asks.
+/// Terminal, Privacy, Vault and about. Opened on one server's page when a banner's Fix asks,
+/// or on Cloud when the machine menu's Your Boat row asks.
 struct SettingsView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -32,7 +33,9 @@ struct SettingsView: View {
     /// not answered yet, Settings has no Cloud at all.
     @State private var cloud = false
 
-    init(focus: UUID?) { _path = State(initialValue: focus.map { [.server($0)] } ?? []) }
+    init(focus: UUID?, page: SettingsPage? = nil) {
+        _path = State(initialValue: page.map { [$0] } ?? focus.map { [.server($0)] } ?? [])
+    }
 
     var body: some View {
         NavigationStack(path: $path) {

@@ -271,7 +271,7 @@ struct AgentPage: View {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 let agents = task.available.filter(\.available)
                 if !agents.isEmpty {
-                    PickSection("Agents on \(task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "this machine")") {
+                    PickSection("Agents on \(task.onBoat ? "Your Boat" : task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "this machine")") {
                         Flow {
                             ForEach(agents, id: \.harness) { a in
                                 PickChip(label: a.label, selected: a.harness == task.harness, harness: a.harness) { task.harness = a.harness }

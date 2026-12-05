@@ -6,6 +6,8 @@
 #   WAIN_SERVE=<wain-serve> SIM=<simulator id> apps/ios/WainUITests/cloud-proof/proof.sh ios light|dark [large]
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
+# PROOF_TEST=CloudBoatTests (iOS) or PROOF_FLOW=boat (Android) runs the reader's own Boat (#260) instead.
+#
 # WAIN_SERVE is `cargo build --no-default-features --features serve --bin wain-serve` from
 # apps/desktop/src-tauri. Android wants the debug app installed on the one running emulator,
 # which reaches the servers at 10.0.2.2. Homes, logs and shots go to $WAIN_PROOF
@@ -38,7 +40,7 @@ case $1 in
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
-      -only-testing:WainUITests/CloudTasksTests > "$R/logs/ios-$2${3:-}.log" 2>&1
+      -only-testing:"WainUITests/${PROOF_TEST:-CloudTasksTests}" > "$R/logs/ios-$2${3:-}.log" 2>&1
     grep -E "error:|Test Case .*(passed|failed)" "$R/logs/ios-$2${3:-}.log" ;;
   android)
     python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;

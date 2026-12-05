@@ -129,12 +129,69 @@ for extra in (["-e", "command", "clock", "-e", "hhmm", "0941"], ["-e", "command"
               ["-e", "command", "battery", "-e", "level", "100", "-e", "plugged", "false"], ["-e", "command", "network", "-e", "wifi", "show", "-e", "level", "4"]):
     adb("shell", "am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", "enter")
     adb("shell", "am", "broadcast", "-a", "com.android.systemui.demo", *extra)
+if os.environ.get("PROOF_FLOW") == "boat" and not LARGE:
+    scenario({"boat": "connected"})
 token = open(f"{R}/homes/acct/serve-token").read().strip()
 link = f"wain://connect?url=ws%3A%2F%2F10.0.2.2%3A47301&token={token}&name=MacBook%20Pro"
 adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{link}'", "com.plorigo.wain")
 time.sleep(4)
 tap("Add", exact=True, timeout=30)
 time.sleep(3)
+
+
+def boat_row(line):
+    """Scrolls Settings → Cloud down to the Boat row and waits for its line."""
+    check("Your accounts", "no Your accounts", timeout=30)
+    for _ in range(4):
+        if find(line, timeout=2):
+            break
+        adb("shell", "input", "swipe", "540", "1700", "540", "700", "600")
+        time.sleep(1)
+    check(line, f"the Boat row doesn't say {line!r}")
+
+
+def open_cloud():
+    tap("Machines", timeout=30)
+    tap("Settings", exact=True)
+    tap("Cloud", exact=True, timeout=30)
+
+
+if os.environ.get("PROOF_FLOW") == "boat":
+    # The reader's own Boat (#260): "Cloud 7 · Your own Boat" on "Android — tabs".
+    if LARGE:
+        open_cloud()
+        boat_row("Not connected")
+        shot("boat-largest")
+        print("FAILS", len(fails))
+        sys.exit(1 if fails else 0)
+    tap("New task")
+    check("Machine", "New task never opened")
+    menu_machine()
+    tap("Your Boat", exact=True)
+    check("Size", "no Size row on Your Boat")
+    shot("new-task-boat")
+    menu_machine()
+    check("Billed by Boat", "the Your Boat row doesn't say Billed by Boat")
+    shot("boat-machine-menu")
+    back()
+    back()
+    open_cloud()
+    boat_row("Connected as plorigo-boat")
+    shot("boat-connected")
+    tap("Boat options")
+    check("Remove", "no Boat menu")
+    shot("boat-menu")
+    back()
+    for name, state, line in (("boat-not-connected", {}, "Not connected"),
+                              ("boat-key-refused", {"boat": "key_refused"}, "Boat refused the key")):
+        scenario(state)
+        back()
+        tap("Cloud", exact=True, timeout=30)
+        boat_row(line)
+        shot(name)
+    scenario({})
+    print("FAILS", len(fails))
+    sys.exit(1 if fails else 0)
 
 tab("Tasks")
 check("Fix the flaky worktree test", "the Cloud tasks never listed", timeout=40)

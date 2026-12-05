@@ -83,6 +83,7 @@ import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.NEW_SESSION
 import com.wainhq.wain.store.NewTask
 import com.wainhq.wain.model.CloudOrg
+import com.wainhq.wain.model.CloudSize
 import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.store.connectGithubUrl
 import com.wainhq.wain.store.loadCloudRepos
@@ -110,7 +111,7 @@ private enum class TaskPage { Main, Project, Agent, Base, Clone, Attach, Models,
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, dismiss: () -> Unit) {
+fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, fixBoat: () -> Unit, dismiss: () -> Unit) {
     val store = LocalStore.current
     val task = LocalNewTask.current
     val scope = rememberCoroutineScope()
@@ -172,7 +173,7 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         }
         BackHandler(page != TaskPage.Main) { back() }
         when (page) {
-            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud, ::start, dismiss)
+            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud, ::start, fixBoat, dismiss)
             TaskPage.Project -> if (task.onCloud) CloudProjectPage(task, back) else ProjectPage(task, back) { page = it }
             TaskPage.CloudProject -> CloudProjectPage(task, back)
             TaskPage.Payer -> PayerPage(task, back) {
@@ -205,7 +206,7 @@ private fun Pane(content: @Composable () -> Unit) {
 @Composable
 private fun Picks(
     task: NewTask, branches: BranchList?, branchError: String?, setBranches: (BranchList) -> Unit, setError: (String?) -> Unit,
-    open: (TaskPage) -> Unit, pickCloud: () -> Unit, start: () -> Unit, dismiss: () -> Unit,
+    open: (TaskPage) -> Unit, pickCloud: () -> Unit, start: () -> Unit, fixBoat: () -> Unit, dismiss: () -> Unit,
 ) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
@@ -217,7 +218,9 @@ private fun Picks(
     val server = task.server
     val machine = server?.let { store.name(it) }
     val onCloud = task.onCloud
+    val onBoat = task.onBoat
     val row = task.cloudRow
+    val boat = task.boatRow
     // At the largest text the rows carry their whole value, as Paper's "largest text" draws them.
     val large = LocalDensity.current.fontScale >= 1.5f
     fun connect(org: CloudOrg) {
@@ -272,9 +275,9 @@ private fun Picks(
         }
         // A bot's task runs on the bot's machine, in its folder, with no worktree.
         Box {
-            PickLine({ VectorIcon(if (onCloud) Icons.Outlined.Cloud else Icons.Outlined.Dns) }, "Machine",
-                if (onCloud) "Cloud" else machine ?: "None connected", enabled = task.bot == null,
-                note = row?.line?.takeIf { onCloud && large }) { machines = true }
+            PickLine({ if (onBoat) Glyph24 { boatGlyph(Wain.secondary) } else VectorIcon(if (onCloud) Icons.Outlined.Cloud else Icons.Outlined.Dns) },
+                "Machine", if (onBoat) "Your Boat" else if (onCloud) "Cloud" else machine ?: "None connected", enabled = task.bot == null,
+                note = (if (onBoat) boat?.line else row?.line)?.takeIf { onCloud && large }) { machines = true }
             DropdownMenu(machines, { machines = false }, containerColor = Wain.raised) {
                 // Cloud first, with its org and balance or why it can't be picked.
                 if (row != null) {
@@ -295,10 +298,29 @@ private fun Picks(
                         { pickCloud(); machines = false },
                         enabled = !row.greyed,
                         leadingIcon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = if (row.greyed) Wain.tertiary else Wain.secondary) },
-                        trailingIcon = { if (onCloud) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
+                        trailingIcon = { if (onCloud && !onBoat) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
                     )
-                    HorizontalDivider(color = Wain.hairline)
                 }
+                // The reader's own Boat beside Cloud, billed by Boat, or why it can't be picked.
+                if (row != null && boat != null) DropdownMenuItem(
+                    {
+                        Column(Modifier.padding(vertical = 8.dp)) {
+                            Text("Your Boat", style = Wain.Font.body.copy(color = if (boat.greyed) Wain.tertiary else Wain.text))
+                            Text(boat.line, style = Wain.Font.footnote.copy(color = if (boat.greyed) Wain.tertiary else Wain.secondary))
+                            if (boat.fix) Text("Fix",
+                                Modifier.padding(top = 8.dp).clip(CircleShape).background(Wain.card).clickable {
+                                    machines = false
+                                    fixBoat()
+                                }.padding(horizontal = 14.dp, vertical = 8.dp),
+                                style = Wain.Font.footnoteStrong.copy(color = Wain.text))
+                        }
+                    },
+                    { task.pickBoat(); machines = false },
+                    enabled = !boat.greyed,
+                    leadingIcon = { Glyph24(20.dp) { boatGlyph(if (boat.greyed) Wain.tertiary else Wain.secondary) } },
+                    trailingIcon = { if (onBoat) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
+                )
+                if (row != null) HorizontalDivider(color = Wain.hairline)
                 for (s in task.connected) DropdownMenuItem(
                     { Text(s.name, style = Wain.Font.body) }, { task.pickServer(s.id); machines = false },
                     leadingIcon = { Icon(Icons.Outlined.Dns, null, Modifier.size(20.dp), tint = Wain.secondary) },
@@ -308,15 +330,18 @@ private fun Picks(
         }
         if (onCloud) Box {
             // The sizes, the default marked and those past the payer's plan greyed with the plan they need.
+            // On a Boat, the ones Boat offers, none blocked: Boat bills them.
             val state = store.cloud.state
-            val blocked = task.payer?.blocked.orEmpty()
+            val blocked = if (onBoat) emptyMap() else task.payer?.blocked.orEmpty()
+            val offered = if (onBoat) boat?.sizes.orEmpty().map { CloudSize(it, CloudText.sizeName(it, state?.sizes.orEmpty()) ?: it) }
+                else state?.sizes.orEmpty()
             PickLine({ VectorIcon(Icons.Outlined.Memory) }, "Size", CloudText.sizeName(task.size, state?.sizes.orEmpty()).orEmpty()) { sizes = true }
             DropdownMenu(sizes, { sizes = false }, containerColor = Wain.raised) {
-                for (sz in state?.sizes.orEmpty()) DropdownMenuItem(
+                for (sz in offered) DropdownMenuItem(
                     {
                         Column(Modifier.padding(vertical = 6.dp)) {
                             Text(sz.name, style = Wain.Font.body)
-                            val line = blocked[sz.id] ?: "Default".takeIf { sz.id == state?.defaultSize }
+                            val line = blocked[sz.id] ?: "Default".takeIf { sz.id == state?.defaultSize && !onBoat }
                             line?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.secondary)) }
                         }
                     },
@@ -547,7 +572,7 @@ private fun ActionLine(icon: ImageVector, label: String, enabled: Boolean, onCli
 @Composable
 private fun AgentPage(task: NewTask, back: () -> Unit, more: () -> Unit) {
     val store = LocalStore.current
-    val machine = if (task.onCloud) "Cloud" else task.server?.let { store.name(it) } ?: "this machine"
+    val machine = if (task.onBoat) "Your Boat" else if (task.onCloud) "Cloud" else task.server?.let { store.name(it) } ?: "this machine"
     val model = task.model
     PageColumn {
         PageHead("Agent", back)

@@ -16,6 +16,8 @@ struct NewTaskSheet: View {
     @State private var thenStart = false
     /// Orgs to connect the repo's GitHub owner to, where the reader is in several.
     @State private var connecting: [CloudOrg]?
+    /// Settings → Cloud over the sheet, from Your Boat's Fix (#260).
+    @State private var fixing = false
 
     private var idle: Bool { Dictations.shared.state(.newSession) == .idle }
 
@@ -129,6 +131,9 @@ struct NewTaskSheet: View {
                 }
                 Button("Keep editing", role: .cancel) {}
             }
+            .sheet(isPresented: $fixing, onDismiss: { Task { await store.cloud.loadBoat(store, fresh: true) } }) {
+                SettingsView(focus: nil, page: .cloud)
+            }
             .confirmationDialog("Connect GitHub to which organization?", isPresented: Binding(
                 get: { connecting != nil }, set: { if !$0 { connecting = nil } }
             ), titleVisibility: .visible, presenting: connecting) { orgs in
@@ -187,46 +192,64 @@ struct NewTaskSheet: View {
         .accessibilityIdentifier("row.Run by")
     }
 
-    /// Cloud first, with its org and balance or why it can't be picked, then the machines that are up.
+    /// Cloud first, with its org and balance or why it can't be picked, then Your Boat beside it
+    /// once connected (#260), billed by Boat or greyed with why, then the machines that are up.
     private var machine: some View {
         let row = task.cloudRow
+        let boat = task.boatRow
         let pick = Binding<String>(
-            get: { task.onCloud ? "cloud" : task.server?.uuidString ?? "" },
+            get: { task.onBoat ? "boat" : task.onCloud ? "cloud" : task.server?.uuidString ?? "" },
             set: { tag in
-                if tag == "cloud" { pickCloud() } else { task.pick(server: UUID(uuidString: tag)) }
+                switch tag {
+                case "cloud": pickCloud()
+                case "boat":
+                    task.pickBoat()
+                    Haptic.select()
+                default: task.pick(server: UUID(uuidString: tag))
+                }
             })
         return Menu {
             if let row {
                 Section {
                     // A Toggle, not a Picker option: a Picker drops the second line.
-                    Toggle(isOn: Binding(get: { task.onCloud }, set: { if $0 { pick.wrappedValue = "cloud" } })) {
+                    Toggle(isOn: Binding(get: { task.onCloud && !task.onBoat }, set: { if $0 { pick.wrappedValue = "cloud" } })) {
                         Label("Cloud", systemImage: "cloud")
                         Text(row.line)
                     }
                     .disabled(row.greyed)
                     if row.connect { Button("Connect GitHub") { connectGitHub() } }
+                    if let boat {
+                        Toggle(isOn: Binding(get: { task.onBoat }, set: { if $0 { pick.wrappedValue = "boat" } })) {
+                            Label { Text("Your Boat") } icon: { Image(uiImage: BoatGlyph.menuImage) }
+                            Text(boat.line)
+                        }
+                        .disabled(boat.greyed)
+                        if boat.fix { Button("Fix") { fixing = true } }
+                    }
                 }
             }
             Picker("Machine", selection: pick) {
                 ForEach(task.connected) { Text($0.name).tag($0.id.uuidString) }
             }
         } label: {
-            ValueRow("Machine", value: task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "",
-                     note: task.onCloud ? row?.line : nil, menu: true)
+            ValueRow("Machine", value: task.onBoat ? "Your Boat" : task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "",
+                     note: task.onBoat ? boat?.line : task.onCloud ? row?.line : nil, menu: true)
         }
         .accessibilityIdentifier("row.Machine")
     }
 
     /// The sizes, the default marked and those past the payer's plan greyed with the plan they need.
+    /// On a Boat, the ones Boat offers, with no rate or plan: Boat bills them.
     private var size: some View {
         let state = store.cloud.state
-        let sizes = state?.sizes ?? []
-        let blocked = task.payer?.blocked ?? [:]
+        let named = state?.sizes ?? []
+        let sizes = task.onBoat ? (task.boatRow?.sizes ?? []).map { CloudSize(id: $0, name: CloudText.sizeName($0, named) ?? $0) } : named
+        let blocked = task.onBoat ? [:] : task.payer?.blocked ?? [:]
         return Menu {
             ForEach(sizes) { s in
                 Toggle(isOn: Binding(get: { task.size == s.id }, set: { if $0 { task.cloudSize = s.id } })) {
                     Text(s.name)
-                    if let line = blocked[s.id] ?? (s.id == state?.defaultSize ? "Default" : nil) { Text(line) }
+                    if let line = blocked[s.id] ?? (!task.onBoat && s.id == state?.defaultSize ? "Default" : nil) { Text(line) }
                 }
                 .disabled(blocked[s.id] != nil)
             }

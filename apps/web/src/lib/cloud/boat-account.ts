@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { capture } from "../capture.ts";
 import { pool } from "../db.ts";
-import { hashSecret, newSecret } from "../link.ts";
+import { type AppKind, hashSecret, newSecret } from "../link.ts";
 import { MACHINES, type MachineId } from "../plans.ts";
 import { boatCall, boatProvider, CREDENTIAL_REFUSED, UNREACHABLE } from "./boat.ts";
 import type { Cloud } from "./cloud.ts";
@@ -328,6 +328,21 @@ export async function boatRefusal(e: unknown, userId: string | null): Promise<un
   const status = e.status >= 400 && e.status < 500 ? e.status : 503;
   return new Refused(status, "boat_refused", e.message, { reason: REFUSALS.has(e.code) ? e.code : "other" });
 }
+
+/// The clients the app's server names a start by, folded to the apps' own kinds.
+const DEVICE_KIND = new Map<string, AppKind>([
+  ["desktop", "desktop"],
+  ["cli", "cli"],
+  ["iphone", "ios"],
+  ["ipad", "ios"],
+  ["android", "android"],
+]);
+
+/// The device a Boat start is counted by: the client the app's server names, so
+/// a phone's start through a Mac counts as the phone, else the app the caller's
+/// sign-in was issued to.
+export const boatDevice = (sent: unknown, kind: AppKind | null): string =>
+  (typeof sent === "string" && DEVICE_KIND.get(sent)) || kind || "unknown";
 
 /// Counts a task started on the user's Boat, by size and device.
 export function countBoatStart(size: string, device: string, headers?: Headers) {

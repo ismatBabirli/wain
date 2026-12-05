@@ -4,10 +4,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -23,6 +26,8 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.AlertDialog
@@ -32,6 +37,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -58,6 +65,9 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
@@ -68,8 +78,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.wainhq.wain.model.BoatAccount
+import com.wainhq.wain.model.BoatState
+import com.wainhq.wain.model.BoatTask
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
+import com.wainhq.wain.store.loadBoat
 import com.wainhq.wain.wire.CloudGitHubLost
 import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.double
@@ -164,6 +178,16 @@ object CloudText {
 
     fun disconnect(owner: String, org: String) = "Disconnect $owner from $org?"
 
+    const val BOAT_KEY_NOTE = "It's kept in your Vault. Tasks you run on your Boat use it, and Boat bills you for them."
+
+    /** Under Your accounts: the Boat is the reader's, whichever org's page is open. */
+    fun yours(org: String) = "These are yours, not $org's. Boat bills you for tasks on your Boat."
+
+    /** The Remove confirm's message: how many tasks, each by name, and what Remove only means. */
+    fun removeBoat(tasks: List<BoatTask>): String =
+        (listOf(com.wainhq.wain.model.CloudText.boatTasks(tasks.size)) + tasks.map { it.title ?: it.repo } + listOf("", com.wainhq.wain.model.CloudText.REMOVE_ONLY))
+            .joinToString("\n")
+
     fun reposNote(org: String, count: Int) =
         if (count == 1) "$org's Cloud machines can reach this one. Each task gets one of them."
         else "$org's Cloud machines can reach these $count. Each task gets one of them."
@@ -241,6 +265,9 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var disconnecting by remember { mutableStateOf<GitHubOwner?>(null) }
+    var askingKey by remember { mutableStateOf(false) }
+    // Remove's keep-or-delete question, with the tasks whose machines are on the Boat.
+    var removing by remember { mutableStateOf<List<BoatTask>?>(null) }
     var resumed by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val org = orgs?.orgs?.let { all -> all.firstOrNull { it.id == picked } ?: all.firstOrNull() }
@@ -270,7 +297,57 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
             delay(60_000)
         }
     }
+    // Again on coming back, since Sign in with Boat ends in the browser.
+    LaunchedEffect(server, resumed) { server?.let { store.loadBoat(it, fresh = true) } }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumed++ }
+
+    fun boatCall(work: suspend () -> Unit) {
+        busy = true
+        scope.launch {
+            runCatching { work() }
+                .onSuccess { error = null }
+                .onFailure { error = sentence(it.message ?: "The server didn't answer.") }
+            busy = false
+        }
+    }
+    // Connecting needs the Cloud terms accepted first (#260); a site from before them sends none.
+    fun termsAccepted(): Boolean {
+        if (store.cloud.boat?.terms?.accepted != false) return true
+        // TODO(#260): the terms step goes here once its boards are drawn (see CloudText.TERMS_FIRST).
+        error = com.wainhq.wain.model.CloudText.TERMS_FIRST
+        return false
+    }
+    fun askKey() { if (termsAccepted()) askingKey = true }
+    fun signInBoat() {
+        val s = server ?: return
+        if (!termsAccepted()) return
+        boatCall { open(context, store.call(s, "cloud_boat_connect")["url"].str) }
+    }
+    fun testBoat() {
+        val s = server ?: return
+        boatCall { store.cloud.heardBoat(decodeOrNull<BoatState>(store.call(s, "cloud_boat_test"))) }
+    }
+    fun removeBoat(machines: String?, after: () -> Unit = {}) {
+        val s = server ?: return
+        busy = true
+        scope.launch {
+            runCatching { store.call(s, "cloud_boat_remove", jsonOf("machines" to machines)) }
+                .onSuccess { error = null }
+                .onFailure { error = sentence(it.message ?: "The server didn't answer.") }
+            store.loadBoat(s, fresh = true)
+            busy = false
+            after()
+        }
+    }
+    // With tasks on the Boat, asks whether to keep their machines. The held list can be 30 seconds
+    // old, so a refusal reads the Boat again and asks where tasks turned up.
+    fun askRemove() {
+        store.cloud.boat?.boat?.tasks?.takeIf { it.isNotEmpty() }?.let { removing = it; return }
+        removeBoat(null) {
+            val tasks = store.cloud.boat?.boat?.tasks.orEmpty()
+            if (error != null && tasks.isNotEmpty()) { error = null; removing = tasks }
+        }
+    }
 
     fun connect() {
         val s = server ?: return
@@ -316,9 +393,32 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
                     }
                     Text(CloudText.NOTE, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary))
                 }
+                store.cloud.boat?.let { BoatAccounts(it, org.name, busy, ::signInBoat, ::askKey, ::testBoat, ::askRemove) }
             }
         }
         error?.let { Text(it, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+    }
+
+    if (askingKey) BoatKeyDialog({ askingKey = false }) { key ->
+        askingKey = false
+        server?.let { s -> boatCall { store.cloud.heardBoat(decodeOrNull<BoatState>(store.call(s, "cloud_boat_key", jsonOf("key" to key)))) } }
+    }
+    removing?.let { tasks ->
+        val button = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            containerColor = Wain.well,
+            title = { Text("Remove your Boat?", style = Wain.Font.body.copy(fontSize = 24.sp, lineHeight = 32.sp)) },
+            text = { Text(CloudText.removeBoat(tasks), style = Wain.Font.subhead.copy(color = Wain.secondary, fontSize = 14.sp)) },
+            // Three answers, so they stack at the end rather than sit in one row.
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton({ removing = null; removeBoat("delete") }) { Text("Delete their machines and remove", style = button.copy(color = Wain.destructive)) }
+                    TextButton({ removing = null; removeBoat("keep") }) { Text("Remove only", style = button) }
+                    TextButton({ removing = null }) { Text("Cancel", style = button) }
+                }
+            },
+        )
     }
 
     disconnecting?.let { owner ->
@@ -342,6 +442,99 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
             dismissButton = { TextButton({ disconnecting = null }) { Text("Cancel", style = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)) } },
         )
     }
+}
+
+/**
+ * Your accounts (#260): the reader's own Boat, drawn to "Cloud 7 · Your own Boat" on "Android — tabs".
+ * Nothing until the server answers, and nothing where it won't (an older server, Cloud not open to
+ * the account).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BoatAccounts(state: BoatState, org: String, busy: Boolean, signIn: () -> Unit, askKey: () -> Unit, test: () -> Unit, remove: () -> Unit) {
+    val account: BoatAccount? = state.boat
+    val big = bigText()
+    var menu by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Your accounts", Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
+        RowGroup {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = if (account != null) 4.dp else 16.dp, top = 12.dp, bottom = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Box(Modifier.padding(top = 8.dp)) { Glyph24(if (big) 32.dp else 24.dp) { boatGlyph(Wain.secondary) } }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Boat", style = Wain.Font.body)
+                    Text(com.wainhq.wain.model.CloudText.boatDetail(account),
+                        style = Wain.Font.footnote.copy(color = if (account?.broken != null) Wain.destructive else Wain.tertiary))
+                    val pills: @Composable () -> Unit = {
+                        if (account == null) {
+                            if (state.signIn == true) OutlinedPill("Sign in with Boat", !busy, signIn)
+                            OutlinedPill("Use an API key", !busy, askKey)
+                        } else if (account.broken != null) OutlinedPill("Connect again", !busy) { if (account.way == "sign_in") signIn() else askKey() }
+                    }
+                    // At 200% the pills stack, as the board draws them.
+                    if (account == null || account.broken != null) {
+                        if (big) Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { pills() }
+                        else FlowRow(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { pills() }
+                    }
+                }
+                if (account != null) Box {
+                    MoreButton("Boat options") { if (!busy) menu = true }
+                    DropdownMenu(menu, { menu = false }, Modifier.width(220.dp), containerColor = Wain.well, shape = RoundedCornerShape(12.dp)) {
+                        DropdownMenuItem(
+                            text = { Text("Test", style = Wain.Font.body) },
+                            leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = Wain.secondary) },
+                            onClick = { menu = false; test() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Remove", style = Wain.Font.body.copy(color = Wain.destructive)) },
+                            leadingIcon = { Icon(Icons.Outlined.Delete, null, Modifier.size(20.dp), tint = Wain.destructive) },
+                            onClick = { menu = false; remove() },
+                        )
+                    }
+                }
+            }
+        }
+        Text(CloudText.yours(org), Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary))
+    }
+}
+
+/** The Boat row's outlined pill: a hairline ring, 14sp medium, as the board draws Sign in with Boat. */
+@Composable
+private fun OutlinedPill(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.clip(CircleShape).border(1.dp, Wain.hairline, CircleShape).clickable(enabled = enabled, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.38f).heightIn(min = 40.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = Wain.Font.subhead.copy(color = Wain.text, fontWeight = FontWeight.Medium, fontSize = 14.sp, lineHeight = 20.sp))
+    }
+}
+
+/** A Boat API key, typed hidden. It goes to the site's Vault through the server and is never kept here. */
+@Composable
+private fun BoatKeyDialog(dismiss: () -> Unit, save: (String) -> Unit) {
+    var key by remember { mutableStateOf("") }
+    val button = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    AlertDialog(
+        onDismissRequest = dismiss,
+        containerColor = Wain.well,
+        title = { Text("Add a Boat API key", style = Wain.Font.body.copy(fontSize = 24.sp, lineHeight = 32.sp)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(CloudText.BOAT_KEY_NOTE, style = Wain.Font.subhead.copy(color = Wain.secondary, fontSize = 14.sp))
+                OutlinedTextField(
+                    key, { key = it }, Modifier.fillMaxWidth(), label = { Text("API key") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Wain.link, focusedLabelColor = Wain.link, cursorColor = Wain.text),
+                )
+            }
+        },
+        confirmButton = { TextButton({ save(key.trim()) }, enabled = key.isNotBlank()) { Text("Save", style = button) } },
+        dismissButton = { TextButton(dismiss) { Text("Cancel", style = button) } },
+    )
 }
 
 /** In no org: one card and the way on. */
