@@ -17,7 +17,7 @@ import {
 import type { Cloud } from "./cloud.ts";
 import { type App, type Detected, detectSetup, type RuntimeEntry, TOOLS, type Tool } from "./detect.ts";
 import { GitHubError, installationFor, mintToken, repoBlob, repoInfo, repoTree, revoke } from "./github-app.ts";
-import { isSlug, type RepoRef, repoAccess } from "./github.ts";
+import { isSlug, type RepoRef, RepoRefused, repoAccess } from "./github.ts";
 import { admit, cancelRun, checkOffered } from "./meter.ts";
 import { Refused } from "./refused.ts";
 import type { Vault } from "./vault.ts";
@@ -106,6 +106,33 @@ async function pushAccess(userId: string, p: ProjectRow) {
     throw new Refused(409, "repo_replaced", `${p.slug} on GitHub isn't the repo this project was added for. Remove the project and add it again.`);
   }
   return access;
+}
+
+/// Whether `userId` may change the setup, which the page draws its edit
+/// controls on. Asked of GitHub at most once a minute per reader and project,
+/// since the page reads the project every 2s while it watches a build; every
+/// change is checked again by `pushAccess` itself. GitHub out of reach reads
+/// as no, uncached, so the page stays readable.
+const EDIT_TTL = 60_000;
+const editable = new Map<string, { at: number; can: boolean }>();
+async function canEdit(userId: string, p: ProjectRow): Promise<boolean> {
+  const key = `${userId}:${p.id}`;
+  const hit = editable.get(key);
+  if (hit && Date.now() - hit.at < EDIT_TTL) return hit.can;
+  let can: boolean;
+  try {
+    await pushAccess(userId, p);
+    can = true;
+  } catch (e) {
+    if (!(e instanceof RepoRefused || e instanceof Refused)) {
+      console.error(`cloud project ${p.id}: push access not read:`, e);
+      return false;
+    }
+    can = false;
+  }
+  if (editable.size > 10_000) editable.clear();
+  editable.set(key, { at: Date.now(), can });
+  return can;
 }
 
 // ── the setup's rules ────────────────────────────────────────────────────────
@@ -263,10 +290,12 @@ async function readRepo(slug: string, repoId?: number): Promise<{ repo: RepoRef;
 
 const EMPTY: Detected = { env: [], runtime: [], install: "", apps: [] };
 
+const partsOf = (p: ProjectRow): Record<Part, unknown> => ({ env: p.envNames, runtime: p.runtime, install: p.install, apps: p.apps });
+
 /// The parts of `detected` that differ from what `p` holds and are still
 /// marked Detected, each as it is and as the repo says.
 function detectedChanges(p: ProjectRow, detected: Detected) {
-  const now: Record<Part, unknown> = { env: p.envNames, runtime: p.runtime, install: p.install, apps: p.apps };
+  const now = partsOf(p);
   return PARTS.filter((part) => p.detected.includes(part) && !same(now[part], detected[part])).map((part) => ({
     part,
     from: now[part],
@@ -274,9 +303,17 @@ function detectedChanges(p: ProjectRow, detected: Detected) {
   }));
 }
 
-/// Writes the parts of `detected` still marked Detected, and the branch, onto
-/// the project. A part someone edited stays as it is. The marks stay.
-async function applyDetected(projectId: string, repo: RepoRef, detected: Detected) {
+/// The parts someone edited that the repo now tells differently. Detect again
+/// leaves them as they are, and the page says so.
+function keptParts(p: ProjectRow, detected: Detected): Part[] {
+  const now = partsOf(p);
+  return PARTS.filter((part) => !p.detected.includes(part) && !same(now[part], detected[part]));
+}
+
+/// Writes the parts of `detected` still marked Detected, of those `parts`
+/// names, and the branch, onto the project. A part someone edited stays as it
+/// is. The marks stay.
+async function applyDetected(projectId: string, repo: RepoRef, detected: Detected, parts: readonly Part[] = PARTS) {
   const client = await pool.connect();
   try {
     await client.query("begin");
@@ -286,7 +323,7 @@ async function applyDetected(projectId: string, repo: RepoRef, detected: Detecte
       await client.query("rollback");
       return;
     }
-    const changes = detectedChanges(p, detected);
+    const changes = detectedChanges(p, detected).filter((c) => parts.includes(c.part));
     const moved = changes.length > 0 || p.branch !== repo.defaultBranch;
     const has = (part: Part) => changes.some((c) => c.part === part);
     // Detected env carries names alone, so nothing is sealed.
@@ -409,6 +446,8 @@ export async function listProjects(cloud: Cloud, userId: string, orgId: string) 
         repo: p.slug,
         state,
         builtAt: base?.endedAt ?? null,
+        // How long that base took to build: "Built 3 Dec · 6 min".
+        seconds: base ? secondsOf(base) : null,
         // "Step 3 of 5, Install" while it builds; the failed step after.
         step: (state === "building" || state === "failed") && latest && at !== -1 ? { at, of: latest.steps.length, name: latest.steps[at].name } : null,
       };
@@ -427,7 +466,7 @@ async function activityOf(projectId: string): Promise<Activity[]> {
   return rows.map((r) => ({ who: r.userId ? { id: r.userId, name: r.name ?? "" } : null, action: r.action, names: r.names, at: r.createdAt }));
 }
 
-async function view(p: ProjectRow) {
+async function view(p: ProjectRow, mayEdit: boolean) {
   const builds = await buildsOf([p.id]);
   const latest = builds.latest.get(p.id);
   const base = builds.base.get(p.id);
@@ -442,6 +481,9 @@ async function view(p: ProjectRow) {
     install: p.install,
     apps: p.apps,
     detected: p.detected,
+    // Whether the reader can push, so the page draws edit controls: changes
+    // are checked again either way.
+    canEdit: mayEdit,
     setupAt: p.setupAt,
     state: stateOf(p.setupAt, latest, base),
     // The base Cloud tasks start from, whatever the newest build did.
@@ -460,7 +502,7 @@ export async function getProject(cloud: Cloud, userId: string, orgId: string, pr
     await moveOn(cloud, rows.map((r) => r.id));
     p = await projectOf(userId, orgId, projectId);
   }
-  return { project: await view(p) };
+  return { project: await view(p, await canEdit(userId, p)) };
 }
 
 // ── adding and removing ──────────────────────────────────────────────────────
@@ -635,17 +677,20 @@ export async function revealEnv(cloud: Cloud, userId: string, orgId: string, pro
 }
 
 /// Detect again: reads the repo and answers what would change in the parts
-/// still marked Detected. With `{apply: true}` it writes them; a part someone
-/// edited is left as it is either way.
+/// still marked Detected, and which edited parts it leaves (`kept`). With
+/// `{apply: true}` it writes them, or with `{apply: [part…]}` those it names,
+/// as the page's dialog ticks them; a part someone edited is left as it is
+/// either way.
 export async function detectAgain(cloud: Cloud, userId: string, orgId: string, projectId: string, body: unknown, headers?: Headers) {
   const p = await projectOf(userId, orgId, projectId);
-  const apply = (body as { apply?: unknown } | null)?.apply === true;
-  if (apply) await pushAccess(userId, p);
+  const asked = (body as { apply?: unknown } | null)?.apply;
+  const apply = asked === true ? PARTS : Array.isArray(asked) ? PARTS.filter((part) => asked.includes(part)) : [];
+  if (apply.length) await pushAccess(userId, p);
   const { repo, detected } = await readRepo(p.slug, Number(p.repoId));
   const changes = detectedChanges(p, detected);
-  if (apply) await applyDetected(p.id, repo, detected);
-  count("cloud_project_detect", { applied: apply ? "yes" : "no", parts: String(changes.length) }, headers);
-  return { changes, branch: repo.defaultBranch, ...(await getProject(cloud, userId, orgId, projectId)) };
+  if (apply.length) await applyDetected(p.id, repo, detected, apply);
+  count("cloud_project_detect", { applied: apply.length ? "yes" : "no", parts: String(changes.length) }, headers);
+  return { changes, kept: keptParts(p, detected), branch: repo.defaultBranch, ...(await getProject(cloud, userId, orgId, projectId)) };
 }
 
 // ── building ─────────────────────────────────────────────────────────────────

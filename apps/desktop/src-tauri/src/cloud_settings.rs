@@ -1,6 +1,6 @@
-//! Settings → Cloud as every client reads it (#254): the reader's Wain orgs
-//! and each org's GitHub card, asked of wainhq.com with this server's own app
-//! sign-in. A phone holds no Wain account, so it sees what the desktop sees by
+//! Settings → Cloud as every client reads it (#254): the reader's Wain orgs,
+//! each org's GitHub card and its Cloud projects (#259), asked of wainhq.com
+//! with this server's own app sign-in. A phone holds no Wain account, so it sees what the desktop sees by
 //! asking here. The site's answers pass through whole; `cloud_orgs` adds the
 //! pages a client opens in the browser, so none of them names the site.
 
@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 
 /// The card reads every owner's install from GitHub, so it can take a while.
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Adding a project and Detect again read up to 80 of the repo's files, and
+/// Build base starts a machine, all before they answer.
+const SLOW: Duration = Duration::from_secs(60);
 
 /// What every command but `cloud_orgs` answers while the server holds no
 /// sign-in. Clients match on it, so keep it word for word.
@@ -27,14 +30,18 @@ fn refusal(status: u16, body: &Value) -> String {
     }
 }
 
-async fn call(held: &crate::wain_account::Held, method: reqwest::Method, path: &str) -> Result<Value, (u16, String)> {
-    let answer = crate::http()
-        .request(method, format!("{}{path}", held.site))
-        .bearer_auth(&held.token)
-        .timeout(TIMEOUT)
-        .send()
-        .await
-        .map_err(|_| (0, "Couldn't reach wainhq.com.".to_string()))?;
+async fn call(
+    held: &crate::wain_account::Held,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value, (u16, String)> {
+    let mut request = crate::http().request(method, format!("{}{path}", held.site)).bearer_auth(&held.token).timeout(timeout);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let answer = request.send().await.map_err(|_| (0, "Couldn't reach wainhq.com.".to_string()))?;
     let status = answer.status().as_u16();
     let body: Value = answer.json().await.unwrap_or(Value::Null);
     if (200..300).contains(&status) {
@@ -44,14 +51,31 @@ async fn call(held: &crate::wain_account::Held, method: reqwest::Method, path: &
     }
 }
 
-/// One call to an org's routes, refused before it leaves where the org id
-/// could reach another path.
-async fn org_call(org: &str, method: reqwest::Method, rest: &str) -> Result<Value, String> {
-    if org.is_empty() || !org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+/// Whether `id`, one the site minted, can only name itself in a path.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// One call to an org's routes, `area` being `github`, `projects` or `billing`, refused
+/// before it leaves where the org id could reach another path.
+async fn org_call(org: &str, area: &str, method: reqwest::Method, rest: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
+    if !plain_id(org) {
         return Err("No such organization.".into());
     }
     let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
-    call(&held, method, &format!("/api/app/cloud/orgs/{org}{rest}")).await.map_err(|(_, e)| e)
+    call(&held, method, &format!("/api/app/cloud/orgs/{org}/{area}{rest}"), body.as_ref(), timeout).await.map_err(|(_, e)| e)
+}
+
+async fn github_call(org: &str, method: reqwest::Method, rest: &str) -> Result<Value, String> {
+    org_call(org, "github", method, rest, None, TIMEOUT).await
+}
+
+fn project_path(id: &str) -> Result<String, String> {
+    if plain_id(id) {
+        Ok(format!("/{id}"))
+    } else {
+        Err("No such project.".into())
+    }
 }
 
 fn owner_path(owner: i64) -> Result<String, String> {
@@ -75,7 +99,7 @@ pub async fn orgs() -> Result<Value, String> {
     let mut open = true;
     let orgs = match &held {
         None => None,
-        Some(held) => match call(held, reqwest::Method::GET, "/api/app/cloud/orgs").await {
+        Some(held) => match call(held, reqwest::Method::GET, "/api/app/cloud/orgs", None, TIMEOUT).await {
             Ok(body) => Some(body["orgs"].clone()),
             Err((401, _)) => None,
             Err((404, _)) => {
@@ -97,31 +121,107 @@ pub async fn orgs() -> Result<Value, String> {
 
 /// `cloud_github {org}`: the GitHub card, `{account, canManage, owners}`.
 pub async fn github(org: String) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::GET, "/github").await
+    github_call(&org, reqwest::Method::GET, "").await
 }
 
 /// `cloud_billing {org}`: the plan and usage cards (#255), the site's summary
 /// whole: plan, month, included time used, credit, balance, warning, the
 /// 30-day clock and the month's usage. Buying stays on the website.
 pub async fn billing(org: String) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::GET, "/billing").await
+    org_call(&org, "billing", reqwest::Method::GET, "", None, TIMEOUT).await
 }
 
 /// `cloud_github_connect {org}`: `{url}`, GitHub's install page, which the
 /// client opens in the browser.
 pub async fn connect(org: String) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::POST, "/github/connect").await
+    github_call(&org, reqwest::Method::POST, "/connect").await
 }
 
 /// `cloud_github_disconnect {org, owner}`: `{removed}`. The app stays
 /// installed on GitHub.
 pub async fn disconnect(org: String, owner: i64) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::DELETE, &format!("/github{}", owner_path(owner)?)).await
+    github_call(&org, reqwest::Method::DELETE, &owner_path(owner)?).await
 }
 
 /// `cloud_github_repos {org, owner}`: `{selection, repos: [{id, fullName, private}]}`.
 pub async fn repos(org: String, owner: i64) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::GET, &format!("/github{}/repos", owner_path(owner)?)).await
+    github_call(&org, reqwest::Method::GET, &format!("{}/repos", owner_path(owner)?)).await
+}
+
+/// `cloud_projects {org}`: Settings → Cloud → Projects, `{projects: [{id,
+/// repo, state, builtAt, step}]}`.
+pub async fn projects(org: String) -> Result<Value, String> {
+    org_call(&org, "projects", reqwest::Method::GET, "", None, TIMEOUT).await
+}
+
+/// `cloud_project_add {org, repo}`: Add project, one of the org's connected
+/// repos, read from GitHub before it answers `{project}`.
+pub async fn add_project(org: String, repo: String) -> Result<Value, String> {
+    org_call(&org, "projects", reqwest::Method::POST, "", Some(json!({ "repo": repo })), SLOW).await
+}
+
+/// `cloud_project {org, id}`: `{project}`, its setup, state, base, newest
+/// build with its steps and logs, and activity. Env comes as names alone.
+pub async fn project(org: String, id: String) -> Result<Value, String> {
+    org_call(&org, "projects", reqwest::Method::GET, &project_path(&id)?, None, TIMEOUT).await
+}
+
+/// `cloud_project_save {org, id, changes}`: saves the parts `changes` names
+/// (`env`, `runtime`, `install`, `apps`), as the site reads them.
+pub async fn save_project(org: String, id: String, changes: Value) -> Result<Value, String> {
+    if !changes.is_object() {
+        return Err("Nothing to save.".into());
+    }
+    org_call(&org, "projects", reqwest::Method::PATCH, &project_path(&id)?, Some(changes), TIMEOUT).await
+}
+
+/// `cloud_project_remove {org, id}`: Remove project, its setup and base.
+pub async fn remove_project(org: String, id: String) -> Result<Value, String> {
+    org_call(&org, "projects", reqwest::Method::DELETE, &project_path(&id)?, None, SLOW).await
+}
+
+/// `cloud_project_detect {org, id, apply?}`: Detect again, `{changes, kept,
+/// project}`; `apply` is `true` or the parts to write.
+pub async fn detect_project(org: String, id: String, apply: Option<Value>) -> Result<Value, String> {
+    let rest = format!("{}/detect", project_path(&id)?);
+    org_call(&org, "projects", reqwest::Method::POST, &rest, Some(json!({ "apply": apply })), SLOW).await
+}
+
+/// `cloud_project_reveal {org, id, name}`: one env value, `{name, value}`,
+/// which the site logs before it answers. Never logged here.
+pub async fn reveal_env(org: String, id: String, name: String) -> Result<Value, String> {
+    let rest = format!("{}/reveal", project_path(&id)?);
+    org_call(&org, "projects", reqwest::Method::POST, &rest, Some(json!({ "name": name })), TIMEOUT).await
+}
+
+/// `cloud_project_build {org, id}`: Build base or Rebuild, `{project}`.
+pub async fn build_project(org: String, id: String) -> Result<Value, String> {
+    let rest = format!("{}/build", project_path(&id)?);
+    org_call(&org, "projects", reqwest::Method::POST, &rest, None, SLOW).await
+}
+
+/// `cloud_project_cancel {org, id}`: Cancel, `{project}`; the build's machine goes.
+pub async fn cancel_build(org: String, id: String) -> Result<Value, String> {
+    let rest = format!("{}/build", project_path(&id)?);
+    org_call(&org, "projects", reqwest::Method::DELETE, &rest, None, SLOW).await
+}
+
+/// Whether `repo` is an `owner/name` GitHub could hold, which is also all a
+/// query string needs of it.
+fn repo_slug(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let plain = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
+    plain(parts.next()) && plain(parts.next()) && parts.next().is_none()
+}
+
+/// `cloud_repo_projects {repo}`: what the composer's no-base notice reads,
+/// `{repo, orgs: [{id, name, project: {id, state, hasBase} | null}]}`.
+pub async fn repo_projects(repo: String) -> Result<Value, String> {
+    if !repo_slug(&repo) {
+        return Err("That isn't a GitHub repo.".into());
+    }
+    let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
+    call(&held, reqwest::Method::GET, &format!("/api/app/cloud/projects?repo={repo}"), None, TIMEOUT).await.map_err(|(_, e)| e)
 }
 
 #[cfg(test)]
@@ -145,5 +245,18 @@ mod tests {
         }
         assert_eq!(owner_path(0).unwrap_err(), "No such GitHub account.");
         assert_eq!(owner_path(42).unwrap(), "/42");
+        for id in ["", "../x", "a/b", "a?b", "a#b"] {
+            assert_eq!(project(String::from("acme"), id.into()).await.unwrap_err(), "No such project.", "{id}");
+        }
+        assert_eq!(project_path("3f2c-9a_b").unwrap(), "/3f2c-9a_b");
+        assert_eq!(save_project("acme".into(), "p1".into(), json!("install")).await.unwrap_err(), "Nothing to save.");
+    }
+
+    #[test]
+    fn only_a_github_slug_reaches_the_query() {
+        assert!(repo_slug("plorigo/wain") && repo_slug("a-b/c.d_e"));
+        for repo in ["", "plorigo", "a/b/c", "a/b&x=1", "a/b#c", "/b", "a/", "a b/c"] {
+            assert!(!repo_slug(repo), "{repo}");
+        }
     }
 }

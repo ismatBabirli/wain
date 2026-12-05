@@ -292,7 +292,7 @@ esac
     assert.equal((await projects.addProject(cloud, USER, ORG, { repo: REPO })).project.id, projectId);
     assert.deepEqual(counts("cloud_project_added"), [{ via: "add", source: "site", $process_person_profile: false }]);
     const { projects: list } = await projects.listProjects(cloud, MEMBER, ORG);
-    assert.deepEqual(list, [{ id: projectId, repo: REPO, state: "not_built", builtAt: null, step: null }], "any member sees it");
+    assert.deepEqual(list, [{ id: projectId, repo: REPO, state: "not_built", builtAt: null, seconds: null, step: null }], "any member sees it");
   });
 
   test("a project is the org's alone, and only a repo of an owner it holds is added", async () => {
@@ -308,6 +308,7 @@ esac
     await projects.saveProject(cloud, USER, ORG, projectId, { install: "pnpm install" });
     let p = (await projects.getProject(cloud, USER, ORG, projectId)).project;
     assert.deepEqual(p.detected, ["env", "runtime", "apps"]);
+    assert.equal(p.canEdit, true, "someone who can push gets the edit controls");
     gh.repos.get(REPO_ID).files[".nvmrc"] = "24\n";
     gh.repos.get(REPO_ID).files["package-lock.json"] = "{}";
     const offered = await projects.detectAgain(cloud, USER, ORG, projectId, {});
@@ -334,8 +335,26 @@ esac
     gh.repos.get(REPO_ID).files[".nvmrc"] = "24\n";
     const p = (await projects.getProject(cloud, MEMBER, ORG, projectId)).project;
     assert.deepEqual([p.install, p.runtime[0].version, p.env.map((e) => e.name)], ["pnpm install", "24", ["DATABASE_URL", "API_TOKEN"]]);
+    assert.equal(p.canEdit, false, "the page draws it read-only");
     assert.deepEqual(counts("cloud_project_edited").map((c) => c.part), ["install"], "a refused save isn't counted");
     assert.deepEqual(counts("cloud_project_detect").map((c) => c.applied), ["no", "yes", "no"], "nor a refused apply");
+  });
+
+  test("Detect again applies only the parts it is asked to, and names the edited parts it leaves", async () => {
+    const files = gh.repos.get(REPO_ID).files;
+    const envExample = files[".env.example"];
+    files[".nvmrc"] = "25\n";
+    files[".env.example"] = `${envExample}SENTRY_DSN=\n`;
+    const offered = await projects.detectAgain(cloud, USER, ORG, projectId, {});
+    assert.deepEqual(offered.changes.map((c) => c.part), ["env", "runtime"]);
+    assert.deepEqual(offered.kept, ["install"], "install was edited, so it stays and is named");
+    const applied = (await projects.detectAgain(cloud, USER, ORG, projectId, { apply: ["runtime", "nonsense"] })).project;
+    assert.equal(applied.runtime[0].version, "25");
+    assert.deepEqual(applied.env.map((e) => e.name), ["DATABASE_URL", "API_TOKEN"], "a part left unticked stays");
+    assert.deepEqual(applied.detected, ["env", "runtime", "apps"]);
+    await assert.rejects(projects.detectAgain(cloud, MEMBER, ORG, projectId, { apply: ["runtime"] }), refusal("no_push"));
+    files[".nvmrc"] = "24\n";
+    files[".env.example"] = envExample;
   });
 
   test("a setup that isn't one is refused, and a refusal never repeats a value", async () => {
@@ -392,7 +411,7 @@ esac
     await quickSetup();
     const started = (await projects.startBuild(cloud, USER, ORG, projectId)).project;
     assert.equal(started.state, "building");
-    assert.deepEqual(started.build.steps.map((s) => s.name), ["Start machine", "Clone", "Runtime", "Install", "Build web", "Test web", "Save base"]);
+    assert.deepEqual(started.build.steps.map((s) => s.name), ["Start the machine", "Clone", "Runtime", "Install", "Build web", "Test web", "Save the base"]);
     const id = started.build.id;
     const [run] = await runOf(id);
     assert.deepEqual([run.size, run.endedAt, run.machineId, Number(run.perHourCents)], ["4cpu-8gb", null, null, 10], "billed at the default size");
@@ -425,6 +444,7 @@ esac
     const [list] = (await projects.listProjects(cloud, USER, ORG)).projects;
     assert.equal(list.state, "ready");
     assert.ok(list.builtAt);
+    assert.equal(list.seconds, project.base.seconds, "the card says how long the base took");
     assert.deepEqual(counts("cloud_base_build").map((c) => c.outcome), ["passed"]);
   });
 

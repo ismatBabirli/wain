@@ -1,13 +1,13 @@
 ---
 title: Cloud
-description: See your organization's Wain Cloud plan, what it has left and what it spent this month, and connect its GitHub so a Cloud machine can reach your repos one repo at a time.
+description: See your organization's Wain Cloud plan, what it has left and what it spent this month, connect its GitHub so a Cloud machine can reach your repos one repo at a time, and set up projects whose base lets Cloud tasks start installed and ready.
 sidebar:
   order: 7
 ---
 
 Wain Cloud runs tasks on machines of their own. A Cloud machine reaches GitHub through the **Wain GitHub App**, for one repo and an hour at a time, renewed while the task runs. It can't change GitHub Actions workflows, and nothing on the machine keeps a GitHub token on disk.
 
-Cloud belongs to a Wain organization. The **Cloud** tab shows its plan and spend, and is where it connects its GitHub.
+Cloud belongs to a Wain organization. The **Cloud** tab shows its plan and spend, and is where it connects its GitHub and sets up its projects.
 
 ## Where it is
 
@@ -77,6 +77,45 @@ A change made on GitHub, such as a repo added or the app removed, shows the next
 
 A Cloud task checks its access every time it renews. If your GitHub account is unlinked, you can no longer push to the repo, or the app is removed from it, the task stops reaching GitHub and its chat shows one line saying why, such as "Lost access to acme/app: your GitHub account is no longer linked." The first case has a **Link GitHub** button beside it.
 
+## Projects
+
+A **project** is one repo set up for Cloud. Its **base** is a saved machine with the repo cloned, its dependencies installed and its apps built, so a Cloud task of that repo starts from it and only fetches the latest from GitHub. Without a base, a task starts from a bare machine and installs as it goes.
+
+The **Projects** card lists the organization's projects, each with its base: Ready and when it was built, Building and the step it is on, Out of date, Failed or Stopped. Press a row to open its setup.
+
+{/* screenshot: Settings → Cloud with the Projects card */}
+
+### Add a project
+
+Press **Add project**. The list shows the repos your organization reaches through its connected GitHub; one already added reads **Added**. Pick one and press **Add project**. Wain reads the repo and fills in its setup, then opens it. Starting a Cloud task of a repo with no project adds one the same way.
+
+### The setup
+
+A project's page has its base at the top, then its setup in four parts:
+
+- **Environment variables**: set on every Cloud task of the repo, base or not, so agents on the machine can read them. Values stay hidden. Press the eye to show one; press a value to replace it, or remove the variable. Every reveal and every save is logged under **Activity**, with who and when, never the value.
+- **Runtime**: the versions of Node.js, pnpm, Python, Rust, Go and the like the machine gets. **Default** keeps the machine's own.
+- **Install**: the command that installs dependencies.
+- **Apps**: each app's build and test commands, and a switch to leave one out of the base.
+
+Parts Wain read from the repo are marked **Detected**. Editing a part removes the mark. A change to the setup puts a built base **Out of date**: tasks keep using the last good base until you press **Rebuild**.
+
+Anyone in the organization can see a project's setup, with its variables' names, and start tasks on its base. Changing the setup, building the base and revealing a value need push access to the repo; without it the page shows the setup with no edit controls and no eye.
+
+### Detect again
+
+**Detect again** reads the repo again and lists what changed in each part still marked Detected, such as a new Node.js version or a new app. Untick any you don't want and press **Apply**. Parts you edited stay as they are, and the list says which.
+
+### The base
+
+**Build base**, or **Rebuild**, starts a machine of the default size and runs the setup: start the machine, install, then build and test each app, then save the base. Each step shows how long it took, and the running step shows its live log. **Cancel** stops a build. A failed build names the step that failed and shows its log. A build is billed like any Cloud machine. If the organization runs out of Cloud time, the build stops and **Add credit** opens billing on wainhq.com.
+
+To remove a project, open its `⋯` menu and press **Remove project**. Its setup and base are deleted, and Cloud tasks of the repo start from a bare machine again.
+
+### The no-base notice
+
+When Cloud is picked for a new task and the repo has no base, a line above the composer says so: Cloud tasks start from a bare machine and install as they go. **Start anyway** sends the task. **Set up** opens the project in Settings → Cloud, adding it first if needed. **Don't ask for this project** hides the notice for that repo on this computer.
+
 ## On iPhone and Android
 
-Settings → Cloud is on the phones too: open the machines menu, then Settings → Cloud. The phone has no Wain account of its own, so it reads Cloud through the first paired machine that is signed in to Wain. Settings shows the Cloud row only once such a machine says Cloud is open to its account. The card, menus and words are the desktop's. Connect GitHub and Link GitHub open GitHub or wainhq.com in the browser, and the card updates when you come back to the app.
+Settings → Cloud's GitHub card is on the phones too: open the machines menu, then Settings → Cloud. The Plan and Usage cards, their alerts and Projects are on the desktop app for now. The phone has no Wain account of its own, so it reads Cloud through the first paired machine that is signed in to Wain. Settings shows the Cloud row only once such a machine says Cloud is open to its account. The card, menus and words are the desktop's. Connect GitHub and Link GitHub open GitHub or wainhq.com in the browser, and the card updates when you come back to the app.

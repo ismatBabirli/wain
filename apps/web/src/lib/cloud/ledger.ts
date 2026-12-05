@@ -442,12 +442,22 @@ export async function takeBack(db: Db, orgId: string, paymentId: string, share: 
 /// Records what a payment bought, once.
 export async function recordPayment(
   db: Db,
-  p: { id: string; orgId: string; userId: string | null; kind: "plan" | "credit" | "trial"; boughtCents: number; totalCents: number; currency: string; paidAt: Date },
+  p: {
+    id: string;
+    orgId: string;
+    userId: string | null;
+    kind: "plan" | "credit" | "trial";
+    plan?: PlanId | null;
+    boughtCents: number;
+    totalCents: number;
+    currency: string;
+    paidAt: Date;
+  },
 ) {
   const { rowCount } = await db.query(
-    `insert into cloud_payment (id, "organizationId", "userId", kind, "boughtCents", "totalCents", currency, "paidAt", "takenBackCents")
-     values ($1, $2, $3, $4, $5, $6, $7, $8, 0) on conflict (id) do nothing`,
-    [p.id, p.orgId, p.userId, p.kind, p.boughtCents, p.totalCents, p.currency, p.paidAt],
+    `insert into cloud_payment (id, "organizationId", "userId", kind, plan, "boughtCents", "totalCents", currency, "paidAt", "takenBackCents")
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0) on conflict (id) do nothing`,
+    [p.id, p.orgId, p.userId, p.kind, p.plan ?? null, p.boughtCents, p.totalCents, p.currency, p.paidAt],
   );
   return !!rowCount;
 }

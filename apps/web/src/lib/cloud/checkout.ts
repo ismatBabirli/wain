@@ -1,3 +1,4 @@
+import { capture } from "../capture.ts";
 import { pool } from "../db.ts";
 import { CREDIT_PACKS, PLANS, planById, type PlanId } from "../plans.ts";
 import type { Dodo } from "./dodo.ts";
@@ -39,7 +40,7 @@ export function readPurchase(body: unknown): Purchase {
 
 /// The org, where `userId` owns or administers it: a member who doesn't is
 /// told who can, anyone else that it doesn't exist.
-async function managed(userId: string, orgId: string): Promise<Org> {
+export async function managed(userId: string, orgId: string): Promise<Org> {
   const { rows } = await pool.query<Org & { role: string }>(
     `select o.id, o.name, o.slug, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 and o.id = $2`,
     [userId, orgId],
@@ -108,6 +109,7 @@ async function changePlan(dodo: Dodo, org: Org, target: PlanId): Promise<boolean
     });
   }
   await syncSubscription(dodo, org.id, id);
+  void capture("cloud_plan_changed", { from: current, to: target }, new Headers());
   return true;
 }
 
@@ -145,7 +147,9 @@ export async function buy(dodo: Dodo, userId: string, orgId: string, body: unkno
   const session = await dodo.checkout({
     product_cart: [{ product_id: product, quantity: 1, ...(purchase.kind === "credit" && { amount: purchase.cents }) }],
     customer: { customer_id: customer },
-    return_url: back,
+    // The return page, which says what was bought; Dodo adds the payment's
+    // or subscription's id and status.
+    return_url: `${back}/done`,
     // Plans and packs are priced in dollars, and the ledger credits dollars.
     billing_currency: "USD",
     metadata: {
@@ -157,6 +161,11 @@ export async function buy(dodo: Dodo, userId: string, orgId: string, body: unkno
     },
   });
   if (!session.checkout_url) throw new Error(`Dodo answered checkout ${session.session_id} with no URL`);
+  void capture(
+    "cloud_checkout_started",
+    { kind: purchase.kind, ...(purchase.kind === "plan" && { plan: purchase.plan }), ...(purchase.kind === "credit" && { pack: String(purchase.cents) }) },
+    new Headers(),
+  );
   await pool.query(
     `insert into cloud_checkout (id, "organizationId", "userId", kind, plan, cents, terms, "createdAt") values ($1, $2, $3, $4, $5, $6, $7, now())`,
     [

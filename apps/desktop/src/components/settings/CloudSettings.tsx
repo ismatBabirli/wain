@@ -3,6 +3,7 @@ import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { PlanSection, UsageSection } from "@/components/settings/CloudBilling";
+import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import OrgBadge from "@/components/OrgBadge";
@@ -28,6 +29,7 @@ import {
   type GithubOwner,
   type GithubRepos,
 } from "@/lib/cloudGithub";
+import { takeCloudProject } from "@/lib/cloudProjects";
 import { invoke, LOCAL } from "@/lib/transport";
 
 const PICKED = CLOUD_ORG_KEY;
@@ -36,7 +38,8 @@ const open = (url: string) => void openUrl(url).catch(console.error);
 
 /// Settings → Cloud (#254, #255): an org picker in the title row, the org's
 /// plan and the month's usage, and its GitHub card — the reader's own GitHub
-/// account, each GitHub owner the org holds, Connect GitHub. Everything is
+/// account, each GitHub owner the org holds, Connect GitHub — then its
+/// projects (#259). Everything is
 /// asked of wainhq.com through This Mac's server, which holds the sign-in.
 /// Drawn to the "Cloud 1 · GitHub" and "Cloud 2 · Plans and spend" boards in
 /// Paper ("Wain — Design System" › Desktop). Settings lists the tab only for a
@@ -46,8 +49,16 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
   const [card, setCard] = useState<(GithubCard & { org: string }) | null>(null);
   const [billing, setBilling] = useState<(BillingSummary & { org: string }) | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The project whose setup page is open, if one is; the composer's Set up
+  // asks for one through `requestCloudProject` before it opens Settings.
+  const [opened, setOpened] = useState<{ org: string; id: string; repo: string } | null>(() => {
+    const asked = takeCloudProject();
+    if (!asked) return null;
+    localStorage.setItem(PICKED, asked.org);
+    return { org: asked.org, id: asked.project, repo: "" };
+  });
 
-  const org = orgs.orgs.find((o) => o.id === picked) ?? orgs.orgs[0] ?? null;
+  const org = orgs.orgs.find((o) => o.id === (opened?.org ?? picked)) ?? orgs.orgs[0] ?? null;
 
   // Every fresh `cloud_orgs` answer reads the card again too: that read is the
   // page's clock, each minute, on focus and after a disconnect.
@@ -74,6 +85,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
   const pick = (id: string) => {
     localStorage.setItem(PICKED, id);
     setPicked(id);
+    setOpened(null);
     setError(null);
   };
 
@@ -82,6 +94,22 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       <EmptyCard icon={<OrganizationIcon />} text="Cloud belongs to an organization.">
         <Button onClick={() => open(orgs.createOrgUrl)}>Create organization</Button>
       </EmptyCard>
+    );
+  }
+  if (opened?.org === org.id) {
+    return (
+      <ProjectPage
+        key={opened.id}
+        org={org}
+        site={orgs.siteUrl}
+        id={opened.id}
+        repo={opened.repo}
+        onBack={() => {
+          // The composer's Set up may have opened another org's project.
+          setPicked(opened.org);
+          setOpened(null);
+        }}
+      />
     );
   }
   const shown = card?.org === org.id ? card : null;
@@ -101,6 +129,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
         )}
       </SettingsSection>
       {error && <Failure text={error} />}
+      <ProjectsSection org={org} clock={orgs} onOpen={(p) => setOpened({ org: org.id, ...p })} />
       <Notes>
         <Note>Machines are billed only while awake. They pause after 10 idle minutes.</Note>
       </Notes>

@@ -149,7 +149,7 @@ import { cycledModels } from "@/lib/starredModels";
 import ViewTabs, { closeActiveTab, ItemTab, type ViewTab } from "@/components/layout/ViewTabs";
 import ShortcutKeys from "@/components/ShortcutKeys";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { attachmentKey, clearAttachments, pickAttachments, restoreAttachments } from "@/hooks/useAttachments";
+import { attachmentKey, clearAttachments, pickAttachments, readAttachments, restoreAttachments } from "@/hooks/useAttachments";
 import { useCodeTheme } from "@/hooks/useCodeTheme";
 import { docsFor, filesDocKey, isDirty, refreshActiveDoc, saveActiveDoc, saveDoc, useDocs } from "@/hooks/useDocs";
 import { isMarkdownPath } from "@/lib/markdown";
@@ -205,12 +205,12 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { CloudBanner } from "@/components/composer/CloudNotice";
+import { CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
-import { machineBanner, machineOf, onCloud, useCloud } from "@/lib/cloud";
+import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
@@ -551,6 +551,20 @@ function App() {
   };
 
 
+  /// Sends what the composer holds, as Enter would: the no-base notice's
+  /// Start anyway. Hands over before clearing, as the composer's own submit
+  /// does, so an open draft is closed before the clear could autosave over it.
+  const sendComposer = () => {
+    if (sendHeld) return;
+    const trayKey = attachmentKey(composerKey, composerCwd);
+    const text = readDraft(composerKey).trim();
+    const attachments = readAttachments(trayKey);
+    if (!text && !attachments.length) return;
+    void sendFromComposer(text, attachments);
+    writeDraft(composerKey, "");
+    clearAttachments(trayKey);
+  };
+
   // ⌘S inside a draft has nothing to do, so the "Changes auto-saved" hint
   // lights up for a moment to say why.
   const [draftNudge, setDraftNudge] = useState(false);
@@ -615,6 +629,7 @@ function App() {
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
   const cloudTask = !selectedSessionId && onCloud(projects, projectPath);
+  const cloudPick = useCloudPick(projects.find((p) => p.path === projectPath)?.remote);
   useEffect(restoreHeld, []);
   // A turn or a background task on that server, which auto-extend keeps alive.
   // Read off the live maps, which hold every session whatever the sidebar
@@ -5061,6 +5076,16 @@ function App() {
           pending={
             cloudBanner?.tone === "warn" ? (
               <CloudBanner tone="warn" text={cloudBanner.text} />
+            ) : cloudTask && cloudPick ? (
+              <CloudBaseNotice
+                repo={cloudPick.repo}
+                org={cloudPick.org.id}
+                onStart={sendComposer}
+                onOpenSettings={() => {
+                  setSettingsTab("cloud");
+                  setSettingsOpen(true);
+                }}
+              />
             ) : sleepingBoat ? (
               <BoatNotice server={sleepingBoat} />
             ) : selectedSession && harness !== selectedSession.harness ? (
