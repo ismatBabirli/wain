@@ -196,8 +196,14 @@ impl Files {
 
     fn private(&self, name: &str, make: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
         let path = self.dir.join(name);
-        if let Ok(bytes) = std::fs::read(&path) {
-            return Ok(bytes);
+        match std::fs::read(&path) {
+            Ok(bytes) => return Ok(bytes),
+            // Only a missing file is made afresh: a new identity is a new
+            // address, which no paired phone knows.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("could not read {}", path.display()));
+            }
+            Err(_) => {}
         }
         std::fs::create_dir_all(&self.dir)?;
         let bytes = make()?;
@@ -410,12 +416,12 @@ impl BridgeState {
 
         let streams = Streams::default();
         // What is on disk serves until a renewal lands, even inside its last third.
-        let kept = std::fs::read(self.files.cert_path()).ok().and_then(|pem| Some((check_cert(&pem, &hostname).ok()??, pem)));
-        let loaded = kept.as_ref().and_then(|(_, pem)| acceptor(pem, self.tls_key.serialize_pem().as_bytes()).ok());
+        let kept = std::fs::read(self.files.cert_path()).ok().filter(|pem| matches!(check_cert(pem, &hostname), Ok(Some(_))));
+        let loaded = kept.and_then(|pem| acceptor(&pem, self.tls_key.serialize_pem().as_bytes()).ok());
         let ready = loaded.is_some();
         *self.acceptor.write().unwrap_or_else(|e| e.into_inner()) = loaded;
         let mut certifying = false;
-        if !kept.is_some_and(|(fresh, _)| fresh) {
+        if self.needs_certificate(&hostname) {
             certifying = self.certify(&hostname, &control_tx);
         }
         status.send_modify(|s| {
@@ -503,8 +509,12 @@ impl BridgeState {
     }
 
     /// Whether the kept certificate is missing, for another name, or into
-    /// the last third of its life.
+    /// the last third of its life. One on disk that would not load, its key
+    /// remade or its chain broken, is as good as missing.
     fn needs_certificate(&self, hostname: &str) -> bool {
+        if self.acceptor.read().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return true;
+        }
         let Ok(pem) = std::fs::read(self.files.cert_path()) else { return true };
         !matches!(check_cert(&pem, hostname), Ok(Some(true)))
     }
@@ -688,5 +698,46 @@ mod tests {
         let gone = params.self_signed(&key).unwrap().pem();
         assert_eq!(check_cert(gone.as_bytes(), "abc.relay.localhost").unwrap(), None, "expired");
         assert!(acceptor(fresh.as_bytes(), key.serialize_pem().as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_fresh_certificate_that_will_not_load_is_asked_for_again() {
+        let dir = std::env::temp_dir().join(format!("wain-relay-files-{}", std::process::id()));
+        let files = Files::at(dir.clone());
+        let host = "abc.relay.localhost";
+        // Issued for a key this home no longer holds.
+        let mut params = rcgen::CertificateParams::new(vec![host.to_string()]).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        (params.not_before, params.not_after) = (now - time::Duration::days(1), now + time::Duration::days(89));
+        let other = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&other).unwrap().pem();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(files.cert_path(), &cert).unwrap();
+        let tls_key = files.tls_key().unwrap();
+        assert!(acceptor(cert.as_bytes(), tls_key.serialize_pem().as_bytes()).is_err());
+        let bridge = BridgeState {
+            identity: files.identity().unwrap(),
+            tls_key,
+            files,
+            target: String::new(),
+            acceptor: Arc::new(RwLock::new(None)),
+            cert_wait: CERT_RETRY,
+        };
+        assert!(bridge.needs_certificate(host), "fresh on disk, but nothing serves it");
+        let loaded = acceptor(cert.as_bytes(), other.serialize_pem().as_bytes()).unwrap();
+        *bridge.acceptor.write().unwrap() = Some(loaded);
+        assert!(!bridge.needs_certificate(host), "loaded and fresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_key_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("wain-relay-key-{}", std::process::id()));
+        let files = Files::at(dir.clone());
+        // A directory where the key should be: unreadable, and not missing.
+        std::fs::create_dir_all(dir.join("identity.pk8")).unwrap();
+        assert!(files.identity().is_err());
+        assert!(dir.join("identity.pk8").is_dir(), "left as it was");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
