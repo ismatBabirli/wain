@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -98,6 +101,7 @@ fun BotChatScreen(
     val queued = store.queued[key].orEmpty()
     val running = store.tasks[key].orEmpty()
     var showingTasks by remember { mutableStateOf(false) }
+    var assistTop by remember { mutableFloatStateOf(0f) }
     var editing by remember { mutableStateOf(false) }
     var gallery by remember { mutableStateOf<Pair<List<Shot>, Int>?>(null) }
 
@@ -199,7 +203,7 @@ fun BotChatScreen(
                             .background(Wain.page).padding(2.dp).clip(CircleShape).background(Wain.accent))
                     }
                 }
-                Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f).onGloballyPositioned { assistTop = it.positionInWindow().y }) {
                     SelectionContainer {
                         LazyColumn(
                             Modifier.fillMaxSize(),
@@ -281,7 +285,7 @@ fun BotChatScreen(
                     }
                     Box(Modifier.align(Alignment.TopCenter)) { SessionBanner(key.server) { openSettings(key.server) } }
                 }
-                if (item != null) ReplyDock(key)
+                if (item != null) CompositionLocalProvider(LocalAssistTop provides assistTop) { ReplyDock(key) }
             }
             gallery?.let { (shots, at) -> ImageViewer(shots, at) { gallery = null } }
         }

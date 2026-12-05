@@ -2575,6 +2575,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         edit_bot(id: String, name: String, avatar: crate::bots::BotAvatar, permission_mode: Option<crate::events::ApprovalPolicy>, group: Option<String>) =>
             crate::bots::edit_bot(id, name, avatar, permission_mode, group, sink).await;
         set_bot_order(places: std::collections::HashMap<String, i64>) => crate::bots::set_bot_order(places, sink).await;
+        set_bot_auto_merge(id: String, on: bool) => crate::bots::auto_merge::set_bot_auto_merge(id, on, sink).await;
         set_bot_group(ids: Vec<String>, group: Option<String>) => crate::bots::set_bot_group(ids, group, sink).await;
         bot_learned_diff(session_id: String, commit: String, path: String) => crate::bots::bot_learned_diff(session_id, commit, path).await;
         bot_undo_learned(session_id: String, commit: String, path: String) => crate::bots::bot_undo_learned(session_id, commit, path, sink).await;
@@ -2605,6 +2606,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // card, asked of wainhq.com with this server's sign-in.
         cloud_orgs() => crate::cloud_settings::orgs().await;
         cloud_github(org: String) => crate::cloud_settings::github(org).await;
+        cloud_billing(org: String) => crate::cloud_settings::billing(org).await;
         cloud_github_connect(org: String) => crate::cloud_settings::connect(org).await;
         cloud_github_disconnect(org: String, owner: i64) => crate::cloud_settings::disconnect(org, owner).await;
         cloud_github_repos(org: String, owner: i64) => crate::cloud_settings::repos(org, owner).await;

@@ -7,8 +7,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { projectsMock } from "@/demo/cloudProjects";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
+import { refreshBots } from "@/lib/bots";
 import { ALL_SETTINGS_TABS, type SettingsTab } from "@/lib/settingsTabs";
-import type { LinkState, ServerInfo, ServerKind } from "@/types/events";
+import type { Bot, LinkState, ServerInfo, ServerKind } from "@/types/events";
 import "../App.css";
 
 /// The real Settings page, every tab, with Rust answered in the page: the
@@ -19,10 +20,13 @@ import "../App.css";
 /// card's state, `?org=chatale` opens Chatale AI; `signedout` and `closed` list
 /// no Cloud tab, so `?tab=cloud` lands on Servers. `?cloudWait=2000` holds the
 /// answer back, for the tab while the site hasn't answered. Projects (#259):
-/// `?project=` and the rest are in `cloudProjects.ts`. Bots on Cloud (#258):
-/// `?bots=1` adds two bots' Cloud machines, on Servers and Cloud's Bots card;
-/// `?bots=deletes` and `?bots=deleted` are the card a week before its
-/// machine's deletion and after it.
+/// `?project=` and the rest are in `cloudProjects.ts`.
+/// Plans and spend (#255): `?plan=plus|try|low|credit|out|ending|lapse7|lapse1|deleted`
+/// picks the shown org's plan card, dated off today; `try` reads best with
+/// `?org=side` and `low` with `?org=chatale`, as their boards are drawn.
+/// Bots on Cloud (#258): `?bots=1` adds two bots' Cloud machines, on Servers
+/// and Cloud's Bots card; `?bots=deletes` and `?bots=deleted` are the card a
+/// week before its machine's deletion and after it.
 
 const params = new URLSearchParams(location.search);
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
@@ -62,11 +66,11 @@ const server = (id: string, name: string, kind: ServerKind, extra: Partial<Serve
 });
 
 const LOCAL_INFO = server("local", "Ismat's MacBook Pro", "mac", { url: "", app: true });
-const bots = params.get("bots");
+const botsShown = params.get("bots");
 const botLine =
-  bots === "deletes"
+  botsShown === "deletes"
     ? { kind: "deletes", text: "Plorigo has no Cloud plan or credit. Designer's Cloud machine will be deleted on 31 Jan." }
-    : bots === "deleted"
+    : botsShown === "deleted"
       ? { kind: "deleted", text: "Designer's Cloud machine was deleted on 31 Jan: Plorigo had no Cloud plan or credit for 30 days." }
       : null;
 /// A bot's own Cloud machine as This Mac's server lists it.
@@ -91,11 +95,11 @@ const botServer = (id: string, name: string, phase: string, size: string, second
       bot: { name, line: id === "designer" ? botLine : null },
     },
   });
-const BOT_SERVERS = !bots
+const BOT_SERVERS = !botsShown
   ? []
-  : bots === "1"
+  : botsShown === "1"
     ? [botServer("designer", "Designer", "awake", "4cpu-8gb", 31 * 3600, 310), botServer("docs", "Docs", "paused", "2cpu-4gb", 12 * 3600, 60)]
-    : [botServer("designer", "Designer", bots === "deleted" ? "deleted" : "paused", "4cpu-8gb", 0, 0)];
+    : [botServer("designer", "Designer", botsShown === "deleted" ? "deleted" : "paused", "4cpu-8gb", 0, 0)];
 const REMOTES = [
   server("build", "build-box", "linux", { ssh: "ssh build-box" }),
   server("studio", "Studio Mac", "mac", { url: "wss://studio.opentunnel.xyz" }),
@@ -160,6 +164,124 @@ const CLOUD_REPOS: Record<number, unknown> = {
   },
 };
 
+const DAY = 86_400_000;
+const today = new Date();
+const monthStart = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
+const monthEnd = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1));
+const iso = (d: Date) => d.toISOString();
+const daysIn = Math.round((monthEnd.getTime() - monthStart.getTime()) / DAY);
+const spentDays = [250, 410, 180, 270, 160, 90, 220];
+const spender = (key: string, title: string, by: string, size: string, h: number) => ({
+  key,
+  kind: "task",
+  title,
+  by,
+  size,
+  seconds: h * 3600,
+  cents: h * (size === "8cpu-16gb" ? 20 : 10),
+});
+const USAGE = {
+  from: iso(monthStart),
+  to: iso(monthEnd),
+  days: Array.from({ length: daysIn }, (_, i) => (i <= today.getUTCDate() - 1 ? (spentDays[i] ?? 120) : 0)),
+  totalCents: 1380,
+  sizes: [
+    { size: "4cpu-8gb", seconds: 96 * 3600, cents: 960 },
+    { size: "8cpu-16gb", seconds: 21 * 3600, cents: 420 },
+  ],
+  spenders: [
+    spender("a", "Fix the login redirect loop", "Senior Engineer", "8cpu-16gb", 14),
+    spender("b", "Redo the settings cards", "Ismat", "4cpu-8gb", 22),
+    spender("c", "Write the Cloud docs", "Manager", "4cpu-8gb", 9),
+    spender("d", "Stripe webhook retries", "Engineer", "8cpu-16gb", 4),
+    spender("e", "Renew the TLS certs", "Ismat", "4cpu-8gb", 8),
+    spender("f", "Onboarding copy pass", "Designer", "4cpu-8gb", 8),
+    spender("g", "Sidebar search loses focus", "Ismat", "4cpu-8gb", 8),
+    spender("h", "Fix the Linear sync", "Senior Engineer", "4cpu-8gb", 8),
+    spender("i", "Paywall plan goes first", "Manager", "4cpu-8gb", 8),
+    spender("j", "PR #212 follow-up", "Engineer", "4cpu-8gb", 8),
+    spender("k", "Webhook retries", "Engineer", "4cpu-8gb", 6),
+    spender("l", "Docs screenshots", "Ismat", "4cpu-8gb", 5),
+    spender("m", "Island tab", "Designer", "4cpu-8gb", 3),
+    spender("n", "Changelog pass", "Manager", "4cpu-8gb", 1),
+  ],
+};
+const plan = params.get("plan") ?? "plus";
+const PLUS = { id: "plus", name: "Plus", priceCents: 2000 };
+const FREE = { id: "free", name: "Free", priceCents: 0 };
+function billing(orgId: string) {
+  const org = CLOUD_ORGS.find((o) => o.id === orgId) ?? CLOUD_ORGS[0];
+  const base = {
+    organization: { id: org.id, name: org.name },
+    plan: PLUS,
+    status: "active",
+    period: { start: iso(monthStart), end: iso(monthEnd) },
+    renewsAt: iso(monthEnd),
+    endsAt: null as string | null,
+    nextPlan: null,
+    includedCents: 2000,
+    includedUsedCents: 1380,
+    creditCents: 2500,
+    leftCents: 3120,
+    left: "$31.20 left · about 312 hours at 4 vCPU",
+    trial: { open: false, on: false, cents: 500 },
+    awakeCap: 10,
+    warning: null as { kind: string; text: string } | null,
+    deletesAt: null as string | null,
+    lapsedAt: null as string | null,
+    ended: null as { plan: string; at: string } | null,
+    usage: USAGE as typeof USAGE | null,
+    manage: org.manage,
+  };
+  const free = { ...base, plan: FREE, renewsAt: null, includedCents: 0, includedUsedCents: 0, creditCents: 0, leftCents: 0, left: "$0.00 left · about 0 hours at 4 vCPU", usage: null };
+  const lapsing = (days: number) => ({
+    ...free,
+    ended: { plan: "Plus", at: iso(new Date(today.getTime() - (30 - days) * DAY)) },
+    deletesAt: iso(new Date(today.getTime() + days * DAY)),
+  });
+  switch (plan) {
+    case "try":
+      return { ...free, trial: { open: true, on: false, cents: 500 } };
+    case "low":
+      return {
+        ...free,
+        trial: { open: false, on: true, cents: 500 },
+        creditCents: 90,
+        leftCents: 90,
+        left: "$0.90 left · about 9 hours at 4 vCPU",
+        warning: { kind: "low", text: `${org.name} has used 80% of its Cloud time this month: $0.90 left, about 9 hours at 4 vCPU.` },
+        usage: { ...USAGE, totalCents: 410 },
+      };
+    case "credit":
+      return {
+        ...base,
+        includedUsedCents: 2000,
+        leftCents: 2500,
+        left: "$25.00 left · about 250 hours at 4 vCPU",
+        warning: { kind: "credit", text: `Plus's $20 is used up. Cloud is now spending ${org.name}'s credit: $25.00 left.` },
+      };
+    case "out":
+      return {
+        ...base,
+        includedUsedCents: 2000,
+        creditCents: 0,
+        leftCents: 0,
+        left: "$0.00 left · about 0 hours at 4 vCPU",
+        warning: { kind: "out", text: `${org.name} is out of Cloud time. Its Cloud machines are paused.` },
+      };
+    case "ending":
+      return { ...base, renewsAt: null, endsAt: iso(monthEnd) };
+    case "lapse7":
+      return lapsing(6.5);
+    case "lapse1":
+      return lapsing(0.6);
+    case "deleted":
+      return { ...free, ended: { plan: "Plus", at: iso(new Date(today.getTime() - 33 * DAY)) }, lapsedAt: iso(new Date(today.getTime() - 3 * DAY)) };
+    default:
+      return base;
+  }
+}
+
 const link = (id: string): LinkState => {
   const org = ORG_OF[id] ?? null;
   return {
@@ -168,6 +290,15 @@ const link = (id: string): LinkState => {
     error: null,
   };
 };
+
+// Auto merge's group on Accounts (#295): Senior Engineer is on, and the
+// Codex bot (no `autoMerge`) is left out.
+let bots: Bot[] = [
+  { id: "wain", name: "Wain Bot", path: "/Users/ismat/bots/wain", created: "2026-10-01T10:00:00Z", autoMerge: false },
+  { id: "manager", name: "Wain ADE: Manager", group: "Wain ADE", path: "/Users/ismat/bots/manager", created: "2026-11-01T10:00:00Z", autoMerge: false },
+  { id: "engineer", name: "Wain ADE: Senior Engineer", group: "Wain ADE", path: "/Users/ismat/bots/engineer", created: "2026-11-02T10:00:00Z", autoMerge: true },
+  { id: "designer", name: "Designer", path: "/Users/ismat/bots/designer", created: "2026-11-03T10:00:00Z" },
+];
 
 mockIPC(async (cmd, args) => {
   const call =
@@ -237,8 +368,12 @@ mockIPC(async (cmd, args) => {
     case "check_agent_updates":
     case "mcp_assistants":
     case "list_local_servers":
-    case "list_bots":
       return [];
+    case "list_bots":
+      return call.server === "local" ? bots : [];
+    case "set_bot_auto_merge":
+      bots = bots.map((b) => (b.id === call.args.id ? { ...b, autoMerge: Boolean(call.args.on) } : b));
+      return null;
     case "list_secrets":
       return [
         { name: "GITHUB_TOKEN", modified: new Date(Date.now() - 3 * 86400e3).toISOString(), always: true },
@@ -314,11 +449,11 @@ mockIPC(async (cmd, args) => {
         repo: null,
       };
     case "cloud_org_bots":
-      if (!bots) throw "Not found";
+      if (!botsShown) throw "Not found";
       return {
         defaultSize: "4cpu-8gb",
         manage: cloud !== "member",
-        since: `${SINCE[bots]}T00:00:00.000Z`,
+        since: `${SINCE[botsShown]}T00:00:00.000Z`,
         bots: BOT_SERVERS.map((s) => ({
           id: s.cloudMachine!.id,
           name: s.cloudMachine!.bot!.name,
@@ -340,6 +475,8 @@ mockIPC(async (cmd, args) => {
       return { url: "https://github.com/apps/wain-cloud/installations/new?state=demo" };
     case "cloud_github_disconnect":
       return { removed: true };
+    case "cloud_billing":
+      return billing(String(call.args.org));
     case "cloud_projects":
     case "cloud_project":
     case "cloud_project_add":
@@ -357,6 +494,8 @@ mockIPC(async (cmd, args) => {
       return null;
   }
 });
+
+void refreshBots();
 
 function Demo() {
   const integrations = useIntegrations(true);

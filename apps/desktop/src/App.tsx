@@ -188,6 +188,7 @@ import {
   sameMods,
   showJumpBadges,
 } from "@/lib/digitChords";
+import { CLOUD_ALERT, useCloudBillingAlerts } from "@/hooks/useCloudBillingAlerts";
 import { dismissNotice, getNotices, pushNotice } from "@/hooks/useNotices";
 import { checkChangelog, markChangelogSeen, markPhoneAppSeen, phoneAppDue, type Announcement } from "@/lib/changelog";
 import { isSettingsTab } from "@/lib/settingsTabs";
@@ -220,6 +221,7 @@ import {
   useBotStarts,
   type CloudBotAsk,
 } from "@/lib/cloudBots";
+import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
 import { pickable, remoteServers, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
@@ -640,7 +642,7 @@ function App() {
   const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud && !s.cloudBot);
   // A saved Cloud task counting down to deletion, or one already deleted.
   const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
-  useCloud();
+  useCloudBillingAlerts(useCloud().on);
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
   const cloudTask = !selectedSessionId && onCloud(projects, projectPath);
@@ -923,6 +925,12 @@ function App() {
     setSettingsOpen(false);
     setSettingsTab("servers");
     setNamingSpace(false);
+  }, []);
+  /// Settings → Cloud on one org: where a Wain Cloud alert goes.
+  const openCloudSettings = useCallback((orgId: string) => {
+    localStorage.setItem(CLOUD_ORG_KEY, orgId);
+    setSettingsTab("cloud");
+    setSettingsOpen(true);
   }, []);
   const openChangelog = useCallback(() => {
     setSettingsTab("changelog");
@@ -3337,7 +3345,8 @@ function App() {
   // The reader clicked a desktop banner. Rust has already raised the window.
   useEffect(() => {
     const unlisten = listen<string>("notification_activated", (event) => {
-      goToSession(() => void openFromNoticeRef.current(event.payload));
+      if (event.payload.startsWith(CLOUD_ALERT)) openCloudSettings(event.payload.slice(CLOUD_ALERT.length));
+      else goToSession(() => void openFromNoticeRef.current(event.payload));
     });
     return () => void unlisten.then((f) => f());
     // `goToSession` only closes pages through stable setters.
@@ -5496,6 +5505,7 @@ function App() {
     <BoatWarnings busy={boatBusy} />
     <NoticeStack
       onSelect={(id) => goToSession(() => void openNotice(id))}
+      onOpenCloud={openCloudSettings}
       onOpenDrafts={() => {
         // The drafts list lives in the sidebar, as the search field does.
         setCollapsed(false);
