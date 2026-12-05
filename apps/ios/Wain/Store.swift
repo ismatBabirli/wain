@@ -888,8 +888,9 @@ final class Store {
         tasks.compactMap { k in items[k]?.hidden == true ? cards(k).first.map { (k, $0) } : nil }
     }
 
-    /// Every card a session is stopped on: permission and question cards, then secret ones.
-    func cards(_ key: SessionKey) -> [AgentEvent] { (asks[key] ?? []) + (secretAsks[key] ?? []) }
+    /// Every card a session is stopped on: permission and question cards, then secret ones,
+    /// names asked together once.
+    func cards(_ key: SessionKey) -> [AgentEvent] { oneCardEach((asks[key] ?? []) + (secretAsks[key] ?? [])) }
 
     /// Whether the session's agent waits on a login card of its own (#168).
     func asksLogin(_ key: SessionKey) -> Bool {

@@ -102,7 +102,10 @@ phone reads and drives it over the same WebSocket the desktop uses
   leads the turn its answer opens, and Wain's own prompt carrying the path
   draws no bubble, queued or not. Settings › Vault lists, adds, replaces and
   deletes saved ones per machine. `SecretCardTests` runs against real agents
-  started by `scripts/secret_seed.py`.
+  started by `scripts/secret_seed.py`. Names one request asks together draw as
+  one card (`SecretGroupCard`, #296), a row each, answered whole by one Share;
+  `testSeveralInOneCard` drives it in a bot's chat, against a task there and one
+  on another machine.
 - **Reactions in a bot's chat** (#1416), never a task's: a long press on the
   bot's message opens the seven emoji and nothing else, so its words cannot be
   copied there while the chat is open (`react_to_message`). The pick is a badge

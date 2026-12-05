@@ -284,6 +284,8 @@ data class SecretRequest(
     val closest: String? = null,
     val bot: Boolean = false,
     val task: SecretTask? = null,
+    /** Shared by the names one `wain secret request` asked together, which draw as one card. */
+    val group: String? = null,
 )
 
 /** How a secret card closed, never the value. `replaced` and `withdrawn` draw nothing: the newer card is the row, or the agent took it back. */
@@ -497,6 +499,9 @@ data class AgentEvent(
     val subagent: JsonElement?,
     val payload: Payload,
 ) {
+    /** A card's place in a list: names asked together share their group's, so the card keeps what its rows hold when its first one is answered elsewhere. */
+    val slot: String get() = (payload as? Payload.SecretRequested)?.request?.group ?: id
+
     companion object {
         fun decode(e: JsonElement?): AgentEvent? {
             val o = e.obj ?: return null

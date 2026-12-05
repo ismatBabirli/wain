@@ -57,6 +57,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.BotItem
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.cardAsks
+import com.wainhq.wain.model.leadsCard
 import com.wainhq.wain.model.Shot
 import com.wainhq.wain.model.botItems
 import com.wainhq.wain.model.groupKey
@@ -215,8 +217,8 @@ fun BotChatScreen(
                             // Built bottom up: the list is reversed, so it rests on its newest row.
                             item("stalls") { MaxWidth { StalledCard(key, bot.id, tasks, openTask) } }
                             // Answered by the task's own key, so the reply reaches its server, not this chat's.
-                            taskAsks.reversed().forEach { (k, e) ->
-                                item("task-ask-${e.id}") {
+                            taskAsks.filter { (k, e) -> leadsCard(store.asks[k].orEmpty(), e) }.reversed().forEach { (k, e) ->
+                                item("task-ask-${e.slot}") {
                                     MaxWidth {
                                         // A secret card names its task inside it, on its asker row.
                                         if (e.payload is Payload.SecretRequested || e.payload is Payload.LoginRequested) AskCard(k, e, asker = store.secretSessionParty(k))
@@ -227,7 +229,7 @@ fun BotChatScreen(
                                     }
                                 }
                             }
-                            asks.reversed().forEach { ask -> item("ask-${ask.id}") { MaxWidth { AskCard(key, ask) } } }
+                            cardAsks(asks).reversed().forEach { ask -> item("ask-${ask.slot}") { MaxWidth { AskCard(key, ask) } } }
                             item("status") {
                                 MaxWidth {
                                     val events = transcript?.events.orEmpty()

@@ -76,4 +76,90 @@ final class SecretTests: XCTestCase {
         XCTAssertEqual(matchSecrets(names, "  "), names)
         XCTAssertTrue(matchSecrets(names, "aws").isEmpty)
     }
+
+    private func ask(_ id: String, _ name: String, group: String? = "g", closest: String? = nil, saved: [String]? = nil) -> String {
+        let g = group.map { #","group":"\#($0)""# } ?? ""
+        let c = closest.map { #","closest":"\#($0)""# } ?? ""
+        let s = saved.map { #","savedNames":["\#($0.joined(separator: #"",""#))"]"# } ?? ""
+        return #"{"type":"secret_requested","requestId":"\#(id)","name":"\#(name)","reason":"test"\#(g)\#(c)\#(s)}"#
+    }
+
+    private func request(_ e: AgentEvent) -> SecretRequest {
+        guard case .secretRequested(let r) = e.payload else { fatalError("not a secret ask") }
+        return r
+    }
+
+    /// One `wain secret request A B C` is one card where its first open ask stands; the
+    /// rest draw nothing, an ungrouped ask draws itself, and one answered leaves the rest grouped.
+    func testGroupDrawsOneCardAtItsFirst() throws {
+        let open = try events([("1", ask("a", "A")), ("2", ask("b", "B")), ("3", ask("x", "X", group: nil)), ("4", ask("c", "C"))])
+        let asks = open.map(request)
+        XCTAssertEqual(secretGroup(open, asks[0]).map(\.requestId), ["a", "b", "c"])
+        XCTAssertTrue(secretGroup(open, asks[1]).isEmpty)
+        XCTAssertTrue(secretGroup(open, asks[3]).isEmpty)
+        XCTAssertEqual(secretGroup(open, asks[2]).map(\.requestId), ["x"])
+        let left = Array(open.dropFirst())
+        XCTAssertEqual(secretGroup(left, asks[1]).map(\.requestId), ["b", "c"])
+        XCTAssertEqual(secretGroup(Array(open.suffix(1)), asks[3]).map(\.requestId), ["c"])
+    }
+
+    /// A list keeps one card per group, under the group's slot, as its first ask leaves.
+    func testOneCardEachKeepsItsSlot() throws {
+        let open = try events([("1", ask("a", "A")), ("2", ask("b", "B")), ("3", ask("x", "X", group: nil)), ("4", ask("c", "C"))])
+        let slots = oneCardEach(open).map(\.slot)
+        XCTAssertEqual(slots.count, 2)
+        XCTAssertEqual(oneCardEach(open).map(\.id), ["1", "3"])
+        XCTAssertEqual(oneCardEach(Array(open.dropFirst())).map(\.slot), [slots[0], "3"])
+        XCTAssertEqual(oneCardEach(Array(open.dropFirst())).map(\.id), ["2", "3"])
+    }
+
+    /// The answers go out one per ask: declined as its id alone, saved with the pick,
+    /// pasted trimmed and kept wherever Auto is on; the card's × declines every row.
+    func testAnswersPayload() throws {
+        let asks = try events([
+            ("1", ask("a", "A", closest: "A", saved: ["A", "A_TEST"])),
+            ("2", ask("b", "B")),
+            ("3", ask("c", "C")),
+            ("4", ask("d", "D")),
+        ]).map(request)
+        var fields: [String: SecretField] = [:]
+        var a = SecretField(asks[0])
+        XCTAssertFalse(a.pasting)
+        a.pick = "A_TEST"
+        a.auto = true
+        fields["a"] = a
+        var b = SecretField(asks[1])
+        XCTAssertTrue(b.pasting)
+        b.value = "  made-up-value \n"
+        b.auto = true
+        fields["b"] = b
+        var c = SecretField(asks[2])
+        c.value = "other-made-up"
+        c.keep = true
+        fields["c"] = c
+        var d = SecretField(asks[3])
+        d.value = "dropped"
+        d.declined = true
+        fields["d"] = d
+
+        XCTAssertEqual(secretAnswers(asks, fields, declineAll: false), [
+            ["requestId": .string("a"), "useSaved": .bool(true), "always": .bool(true), "from": .string("A_TEST")],
+            ["requestId": .string("b"), "value": .string("made-up-value"), "keep": .bool(true), "always": .bool(true)],
+            ["requestId": .string("c"), "value": .string("other-made-up"), "keep": .bool(true), "always": .bool(false)],
+            ["requestId": .string("d")],
+        ])
+        XCTAssertEqual(secretAnswers(asks, fields, declineAll: true), asks.map { ["requestId": .string($0.requestId)] })
+        // A row never touched answers from its start: a saved one with its closest, a new one empty.
+        XCTAssertEqual(secretAnswers(Array(asks.prefix(2)), [:], declineAll: false), [
+            ["requestId": .string("a"), "useSaved": .bool(true), "always": .bool(false), "from": .string("A")],
+            ["requestId": .string("b"), "value": .string(""), "keep": .bool(false), "always": .bool(false)],
+        ])
+    }
+
+    /// The line under a card says what happens to what was pasted.
+    func testLifeLine() {
+        XCTAssertEqual(secretLifeLine(keeps: nil, task: nil), "Kept out of chat and logs. Unsaved ones deleted in 24 hours.")
+        XCTAssertEqual(secretLifeLine(keeps: true, task: nil), "Kept out of chat and logs. Saved on this machine.")
+        XCTAssertEqual(secretLifeLine(keeps: false, task: nil), "Kept out of chat and logs. Deleted in 24 hours.")
+    }
 }
