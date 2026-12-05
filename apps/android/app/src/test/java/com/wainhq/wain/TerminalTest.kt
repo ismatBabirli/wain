@@ -5,6 +5,7 @@ import com.wainhq.wain.model.Item
 import com.wainhq.wain.model.OutputCursor
 import com.wainhq.wain.model.TerminalInfo
 import com.wainhq.wain.model.TerminalStatus
+import com.wainhq.wain.model.addingQuote
 import com.wainhq.wain.model.buildTurns
 import com.wainhq.wain.model.isTerminalReply
 import com.wainhq.wain.model.pasteNeedsAsk
@@ -99,6 +100,14 @@ class TerminalTest {
         assertFalse(pasteNeedsAsk("npm test\n"))
         assertTrue(pasteNeedsAsk("cd app\nnpm test"))
         assertTrue(pasteNeedsAsk("a".repeat(1001)))
+    }
+
+    @Test fun addToChatQuotesTheLinesUnderTheDraft() {
+        assertEquals("From npm test:\n```\n  × keeps the session\nAssertionError\n```\n",
+            addingQuote(null, "npm test", "  × keeps the session\nAssertionError  \n\n"))
+        assertEquals("Why does this fail?\n\nFrom zsh:\n```\nx\n```\n", addingQuote("Why does this fail?\n", "zsh", "x"))
+        assertEquals("From zsh:\n```\nx\n```\n", addingQuote("  ", "zsh", "x"))
+        assertEquals("From zsh:\n````\na ``` b\n````\n", addingQuote(null, "zsh", "a ``` b"))
     }
 
     @Test fun theEmulatorsAnswersAreToldApartFromKeys() {

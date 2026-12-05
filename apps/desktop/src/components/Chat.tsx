@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowDown } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
-import BotTranscript, { type BotTask } from "@/components/chat/BotTranscript";
+import BotTranscript, { type BotTask, TimeLabel } from "@/components/chat/BotTranscript";
 import BackgroundTasksIndicator from "@/components/chat/BackgroundTasksIndicator";
 import { IssueCardChatContext } from "@/components/chat/IssueCard";
 import { MergeCardChatContext } from "@/components/chat/MergeCard";
@@ -12,7 +12,7 @@ import CloudBotLineRow from "@/components/chat/CloudBotLine";
 import CloudPaused from "@/components/chat/CloudPaused";
 import CloudStartCard, { ErrorDot } from "@/components/chat/CloudStart";
 import { useCloudDisk, useCloudStart } from "@/lib/cloud";
-import { cloudBotLine } from "@/lib/cloudBots";
+import { cloudBotDeletedAt, cloudBotLine } from "@/lib/cloudBots";
 import { useServers } from "@/lib/servers";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
@@ -510,6 +510,7 @@ export default function Chat({
     [session?.events],
   );
   const botLine = listed && !(lastNotice?.type === "notice" && lastNotice.text === listed.text) ? listed : null;
+  const deletedAt = botLine?.kind === "deleted" && session ? cloudBotDeletedAt(serverOfPath(session.cwd)) : null;
   const orbShown = !!waitingTurn && !cloudStart;
   const orbTokens = working?.tokens ?? 0;
   const liveFooter = useMemo(
@@ -948,6 +949,7 @@ export default function Chat({
                     with the conversation, above the cards waiting on them —
                     "Waiting on you" and any ask — by the composer that answers. */}
                 {queued}
+                {deletedAt && <TimeLabel at={deletedAt} />}
                 {botLine && <CloudBotLineRow line={botLine} />}
                 {botFooter}
               </>

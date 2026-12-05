@@ -220,6 +220,16 @@ func pasteNeedsAsk(_ text: String) -> Bool {
     text.trimmingCharacters(in: .newlines).contains("\n") || text.count > 1000
 }
 
+/// Add to chat (board 20): the draft with the selected lines quoted under it, fenced and named
+/// by their terminal, as the desktop's `terminalQuote` writes them.
+func addingQuote(to draft: String?, from name: String, _ text: String) -> String {
+    let body = text.replacing(/\s+$/, with: "")
+    let fence = text.contains("```") ? "````" : "```"
+    let quote = "From \(name):\n\(fence)\n\(body)\n\(fence)\n"
+    let before = (draft ?? "").replacing(/\s+$/, with: "")
+    return before.isEmpty ? quote : "\(before)\n\n\(quote)"
+}
+
 /// The web address under column `col` of a terminal line, trailing punctuation left off.
 func terminalLink(in line: String, at col: Int) -> String? {
     let chars = Array(line)

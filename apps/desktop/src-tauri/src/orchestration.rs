@@ -3844,7 +3844,7 @@ async fn stamp_bot_message(from: &mut MessageSender, to: &bots::Bot, text: &str,
         if let Some(text) = refusal.notice(&from.title, &to.name) {
             let harness =
                 store::get_session_index_item(&from.session_id).await?.map_or(Harness::ClaudeCode, |i| i.harness);
-            let payload = crate::events::AgentEventPayload::Notice { text, model: None };
+            let payload = crate::events::AgentEventPayload::Notice { text, model: None, routine: None };
             if let Err(e) = manager().post_event(&from.session_id, harness, payload, app).await {
                 eprintln!("[bot guard notice err] {e:#}");
             }
@@ -4341,13 +4341,15 @@ async fn sender(from_session_id: Option<&str>) -> Option<MessageSender> {
     let item = store::get_session_index_item(from).await.ok().flatten()?;
     // A routine's run sits in its bot's folder but is not the bot: named as the
     // routine, so the bot reads its own scheduled work rather than a colleague.
-    if item.routine_run.is_some() {
+    if let Some(routine) = &item.routine_run {
+        let prompt = crate::routines::list(None).await.ok().and_then(|all| all.into_iter().find(|r| &r.id == routine)).map(|r| r.prompt);
         return Some(MessageSender {
             session_id: item.session_id,
             title: item.title,
             machine: None,
             bot_id: None,
             routine: Some(true),
+            prompt,
             ..Default::default()
         });
     }

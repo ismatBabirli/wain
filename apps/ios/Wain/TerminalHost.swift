@@ -122,10 +122,12 @@ final class TerminalHostModel {
     }
 }
 
-/// SwiftTerm's view with the phone's rules: no accessory of its own, paste through the screen's ask.
+/// SwiftTerm's view with the phone's rules: no accessory of its own, paste through the screen's ask,
+/// and Add to chat on a selection's menu (board 20).
 final class WainTerminalView: TerminalView {
     var onFocus: ((Bool) -> Void)?
     var onPaste: ((String) -> Void)?
+    var onAddToChat: ((String) -> Void)?
 
     override init(frame: CGRect, font: UIFont?) {
         super.init(frame: frame, font: font)
@@ -152,6 +154,30 @@ final class WainTerminalView: TerminalView {
 
     override func paste(_ sender: Any?) {
         onPaste?(UIPasteboard.general.string ?? "")
+    }
+
+    /// SwiftTerm's own menu offers only the standard actions; iOS asks the responder for the rest here.
+    /// Over a selection it is board 20's: Copy, Add to chat and Select All, no Paste.
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .context, selection?.active == true, onAddToChat != nil else { return }
+        let add = UIAction(title: "Add to chat") { [weak self] _ in self?.addToChat() }
+        builder.replaceChildren(ofMenu: .standardEdit) { children in
+            let items = children.flatMap { child -> [UIMenuElement] in
+                switch (child as? UICommand)?.action {
+                case #selector(UIResponderStandardEditActions.paste(_:)): []
+                case #selector(UIResponderStandardEditActions.copy(_:)): [child, add]
+                default: [child]
+                }
+            }
+            return items.contains { $0 === add } ? items : items + [add]
+        }
+    }
+
+    private func addToChat() {
+        guard let text = selection?.getSelectedText(), !text.isEmpty else { return }
+        clearSelection()
+        onAddToChat?(text)
     }
 }
 
@@ -231,6 +257,7 @@ struct TerminalHost: UIViewRepresentable {
     let size: (cols: Int, rows: Int)?
     let openLink: (String) -> Void
     let paste: (String) -> Void
+    let addToChat: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(hub: store.terminals, server: key.server, id: id, model: model) }
 
@@ -242,6 +269,7 @@ struct TerminalHost: UIViewRepresentable {
         view.translatesAutoresizingMaskIntoConstraints = false
         view.onFocus = { [weak model] on in model?.focused = on }
         view.onPaste = { text in paste(text) }
+        view.onAddToChat = { text in addToChat(text) }
         view.accessibilityLabel = "Terminal"
         let gutter = MarkGutter()
         gutter.terminal = view
@@ -284,6 +312,7 @@ struct TerminalHost: UIViewRepresentable {
         c.live = live
         c.openLink = openLink
         view.onPaste = { text in paste(text) }
+        view.onAddToChat = { text in addToChat(text) }
         if c.styled != scheme {
             style(view, c.gutter)
             c.styled = scheme

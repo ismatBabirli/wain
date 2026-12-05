@@ -17,6 +17,9 @@ export type BotItem =
   | { kind: "card"; event: AgentEvent }
   | { kind: "task"; key: string; sessionId: string; ts: string; title?: string }
   | { kind: "report"; event: AgentEvent; sessionId: string; title: string }
+  /// A routine's run, drawn as its prompt under its name (#258): where it
+  /// reported back, or where Wain skipped it.
+  | { kind: "routine"; key: string; event: AgentEvent; name: string; prompt: string }
   | { kind: "sent"; key: string; target: string; text: string; ts: string }
   /// A message from another bot, by `wain bot send` or a send to its chat.
   | { kind: "botMessage"; event: AgentEvent; botId: string; title: string }
@@ -355,6 +358,8 @@ export function botItems(events: readonly AgentEvent[]): BotItem[] {
   // Inside a turn Wain's review opened, whose words are for nobody: told to
   // write no reply, the bot sometimes explains itself anyway.
   let review = false;
+  // A run that asks its bot something reports more than once; its prompt draws once.
+  const runs = new Set<string>();
   for (const event of events) {
     if (event.subagent) continue;
     const p = event.payload;
@@ -363,11 +368,17 @@ export function botItems(events: readonly AgentEvent[]): BotItem[] {
       // A task's report-back is the bot's input, not the reader's: the bot's
       // reply carries what it said, so the chat names who wrote and folds the rest.
       if (p.from?.botId) items.push({ kind: "botMessage", event, botId: p.from.botId, title: p.from.title });
-      else if (p.from) items.push({ kind: "report", event, sessionId: p.from.sessionId, title: p.from.title });
+      else if (p.from?.routine && p.from.prompt) {
+        if (!runs.has(p.from.sessionId)) items.push({ kind: "routine", key: event.id, event, name: p.from.title, prompt: p.from.prompt });
+        runs.add(p.from.sessionId);
+      } else if (p.from) items.push({ kind: "report", event, sessionId: p.from.sessionId, title: p.from.title });
       else if (!p.kickoff) items.push({ kind: "user", event, reaction: reactions.get(event.id) });
     } else if (p.type === "assistant_text") {
       if (hasText(p.text) && !review) items.push({ kind: "assistant", event });
     } else if (p.type === "error" || p.type === "notice" || p.type === "restart_cut" || p.type === "notify_set" || p.type === "cloud_github_lost" || p.type === "agent_signed_in") {
+      if (p.type === "notice" && p.routine) {
+        items.push({ kind: "routine", key: `${event.id}:routine`, event, name: p.routine.name, prompt: p.routine.prompt });
+      }
       items.push({ kind: "notice", event });
     } else if (p.type === "merge_card" || p.type === "issue_card") {
       items.push({ kind: "card", event });
@@ -489,7 +500,7 @@ export function taskContext(items: readonly BotItem[], sessionId: string): Set<s
   }
   const keys = new Set<string>();
   for (const item of at < 0 ? [] : items.slice(at + 1)) {
-    if (item.kind === "user" || item.kind === "report" || item.kind === "botMessage") break;
+    if (item.kind === "user" || item.kind === "report" || item.kind === "routine" || item.kind === "botMessage") break;
     keys.add(itemKey(item));
   }
   return keys;
