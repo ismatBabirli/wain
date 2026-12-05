@@ -1,0 +1,124 @@
+---
+title: Terminal
+description: Open a terminal in any session, on This Mac or a server, share it with the agent, watch what it runs, stop it, answer a password prompt, and keep a terminal running after you close its tab.
+sidebar:
+  order: 6
+---
+
+Every session can open terminals: real shells on the session's machine, in the session's folder. You and the agent share them. The agent runs a dev server or a test there instead of in the background, and you watch it, type in it, or stop it.
+
+A terminal belongs to the session's machine, not to the window. Closing its tab, quitting Wain or losing the connection leaves the shell running, and its output is there when you come back.
+
+{/* screenshot: a terminal tab with the agent running npm run dev, its strip and Stop */}
+
+## Open a terminal
+
+- Press `` ⌃` `` in a session. It shows the last terminal you used, or opens one if the session has none.
+- Press `` ⌃⇧` `` for a new terminal every time.
+- Click **+** at the end of the tab row and choose **Terminal**, or click the **Terminal** card on a new tab.
+
+A terminal starts in the session's folder, the worktree for a worktree session, with your login shell. On a session that runs on a server, the terminal runs on that server.
+
+Press `` ⌃` `` again inside a terminal to go back to the chat. Both keys can be changed in [Settings → Shortcuts](/settings/shortcuts).
+
+## Tab or drawer
+
+A terminal opens as a tab in the session's tab row, or in a drawer under the chat. Pick which in **Settings → Terminal → Open terminals in**. Each terminal can move later.
+
+- **The drawer** sits under the composer. Collapsed, it is one row of the session's terminals, still showing their marks. Click a terminal or the arrow to open it. Drag its top edge to make it taller. **+** opens another terminal there.
+- **Move to a tab**, in the open drawer, moves the terminal into the tab row.
+- A tab and a split pane work like any other tab. See [Tabs](/using-wain/sessions#tabs).
+
+## Read a terminal's tab
+
+A terminal's tab names the command running in it, or the terminal's name when nothing runs. After the name:
+
+| Mark | Means |
+|---|---|
+| `:5173` | The port the running command listens on. |
+| ✳ | The agent used this terminal. |
+| Spinner | A command is running. |
+| Red **!** | The last command failed. |
+| Green dot | New output since you last looked. |
+| Yellow dot, in place of the icon | The terminal needs you. See [When a terminal needs you](#when-a-terminal-needs-you). |
+
+Double-click a tab to rename the terminal.
+
+The strip across the top of the terminal says where it runs: the machine and the folder. While the agent works in it, the strip says so instead: "Claude Code is typing", "Claude Code is running `npm test`" with **Stop**, or "Claude Code is waiting for you to finish typing". When someone types in it from another computer, the strip names that device, and the terminal keeps that device's size until you type here.
+
+## The agent in your terminal
+
+Every agent Wain runs can use the session's terminals with the [`wain terminal`](/cli/terminal) command. It can list them, open one, run a command, type, press a key, read the output, wait for text, and stop or end what it started.
+
+- **You type first.** You can type at any time, with no button. The agent waits until your line is empty and you have paused, and the strip says it is waiting.
+- **Lines the agent typed are marked** with ✳ in the gutter, so you can tell them from yours.
+- **It shows in the chat.** A command the agent runs adds a row: "Ran `npm run dev` in Terminal 1", with a spinner while it runs, then its exit code if it failed, or who stopped it. **Open** takes you to the terminal.
+- **It asks first, by your permission mode.** Running, typing and pressing keys go through the session's [permission mode](/using-wain/composer#permission-mode) like any other command. In Plan mode the agent can read terminals but not type into, stop or end them.
+- **It never types a password.** It stops at a password prompt and asks you.
+- **It leaves your commands alone.** It interrupts or ends a command you started only when you ask it to.
+
+## Stop a command
+
+Click **Stop** in the strip. Wain sends `Ctrl-C`. If the command keeps running, the button reads **Stop now**: a second click ends the command and everything it started, so a stopped dev server frees its port.
+
+Stopping the agent's turn stops only a command that turn is waiting on. A dev server it left running on purpose keeps running.
+
+## When a terminal needs you
+
+When a command the agent ran asks for a password, its tab turns yellow and a card in the chat says "Needs you in Terminal 1". You also get the usual alert: a card in the window, a notification, and Wain Island. Click **Open terminal** and type the password there. The agent can't see what you type at a password prompt.
+
+## Close a terminal
+
+Click the cross on its tab. A terminal that is still running something asks first:
+
+- **Keep running** closes the tab and leaves the command running. Find it again under **+ → Running terminals**, with its output.
+- **End it** stops the command and closes the terminal.
+
+Turn the question off in **Settings → Terminal → Ask before closing a running terminal**. Closing then ends the terminal.
+
+Settling a session ends its terminals.
+
+## Copy, paste and add to chat
+
+- Select text, then press `⌘C` on a Mac or `Ctrl+Shift+C` on Windows and Linux. With **Copy on select** on, selecting copies it.
+- Paste with `⌘V` or `Ctrl+Shift+V`. Pasting several lines asks first, since each line runs as its own command.
+- Right-click for **Copy**, **Paste**, **Read as text** and **Add to chat**.
+- **Add to chat** puts the selection in the session's composer, quoted and named by its terminal, so you can ask the agent about an error.
+- **Read as text** opens the output as plain text you can scroll and select, which also suits a screen reader.
+
+## When the connection drops
+
+If the connection to the terminal's machine drops, the terminal dims and says "Reconnecting to …". Once it is back, the output that arrived meanwhile appears. If the machine is offline, **Try again** reconnects.
+
+When the machine's Wain server restarts, its terminals end. Each one keeps its output to read, and **New terminal here** opens a fresh one in the same folder.
+
+## Secrets on screen
+
+**Hide secrets on screen**, in Settings → Terminal, covers tokens and keys in the output, such as `sk-…` keys and values set as `TOKEN=…`. It changes only what is drawn. When the agent reads a terminal, values from your [Vault](/cli/secrets#the-vault) and known token shapes are replaced, like `[secret GITHUB_TOKEN]`.
+
+## Settings
+
+**Settings → Terminal** holds:
+
+| Setting | What it does |
+|---|---|
+| Open terminals in | **Tab** or **Drawer under the chat**, for new terminals. |
+| Font | Wain's code font, or your system's monospace font. |
+| Font size | **−** and **+** move it away from Wain's zoom, which it follows. |
+| Cursor | **Block**, **Bar** or **Underline**, and **Blink**. |
+| Scrollback | 1,000, 5,000, 10,000 or 50,000 lines kept above the screen. |
+| Copy on select | Selecting text copies it. Off by default. |
+| Ask before closing a running terminal | Offers Keep running or End it. On by default. |
+| Warn before pasting several lines | On by default. |
+| Hide secrets on screen | Off by default. |
+
+## Screen readers
+
+The terminal runs in screen reader mode, so its lines can be read. Wain also announces, at most once a second, when the agent runs a command, when a command finishes and its exit code, and when a terminal needs you. Each tab's name says its state in words, such as "npm test, exited, code 1".
+
+## Limits
+
+- 16 terminals running at once per session.
+- There is no shell picker. A terminal uses your login shell, and PowerShell on Windows.
+- A shell without Wain's integration, such as `cmd.exe` or a plain `sh`, still works, but Wain can't always tell which command runs or how it ended.
+- Terminals are not on the iPhone and Android apps yet.

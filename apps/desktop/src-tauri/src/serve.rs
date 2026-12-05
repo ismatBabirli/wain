@@ -1862,6 +1862,9 @@ async fn connection(
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
         // in the browser.
         "issueLinks": 1,
+        // It holds built-in terminals (`terminal_*`, #270), so a phone shows
+        // its terminal button (#271). An older one answers `unknown command`.
+        "terminals": 1,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -2315,6 +2318,15 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::cloud_tasks::place(&sink, crate::cloud_tasks::Place { repo, org, size, task, agent, session_id, device, host }).await;
         wake_cloud_machine(id: String) => crate::cloud_tasks::wake(id).await;
         cloud_machines() => crate::cloud_tasks::list().await;
+        // A bot's own Cloud machine (#258): made and saved here for New bot,
+        // which then makes the bot on it; deleted with its row once its bot
+        // goes; resized; and Settings → Cloud's Bots card and its default size.
+        start_cloud_bot(name: String, avatar: Option<crate::bots::BotAvatar>, org: Option<String>, size: Option<String>, device: Option<String>) =>
+            crate::orchestration::elsewhere::start_cloud_bot(name, avatar, org, size, device).await;
+        drop_cloud_bot(server: String) => crate::orchestration::elsewhere::drop_cloud_bot(server).await;
+        resize_cloud_bot(id: String, size: String, restart: bool) => crate::cloud::resize(&id, &size, restart).await;
+        cloud_org_bots(org: String) => crate::cloud::org_bots(&org).await.map_err(String::from);
+        set_cloud_bot_size(org: String, size: String) => crate::cloud::set_bot_size(&org, &size).await.map_err(String::from);
         // How Claude Code and Codex sign in on a Wain Cloud machine (#257), and
         // their own sign-in, run here for the user: the link and code go out,
         // Claude's code comes in, and the credential stays on this disk.
@@ -2509,6 +2521,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
             ok(crate::track_issue_link(kind, bare, destination));
         track_side_panel(event: crate::SidePanelEvent) => ok(crate::track_side_panel(event));
+        track_terminal(event: crate::TerminalUse) => ok(crate::track_terminal(event));
         track_alert(kind: String, surface: String) => ok(crate::track_alert(kind, surface));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
@@ -2617,6 +2630,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
         cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
         cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        // The reader's own Boat account (#260).
+        cloud_boat() => crate::cloud_settings::boat().await;
+        cloud_boat_key(key: String) => crate::cloud_settings::boat_key(key).await;
+        cloud_boat_connect() => crate::cloud_settings::boat_connect().await;
+        cloud_boat_test() => crate::cloud_settings::boat_test().await;
+        cloud_boat_remove(machines: Option<String>) => crate::cloud_settings::boat_remove(machines).await;
         read_doc(path: String) => crate::docs::read_doc(path).await;
         save_doc(path: String, text: String, expect: Option<String>) => crate::docs::save_doc(path, text, expect).await;
         watch_docs(scope: String, paths: Vec<String>) => {
@@ -3223,6 +3242,29 @@ mod tests {
         }
     }
 
+    /// A terminal count (#270) takes closed tags and a bool, so a path or a
+    /// command in their place is refused rather than reported.
+    #[tokio::test]
+    async fn a_terminal_count_takes_closed_tags_alone() {
+        let sink = Sink::new(|_, _| {});
+        for event in [
+            json!({ "action": "opened", "place": "drawer", "remote": false }),
+            json!({ "action": "reconnected" }),
+            json!({ "action": "kept" }),
+        ] {
+            assert!(dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.is_ok());
+        }
+        for event in [
+            json!({ "action": "opened", "place": "npm run dev", "remote": false }),
+            json!({ "action": "opened", "place": "tab", "remote": "/Users/me" }),
+            json!({ "action": "typed", "text": "ls" }),
+        ] {
+            let err = dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.unwrap_err();
+            let err: Value = serde_json::from_str(&err.0).unwrap();
+            assert!(err.as_str().unwrap().starts_with("invalid arguments to track_terminal"));
+        }
+    }
+
     /// A phone routes issue links to its own issue screen only where the
     /// welcome says this server names the Linear workspace (#191).
     #[cfg(feature = "desktop")]
@@ -3243,6 +3285,8 @@ mod tests {
         assert_eq!(welcome["alerts"], 1);
         // And that it makes bots from templates, which an older one refuses (#192).
         assert_eq!(welcome["botTemplates"], 1);
+        // And that it holds terminals, which a phone's terminal button waits on (#271).
+        assert_eq!(welcome["terminals"], 1);
     }
 
     /// Add in the template gallery reaches a remote server as a command of

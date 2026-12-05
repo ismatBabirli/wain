@@ -105,7 +105,7 @@ const OLD_INFO: ServerInfo = {
   cloud: false,
   via: null,
   liveBrowser: false,
-  botGroups: false, botTemplates: false, alerts: false, kind: "linux", cloudMachine: null, cloudListedAt: null,
+  botGroups: false, botTemplates: false, alerts: false, kind: "linux", cloudBot: false, cloudMachine: null, cloudListedAt: null,
 };
 
 function item(sessionId: string, title: string, more: Partial<SessionIndexItem>): SessionIndexItem {

@@ -1,5 +1,6 @@
 import {
   ChatBubbleOvalLeftIcon,
+  CommandLineIcon,
   DocumentPlusIcon,
 } from "@heroicons/react/16/solid";
 import { Folder, Plus, Server, X } from "lucide-react";
@@ -23,8 +24,14 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { TerminalIcon, TerminalMarks } from "@/components/terminal/TerminalMarks";
+import { closeTerminal } from "@/lib/terminalAsk";
+import { renameTerminal, termTitle, useSessionTerminals } from "@/lib/terminals";
+import { bringBack, newTerminal, placeOf, usePlaces, useSeen } from "@/lib/terminalUi";
 import {
   Tooltip,
   TooltipContent,
@@ -131,7 +138,8 @@ export const VIEW_TABS = ["chat", "browser", "changes", "files"] as const;
 /// `pick` is a bot row's Diff or Files tab on a session it picked (#892);
 /// `subagent` a subagent's conversation opened from the chat; `changesFile`
 /// the Changes tab, one file from the side panel's list (#248).
-export type ViewTab = (typeof VIEW_TABS)[number] | "pick" | "subagent" | "changesFile";
+/// `terminal` one of the session's terminals in a tab of its own (#270).
+export type ViewTab = (typeof VIEW_TABS)[number] | "pick" | "subagent" | "changesFile" | "terminal";
 
 /// The pointer crosses this row on its way to everything below it, so a
 /// tooltip waits for a hover that means it — the crew's own delay.
@@ -158,7 +166,7 @@ export function closeActiveTab(): boolean {
   return closeActive?.() ?? false;
 }
 
-export type TurnKind = "changes" | "files";
+export type TurnKind = "changes" | "files" | "terminal";
 
 /// What the new-tab page may turn its blank into, set by the row since the
 /// row's order and its Diff/Files state live here. Keyed on the browser it
@@ -249,6 +257,15 @@ export type ChangesFileTabProps = {
   onReopen: (sessionId: string, path: string) => void;
 };
 
+/// The session's terminals drawn as tabs (#270). The list is the server's:
+/// every terminal not kept running behind a closed tab and not moved to the
+/// drawer, so an agent's new terminal shows up here, unlit, on its own.
+export type TerminalTabsProps = {
+  /// The terminal on screen, while the row's view is `terminal`.
+  lit: string | null;
+  onPick: (id: string) => void;
+};
+
 /// Subagents opened from the chat, each a tab showing its conversation.
 export type SubagentTabsProps = {
   items: { id: string; label: string; working: boolean }[];
@@ -267,6 +284,9 @@ type Item = {
   active: boolean;
   pick: () => void;
   close?: () => void;
+  /// A close that may ask first, as a running terminal's does: `moveOn` runs
+  /// once it is answered, so the view stays put while the question is up.
+  closeAsking?: (moveOn: () => void) => void;
   duplicate?: () => void;
   locked?: boolean;
   /// Sized by its own label rather than by the row.
@@ -319,7 +339,9 @@ export default function ViewTabs({
   subagents,
   changesFile,
   litPages,
+  terminals,
 }: {
+  terminals?: TerminalTabsProps;
   subagents?: SubagentTabsProps;
   changesFile?: ChangesFileTabProps;
   /// Whose browser pages the row lists: a bot chat's, or the task lit in it.
@@ -377,6 +399,11 @@ export default function ViewTabs({
   // The page being recorded cannot be closed; every other tab stays the reader's.
   const recorded = useRecordedTab(browserId);
   const { open: files, active: activeFile } = useOpenFiles(sessionId);
+  const sessionTerminals = useSessionTerminals(terminals ? sessionId : null);
+  usePlaces();
+  useSeen();
+  const tabTerminals = sessionTerminals.filter((t) => !t.kept && placeOf(t.id) === "tab");
+  const keptTerminals = sessionTerminals.filter((t) => t.kept && !t.ended);
   const [, bump] = useReducer((n: number) => n + 1, 0);
   const fileLabels = tabLabels(files.map((f) => f.path));
   // A task lit in the row puts every view of the bot's own out of it, though
@@ -578,6 +605,26 @@ export default function ViewTabs({
         subagents?.onClose(run.id);
       },
     })),
+    ...tabTerminals.map((t) => {
+      const lit = own === "terminal" && terminals?.lit === t.id;
+      return {
+        key: `terminal:${t.id}`,
+        machine: t.server !== LOCAL ? serverName(t.server) : undefined,
+        icon: <TerminalIcon t={t} />,
+        label: termTitle(t),
+        mark: <TerminalMarks t={t} lit={lit} />,
+        active: lit,
+        pick: () => terminals?.onPick(t.id),
+        rename: {
+          title: t.name,
+          save: (name: string) => void renameTerminal(t.id, name.trim() || null).catch(() => {}),
+        },
+        // Closing ends it, or keeps it running behind + after asking; either
+        // way there is no tab to bring back with ⌘⇧T.
+        close: () => closeTerminal(t.id),
+        closeAsking: (moveOn: () => void) => closeTerminal(t.id, moveOn),
+      };
+    }),
     ...(changesFile?.path
       ? [
           {
@@ -736,7 +783,7 @@ export default function ViewTabs({
   // clicks belong to the main view; a group stays whole.
   const splittable = (item: Item) =>
     !item.group &&
-    /^(page:|changes$|file:|task:|pick:|pickfile:)/.test(item.key) &&
+    /^(page:|changes$|file:|task:|pick:|pickfile:|terminal:)/.test(item.key) &&
     // A lit task's pages are its own, and a split here is the bot's row's.
     ((SPLITS_PAGES && !litPages) || !item.key.startsWith("page:"));
 
@@ -888,11 +935,15 @@ export default function ViewTabs({
   // reader stays in that view. A browser tab simply goes.
   const closeAt = (i: number) => {
     const item = drag.shown[i];
-    const last = !!item.keepsView;
-    if (item.active && !last) {
-      [drag.shown[i - 1], drag.shown[i + 1], ...drag.shown].find((t) => t && t !== item)?.pick();
+    const next =
+      item.active && !item.keepsView
+        ? [drag.shown[i - 1], drag.shown[i + 1], ...drag.shown].find((t) => t && t !== item)
+        : undefined;
+    if (item.closeAsking) item.closeAsking(() => next?.pick());
+    else {
+      next?.pick();
+      item.close?.();
     }
-    item.close?.();
     markClosedSlot(sessionId, item.key, i);
   };
 
@@ -922,6 +973,17 @@ export default function ViewTabs({
   const turn = (kind: TurnKind) => {
     const blank = blanks.active;
     if (blank === null) return;
+    if (kind === "terminal") {
+      // Opened first, so the blank hands its slot straight to the terminal.
+      void newTerminal(sessionId, "tab").then((id) => {
+        if (!id) return;
+        const at = `blank:${blank}`;
+        orders.set(sessionId, (orders.get(sessionId) ?? order).map((k) => (k === at ? `terminal:${id}` : k)));
+        closeBlankTab(browserId, blank, false);
+        bump();
+      });
+      return;
+    }
     let key: TabKey | null = null;
     if (picks) {
       const id = picks.onAdd(kind);
@@ -941,7 +1003,7 @@ export default function ViewTabs({
     }
     bump();
   };
-  const turnKinds = picks && !picks.canDiff ? "files" : "changes,files";
+  const turnKinds = (picks && !picks.canDiff ? "files" : "changes,files") + (terminals ? ",terminal" : "");
   useEffect(() => setTurnSlot({ browserId, kinds: turnKinds, turn }));
   useEffect(() => () => setTurnSlot(null), []);
 
@@ -1050,7 +1112,7 @@ export default function ViewTabs({
       )}
       {/* Last, after every tab, where a browser keeps it. Past the items, so
           the drag hook leaves it alone. */}
-      {offer.length > 0 ? (
+      {offer.length > 0 || terminals ? (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button type="button" aria-label="Add a tab" className={plusClass}>
@@ -1069,6 +1131,28 @@ export default function ViewTabs({
               Browser
               <ShortcutKeys ids={["browser.newTab"]} className="ml-auto shrink-0 pl-4" />
             </DropdownMenuItem>
+            {terminals && (
+              <DropdownMenuItem onSelect={() => void newTerminal(sessionId, "tab")}>
+                <CommandLineIcon className={MARK} />
+                Terminal
+                <ShortcutKeys ids={["terminal.toggle"]} className="ml-auto shrink-0 pl-4" />
+              </DropdownMenuItem>
+            )}
+            {terminals && keptTerminals.length > 0 && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Running terminals</DropdownMenuLabel>
+                {keptTerminals.map((t) => (
+                  <DropdownMenuItem key={t.id} onSelect={() => void bringBack(t.id, sessionId)}>
+                    <TerminalIcon t={t} />
+                    <span className="min-w-0 truncate">{termTitle(t)}</span>
+                    <span className="ml-auto pl-4">
+                      <TerminalMarks t={t} lit={false} />
+                    </span>
+                  </DropdownMenuItem>
+                ))}
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       ) : (

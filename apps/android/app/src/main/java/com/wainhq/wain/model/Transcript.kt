@@ -67,6 +67,11 @@ sealed interface Item {
     /** A prompt typed into the running turn: the reader's own words, kept on screen through a collapse. */
     data class Prompt(override val id: String, val text: String, val from: String?, val images: List<ImageRef>) : Item
     data class Failure(override val id: String, val text: String) : Item
+    /** A command the agent ran in a shared terminal (#270): "Running npm test in Terminal 2 · Open". */
+    data class Terminal(
+        override val id: String, val terminalId: String, val terminal: String, val command: String,
+        val ended: Boolean, val exitCode: Int?, val stopped: Boolean,
+    ) : Item
     /**
      * Where a secret went: a closed card, or a task's ask its bot's chat on another machine draws
      * (`askedName`). Never folded behind tool calls, so it is drawn beside a stretch, not inside it.
@@ -138,7 +143,7 @@ data class Turn(
                 is Item.Group -> out += calls(item.calls)
                 is Item.Prompt -> out += attached(item.images)
                 is Item.Text -> out += shown(item.text)
-                is Item.Failure, is Item.Secret -> {}
+                is Item.Failure, is Item.Secret, is Item.Terminal -> {}
             }
             if (finalLifted && finalText != null) out += shown(finalText)
             // One page per picture: a tap finds it by ref, so a repeat would open on the first.
@@ -235,6 +240,7 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
         is Payload.UserMessage -> if (!p.queued) { abandoned += open; open.clear() }
         else -> {}
     }
+    val terminalEnds = main.mapNotNull { it.payload as? Payload.TerminalCommandEnded }.associateBy { it.commandId }
 
     val turns = mutableListOf<Turn>()
     var current: Turn? = null
@@ -357,6 +363,12 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
                 ensureTurn(e)
                 flushCalls()
                 append(Item.Failure(e.id, p.message))
+            }
+            is Payload.TerminalCommand -> {
+                ensureTurn(e)
+                flushCalls()
+                val end = terminalEnds[p.commandId]
+                append(Item.Terminal(e.id, p.terminalId, p.terminal, p.command, end != null, end?.exitCode, end?.stopped == true))
             }
             is Payload.TurnCompleted -> {
                 ensureTurn(e)

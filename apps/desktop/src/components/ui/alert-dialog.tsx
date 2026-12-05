@@ -120,14 +120,19 @@ function AlertDialogAction({
   )
 }
 
+/// `variant="default"` fills it, for a dialog whose safe answer is also the
+/// expected one; a class can't, since `outline`'s dark fill outlives a merge.
 function AlertDialogCancel({
   className,
+  variant = "outline",
   ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Cancel>) {
+}: React.ComponentProps<typeof AlertDialogPrimitive.Cancel> & {
+  variant?: "default" | "outline"
+}) {
   return (
     <AlertDialogPrimitive.Cancel
       className={cn(
-        buttonVariants({ variant: "outline", size: "sm" }),
+        buttonVariants({ variant, size: "sm" }),
         "text-ui",
         className
       )}

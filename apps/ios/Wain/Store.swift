@@ -124,6 +124,8 @@ final class Store {
     let cloud = CloudModel()
     /// Server sessions' own browsers, watched and driven (#168).
     let browsers = ServerBrowsers()
+    /// Sessions' terminals, and the ones on screen here (#271).
+    let terminals = TerminalHub()
     /// Each server's bots: any server can hold them (#887).
     private(set) var bots: [UUID: [Bot]] = [:] { didSet { keepList() } }
     /// Servers whose index was read since this launch: before that, an empty list
@@ -199,6 +201,7 @@ final class Store {
         }
         for s in servers where s.on { start(s) }
         watchNetwork()
+        terminals.bind(self)
     }
 
     /// One server, read through `read` at every connect rather than the
@@ -208,6 +211,7 @@ final class Store {
         home = s.id
         start(s, read: read, client: "island")
         watchNetwork()
+        terminals.bind(self)
     }
 
     /// The network coming back retries every server at once, rather than each
@@ -1665,6 +1669,7 @@ final class Store {
 
     private func handle(_ server: UUID, _ name: String, _ data: Data) {
         browsers.handle(server, name, data, connection: connections[server])
+        terminals.handle(server, name, data, connection: connections[server])
         let decoder = JSONDecoder()
         switch name {
         case "agent_event":

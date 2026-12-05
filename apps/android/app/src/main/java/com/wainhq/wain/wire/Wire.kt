@@ -60,6 +60,8 @@ data class Welcome(
      * `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
      */
     val alerts: Int? = null,
+    /** It holds built-in terminals (`terminal_*`, #270): the session's terminal button shows (#271). */
+    val terminals: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)
@@ -406,6 +408,9 @@ sealed interface Payload {
     data class Reaction(val messageId: String, val emoji: String, val byUser: Boolean = false) : Payload
     /** A task moved to another agent (#1417), wherever it was picked. Draws nothing. */
     data class AgentSwitched(val from: String?, val to: String) : Payload
+    /** The agent ran a command in a shared terminal (#270): a row that opens it. */
+    data class TerminalCommand(val commandId: String, val terminalId: String, val terminal: String, val command: String) : Payload
+    data class TerminalCommandEnded(val commandId: String, val exitCode: Int?, val stopped: Boolean) : Payload
     data class Other(val type: String) : Payload
 
     /** Superseded or running counters the server never logs either. */
@@ -472,6 +477,10 @@ sealed interface Payload {
                 ),
             )
             "cloud_github_lost" -> CloudGitHubLostLine(decodeOrNull<CloudGitHubLost>(o) ?: return null)
+            "terminal_command" -> TerminalCommand(
+                o["commandId"].str ?: return null, o["terminalId"].str ?: return null, o["terminal"].str ?: "Terminal", o["command"].str ?: return null,
+            )
+            "terminal_command_ended" -> TerminalCommandEnded(o["commandId"].str ?: return null, o["exitCode"].int, o["stopped"].bool ?: false)
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)

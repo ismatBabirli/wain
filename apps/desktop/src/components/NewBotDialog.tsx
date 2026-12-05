@@ -1,25 +1,32 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
+import { BotCloudChips, BotMachinePickers } from "@/components/BotCloudPickers";
 import { GroupPicker } from "@/components/BotGroups";
-import ServerFilledIcon from "@/components/icons/ServerFilledIcon";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { CloudIcon } from "@/components/WainIcons";
 import PermissionSelector, { offersPermissionModes } from "@/components/composer/PermissionSelector";
 import { DEFAULT_AVATAR, HUES, SHAPES, swatch } from "@/lib/botAvatar";
 import { trackFeature } from "@/lib/analytics";
 import { botSections, groupsOn, refreshBots, serverOfBot, useBots } from "@/lib/bots";
+import { sizeLabel, useBotCloudState } from "@/lib/cloud";
+import { botCloudShown, cloudBotMachine, resizeCloudBot, type BotCloudPick, type CloudBotAsk } from "@/lib/cloudBots";
 import { stanceFor } from "@/lib/permission";
-import { serverName, useServers } from "@/lib/servers";
-import { invoke, LOCAL, type ServerId } from "@/lib/transport";
+import { resumeBoat } from "@/lib/boat";
+import { serverConnected, serverName, useServers, wokenBySend } from "@/lib/servers";
+import { invoke, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type {
   ApprovalPolicy,
@@ -57,6 +64,7 @@ export default function NewBotDialog({
   picker,
   pick,
   onStarted,
+  onCloudStart,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -71,6 +79,9 @@ export default function NewBotDialog({
   picker: ReactNode;
   pick: BotPick;
   onStarted: (chat: SessionIndexItem) => void;
+  /// Create with Cloud picked (#258): the dialog closes at once and the start
+  /// runs in the bot's own chat, its steps drawn there.
+  onCloudStart: (ask: Omit<CloudBotAsk, "key">) => void;
 }) {
   const [name, setName] = useState("");
   const [avatar, setAvatar] = useState<Avatar>(DEFAULT_AVATAR);
@@ -91,6 +102,15 @@ export default function NewBotDialog({
   // Where the bot lives, which is what says whether it can be grouped.
   const home = editing ? serverOfBot(editing) : server;
   useServers();
+  const cloudState = useBotCloudState();
+  const offersCloud = botCloudShown(cloudState) ? cloudState : null;
+  const [cloud, setCloud] = useState<BotCloudPick | null>(null);
+  // An edited bot's own Cloud machine, whose size alone moves (#258).
+  const machine = editing ? cloudBotMachine(home) : null;
+  const machineOrg = machine && offersCloud?.orgs.find((o) => o.id === machine.org.id);
+  const [size, setSize] = useState<string | null>(null);
+  // A size change while the bot works restarts its machine, which is asked first.
+  const [restartAsk, setRestartAsk] = useState<string | null>(null);
 
   // Filled in once per opening: refilled on every change, an index update
   // landing mid-edit would put the reader's pick back. One made before there
@@ -110,6 +130,7 @@ export default function NewBotDialog({
       setName(editing.name);
       setAvatar(editing.avatar ?? DEFAULT_AVATAR);
     }
+    setSize(null);
   }, [open, editing, chat]);
 
   const shut = () => {
@@ -118,6 +139,8 @@ export default function NewBotDialog({
     setAvatar(DEFAULT_AVATAR);
     setError(null);
     setMade(null);
+    setCloud(null);
+    setRestartAsk(null);
   };
 
   // Held open while a save or create is in flight: closed and reopened
@@ -127,8 +150,22 @@ export default function NewBotDialog({
     else if (!busy) shut();
   };
 
-  const save = async (bot: Bot) => {
+  /// Restarts the bot's machine at the size picked. Busy, nothing changes and
+  /// the confirm asks; `restart` is its Restart.
+  const resize = async (restart: boolean): Promise<boolean> => {
+    if (!machine || !size || size === machine.size) return true;
+    const answer = await resizeCloudBot(machine.id, size, restart);
+    if (answer.busy) {
+      setRestartAsk(answer.busy);
+      return false;
+    }
+    return true;
+  };
+
+  const save = async (bot: Bot, restart = false) => {
     const at = serverOfBot(bot);
+    // A paused bot's machine is asked back first, as a send would.
+    if (wokenBySend(at) && !serverConnected(at)) await resumeBoat(at);
     const stance = harness && stanceFor(harness, permissionMode);
     const moved = harness && seeded.current !== null && stance !== stanceFor(harness, seeded.current);
     // Sent only when changed, and empty to take it out, as `edit_bot` reads it.
@@ -140,6 +177,8 @@ export default function NewBotDialog({
     );
     await refreshBots(at);
     if (regrouped && group) trackFeature("bot_grouped");
+    // Last: a resize restarts the machine, and nothing reaches it until it is back.
+    return resize(restart);
   };
 
   const create = async () => {
@@ -159,13 +198,26 @@ export default function NewBotDialog({
     );
   };
 
-  const submit = async () => {
+  const submit = async (restart = false) => {
     if (!name.trim() || busy) return;
+    if (!editing && cloud) {
+      onCloudStart({
+        name: name.trim(),
+        avatar,
+        pick: cloud,
+        group,
+        harness: pick.harness,
+        agent: { ...pick, permissionMode: stanceFor(pick.harness, permissionMode) },
+      });
+      shut();
+      return;
+    }
     setBusy(true);
     try {
       let chat: SessionIndexItem | undefined;
-      if (editing) await save(editing);
-      else chat = await create();
+      if (editing) {
+        if (!(await save(editing, restart))) return;
+      } else chat = await create();
       shut();
       if (chat) onStarted(chat);
     } catch (e) {
@@ -238,12 +290,53 @@ export default function NewBotDialog({
           ))}
         </div>
 
+        <div className="flex flex-col items-center gap-1">
+          {/* The machine on a row of its own where it is Cloud, as drawn. */}
+          {(cloud || machine) && (
+            <div className="flex flex-wrap items-center justify-center gap-1">
+              {editing && machine ? (
+                <>
+                  <span className="flex h-7 items-center gap-1.5 px-1.5 text-ui">
+                    <CloudIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    Cloud
+                  </span>
+                  {offersCloud && machineOrg && (
+                    <BotCloudChips
+                      state={offersCloud}
+                      pick={{ org: machineOrg, size: size ?? machine.size }}
+                      onChange={(next) => setSize(next.size)}
+                      disabled={busy}
+                      orgLocked
+                    />
+                  )}
+                </>
+              ) : (
+                <BotMachinePickers
+                  state={offersCloud}
+                  server={server}
+                  onServerChange={onServerChange}
+                  cloud={cloud}
+                  onCloudChange={setCloud}
+                  disabled={busy || !!made}
+                />
+              )}
+            </div>
+          )}
         <div className="flex flex-wrap items-center justify-center gap-1">
           {!editing && (
             <>
               {/* Locked from Create on: the bot lives on the server it was
                   made on, and a retry starts that one. */}
-              <ServerPicker value={server} onChange={onServerChange} disabled={busy || !!made} />
+              {!cloud && (
+                <BotMachinePickers
+                  state={offersCloud}
+                  server={server}
+                  onServerChange={onServerChange}
+                  cloud={cloud}
+                  onCloudChange={setCloud}
+                  disabled={busy || !!made}
+                />
+              )}
               {picker}
             </>
           )}
@@ -259,6 +352,7 @@ export default function NewBotDialog({
             onChange={setGroup}
           />
         </div>
+        </div>
 
         {error && <p className="text-ui text-destructive">{error}</p>}
 
@@ -271,53 +365,25 @@ export default function NewBotDialog({
           </Button>
         </div>
       </DialogContent>
+      <AlertDialog open={!!restartAsk} onOpenChange={(next) => !next && setRestartAsk(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{editing?.name} is working</AlertDialogTitle>
+            <AlertDialogDescription>Restart its machine at {sizeLabel(size ?? "")} now?</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setRestartAsk(null);
+                void submit(true);
+              }}
+            >
+              Restart
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
-  );
-}
-
-/// Which server the bot is made on: This Mac and every remote turned on, an
-/// unreachable one disabled. Draws nothing with no remote to choose from.
-function ServerPicker({
-  value,
-  onChange,
-  disabled,
-}: {
-  value: ServerId;
-  onChange: (server: ServerId) => void;
-  disabled: boolean;
-}) {
-  // A relayed machine leaves the list with its server's last bot task there,
-  // and would take the bot with it.
-  const remotes = useServers().filter((s) => s.on && !s.via);
-  if (remotes.length === 0) return null;
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          disabled={disabled}
-          aria-label="Server"
-          className="max-w-40 gap-1.5 px-1.5 text-ui text-muted-foreground"
-        >
-          <ServerFilledIcon className="size-3.5 shrink-0" />
-          <span className="truncate">{serverName(value)}</span>
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-auto max-w-96 min-w-40">
-        <DropdownMenuRadioGroup value={value} onValueChange={onChange}>
-          <DropdownMenuRadioItem value={LOCAL} className="text-ui">
-            {serverName(LOCAL)}
-          </DropdownMenuRadioItem>
-          {remotes.map((s) => (
-            <DropdownMenuRadioItem key={s.id} value={s.id} disabled={s.status !== "connected"} className="text-ui">
-              <span className="truncate">{s.name}</span>
-              {s.status !== "connected" && <span className="ml-auto shrink-0 pl-3 opacity-70">disconnected</span>}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
   );
 }

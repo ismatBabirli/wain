@@ -1,5 +1,15 @@
 package com.wainhq.wain.ui
 
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.font.FontFamily
+import com.wainhq.wain.store.TerminalState
+import com.wainhq.wain.model.ExtraKey
 import com.wainhq.wain.store.listedServers
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -119,6 +129,8 @@ private sealed interface Page {
     data object Servers : Page
     data class Server(val id: String) : Page
     data object Privacy : Page
+    data object Terminal : Page
+    data object ExtraKeys : Page
     data object Licences : Page
     data object Secrets : Page
     data object Cloud : Page
@@ -153,6 +165,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
                 SettingsRow("Dictation", icon = { Icon(Icons.Outlined.Mic, null, Modifier.size(20.dp), tint = Wain.secondary) }, onClick = dictation)
                 SettingsRow("Notifications", icon = { Icon(Icons.Outlined.Notifications, null, Modifier.size(20.dp), tint = Wain.secondary) },
                     value = if (com.wainhq.wain.push.Push.enabled && com.wainhq.wain.push.Push.available) "On" else "Off", onClick = notifications)
+                SettingsRow("Terminal", icon = { Icon(Icons.Outlined.Terminal, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Terminal) }
                 SettingsRow("Privacy", icon = { Icon(Icons.Outlined.PrivacyTip, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Privacy) }
                 OpenBotRow()
                 SettingsRow("Vault", icon = { Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Secrets) }
@@ -165,6 +178,8 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
         }
         is Page.Server -> ServerDetail(page.id, ::pop)
         Page.Privacy -> SettingsPage("Privacy", ::pop) { Privacy() }
+        Page.Terminal -> SettingsPage("Terminal", ::pop) { TerminalSettings { pages.add(Page.ExtraKeys) } }
+        Page.ExtraKeys -> SettingsPage("Extra keys", ::pop) { ExtraKeysSettings() }
         Page.Secrets -> SecretsSettings(::pop)
         Page.Cloud -> CloudSettings(::pop, repos = { pages.add(Page.CloudRepos(it)) }, project = { pages.add(Page.CloudProjectPage(it)) },
             addProject = { server, org -> pages.add(Page.CloudAddProject(server, org)) })
@@ -271,6 +286,102 @@ private fun Privacy() {
             },
             style = Wain.Font.footnote.copy(color = Wain.tertiary),
         )
+    }
+}
+
+/** The built-in terminal on this phone (#271): text size, cursor, blink, and which extra keys the row holds. */
+@Composable
+private fun TerminalSettings(keys: () -> Unit) {
+    val t = LocalStore.current.terminals
+    val size = if (t.fontSize == 0f) TerminalState.BASE_SIZE else t.fontSize
+    fun set(v: Float) = t.saveFont(v.coerceIn(TerminalState.RANGE))
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RowGroup {
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Text size", style = Wain.Font.body)
+                    Text("${size.toInt()} sp. ${if (t.fontSize == 0f) "Starts at your phone's text size. " else ""}Pinch the terminal to change it.",
+                        style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                }
+                IconButton({ set(size - 1) }, enabled = size > TerminalState.RANGE.start) { Icon(Icons.Filled.Remove, "Smaller", tint = Wain.text) }
+                IconButton({ set(size + 1) }, enabled = size < TerminalState.RANGE.endInclusive) { Icon(Icons.Filled.Add, "Larger", tint = Wain.text) }
+            }
+            if (t.fontSize != 0f) {
+                RowDivider()
+                SettingsRow("Follow my phone's text size", trailing = false) { t.saveFont(0f) }
+            }
+        }
+        GroupLabel("Cursor and keys")
+        RowGroup {
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Cursor", Modifier.weight(1f), style = Wain.Font.body)
+                Row(Modifier.clip(RoundedCornerShape(Wain.Radius.sm)).background(Wain.tile).padding(2.dp)) {
+                    for ((id, label) in listOf("block" to "Block", "bar" to "Bar", "underline" to "Underline")) {
+                        val on = t.cursor == id
+                        Text(label, Modifier.clip(RoundedCornerShape(Wain.Radius.sm - 2.dp)).background(if (on) Wain.raised else Color.Transparent)
+                            .clickable { t.saveCursor(id) }.semantics { selected = on }.padding(horizontal = 10.dp, vertical = 6.dp),
+                            style = Wain.Font.footnoteStrong.copy(color = if (on) Wain.text else Wain.secondary))
+                    }
+                }
+            }
+            RowDivider()
+            SwitchRow("", t.blink, content = { SwitchLabel("Blink", if (t.blink) "On. Removed animations keep it still." else "Off. A still cursor is easier to find.") }) { t.saveBlink(it) }
+            RowDivider()
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(onClick = keys).padding(start = 16.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Extra keys", style = Wain.Font.body)
+                    Text(ExtraKey.parse(t.keys).joinToString(" ") { it.label }, style = Wain.Font.footnote.copy(color = Wain.tertiary, fontFamily = FontFamily.Monospace),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Chevron(false)
+            }
+        }
+        GroupLabel("Extra keys picks the keys above the keyboard and their order. These apply to this phone only.")
+    }
+}
+
+/** The key row's keys in order: move one up or down, hide it, or bring a hidden one back. */
+@Composable
+private fun ExtraKeysSettings() {
+    val t = LocalStore.current.terminals
+    val shown = ExtraKey.parse(t.keys)
+    val hidden = ExtraKey.entries.filter { it !in shown }
+    fun save(list: List<ExtraKey>) = t.saveKeys(if (list == ExtraKey.defaults) "" else ExtraKey.save(list))
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        GroupLabel("In the row")
+        RowGroup {
+            shown.forEachIndexed { i, k ->
+                if (i > 0) RowDivider()
+                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(k.label, Modifier.padding(end = 8.dp).widthIn(min = 48.dp), style = Wain.Font.body.copy(fontFamily = FontFamily.Monospace), softWrap = false)
+                    Text(k.spoken, Modifier.weight(1f), style = Wain.Font.body.copy(color = Wain.secondary))
+                    IconButton({ save(shown.toMutableList().apply { add(i - 1, removeAt(i)) }) }, enabled = i > 0) {
+                        Icon(Icons.Filled.KeyboardArrowUp, "Move ${k.spoken} up", tint = if (i > 0) Wain.text else Wain.tertiary)
+                    }
+                    IconButton({ save(shown.toMutableList().apply { add(i + 1, removeAt(i)) }) }, enabled = i < shown.lastIndex) {
+                        Icon(Icons.Filled.KeyboardArrowDown, "Move ${k.spoken} down", tint = if (i < shown.lastIndex) Wain.text else Wain.tertiary)
+                    }
+                    IconButton({ save(shown - k) }, enabled = shown.size > 1) { Icon(Icons.Filled.Close, "Hide ${k.spoken}", tint = Wain.secondary) }
+                }
+            }
+        }
+        if (hidden.isNotEmpty()) {
+            GroupLabel("Hidden")
+            RowGroup {
+                hidden.forEachIndexed { i, k ->
+                    if (i > 0) RowDivider()
+                    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { save(shown + k) }.padding(start = 16.dp, end = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(k.label, Modifier.padding(end = 8.dp).widthIn(min = 48.dp), style = Wain.Font.body.copy(fontFamily = FontFamily.Monospace), softWrap = false)
+                        Text(k.spoken, Modifier.weight(1f), style = Wain.Font.body.copy(color = Wain.secondary))
+                        Icon(Icons.Filled.Add, "Show ${k.spoken}", Modifier.size(20.dp), tint = Wain.text)
+                    }
+                }
+            }
+        }
+        if (t.keys.isNotEmpty()) RowGroup { SettingsRow("Reset to the default keys", trailing = false) { t.saveKeys("") } }
     }
 }
 

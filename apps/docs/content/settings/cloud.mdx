@@ -41,6 +41,17 @@ Once the month has spent anything, the **Usage** card shows it in dollars and ho
 
 Wain tells owners and admins once when the organization reaches 80% of its month and when it reaches $0, and anyone with a Cloud task there 7 days and 1 day before its saved work is deleted. A member whose task paused at $0 hears about that too. Each shows once: as a card in the window, or as a notification while Wain is in the background. **Open** goes to this tab. They follow the **Messages to me** switch in [Notifications](/settings/notifications).
 
+## Bots
+
+The **Bots** card shows while your organization is on Plus or Pro, or still has bots on Cloud. Its corner names the month its hours and costs count from.
+
+- **Default size for bots**: the size a new [bot on Cloud](/using-wain/bots#bots-on-wain-cloud) starts at. Owners and admins change it.
+- Each of the organization's bots on Cloud: its face and name, its machine's state and size, and its hours and cost this month, for example "31 h · $3.10".
+
+A bot's **⋯** menu opens its chat or deletes it. A bot started on another device or by someone else is listed, and opened from there. Before its machine is deleted for no plan or credit, the row says when; once deleted, it reads "No Cloud machine" and **Remove** takes it off.
+
+Machines are billed only while awake. They pause after 10 idle minutes.
+
 ## GitHub
 
 The **GitHub** card has three parts.
@@ -115,6 +126,28 @@ To remove a project, open its `⋯` menu and press **Remove project**. Its setup
 ### The no-base notice
 
 When Cloud is picked for a new task and the repo has no base, a line above the composer says so: Cloud tasks start from a bare machine and install as they go. **Start anyway** sends the task. **Set up** opens the project in Settings → Cloud, adding it first if needed. **Don't ask for this project** hides the notice for that repo on this computer.
+
+## Your Boat
+
+Under **Your accounts**, the **Boat** row connects your own [Boat](https://boat.dev) account, so you can run Cloud tasks on machines there, billed by Boat. See [On your own Boat](/using-wain/cloud#on-your-own-boat). It is yours, not the organization's: the row reads the same whichever organization's page is open.
+
+Connect it one of two ways:
+
+- **Use an API key**: paste a key from Boat and press **Save**. **Get a key from Boat** opens Boat's API keys page. Wain checks the key with Boat first; a key Boat refuses is not saved, and the box says "Boat refused the key. Check it and try again."
+- **Sign in with Boat**, where offered: your browser opens Boat to allow Wain, then wainhq.com says "Boat connected" with your Boat account's name. Press **Back to Wain**. If you stop on Boat, nothing changes.
+
+Wain keeps the key or sign-in sealed on wainhq.com and uses it only to make and run your tasks' machines on Boat. It never reaches the desktop app, a phone or a machine.
+
+Once connected, the row reads "Connected as" and your Boat account's name:
+
+- **Test** asks Boat again now.
+- "Couldn't reach Boat" after the name means Boat didn't answer just now. Nothing needs fixing.
+- When Boat stops taking the connection, the row says why in red, "Boat refused the key. It may have been revoked." or "Your Boat sign-in ended.", and offers **Connect again**.
+
+**Remove** disconnects it. When tasks still have machines on your Boat, Wain asks first, listing each task with its machine's state:
+
+- **Remove only** keeps those machines on Boat. The tasks can't reach them until you connect again.
+- **Delete their machines and remove** deletes them on Boat first.
 
 ## On iPhone and Android
 

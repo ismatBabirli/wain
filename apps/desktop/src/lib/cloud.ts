@@ -48,7 +48,8 @@ function subscribe(listener: () => void): () => void {
 }
 
 export function useCloud(): CloudInfo {
-  return useSyncExternalStore(subscribe, () => info);
+  const read = () => info;
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /// Signed in to Wain: the only state in which Cloud can be asked anything.
@@ -83,6 +84,11 @@ export type CloudOrgState = {
   /// Sizes above the plan, each with the plan it needs.
   blocked: Record<string, string>;
   refused: Refusal | null;
+  /// May run a bot on its own Cloud machine (#258): Plus or Pro. Absent from
+  /// a site older than bots on Cloud, which offers none.
+  bots?: boolean;
+  /// The size a new bot on Cloud here starts at.
+  botSize?: string;
 };
 /// `cloud_state`'s answer, as the server passes the site's on.
 export type CloudState = {
@@ -91,6 +97,8 @@ export type CloudState = {
   sizes: CloudSize[];
   defaultSize: string | null;
   lastSize: string | null;
+  /// The size last picked on the reader's own Boat (#260).
+  lastBoatSize?: string | null;
   orgs: CloudOrgState[];
   repo: { slug: string; owner: string; orgIds: string[]; refused: Refusal | null; payer?: string | null } | null;
 };
@@ -102,13 +110,14 @@ const loading = new Set<string>();
 
 /// Asks the server for the picker's state for `repo`, at most once per
 /// `STALE_MS` unless `fresh`. A refusal reads as no Cloud row at all: the site
-/// has no Cloud, or not for this account.
+/// has no Cloud, or not for this account. `ORGS_ALONE` asks with no repo, as
+/// a bot's machine has none.
 export async function loadCloudState(repo: string, fresh = false): Promise<void> {
   const held = states.get(repo);
   if (loading.has(repo) || (!fresh && held && Date.now() - held.at < STALE_MS)) return;
   loading.add(repo);
   try {
-    const state = await invoke<CloudState>("cloud_state", { repo }, LOCAL).catch(() => null);
+    const state = await invoke<CloudState>("cloud_state", repo ? { repo } : {}, LOCAL).catch(() => null);
     states.set(repo, { at: Date.now(), state });
     changed.emit();
   } finally {
@@ -121,10 +130,16 @@ export async function loadCloudState(repo: string, fresh = false): Promise<void>
 export function useCloudState(repo: string | null): CloudState | null {
   const on = useCloud().on;
   useEffect(() => {
-    if (repo && on) void loadCloudState(repo);
+    if (repo !== null && on) void loadCloudState(repo);
   }, [repo, on]);
-  return useSyncExternalStore(subscribe, () => (repo && on ? (states.get(repo)?.state ?? null) : null));
+  const read = () => (repo !== null && on ? (states.get(repo)?.state ?? null) : null);
+  return useSyncExternalStore(subscribe, read, read);
 }
+
+export const ORGS_ALONE = "";
+
+/// The picker's state for a bot's machine: the orgs alone, loaded on first use.
+export const useBotCloudState = (): CloudState | null => useCloudState(ORGS_ALONE);
 
 /// What the Cloud row is for one repo: not drawn, picked from (one payer, or
 /// several to choose between), or greyed with why and what can be done.
@@ -194,8 +209,10 @@ export function startingSize(state: CloudState, org: CloudOrgState): string {
 
 // ── the pick ──────────────────────────────────────────────────────────────────
 
-/// Cloud picked for the next new task in `repo`: who pays and how big.
-export type CloudPick = { repo: string; org: CloudOrgState; size: string };
+/// Cloud picked for the next new task in `repo`: who pays and how big, or
+/// with `host` the reader's own Boat (#260), which Boat bills and `org`'s
+/// GitHub access clones.
+export type CloudPick = { repo: string; org: CloudOrgState; size: string; host?: "boat" };
 let pick: CloudPick | null = null;
 
 export function setCloudPick(next: CloudPick | null) {
@@ -280,6 +297,7 @@ export type CloudStart = {
   repo: string;
   size: string;
   org: { id: string; name: string };
+  host?: "boat";
   /// The agent the task starts, named by the card's last step.
   harness: Harness;
   /// The project's path here, which the task belongs to until it is placed.
@@ -387,6 +405,7 @@ export async function placeCloudTask(args: {
   task: string;
   agent: string;
   sessionId: string;
+  host?: "boat";
 }): Promise<Placed> {
   const placed = await invoke<Placed>("place_cloud_task", { ...args, device: "desktop" }, LOCAL);
   return {
@@ -401,6 +420,7 @@ export async function placeCloudTask(args: {
 /// The phase a task's header draws: the site's, or a client's own while its
 /// wake is out, or the start's while there is no machine yet.
 export type MachinePhase =
+  | "unreachable"
   | "starting"
   | "failed"
   | "awake"
@@ -419,6 +439,7 @@ export function machineOf(server: ServerId): CloudMachine | null {
 /// The header's phase for a machine, from the site's and whether its wake is out.
 export function phaseOf(machine: CloudMachine, waking: boolean): MachinePhase {
   if (machine.phase === "deleted") return "deleted";
+  if (machine.unreachable) return "unreachable";
   if (machine.phase === "saved") return waking ? "restoring" : "saved";
   if (machine.phase === "paused") {
     if (waking) return "waking";
@@ -428,6 +449,7 @@ export function phaseOf(machine: CloudMachine, waking: boolean): MachinePhase {
 }
 
 export const PHASE_LABEL: Record<MachinePhase, string> = {
+  unreachable: "Can't reach",
   starting: "Starting",
   failed: "Couldn't start",
   awake: "Awake",
@@ -458,8 +480,12 @@ export function spentSince(machine: CloudMachine, listedAt: number | null, now: 
   };
 }
 
-/// "Awake 2 h 10 min · $0.43".
-export const awakeLine = (seconds: number, cents: number): string => `Awake ${duration(seconds)} · ${money(cents)}`;
+/// "Awake 2 h 10 min · $0.43", or no cost on a Boat, which bills it.
+export const awakeLine = (seconds: number, cents: number | null): string =>
+  cents === null ? `Awake ${duration(seconds)}` : `Awake ${duration(seconds)} · ${money(cents)}`;
+
+/// Whether a machine is on the reader's own Boat rather than Wain Cloud.
+export const onBoat = (machine: CloudMachine | null | undefined): boolean => machine?.host === "boat";
 
 /// "31 Jan" for a date in this year, "31 Jan 2027" otherwise.
 export function shortDate(iso: string, now = new Date()): string {

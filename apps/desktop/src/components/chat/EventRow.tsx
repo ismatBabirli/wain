@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { LogIn } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
+import CloudBotLineRow from "@/components/chat/CloudBotLine";
 import Reasoning from "@/components/chat/Reasoning";
 import ToolCall from "@/components/chat/ToolCall";
 import UserMessage from "@/components/chat/UserMessage";
@@ -10,10 +11,12 @@ import FileEdits from "@/components/chat/FileEdits";
 import IssueCard from "@/components/chat/IssueCard";
 import MergeCard from "@/components/chat/MergeCard";
 import NotifySetLine from "@/components/chat/NotifySetLine";
+import TerminalCommandRow from "@/components/chat/TerminalCommandRow";
 import { PartyChip, type Party } from "@/components/chat/PartyChip";
 import { useSecretParties } from "@/hooks/useSecretParties";
 import { compactTokens, resetTime } from "@/lib/format";
 import { isModClick } from "@/lib/platform";
+import { cloudLineKind } from "@/lib/cloudBots";
 import { lostParts } from "@/lib/cloudGithub";
 import { restartLine } from "@/lib/restartCut";
 import { cloudServer, serverName } from "@/lib/servers";
@@ -272,6 +275,21 @@ export default function EventRow({
     case "tool_call_completed":
       return null;
 
+    case "terminal_command":
+      return (
+        <TerminalCommandRow
+          sessionId={event.sessionId}
+          terminalId={payload.terminalId}
+          terminalName={payload.terminal}
+          command={payload.command}
+          ended={resultByCallId.get(payload.commandId)}
+        />
+      );
+
+    // Joined into its `terminal_command` row by `buildTranscript`.
+    case "terminal_command_ended":
+      return null;
+
     // Drawn by the `tool_call_started` row it belongs to, via `editsByCallId`
     // — the same bargain `tool_call_completed` makes. A patch with no call to
     // hang off still draws, since losing the diff is worse than a stray row.
@@ -344,8 +362,12 @@ export default function EventRow({
         <LoginAnswer sessionId={event.sessionId} site={payload.site} outcome={payload.outcome} task={payload.task} />
       ) : null;
 
-    case "notice":
-      return <Notice wrap>{payload.text}</Notice>;
+    case "notice": {
+      // A bot's Cloud machine says why it waits, skipped a routine or will
+      // be deleted (#258), each line with its mark.
+      const kind = cloudLineKind(payload.text);
+      return kind ? <CloudBotLineRow line={{ kind, text: payload.text }} /> : <Notice wrap>{payload.text}</Notice>;
+    }
 
     case "cloud_github_lost":
       return <CloudGithubLost repo={payload.repo} reason={payload.reason} message={payload.message} />;
