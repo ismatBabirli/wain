@@ -12,6 +12,10 @@ def open_cloud():
 pair()
 open_cloud()
 check("plorigo/wain", "no Projects card", timeout=30)
+if LARGE:
+    # At 200% the Projects card sits below the fold, and the dump holds only what is on screen.
+    adb("shell", "input", "swipe", "540", "1800", "540", "700", "600")
+    time.sleep(1)
 check("plorigo/wainhq-site", "the building project isn't listed")
 shot("projects-list")
 
@@ -19,6 +23,12 @@ tap("plorigo/wain", exact=True)
 check("Rebuild", "no Rebuild on a ready base")
 shot("projects-setup")
 if LARGE:
+    # Steps and the log must wrap at 200% too.
+    back()
+    adb("shell", "input", "swipe", "540", "1800", "540", "700", "600")
+    tap("plorigo/wainhq-site", exact=True)
+    check("Cancel", "no Cancel on a running build")
+    shot("projects-building")
     print("FAILS", len(fails))
     sys.exit(1 if fails else 0)
 
@@ -27,6 +37,7 @@ check("proof-only-not-a-key", "the value never showed")
 tap("Hide value of STRIPE_SECRET_KEY")
 tap("STRIPE_SECRET_KEY", exact=True)
 check("Value", "no edit sheet")
+tap("Value", exact=True)
 type_text("proof-only-new-value")
 shot("projects-edit-env")
 tap("Save", exact=True)
