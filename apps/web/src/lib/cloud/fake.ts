@@ -60,7 +60,7 @@ export function fakeProvider(plan: Plan) {
         files,
         image: options.image ?? plan.image,
         spec: options.spec,
-        diskGiB: 20,
+        diskGiB: options.diskGiB ?? 20,
         awake: 0,
         tag,
       };
@@ -120,6 +120,13 @@ export function fakeProvider(plan: Plan) {
 
     async resizeDisk(m, gib) {
       enter("resizeDisk", m.id, gib)!.diskGiB = gib;
+    },
+
+    async resize(m, spec) {
+      const h = enter("resize", m.id, spec)!;
+      h.spec = spec;
+      h.state = "starting";
+      return view(h);
     },
 
     async sizes() {

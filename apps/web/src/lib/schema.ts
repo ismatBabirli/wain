@@ -159,16 +159,17 @@ export const wainTables = {
       },
       indexes: [{ fields: ["serverId", "userId"], unique: true }],
     },
-    // One Wain Cloud task's machine (`lib/cloud/`). Its id outlives the
-    // provider's machine under it: a task idle a day is saved as a snapshot,
-    // its machine deleted, and made again from the snapshot at the next
-    // message. Its serve token and heartbeat secret derive from the id.
+    // One Wain Cloud machine (`lib/cloud/`): a task's, or a bot's own (#258).
+    // Its id outlives the provider's machine under it: a task idle a day is
+    // saved as a snapshot, its machine deleted, and made again from the
+    // snapshot at the next message; a bot's only ever pauses. Its serve token
+    // and heartbeat secret derive from the id.
     cloudMachine: {
       modelName: "cloud_machine",
       fields: {
-        // The org holding the repo's GitHub owner, which pays. Restrict: the
-        // row is the only record of a provider machine and its snapshot, so
-        // it goes only after them.
+        // The org holding the repo's GitHub owner, or the bot's org, which
+        // pays. Restrict: the row is the only record of a provider machine and
+        // its snapshot, so it goes only after them.
         organizationId: {
           type: "string",
           required: true,
@@ -182,15 +183,33 @@ export const wainTables = {
           index: true,
           references: { model: "user", field: "id", onDelete: "set null" },
         },
-        // `owner/name` on GitHub.
+        // `task`, one task's machine, or `bot`, a bot's own, which is never
+        // saved for being idle and wakes for its routines.
+        kind: { type: "string", required: true, defaultValue: "task" },
+        // `owner/name` on GitHub; empty for a bot's, which no one repo owns.
         slug: { type: "string", required: true },
         // The repo's GitHub id, which outlives a rename: how the machine finds
         // its project's env (#259). Null on rows from before it was kept.
         repoId: { type: "number", bigint: true, required: false },
         // A `MACHINES` id in `lib/plans.ts`.
         size: { type: "string", required: true },
-        // The task's title at start, for usage lists.
+        // The task's title at start, or the bot's name, kept current by its
+        // machine's heartbeat, for usage lists and the bot's server row.
         title: { type: "string", required: false },
+        // A bot's face, `{shape, hue}`, as its machine last reported it.
+        avatar: { type: "json", required: false },
+        // A bot's next routine, off its heartbeat: a paused bot is woken just
+        // before it. Cleared at every wake until a heartbeat names one again.
+        wakeAt: { type: "date", required: false },
+        // A bot's routines Cloud held back: `{waiting, skipped}`, the time of
+        // one waiting for a free machine and the ones skipped for money, each
+        // with the line its chat shows, until the machine takes them.
+        routines: { type: "json", required: false },
+        // A bot's disk is at its largest and full.
+        diskFull: { type: "boolean", required: true, defaultValue: false },
+        // On a task's machine, the bot's own machine that started it (#258),
+        // which alone may wake or delete it.
+        botId: { type: "string", required: false },
         // `awake`, `paused`, `saved` or `deleted`.
         state: { type: "string", required: true },
         // The provider's machine; null while saved or deleted.
@@ -200,7 +219,8 @@ export const wainTables = {
         saved: { type: "json", required: false },
         // Since when its idle report says idle: starts the pause and save clocks.
         idleSince: { type: "date", required: false },
-        // Why it is paused: `idle`, `silent` or `no_credit`.
+        // Why it is paused: `idle`, `silent`, `no_credit`, or `plan` for a
+        // bot whose org left Plus or Pro.
         pausedFor: { type: "string", required: false },
         // Paused for no credit mid-turn: woken by itself once the org can pay,
         // to finish the turn, and never saved meanwhile.
@@ -216,6 +236,22 @@ export const wainTables = {
         // another account never reaches it.
         boatAccountId: { type: "string", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
+        updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+    },
+    // An org's Cloud choices that aren't billing: the size a bot made on
+    // Cloud starts at (#258). No row reads as every default.
+    cloudSettings: {
+      modelName: "cloud_settings",
+      fields: {
+        organizationId: {
+          type: "string",
+          required: true,
+          unique: true,
+          references: { model: "organization", field: "id", onDelete: "cascade" },
+        },
+        // A `MACHINES` id; null for `DEFAULT_MACHINE`.
+        botSize: { type: "string", required: false },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
     },

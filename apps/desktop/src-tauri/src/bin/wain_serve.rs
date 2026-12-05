@@ -23,6 +23,8 @@ fn main() {
             }
         }
     }
+    // Both set process environment, so they run before the runtime's threads.
+    ade_lib::cloud_machine::prepare();
     #[cfg(unix)]
     ade_lib::cloud_github::prepare();
     serve(port);

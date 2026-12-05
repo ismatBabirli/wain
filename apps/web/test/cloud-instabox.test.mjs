@@ -124,6 +124,22 @@ describe("instabox", () => {
     assert.equal(h.box.machines.get(m.id).diskGiB, 30);
   });
 
+  test("a bot's machine changes size by one restart, running or suspended; a stopped one is resized, then started", async () => {
+    const m = await h.provider.create(FILES, undefined, { spec: { vcpus: 4, memMiB: 8192 } });
+    await h.settle();
+    const resized = await h.provider.resize(await h.provider.get(m.id), { vcpus: 8, memMiB: 16384 });
+    assert.equal(resized.state, "starting");
+    assert.deepEqual(callsTo("PATCH", `/v1/machines/${m.id}`).at(-1).body, { vcpus: 8, memMiB: 16384, apply: "restart" });
+    assert.deepEqual(h.box.machines.get(m.id).spec, { vcpus: 8, memMiB: 16384 });
+    h.box.machines.get(m.id).state = "suspended";
+    await h.provider.resize({ ...(await h.provider.get(m.id)), state: "stopped" }, { vcpus: 2, memMiB: 4096 });
+    assert.deepEqual(callsTo("PATCH", `/v1/machines/${m.id}`).at(-1).body, { vcpus: 2, memMiB: 4096, apply: "restart" });
+    h.box.machines.get(m.id).state = "stopped";
+    await h.provider.resize({ ...(await h.provider.get(m.id)), state: "stopped" }, { vcpus: 4, memMiB: 8192 });
+    assert.deepEqual(callsTo("PATCH", `/v1/machines/${m.id}`).at(-1).body, { vcpus: 4, memMiB: 8192 });
+    assert.equal(callsTo("POST", `/v1/machines/${m.id}/start`).length, 1);
+  });
+
   test("a task's snapshot is restored from by name, and deleted by name", async () => {
     const m = await h.provider.create(FILES);
     await h.settle();

@@ -1704,6 +1704,7 @@ pub async fn summary(bot: Bot) -> wain_proto::BotSummary {
         role: None,
         working: false,
         tasks: Vec::new(),
+        machine: None,
     }
 }
 
@@ -1934,7 +1935,23 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
     if Path::new(&bot.path).starts_with(bots_dir().await?) {
         tokio::fs::remove_dir_all(&bot.path).await.ok();
     }
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if bots.is_empty() && crate::cloud_machine::bot_file().await.is_some() {
+        retire_soon();
+    }
     Ok(())
+}
+
+/// A bot's own Cloud machine (#258) goes with its bot, whichever client
+/// deleted it: a few seconds on, so the delete is answered first.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+fn retire_soon() {
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if let Err(e) = crate::wain_cloud::retire().await {
+            eprintln!("[wain cloud] this machine outlives its bot: {e}");
+        }
+    });
 }
 
 /// A bot chat's inbox row: its newest line — the reader's own message, the
