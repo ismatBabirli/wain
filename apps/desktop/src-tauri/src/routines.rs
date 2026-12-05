@@ -372,6 +372,20 @@ pub async fn add(bot: &bots::Bot, name: &str, prompt: &str, schedule: Schedule, 
     .await
 }
 
+/// When the next routine here is due, of those not paused: what a bot's
+/// Cloud machine tells Cloud, which wakes it just before (#258).
+pub async fn next_due() -> Option<String> {
+    next_of(&list(None).await.ok()?).map(|t| t.to_rfc3339())
+}
+
+fn next_of(list: &[Routine]) -> Option<DateTime<Utc>> {
+    list.iter()
+        .filter(|r| !r.paused)
+        .filter_map(|r| DateTime::parse_from_rfc3339(r.next_run.as_deref()?).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .min()
+}
+
 /// Every routine, or one bot's.
 pub async fn list(bot_id: Option<&str>) -> Result<Vec<Routine>> {
     let _guard = LOCK.lock().await;
@@ -701,6 +715,19 @@ async fn fire(
         record(&routine.id, result("skipped", Some("The bot has no chat".into())), None, sink).await;
         return Ok(());
     };
+    // A bot's Cloud machine slept through the slot because its org couldn't
+    // pay (#258): the run is skipped, and the chat says why.
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if let Some((slot, _)) = late {
+        if let Some(line) = crate::cloud_machine::routine_skipped(slot.with_timezone(&Utc)).await {
+            record(&routine.id, result("skipped", Some(line.clone())), None, sink).await;
+            let payload = crate::events::AgentEventPayload::Notice { text: line, model: None };
+            if let Err(e) = crate::session::manager().post_event(&chat.session_id, chat.harness, payload, sink).await {
+                eprintln!("[routine {}] {e:#}", routine.id);
+            }
+            return Ok(());
+        }
+    }
     let when = match late {
         Some((slot, by)) => format!(
             " This run is {} late: it was due {}, while the machine was asleep or Wain was not running. Judge what is still worth reporting.",
@@ -976,6 +1003,36 @@ mod tests {
         assert_eq!(s(None, Some("9am"), None), "Daily at 09:00");
         assert_eq!(s(None, Some("9am"), Some("weekdays")), "Weekdays at 09:00");
         assert_eq!(s(None, Some("9am"), Some("mon,wed")), "Mon, Wed at 09:00");
+    }
+
+    /// What a bot's Cloud machine reports: its soonest routine not paused.
+    #[test]
+    fn the_next_due_is_the_soonest_not_paused() {
+        let routine = |next: Option<&str>, paused: bool| Routine {
+            id: "r".into(),
+            bot_id: "b".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            schedule: Schedule::default(),
+            check: None,
+            paused,
+            created: "2026-12-01T00:00:00Z".into(),
+            next_run: next.map(str::to_string),
+            last_result: None,
+            check_hash: None,
+            check_failing: false,
+            run_session: None,
+            run_is_retry: false,
+            retry_due: false,
+        };
+        let list = [
+            routine(Some("2026-12-05T09:00:00+03:00"), false),
+            routine(Some("2026-12-05T05:00:00Z"), true),
+            routine(Some("2026-12-05T07:30:00Z"), false),
+            routine(None, false),
+        ];
+        assert_eq!(next_of(&list).unwrap().to_rfc3339(), "2026-12-05T06:00:00+00:00");
+        assert_eq!(next_of(&list[1..2]), None, "a paused routine wakes nothing");
     }
 
     #[test]

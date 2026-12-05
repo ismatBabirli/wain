@@ -42,11 +42,14 @@ export async function fakeInstabox({
   let drops = 0;
   let onExec = null;
   const now = () => new Date().toISOString();
+  // The counter's own digits end each id: the pattern alone repeats every 32
+  // mints, and a repeated snapshot id replaced the image a later create needs.
   const mint = (prefix, len) => {
     n++;
+    const tail = n.toString(32).replace(/./g, (d) => alphabet[parseInt(d, 32)]);
     let id = prefix;
-    for (let i = 0; i < len; i++) id += alphabet[(n * 7 + i * 5) % alphabet.length];
-    return id;
+    for (let i = 0; i < len - tail.length; i++) id += alphabet[(n * 7 + i * 5) % alphabet.length];
+    return id + tail;
   };
 
   function add(fields) {
@@ -181,9 +184,16 @@ export async function fakeInstabox({
         if (freePlan) return fail(res, 403, "spec_not_allowed", "a free machine's disk is fixed");
         m.diskGiB = body.persistentDiskGiB;
       }
+      if (body.apply !== undefined && body.apply !== "restart") return fail(res, 400, "bad_request", "apply takes restart");
       if (body.vcpus !== undefined || body.memMiB !== undefined) {
-        if (m.state !== "stopped") return fail(res, 409, "machine_not_stopped");
+        // A running or paused machine resizes only by one restarting operation.
+        if (m.state !== "stopped" && body.apply !== "restart") return fail(res, 409, "machine_not_stopped");
         m.spec = { vcpus: body.vcpus, memMiB: body.memMiB };
+        if (m.state !== "stopped") {
+          m.state = "starting";
+          const op = operation(m.id, "resize");
+          return ok(res, 202, op);
+        }
       }
       return ok(res, 200, view(m));
     }

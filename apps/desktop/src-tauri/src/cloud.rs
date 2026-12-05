@@ -157,6 +157,11 @@ pub struct Listed {
     /// Its own serve token, derived per machine.
     #[serde(default)]
     pub token: Option<String>,
+    /// Set on a bot's own machine (#258), which the server that made the bot
+    /// keeps as a machine of its own (`Saved::cloud_machine`): never a task's
+    /// connection, nor one a settle deletes.
+    #[serde(default)]
+    pub bot: Option<Value>,
 }
 
 impl Listed {

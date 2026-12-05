@@ -199,10 +199,11 @@ pub async fn run(port: u16) -> Result<()> {
     // A login shell, which a heavy profile makes slow, so not before the bind.
     // The heartbeat and the keys are the only readers.
     let beat_home = home.clone();
+    let beat_sink = sink.clone();
     tokio::spawn(async move {
         if let Some(sandbox) = crate::cloud_machine::sandbox().await {
             tokio::spawn(crate::cloud_agents::keep_keys());
-            crate::cloud_machine::heartbeat(beat_home, sandbox).await;
+            crate::cloud_machine::heartbeat(beat_home, sandbox, beat_sink).await;
         }
     });
 

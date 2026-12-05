@@ -36,6 +36,8 @@ unicode-segmentation = "1"
 
 anyhow = "1.0.105"
 chrono = "0.4"
+# Already in the tree through chrono; names the zone a bot's routines keep on Cloud.
+iana-time-zone = "0.1"
 tokio = { version = "1", features = ["full"] }
 # `v7` for session ids, which want to sort by creation. `v4` for the analytics
 # install id, which wants to say nothing at all — v7 embeds the moment it was

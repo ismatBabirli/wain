@@ -182,7 +182,8 @@ export async function machineKeys(vault: Vault, row: Row): Promise<{ env: Record
     if (key === null) console.error(`cloud ${row.id}: a sealed ${p.id} key would not open`);
     else env[p.env] = key;
   }
-  return { env, project: await taskEnv(vault, row.organizationId, row.repoId, row.slug) };
+  // A bot's machine has no one repo, so no project's env.
+  return { env, project: row.kind === "bot" ? {} : await taskEnv(vault, row.organizationId, row.repoId, row.slug) };
 }
 
 /// A machine saying how its agent's own sign-in ended, `{agent, outcome}`,

@@ -245,6 +245,10 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused }
     async resizeDisk() {
       throw new ProviderError(409, "not_resized", "A Boat machine's disk comes with its size.");
     },
+    /// Only a bot's machine is resized, and a bot runs on Wain Cloud alone.
+    async resize() {
+      throw new ProviderError(409, "not_resized", "A machine on your Boat keeps the size it was made at.");
+    },
 
     /// The sizes this account may create now, of Cloud's three.
     async sizes() {

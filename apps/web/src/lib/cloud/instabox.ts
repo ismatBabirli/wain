@@ -211,6 +211,8 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       return b ? machine(b) : null;
     },
 
+    /// `diskGiB` is left out: Instabox makes every disk at its size's own
+    /// (20 GiB) and refuses any other at create, so a bot's starts there.
     async create(files, tag, options = {}) {
       const meta = tag ? { [CLOUD.key]: CLOUD.value, [TAG]: tag } : { [CLOUD.key]: CLOUD.value };
       const { from, locked } = await source(options.image ?? plan.image);
@@ -286,6 +288,20 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
 
     async resizeDisk(m, gib) {
       await api("PATCH", `/v1/machines/${m.id}`, { persistentDiskGiB: gib });
+    },
+
+    /// A running or paused machine is stopped, resized and started by one
+    /// `resize` operation (`apply: restart`); a stopped one takes the size
+    /// and is started.
+    async resize(m, spec) {
+      const size = { vcpus: spec.vcpus, memMiB: spec.memMiB };
+      if (m.state === "stopped" && (await api<Box>("GET", `/v1/machines/${m.id}`)).state === "stopped") {
+        await api("PATCH", `/v1/machines/${m.id}`, size);
+        await api("POST", `/v1/machines/${m.id}/start`, {});
+      } else {
+        await api("PATCH", `/v1/machines/${m.id}`, { ...size, apply: "restart" });
+      }
+      return { ...m, state: "starting" };
     },
 
     /// The workspace's `allowedSpecs`, read at most every ten minutes.
