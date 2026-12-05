@@ -61,6 +61,9 @@ pub struct Placed {
 /// else the one remembered, else the only one holding it. Refused with the
 /// picker's lines where none holds it or two do and none is named.
 fn payer(state: &Value, org: Option<&str>) -> Result<Option<String>, String> {
+    if state["signedIn"] == false {
+        return Err(cloud::SIGNED_OUT.into());
+    }
     let repo = &state["repo"];
     if let Some(no) = repo["refused"]["message"].as_str() {
         return Err(no.into());
@@ -135,7 +138,10 @@ pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
     };
     let org = match payer(&state, p.org.as_deref()) {
         Ok(org) => org,
-        Err(line) => return Err(failed(sink, &p, "machine", "choose_org", line)),
+        Err(line) => {
+            let code = if line == cloud::SIGNED_OUT { "signed_out" } else { "choose_org" };
+            return Err(failed(sink, &p, "machine", code, line));
+        }
     };
     let size = p.size.clone().or(cloud::picks().await.size);
     let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent, "host": p.host });
@@ -143,7 +149,7 @@ pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
         Ok(machine) => machine,
         Err(r) => return Err(failed(sink, &p, "machine", reason(&r), r.message.clone())),
     };
-    let id = match adopt(&machine.id, true).await {
+    let id = match adopt(&machine.id).await {
         Ok(id) => id,
         Err(line) => return Err(failed(sink, &p, "machine", "unreachable", line)),
     };
@@ -174,27 +180,25 @@ pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
     Ok(Placed { machine: id, path, projects })
 }
 
-/// Makes Cloud machine `sandbox` one of this server's machines and waits until
-/// it answers: through the app while it is open, else here. `fresh` for a
-/// machine just made, which the app deletes again if it never answers.
-async fn adopt(sandbox: &str, fresh: bool) -> Result<String, String> {
-    let cmd = if fresh { "start_cloud_machine" } else { "wake_cloud_machine" };
-    match crate::serve::host_call(cmd, json!({ "sandbox": sandbox })).await {
-        Some(Ok(id)) if fresh => return Ok(id.as_str().unwrap_or_default().to_string()),
-        Some(Ok(_)) => return row_of(sandbox).await.ok_or_else(|| "Wain Cloud no longer has that machine.".into()),
-        Some(Err(e)) => return Err(e.as_str().map(String::from).unwrap_or_else(|| e.to_string())),
+/// Makes Cloud machine `sandbox`, just made, one of this server's machines
+/// and waits until it answers: through the app while it is open, else here.
+/// One that never answers is deleted again.
+async fn adopt(sandbox: &str) -> Result<String, String> {
+    match crate::serve::host_call("start_cloud_machine", json!({ "sandbox": sandbox })).await {
+        Some(Ok(id)) => return Ok(id.as_str().unwrap_or_default().to_string()),
+        Some(Err(e)) => return Err(host_error(e)),
         None => {}
     }
     let reached = reach_here(sandbox).await;
-    if reached.is_err() && fresh {
+    if reached.is_err() {
         let _ = cloud::delete(sandbox).await;
     }
     reached
 }
 
-/// The id of the machine row for `sandbox` in this server's list.
-async fn row_of(sandbox: &str) -> Option<String> {
-    machines::load().await.into_iter().find(|s| s.cloud.as_deref() == Some(sandbox)).map(|s| s.id)
+/// The line an app's failed host call answered with.
+fn host_error(e: Value) -> String {
+    e.as_str().map(String::from).unwrap_or_else(|| e.to_string())
 }
 
 /// With no app to hold the connection: waits for the machine's address, writes
@@ -266,9 +270,13 @@ pub async fn wake(sandbox: String) -> Result<Value, String> {
         return Err("That isn't a Wain Cloud machine.".into());
     }
     let started = std::time::Instant::now();
-    if crate::serve::host_call("wake_cloud_machine", json!({ "sandbox": sandbox })).await.is_none() {
-        cloud::resume(&sandbox).await?;
-        adopt(&sandbox, false).await?;
+    match crate::serve::host_call("wake_cloud_machine", json!({ "sandbox": sandbox })).await {
+        Some(Ok(_)) => {}
+        Some(Err(e)) => return Err(host_error(e)),
+        None => {
+            cloud::resume(&sandbox).await?;
+            reach_here(&sandbox).await?;
+        }
     }
     crate::analytics::track("cloud_woken", json!({ "seconds": started.elapsed().as_secs() }));
     Ok(json!({ "phase": "awake" }))
@@ -326,5 +334,7 @@ mod tests {
         let mut s = state(&[], None);
         s["repo"]["refused"] = json!({ "code": "no_org", "message": "Connect plorigo's GitHub to use Cloud." });
         assert_eq!(payer(&s, None), Err("Connect plorigo's GitHub to use Cloud.".into()));
+        let out = json!({ "signedIn": false, "orgs": [], "repo": null });
+        assert_eq!(payer(&out, Some("Plorigo")), Err(cloud::SIGNED_OUT.into()));
     }
 }

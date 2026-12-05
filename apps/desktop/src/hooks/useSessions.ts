@@ -186,6 +186,10 @@ const lastIndex = new Map<string, SessionIndexItem[]>();
 /// the kept ones must stand (`keptRow`'s `before`).
 const keptBefore = new Map<string, SessionIndexItem>();
 
+/// The row of each Cloud task still starting, or failed, which no server holds
+/// until its agent starts (handleSendMsg), so a read of This Mac can't drop it.
+const startingRows = new Map<string, SessionIndexItem>();
+
 /// Each remote's last projects answer, kept for the same reason.
 const lastProjects = new Map<ServerId, Project[]>();
 
@@ -1080,6 +1084,7 @@ const handleSendMsg = async (
       // The machine's server writes the real row only once the agent starts,
       // minutes away, so the task holds a row of its own until then.
       const { events: _events, olderBefore: _older, lite: _lite, ...row } = shell;
+      startingRows.set(row.sessionId, row);
       setSessionIndexItems((prev) => [...prev.filter((i) => i.sessionId !== shell.sessionId), row]);
     }
     const id = sessionId;
@@ -1282,6 +1287,7 @@ const handleSendMsg = async (
       sentAt: localNow(),
     });
     endStart(sessionId);
+    startingRows.delete(sessionId);
     if (heldAtSend) {
       void settleAfterSend(heldAtSend, sentAt).catch((e) => console.error("could not settle a held flag", e));
     }
@@ -2296,6 +2302,8 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
 const forgetDeleted = (sessionId: string) => {
   // Its child dying is the last thing a deleted session says.
   deletedRef.current.add(sessionId);
+  endStart(sessionId);
+  startingRows.delete(sessionId);
   setSessionIndexItems((prev) => prev.filter((i) => i.sessionId !== sessionId));
   setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
   retireStreamingBlock(sessionId);
@@ -2502,7 +2510,13 @@ const readServer = (server: ServerId) => {
         const was = known.get(item.sessionId);
         if (was && (was.model !== item.model || was.effort !== item.effort)) followModelPickRef.current(item);
       }
-      setSessionIndexItems((prev) => mergeFrom(prev, server, items, (i) => i.cwd));
+      setSessionIndexItems((prev) => {
+        const next = mergeFrom(prev, server, items, (i) => i.cwd);
+        if (server !== LOCAL || archived) return next;
+        const read = new Set(items.map((i) => i.sessionId));
+        const starting = [...startingRows.values()].filter((i) => startOf(i.sessionId) && !read.has(i.sessionId));
+        return [...next, ...starting];
+      });
       if (server === LOCAL) setIndexSide(archived);
     })
     .catch((e) => {
