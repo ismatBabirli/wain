@@ -139,9 +139,25 @@ wain --machine vps bot send --ask "Ops" "Has the nightly backup finished?"
 
 `routine add` with `--machine` needs `--bot`, since without it the routine would go to the calling bot, which is on this machine.
 
+### On Wain Cloud
+
+```bash
+wain --machine cloud bot new "Ops"
+wain --machine cloud bot new "Ops" --size 2cpu-4gb --org Acme
+```
+
+The bot gets a Wain Cloud machine of its own, listed in `wain machine ls` as "Ops on Cloud". Your Wain server makes it with your Wain account, so sign in from the Wain app first.
+
+| Flag | What it does |
+|---|---|
+| `--size <size>` | `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`. Your organization's size for bots without it. |
+| `--org <org>` | The organization that pays, by name or slug. Needed only when two of yours are on Plus or Pro. |
+
+Bots on Cloud need an organization on Plus or Pro. The machine pauses when the bot is idle and wakes for its messages and routines, so you pay only for the time it is awake. `wain bot rm` deletes the machine with the bot.
+
 ## Limits
 
 - Making a bot here cannot pick its agent or model. Change them in the bot's composer.
-- A bot cannot move to another machine.
+- A bot cannot move to another machine, onto Cloud or off it.
 - `wain bot rm` asks nothing. The bot's instructions and memory go with it.
 - Routines have no one-off reminders and no cron expressions, and keep only their last result.
