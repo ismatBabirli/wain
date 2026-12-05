@@ -505,8 +505,9 @@ fn restart_now() {
 }
 
 /// Ends the server and everything under it: the Remote access address file,
-/// which would name a server that is gone, and every session's tree, which a
-/// dev server or watcher would otherwise outlive.
+/// which would name a server that is gone, the tailnet handler `--bg` leaves
+/// in tailscaled, which would proxy a freed port to the whole tailnet, and
+/// every session's tree, which a dev server or watcher would otherwise outlive.
 ///
 /// Agents get 3s to exit the way a settle ends them, since pi and fx release
 /// locks on a clean exit and a killed one stalls the next start. Then
@@ -525,7 +526,7 @@ async fn shut_down(code: i32, cause: CutCause) -> ! {
     // Each browser closed cleanly beside the agents, so its cookies are kept.
     let browsers = crate::headless::close_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        tokio::join!(crate::session::manager().stop_all(), browsers)
+        tokio::join!(crate::session::manager().stop_all(), browsers, crate::tailscale::unserve())
     })
     .await;
     // Again, for whatever a send already under way started meanwhile.
@@ -2338,7 +2339,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Remote access on every server, so an app can pair a phone with a
         // `wain-serve` straight (#23). Only a client holding the token gets here.
         get_remote_access() => ok(crate::remote_access::get_remote_access());
-        set_remote_access(on: bool) => crate::remote_access::set_remote_access(sink, on).await;
+        set_remote_access(on: bool, tailscale: Option<bool>) => crate::remote_access::set_remote_access(sink, on, tailscale).await;
+        remote_access_fix() => crate::remote_access::remote_access_fix().await;
         remote_access_token() => crate::remote_access::remote_access_token().await;
         remote_access_qr(name: Option<String>) => crate::remote_access::remote_access_qr(name).await;
         // Transcription, on whatever this server holds: a phone's or a

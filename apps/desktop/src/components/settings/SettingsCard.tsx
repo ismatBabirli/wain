@@ -84,6 +84,7 @@ export function CardRow({
   detail,
   dim = false,
   children,
+  wrap = false,
   below,
   className,
   inert,
@@ -98,6 +99,9 @@ export function CardRow({
   dim?: boolean;
   /// The row's controls, at its end.
   children?: ReactNode;
+  /// Controls too wide to sit whole beside a large-text title: they wrap
+  /// rather than squeeze the title to nothing.
+  wrap?: boolean;
   /// Drawn under the row, indented to the title. A child may draw nothing,
   /// which `empty:` hides.
   below?: ReactNode;
@@ -118,13 +122,13 @@ export function CardRow({
         ) : (
           icon
         )}
-        <div className="flex min-w-0 flex-1 flex-col gap-[3px]">
+        <div className={cn("flex min-w-0 flex-1 flex-col gap-[3px]", wrap && "min-w-24")}>
           <div className={cn("flex min-w-0 items-center gap-1.5 text-ui leading-4 font-medium", dim && "text-muted-foreground")}>
             {typeof title === "string" ? <span className="truncate">{title}</span> : title}
           </div>
           {detail && <div className="flex min-w-0 flex-col items-start gap-1.5 text-ui leading-4 text-muted-foreground">{detail}</div>}
         </div>
-        {children && <div className="flex shrink-0 items-center gap-1">{children}</div>}
+        {children && <div className={cn("flex items-center gap-1", wrap ? "min-w-0" : "shrink-0")}>{children}</div>}
       </div>
       {below && (
         <div

@@ -76,8 +76,10 @@ pub mod login;
 /// cloud`, and answers the second with its one repo.
 /// v41 added `wain terminal`. v42 added `more` on a secret request: an older
 /// app ignores it and posts a card for the first name alone, which answers
-/// like success.
-pub const PROTOCOL_VERSION: u32 = 42;
+/// like success. v43 added `tailscale` on `set_remote_access`: an older app
+/// ignores it and turns the relay on, a public address where a tailnet-only
+/// one was asked for.
+pub const PROTOCOL_VERSION: u32 = 43;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -156,6 +158,7 @@ impl Request {
             | Request::SettleSession(_)
             | Request::SetAside(_)
             | Request::ListShares(_) => 10,
+            Request::SetRemoteAccess(set) if set.tailscale.is_some() => 43,
             Request::SetRemoteAccess(_) => 11,
             // Its inner request's too: an older app parses that inner request
             // and drops fields it does not know before passing it on.
@@ -836,6 +839,10 @@ pub struct CloudPick {
 #[serde(rename_all = "camelCase")]
 pub struct SetRemoteAccess {
     pub on: bool,
+    /// Over Tailscale rather than Wain's relay, or the relay again; absent
+    /// keeps the way it was picked last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<bool>,
 }
 
 /// The reader's own name for a session, locked against generated titles the
@@ -2121,6 +2128,10 @@ mod tests {
         // Only an ask naming several needs the app that cards them all.
         let several = Request::RequestSecret(RequestSecret { more: vec!["B".into()], ..Default::default() });
         assert_eq!(Envelope::new(several.clone()).v, 42);
+        // Only a switch naming its way: without one it is v11's and an older
+        // app keeps the way already picked, which is what was asked.
+        let tailnet = Request::SetRemoteAccess(SetRemoteAccess { on: true, tailscale: Some(true) });
+        assert_eq!(Envelope::new(tailnet.clone()).v, 43);
         let logins = [Request::AskLogin(Default::default()), Request::CancelLogin(Default::default())];
         for request in &logins {
             assert_eq!(Envelope::new(request.clone()).v, 33, "{request:?}");
@@ -2188,7 +2199,7 @@ mod tests {
             .chain(&notify)
             .chain([&sized, &terminal])
             .chain(&cloud)
-            .chain([&several])
+            .chain([&several, &tailnet])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -33,7 +34,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.MachineDot
+import com.wainhq.wain.model.TAILNET_ONLY
 import com.wainhq.wain.model.plural
+import com.wainhq.wain.model.tailnetOnly
 import com.wainhq.wain.model.usageChips
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Server
@@ -79,7 +82,7 @@ private val Detail get() = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight 
 @Composable
 private fun Choice(picked: Boolean, title: String, detail: @Composable () -> Unit, trailing: @Composable () -> Unit = {}, pick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().height(64.dp).selectable(picked, role = Role.RadioButton, onClick = pick).padding(start = 16.dp, end = 12.dp),
+        Modifier.fillMaxWidth().heightIn(min = 64.dp).selectable(picked, role = Role.RadioButton, onClick = pick).padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -117,6 +120,7 @@ private fun MachineChoice(s: Server, picked: Boolean, nav: TabNav, pick: () -> U
             } else health?.let { h -> h.until?.let { "${h.title} · ${countdown(it).replaceFirstChar { c -> c.lowercase() }}" } ?: h.title } ?: store.stateLabel(s.id)
             Text(line, style = Detail, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        if (store.machineDot(s.id) == MachineDot.Unreachable && tailnetOnly(s.url)) Text(TAILNET_ONLY, style = Detail)
     }, trailing = {
         health?.action?.let { a ->
             Text(if (a == Health.Action.Fix) "Fix" else "Retry",
