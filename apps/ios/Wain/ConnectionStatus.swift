@@ -30,6 +30,8 @@ extension Store {
     /// Nil while the server is fine, or still on its first try, which is
     /// quick and would only flash. Offline is said once for every server.
     func health(_ id: UUID) -> Health? {
+        // A Cloud machine is never drawn as offline: paused and saved are normal, and a send wakes it.
+        if cloudMachine(of: id) != nil { return nil }
         let name = name(of: id)
         switch serverState[id] {
         case .connected?:
@@ -177,7 +179,7 @@ struct SessionBanner: View {
     var body: some View {
         // Only once the server is really lost: a reconnect after the app comes back says nothing.
         Group {
-            if !store.lost.contains(server) {
+            if !store.offline(server) {
                 EmptyView()
             } else if !store.online {
                 HealthBanner(health: .offline("The task keeps running on \(store.name(of: server))."), floating: true)

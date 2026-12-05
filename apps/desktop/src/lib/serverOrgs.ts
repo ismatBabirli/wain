@@ -108,7 +108,7 @@ export function reasonOf(error: string): string {
 /// than by its place in the list, which moves as orgs come and go.
 const BADGES = ["bg-accent-mention", "bg-accent-command", "bg-accent-add", "bg-violet-500", "bg-pink-500", "bg-cyan-600"];
 
-export function badgeOf(org: LinkedOrg): string {
+export function badgeOf(org: { id: string }): string {
   let hash = 0;
   for (const c of org.id) hash = (hash * 31 + c.charCodeAt(0)) | 0;
   return BADGES[Math.abs(hash) % BADGES.length];

@@ -82,7 +82,6 @@ enum Theme {
     static let link = Color(dark: 0x5AD3FF, light: 0x0077C7)
     /// Linear's urgent priority, its own orange.
     static let urgent = Color(hex: 0xF2994A)
-
     /// `--radius` 10pt and its rungs: never a sharp rectangle. Pills are
     /// capsules, not a rung.
     enum Radius {

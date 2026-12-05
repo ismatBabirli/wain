@@ -1,52 +1,76 @@
 ---
-title: Wain Cloud
-description: Plans, credit and spend for Wain Cloud machines, paid per organization on wainhq.com.
+title: Cloud tasks
+description: Run a task on a Wain Cloud machine of its own, pick its size and who pays, follow its start, and see its machine's state and cost so far.
 sidebar:
   order: 9
 ---
 
-Wain Cloud runs a task on a machine of its own instead of on your computer. It is paid per Wain organization, with no seats. Everything else in Wain stays free. An organization connects its GitHub under [Settings → Cloud](/settings/cloud).
+A Cloud task runs on a Wain Cloud machine made for it alone. You need no computer of your own for it: the machine clones the repository from GitHub, runs the agent, and pauses when it has nothing to do. The organization that owns the repository pays for the time it is awake.
 
-## Plans
+To start one, one of your machines must be signed in to your Wain account. With no account, or in no organization, Cloud does not show. The organization connects its GitHub in [Settings → Cloud](/settings/cloud).
 
-| Plan | Price | Machine time included each month | Machines awake at once |
-|---|---|---|---|
-| Free | $0 | None. Pay with credit as you go. | 10 |
-| Plus | $20 a month, plus tax | $20 | 10 |
-| Pro | $100 a month, plus tax | $120 | 30 |
+## Start a Cloud task
 
-Included time doesn't roll over to the next month. Machines awake at once counts every awake Cloud machine of the organization. Paused and saved ones don't count. Need more than 30? [Contact us](mailto:support@wainhq.com).
+A Cloud task always runs on a new branch in a worktree, from the repository's default branch. It starts from the repository as it is on GitHub, so unpushed commits and uncommitted files on your own machines don't come along.
 
-## Credit
+The task opens at once and shows its start in three steps: "Making the machine", "Cloning plorigo/wain", and "Starting Claude Code". Your first message waits under them and is sent once the agent is ready.
 
-Credit comes in packs of $10, $25, $50 or $100, bought per organization. It never expires. Each month Cloud spends the plan's included time first, then credit, at the same rates. A Free organization can run Cloud on credit alone.
+If a step fails, the task says why in one line and offers **Retry**. Your message is kept, and Retry tries again.
 
-## The trial
+## While it runs
 
-Each organization, and each person, can start one $5 trial. It checks your card with a $1 payment, refunded at once, then adds $5 of credit. Up to 3 machines can be awake at once on the trial.
+The task's header names its machine and the machine's state: **Starting**, **Awake**, **Paused**, **Saved**, **Waking**, **Restoring**, **Paused: out of Cloud time**, or **Deleted**. A start that failed reads **Couldn't start**.
 
-## What it costs
+A Cloud machine is never shown as offline. Paused and saved are normal: send a message and the machine wakes first.
 
-A machine is billed only while it is awake, by its size:
+Click or tap the machine's line to see its size, which organization pays, its state, and the time it has been awake with the cost so far, for example "Awake 2 h 10 min · $0.22". The numbers count on while it is awake.
 
-| Size | Per hour |
-|---|---|
-| 2 vCPU · 4 GB | $0.05 |
-| 4 vCPU · 8 GB | $0.10 |
-| 8 vCPU · 16 GB | $0.20 |
+Cloud tasks carry a small cloud after their name in the task list. Their machines are not listed under Machines or in Settings → Servers.
 
-Amounts are always shown in dollars, with a rough number of hours at 4 vCPU beside them.
+When the organization has no Cloud plan and no credit, a saved task says when it will be deleted, for example "Plorigo has no Cloud plan or credit. This task will be deleted on 31 Jan." Once deleted, the task keeps its chat but has no message box.
 
-## Buy and manage
+## On the desktop
 
-Plans, credit and the trial are bought on wainhq.com: open your organization and pick **Billing**. Only owners and admins can buy. Payments are taken by Dodo Payments, in US dollars.
+Open **New task** and click the machine, just after **+** under the message box. **Cloud** is first in the list, with the organization that pays and what it has left, for example "$31.20 left". Your own machines follow it.
 
-The Billing page shows the plan, what's left this month, this month's spend by machine size, and for owners and admins the receipts and the card. **Manage payment method** opens Dodo's portal. **Cancel plan** keeps the plan until the day it would have renewed.
+- **Size**: point at Cloud to pick the machine's size. Each size shows its price per hour, for example "$0.10/h", and the default is marked **Default**. Sizes past the organization's plan are greyed with the plan they need. The picker starts on the size you last picked.
+- **Which organization pays?** comes up when two of your organizations hold the repository: Cloud reads "2 organizations", and pointing at it lists each with its plan and what it has left. Wain remembers the answer for that repository.
+- With Cloud picked, the button shows the size, for example "Cloud 8 16" for 8 vCPUs and 16 GB.
 
-Before an organization's first checkout, you accept the [Cloud terms](/reference/cloud-terms) and the [refund policy](/reference/refund-policy).
+The Cloud row is greyed, with the reason in place of the balance, when Cloud can't start the task: the organization has no plan, is out of Cloud time, or already has as many machines awake as it may. A manager of the organization gets **See plans** beside "No plan", or **Try Cloud: $5 free** while its trial is open. When no organization has connected the repository's GitHub owner, the row offers **Connect GitHub**, which opens GitHub to install Wain's app.
 
-## At $0
+When the checkout you are on holds work GitHub doesn't, a line under the message box says so, for example "2 unpushed commits and 3 changed files on This Mac won't come along." Push first if the task needs them.
 
-At 80% of what the organization can spend this month, its owners and admins get an email. At $0, every Cloud machine of the organization pauses, and nothing is charged beyond what was paid. Add credit or pick a plan, and machines cut off mid-turn wake up and finish.
+On a Cloud task:
 
-After 30 days with no plan and no credit, the organization's saved Cloud tasks are deleted. Warnings go out by email 7 days and 1 day before. A plan or credit before then keeps everything. Work not pushed to GitHub can't be restored once it is deleted.
+- The machine's size and state sit at the right of the title bar. Click them to see who pays and the time and cost so far.
+- When the machine's disk is full, the chat says "The disk is full" with its size.
+- Settling the task deletes its machine. If the machine holds unpushed commits or changed files, Wain asks first: **Keep it** or **Delete anyway**. The task and its chat stay either way.
+
+## On iPhone and Android
+
+Open **New task** and tap the machine. **Cloud** is first in the list, with the organization that pays and what it has left, for example "Plorigo · $31.20 left".
+
+The row is greyed, with the reason in place of the balance, when Cloud can't start the task: the organization has no plan, is out of Cloud time, or already has as many machines awake as it may. When no organization has connected the repository's GitHub owner, the row offers **Connect GitHub**, which opens GitHub to install Wain's app.
+
+With Cloud picked:
+
+- **Project** lists the repositories your organizations have connected, grouped by organization. A repository doesn't need to be cloned on any of your machines.
+- **Size** picks the machine's size. It starts on the default, or on the size you last picked. Sizes past the organization's plan are greyed with the plan they need, for example "Plus and up". The phones show no prices.
+- **Which organization pays?** comes up once, when two of your organizations hold the repository. Wain remembers the answer for that repository.
+- **Worktree** and **Save draft** are not offered: a Cloud task always gets its own worktree, and starts when you send.
+
+## From the command line
+
+```bash
+wain --machine cloud session new "Fix the flaky test" --size 8cpu-16gb
+wain --machine cloud session new "Update the docs" --org Plorigo
+```
+
+`--machine cloud` starts a new Cloud machine for the task, clones the repository there from GitHub, and starts the session on it. The repository is the one you are in, or the one `--project` names, and it needs a GitHub remote. Only `wain session new` takes `--machine cloud`.
+
+- `--size` picks the machine: `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`. It starts on the size you last picked, then `4cpu-8gb`. Any other size is refused, with the sizes there are.
+- `--org` names the organization that pays, by name, where two of yours hold the repository. Without it, Wain uses the one picked last for that repository, or asks you to pick.
+- `--size` and `--org` work only with `--machine cloud`.
+
+If the machine starts but the session doesn't, Wain deletes the machine.

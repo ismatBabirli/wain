@@ -27,7 +27,12 @@ struct ReplyDock: View {
     private var text: String { (store.drafts[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
     private var connected: Bool { store.serverState[key.server] == .connected }
     /// Down long enough that its session says so; a quick reconnect dims nothing.
-    private var away: Bool { store.lost.contains(key.server) }
+    private var away: Bool { store.offline(key.server) }
+    /// A Cloud task's machine: a send wakes it, so its being down never holds the send.
+    private var cloud: String? { store.cloudMachine(of: key.server) }
+    private var notice: (line: String, deleted: Bool)? { cloud.flatMap { CloudText.notice(store.cloud.machines[$0]) } }
+    /// A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
+    private var asleep: Bool { cloud.flatMap { store.cloud.machines[$0] }.map { $0.phase != "awake" } ?? false }
     /// An agent and model picked here or in the bot sheet, waiting for this reply.
     private var pick: AgentPick? { store.unsent[key] }
     /// The reply moves the session to another agent (#1414).
@@ -43,23 +48,9 @@ struct ReplyDock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if moving {
-                HStack(spacing: 6) {
-                    AgentMark(harness: harness).frame(width: 13, height: 13)
-                    Text("Your next message goes to \(Picks.agentLabels[harness] ?? harness)")
-                        .font(Theme.Font.footnoteMedium).foregroundStyle(Theme.text).lineLimit(1)
-                }
-                .padding(.leading, Theme.Space.xs)
-            }
-            if let failed {
-                Text("Couldn't send. \(sentence(failed))").font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
-                    .padding(.leading, Theme.Space.xs)
-            }
-            Composer(draft: key, placeholder: busy ? "Queue a message" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
-                     busy: busy, sending: sending, canSend: connected && dictation == .idle, send: send,
-                     stop: { Task { await store.interrupt(key) } })
-            .opacity(away ? 0.6 : 1)
-            picks.opacity(away ? 0.4 : 1)
+            if let notice { CloudNotice(line: notice.line, deleted: notice.deleted) }
+            // A deleted task's machine is gone with everything on it: nothing left to send to.
+            if notice?.deleted != true { dock }
         }
         .padding(.horizontal, Theme.Space.m)
         .padding(.top, Theme.Space.s)
@@ -110,6 +101,29 @@ struct ReplyDock: View {
 
     /// The model with its effort, and the stance: each opens This task. The model's chip
     /// carries this machine's five-hour reading for the agent as a ring, once there is one.
+    /// The composer and the picks under it, with what the next send will do.
+    private var dock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if moving {
+                HStack(spacing: 6) {
+                    AgentMark(harness: harness).frame(width: 13, height: 13)
+                    Text("Your next message goes to \(Picks.agentLabels[harness] ?? harness)")
+                        .font(Theme.Font.footnoteMedium).foregroundStyle(Theme.text).lineLimit(1)
+                }
+                .padding(.leading, Theme.Space.xs)
+            }
+            if let failed {
+                Text("Couldn't send. \(sentence(failed))").font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
+                    .padding(.leading, Theme.Space.xs)
+            }
+            Composer(draft: key, placeholder: busy || asleep ? "Queue a message" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
+                     busy: busy, sending: sending, canSend: (connected || cloud != nil) && dictation == .idle, send: send,
+                     stop: { Task { await store.interrupt(key) } })
+            .opacity(away ? 0.6 : 1)
+            picks.opacity(away ? 0.4 : 1)
+        }
+    }
+
     private var picks: some View {
         HStack(spacing: Theme.Space.s) {
             PickChipButton(action: { picking = true }) {

@@ -50,6 +50,8 @@ const server = (id: string, name: string, kind: ServerKind, extra: Partial<Serve
   botTemplates: true,
   alerts: true,
   kind,
+  cloudMachine: null,
+  cloudListedAt: null,
   ...extra,
 });
 

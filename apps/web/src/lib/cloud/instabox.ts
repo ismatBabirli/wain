@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { type File, type Machine, type Plan, type Provider, ProviderError, type SnapshotState, type Spec, type State } from "./provider.ts";
+import {
+  type ExecResult,
+  type File,
+  type Machine,
+  type Plan,
+  type Provider,
+  ProviderError,
+  type SnapshotState,
+  type Spec,
+  type State,
+} from "./provider.ts";
 
 /// Wain Cloud on Instabox: one Instabox machine per Wain Cloud machine, each
 /// carrying the metadata `wain=cloud` and listed by it, so nothing here keeps
@@ -119,16 +129,25 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     return op;
   }
 
-  /// Writes one file under the home of the machine's user, whole or not at
-  /// all: the image starts wain-serve as soon as both files exist.
-  /// `noHistory` keeps the content, carried on stdin, out of exec history.
-  async function write(id: string, f: File) {
-    const res = await api<{ exitCode: number; stderr?: string }>("POST", `/v1/machines/${id}/exec`, {
-      argv: ["sh", "-c", 'p="$HOME/$1"; mkdir -p "$(dirname "$p")" && umask 077 && cat > "$p.tmp" && mv "$p.tmp" "$p"', "sh", f.path],
-      stdin: f.content,
+  /// `noHistory` keeps the command, and so anything carried on its stdin,
+  /// out of the machine's exec history.
+  async function exec(id: string, argv: string[], opts: { stdin?: string; timeoutSeconds?: number } = {}): Promise<ExecResult> {
+    const res = await api<{ exitCode: number; stdout?: string; stderr?: string }>("POST", `/v1/machines/${id}/exec`, {
+      argv,
+      ...(opts.stdin !== undefined && { stdin: opts.stdin }),
+      ...(opts.timeoutSeconds && { timeoutSeconds: opts.timeoutSeconds }),
       noHistory: true,
     });
-    if (res.exitCode !== 0) throw new Error(`writing ${f.path}: ${(res.stderr ?? "").trim()}`);
+    return { exitCode: res.exitCode, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+  }
+
+  /// Writes one file under the home of the machine's user, whole or not at
+  /// all: the image starts wain-serve as soon as both files exist.
+  async function write(id: string, f: File) {
+    const res = await exec(id, ["sh", "-c", 'p="$HOME/$1"; mkdir -p "$(dirname "$p")" && umask 077 && cat > "$p.tmp" && mv "$p.tmp" "$p"', "sh", f.path], {
+      stdin: f.content,
+    });
+    if (res.exitCode !== 0) throw new Error(`writing ${f.path}: ${res.stderr.trim()}`);
   }
 
   /// Publishes wain-serve's port and records its URL in the metadata, which
@@ -159,6 +178,8 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
             return;
           }
         }
+        // A base build's machine is handed no files and serves nothing.
+        if (!files.length) return;
         for (const f of files) await write(op.machineId, f);
         await publish(op.machineId, meta);
       } catch (e) {
@@ -190,6 +211,8 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       return b ? machine(b) : null;
     },
 
+    /// `diskGiB` is left out: Instabox makes every disk at its size's own
+    /// (20 GiB) and refuses any other at create, so a bot's starts there.
     async create(files, tag, options = {}) {
       const meta = tag ? { [CLOUD.key]: CLOUD.value, [TAG]: tag } : { [CLOUD.key]: CLOUD.value };
       const { from, locked } = await source(options.image ?? plan.image);
@@ -216,6 +239,14 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       await api("POST", `/v1/machines/${m.id}/suspend`, {});
       return { ...m, state: "stopping" };
     },
+
+    async stop(m) {
+      if (m.state === "stopped" || m.state === "stopping") return m;
+      await api("POST", `/v1/machines/${m.id}/stop`, {});
+      return { ...m, state: "stopping" };
+    },
+
+    exec: (m, argv, opts) => exec(m.id, argv, opts),
 
     /// Start takes a stopped machine and a suspended one alike.
     async resume(m) {
@@ -257,6 +288,20 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
 
     async resizeDisk(m, gib) {
       await api("PATCH", `/v1/machines/${m.id}`, { persistentDiskGiB: gib });
+    },
+
+    /// A running or paused machine is stopped, resized and started by one
+    /// `resize` operation (`apply: restart`); a stopped one takes the size
+    /// and is started.
+    async resize(m, spec) {
+      const size = { vcpus: spec.vcpus, memMiB: spec.memMiB };
+      if (m.state === "stopped" && (await api<Box>("GET", `/v1/machines/${m.id}`)).state === "stopped") {
+        await api("PATCH", `/v1/machines/${m.id}`, size);
+        await api("POST", `/v1/machines/${m.id}/start`, {});
+      } else {
+        await api("PATCH", `/v1/machines/${m.id}`, { ...size, apply: "restart" });
+      }
+      return { ...m, state: "starting" };
     },
 
     /// The workspace's `allowedSpecs`, read at most every ten minutes.

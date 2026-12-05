@@ -120,7 +120,29 @@ export const revoke = (token: string) => call("DELETE", "/installation/token", t
 
 /// A repo by name or by id, as `token` sees it.
 export const repoInfo = (token: string, repo: string | number) =>
-  call<{ id: number; full_name: string }>("GET", typeof repo === "number" ? `/repositories/${repo}` : `/repos/${repo}`, token);
+  call<{ id: number; full_name: string; default_branch: string }>(
+    "GET",
+    typeof repo === "number" ? `/repositories/${repo}` : `/repos/${repo}`,
+    token,
+  );
+
+/// Every file path at `ref`, with the blob each one is, in one call. GitHub
+/// cuts a huge tree short (`truncated`), which still covers the manifests a
+/// setup is read from near the root.
+export async function repoTree(token: string, slug: string, ref: string): Promise<{ path: string; sha: string; size: number }[]> {
+  const t = await call<{ tree: { path: string; type: string; sha: string; size?: number }[] }>(
+    "GET",
+    `/repos/${slug}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+    token,
+  );
+  return t.tree.filter((e) => e.type === "blob").map((e) => ({ path: e.path, sha: e.sha, size: e.size ?? 0 }));
+}
+
+/// One file's text by its blob id.
+export async function repoBlob(token: string, slug: string, sha: string): Promise<string> {
+  const b = await call<{ content: string; encoding: string }>("GET", `/repos/${slug}/git/blobs/${sha}`, token);
+  return b.encoding === "base64" ? Buffer.from(b.content, "base64").toString("utf8") : b.content;
+}
 
 /// Whether GitHub user `githubId` can push to `slug` today, asked with an
 /// installation token on that repo. By id, since a login can be renamed.

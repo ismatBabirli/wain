@@ -585,6 +585,17 @@ describe("cloud billing", { skip }, () => {
     const mine = await task(org, { state: "paused" });
     const saved = await task(org, { state: "saved" });
     const theirs = await task(org, { state: "paused", user: MEMBER });
+    // A project with a saved base, which goes with them (#259).
+    const project = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_project (id, "organizationId", "repoId", slug, branch, "envNames", runtime, install, apps, detected, "setupAt", "createdAt")
+       values ($1, $2, 1, 'acme/app', 'main', '[]', '[]', '', '[]', '[]', now(), now())`,
+      [project, org],
+    );
+    await db.query(
+      `insert into cloud_base_build (id, "projectId", status, steps, setup, snapshot, "startedAt", "progressAt") values ($1, $2, 'ready', '[]', '{}', $3, now(), now())`,
+      [crypto.randomUUID(), project, `wain-base-${project}`],
+    );
     const now = Date.now();
     const on = (days) => new Date(now + days * DAY);
 
@@ -598,10 +609,10 @@ describe("cloud billing", { skip }, () => {
     const deletesOn = new Date(since.getTime() + 30 * DAY).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
     const toOwner = mail.find((m) => m.to.startsWith(OWNER));
     assert.equal(toOwner.subject, `Plorigo's Cloud tasks and bots will be deleted on ${deletesOn}`);
-    assert.match(toOwner.text, /- 3 saved Cloud tasks/);
+    assert.match(toOwner.text, /- 3 saved Cloud tasks\n- 1 Cloud project's setup and base\n/);
     assert.match(toOwner.text, /Open Billing: /);
     const toMember = mail.find((m) => m.to.startsWith(MEMBER));
-    assert.match(toMember.text, /- 1 saved Cloud task\n/);
+    assert.match(toMember.text, /- 1 saved Cloud task\n\n/, "a project is the org's, so only its managers hear of it");
     assert.match(toMember.text, /Ask an admin of Plorigo to add credit or pick a plan\./);
     assert.match(toOwner.text, new RegExp(`To keep everything, add credit or pick a plan before ${deletesOn}\.`));
     assert.ok(!toMember.text.includes("Open Billing") && !toMember.text.includes("To keep everything"), "a member can't buy");
@@ -621,6 +632,8 @@ describe("cloud billing", { skip }, () => {
     await lapse.lapse(cloud, on(30.1));
     for (const t of [mine, saved, theirs]) assert.deepEqual([(await machine(t.id)).state, (await machine(t.id)).deletedFor], ["deleted", "lapsed"]);
     assert.ok(provider.calls.some((c) => c.op === "deleteSnapshot" && c.arg === `wain-task-${saved.id}`));
+    assert.ok(provider.calls.some((c) => c.op === "deleteSnapshot" && c.arg === `wain-base-${project}`));
+    assert.equal((await db.query(`select count(*)::int as n from cloud_project where id = $1`, [project])).rows[0].n, 0);
     const a = await account(org);
     assert.deepEqual([a.outSince, !!a.lapsedAt], [null, true]);
     assert.ok((await spend.planSummary(OWNER, org)).lapsedAt);
