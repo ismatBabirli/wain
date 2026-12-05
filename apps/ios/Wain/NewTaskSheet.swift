@@ -157,6 +157,8 @@ struct NewTaskSheet: View {
         // Asked again on coming back from Set up, and whenever the repo or who pays moves.
         .task(id: "\(task.onCloud)|\(task.cloudRepo ?? "")|\(task.payer?.id ?? "")|\(settingUp == nil)") {
             guard settingUp == nil else { return }
+            // The old repo's target must not sit behind the new repo's name while this is asked.
+            notice = nil
             let due = task.onCloud ? await BaseNotice.due(store, server: store.cloud.server, repo: task.cloudRepo, org: task.payer?.id) : nil
             // A repo picked meanwhile cancelled this one; its answer is stale.
             if !Task.isCancelled { notice = due }

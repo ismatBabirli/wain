@@ -515,7 +515,7 @@ private fun Heading(text: String, mark: (@Composable () -> Unit)? = null) {
 }
 
 @Composable
-private fun Note(text: String, tone: Color = Wain.tertiary) =
+private fun ProjectNote(text: String, tone: Color = Wain.tertiary) =
     Text(text, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = tone))
 
 @Composable
@@ -562,8 +562,8 @@ fun CloudProjectsGroup(server: String, org: CloudOrg, open: (CloudProjectRef) ->
             }
             ActionRow("Add project", lead = { Icon(Icons.Filled.Add, null, Modifier.size(24.dp), tint = Wain.text) }, onClick = add)
         } else if (error == null) Loading()
-        Note(ProjectText.NOTE)
-        error?.let { Note(it, Wain.destructive) }
+        ProjectNote(ProjectText.NOTE)
+        error?.let { ProjectNote(it, Wain.destructive) }
     }
 }
 
@@ -610,7 +610,7 @@ fun AddCloudProject(server: String, org: CloudOrg, back: () -> Unit, done: (Clou
     SettingsPage("Add project", back) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val o = owners
-            Note(when {
+            ProjectNote(when {
                 o == null -> "Reading GitHub…"
                 o.isEmpty() -> "${org.name} has no GitHub connected yet. Connect GitHub on the Cloud page first."
                 else -> "Repos ${org.name} reaches through ${o.joinToString(" and ")} on GitHub."
@@ -642,7 +642,7 @@ fun AddCloudProject(server: String, org: CloudOrg, back: () -> Unit, done: (Clou
                     }
                 }
             } else if (list == null && error == null) Loading()
-            error?.let { Note(it, Wain.destructive) }
+            error?.let { ProjectNote(it, Wain.destructive) }
         }
     }
 }
@@ -678,8 +678,10 @@ fun CloudProjectSetup(ref: CloudProjectRef, back: () -> Unit) {
 
     suspend fun load() {
         val at = queue.edits
+        // A read sent while a save was in flight can come back after it, holding the old setup.
+        val during = queue.queued
         runCatching { decodeOrNull<CloudProjectAnswer>(store.call(ref.server, "cloud_project", jsonOf(*args))) }
-            .onSuccess { got -> if (got != null && queue.queued == 0 && queue.edits == at) { project = got.project; error = null } }
+            .onSuccess { got -> if (got != null && during == 0 && queue.queued == 0 && queue.edits == at) { project = got.project; error = null } }
             .onFailure { error = sentence(it.message ?: "Couldn't read the project") }
     }
 
@@ -730,11 +732,11 @@ fun CloudProjectSetup(ref: CloudProjectRef, back: () -> Unit) {
     SettingsPage(project?.repo ?: ref.repo, back) {
         val p = project
         if (p == null) {
-            error?.let { Note(it, Wain.destructive) } ?: Loading()
+            error?.let { ProjectNote(it, Wain.destructive) } ?: Loading()
             return@SettingsPage
         }
-        if (!canEdit) Note(ProjectText.readOnly(p.repo), Wain.secondary)
-        error?.let { Note(it, Wain.destructive) }
+        if (!canEdit) ProjectNote(ProjectText.readOnly(p.repo), Wain.secondary)
+        error?.let { ProjectNote(it, Wain.destructive) }
         BaseGroup(p, canEdit, busy,
             build = { scope.launch { queue.last?.join(); act("cloud_project_build", stale = { queue.queued > 0 }) } },
             cancel = { scope.launch { act("cloud_project_cancel") } },
@@ -929,7 +931,7 @@ private fun EnvGroup(p: CloudProject, canEdit: Boolean, revealed: Map<String, St
                 Text("No variables", Modifier.padding(16.dp), style = Wain.Font.body.copy(color = Wain.tertiary))
             }
         }
-        Note(ProjectText.ENV_NOTE)
+        ProjectNote(ProjectText.ENV_NOTE)
     }
 }
 

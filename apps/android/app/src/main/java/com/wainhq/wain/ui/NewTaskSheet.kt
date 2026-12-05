@@ -136,7 +136,11 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     var setting by remember { mutableStateOf<CloudProjectRef?>(null) }
     // Asked again on coming back from Set up, and whenever the repo or who pays moves.
     LaunchedEffect(task.onCloud, task.cloudRepo, task.payer?.id, page == TaskPage.Setup) {
-        if (page != TaskPage.Setup) notice = if (task.onCloud) BaseNotice.due(store, prefs, store.cloud.server, task.cloudRepo, task.payer?.id) else null
+        if (page != TaskPage.Setup) {
+            // The old repo's target must not sit behind the new repo's name while this is asked.
+            notice = null
+            notice = if (task.onCloud) BaseNotice.due(store, prefs, store.cloud.server, task.cloudRepo, task.payer?.id) else null
+        }
     }
     // The checkout the branch row speaks for; read again whenever the place moves.
     LaunchedEffect(server, cwd, task.bot, task.clone) {
@@ -150,7 +154,8 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     // In the store's scope: a clone can outlast the sheet, which may be swiped away meanwhile.
     fun start() {
         if (task.onCloud) {
-            if (notice != null) Analytics.feature("cloud_base_notice_start")
+            // The second pass, after who pays was asked, is the same press.
+            if (notice != null && !thenStart) Analytics.feature("cloud_base_notice_start")
             if (task.asksPayer) {
                 thenStart = true
                 page = TaskPage.Payer
