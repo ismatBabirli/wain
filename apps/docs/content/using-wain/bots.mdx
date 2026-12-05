@@ -246,7 +246,7 @@ A bot adds rules to `AGENTS.md` but never removes one you wrote. To change its j
 
 ## Routines
 
-A routine is a check a bot runs on its own, on a schedule. Ask for one in plain words: "every morning, list what merged yesterday", or "tell me when CI on #970 goes green". The bot makes it. Each run starts on time with Wain's window closed too, as a fresh session hidden from the chat, and reports to the bot. The bot tells you only what you need.
+A routine is a check a bot runs on its own, on a schedule. Ask for one in plain words: "every morning, list what merged yesterday", or "tell me when CI on #970 goes green". The bot makes it. Each run starts on time with Wain's window closed too, as a fresh session hidden from the chat, and reports to the bot. The bot tells you only what you need. When a run reports back, or is skipped, the chat shows the routine's instructions under its name, like "Morning check · routine".
 
 A routine can run every so often (every 30 minutes, every 2 hours, at least every 5 minutes) or at a local time on chosen days. A routine watching for a change runs a quick command first and wakes the bot only when its output changed, so a quiet watch costs nothing, and it can run as often as every minute: handy for something that won't wait, like an item coming back in stock.
 
@@ -284,7 +284,7 @@ A bot can have a [Wain Cloud](/using-wain/cloud) machine of its own, so it keeps
 
 **Make one.** In **New bot**, click the machine under the colours and pick **Cloud**. Two more choices appear beside it: the organization that pays and the machine's size, for example "Cloud · Plorigo · 4 vCPU · 8 GB". The size starts at the organization's default for bots. An organization off Plus or Pro is greyed with "Bots on Cloud need Plus or Pro". In **Browse templates**, the same choices sit on a **Runs on** row above the templates.
 
-**Its first chat** opens at once and shows the start in three steps: "Making Designer's machine", "Copying its instructions and memory", and "Starting Claude Code". Write to it meanwhile: your message waits and is sent once the bot is ready. If a step fails, the chat says "Couldn't start" and why, with **Retry** and **Cancel**. Retry keeps your message.
+**Its first chat** opens at once and shows the start in three steps: "Making Designer's machine", "Copying its instructions and memory", and "Starting Claude Code". Write to it meanwhile: your message waits and is sent once the bot is ready. The model, effort and stance under the message box are what the bot starts on, and you can change them until its last step begins. If a step fails, the chat says "Couldn't start" and why, with **Retry** and **Cancel**. Retry keeps your message.
 
 **While it lives.** The machine pauses after 10 idle minutes and is billed only while awake. A message or a routine wakes it. Its disk grows as it needs, up to 20 GB. When Cloud holds the bot back, its chat says so in one line:
 

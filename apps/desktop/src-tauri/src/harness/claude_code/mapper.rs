@@ -525,7 +525,7 @@ impl Mapper {
                 let model = (scope.as_deref() == Some("session"))
                     .then(|| crate::models::ModelId::new(fallback_model))
                     .filter(|id| super::models::known().iter().any(|m| &m.id == id));
-                Ok(Some(AgentEventPayload::Notice { text, model }))
+                Ok(Some(AgentEventPayload::Notice { text, model, routine: None }))
             }
             SystemEvent::ModelRefusalNoFallback {
                 content,
@@ -536,10 +536,10 @@ impl Mapper {
                     .filter(|c| !c.is_empty())
                     .or(api_refusal_explanation)
                     .unwrap_or_else(|| "The model refused this request.".to_string());
-                Ok(Some(AgentEventPayload::Notice { text, model: None }))
+                Ok(Some(AgentEventPayload::Notice { text, model: None, routine: None }))
             }
             SystemEvent::Informational { content, .. } => {
-                Ok(Some(AgentEventPayload::Notice { text: content, model: None }))
+                Ok(Some(AgentEventPayload::Notice { text: content, model: None, routine: None }))
             }
             SystemEvent::VcsStateChanged { .. } => {
                 Ok(Some(AgentEventPayload::RepoChanged { pull_request: false }))
@@ -1882,7 +1882,7 @@ mod tests {
         let notices: Vec<(&str, Option<&str>)> = events
             .iter()
             .map(|event| match &event.payload {
-                AgentEventPayload::Notice { text, model } => {
+                AgentEventPayload::Notice { text, model, .. } => {
                     (text.as_str(), model.as_ref().map(|m| m.as_str()))
                 }
                 other => panic!("expected a notice, got {other:?}"),
