@@ -93,6 +93,10 @@ export function setBotStep(key: string, step: BotStartStep, now = Date.now()): v
 
 export const failBotStart = (key: string, error: string): void => update(key, (s) => ({ ...s, error }));
 
+/// The agent picked in the start's toolbar, for its "Starting …" lines.
+export const setBotStartHarness = (key: string, harness: Harness): void =>
+  update(key, (s) => (s.harness === harness ? s : { ...s, harness }));
+
 /// The start as it stands, for a retry.
 export const botStart = (key: string): BotStart | undefined => starts.find((s) => s.key === key);
 
@@ -151,6 +155,9 @@ export type CloudBotAsk = {
   pick: BotCloudPick;
   harness: Harness;
   agent?: BotAgent;
+  /// A template bot's picks, made in its start's toolbar. Its chat starts
+  /// with the reader's first message, on these.
+  first?: BotAgent;
   template?: string;
   group?: string | null;
 };
@@ -190,6 +197,11 @@ export async function startCloudBot(ask: CloudBotAsk): Promise<{ bot: Bot; chat:
 /// The line a bot's Cloud machine's listing carries, or null.
 export function cloudBotLine(server: ServerId): CloudBotLine | null {
   return remoteServers().find((s) => s.id === server && s.cloudBot)?.cloudMachine?.bot?.line ?? null;
+}
+
+/// When a bot's Cloud machine was deleted, for the time over its last line.
+export function cloudBotDeletedAt(server: ServerId): string | null {
+  return remoteServers().find((s) => s.id === server && s.cloudBot)?.cloudMachine?.deletedAt ?? null;
 }
 
 /// Which of Wain Cloud's lines a chat notice is, by the site's own words, for
