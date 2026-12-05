@@ -12,6 +12,7 @@ import CloudStartCard, { ErrorDot } from "@/components/chat/CloudStart";
 import { useCloudDisk, useCloudStart } from "@/lib/cloud";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
+import TerminalNeedsYou from "@/components/chat/TerminalNeedsYou";
 import LoginRequest from "@/components/chat/LoginRequest";
 import SecretRequest from "@/components/chat/SecretRequest";
 import { ReactionsContext, type Reactions } from "@/components/chat/Reactions";
@@ -1027,6 +1028,8 @@ export default function Chat({
                 />
               ),
             )}
+
+            <TerminalNeedsYou sessionId={session.sessionId} />
 
             {!bot && queued}
 

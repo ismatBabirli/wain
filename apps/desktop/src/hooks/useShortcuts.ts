@@ -80,7 +80,7 @@ function coerce(raw: unknown): Overrides {
       continue;
     }
     if (!c || typeof c !== "object") continue;
-    const { key, meta, shift, alt, code } = c as Record<string, unknown>;
+    const { key, meta, shift, alt, code, ctrl } = c as Record<string, unknown>;
     if (typeof key !== "string" || !key) continue;
     out[id] = {
       key,
@@ -88,6 +88,7 @@ function coerce(raw: unknown): Overrides {
       shift: !!shift,
       alt: !!alt,
       ...(typeof code === "string" ? { code } : {}),
+      ...(ctrl === true ? { ctrl: true } : {}),
     };
   }
   return out;

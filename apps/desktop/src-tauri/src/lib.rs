@@ -676,6 +676,37 @@ fn track_alert(kind: String, surface: String) {
     analytics::alert_shown(&kind, &surface, "desktop");
 }
 
+/// Reports what the app alone sees of a terminal (#270): the reader opening
+/// one, in a tab or the drawer, on This Mac or a server; terminals coming back
+/// after a reconnect; one kept running at close. The server counts what the
+/// agent does. Closed tags, never what was typed or shown.
+#[cfg_attr(feature = "desktop", tauri::command)]
+fn track_terminal(event: TerminalUse) {
+    let props = match event {
+        TerminalUse::Opened { place, remote } => {
+            serde_json::json!({ "feature": "terminal_open", "by": "user", "place": place, "remote": remote })
+        }
+        TerminalUse::Reconnected => serde_json::json!({ "feature": "terminal_reconnected" }),
+        TerminalUse::Kept => serde_json::json!({ "feature": "terminal_kept" }),
+    };
+    analytics::track("feature_used", props);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum TerminalUse {
+    Opened { place: TerminalPlace, remote: bool },
+    Reconnected,
+    Kept,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TerminalPlace {
+    Tab,
+    Drawer,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum SidePanelEvent {

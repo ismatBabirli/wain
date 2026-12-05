@@ -50,6 +50,12 @@ When an agent finishes planning and asks to start work, the card carries the pla
 
 The Plan tab keeps the latest plan for each session until you quit Wain, so you can still read it after you approve.
 
+## A terminal that needs you
+
+When a command the agent ran in a [terminal](/using-wain/terminal) asks for a password, a card says "Needs you in Terminal 1", and you get the same alerts as for a question. The agent never types a password. Click **Open terminal** and type it there.
+
+The agent's commands in a terminal ask for permission like any other command, by the session's permission mode. In Plan mode the agent can read terminals but not type into them. See [The agent in your terminal](/using-wain/terminal#the-agent-in-your-terminal).
+
 ## After a restart
 
 **Quit** does not stop your sessions (only **Quit completely** does). On a Mac they run in Wain's background server, so an open card is still there when you reopen the app, and you can answer it.
