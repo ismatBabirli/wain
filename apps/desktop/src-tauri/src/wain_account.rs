@@ -169,11 +169,17 @@ pub async fn signed_in_user() -> Option<WainUser> {
     read().await.map(|h| h.user)
 }
 
-/// The app sign-in's bearer and the site it was made on, which Wain Cloud's
-/// routes take (#256). Read from the file: the app and its server share a home.
-pub(crate) async fn app_session() -> Option<(String, String)> {
+/// The app's sign-in, for a call made to the site on the reader's behalf:
+/// Settings → Cloud's reads, which every client asks this server for.
+pub(crate) async fn held() -> Option<Held> {
     let _file = FILE.lock().await;
-    read().await.map(|h| (h.token, h.site))
+    read().await
+}
+
+/// The app sign-in's bearer and the site it was made on, which Wain Cloud's
+/// routes take (#256).
+pub(crate) async fn app_session() -> Option<(String, String)> {
+    held().await.map(|h| (h.token, h.site))
 }
 
 async fn read() -> Option<Held> {

@@ -366,7 +366,7 @@ automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUse
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+model: ModelId | null, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
 /**
  * What the stopped background subagents were doing, as their spawn
  * described it. Shells are left out: a restart takes them by design.

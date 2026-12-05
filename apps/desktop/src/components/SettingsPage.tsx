@@ -14,6 +14,7 @@ import {
   CameraIcon,
   CardsIcon,
   ChangelogIcon,
+  CloudIcon,
   ClockIcon,
   CompassIcon,
   ComposerIcon,
@@ -75,6 +76,7 @@ import AccountsSettings from "@/components/settings/AccountsSettings";
 import AppShell from "@/components/layout/AppShell";
 import WindowControls from "@/components/layout/WindowControls";
 import SettingsHeaderAction, { SettingsHeaderSlot } from "@/components/settings/headerAction";
+import CloudSettings from "@/components/settings/CloudSettings";
 import ServersSettings from "@/components/settings/ServersSettings";
 import SecretsSettings from "@/components/settings/SecretsSettings";
 import HandoffSettings from "@/components/settings/HandoffSettings";
@@ -248,6 +250,7 @@ export default function SettingsPage({
           />
         ),
         servers: <ServersSettings />,
+        cloud: <CloudSettings />,
         accounts: <AccountsSettings cwd={cwd} />,
         secrets: <SecretsSettings />,
         transcription: (
@@ -1335,6 +1338,7 @@ const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaletteIcon }
   appearance: { label: "Appearance", Icon: AppearanceIcon },
   spaces: { label: "Spaces", Icon: SpacesIcon },
   servers: { label: "Servers", Icon: ServersIcon },
+  cloud: { label: "Cloud", Icon: CloudIcon },
   accounts: { label: "Agents", Icon: AgentsIcon },
   secrets: { label: "Vault", Icon: VaultIcon },
   transcription: { label: "Transcription", Icon: MicrophoneIcon },

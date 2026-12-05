@@ -293,7 +293,7 @@ async function onLocal(cmd: string, a: Record<string, unknown>): Promise<unknown
       return { phase: "awake" };
     }
     case "cloud_github_connect":
-      return "https://github.com/apps/wain-cloud/installations/new";
+      return { url: "https://github.com/apps/wain-cloud/installations/new" };
     default:
       return local.call(cmd, a);
   }

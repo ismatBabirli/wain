@@ -522,8 +522,13 @@ export function useCloudDisk(server: ServerId | null, active: boolean): string |
 /// once it is awake.
 export const wakeCloudMachine = (id: string) => invoke<{ phase: string }>("wake_cloud_machine", { id }, LOCAL);
 
-/// GitHub's install page for connecting `org`'s owner.
-export const githubConnectUrl = (org: string) => invoke<string>("cloud_github_connect", { org }, LOCAL);
+/// GitHub's install page for connecting `org`'s owner, the same call
+/// Settings → Cloud makes. Only a web page is ever opened from it.
+export const githubConnectUrl = async (org: string) => {
+  const { url } = await invoke<{ url: string }>("cloud_github_connect", { org }, LOCAL);
+  if (!url?.startsWith("https://")) throw new Error("Wain Cloud gave no GitHub page.");
+  return url;
+};
 
 /// The org's page on the site, where its plan is picked.
 export const plansUrl = (site: string, org: CloudOrgState) => `${site.replace(/\/$/, "")}/app/${org.slug}/settings`;

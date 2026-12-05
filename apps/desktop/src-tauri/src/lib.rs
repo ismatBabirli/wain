@@ -120,6 +120,8 @@ pub mod cloud_machine;
 pub mod archive;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_github;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod cloud_settings;
 #[cfg(feature = "desktop")]
 pub mod boat;
 #[cfg(any(feature = "serve", feature = "desktop"))]
