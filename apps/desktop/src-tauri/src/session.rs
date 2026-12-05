@@ -2725,6 +2725,10 @@ impl SessionManager {
         // `send_msg`, so reaching for the map here answered "no running session"
         // over a blocked agent. Claude Code and Codex go on through
         // `Session::interrupt` below.
+        // Stop reaches the terminal command the turn waits on, never one the
+        // agent left running on purpose (#270).
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        crate::terminal::turn_stopped(session_id);
         if let Some(desk) = crate::harness::pi::desk::find(session_id) {
             return desk.stop(app).await;
         }
@@ -2984,6 +2988,9 @@ impl SessionManager {
     pub async fn settle(&self, session_id: &str) -> Result<()> {
         crate::secrets::forget(session_id).await;
         crate::browser_ask::forget(session_id).await;
+        // Before the worktree goes: a shell in it would hold the folder.
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        crate::terminal::end_session(session_id).await;
         let running = self.take(session_id).await;
         // The tabs close whatever the kill answered: the session is already
         // out of the map, so nothing would come back to close them.

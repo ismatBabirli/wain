@@ -699,6 +699,8 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::remote_asks::forget_unanswered(&held).await;
     crate::secrets::start().await;
     crate::browser_ask::start().await;
+    // Awaited, so a client connecting next is sent the terminals it left.
+    crate::terminal::start(sink.clone()).await;
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
@@ -1184,7 +1186,9 @@ impl Live {
         // Whether this machine's sessions browse in its app's own browser right
         // now, which no client can see from here (#210); `app_browser` moves it.
         let app_browser = host_browser();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers, "appBrowser": app_browser })
+        // Held by the terminal module, which outlives every connection.
+        let terminals = crate::terminal::infos();
+        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "browsers": browsers, "appBrowser": app_browser, "terminals": terminals })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -1196,6 +1200,7 @@ impl Live {
                 .filter_map(|a| a["sessionId"].as_str().map(String::from))
                 .chain(crate::secrets::asking())
                 .chain(crate::browser_ask::asking())
+                .chain(crate::terminal::asking())
                 .collect(),
             tasks: ids(&self.tasks),
             serving: ids(&self.serving),
@@ -1870,6 +1875,9 @@ async fn connection(
     // The browser frames this client watches, newest per tab.
     let frames = Arc::new(crate::headless::live::Frames::default());
     let ready = frames.clone();
+    // The terminal output this client attached to, pulled as it can take it.
+    let terminals = Arc::new(crate::terminal::Outbox::default());
+    let terminal_ready = terminals.clone();
     let writer = tokio::spawn(async move {
         'writing: loop {
             let frame: String = tokio::select! {
@@ -1881,6 +1889,14 @@ async fn connection(
                 () = ready.ready.notified() => {
                     for frame in ready.take() {
                         if write.send(Message::binary(frame)).await.is_err() {
+                            break 'writing;
+                        }
+                    }
+                    continue;
+                },
+                () = terminal_ready.ready.notified() => {
+                    for frame in crate::terminal::take(&terminal_ready) {
+                        if write.send(frame_out(frame, deflate)).await.is_err() {
                             break 'writing;
                         }
                     }
@@ -1984,6 +2000,15 @@ async fn connection(
             }
             continue;
         }
+        // In the loop for the same reason: keys reach the shell in the order
+        // typed, and an attach registers before the output after it.
+        if crate::terminal::COMMANDS.contains(&call.cmd.as_str()) {
+            let id = call.id.clone();
+            crate::terminal::call(connection, &terminals, &replies, &call.cmd, call.args, move |answer| {
+                reply(&id, answer.into_reply())
+            });
+            continue;
+        }
         // Concurrently, as Tauri runs async commands: a send that spawns a
         // child must not hold a permission reply behind it.
         let (sink, replies) = (sink.clone(), replies.clone());
@@ -2020,6 +2045,7 @@ async fn connection(
 
     crate::push::connection_closed(connection);
     crate::headless::live::connection_closed(connection);
+    crate::terminal::connection_closed(connection);
     let left = host_list().leave(connection);
     if left != Left::Unseen {
         // The island follows the app's links, so it drops them with the app.

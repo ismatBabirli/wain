@@ -21,6 +21,7 @@ mod secret;
 mod login;
 mod transcription;
 mod setup;
+mod terminal;
 mod upload;
 use draft::DraftCommand;
 use wain_proto::{
@@ -90,6 +91,12 @@ enum Command {
     Notify(notify::NotifyCommand),
     /// Drive this session's browser: open pages, read them, click and type.
     Browser(BrowserCommand),
+    /// Use this session's terminals, which the user sees too: read them, run
+    /// commands, type, wait, stop.
+    // Hidden until the app draws terminals (#270), so no agent opens one the
+    // user cannot see.
+    #[command(arg_required_else_help = true, hide = true)]
+    Terminal(terminal::TerminalArgs),
     /// Put a video where this session's chat plays it.
     #[command(subcommand, arg_required_else_help = true)]
     Video(VideoCommand),
@@ -609,6 +616,7 @@ fn run() -> Result<(), String> {
         Command::Notify(command) => notify::run(command),
         Command::Transcription(command) => transcription::run(command),
         Command::Browser(args) => browser(args),
+        Command::Terminal(args) => terminal::run(args),
         Command::Video(VideoCommand::Add(args)) => add_media(args.file, args.name, args.session, false),
         Command::Image(ImageCommand::Add(args)) => add_media(args.file, args.name, args.session, true),
         Command::Share(args) => share(args),
@@ -648,6 +656,10 @@ fn machine_refusal(command: &Command) -> Option<String> {
         // A server reached over SSH is where models are managed from afar.
         | Command::Transcription(_) => None,
         Command::Bot(command) => bot::machine_refusal(command),
+        // A session's terminals are on its own machine, which the call reaches
+        // on its own; and Claude Code's allow rule for `--machine` must not
+        // reach `terminal run`, which asks.
+        Command::Terminal(_) => Some("wain terminal acts on the calling session's own machine: drop --machine".into()),
         // These act on this machine, or on nothing a server answers.
         _ => Some("--machine takes session, draft, issue, browser, share, bot and transcription commands".into()),
     }
