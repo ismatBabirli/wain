@@ -63,6 +63,10 @@ sealed interface BotItem {
     data class Notify(override val id: String, val set: NotifySet, override val ts: String?) : BotItem
     /** A Cloud task lost GitHub (#254), one line. */
     data class CloudLost(override val id: String, val lost: CloudGitHubLost, override val ts: String?) : BotItem
+    /** A routine's run drawn as its prompt under its name (#258), once per run. */
+    data class Routine(override val id: String, val name: String, val prompt: String, override val ts: String?) : BotItem
+    /** A `notice`: on a bot on Cloud, one of its machine's lines, `kind` from [CloudBots.lineKind]; plain where null. */
+    data class Line(override val id: String, val text: String, val kind: String?, override val ts: String?) : BotItem
     /** A bot's Cloud task signed its agent in on the machine (#257), one line. */
     data class SignedIn(override val id: String, val harness: String, override val ts: String?) : BotItem
 }
@@ -125,15 +129,20 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
     val sends = mutableMapOf<String, List<SentTo>>()
     var review = false
     var routine: RoutineTag? = null
+    // A run that asks its bot something reports more than once; its prompt draws once.
+    val runs = mutableSetOf<String>()
     for (e in main) {
         when (val p = e.payload) {
             is Payload.UserMessage -> {
                 review = p.kickoff && p.text.startsWith("Review:")
-                routine = p.fromId?.takeIf { it in routineRuns }?.let { RoutineTag(p.fromTitle?.ifEmpty { null } ?: "Routine", e.ts) }
+                routine = p.fromId?.takeIf { it in routineRuns && p.routinePrompt == null }?.let { RoutineTag(p.fromTitle?.ifEmpty { null } ?: "Routine", e.ts) }
                 when {
                     p.fromBot != null -> items += BotItem.BotMessage(
                         e.id, p.fromBot, p.fromTitle ?: "", stripSender(p.text, p.fromTitle, p.fromId, bot = true), e.ts,
                     )
+                    p.routinePrompt != null && p.fromId != null -> {
+                        if (runs.add(p.fromId)) items += BotItem.Routine(e.id, p.fromTitle?.ifEmpty { null } ?: "Routine", p.routinePrompt, e.ts)
+                    }
                     p.fromId != null -> {}
                     !p.kickoff -> items += BotItem.User(e.id, p.text, p.images, reactions[e.id], e.ts)
                 }
@@ -143,6 +152,10 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
                 routine = null
             }
             is Payload.Error -> items += BotItem.Notice(e.id, p.message, e.ts)
+            is Payload.Notice -> {
+                p.routine?.let { items += BotItem.Routine("${e.id}:routine", it.name, it.prompt, e.ts) }
+                items += BotItem.Line(e.id, p.text, CloudBots.lineKind(p.text), e.ts)
+            }
             is Payload.MergeCardPosted -> items += BotItem.Card(e.id, p.card, e.ts)
             is Payload.IssueCardPosted -> items += BotItem.Issues(e.id, e.sessionId, p.card, started[e.id].orEmpty(), e.ts)
             is Payload.TaskStarted -> items += BotItem.Task(e.id, p.taskId.lowercase(), p.title, e.ts)
@@ -186,6 +199,18 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
         }
     }
     return items
+}
+
+/**
+ * The line a bot's Cloud machine's listing carries, added at the chat's foot where the log doesn't
+ * already end on it. A deleted machine's line is timed by `deletedAt`.
+ */
+fun withCloudLine(items: List<BotItem>, machine: CloudMachine?): List<BotItem> {
+    val line = machine?.bot?.line ?: return items
+    val last = items.lastOrNull { it is BotItem.Line }
+    if ((last as? BotItem.Line)?.text == line.text) return items
+    val ts = if (line.kind == "deleted") machine.deletedAt else null
+    return items + BotItem.Line("cloud-line:${machine.id}", line.text, line.kind, ts)
 }
 
 /** Folds each run of task sends with nothing between into one "Messaged" row. */

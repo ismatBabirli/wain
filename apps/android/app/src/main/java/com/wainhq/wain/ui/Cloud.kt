@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -99,12 +100,22 @@ import com.wainhq.wain.model.BoatAccount
 import com.wainhq.wain.model.BoatState
 import com.wainhq.wain.model.BoatTask
 import com.wainhq.wain.model.CloudAccount
+import com.wainhq.wain.model.CloudBotLine
+import com.wainhq.wain.model.CloudBots
+import com.wainhq.wain.model.CloudSize
+import com.wainhq.wain.model.CloudState
+import com.wainhq.wain.model.OrgBot
+import com.wainhq.wain.model.OrgBots
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
+import com.wainhq.wain.store.botChat
 import com.wainhq.wain.store.loadBoat
 import com.wainhq.wain.store.loadCloudAccounts
+import com.wainhq.wain.store.orgBots
+import com.wainhq.wain.store.removeCloudBot
 import com.wainhq.wain.store.removeCloudKey
 import com.wainhq.wain.store.saveCloudKey
+import com.wainhq.wain.store.serverOfCloudBot
 import com.wainhq.wain.store.setCloudWay
 import com.wainhq.wain.wire.CloudGitHubLost
 import com.wainhq.wain.wire.decodeOrNull
@@ -404,6 +415,7 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit, project: (C
             got != null && org == null -> NoOrg(got)
             org != null -> {
                 RowGroup { OrgPicker(org, got?.orgs.orEmpty()) { picked = it; prefs.edit().putString("org", it).apply(); card = null; error = null } }
+                server?.let { BotsSection(it, org.id, resumed) }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("GitHub", Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
                     val c = card
@@ -500,6 +512,169 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit, project: (C
             },
             dismissButton = { TextButton({ disconnecting = null }) { Text("Cancel", style = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)) } },
         )
+    }
+}
+
+/**
+ * Settings › Cloud's Bots card (#258): the size new bots start at, which owners and admins change,
+ * and every bot on Cloud in the org with its machine's state and this month's hours and cost. Not
+ * drawn where the org can have none and has none. Read again every minute while open.
+ */
+@Composable
+private fun BotsSection(server: String, org: String, resumed: Int) {
+    val store = LocalStore.current
+    val scope = rememberCoroutineScope()
+    var card by remember(org) { mutableStateOf<OrgBots?>(null) }
+    var state by remember { mutableStateOf<CloudState?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var reread by remember { mutableIntStateOf(0) }
+    var removing by remember { mutableStateOf<Pair<OrgBot, String>?>(null) }
+    LaunchedEffect(server, org, resumed, reread) {
+        while (true) {
+            card = store.orgBots(server, org)
+            state = runCatching { decodeOrNull<CloudState>(store.call(server, "cloud_state", jsonOf("repo" to null), 30_000)) }.getOrNull()
+            delay(60_000)
+        }
+    }
+    val c = card ?: return
+    val o = state?.orgs?.firstOrNull { it.id == org }
+    // An org off Plus or Pro can make no bot here, but still sees the ones it has.
+    if (o?.bots != true && c.bots.isEmpty()) return
+    val sizes = state?.sizes.orEmpty()
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            Text("Bots", Modifier.weight(1f), style = Wain.Font.footnote.copy(color = Wain.secondary))
+            CloudBots.month(c.since)?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.tertiary)) }
+        }
+        RowGroup {
+            DefaultBotSize(c, o, sizes) { size ->
+                scope.launch {
+                    runCatching { store.call(server, "set_cloud_bot_size", jsonOf("org" to org, "size" to size)) }
+                        .onSuccess { error = null; reread++ }
+                        .onFailure { error = sentence(it.message ?: "Couldn't change the size") }
+                }
+            }
+            for (bot in c.bots) {
+                HorizontalDivider(color = Wain.hairline)
+                OrgBotRow(bot, sizes) { srv -> removing = bot to srv }
+            }
+        }
+        error?.let { Text(it, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+    }
+    removing?.let { (bot, srv) ->
+        val button = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            containerColor = Wain.well,
+            title = { Text("Remove ${bot.name}?", style = Wain.Font.body.copy(fontSize = 24.sp, lineHeight = 32.sp)) },
+            confirmButton = {
+                TextButton({
+                    removing = null
+                    scope.launch {
+                        runCatching { store.removeCloudBot(srv) }
+                            .onSuccess { error = null; reread++ }
+                            .onFailure { error = sentence(it.message ?: "Couldn't remove it") }
+                    }
+                }) { Text("Remove", style = button.copy(color = Wain.destructive)) }
+            },
+            dismissButton = { TextButton({ removing = null }) { Text("Cancel", style = button) } },
+        )
+    }
+}
+
+/** "Default size for bots", its size in a menu that only owners and admins can open. */
+@Composable
+private fun DefaultBotSize(card: OrgBots, org: com.wainhq.wain.model.CloudOrg?, sizes: List<CloudSize>, pick: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val name = com.wainhq.wain.model.CloudText.sizeName(card.defaultSize, sizes).orEmpty()
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Default size for bots", style = Wain.Font.body.copy(lineHeight = 20.sp))
+            Text("New bots on Cloud start at this size", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+        }
+        Box {
+            Row(
+                Modifier.clip(RoundedCornerShape(Wain.Radius.sm)).border(1.dp, Wain.hairline, RoundedCornerShape(Wain.Radius.sm))
+                    .clickable(enabled = card.manage && sizes.isNotEmpty()) { open = true }
+                    .semantics(mergeDescendants = true) { contentDescription = "Default size for bots, $name" }
+                    .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(name, style = Wain.Font.footnote.copy(fontFeatureSettings = "tnum"))
+                if (card.manage) Glyph24(16.dp) { strokeGlyph("m7 10 5 5 5-5", Wain.secondary, 2f) }
+            }
+            DropdownMenu(open, { open = false }, containerColor = Wain.well, shape = RoundedCornerShape(12.dp)) {
+                for (sz in sizes) {
+                    val why = org?.blocked?.get(sz.id)
+                    MenuChoice(sz.name, why, enabled = why == null, chosen = sz.id == card.defaultSize) { open = false; pick(sz.id) }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One bot on Cloud: its face, its machine's state and this month's spend, and a deletion line under it.
+ * Opens the reader's own bot's chat, or once its machine is deleted, asks to [remove] its row.
+ */
+@Composable
+private fun OrgBotRow(bot: OrgBot, sizes: List<CloudSize>, remove: (String) -> Unit) {
+    val store = LocalStore.current
+    val openSession = LocalOpenSession.current
+    val phase = CloudBots.phase(bot)
+    val server = store.serverOfCloudBot(bot.id)?.takeIf { bot.mine }
+    // The reader's own bot opens where its machine is, once the relay lists it.
+    val chat = server?.takeIf { phase != null }?.let { srv ->
+        store.bots[srv]?.firstNotNullOfOrNull { store.botChat(srv, it).lastOrNull() }
+    }
+    val tap: Modifier = when {
+        phase == null && server != null -> Modifier.clickable(onClickLabel = "Remove") { remove(server) }
+        chat != null && openSession != null -> Modifier.clickable(onClickLabel = "Open chat") { openSession(chat) }
+        else -> Modifier
+    }
+    val line = CloudBots.rowLine(bot)
+    Column(
+        Modifier.fillMaxWidth().then(tap)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (line != null) 16.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 40.dp).semantics(mergeDescendants = true) {},
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BotFace(bot.id, bot.avatar, 36.dp, Modifier.alpha(if (phase == null) 0.45f else 1f))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(bot.name, style = Wain.Font.body.copy(lineHeight = 20.sp))
+                // The dot sits on the first line's baseline, so wrapped text leaves it beside the state.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (phase != null) Box(
+                        Modifier.alignBy { it.measuredHeight }.size(7.dp).clip(CircleShape)
+                            .background(if (bot.phase == "awake") Wain.add else Wain.tertiary),
+                    )
+                    Text(CloudBots.state(bot, sizes), Modifier.alignByBaseline(), style = Wain.Font.footnote.copy(color = Wain.tertiary, fontFeatureSettings = "tnum"))
+                }
+            }
+            if (phase != null) Text(CloudBots.spend(bot), style = Wain.Font.footnote.copy(color = Wain.secondary, fontFeatureSettings = "tnum"))
+        }
+        line?.let { BotLineBox(it) }
+    }
+}
+
+/** A deletion line under a Bots card row: amber before, grey after. */
+@Composable
+private fun BotLineBox(line: CloudBotLine) {
+    val before = line.kind == "deletes"
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.tile)).background(if (before) Wain.mark.copy(alpha = 0.18f) else Wain.card)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (before) Icon(Icons.Outlined.WarningAmber, null, Modifier.padding(top = 1.dp).size(18.dp), tint = Wain.mark)
+        else Icon(Icons.Outlined.Delete, null, Modifier.padding(top = 1.dp).size(16.dp), tint = Wain.tertiary)
+        Text(line.text, Modifier.weight(1f), style = Wain.Font.footnote.copy(color = if (before) Wain.text else Wain.secondary))
     }
 }
 

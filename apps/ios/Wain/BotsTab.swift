@@ -75,13 +75,19 @@ struct BotsView: View {
             Button("Delete", role: .destructive) {
                 Task {
                     let chat = Set(store.botChat(b.server, b.bot))
-                    guard await store.deleteBot(b.server, b.bot) else { return Haptic.error() }
+                    let gone = if let place = store.cloudBot(of: b.server) {
+                        await store.deleteCloudBot(b.server, b.bot, via: place.via)
+                    } else {
+                        await store.deleteBot(b.server, b.bot)
+                    }
+                    guard gone else { return Haptic.error() }
                     // Its chat open falls back to the list, as a deleted session does.
                     if case .session(let open)? = nav.paths[.bots]?.last, chat.contains(open) { nav.paths[.bots] = [] }
                 }
             }
-        } message: { _ in
-            Text("Its instructions and memory go with it, and its chat is settled.")
+        } message: { b in
+            Text("Its instructions and memory go with it, and its chat is settled."
+                + (store.cloudBot(of: b.server) != nil ? " Its Cloud machine and everything on it go too." : ""))
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -96,7 +102,7 @@ struct BotsView: View {
     private func row(_ b: (server: UUID, bot: Bot), label: String? = nil) -> some View {
         Button { nav.openBot(b.server, b.bot, in: store) } label: {
             BotListRow(server: b.server, bot: b.bot, chat: store.botChat(b.server, b.bot).last, label: label)
-                .opacity(store.lost.contains(b.server) ? 0.45 : 1)
+                .opacity(store.offline(b.server) ? 0.45 : 1)
         }
         .buttonStyle(RowButtonStyle())
         .notifyMenu(store.chatSetting(b.server, store.botChat(b.server, b.bot).last?.id, bot: b.bot.id)) {

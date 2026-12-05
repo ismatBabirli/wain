@@ -18,8 +18,17 @@ suspend fun Store.setBotAutoMerge(server: String, bot: Bot, on: Boolean) {
 
 /** Deletes a bot: its folder, routines and Library go, and the server settles its open chat itself. Throws why it could not. */
 suspend fun Store.deleteBot(server: String, bot: Bot) {
-    call(server, "delete_bot", jsonOf("id" to bot.id))
-    loadBots(server)
+    val via = servers.firstOrNull { it.id == server && it.cloudBot }?.via
+    if (via == null) {
+        call(server, "delete_bot", jsonOf("id" to bot.id))
+        loadBots(server)
+        return
+    }
+    // A bot on Cloud takes its machine with it (#258). The machine goes either way, so one asleep
+    // or already deleted is no reason to stop; only the drop's failure is the reader's to see.
+    runCatching { call(server, "delete_bot", jsonOf("id" to bot.id), 20_000) }
+    call(via.parent, "drop_cloud_bot", jsonOf("server" to via.machine))
+    loadShared(via.parent)
 }
 
 /** One lesson's file before and after its commit. Throws why it could not be read. */

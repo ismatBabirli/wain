@@ -20,8 +20,10 @@ const SIZES = [
 // (blue Plorigo, amber Chatale AI).
 const ID = { o1: "org_plorigo3", o2: "org_chatale4", o3: "org_side5" };
 const SHORT = Object.fromEntries(Object.entries(ID).map(([k, v]) => [v, k]));
-const TOKENS = { c1: "1256".repeat(16), c2: "2256".repeat(16), c3: "3256".repeat(16) };
-const PORTS = { c1: 47303, c2: 47304, c3: 47305 };
+const TOKENS = { c1: "1256".repeat(16), c2: "2256".repeat(16), c3: "3256".repeat(16), b1: "b156".repeat(16), b3: "b356".repeat(16) };
+const PORTS = { c1: 47303, c2: 47304, c3: 47305, b1: 47306, b3: 47308 };
+// Bots on Cloud (#258): Plus may run one, Free may not.
+const BOTS = { o1: true, o2: false, o3: false };
 
 function orgs(s) {
   const base = [
@@ -33,6 +35,7 @@ function orgs(s) {
       leftCents: 0, blocked: { "8cpu-16gb": "Plus and up" } },
   ];
   return base.map((o) => ({ ...o, id: ID[o.id], awake: 1, awakeCap: 10, largest: "8cpu-16gb", manage: true,
+    bots: BOTS[o.id], botSize: o.id === "o1" ? botSize : null,
     refused: (s.refused ?? {})[o.id] ?? (o.id === "o3" ? { code: "no_plan", message: "No plan on Side Projects" } : null) }));
 }
 
@@ -45,6 +48,35 @@ function repoState(s, slug) {
 
 const OWNERS = { o1: [{ id: 101, login: "plorigo" }], o3: [{ id: 102, login: "ismat" }] };
 const REPOS = { 101: ["plorigo/wain", "plorigo/site", "plorigo/infra"], 102: ["ismat/blog", "ismat/recipes"] };
+
+let botSize = "4cpu-8gb";
+let botPlaced = false;
+
+/// A bot's own machine: Designer's b1, its phase and line from the scenario, or the one New bot made.
+function botMachine(s, id) {
+  const phase = (s.phases ?? {})[id] ?? "awake";
+  const awake = phase === "awake";
+  return {
+    id, kind: "bot", repo: "", size: "4cpu-8gb", host: "cloud", org: { id: ID.o1, name: "Plorigo" }, phase,
+    state: awake ? "running" : "stopped", pausedFor: phase === "paused" ? "idle" : null,
+    seconds: 111600, cents: 310, perHourCents: awake ? 20 : null,
+    deletesAt: null, deletedAt: phase === "deleted" ? "2027-01-31T00:00:00.000Z" : null,
+    deletedFor: phase === "deleted" ? "lapsed" : null, unreachable: null,
+    bot: { name: id === "b1" ? "Designer" : "New bot", line: id === "b1" ? (s.botLine ?? null) : null },
+    url: awake ? `ws://127.0.0.1:${PORTS[id]}` : null, token: TOKENS[id],
+  };
+}
+
+/// Settings → Cloud's Bots section for Plorigo: the scenario's rows, or Designer awake and Docs paused.
+function orgBots(s) {
+  const bots = s.orgBots ?? [
+    { id: "b1", name: "Designer", avatar: { shape: "round", hue: 80 }, size: "4cpu-8gb", phase: "awake", pausedFor: null,
+      line: null, seconds: 111600, cents: 310, mine: true },
+    { id: "b9", name: "Docs", avatar: { shape: "boxy", hue: 340 }, size: "2cpu-4gb", phase: "paused", pausedFor: "idle",
+      line: null, seconds: 43200, cents: 60, mine: false },
+  ];
+  return { defaultSize: botSize, manage: true, since: s.since ?? "2026-12-01T00:00:00.000Z", bots };
+}
 
 function machine(s, id) {
   const org = { id: ID.o1, name: "Plorigo" };
@@ -283,8 +315,17 @@ function answer(req, body) {
   }
   if (path === "/api/app/cloud/machines" && req.method === "GET") {
     const ids = ["c1", "c2", ...(placed ? ["c3"] : [])];
-    return [200, { machines: ids.map((id) => machine(s, id)) }];
+    const bots = ["b1", ...(botPlaced ? ["b3"] : [])];
+    return [200, { machines: [...ids.map((id) => machine(s, id)), ...bots.map((id) => botMachine(s, id))] }];
   }
+  if (path === "/api/app/cloud/machines" && req.method === "POST" && JSON.parse(body || "{}").kind === "bot") {
+    if (s.botStart === "busy") return [503, {}];
+    botPlaced = true;
+    return [200, { machine: { id: "b3", state: "running", url: `ws://127.0.0.1:${PORTS.b3}`, token: TOKENS.b3 } }];
+  }
+  m = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/bots$/);
+  if (m && req.method === "GET") return SHORT[m[1]] === "o1" ? [200, orgBots(s)] : [200, { defaultSize: "4cpu-8gb", manage: true, bots: [] }];
+  if (m && req.method === "PUT") { botSize = JSON.parse(body || "{}").defaultSize ?? botSize; return [200, {}]; }
   if (path === "/api/app/cloud/machines" && req.method === "POST") {
     if (s.place === "busy") return [503, {}];
     placed = true;
@@ -293,7 +334,7 @@ function answer(req, body) {
   m = path.match(/^\/api\/app\/cloud\/machines\/(\w+)\/resume$/);
   if (m) return [200, { machine: { id: m[1], state: "running", url: `ws://127.0.0.1:${PORTS[m[1]]}` } }];
   m = path.match(/^\/api\/app\/cloud\/machines\/(\w+)$/);
-  if (m && req.method === "DELETE") { if (m[1] === "c3") placed = false; return [200, {}]; }
+  if (m && req.method === "DELETE") { if (m[1] === "c3") placed = false; if (m[1] === "b3") botPlaced = false; return [200, {}]; }
   return [404, {}];
 }
 

@@ -303,6 +303,9 @@ pub async fn wake(sandbox: String) -> Result<Value, String> {
     match crate::serve::host_call("wake_cloud_machine", json!({ "sandbox": sandbox })).await {
         Some(Ok(_)) => {}
         Some(Err(e)) => return Err(host_error(e)),
+        None if machines::load().await.iter().any(|s| s.cloud_machine.as_deref() == Some(sandbox.as_str())) => {
+            machines::wake_added(&sandbox).await?;
+        }
         None => {
             cloud::resume(&sandbox).await?;
             reach_here(&sandbox).await?;
@@ -312,17 +315,18 @@ pub async fn wake(sandbox: String) -> Result<Value, String> {
     Ok(json!({ "phase": "awake" }))
 }
 
-/// `cloud_machines {}`: the user's task machines as a header draws them, each
+/// `cloud_machines {}`: the user's Cloud machines as a header draws them, each
 /// with the id of its row on this server's list. Never an address or a token.
+/// A bot's own carries `bot` (#258), for its chat's header and lines.
 pub async fn list() -> Result<Value, String> {
     let rows = machines::load().await;
     let machines: Vec<Value> = cloud::list()
         .await?
         .into_iter()
-        .filter(|m| m.view.bot.is_none())
         .map(|m| {
             let mut view = serde_json::to_value(&m.view).unwrap_or_default();
-            view["server"] = json!(rows.iter().find(|s| s.cloud.as_deref() == Some(m.view.id.as_str())).map(|s| &s.id));
+            let row = rows.iter().find(|s| s.cloud.as_ref().or(s.cloud_machine.as_ref()) == Some(&m.view.id));
+            view["server"] = json!(row.map(|s| &s.id));
             view
         })
         .collect();

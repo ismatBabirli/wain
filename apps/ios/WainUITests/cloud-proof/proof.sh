@@ -7,6 +7,7 @@
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
 # TEST=CloudProjectsTests (iOS) or TEST=projects (Android) runs the Projects pass (#259) instead,
+# and TEST=CloudBotsTests (iOS) or TEST=bots (Android) the bots on Cloud pass (#258).
 # and TEST=CloudBoatTests (iOS) or TEST=boat (Android) the reader's own Boat (#260).
 # SIGN_IN=1 runs the agent sign-in pass instead (#257): Settings → Cloud's Your accounts and the
 # paste sheet, then a start on the spare machine whose claude is signed out, its card, its login
@@ -28,7 +29,7 @@ SIGN_IN=${SIGN_IN:-}
 
 PIDS=""
 node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
-for spec in acct:47301 m1:47303 m2:47304 m3:47305; do
+for spec in acct:47301 m1:47303 m2:47304 m3:47305 b1:47306 b3:47308; do
   n=${spec%%:*}; p=${spec##*:}
   path=$PATH; boat=
   [ "$n" = m3 ] && path=$HERE/slow-gh:$PATH
@@ -50,13 +51,14 @@ case $1 in
     xcrun simctl uninstall "$SIM" com.plorigo.wain.ios 2>/dev/null
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
+      TEST_RUNNER_PROOF="$R" \
       ${SIGN_IN:+TEST_RUNNER_SIGN_IN_GO="$R/sign-in-go"} ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
       -only-testing:WainUITests/$test > "$LOG" 2>&1
     grep -E "error:|Test Case .*(passed|failed)" "$LOG" ;;
   android)
     case ${TEST:-} in
-      projects|boat) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
+      projects|boat|bots) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
       *) SIGN_IN=$SIGN_IN python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
     esac ;;
   *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;

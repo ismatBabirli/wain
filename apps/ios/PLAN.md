@@ -253,6 +253,11 @@ phone reads and drives it over the same WebSocket the desktop uses
     through the server's relay, where `machines_shared` marks it `cloud`. A
     Cloud machine is never offline: a send calls `wake_cloud_machine` first.
     It is left out of Machines and Settings. No prices on the phone.
+  - **Bots on Wain Cloud** (#258, `CloudBot.swift`, `CloudBotText` in
+    `CloudTask.swift`): New bot and the templates offer Cloud with
+    organization and size (`start_cloud_bot`, then the bot made on the relayed
+    machine). A bot's machine rides `share_machines` marked `bot`, so it is the
+    bot's server and never a machine. Settings → Cloud has the Bots section.
 
 Left out: push, attachments, the Diff/Files/Browser views,
 forks, settle/pin, the settled list, spaces.

@@ -184,6 +184,10 @@ data class Project(
     val space: String? = null,
 )
 
+/** The routine a bot on Cloud skipped, drawn above the notice as its prompt (#258). */
+@Serializable
+data class RoutineNote(val name: String, val prompt: String)
+
 /** What `share_machines` answers and `machines_shared` carries (#847). */
 @Serializable
 data class Sharing(val on: Boolean = false, val machines: List<Machine> = emptyList()) {
@@ -193,6 +197,8 @@ data class Sharing(val on: Boolean = false, val machines: List<Machine> = emptyL
         val name: String,
         /** Set where the machine is a Wain Cloud task's own, by its `cloud_machines` id (#256). */
         val cloud: String? = null,
+        /** A bot's own Cloud machine (#258) rather than a task's. */
+        val bot: Boolean = false,
     )
 }
 
@@ -368,10 +374,13 @@ private fun images(o: JsonObject): List<ImageRef> = decodeList(o["images"])
 
 sealed interface Payload {
     data class TurnCompleted(val failed: Boolean, val finalText: String?) : Payload
-    /** `queued` is a prompt typed into a running turn; `kickoff` is Wain's own prompt, drawn as nothing. */
+    /**
+     * `queued` is a prompt typed into a running turn; `kickoff` is Wain's own prompt, drawn as nothing.
+     * `routinePrompt` is set on a routine run's report (#258): the prompt the run was given.
+     */
     data class UserMessage(
         val text: String, val fromTitle: String?, val fromId: String?, val queued: Boolean,
-        val images: List<ImageRef>, val kickoff: Boolean, val fromBot: String?,
+        val images: List<ImageRef>, val kickoff: Boolean, val fromBot: String?, val routinePrompt: String? = null,
     ) : Payload
     data class AssistantText(val text: String) : Payload
     data class ToolStarted(val callId: String, val name: String, val toolType: String, val input: JsonElement, val title: String?) : Payload
@@ -396,6 +405,8 @@ sealed interface Payload {
     data class SubagentProgress(val agentId: String, val description: String?) : Payload
     data class SubagentCompleted(val agentId: String) : Payload
     data class Error(val message: String) : Payload
+    /** A sentence for the transcript; on a bot on Cloud, a line its machine posts, with the routine it skipped (#258). */
+    data class Notice(val text: String, val routine: RoutineNote? = null) : Payload
     /** `wain session merge-card`'s card in a bot's chat. */
     data class MergeCardPosted(val card: MergeCard) : Payload
     /** `wain session issue-card`'s card in a chat. */
@@ -448,6 +459,7 @@ sealed interface Payload {
                     fromTitle = from["title"].str, fromId = from["sessionId"].str,
                     queued = o["queued"].bool ?: false, images = images(o),
                     kickoff = o["kickoff"].bool ?: false, fromBot = from["botId"].str,
+                    routinePrompt = from["prompt"].str?.takeIf { from["routine"].bool == true },
                 )
             }
             "assistant_text" -> AssistantText(o["text"].str ?: return null)
@@ -489,6 +501,7 @@ sealed interface Payload {
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)
             "subagent_completed" -> SubagentCompleted(o["agentId"].str ?: "")
             "error" -> Error(o["message"].str ?: return null)
+            "notice" -> Notice(o["text"].str ?: return null, decodeOrNull<RoutineNote>(o["routine"]))
             "merge_card" -> MergeCardPosted(wireJson.decodeFromJsonElement(MergeCard.serializer(), o))
             "issue_card" -> IssueCardPosted(wireJson.decodeFromJsonElement(IssueCard.serializer(), o))
             "issue_approved" -> IssueApproved(o["cardId"].str ?: return null, o["number"].int ?: return null)
