@@ -4,6 +4,7 @@
 # no billing, no account, nothing of ~/.wain or wainhq.com.
 #
 #   WAIN_SERVE=<wain-serve> SIM=<simulator id> apps/ios/WainUITests/cloud-proof/proof.sh ios light|dark [large]
+#   TEST=CloudBotsTests ... proof.sh ios ...   bots on Cloud (#258) in place of Cloud tasks
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
 # WAIN_SERVE is `cargo build --no-default-features --features serve --bin wain-serve` from
@@ -20,7 +21,7 @@ python3 "$HERE/seed.py" > /dev/null && echo '{}' > "$R/scenario.json" || exit 1
 
 PIDS=""
 node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
-for spec in acct:47301 m1:47303 m2:47304 m3:47305; do
+for spec in acct:47301 m1:47303 m2:47304 m3:47305 b1:47306 b3:47308; do
   n=${spec%%:*}; p=${spec##*:}
   path=$PATH; [ "$n" = m3 ] && path=$HERE/slow-gh:$PATH
   env HOME="$R/homes/$n/user" WAIN_HOME="$R/homes/$n" WAIN_NO_ANALYTICS=1 PATH="$path" \
@@ -36,9 +37,10 @@ case $1 in
     cd "$HERE/../.." && xcodegen generate -q || exit 1
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
+      TEST_RUNNER_PROOF="$R" \
       ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
-      -only-testing:WainUITests/CloudTasksTests > "$R/logs/ios-$2${3:-}.log" 2>&1
+      -only-testing:WainUITests/${TEST:-CloudTasksTests} > "$R/logs/ios-$2${3:-}.log" 2>&1
     grep -E "error:|Test Case .*(passed|failed)" "$R/logs/ios-$2${3:-}.log" ;;
   android)
     python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;

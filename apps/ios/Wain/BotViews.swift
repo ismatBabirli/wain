@@ -62,10 +62,11 @@ struct BotListRow: View {
                             .font(unread ? Theme.Font.body.font.weight(.semibold) : Theme.Font.body.font)
                             .foregroundStyle(Theme.text)
                             .lineLimit(1)
+                        if store.cloudBot(of: server) != nil { CloudGlyph(size: 16) }
                         if let bell = store.chatSetting(server, chat?.id, bot: bot.id) { ChatBell(setting: bell) }
                     }
                     Spacer(minLength: 0)
-                    if store.lost.contains(server) {
+                    if store.offline(server) {
                         Image(systemName: "wifi.slash").font(Theme.Font.footnote.font).foregroundStyle(Theme.tertiary)
                     } else if let at = item.flatMap({ parseDate($0.modified) }) {
                         Text(shortAge(at)).font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.tertiary)
@@ -400,6 +401,10 @@ private struct BotRowView: View {
                 .buttonStyle(RowButtonStyle())
                 .padding(.bottom, -20)
                 .accessibilityIdentifier("routineLabel")
+            case .routinePrompt(_, let name, let prompt, _):
+                RoutinePromptRow(name: name, prompt: prompt)
+            case .line(_, let kind, let text, _):
+                CloudBotLineRow(kind: kind ?? "info", text: text)
             case .botMessage(_, let botId, let title, let text, _):
                 VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                     line("Message from") { botChip(id: botId, name: title) }

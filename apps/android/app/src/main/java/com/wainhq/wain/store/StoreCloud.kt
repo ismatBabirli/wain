@@ -12,7 +12,11 @@ import com.wainhq.wain.model.CloudStepEvent
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.PlacedCloudTask
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.CloudBots
+import com.wainhq.wain.model.OrgBots
 import com.wainhq.wain.net.ConnState
+import com.wainhq.wain.wire.Bot
+import com.wainhq.wain.wire.BotAvatar
 
 import com.wainhq.wain.wire.SessionItem
 import com.wainhq.wain.wire.WainError
@@ -21,6 +25,7 @@ import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.get
 import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.wire.sentFrom
+import com.wainhq.wain.wire.str
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -211,10 +216,74 @@ suspend fun Store.wakeIfCloud(server: String) {
     waitConnected(server)
 }
 
-private suspend fun Store.waitConnected(server: String, limitMs: Long = 90_000) {
+/** The step a bot on Cloud's start is on, as New bot's one line names it. */
+enum class CloudBotStep { Machine, Copy, Agent }
+
+/** New bot's line for `step`: "Making Designer's machine", then its instructions, then its agent. */
+fun cloudBotStepLine(step: CloudBotStep, name: String, harness: String?): String = when (step) {
+    CloudBotStep.Machine -> "Making $name's machine"
+    CloudBotStep.Copy -> "Copying its instructions and memory"
+    CloudBotStep.Agent -> "Starting ${harness?.let { Picks.agentLabels[it] ?: it } ?: "its agent"}"
+}
+
+/** A bot made on its own Cloud machine: the relayed server it lives on, the bot, and its chat where one started. */
+data class CloudBotMade(val server: String, val bot: Bot, val chat: SessionItem?)
+
+/**
+ * A bot on its own Cloud machine (#258): the account's server makes and saves the machine, then
+ * the bot is made on it through the relay, from `template` or blank by name and face. A blank
+ * bot's chat starts on `chat` (`start_bot`'s picks); a template bot's starts with its first
+ * message. A failure once the machine exists deletes it, so a retry makes it again.
+ */
+suspend fun Store.startCloudBot(
+    name: String, avatar: BotAvatar, org: String, size: String,
+    template: String? = null, chat: Array<Pair<String, Any?>>? = null, step: (CloudBotStep) -> Unit = {},
+): CloudBotMade {
+    val parent = cloud.server ?: throw WainError("No machine is signed in to Wain.")
+    val face = jsonOf("shape" to avatar.shape, "hue" to avatar.hue)
+    step(CloudBotStep.Machine)
+    val reply = call(parent, "start_cloud_bot", jsonOf("name" to name, "avatar" to face, "org" to org, "size" to size, "device" to "android"), 900_000)
+    val row = reply["server"].str ?: throw WainError("Cloud didn't say where the bot went.")
+    try {
+        step(CloudBotStep.Copy)
+        val target = relayedId(parent, row)
+        loadShared(parent)
+        waitConnected(target, 120_000, "Its Cloud machine started but never answered.")
+        val bot = decodeOrNull<Bot>(
+            if (template != null) call(target, "create_template_bot", jsonOf("template" to template, "device" to "android"))
+            else call(target, "create_bot", jsonOf("name" to name, "avatar" to face, "group" to null)),
+        ) ?: throw WainError("The bot wasn't made.")
+        loadBots(target)
+        val started = chat?.let {
+            step(CloudBotStep.Agent)
+            decodeOrNull<SessionItem>(call(target, "start_bot", jsonOf("id" to bot.id, *it))) ?: throw WainError("The bot's chat didn't start.")
+        }
+        started?.let { created(target, it) }
+        return CloudBotMade(target, bot, started)
+    } catch (e: Exception) {
+        // Its machine goes too; a cancel leaves the scope, so the drop runs on the store's own.
+        scope.launch { runCatching { call(parent, "drop_cloud_bot", jsonOf("server" to row)) } }
+        throw e
+    }
+}
+
+/** Settings → Cloud's Bots card for `org`, through the account's server. Null where the site has no bots on Cloud. */
+suspend fun Store.orgBots(server: String, org: String): OrgBots? =
+    runCatching { decodeOrNull<OrgBots>(call(server, "cloud_org_bots", jsonOf("org" to org), 30_000)) }.getOrNull()
+
+/** The bot's own relayed server, by its Cloud machine's id: where its chat lives. */
+fun Store.serverOfCloudBot(machine: String): String? = servers.firstOrNull { it.cloudBot && it.cloud == machine }?.id
+
+/** Whether `server` is a bot's own Cloud machine. */
+fun Store.isCloudBot(server: String): Boolean = servers.firstOrNull { it.id == server }?.cloudBot == true
+
+/** The org may pay for a bot on Cloud and the account answers sizes: the Cloud choice New bot offers. Null hides it. */
+val Store.botCloud: CloudState? get() = cloud.state?.takeIf { CloudBots.shown(it) }
+
+private suspend fun Store.waitConnected(server: String, limitMs: Long = 90_000, failure: String = "Its Cloud machine didn't answer. Try again.") {
     val until = System.currentTimeMillis() + limitMs
     while (serverState[server] != ConnState.Connected) {
-        if (System.currentTimeMillis() > until) throw WainError("Its Cloud machine didn't answer. Try again.")
+        if (System.currentTimeMillis() > until) throw WainError(failure)
         delay(300)
     }
 }

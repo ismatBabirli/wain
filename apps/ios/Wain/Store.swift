@@ -2017,4 +2017,85 @@ extension Store {
         start.move(start.current, .failed)
         start.failure = start.failure ?? error.localizedDescription
     }
+
+    /// A bot's own Cloud machine (#258), by the server its chat is on: the account server's
+    /// row for it, which `drop_cloud_bot` takes, and its `cloud_machines` id.
+    func cloudBot(of server: UUID) -> (via: Via, machine: String)? {
+        guard let via = servers.first(where: { $0.id == server })?.via,
+              let m = shared[via.parent]?.first(where: { $0.id == via.machine }), m.bot == true, let cloud = m.cloud
+        else { return nil }
+        return (via, cloud)
+    }
+
+    /// The server a bot on Cloud's chat is on, by its machine's id, for Settings' Bots section.
+    func serverOfCloudBot(_ machine: String) -> UUID? {
+        for (parent, list) in shared {
+            guard let m = list.first(where: { $0.bot == true && $0.cloud == machine }) else { continue }
+            let id = relayedId(parent, m.id)
+            if servers.contains(where: { $0.id == id }) { return id }
+        }
+        return nil
+    }
+
+    /// New bot on Cloud: its machine made and saved by the account's server, the bot made there
+    /// through the relay, then for a blank bot its chat started on `start`. A template bot's chat
+    /// starts with its first message. A failure deletes the machine, which a retry makes again.
+    func startCloudBot(name: String, avatar: BotAvatar, pick: BotCloudPick, template: String? = nil,
+                       start: ((Bot) -> [String: JSON])? = nil,
+                       step: (CloudBotStep) -> Void) async throws -> (server: UUID, bot: Bot, chat: SessionItem?) {
+        guard let account = cloud.server else { throw WainError("Wain Cloud isn't reachable right now.") }
+        step(.machine)
+        let made: StartedCloudBot = try await call(account, "start_cloud_bot", [
+            "name": .string(name), "avatar": avatar.json, "org": .string(pick.org.id), "size": .string(pick.size),
+            "device": .string(sendingDevice),
+        ], timeout: .seconds(900))
+        do {
+            step(.copy)
+            await loadShared(account)
+            let target = relayedId(account, made.server)
+            try await waitConnected(target, for: .seconds(120))
+            let bot: Bot = try await call(target, template == nil ? "create_bot" : "create_template_bot",
+                                          template.map { ["template": .string($0), "device": .string(sendingDevice)] }
+                                              ?? ["name": .string(name), "avatar": avatar.json])
+            await loadBots(target)
+            step(.agent)
+            var chat: SessionItem?
+            if let start {
+                chat = try await call(target, "start_bot", start(bot), as: SessionItem.self)
+                if let chat { created(target, chat) }
+            }
+            Task { await cloud.loadMachines(self) }
+            return (target, bot, chat)
+        } catch {
+            let _: JSON? = try? await call(account, "drop_cloud_bot", ["server": .string(made.server)])
+            await loadShared(account)
+            throw error
+        }
+    }
+
+    /// Deletes a bot on Cloud: the bot, then its machine and the account server's row for it.
+    /// Its machine goes either way, so a machine asleep or already gone is no reason to stop.
+    func deleteCloudBot(_ server: UUID, _ bot: Bot, via: Via) async -> Bool {
+        let _: JSON? = try? await call(server, "delete_bot", ["id": .string(bot.id)], timeout: .seconds(20))
+        do {
+            let _: JSON = try await call(via.parent, "drop_cloud_bot", ["server": .string(via.machine)])
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+        bots[server] = nil
+        await loadShared(via.parent)
+        return true
+    }
+
+    /// Drops the account server's row for a bot whose Cloud machine is already deleted.
+    func removeCloudBot(_ server: UUID) async throws {
+        guard let via = servers.first(where: { $0.id == server })?.via else { return }
+        let _: JSON = try await call(via.parent, "drop_cloud_bot", ["server": .string(via.machine)])
+        bots[server] = nil
+        await loadShared(via.parent)
+    }
 }
+
+/// How far a bot on Cloud's start got, for the sheet's words.
+enum CloudBotStep { case machine, copy, agent }

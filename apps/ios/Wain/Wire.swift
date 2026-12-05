@@ -472,6 +472,8 @@ struct Sharing: Decodable {
         let name: String
         /// The Wain Cloud machine this is (#256), by its `cloud_machines` id: a task's own, never offline.
         var cloud: String? = nil
+        /// A bot's own Cloud machine (#258): drawn as that bot's, never offered for a task.
+        var bot: Bool? = nil
     }
     let on: Bool
     let machines: [Machine]
@@ -628,10 +630,50 @@ struct AgentEvent: Decodable, Identifiable {
     /// Set on a subagent's own events, which the chat does not draw.
     let subagent: JSON?
     let payload: Payload
+    /// The routine a bot's chat draws as its prompt (#258): a run reporting back, or a
+    /// notice of one Wain Cloud skipped. Kept off `Payload` so no pattern on it moves.
+    var routine: RoutineNote? = nil
 
     /// A card's place in a list: names asked together share their group's, so the card keeps
     /// what its rows hold when its first one is answered elsewhere.
     var slot: String { if case .secretRequested(let r) = payload, let g = r.group { g } else { id } }
+}
+
+extension AgentEvent {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        id = try c.decode(String.self, forKey: "id")
+        sessionId = try c.decode(String.self, forKey: "sessionId")
+        ts = try c.decodeIfPresent(String.self, forKey: "ts")
+        harness = try c.decodeIfPresent(String.self, forKey: "harness")
+        subagent = try c.decodeIfPresent(JSON.self, forKey: "subagent")
+        payload = try c.decode(Payload.self, forKey: "payload")
+        routine = (try? c.decode(RoutineCarrier.self, forKey: "payload"))?.note
+    }
+}
+
+/// A routine by what a bot's chat draws of it.
+struct RoutineNote: Decodable, Hashable {
+    let name: String
+    let prompt: String
+}
+
+/// Where a payload names a routine: a notice's own `routine`, or a report's `from` once the
+/// server writes the routine's prompt there.
+private struct RoutineCarrier: Decodable {
+    struct From: Decodable {
+        let routine: Bool?
+        let prompt: String?
+        let title: String?
+    }
+    let routine: RoutineNote?
+    let from: From?
+
+    var note: RoutineNote? {
+        if let routine { return routine }
+        guard let from, from.routine == true, let prompt = from.prompt else { return nil }
+        return RoutineNote(name: from.title ?? "Routine", prompt: prompt)
+    }
 }
 
 /// A session's cards with names asked together listed once, at the group's first open ask, so a
@@ -938,6 +980,8 @@ enum Payload: Decodable {
     case terminalCommand(commandId: String, terminalId: String, terminal: String, command: String)
     case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool)
     case error(String)
+    /// A line Wain wrote into the chat: a Wain Cloud bot's machine posts its lines this way (#258).
+    case notice(String)
     case other(String)
 
     /// A payload whose shape moved decodes as `.other` rather than failing the
@@ -998,6 +1042,8 @@ enum Payload: Decodable {
                 self = .subagentCompleted(agentId: (try? c.decode(String.self, forKey: "agentId")) ?? "")
             case "error":
                 self = .error(try c.decode(String.self, forKey: "message"))
+            case "notice":
+                self = .notice(try c.decode(String.self, forKey: "text"))
             case "merge_card":
                 self = .mergeCard(try MergeCard(from: decoder))
             case "issue_card":
@@ -1155,4 +1201,10 @@ struct CloudGitHubLost: Decodable, Hashable {
     let repo: String
     let reason: String
     let message: String
+}
+
+extension BotAvatar {
+    /// As `create_bot`, `edit_bot` and `start_cloud_bot` take it. Here, not beside the type,
+    /// since the alert extension compiles BotAvatar.swift without the wire.
+    var json: JSON { .object(["shape": .string(shape), "hue": .number(hue)]) }
 }

@@ -31,6 +31,11 @@ struct CloudOrg: Decodable, Hashable, Identifiable {
     /// Sizes past the plan, with the line each shows ("Plus and up").
     let blocked: [String: String]?
     let refused: CloudRefusal?
+    /// May run a bot on its own Cloud machine (#258): Plus or Pro. Absent from a site
+    /// older than bots on Cloud, which offers none.
+    var bots: Bool? = nil
+    /// The size a new bot on Cloud here starts at.
+    var botSize: String? = nil
 }
 
 /// The repo `cloud_state` was asked about: who may pay for it, and the one remembered.
@@ -70,9 +75,35 @@ struct CloudMachine: Decodable, Hashable, Identifiable {
     let deletesAt: String?
     let deletedAt: String?
     let deletedFor: String?
+    /// Set on a bot's own machine (#258): its bot's name and the one line its chat shows.
+    var bot: CloudBotInfo? = nil
+}
+
+struct CloudBotInfo: Decodable, Hashable {
+    let name: String?
+    let line: CloudBotLine?
+}
+
+/// `kind` is the site's: `deleted`, `deletes`, `needs_plan`, `out_of_time`, `waiting` or
+/// `disk_full`. A string, so a new one still draws its text.
+struct CloudBotLine: Decodable, Hashable {
+    let kind: String
+    let text: String
 }
 
 struct CloudMachines: Decodable { let machines: [CloudMachine] }
+
+/// Cloud picked in New bot or the template sheet: who pays, and how big.
+struct BotCloudPick: Equatable {
+    var org: CloudOrg
+    var size: String
+}
+
+/// What `start_cloud_bot` answers: the account server's row for the new machine.
+struct StartedCloudBot: Decodable {
+    let server: String
+    let name: String
+}
 
 struct CloudStepEvent: Decodable {
     let sessionId: String?
@@ -199,7 +230,8 @@ enum CloudText {
 
     /// A saved task's line once its org is inside the 7-day warning, or a deleted one's.
     static func notice(_ m: CloudMachine?) -> (line: String, deleted: Bool)? {
-        guard let m, let org = m.org?.name else { return nil }
+        // A bot's machine says its own lines in its chat.
+        guard let m, m.bot == nil, let org = m.org?.name else { return nil }
         if m.phase == "deleted", m.deletedFor == "lapsed", let day = day(m.deletedAt) {
             return ("Deleted on \(day): \(org) had no Cloud plan or credit for 30 days.", true)
         }
@@ -235,6 +267,109 @@ private struct GithubCard: Decodable {
 private struct OwnerRepos: Decodable {
     struct Repo: Decodable { let fullName: String }
     let repos: [Repo]
+}
+
+// MARK: Bots on Cloud (#258)
+
+/// One bot on Settings → Cloud's Bots section, as `cloud_org_bots` answers. `id` is its machine's.
+struct OrgBot: Decodable, Hashable, Identifiable {
+    let id: String
+    let name: String?
+    let avatar: BotAvatar?
+    let size: String
+    let phase: String
+    let pausedFor: String?
+    let line: CloudBotLine?
+    let seconds: Double
+    let cents: Double
+    /// Its chat is the reader's to open.
+    let mine: Bool
+}
+
+struct OrgBots: Decodable, Hashable {
+    let defaultSize: String
+    /// Owners and admins change the default size.
+    let manage: Bool
+    /// Where the hours and costs start counting.
+    let since: String?
+    let bots: [OrgBot]
+}
+
+enum CloudBotText {
+    /// Why an org can't pay for a bot on Cloud, in the picker's words, or nil where it can.
+    static func refusal(_ org: CloudOrg) -> String? {
+        if org.bots != true { return "Bots on Cloud need Plus or Pro" }
+        return org.refused?.message
+    }
+
+    /// Whether Cloud is offered for a bot at all: signed in, on a site with bots on Cloud.
+    /// An account Cloud isn't open to never gets this far: its `cloud_state` is not signed in.
+    static func shown(_ s: CloudState?) -> Bool {
+        guard let s, s.signedIn, !(s.sizes ?? []).isEmpty else { return false }
+        return (s.orgs ?? []).contains { $0.bots != nil }
+    }
+
+    /// The org a new bot on Cloud bills by default: the first that can pay.
+    static func payer(_ s: CloudState) -> CloudOrg? { (s.orgs ?? []).first { refusal($0) == nil } }
+
+    /// The org's size for bots where its plan takes it, else the default.
+    static func startSize(_ s: CloudState, _ org: CloudOrg) -> String {
+        let size = org.botSize ?? s.defaultSize ?? s.sizes?.first?.id ?? "4cpu-8gb"
+        return org.blocked?[size] != nil ? (s.defaultSize ?? size) : size
+    }
+
+    /// The pick New bot opens on, or nil where no org can pay.
+    static func pick(_ s: CloudState) -> BotCloudPick? {
+        payer(s).map { BotCloudPick(org: $0, size: startSize(s, $0)) }
+    }
+
+    /// "On Cloud · Plorigo · 4 vCPU · 8 GB", the template sheet's machine row.
+    static func on(_ pick: BotCloudPick, _ sizes: [CloudSize]) -> String {
+        ["On Cloud", pick.org.name, CloudText.sizeName(pick.size, sizes)].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Which of Wain Cloud's lines a chat notice is, by the site's own words. Nil for any other.
+    static func lineKind(_ text: String) -> String? {
+        if text.hasPrefix("Skipped: ") { return "skipped" }
+        if text == "Waiting for a free Cloud machine" { return "waiting" }
+        if text.contains("Cloud machine will be deleted on ") { return "deletes" }
+        if text.contains("Cloud machine was deleted on ") { return "deleted" }
+        if text.hasSuffix("Bots on Cloud need Plus or Pro.") || text.hasSuffix(" is out of Cloud time.")
+            || text.hasPrefix("This bot's disk is full") { return "info" }
+        return nil
+    }
+
+    /// A listing's line by the same kinds `lineKind` reads off a notice.
+    static func kind(_ line: CloudBotLine) -> String {
+        ["deleted", "deletes", "waiting"].contains(line.kind) ? line.kind : "info"
+    }
+
+    /// A Bots row's state: "Awake", or nil once its machine is deleted.
+    static func phase(_ bot: OrgBot) -> String? {
+        if bot.phase == "deleted" || bot.line?.kind == "deleted" { return nil }
+        return bot.phase.prefix(1).uppercased() + bot.phase.dropFirst()
+    }
+
+    /// "31 h · $3.10": whole hours awake this period, and their cost.
+    static func spend(_ bot: OrgBot) -> String {
+        "\(Int(max(0, bot.seconds) / 3600)) h · \(CloudText.dollars(bot.cents))"
+    }
+
+    /// The month the Bots section counts from. UTC, since a period without a plan starts at
+    /// midnight UTC on the 1st, which a western time zone reads as the month before.
+    static func month(_ since: String?) -> String? {
+        guard let since, let date = parseDate(since) else { return nil }
+        let f = DateFormatter()
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.setLocalizedDateFormatFromTemplate("MMMM")
+        return f.string(from: date)
+    }
+
+    /// A bot's chat header under its name: its payer, or that its machine is gone.
+    static func header(_ m: CloudMachine?) -> String {
+        if m?.phase == "deleted" || m?.bot?.line?.kind == "deleted" { return "No Cloud machine" }
+        return ["Cloud", m?.org?.name].compactMap { $0 }.joined(separator: " · ")
+    }
 }
 
 /// A Cloud task on its way: placed by the account's server, then its first message

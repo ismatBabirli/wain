@@ -178,6 +178,7 @@ struct CloudSettings: View {
                     noOrg(orgs)
                 } else if let org {
                     RowGroup { picker(org) }
+                    if let server { CloudBotsSection(org: org, server: server) }
                     github(org)
                 }
                 if let error {

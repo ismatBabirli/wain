@@ -81,6 +81,8 @@ data class Server(
     @Transient val via: Via? = null,
     /** The Wain Cloud machine this relayed server is, by its `cloud_machines` id (#256). Never saved. */
     @Transient val cloud: String? = null,
+    /** That machine is a bot's own (#258), not a task's. Never saved. */
+    @Transient val cloudBot: Boolean = false,
 )
 
 /** A relayed server's way in: the paired server it goes through, whose token it uses, and its id there. */
@@ -540,10 +542,10 @@ class Store(private val context: Context) {
                 continue
             }
             if (servers.any { it.id == id }) {
-                servers = servers.map { if (it.id == id) it.copy(name = m.name, cloud = m.cloud) else it }
+                servers = servers.map { if (it.id == id) it.copy(name = m.name, cloud = m.cloud, cloudBot = m.bot) else it }
                 continue
             }
-            val s = Server(id, m.name, p.url, via = Via(parent, m.id), cloud = m.cloud)
+            val s = Server(id, m.name, p.url, via = Via(parent, m.id), cloud = m.cloud, cloudBot = m.bot)
             // Listed under the server it goes through.
             val after = servers.indexOfLast { it.id == parent || it.via?.parent == parent }
             servers = servers.toMutableList().apply { add(after + 1, s) }
