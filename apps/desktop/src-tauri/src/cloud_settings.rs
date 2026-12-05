@@ -56,7 +56,7 @@ fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// One call to an org's routes, `area` being `github` or `projects`, refused
+/// One call to an org's routes, `area` being `github`, `projects` or `billing`, refused
 /// before it leaves where the org id could reach another path.
 async fn org_call(org: &str, area: &str, method: reqwest::Method, rest: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
     if !plain_id(org) {
@@ -122,6 +122,13 @@ pub async fn orgs() -> Result<Value, String> {
 /// `cloud_github {org}`: the GitHub card, `{account, canManage, owners}`.
 pub async fn github(org: String) -> Result<Value, String> {
     github_call(&org, reqwest::Method::GET, "").await
+}
+
+/// `cloud_billing {org}`: the plan and usage cards (#255), the site's summary
+/// whole: plan, month, included time used, credit, balance, warning, the
+/// 30-day clock and the month's usage. Buying stays on the website.
+pub async fn billing(org: String) -> Result<Value, String> {
+    org_call(&org, "billing", reqwest::Method::GET, "", None, TIMEOUT).await
 }
 
 /// `cloud_github_connect {org}`: `{url}`, GitHub's install page, which the
@@ -276,6 +283,7 @@ mod tests {
     async fn an_org_or_owner_id_never_reaches_another_path() {
         for org in ["", "../me", "a/b", "a?b"] {
             assert_eq!(github(org.into()).await.unwrap_err(), "No such organization.", "{org}");
+            assert_eq!(billing(org.into()).await.unwrap_err(), "No such organization.", "{org}");
         }
         assert_eq!(owner_path(0).unwrap_err(), "No such GitHub account.");
         assert_eq!(owner_path(42).unwrap(), "/42");

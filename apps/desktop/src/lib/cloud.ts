@@ -78,6 +78,8 @@ export type CloudOrgState = {
   largest: string;
   /// Owner or admin: who gets See plans and Connect GitHub.
   manage: boolean;
+  /// At the 80% warning: the row says "80% used". Absent from an older site.
+  low?: boolean;
   /// Sizes above the plan, each with the plan it needs.
   blocked: Record<string, string>;
   refused: Refusal | null;
@@ -543,6 +545,6 @@ export const githubConnectUrl = async (org: string) => {
   return url;
 };
 
-/// The org's page on the site, where its plan is picked.
-export const plansUrl = (site: string, org: CloudOrgState) => `${site.replace(/\/$/, "")}/app/${org.slug}/settings`;
+/// The org's Billing page on the site, where its plan is picked.
+export const plansUrl = (site: string, org: CloudOrgState) => `${site.replace(/\/$/, "")}/app/${org.slug}/billing`;
 

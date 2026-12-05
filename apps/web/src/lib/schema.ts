@@ -353,6 +353,9 @@ export const wainTables = {
         outSince: { type: "date", required: false },
         // When that last happened.
         lapsedAt: { type: "date", required: false },
+        // The paid plan the org last had and when it ended, for "Plus ended 1 Jan".
+        endedPlan: { type: "string", required: false },
+        endedAt: { type: "date", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },

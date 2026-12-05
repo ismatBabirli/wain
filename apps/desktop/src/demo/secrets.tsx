@@ -4,13 +4,14 @@ import ReactDOM from "react-dom/client";
 
 import EventRow from "@/components/chat/EventRow";
 import PermissionRequest from "@/components/chat/PermissionRequest";
-import SecretRequest from "@/components/chat/SecretRequest";
+import SecretRequest, { SecretGroupRequest } from "@/components/chat/SecretRequest";
 import SecretsSettings, { SecretDialog } from "@/components/settings/SecretsSettings";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { SecretPartiesContext, type SecretParties } from "@/hooks/useSecretParties";
-import type { AgentEvent, ServerInfo } from "@/types/events";
+import type { SecretRequestedPayload } from "@/lib/transcript";
+import type { AgentEvent, ServerInfo, SecretTask } from "@/types/events";
 import "../App.css";
 
 /// Every state of a secret card, the lines a closed one leaves, and Settings →
@@ -20,6 +21,7 @@ import "../App.css";
 const TASK = "01a21700-demo-task-log-gh-in";
 const BOT_CHAT = "01a21700-demo-bot-chat";
 const REMOTE_TASK = "01a21700-demo-remote-task";
+const SHARING = "01a21700-demo-sharing";
 const BOT = { id: "01a213f2-8a97-775f-b633-8793b2e29311", title: "Wain Bot", avatar: { shape: "round", hue: 210 } };
 
 const parties: SecretParties = {
@@ -54,6 +56,11 @@ mockIPC(async (cmd, args) => {
       return null;
     case "list_secrets":
       return SAVED[call.server] ?? [];
+    case "answer_secret_requests":
+      // The Sharing card's answer never lands, so it stays mid-send for a still.
+      if (call.args.sessionId === SHARING) return new Promise(() => {});
+      await new Promise((r) => setTimeout(r, 600));
+      return null;
     case "answer_secret_request":
     case "save_secret":
     case "delete_secret":
@@ -94,6 +101,67 @@ const ROWS: { label: string; event: AgentEvent }[] = [
     event: event(REMOTE_TASK, { type: "secret_requested", requestId: "r1", name: "GITHUB_TOKEN", reason: "Sign gh in", bot: true }),
   },
 ];
+
+/// "Payment keys": three names one `wain secret request` asked together.
+/// STRIPE_SECRET_KEY is saved, beside a test key, so its row opens on Use saved.
+function paymentKeys(group: string, task?: SecretTask): SecretRequestedPayload[] {
+  return ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "REVENUECAT_API_KEY"].map((name) => ({
+    type: "secret_requested" as const,
+    requestId: `${group}-${name}`,
+    name,
+    label: "Payment keys",
+    reason: "To test the paywall against Stripe's test mode.",
+    group,
+    ...(task ? { task: { ...task, requestId: `${group}-${name}` } } : {}),
+    ...(name === "STRIPE_SECRET_KEY" ? { savedNames: ["STRIPE_SECRET_KEY", "STRIPE_TEST_SECRET_KEY"], closest: "STRIPE_SECRET_KEY" } : {}),
+  }));
+}
+
+type Step = { fill: string } | { press: string };
+
+/// A card driven on load the way a reader would: `fill` pastes a made-up value
+/// into the row of that name, `press` clicks the button so named.
+function Driven({ steps, children }: { steps: Step[]; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // A timer, not a frame: the session browser's page is hidden and paints none.
+    const frame = () => new Promise((r) => setTimeout(r, 50));
+    // StrictMode runs this twice; a second pass would press every switch back off.
+    let live = true;
+    void (async () => {
+      await frame();
+      for (const step of steps) {
+        const root = ref.current;
+        if (!root || !live) return;
+        if ("fill" in step) {
+          const input = root.querySelector<HTMLInputElement>(`input[name$="-${step.fill}"]`);
+          if (!input) continue;
+          // React reads the native setter's value, not a plain assignment.
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "demo-value-not-a-secret");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        } else {
+          const button = [...root.querySelectorAll("button")].find(
+            (b) => b.getAttribute("aria-label") === step.press || b.textContent?.trim() === step.press,
+          );
+          button?.click();
+        }
+        await frame();
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [steps]);
+  return <div ref={ref}>{children}</div>;
+}
+
+const FILLED: Step[] = [{ fill: "STRIPE_WEBHOOK_SECRET" }, { press: "Save STRIPE_WEBHOOK_SECRET to Vault" }];
+const DECLINED: Step[] = [...FILLED, { press: "Decline REVENUECAT_API_KEY" }];
+const SHARED: Step[] = [...DECLINED, { press: "Share" }];
+const PICKING: Step[] = [{ press: "Pick another saved secret for STRIPE_SECRET_KEY" }];
+/// `?pick` opens it on load: the dialog covers the page, so not by default.
+const PICK = new URLSearchParams(location.search).has("pick");
+const devServer = { sessionId: "01a21700-demo-stripe-task", title: "Add the Stripe paywall", machine: "Dev server", machineId: "dev", requestId: "" };
 
 /// A card already switched to its paste field, as clicking Paste a new one leaves it.
 function Pasting({ children }: { children: ReactNode }) {
@@ -233,6 +301,50 @@ function Demo() {
             />
           </Section>
 
+          <Section title="Several in one card" note="wain secret request STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET REVENUECAT_API_KEY --label 'Payment keys': a row each, one Share. STRIPE_SECRET_KEY is saved, so its row opens on Use saved.">
+            <SecretGroupRequest sessionId={TASK} asks={paymentKeys("g1")} autoFocus={false} />
+          </Section>
+
+          <Section title="Several: one filled, Share waiting" note="The webhook secret is pasted and saved to the Vault; REVENUECAT_API_KEY is still empty, so Share waits.">
+            <Driven steps={FILLED}>
+              <SecretGroupRequest sessionId={TASK} asks={paymentKeys("g2")} autoFocus={false} />
+            </Driven>
+          </Section>
+
+          <Section title="Several: one row declined" note="REVENUECAT_API_KEY folds to its struck-out name with Undo, and goes out with Share. The rest are ready.">
+            <Driven steps={DECLINED}>
+              <SecretGroupRequest sessionId={TASK} asks={paymentKeys("g3")} autoFocus={false} />
+            </Driven>
+          </Section>
+
+          <Section title="Several: sharing" note="Share reads Sharing… and the rest of the card dims until the answer lands.">
+            <Driven steps={SHARED}>
+              <SecretGroupRequest sessionId={SHARING} asks={paymentKeys("g4")} autoFocus={false} />
+            </Driven>
+          </Section>
+
+          <Section title="Several: answered" note="The card goes; a line per secret takes its place, the declined one included.">
+            <div className="flex flex-col gap-1">
+              {[
+                answered(BOT_CHAT, "used", { name: "STRIPE_SECRET_KEY", kept: true, task: devServer }),
+                answered(BOT_CHAT, "saved", { name: "STRIPE_WEBHOOK_SECRET", kept: true, task: devServer }),
+                answered(BOT_CHAT, "declined", { name: "REVENUECAT_API_KEY", task: devServer }),
+              ].map((e) => (
+                <EventRow key={e.id} event={e} resultByCallId={new Map()} />
+              ))}
+            </div>
+          </Section>
+
+          <Section title="Several, for a task on another machine" note="In the bot's chat, asked by its task on Dev server: the task and its machine above the title, and the values go there.">
+            <SecretGroupRequest sessionId={BOT_CHAT} asks={paymentKeys("g5", devServer)} autoFocus={false} />
+          </Section>
+
+          <Section title="Several: pick another saved secret" note="The ⌄ beside Use saved opens the saved secrets on this machine; ?pick opens it on load.">
+            <Driven steps={PICK ? PICKING : []}>
+              <SecretGroupRequest sessionId={TASK} asks={paymentKeys("g6")} autoFocus={false} />
+            </Driven>
+          </Section>
+
           <Section title="Lines a closed card leaves" note="Same size as Started a new task; chips open their chat.">
             <div className="flex flex-col gap-4">
               {ROWS.map((r) => (
@@ -244,7 +356,7 @@ function Demo() {
             </div>
           </Section>
 
-          <Section title="Settings → Vault" note="The machine picker at the top; Auto is the switch; ⋯ holds Replace and Delete, Replace and Add secret open the dialogs below.">
+          <Section title="Settings → Vault" note="The machine picker at the top; the bot button lets agents use it without asking; ⋯ holds Replace and Delete, Replace and Add secret open the dialogs below.">
             <div className="max-w-xl rounded-xl border border-border p-6">
               <SecretsSettings />
             </div>

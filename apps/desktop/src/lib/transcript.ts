@@ -93,6 +93,18 @@ export type SecretRequestedPayload = Extract<
   { type: "secret_requested" }
 >;
 
+/// The secret asks one card draws, led by `ask`: its whole group where it is
+/// the group's first still open, none where another ask leads, and itself
+/// where it was asked alone. Each stays its own pending ask, so a field
+/// answered elsewhere leaves the card and the rest stay up.
+export function secretCard(asks: PendingAsk[], ask: SecretRequestedPayload): SecretRequestedPayload[] {
+  if (!ask.group) return [ask];
+  const group = asks.filter(
+    (a): a is SecretRequestedPayload => a.type === "secret_requested" && a.group === ask.group,
+  );
+  return group[0] === ask ? group : [];
+}
+
 export type LoginRequestedPayload = Extract<
   AgentEvent["payload"],
   { type: "browser_login_requested" }
