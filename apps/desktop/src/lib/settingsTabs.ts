@@ -4,6 +4,7 @@ import { HAS_DICTATION, HAS_ISLAND } from "@/lib/platform";
 /// the Settings page lazily, can name a tab without pulling the page in.
 export const ALL_SETTINGS_TABS = [
   "servers",
+  "cloud",
   "accounts",
   "secrets",
   "transcription",
@@ -31,4 +32,16 @@ export const SETTINGS_TABS: readonly SettingsTab[] = ALL_SETTINGS_TABS.filter(
 /// A tab this platform's Settings shows, read off a string from outside.
 export function isSettingsTab(id: string): id is SettingsTab {
   return (SETTINGS_TABS as readonly string[]).includes(id);
+}
+
+/// The tabs Settings lists: Cloud only where Wain Cloud is open to the
+/// signed-in account (#254), since anyone else's page would be a dead end.
+export function listedSettingsTabs(cloud: boolean): readonly SettingsTab[] {
+  return cloud ? SETTINGS_TABS : SETTINGS_TABS.filter((t) => t !== "cloud");
+}
+
+/// The tab drawn for `want`: itself where listed, else the first tab, so a
+/// route in to Cloud for an account without the tab lands somewhere real.
+export function shownSettingsTab(want: SettingsTab, tabs: readonly SettingsTab[]): SettingsTab {
+  return tabs.includes(want) ? want : tabs[0];
 }

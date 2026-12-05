@@ -141,20 +141,49 @@ export function CardRow({
 }
 
 /// A card's last row that adds to it: a plus in the tile's column, then the
-/// label, the whole row the button.
-export function AddRow({ label, onClick }: { label: string; onClick: () => void }) {
+/// label, the whole row the button. `tip` on a `disabled` row says why, beside
+/// the label; `aria-disabled` rather than `disabled`, so it can still show.
+export function AddRow({
+  label,
+  onClick,
+  disabled = false,
+  tip,
+}: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  tip?: string;
+}) {
+  const text = <span>{label}</span>;
   return (
     <button
       type="button"
-      onClick={onClick}
-      className="group/add flex w-full cursor-pointer flex-col text-left outline-none last:rounded-b-xl hover:bg-(--veil-raised) focus-visible:ring-3 focus-visible:ring-ring/50"
+      onClick={disabled ? undefined : onClick}
+      aria-disabled={disabled || undefined}
+      aria-description={tip}
+      className={cn(
+        "group/add flex w-full flex-col text-left outline-none last:rounded-b-xl focus-visible:ring-3 focus-visible:ring-ring/50",
+        disabled ? "cursor-default" : "cursor-pointer hover:bg-(--veil-raised)",
+      )}
     >
       <span aria-hidden data-divider className="ml-[54px] h-px self-stretch bg-hairline" />
-      <span className="flex items-center gap-3 py-2.5 pr-3 pl-3.5 text-ui leading-4 text-muted-foreground group-hover/add:text-foreground">
+      <span
+        className={cn(
+          "flex items-center gap-3 py-2.5 pr-3 pl-3.5 text-ui leading-4 text-muted-foreground",
+          disabled ? "text-muted-foreground/60" : "group-hover/add:text-foreground",
+        )}
+      >
         <span className="flex size-7 shrink-0 items-center justify-center">
           <Plus className="size-4" />
         </span>
-        {label}
+        {tip ? (
+          <Tooltip>
+            <TooltipTrigger asChild>{text}</TooltipTrigger>
+            <TooltipContent side="right">{tip}</TooltipContent>
+          </Tooltip>
+        ) : (
+          text
+        )}
       </span>
     </button>
   );

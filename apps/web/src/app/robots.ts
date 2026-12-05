@@ -5,7 +5,7 @@ import { SITE } from "@/lib/links";
 /// are not worth it. Both sitemaps are named, since the docs are a separate build.
 export default function robots(): MetadataRoute.Robots {
   return {
-    rules: { userAgent: "*", allow: "/", disallow: ["/api/", "/app/"] },
+    rules: { userAgent: "*", allow: "/", disallow: ["/api/", "/app/", "/cloud/"] },
     sitemap: [`${SITE}/sitemap.xml`, `${SITE}/docs/sitemap.xml`],
   };
 }

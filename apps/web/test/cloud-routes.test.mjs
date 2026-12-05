@@ -280,6 +280,7 @@ describe("cloud routes", { skip }, () => {
     const key = `sk-ant-api03-${randomBytes(30).toString("base64url")}`;
     const someMachine = crypto.randomUUID();
     const userRoutes = [
+      ["GET", "/api/app/cloud/orgs"],
       ["GET", "/api/app/cloud/machines"],
       ["POST", "/api/app/cloud/machines", { repo: REPO, size: "2cpu-4gb" }],
       ["POST", `/api/app/cloud/machines/${someMachine}/resume`],
@@ -311,6 +312,7 @@ describe("cloud routes", { skip }, () => {
     assert.equal((await call("GET", "/api/app/cloud/machines", { token: null })).status, 401);
 
     // The listed account, an owner of the same org, gets through each wrapper.
+    assert.equal((await call("GET", "/api/app/cloud/orgs")).status, 200);
     assert.equal((await call("GET", "/api/app/cloud/machines")).status, 200);
     assert.equal((await call("GET", "/api/app/cloud/accounts")).status, 200);
     assert.equal((await call("GET", `/api/app/cloud/orgs/${ORG}/billing`)).status, 200);
