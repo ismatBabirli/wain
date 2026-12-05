@@ -87,10 +87,11 @@ export function Avatar({ user, size = 20 }: { user: User; size?: number }) {
   );
 }
 
-/// Servers, Members, Settings: the org's pages, as a strip of cells.
-export function OrgTabs({ slug }: { slug: string }) {
+/// Servers, Members, Settings, Billing: the org's pages, as a strip of cells.
+/// Billing only where Wain Cloud is open to the reader.
+export function OrgTabs({ slug, billing }: { slug: string; billing: boolean }) {
   const path = usePathname();
-  const tabs = ["servers", "members", "settings"];
+  const tabs = ["servers", "members", "settings", ...(billing ? ["billing"] : [])];
   return (
     <div className="flex h-10 w-fit border-y border-r border-white/20 light:border-black/15">
       {tabs.map((tab) => {

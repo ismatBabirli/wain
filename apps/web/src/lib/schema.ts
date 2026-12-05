@@ -399,6 +399,9 @@ export const wainTables = {
         },
         // `plan`, `credit` or `trial`.
         kind: { type: "string", required: true },
+        // A plan payment's `PLANS` id, for its receipt's line; null on rows
+        // from before it was kept.
+        plan: { type: "string", required: false },
         boughtCents: { type: "number", required: true },
         // What Dodo charged, tax included, in `currency`: a refund's share is
         // its amount over this.
