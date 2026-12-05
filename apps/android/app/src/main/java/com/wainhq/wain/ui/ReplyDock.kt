@@ -95,6 +95,8 @@ fun ReplyDock(key: SessionKey) {
     // A Cloud task's machine: a send wakes it, so its being down never holds the send.
     val cloud = store.cloudMachine(key.server)
     val notice = cloud?.let { CloudText.notice(store.cloud.machines[it]) }
+    // A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
+    val asleep = cloud?.let { store.cloud.machines[it] }?.let { it.phase != "awake" } ?: false
     val draft = store.drafts[key].orEmpty()
     // The agent and model picked for this reply. Another agent moves the chat: a task in place
     // through `switch_agent`, a bot chat to a new session.
@@ -164,7 +166,7 @@ fun ReplyDock(key: SessionKey) {
         LaunchedEffect(focus) { if (focus) ComposerFocus.key = null }
         Composer(
             draft = key,
-            placeholder = bot?.let { "Message ${it.name}" } ?: "Message",
+            placeholder = if (asleep) "Queue a message" else bot?.let { "Message ${it.name}" } ?: "Message",
             busy = item.busy,
             sending = sending,
             canSend = (connected || cloud != null) && !sending,

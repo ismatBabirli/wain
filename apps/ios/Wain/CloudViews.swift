@@ -51,7 +51,7 @@ struct CloudStartView: View {
                             Text("Couldn't start: \(sentence(failure))").foregroundStyle(Theme.text)
                         }
                         .font(Theme.Font.subhead)
-                        Button("Retry") { Task { await store.runCloudStart(start) } }
+                        Button { Task { await store.runCloudStart(start) } } label: { Text("Retry").padding(.horizontal, 18) }
                             .buttonStyle(CapsuleButtonStyle(height: 36))
                             .fixedSize()
                             .padding(.leading, 26)

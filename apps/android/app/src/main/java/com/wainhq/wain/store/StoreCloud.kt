@@ -147,7 +147,11 @@ val Store.listedServers: List<Server> get() = servers.filter { it.cloud == null 
 /** A Cloud machine is never drawn as offline: paused and saved are normal, and a send wakes it. */
 fun Store.offline(server: String): Boolean = server in lost && cloudMachine(server) == null
 
-/** Asks each direct server for `cloud_state` until one is signed in. A server from before Cloud answers `unknown command`. */
+/**
+ * Asks each direct server for `cloud_state` until one is signed in. A server from before Cloud
+ * answers `unknown command`, and one whose account Cloud isn't open to answers the site's 404:
+ * neither offers Cloud anywhere.
+ */
 suspend fun Store.refreshCloud(repo: String?) {
     val order = (listOfNotNull(cloud.server) + direct.map { it.id }).distinct()
     for (id in order) {

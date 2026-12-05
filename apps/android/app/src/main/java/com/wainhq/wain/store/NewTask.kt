@@ -114,11 +114,14 @@ class NewTask(private val store: Store, context: Context) {
     /** Who pays, where two orgs hold the repo. The server remembers it once a start uses it. */
     var cloudOrg by mutableStateOf<String?>(null)
 
-    /** Cloud is the pick and the account's server is up to place it. */
+    /**
+     * Cloud is the pick, the account's server is up to place it, and its row shows: an account
+     * Cloud isn't open to, or in no org, keeps no Cloud pick from before.
+     */
     val onCloud: Boolean
         get() {
             val id = store.cloud.server ?: return false
-            return cloud && bot == null && store.serverState[id] == ConnState.Connected && store.cloud.state?.signedIn == true
+            return cloud && bot == null && store.serverState[id] == ConnState.Connected && cloudRow != null
         }
     /** The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo. */
     val cloudAsk: String? get() = if (onCloud) cloudRepo else held.firstOrNull { it.path == cwd }?.let { githubSlug(it.remote) }

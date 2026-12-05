@@ -328,7 +328,8 @@ final class CloudModel {
     private(set) var starts: [String: CloudStart] = [:]
 
     /// Asks each direct server for `cloud_state` until one is signed in. A server from before
-    /// Cloud answers `unknown command`, and offers none.
+    /// Cloud answers `unknown command`, and one whose account Cloud isn't open to answers the
+    /// site's 404: neither offers Cloud anywhere.
     func refresh(_ store: Store, repo: String?) async {
         let args: [String: JSON] = repo.map { ["repo": .string($0)] } ?? [:]
         let order = ([server].compactMap { $0 } + store.direct.map(\.id)).reduce(into: [UUID]()) { if !$0.contains($1) { $0.append($1) } }

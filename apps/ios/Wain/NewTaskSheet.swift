@@ -186,14 +186,12 @@ struct NewTaskSheet: View {
         return Menu {
             if let row {
                 Section {
-                    Picker("Cloud", selection: pick) {
-                        Label {
-                            Text("Cloud")
-                            Text(row.line)
-                        } icon: { Image(systemName: "cloud") }
-                        .tag("cloud")
-                        .disabled(row.greyed)
+                    // A Toggle, not a Picker option: a Picker drops the second line.
+                    Toggle(isOn: Binding(get: { task.onCloud }, set: { if $0 { pick.wrappedValue = "cloud" } })) {
+                        Label("Cloud", systemImage: "cloud")
+                        Text(row.line)
                     }
+                    .disabled(row.greyed)
                     if row.connect { Button("Connect GitHub") { connectGitHub() } }
                 }
             }
@@ -213,22 +211,12 @@ struct NewTaskSheet: View {
         let sizes = state?.sizes ?? []
         let blocked = task.payer?.blocked ?? [:]
         return Menu {
-            Picker("Size", selection: Binding(get: { task.size ?? "" }, set: { task.cloudSize = $0 })) {
-                ForEach(sizes) { s in
-                    Group {
-                        if let line = blocked[s.id] {
-                            Text(s.name)
-                            Text(line)
-                        } else if s.id == state?.defaultSize {
-                            Text(s.name)
-                            Text("Default")
-                        } else {
-                            Text(s.name)
-                        }
-                    }
-                    .tag(s.id)
-                    .disabled(blocked[s.id] != nil)
+            ForEach(sizes) { s in
+                Toggle(isOn: Binding(get: { task.size == s.id }, set: { if $0 { task.cloudSize = s.id } })) {
+                    Text(s.name)
+                    if let line = blocked[s.id] ?? (s.id == state?.defaultSize ? "Default" : nil) { Text(line) }
                 }
+                .disabled(blocked[s.id] != nil)
             }
         } label: { ValueRow("Size", value: CloudText.sizeName(task.size, sizes) ?? "", menu: true) }
         .accessibilityIdentifier("row.Size")
@@ -303,6 +291,8 @@ struct ValueRow: View {
                     Text(wide ?? value).foregroundStyle(Theme.secondary)
                     if let note { Text(note).foregroundStyle(Theme.secondary) }
                 }
+                // A menu's label centres wrapped lines.
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 accessory
             }

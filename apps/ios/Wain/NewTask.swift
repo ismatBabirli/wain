@@ -87,10 +87,11 @@ final class NewTask {
     /// Machines to start on; a Cloud task's own machine is never one.
     var connected: [Server] { store.live.filter { store.serverState[$0.id] == .connected && store.cloudMachine(of: $0.id) == nil } }
 
-    /// Cloud is the pick and the account's server is up to place it.
+    /// Cloud is the pick, the account's server is up to place it, and its row shows: an
+    /// account Cloud isn't open to, or in no org, keeps no Cloud pick from before.
     var onCloud: Bool {
         guard cloud, bot == nil, let id = store.cloud.server else { return false }
-        return store.serverState[id] == .connected && store.cloud.state?.signedIn == true
+        return store.serverState[id] == .connected && cloudRow != nil
     }
     /// The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo.
     var cloudAsk: String? { onCloud ? cloudRepo : held.first { $0.path == cwd }.flatMap { CloudText.slug(remote: $0.remote) } }
