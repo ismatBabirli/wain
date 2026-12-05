@@ -143,7 +143,11 @@ final class CloudTasksTests: XCTestCase {
             let more = app.buttons["Claude (Anthropic) options"]
             XCTAssertTrue(more.waitForExistence(timeout: 30), "no key on the Claude row")
             XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Cloud tasks use'")).firstMatch.exists, "no Cloud tasks use row")
-            app.swipeUp()
+            // The section's heading just under the bar, its Boat rows and footer in view.
+            let heading = app.staticTexts["Your accounts"].firstMatch
+            heading.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.17)),
+                       withVelocity: .slow, thenHoldForDuration: 0.5)
             snap(app, "your-accounts")
 
             removeKey(app, more)
