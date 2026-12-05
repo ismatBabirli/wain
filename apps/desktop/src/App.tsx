@@ -1547,7 +1547,10 @@ function App() {
   const [tasksCollapsed, setTasksCollapsed] = useLocalStorage("wain.tasksCollapsed", false);
   // A bot clicked while the settled list was up, opened once the active side lands.
   const [botWaiting, setBotWaiting] = useState<Bot | null>(null);
-  const openBot = (bot: Bot, controls?: BotAgent) => {
+  // A template's picks from its start's toolbar, by bot path, for its first
+  // chat whenever that opens: the start may end with the reader elsewhere.
+  const firstPicks = useRef(new Map<string, BotAgent>());
+  const openBot = (bot: Bot) => {
     if (archivedShown) {
       setShowArchived(false);
       setBotWaiting(bot);
@@ -1561,7 +1564,9 @@ function App() {
     );
     goToSession(() =>
       // A template bot starts on Auto, whatever stance the reader's own default.
-      chat ? void handleSelectSessionIndexItem(chat.sessionId) : handleNewBotSession(bot.path, bot.template ? "auto" : undefined, controls),
+      chat
+        ? void handleSelectSessionIndexItem(chat.sessionId)
+        : handleNewBotSession(bot.path, bot.template ? "auto" : undefined, firstPicks.current.get(bot.path)),
     );
   };
   const [openedUnread, setOpenedUnread] = useState<string | null>(null);
@@ -1587,11 +1592,12 @@ function App() {
     startAsks.current.delete(key);
     const held = endBotStart(key)?.held;
     if (held) setHeldSends((h) => ({ ...h, [done.bot.path]: held }));
+    if (ask.first) firstPicks.current.set(done.bot.path, ask.first);
     if (openStartRef.current !== key) return;
     setOpenStart(null);
     const chat = done.chat;
     if (chat) goToSession(() => void handleSelectSessionIndexItem(chat.sessionId));
-    else openBot(done.bot, ask.first);
+    else openBot(done.bot);
   };
   /// The composer on a start: the agent its chat starts on, which its toolbar changes.
   const showStartControls = (key: string) => {
