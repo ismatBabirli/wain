@@ -13,6 +13,7 @@ import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
 import {
   deleteMachine,
+  dropBotTask,
   listMachines,
   orgBots,
   resizeMachine,
@@ -20,6 +21,7 @@ import {
   retireMachine,
   setBotSize,
   startMachine,
+  wakeBotTask,
   wakeDue,
   wakeFunded,
 } from "./machines.ts";
@@ -96,7 +98,18 @@ export const routineRoute = machineRoute(cloudFromEnv, routineDue);
 export const botTaskRoute = machineRoute(cloudFromEnv, async (cloud, row, body, req) => {
   if (row.kind !== "bot" || row.state !== "awake" || !row.userId) return error(403, "not_a_bot");
   const task = { repo: body.repo, size: body.size, task: body.task, agent: body.agent };
-  return Response.json(await startMachine(cloud, row.userId, requestOrigin(req), task, row.organizationId));
+  return Response.json(await startMachine(cloud, row.userId, requestOrigin(req), task, row));
+});
+
+/// `{sandbox, id}`: a bot's machine wakes a task's machine it started.
+export const botWakeRoute = machineRoute(cloudFromEnv, async (cloud, row, body, req) =>
+  Response.json(await wakeBotTask(cloud, row, body.id, requestOrigin(req))),
+);
+
+/// `{sandbox, id}`: a bot's machine deletes a task's machine it started.
+export const botDropRoute = machineRoute(cloudFromEnv, async (cloud, row, body) => {
+  await dropBotTask(cloud, row, body.id);
+  return new Response(null, { status: 204 });
 });
 
 /// A bot's machine whose bot was deleted on it deletes itself (#258).

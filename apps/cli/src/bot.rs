@@ -61,7 +61,18 @@ pub struct NewBot {
     /// on. One bot naming a group is what makes it; any case matches.
     #[arg(long)]
     group: Option<String>,
+    /// With `--machine cloud`: its Cloud machine's size, 2cpu-4gb, 4cpu-8gb
+    /// or 8cpu-16gb. The organization's default for bots without it.
+    #[arg(long)]
+    size: Option<String>,
+    /// With `--machine cloud`: the organization that pays, by name, where
+    /// you are in more than one on Plus or Pro.
+    #[arg(long)]
+    org: Option<String>,
 }
+
+/// `--machine` naming a fresh Wain Cloud machine, as `wain session new` takes it.
+const CLOUD: &str = "cloud";
 
 #[derive(Args)]
 pub struct BotLs {
@@ -120,16 +131,21 @@ pub fn run(command: BotCommand) -> Result<(), String> {
     match command {
         BotCommand::New(args) => {
             let hue = args.colour.as_deref().map(hue).transpose()?;
+            if (args.size.is_some() || args.org.is_some()) && MACHINE.get().map(String::as_str) != Some(CLOUD) {
+                return Err("--size and --org are for a bot on Cloud: add --machine cloud".into());
+            }
             let request = Request::CreateBot(CreateBot {
                 name: args.name.unwrap_or_default(),
                 shape: args.shape,
                 hue,
                 group: args.group,
                 template: args.template,
+                size: args.size,
+                org: args.org,
             });
             let bot = answered(send(request)?)?;
             println!("{}", bot.id);
-            let machine = MACHINE.get().map(|m| format!("--machine {m} ")).unwrap_or_default();
+            let machine = bot.machine.as_deref().or(MACHINE.get().map(String::as_str)).map(machine_flag).unwrap_or_default();
             eprintln!(
                 "Made \"{}\". Its chat starts with the first message: `wain {machine}bot send \"{}\" \"<message>\"`.",
                 bot.name, bot.name
@@ -201,6 +217,14 @@ pub fn run(command: BotCommand) -> Result<(), String> {
     }
 }
 
+/// `--machine <name> `, quoted where the name has a space: "Designer on Cloud".
+fn machine_flag(name: &str) -> String {
+    match name.contains(char::is_whitespace) {
+        true => format!("--machine \"{name}\" "),
+        false => format!("--machine {name} "),
+    }
+}
+
 fn answered(response: Response) -> Result<BotSummary, String> {
     match response {
         Response::Bot { bot } => Ok(bot),
@@ -250,6 +274,14 @@ fn details(bot: &BotSummary) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The machine a bot on Cloud lands on is named with spaces, so the line
+    /// that tells the reader how to message it quotes it.
+    #[test]
+    fn a_machine_with_a_space_is_quoted() {
+        assert_eq!(machine_flag("Designer on Cloud"), "--machine \"Designer on Cloud\" ");
+        assert_eq!(machine_flag("vps"), "--machine vps ");
+    }
 
     #[test]
     fn a_colour_is_a_name_or_degrees() {
@@ -311,6 +343,7 @@ mod tests {
             role: Some("Tests Wain.".into()),
             working: false,
             tasks: Vec::new(),
+            machine: None,
         };
         assert_eq!(details(&bot), ["role: Tests Wain."]);
         bot.group = Some("Wain".into());

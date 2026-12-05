@@ -305,9 +305,9 @@ export const countBot = (event: string, properties: Record<string, string> = {},
 /// where the user can't push to the repo. The row comes before the provider
 /// machine and goes after it: it is the only record of one. The answer's
 /// `signIn` says whether `agent` signs in with the user's key or on the
-/// machine (#257), null for an agent no key serves. `only` is the one org a
-/// bot's machine may start a task in.
-export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown, only?: string, headers?: Headers) {
+/// machine (#257), null for an agent no key serves. `by` is the bot's own
+/// machine starting a task: only in its org, and the task marked as its own.
+export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown, by?: Row, headers?: Headers) {
   const b = (body ?? {}) as Record<string, unknown>;
   if (b.kind !== undefined && b.kind !== "task" && b.kind !== "bot") throw new Refused(400, "invalid_kind", "That isn't a kind of Cloud machine.");
   const bot = b.kind === "bot";
@@ -317,7 +317,7 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   if (bot && !name) throw new Refused(400, "invalid_name", "A bot on Cloud needs a name.");
   const title = bot ? name : typeof b.task === "string" ? b.task.slice(0, 200) : null;
   const slug = bot ? "" : (b.repo as string);
-  const orgId = bot ? await orgForBot(cloud, userId, b.org) : await orgFor(userId, slug, b.org, only);
+  const orgId = bot ? await orgForBot(cloud, userId, b.org) : await orgFor(userId, slug, b.org, by?.organizationId);
   const size: MachineId = isSize(b.size) ? b.size : bot ? await botSize(orgId) : DEFAULT_MACHINE;
   await checkOffered(cloud, size);
   const signIn = await signInFor(userId, b.agent);
@@ -327,9 +327,9 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   const avatar = b.avatar as { shape?: unknown; hue?: unknown } | null | undefined;
   const face = bot && typeof avatar?.shape === "string" && typeof avatar.hue === "number" ? { shape: avatar.shape.slice(0, 32), hue: avatar.hue } : null;
   await pool.query(
-    `insert into cloud_machine (id, "organizationId", "userId", kind, slug, size, title, avatar, state, "resumeTurn", "diskFull", hidden, "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'awake', false, false, false, now(), now())`,
-    [id, orgId, userId, kind, slug, size, title, face === null ? null : JSON.stringify(face)],
+    `insert into cloud_machine (id, "organizationId", "userId", kind, slug, size, title, avatar, "botId", state, "resumeTurn", "diskFull", hidden, "createdAt", "updatedAt")
+     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, 'awake', false, false, false, now(), now())`,
+    [id, orgId, userId, kind, slug, size, title, face === null ? null : JSON.stringify(face), bot ? null : (by?.id ?? null)],
   );
   let run: { id: string; opened: boolean } | null = null;
   let made: Awaited<ReturnType<typeof cloud.provider.create>> | null = null;
@@ -593,30 +593,56 @@ export async function deleteMachine(cloud: Cloud, userId: string, id: string, he
     if (row.kind === "bot" && row.deletedFor === "lapsed") await pool.query(`update cloud_machine set hidden = true where id = $1`, [id]);
     return {};
   }
-  await dropRow(cloud, row);
-  if (row.kind === "bot") countBot("cloud_bot_deleted", { why: "deleted" }, headers);
+  if ((await dropRow(cloud, row)) && row.kind === "bot") countBot("cloud_bot_deleted", { why: "deleted" }, headers);
   return {};
+}
+
+/// A task's machine the bot on `bot` started (#258), while its starter still
+/// belongs to the org: all a bot's machine may wake or delete.
+async function botTask(bot: Row, id: unknown): Promise<Row | null> {
+  if (bot.kind !== "bot") throw new Refused(403, "not_a_bot", "Only a bot's machine starts tasks of its own.");
+  if (typeof id !== "string") throw new Refused(400, "invalid_id", "Name the task's machine.");
+  const { rows } = await pool.query<Row>(
+    `select ${ROW_C} from cloud_machine c where c.id = $1 and c."botId" = $2 and c.kind = 'task' and c.state <> 'deleted' and ${memberOf(`c."userId"`)}`,
+    [id, bot.id],
+  );
+  return rows[0] ?? null;
+}
+
+/// Wakes a task's machine the bot on `bot` started, as its starter would.
+export async function wakeBotTask(cloud: Cloud, bot: Row, id: unknown, origin: string) {
+  const row = await botTask(bot, id);
+  if (!row) throw gone();
+  return resumeRow(cloud, row, origin);
+}
+
+/// Deletes a task's machine the bot on `bot` started; one already gone is done.
+export async function dropBotTask(cloud: Cloud, bot: Row, id: unknown) {
+  const row = await botTask(bot, id);
+  if (row) await dropRow(cloud, row);
 }
 
 /// A bot's machine whose bot was deleted there deletes itself (#258), so the
 /// machine goes whichever client deleted the bot.
 export async function retireMachine(cloud: Cloud, row: Row) {
   if (row.kind !== "bot") throw new Refused(409, "not_a_bot", "Only a bot's machine goes with its bot.");
-  await dropRow(cloud, row);
-  countBot("cloud_bot_deleted", { why: "deleted" });
+  if (await dropRow(cloud, row)) countBot("cloud_bot_deleted", { why: "deleted" });
 }
 
 /// Deletes a machine and its snapshot at the provider, then marks its row
 /// deleted, `deletedFor` saying why where Wain did it rather than a settle.
+/// True for the call that marked it, so two deletes at once count it once.
 export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | null = null) {
   const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
   if (m) await cloud.provider.delete(m);
   if (row.saved) await cloud.provider.deleteSnapshot(row.saved.snapshot);
-  await pool.query(
-    `update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $2, "deletedAt" = now(), "updatedAt" = now() where id = $1`,
+  const { rowCount } = await pool.query(
+    `update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $2, "deletedAt" = now(), "updatedAt" = now()
+      where id = $1 and state <> 'deleted'`,
     [row.id, deletedFor],
   );
   await closeRun(row.id);
+  return !!rowCount;
 }
 
 /// The org's role for `userId`, refused where they aren't a member.

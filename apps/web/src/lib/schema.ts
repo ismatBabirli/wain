@@ -204,6 +204,9 @@ export const wainTables = {
         routines: { type: "json", required: false },
         // A bot's disk is at its largest and full.
         diskFull: { type: "boolean", required: true, defaultValue: false },
+        // On a task's machine, the bot's own machine that started it (#258),
+        // which alone may wake or delete it.
+        botId: { type: "string", required: false },
         // `awake`, `paused`, `saved` or `deleted`.
         state: { type: "string", required: true },
         // The provider's machine; null while saved or deleted.

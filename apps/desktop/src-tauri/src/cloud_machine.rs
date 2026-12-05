@@ -1,6 +1,9 @@
 //! Wain Cloud on the machine's side (#857): a `wain-serve` on the machine the
 //! control plane started for one task, on boat or Instabox. It names its
 //! machine and keeps it up while it works, saying whether it is idle (#256).
+//! On a bot's own machine (#258) it also says the bot's name and face and its
+//! next routine, so Cloud wakes it in time, and asks before running a routine
+//! late whether Cloud skipped it while the machine slept.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -83,13 +86,68 @@ fn id_shaped(id: &str) -> bool {
 struct CloudFile {
     url: String,
     secret: String,
+    /// `task` or `bot`; a file from before bots says nothing, and is a task's.
+    #[serde(default)]
+    kind: Option<String>,
+    /// The IANA zone a bot's routines keep, the user's where they made it.
+    #[serde(default)]
+    timezone: Option<String>,
+}
+
+impl CloudFile {
+    fn bot(&self) -> bool {
+        self.kind.as_deref() == Some("bot")
+    }
+}
+
+/// Where a bot's Cloud machine reaches the control plane, and its secret.
+pub struct BotFile {
+    pub url: String,
+    pub secret: String,
+}
+
+async fn read_cloud_file(home: &Path) -> Option<CloudFile> {
+    serde_json::from_str(&tokio::fs::read_to_string(home.join(CLOUD_FILE)).await.ok()?).ok()
+}
+
+/// This server's control plane, where it runs on a bot's own Cloud machine.
+pub async fn bot_file() -> Option<BotFile> {
+    let home = crate::store::get_home_app_dir().await.ok()?;
+    read_cloud_file(&home).await.filter(CloudFile::bot).map(|f| BotFile { url: f.url, secret: f.secret })
+}
+
+/// Sets `TZ` to the zone a bot's machine was made in, so its routines' `--at`
+/// times are the user's. Runs before the runtime's threads, which must not
+/// see the environment move; a `TZ` already set wins.
+pub fn prepare() {
+    if std::env::var_os("TZ").is_some() {
+        return;
+    }
+    let Some(home) = crate::store::home_override().or_else(|| std::env::home_dir().map(|h| h.join(".wain"))) else { return };
+    let Some(zone) = std::fs::read_to_string(home.join(CLOUD_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<CloudFile>(&t).ok())
+        .and_then(|f| f.timezone)
+        .filter(|z| zone_shaped(z))
+    else {
+        return;
+    };
+    std::env::set_var("TZ", zone);
+}
+
+/// An IANA name, `Europe/Istanbul`: nothing that reads as a path or a POSIX rule.
+fn zone_shaped(zone: &str) -> bool {
+    zone.len() <= 64
+        && zone.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && !zone.contains("..")
+        && zone.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))
 }
 
 /// Tells the control plane, every minute, whether this machine is working, so
 /// a busy one keeps pushing its auto-stop out, with the idle report behind
 /// that answer. Runs for the life of the server; `cloud.json` is read per
 /// beat, so one written after start counts.
-pub async fn heartbeat(home: PathBuf, sandbox: String) {
+pub async fn heartbeat(home: PathBuf, sandbox: String, sink: crate::sink::Sink) {
     let mut every = tokio::time::interval(HEARTBEAT_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Said once per change, not once a minute.
@@ -98,8 +156,13 @@ pub async fn heartbeat(home: PathBuf, sandbox: String) {
         every.tick().await;
         let report = crate::idle::report().await;
         let said = match beat(&home, &sandbox, &report).await {
-            Ok(true) => "ok".to_string(),
-            Ok(false) => continue,
+            Ok(Some(lines)) => {
+                for line in lines {
+                    tell_bot(line, &sink).await;
+                }
+                "ok".to_string()
+            }
+            Ok(None) => continue,
             Err(e) => format!("{e:#}"),
         };
         if said != last {
@@ -109,18 +172,29 @@ pub async fn heartbeat(home: PathBuf, sandbox: String) {
     }
 }
 
-/// One `POST <url>/heartbeat`. `Ok(false)` where this home has no `cloud.json`.
-/// `busy` stays beside the report for a control plane that reads only it.
-async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport) -> Result<bool> {
+/// One `POST <url>/heartbeat`, answering the lines Cloud has for the bot's
+/// chat; `Ok(None)` where this home has no `cloud.json`. `busy` stays beside
+/// the report for a control plane that reads only it. The disk is the
+/// home's, which Cloud grows past 90%.
+async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport) -> Result<Option<Vec<String>>> {
     let Ok(text) = tokio::fs::read_to_string(home.join(CLOUD_FILE)).await else {
-        return Ok(false);
+        return Ok(None);
     };
     let cloud: CloudFile = serde_json::from_str(&text).context("cloud.json is not {url, secret}")?;
+    let mut body = serde_json::json!({ "sandbox": sandbox, "busy": !report.idle, "idle": report });
+    if let Some((used, total)) = crate::download::disk_usage(home) {
+        body["disk"] = serde_json::json!({ "usedBytes": used, "totalBytes": total });
+    }
+    if cloud.bot() {
+        let (bot, next) = bot_report().await;
+        body["bot"] = bot;
+        body["nextRoutineAt"] = serde_json::json!(next);
+    }
     let url = format!("{}/heartbeat", cloud.url.trim_end_matches('/'));
     let answer = crate::http()
         .post(&url)
         .bearer_auth(cloud.secret.trim())
-        .json(&serde_json::json!({ "sandbox": sandbox, "busy": !report.idle, "idle": report }))
+        .json(&body)
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -128,7 +202,55 @@ async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport) -> R
     if !answer.status().is_success() {
         anyhow::bail!("{url} answered {}", answer.status());
     }
-    Ok(true)
+    Ok(Some(said(&answer.text().await.unwrap_or_default())))
+}
+
+/// The lines a beat's answer carries for the bot's chat: `{say: [...]}`, or
+/// none for an empty answer.
+fn said(body: &str) -> Vec<String> {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    body["say"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_string)).collect()
+}
+
+/// The bot this machine is for, as Cloud lists it, and its next routine: the
+/// first bot here, since a bot's machine holds the one it was made for.
+async fn bot_report() -> (serde_json::Value, Option<String>) {
+    let bot = crate::bots::list_bots().await.ok().and_then(|bots| bots.into_iter().next());
+    let face = bot.map(|b| {
+        let avatar = b.avatar.map(|a| serde_json::json!({ "shape": a.shape, "hue": a.hue }));
+        serde_json::json!({ "name": b.name, "avatar": avatar })
+    });
+    (face.unwrap_or(serde_json::Value::Null), crate::routines::next_due().await)
+}
+
+/// Says `text` in the bot's chat, as a line that is no turn.
+async fn tell_bot(text: String, sink: &crate::sink::Sink) {
+    let Some(bot) = crate::bots::list_bots().await.ok().and_then(|bots| bots.into_iter().next()) else { return };
+    let Some(chat) = crate::bots::chat_of(&bot).await else { return };
+    let payload = crate::events::AgentEventPayload::Notice { text, model: None };
+    if let Err(e) = crate::session::manager().post_event(&chat.session_id, chat.harness, payload, sink).await {
+        eprintln!("[cloud] could not tell the bot: {e:#}");
+    }
+}
+
+/// Asked before a bot's routine runs late: whether Cloud skipped the slot
+/// `due` while this machine slept, its org unable to pay, answering the line
+/// the bot's chat shows. `None` off a bot's machine, or where Cloud can't be
+/// asked: a run late is better than one lost.
+pub async fn routine_skipped(due: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let home = crate::store::get_home_app_dir().await.ok()?;
+    let cloud = read_cloud_file(&home).await.filter(CloudFile::bot)?;
+    let sandbox = sandbox().await?;
+    let answer = crate::http()
+        .post(format!("{}/routine", cloud.url.trim_end_matches('/')))
+        .bearer_auth(cloud.secret.trim())
+        .json(&serde_json::json!({ "sandbox": sandbox, "due": due.to_rfc3339() }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    let body: serde_json::Value = answer.json().await.ok()?;
+    body["skip"].as_str().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -183,7 +305,7 @@ mod tests {
     async fn a_beat_posts_the_sandbox_and_whether_it_is_busy() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let home = temp_home();
-        assert!(!beat(&home, "bx_23456789", &report(true)).await.unwrap(), "no cloud.json, no beat");
+        assert!(beat(&home, "bx_23456789", &report(true)).await.unwrap().is_none(), "no cloud.json, no beat");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -217,13 +339,21 @@ mod tests {
             String::from_utf8(request).unwrap()
         });
 
-        assert!(beat(&home, "bx_23456789", &report(true)).await.unwrap());
+        assert_eq!(beat(&home, "bx_23456789", &report(true)).await.unwrap(), Some(Vec::new()));
         let request = received.await.unwrap();
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("POST /api/cloud/heartbeat HTTP/1.1\r\n"), "{head}");
         assert!(head.to_ascii_lowercase().contains("authorization: bearer machine-secret\r\n"), "{head}");
+        let mut body = serde_json::from_str::<serde_json::Value>(body).unwrap();
+        // The disk is whatever holds this temp home; on Unix it is read.
+        if let Some(disk) = body.as_object_mut().unwrap().remove("disk") {
+            let (used, total) = (disk["usedBytes"].as_u64().unwrap(), disk["totalBytes"].as_u64().unwrap());
+            assert!(total > 0 && used <= total, "{disk}");
+        } else {
+            assert!(cfg!(not(unix)), "a Unix machine reports its disk");
+        }
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            body,
             serde_json::json!({
                 "sandbox": "bx_23456789",
                 "busy": true,
@@ -237,6 +367,24 @@ mod tests {
             })
         );
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A task's beat is answered empty; a bot's may carry lines for its chat.
+    #[test]
+    fn a_beat_answer_carries_lines_for_the_bot() {
+        assert_eq!(said(""), Vec::<String>::new());
+        assert_eq!(said(r#"{"say":["This bot's disk is full."]}"#), ["This bot's disk is full."]);
+        assert_eq!(said(r#"{"say":[3, "kept"]}"#), ["kept"]);
+    }
+
+    #[test]
+    fn only_an_iana_zone_is_set() {
+        for good in ["Europe/Istanbul", "America/Argentina/Buenos_Aires", "UTC", "Etc/GMT+3"] {
+            assert!(zone_shaped(good), "{good:?}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "Europe/../../x", ":Europe/Istanbul", "EST5EDT,M3.2.0,M11.1.0", "a b"] {
+            assert!(!zone_shaped(bad), "{bad:?}");
+        }
     }
 
     #[tokio::test]

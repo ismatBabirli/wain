@@ -67,8 +67,11 @@ pub mod login;
 /// answers like success. v37 added `github_token`, a Wain Cloud machine's
 /// GitHub token for git and `gh`, which an older server reads as a broken CLI.
 /// v38 added `wain notify` and `wain session for-user`, which an older app
-/// reads as a broken CLI.
-pub const PROTOCOL_VERSION: u32 = 38;
+/// reads as a broken CLI. v39 added `size` and `org` on a bot made, for
+/// `wain bot new --machine cloud` (#258), and `repo` on `github_token`, a bot
+/// on Cloud's token for one repo: an older server refuses the first as a
+/// session's `--machine cloud`, and answers the second with its one repo.
+pub const PROTOCOL_VERSION: u32 = 39;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -118,6 +121,8 @@ impl Request {
     /// as the half to update. No wildcard arm: a new variant has to say which.
     pub fn version(&self) -> u32 {
         match self {
+            Request::CreateBot(create) if create.size.is_some() || create.org.is_some() => 39,
+            Request::GithubToken(token) if token.repo.is_some() => 39,
             Request::CreateBot(create) if create.template.is_some() => 35,
             Request::CreateBot(create) if create.group.is_some() => 34,
             Request::SendToBot(send) if send.ask => 24,
@@ -182,7 +187,7 @@ impl Request {
             Request::CancelSecret(_) => 31,
             Request::AskLogin(_) | Request::CancelLogin(_) => 33,
             Request::SetBotGroup(_) => 34,
-            Request::GithubToken => 37,
+            Request::GithubToken(_) => 37,
             Request::SetChatNotify(_) | Request::ListChatNotify | Request::ForUser(_) => 38,
         }
     }
@@ -266,8 +271,9 @@ pub enum Request {
     /// `wain browser ask --cancel`: the calling chat takes its card back.
     CancelLogin(SessionRef),
     /// `wain github token`: a Wain Cloud machine's token for its one repo,
-    /// held in the server's memory alone (#254). This machine only.
-    GithubToken,
+    /// held in the server's memory alone (#254), or a bot's machine's for the
+    /// repo named (#258). This machine only.
+    GithubToken(GithubToken),
     /// `wain notify set`: a chat's own notification setting (#224).
     SetChatNotify(SetChatNotify),
     /// `wain notify ls`: the reader's switches and every chat's own setting.
@@ -619,6 +625,24 @@ pub struct CreateBot {
     /// `senior-software-engineer` or `product-manager`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// With `--machine cloud` (#258): the size of the bot's own Cloud machine,
+    /// the org's default for bots where absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// With `--machine cloud`: the org that pays, by name or id, where the
+    /// user is in more than one on Plus or Pro.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+}
+
+/// `wain github token [--repo]`. `repo`, `owner/name`, is what a bot's
+/// machine needs, since it reaches repos one at a time; a task's machine has
+/// one and ignores it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GithubToken {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// A bot by its name, matched without regard to case, or by its id.
@@ -691,6 +715,10 @@ pub struct BotSummary {
     /// Its unsettled tasks, at any depth.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<BotTask>,
+    /// The machine it was made on, where that is not the one asked: a bot
+    /// made on Cloud names its own new machine, for `--machine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// One of a bot's open tasks, as `wain bot ls` shows it.
@@ -1959,8 +1987,17 @@ mod tests {
         // A model named with no agent still reaches an app from before `--harness`.
         let routed = Request::SetModel(SetModel { harness: Some("opencode".into()), ..Default::default() });
         assert_eq!(Envelope::new(routed.clone()).v, 36);
-        let github = Request::GithubToken;
+        let github = Request::GithubToken(Default::default());
         assert_eq!(Envelope::new(github.clone()).v, 37);
+        // A bot on Cloud asks per repo, and makes its machine with a size or an org.
+        let cloud = [
+            Request::GithubToken(GithubToken { repo: Some("acme/app".into()) }),
+            Request::CreateBot(CreateBot { size: Some("2cpu-4gb".into()), ..Default::default() }),
+            Request::CreateBot(CreateBot { org: Some("Plorigo".into()), template: Some("designer".into()), ..Default::default() }),
+        ];
+        for request in &cloud {
+            assert_eq!(Envelope::new(request.clone()).v, 39, "{request:?}");
+        }
         let notify = [Request::SetChatNotify(Default::default()), Request::ListChatNotify, Request::ForUser(Default::default())];
         for request in &notify {
             assert_eq!(Envelope::new(request.clone()).v, 38, "{request:?}");
@@ -1987,10 +2024,23 @@ mod tests {
             .chain(&grouped)
             .chain([&templated, &routed, &github])
             .chain(&notify)
+            .chain(&cloud)
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));
         assert!(OLDEST_SPOKEN <= PROTOCOL_VERSION);
+    }
+
+    /// `github_token` was a bare command before it carried a repo: the old
+    /// line still reads, and one without a repo is still that line.
+    #[test]
+    fn github_token_reads_with_or_without_a_repo() {
+        let old: Envelope = serde_json::from_str(r#"{"v":37,"cmd":"github_token"}"#).unwrap();
+        assert!(matches!(old.request, Request::GithubToken(GithubToken { repo: None })));
+        let bare = serde_json::to_value(Envelope::new(Request::GithubToken(Default::default()))).unwrap();
+        assert_eq!(bare, serde_json::json!({ "v": 37, "cmd": "github_token" }));
+        let named: Envelope = serde_json::from_str(r#"{"v":39,"cmd":"github_token","repo":"acme/app"}"#).unwrap();
+        assert!(matches!(named.request, Request::GithubToken(GithubToken { repo: Some(r) }) if r == "acme/app"));
     }
 
     /// A unit variant inside a flattened, internally tagged enum: the one shape

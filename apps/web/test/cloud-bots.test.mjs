@@ -493,12 +493,34 @@ describe("cloud bots", { skip }, () => {
     }
   });
 
-  test("a bot's machine starts a task on a new Cloud machine billed to its own org alone", async () => {
+  test("a bot's machine starts a task on a new Cloud machine billed to its own org alone, and wakes and deletes only its own", async () => {
+    const bot = await runningBot();
+    const other = await runningBot({ name: "Other" });
+    const botRow = await row(bot.id);
     standings.set(ORG2, { plan: "pro", trial: false, leftCents: 12000 });
-    const task = await plane.startMachine(cloud, USER, SITE, { repo: REPO }, ORG);
+    const task = await plane.startMachine(cloud, USER, SITE, { repo: REPO }, botRow);
     const r = await row(task.machine.id);
-    assert.deepEqual([r.kind, r.organizationId, r.slug], ["task", ORG, REPO]);
-    await assert.rejects(plane.startMachine(cloud, USER, SITE, { repo: REPO }, ORG2), { code: "no_org" });
+    assert.deepEqual([r.kind, r.organizationId, r.slug, r.botId], ["task", ORG, REPO, bot.id]);
+    await assert.rejects(plane.startMachine(cloud, USER, SITE, { repo: REPO }, { ...botRow, organizationId: ORG2 }), { code: "no_org" });
+
+    fake.set(r.providerId, "running");
+    await cloudMod.pauseRow(cloud, await row(r.id), "idle");
+    fake.set(r.providerId, "stopped");
+    const woken = await plane.wakeBotTask(cloud, botRow, r.id, SITE);
+    assert.equal(woken.machine.id, r.id);
+    assert.equal((await row(r.id)).state, "awake");
+
+    const mine = await plane.startMachine(cloud, USER, SITE, { repo: REPO });
+    for (const [by, id] of [[botRow, mine.machine.id], [await row(other.id), r.id]]) {
+      await assert.rejects(plane.wakeBotTask(cloud, by, id, SITE), { code: "not_found" });
+      await plane.dropBotTask(cloud, by, id);
+      assert.notEqual((await row(id)).state, "deleted");
+    }
+    await assert.rejects(plane.dropBotTask(cloud, await row(mine.machine.id), r.id), { code: "not_a_bot" });
+
+    await plane.dropBotTask(cloud, botRow, r.id);
+    assert.equal((await row(r.id)).state, "deleted");
+    await plane.dropBotTask(cloud, botRow, r.id);
   });
 
   test("the Bots card lists the org's bots on Cloud with size, state and this month's hours and cost", async () => {

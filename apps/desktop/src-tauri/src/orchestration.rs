@@ -654,7 +654,7 @@ fn this_machine_only(request: &Request) -> bool {
             // A path is this machine's, and another may not learn its secrets.
             | Request::SecretPath(_)
             | Request::ListSecrets
-            | Request::GithubToken
+            | Request::GithubToken(_)
     )
 }
 
@@ -690,11 +690,18 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
         }
         other => other,
     };
+    if machine == elsewhere::CLOUD {
+        if let Request::CreateBot(create) = request {
+            return elsewhere::create_cloud_bot(create).await;
+        }
+    }
     let creates = matches!(request, Request::CreateSession(_));
     let starts = creates || matches!(request, Request::StartDraft(_));
     if machine == elsewhere::CLOUD && !creates {
-        bail!("only `wain session new` takes --machine cloud — a cloud task's own machine is named on its row");
+        bail!("only `wain session new` and `wain bot new` take --machine cloud — a cloud machine is named on its row");
     }
+    // Machines this server made on Wain Cloud go with what they were for.
+    let ends = matches!(request, Request::RemoveBot(_) | Request::SettleSession(_));
     let asks_bot = match &request {
         Request::SendToBot(send) if send.ask => Some(send.bot.clone()),
         _ => None,
@@ -724,6 +731,9 @@ async fn on_machine(machine: &str, request: Request, app: &Sink) -> Result<Respo
         }
     }
     let response = response?;
+    if ends {
+        elsewhere::drop_spent(machine).await;
+    }
     // The task's server keeps its reports, and this server holds the link to
     // collect them by; the other way round usually does not exist.
     if let (true, Some(caller), Response::Created { session, .. }) = (starts, &forward.caller, &response) {
@@ -917,16 +927,20 @@ pub(crate) mod elsewhere {
 
     /// Starts a cloud machine and clones the project there, answering the
     /// machine's id. The app starts it, since it holds Wain Cloud's key and
-    /// connections and writes the machine into `servers.json` once connected.
+    /// connections and writes the machine into `servers.json` once connected;
+    /// a bot's own Cloud machine has no app and starts it itself (#258).
     pub async fn start_cloud(origin: Option<&str>) -> Result<String> {
         let slug = origin
             .and_then(|o| o.strip_prefix("github.com/"))
             .filter(|slug| slug.split('/').count() == 2)
             .ok_or_else(|| anyhow!("Cloud runs projects with a GitHub remote — pass --project <repo path> for one"))?;
-        let id = match crate::serve::host_call("start_cloud_machine", serde_json::Value::Null).await {
-            Some(Ok(id)) => id.as_str().unwrap_or_default().to_string(),
-            Some(Err(e)) => bail!("couldn't start a cloud machine: {}", e.as_str().unwrap_or(&e.to_string())),
-            None => bail!("Wain Cloud starts machines through the Wain app — open it and try again"),
+        let id = match crate::cloud_machine::bot_file().await {
+            Some(_) => start_for_bot(slug).await?,
+            None => match crate::serve::host_call("start_cloud_machine", serde_json::Value::Null).await {
+                Some(Ok(id)) => id.as_str().unwrap_or_default().to_string(),
+                Some(Err(e)) => bail!("couldn't start a cloud machine: {}", e.as_str().unwrap_or(&e.to_string())),
+                None => bail!("Wain Cloud starts machines through the Wain app — open it and try again"),
+            },
         };
         let cloned = async {
             let saved = machines::on(&id).await?;
@@ -947,9 +961,104 @@ pub(crate) mod elsewhere {
         matches!(rows, Ok(serde_json::Value::Array(rows)) if rows.is_empty())
     }
 
+    /// A task's machine started from a bot's own Cloud machine: billed to the
+    /// bot's org as a task, and saved here like the app saves one.
+    async fn start_for_bot(slug: &str) -> Result<String> {
+        let machine = crate::wain_cloud::start_task(slug).await.map_err(anyhow::Error::msg)?;
+        let cloud = machine.id.clone();
+        let name = format!("cloud-{}", cloud.chars().take(8).collect::<String>());
+        match save_cloud(machine, &name).await {
+            Ok(saved) => Ok(saved.id),
+            Err(e) => {
+                crate::wain_cloud::drop(&cloud).await;
+                bail!("couldn't reach the task's cloud machine: {e}")
+            }
+        }
+    }
+
+    /// `machine` once it answers, saved here as `name`.
+    async fn save_cloud(machine: crate::wain_cloud::Machine, name: &str) -> Result<machines::Saved, String> {
+        let cloud = machine.id.clone();
+        let machine = crate::wain_cloud::ready(machine).await?;
+        machines::add_cloud(name, machine.url.unwrap_or_default(), &machine.token, &cloud).await
+    }
+
+    /// `wain bot new --machine cloud` (#258): the bot's own Cloud machine, made
+    /// for the signed-in user and saved here as "<name> on Cloud", then the bot
+    /// made on it, wearing the face the machine was told. A machine that never
+    /// got its bot goes.
+    pub async fn create_cloud_bot(mut create: wain_proto::CreateBot) -> Result<Response> {
+        let template = create.template.as_deref().map(bots::templates::find).transpose()?;
+        let name = match create.name.trim() {
+            "" => template.map(|t| t.name.to_string()).context("a bot needs a name")?,
+            name => name.to_string(),
+        };
+        let face = bots::face(create.shape.as_deref().or(template.map(|t| t.shape)), create.hue.or(template.map(|t| t.hue)))?;
+        create.shape = Some(face.shape);
+        create.hue = Some(face.hue);
+        let machine = crate::wain_cloud::start_bot(&create, &name).await.map_err(anyhow::Error::msg)?;
+        let cloud = machine.id.clone();
+        let saved = match save_cloud(machine, &format!("{name} on Cloud")).await {
+            Ok(saved) => saved,
+            Err(e) => {
+                crate::wain_cloud::drop(&cloud).await;
+                bail!("couldn't reach the bot's Cloud machine: {e}");
+            }
+        };
+        create.size = None;
+        create.org = None;
+        let forward = prepare(Request::CreateBot(create)).await?;
+        let answer = forward_to(&saved, &forward).await;
+        if let Ok(Response::Bot { mut bot }) = answer {
+            bot.machine = Some(saved.name);
+            return Ok(Response::Bot { bot });
+        }
+        // A lost reply proves nothing, so the machine is asked before it goes.
+        if matches!(answer, Ok(_)) || holds_no_bots(&saved).await {
+            drop_saved(&saved).await;
+        }
+        match answer {
+            Err(e) => Err(e),
+            Ok(other) => bail!("{} answered the new bot with {other:?}", saved.name),
+        }
+    }
+
+    /// Whether `saved` answers with no bots on it. One that does not answer
+    /// may hold one, so it counts as holding one.
+    async fn holds_no_bots(saved: &machines::Saved) -> bool {
+        let bots = machines::call(saved, "list_bots", json!({})).await;
+        matches!(bots, Ok(serde_json::Value::Array(bots)) if bots.is_empty())
+    }
+
+    /// After a bot's delete or a task's settle on `machine`: a Cloud machine
+    /// this server made goes once nothing it was for is left. A bot's own
+    /// machine also deletes itself, which covers a bot deleted elsewhere.
+    pub async fn drop_spent(machine: &str) {
+        let Ok(saved) = machines::on(machine).await else { return };
+        if saved.cloud_machine.is_none() {
+            return;
+        }
+        if holds_no_bots(&saved).await && holds_nothing(&saved.id).await {
+            drop_saved(&saved).await;
+        }
+    }
+
+    /// Deletes the Cloud machine behind `saved` and its row.
+    async fn drop_saved(saved: &machines::Saved) {
+        if let Some(cloud) = &saved.cloud_machine {
+            crate::wain_cloud::drop(cloud).await;
+        }
+        if let Err(e) = machines::remove(&saved.id).await {
+            eprintln!("[wain cloud] {}'s row stays: {e}", saved.name);
+        }
+    }
+
     /// Deletes cloud machine `id`, best effort: a machine left behind still
     /// goes when the app settles what runs on it, or by hand in Settings.
     pub async fn drop_cloud(id: &str) {
+        if let Some(saved) = machines::load().await.into_iter().find(|s| s.id == id && s.cloud_machine.is_some()) {
+            return drop_saved(&saved).await;
+        }
         let _ = crate::serve::host_call("drop_cloud_machine", json!({ "id": id })).await;
     }
 
@@ -1289,7 +1398,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::RequestSecret(ask) => crate::secrets::request(ask, app).await,
         Request::SecretPath(secret) => crate::secrets::path_of(&secret.name).await,
         Request::ListSecrets => crate::secrets::list().await,
-        Request::GithubToken => crate::cloud_github::github_token()
+        Request::GithubToken(token) => crate::cloud_github::github_token(token.repo)
             .await
             .map(|(token, expires_at)| Response::GithubToken { token, expires_at }),
         request @ (Request::ListTranscription
@@ -1343,6 +1452,9 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             Attached::There(session) => Ok(Response::Session { session }),
         },
         Request::CreateBot(create) => {
+            if create.size.is_some() || create.org.is_some() {
+                bail!("--size and --org are for a bot on Wain Cloud — add --machine cloud");
+            }
             let template = create.template.as_deref().map(bots::templates::find).transpose()?;
             // The template's face, where `--shape` or `--colour` leaves it.
             let shape = create.shape.as_deref().or(template.map(|t| t.shape));

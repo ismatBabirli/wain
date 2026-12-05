@@ -125,3 +125,29 @@ Tested against [demo/cloud.html](../demo/cloud.html): real `wain-serve`s, one fo
 **The trial's $1 is refunded as its payment lands**, and the sweep retries any refund Dodo refused. **An org with a paid plan or any Cloud history can't be deleted** (`releaseCloudBilling`, from Better Auth's `beforeDeleteOrganization`).
 
 **Env.** `DODO_PAYMENTS_API_KEY` and `WAIN_CLOUD_PRODUCT_PLUS`, `_PRO`, `_CREDIT` and `_TRIAL`: without them the billing routes answer 404. The webhook also wants `DODO_PAYMENTS_WEBHOOK_KEY`. `DODO_PAYMENTS_BASE_URL` moves the API and `NEXT_PUBLIC_SITE_URL` the links in emails. Tested by `cloud-ledger` (no database), and `cloud-billing` and `cloud-routes` against fake Dodo and a throwaway Postgres.
+
+## Bots on Cloud (#258)
+
+**A bot can have a Cloud machine of its own**, a `cloud_machine` row with `kind: "bot"`. `POST /api/app/cloud/machines {kind: "bot", name, avatar?, org?, size?, agent?, timezone?, device?}` makes one. It bills one of the user's orgs on Plus or Pro: the only one, or the one `org` names (by id, slug or name). Two answer `choose_org`, none `bots_need_plan`, each with `orgs` `[{id, name, plan, bots}]` to pick from. Its size is the org's size for bots (`cloud_settings.botSize`, set by owners and admins through `PUT /api/app/cloud/orgs/:org/bots`) unless `size` names one. It counts against the org's awake cap like any machine. Its `cloud.json` has `kind: "bot"`, the user's IANA `timezone`, which `cloud_machine::prepare` sets as `TZ` before the runtime starts so routines run on the user's clock, and `github.author` but no grant.
+
+**A bot's machine only pauses.** It is never saved as a snapshot, since a bot's memory and library are its disk. The sweep passes over it, and it wakes on the same machine. Its disk starts at 10 GB and grows to 15, then 20 (`BOT_DISK_GB`). Full at 20, its chat is told once (`diskFull`). Instabox makes every disk 20 GiB at create, so there the steps never run. Every machine now reports `disk` with its beat, which main's task machines never sent.
+
+**Routines wake it.** Each beat carries the bot's name, face and `nextRoutineAt`. A routine under `WAKE_LEAD` (2 minutes) away keeps an idle bot awake, and the wake job wakes a paused one that early. Where the awake cap is full, the routine waits (`routines.waiting`) and runs once a machine pauses. Where the org can't pay, the routine is skipped and its line kept (`routines.skipped {from, line, until?}`). When the machine runs a slot it finds late, it asks `POST /api/cloud/routine {due}` whether Cloud skipped it, and if so records it as skipped and posts the line in the bot's chat. That stretch is forgotten an hour after the wake that ends it.
+
+**Off Plus or Pro, a bot pauses and stays paused** (`pausedFor: "plan"`), never deleted for it, and finishes its turn once the org is back on one. At 30 days with no plan and no credit, its machine is deleted with everything else (`lapse.ts`). The bot stays listed with its line until the user deletes it, and Delete then hides it.
+
+**Its line**, on `GET /api/app/cloud/machines`' `bot.line`, is the first that holds of `deleted`, `deletes` (7 days before), `needs_plan`, `out_of_time`, `waiting` and `disk_full`. `bot.skipped` is the stretch of skipped routines.
+
+**Resize** is `PATCH /api/app/cloud/machines/:id {size, restart?}`: the machine restarts at the new size and its run moves to the new rate. Busy, it answers `bot_busy` until `restart: true`. A size past the plan is refused.
+
+**Deleting the bot deletes its machine**, whichever client deleted it. A `wain-serve` on a bot's machine whose last bot goes calls `POST /api/cloud/retire` a few seconds later. The app or CLI can also call `DELETE /api/app/cloud/machines/:id`. A delete counts once however many arrive.
+
+**The Bots card** reads `GET /api/app/cloud/orgs/:org/bots`: the org's size for bots, whether the reader may change it, and each bot with its size, state and this month's hours and cost.
+
+**GitHub, one repo at a time.** A bot's machine has no one repo, so `cloud_github` asks `POST /api/cloud/github/repo-token {repo}` with its machine secret, holding one token per repo in memory. Git names the repo by its path (`credential.useHttpPath`), and the `gh` shim hands `wain github token --gh -- <args>` the run's arguments, which name it by `--repo`, a `gh api repos/…` path, or the clone's `origin`. The repo's owner must be one of the org's GitHub accounts, and the starter must be linked and able to push. A refusal is its one line ("… isn't one of Plorigo's GitHub accounts on Wain Cloud…").
+
+**Its tasks run on its own machine, or on new Cloud machines.** `wain session new --machine cloud` from a bot's machine has no app to ask, so `elsewhere::start_cloud` calls `POST /api/cloud/machines {repo}` with the machine secret (`wain_cloud.rs`). That machine bills the bot's org alone and is marked as the bot's (`botId`). The bot's machine saves it in `servers.json` with `cloud_machine` set, wakes it through `POST /api/cloud/machines/wake` when a connect fails, and deletes it through `…/drop` once a settle leaves nothing on it. Those two routes reach only the bot's own tasks.
+
+**`wain bot new --machine cloud [--size S] [--org O]`** (protocol 39) asks the control plane for the bot's machine with the server's own Wain account (`account.json`), waits for it to answer, saves it as "<name> on Cloud", and makes the bot there with the face the machine was told. A machine that never got its bot is deleted. Later connects wake it (`Saved.cloud_machine`). Deleting the bot takes its row here.
+
+**Counted, never kept**: `cloud_bot_created {size, device}`, `cloud_bot_routine {outcome}`, `cloud_bot_resized {size}`, `cloud_bot_deleted {why}` (see [analytics.md](analytics.md)). Tested by `cloud-bots` against the fake provider and a throwaway Postgres.

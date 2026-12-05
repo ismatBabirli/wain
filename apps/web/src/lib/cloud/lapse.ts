@@ -80,7 +80,7 @@ async function deleteHeld(cloud: Cloud, orgId: string, since: Date, now: Date) {
     let left = 0;
     for (const row of o.held) {
       await dropRow(cloud, row, "lapsed").then(
-        () => row.kind === "bot" && countBot("cloud_bot_deleted", { why: "lapsed" }),
+        (dropped) => dropped && row.kind === "bot" && countBot("cloud_bot_deleted", { why: "lapsed" }),
         (e) => {
           left++;
           console.error(`cloud ${row.id}: not deleted after 30 days without a plan or credit:`, e);

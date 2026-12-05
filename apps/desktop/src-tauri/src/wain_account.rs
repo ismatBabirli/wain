@@ -169,6 +169,13 @@ pub async fn signed_in_user() -> Option<WainUser> {
     read().await.map(|h| h.user)
 }
 
+/// The account this server is signed in with, for a call it makes as the
+/// user: a bot's own Cloud machine (#258).
+pub(crate) async fn held() -> Option<Held> {
+    let _file = FILE.lock().await;
+    read().await
+}
+
 async fn read() -> Option<Held> {
     serde_json::from_slice(&tokio::fs::read(path().await.ok()?).await.ok()?).ok()
 }
