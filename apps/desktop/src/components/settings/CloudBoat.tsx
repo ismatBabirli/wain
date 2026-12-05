@@ -55,7 +55,14 @@ export function BoatSection({ orgName }: { orgName: string }) {
   const test = () => act("test", async () => setBoat(await invoke<BoatState>("cloud_boat_test", {}, LOCAL)));
   const remove = () => {
     if (account?.tasks.length) return setDialog("remove");
-    act("remove", () => removeBoat(state, null));
+    // A task started since the last read makes the site refuse; read again
+    // and ask what to do with its machine rather than repeat the refusal.
+    act("remove", () =>
+      removeBoat(state, null).catch(async (e) => {
+        if (!(await loadBoat(true))?.boat?.tasks.length) throw e;
+        setDialog("remove");
+      }),
+    );
   };
   const again = () => (account?.way === "sign_in" ? signIn() : setDialog("key"));
 

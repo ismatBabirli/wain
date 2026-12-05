@@ -30,18 +30,21 @@ export type BoatState = { signIn: boolean; available: boolean; boat: BoatAccount
 const STALE_MS = 30_000;
 let state: BoatState | null = null;
 let at = 0;
-let loading: Promise<void> | null = null;
+let loading: Promise<BoatState | null> | null = null;
 const changed = channel<void>();
 
 /// Asks the server for the Boat connection, at most once per `STALE_MS`
 /// unless `fresh`. A refusal (signed out, Cloud not open to the account, an
 /// older server) reads as no Boat at all, so nothing Boat is drawn.
-export function loadBoat(fresh = false): Promise<void> {
+export function loadBoat(fresh = false): Promise<BoatState | null> {
   if (loading) return loading;
-  if (!fresh && at && Date.now() - at < STALE_MS) return Promise.resolve();
+  if (!fresh && at && Date.now() - at < STALE_MS) return Promise.resolve(state);
   loading = invoke<BoatState>("cloud_boat", {}, LOCAL)
     .catch(() => null)
-    .then((next) => setBoat(next))
+    .then((next) => {
+      setBoat(next);
+      return next;
+    })
     .finally(() => (loading = null));
   return loading;
 }

@@ -2,8 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => null, convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+const answers: unknown[] = [];
+vi.mock("@/lib/transport", () => ({
+  LOCAL: "local",
+  invoke: async () => answers.shift() ?? null,
+  listen: () => Promise.resolve(() => undefined),
+}));
 
-const { boatRow, boatStartingSize, taskState } = await import("./cloudBoat");
+const { boatRow, boatStartingSize, loadBoat, taskState } = await import("./cloudBoat");
 import type { CloudOrgState, CloudState } from "./cloud";
 import type { BoatAccount, BoatState } from "./cloudBoat";
 
@@ -98,5 +104,16 @@ describe("boatStartingSize", () => {
 describe("taskState", () => {
   it("names a machine's state as the Remove dialog does", () => {
     expect([taskState("awake"), taskState("paused"), taskState("saved")]).toEqual(["Awake", "Paused", "Saved"]);
+  });
+});
+
+describe("loadBoat", () => {
+  it("answers what it read, and the held answer while that is fresh", async () => {
+    const none: BoatState = { signIn: false, available: true, boat: null };
+    const some: BoatState = { ...none, signIn: true };
+    answers.push(none, some);
+    expect(await loadBoat(true)).toEqual(none);
+    expect(await loadBoat()).toEqual(none);
+    expect(await loadBoat(true)).toEqual(some);
   });
 });

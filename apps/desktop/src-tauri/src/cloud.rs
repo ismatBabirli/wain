@@ -246,6 +246,20 @@ pub struct Picks {
     pub payers: HashMap<String, String>,
 }
 
+impl Picks {
+    /// Takes one start's picks. A start on the reader's Boat keeps its size
+    /// apart and names no payer: Boat bills nobody, and a payer it picked
+    /// without asking would bill the next Cloud start of the repo.
+    fn note(&mut self, repo: &str, size: Option<&str>, org: Option<&str>, boat: bool) {
+        if let Some(size) = size {
+            *(if boat { &mut self.boat_size } else { &mut self.size }) = Some(size.into());
+        }
+        if let (Some(org), false) = (org, boat) {
+            self.payers.insert(repo.into(), org.into());
+        }
+    }
+}
+
 async fn picks_path() -> Option<std::path::PathBuf> {
     Some(crate::store::get_home_app_dir().await.ok()?.join("cloud-picks.json"))
 }
@@ -260,12 +274,7 @@ pub async fn remember(repo: &str, size: Option<&str>, org: Option<&str>, boat: b
     static FILE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _file = FILE.lock().await;
     let mut picks = picks().await;
-    if let Some(size) = size {
-        *(if boat { &mut picks.boat_size } else { &mut picks.size }) = Some(size.into());
-    }
-    if let Some(org) = org {
-        picks.payers.insert(repo.into(), org.into());
-    }
+    picks.note(repo, size, org, boat);
     let (Some(path), Ok(bytes)) = (picks_path().await, serde_json::to_vec_pretty(&picks)) else { return };
     if let Err(e) = crate::store::write_private_atomic(&path, &bytes) {
         eprintln!("[cloud] could not remember picks: {e}");
@@ -314,6 +323,17 @@ pub fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_boat_start_keeps_its_size_apart_and_names_no_payer() {
+        let mut picks = Picks::default();
+        picks.note("plorigo/wain", Some("8cpu-16gb"), Some("o1"), false);
+        picks.note("plorigo/wain", Some("2cpu-4gb"), Some("o2"), true);
+        picks.note("plorigo/site", Some("4cpu-8gb"), Some("o2"), true);
+        assert_eq!((picks.size.as_deref(), picks.boat_size.as_deref()), (Some("8cpu-16gb"), Some("4cpu-8gb")));
+        assert_eq!(picks.payers.get("plorigo/wain").map(String::as_str), Some("o1"));
+        assert_eq!(picks.payers.get("plorigo/site"), None);
+    }
 
     #[test]
     fn reads_the_sites_listing() {
