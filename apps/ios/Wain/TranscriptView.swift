@@ -109,9 +109,9 @@ struct TranscriptView: View {
                         .buttonStyle(RowButtonStyle())
                         .accessibilityIdentifier("backgroundTasks")
                     }
-                    ForEach(asks) { AskCard(key: key, event: $0) }
+                    ForEach(asks, id: \.slot) { AskCard(key: key, event: $0) }
                     // Answered by the task's own key, so the reply reaches its server, not this chat's.
-                    ForEach(taskAsks, id: \.event.id) { t in
+                    ForEach(taskAsks, id: \.event.slot) { t in
                         let title = store.items[t.key]?.title ?? "Task"
                         // A secret or login card names its asker inside, beside its Decline.
                         if t.event.payload.cardId != nil {

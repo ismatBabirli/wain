@@ -183,10 +183,14 @@ reads and drives it over the same WebSocket the desktop and iOS use
   `MermaidDemoActivity`.
 - **Secrets** (#69, the desktop's [secrets.md](../desktop/docs/secrets.md)):
   `wain secret request`'s card (`SecretCard.kt`) in the chat, a bot's chat and
-  under the row, answered through `answer_secret_request`; its closed lines in
-  both chats; Settings › Vault (`SecretsSettings.kt`), one machine at a time.
-  A value lives in plain `remember`, never saved state, and is cleared once
-  sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
+  under the row, answered through `answer_secret_request`. Names one request
+  asks together (a shared `group`) draw as one card (`SecretGroupCard`), a row
+  each, led by the group's first open ask; one Share answers them all through
+  `answer_secret_requests`, a declined row going out as its `requestId` alone,
+  so the agent gets one prompt; debug builds draw it in `SecretDemoActivity`.
+  Its closed lines in both chats; Settings › Vault (`SecretsSettings.kt`), one
+  machine at a time. A value lives in plain `remember`, never saved state, and
+  is cleared once sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
   answered card's prompt carries the file's path.
 - **A bot's Library** (#136): a section of its Tasks sheet (`BotLibrary.kt`),
   `list_library` read again on `library_changed`. One-line rows, pinned first;

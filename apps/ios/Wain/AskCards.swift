@@ -4,6 +4,7 @@ import SwiftUI
 /// the list, and at the foot of its transcript. Borderless, a fill alone, the
 /// Island's card cut to the phone: no number keys, one question at a time.
 struct AskCard: View {
+    @Environment(Store.self) private var store
     let key: SessionKey
     let event: AgentEvent
     /// Drawn inside a card of its own, Home's, which carries the fill.
@@ -12,9 +13,16 @@ struct AskCard: View {
     var asker: SecretParty?
 
     var body: some View {
-        // A secret card is its own surface, with a line under it.
+        // A secret card is its own surface, with a line under it. Names asked together draw as one
+        // card where the group's first stands, keyed on the group so a row leaving keeps the rest,
+        // and a group card down to its last row.
         if case .secretRequested(let r) = event.payload {
-            SecretCard(key: key, request: r, asker: asker, bare: bare).id(event.id).transition(.opacity)
+            let group = store.secretCard(key, r)
+            if group.count > 1 || (r.group != nil && !group.isEmpty) {
+                SecretGroupCard(key: key, asks: group, asker: asker, bare: bare).id(r.group ?? event.id).transition(.opacity)
+            } else if !group.isEmpty {
+                SecretCard(key: key, request: r, asker: asker, bare: bare).id(event.id).transition(.opacity)
+            }
         } else if case .loginRequested(let r) = event.payload {
             LoginCard(key: key, request: r, asker: asker, bare: bare).id(event.id).transition(.opacity)
         } else {
