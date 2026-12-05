@@ -1,12 +1,13 @@
 import { pool } from "../db.ts";
-import { DEFAULT_MACHINE, MACHINES, machineById, type MachineId } from "../plans.ts";
+import { DEFAULT_MACHINE, MACHINES, type MachineId } from "../plans.ts";
 import { signInFor } from "./accounts.ts";
 import { boatConnection, boatRefusal, CANT_REACH } from "./boat-account.ts";
 import { type Cloud, type Host, machineSecret, type PausedFor, providerFor, ROW_C, type Row, reachable, serveToken, sweep } from "./cloud.ts";
 import { installationFor } from "./github-app.ts";
 import { bind, type Grant, grantKey, isSlug } from "./github.ts";
-import { admit, cancelRun, closeRun, isSize, machineSpend, specOf, spentOut } from "./meter.ts";
-import { type File, type Machine, type Provider, ProviderError } from "./provider.ts";
+import { admit, cancelRun, checkOffered, closeRun, isSize, machineSpend, specOf, spentOut, unavailable } from "./meter.ts";
+import { baseFor, noteProject } from "./projects.ts";
+import { type File, type Machine, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
 /// Wain Cloud as a signed-in user drives it: their machines, a new one for a
@@ -179,19 +180,7 @@ async function filesFor(cloud: Cloud, row: { id: string; slug: string }, actor: 
       }),
     },
   ];
-  return { files, tag: github?.nonce };
-}
-
-const unavailable = (size: MachineId) => new Refused(409, "size_unavailable", `${machineById(size)!.name} machines aren't available on Wain Cloud yet.`);
-
-/// A size the provider can't make here is the reader's to change, not a failure.
-async function checkOffered(provider: Provider, size: MachineId, host: Host) {
-  const offered = await provider.sizes();
-  const spec = specOf(size);
-  if (offered && !offered.some((o) => o.vcpus === spec.vcpus && o.memMiB === spec.memMiB)) {
-    if (host === "boat") throw new Refused(409, "size_unavailable", `Your Boat doesn't offer ${machineById(size)!.name} machines.`);
-    throw unavailable(size);
-  }
+  return { files, tag: github?.nonce, repo: github?.repo };
 }
 
 /// `work` on the user's Boat, its failures as a task shows them.
@@ -227,7 +216,8 @@ function sizeRefused(size: MachineId) {
 /// The row comes before the provider machine and goes after it: it is the
 /// only record of one. The answer's `signIn` says whether `agent` signs in
 /// with the user's key or on the machine (#257), null for an agent no key
-/// serves.
+/// serves. On Wain's own provider, a repo whose project has a base starts
+/// from it (#259), and a repo with no project yet gets one.
 export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown) {
   const b = (body ?? {}) as Record<string, unknown>;
   if (!isSlug(b.repo)) throw new Refused(400, "invalid_repo", "That isn't a GitHub repo.");
@@ -242,23 +232,38 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   const orgId = await orgFor(userId, slug, b.org);
   const boat = host === "boat" ? await boatToStart(cloud, userId) : null;
   const provider = boat?.provider ?? cloud.provider;
-  await (boat ? onBoat(checkOffered(provider, size, host), userId) : checkOffered(provider, size, host));
+  await (boat ? onBoat(checkOffered(provider, size, host === "boat"), userId) : checkOffered(provider, size, host === "boat"));
   const signIn = await signInFor(userId, b.agent);
   const id = crypto.randomUUID();
-  const { files, tag } = await filesFor(cloud, { id, slug }, userId, origin);
+  const { files, tag, repo } = await filesFor(cloud, { id, slug }, userId, origin);
   await pool.query(
-    `insert into cloud_machine (id, "organizationId", "userId", slug, size, title, host, "boatAccountId", state, "resumeTurn", "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, $7, $8, 'awake', false, now(), now())`,
-    [id, orgId, userId, slug, size, title, host, boat?.accountId ?? null],
+    `insert into cloud_machine (id, "organizationId", "userId", slug, "repoId", size, title, host, "boatAccountId", state, "resumeTurn", "createdAt", "updatedAt")
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'awake', false, now(), now())`,
+    [id, orgId, userId, slug, repo!.id, size, title, host, boat?.accountId ?? null],
   );
   let run: { id: string; opened: boolean } | null = null;
   let made: Machine | null = null;
   try {
     if (!boat) run = await admit(cloud.billing, orgId, { machineId: id, userId, size });
-    const create = provider.create(files, tag, { spec: specOf(size) });
-    made = await (boat ? onBoat(create, userId) : create.catch(sizeRefused(size)));
+    // A base is a snapshot on Wain's own provider, so a task on a Boat starts bare.
+    let base = boat ? null : await baseFor(orgId, repo!.id);
+    const create = (image?: string) => provider.create(files, tag, { image, spec: specOf(size) });
+    const onCloud = (image?: string) => create(image).catch(sizeRefused(size));
+    made = await (boat
+      ? onBoat(create(), userId)
+      : base
+        ? onCloud(base).catch((e) => {
+            // A base the provider can't start from costs the task its head start, never the task.
+            if (e instanceof Refused || (e instanceof ProviderError && e.status === 429)) throw e;
+            console.error(`cloud ${id}: not started from ${base}, starting bare:`, e);
+            base = null;
+            return onCloud();
+          })
+        : onCloud());
     await pool.query(`update cloud_machine set "providerId" = $2, "updatedAt" = now() where id = $1`, [id, made.id]);
-    return { machine: { id, host, state: made.state, url: made.url, token: serveToken(cloud, id) }, signIn };
+    // A project is there to give the repo's tasks a base here; a Boat-only org gets none, nor the lapse clock with it.
+    if (!boat) await noteProject(cloud, orgId, userId, repo!).catch((e) => console.error(`cloud ${id}: project not noted:`, e));
+    return { machine: { id, host, state: made.state, url: made.url, token: serveToken(cloud, id), fromBase: base !== null }, signIn };
   } catch (e) {
     if (made) {
       const m = made;
