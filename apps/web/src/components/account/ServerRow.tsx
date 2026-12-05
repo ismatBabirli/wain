@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from "react";
 
-import { renameServer, unlinkServer } from "@/app/app/[slug]/servers/actions";
+import { renameServer, unlinkServer } from "@/app/app/[slug]/(org)/servers/actions";
 
 import { DANGER, ERROR, INPUT, MUTED, SECONDARY } from "./styles";
 

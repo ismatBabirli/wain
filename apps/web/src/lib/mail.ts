@@ -6,10 +6,10 @@ import { sendgrid } from "@opencoredev/email-sdk/sendgrid";
 import { ses } from "@opencoredev/email-sdk/ses";
 import { smtp } from "@opencoredev/email-sdk/smtp";
 
-type Client = { send: (message: { from: string; to: string; subject: string; text: string }) => Promise<unknown> };
+type Client = { send: (message: { from: string; to: string; subject: string; text: string; html?: string }) => Promise<unknown> };
 let client: Client | null = null;
 
-/// Sends one plain-text email from `MAIL_FROM` through the provider
+/// Sends one email from `MAIL_FROM` through the provider
 /// `EMAIL_PROVIDER` names, each configured from its own env vars, so a
 /// provider is a config change, never a code one.
 ///
@@ -17,7 +17,10 @@ let client: Client | null = null;
 /// which is how codes reach whoever is testing locally. A production site
 /// without one throws, since a sign-up whose code goes nowhere is a dead end
 /// the reader can't see.
-export async function sendMail({ to, subject, text }: { to: string; subject: string; text: string }) {
+///
+/// `html`, where given, goes beside the text, which stays the fallback.
+/// `fromName` replaces `MAIL_FROM`'s display name, keeping its address.
+export async function sendMail({ to, subject, text, html, fromName }: { to: string; subject: string; text: string; html?: string; fromName?: string }) {
   if (!process.env.EMAIL_PROVIDER) {
     if (process.env.NODE_ENV === "production") throw new Error("Email isn't set up on this site yet.");
     console.log(`[mail] to ${to}: ${subject}\n${text}`);
@@ -25,7 +28,8 @@ export async function sendMail({ to, subject, text }: { to: string; subject: str
   }
   // The SDK reports usage to its makers by default; Wain's sign-ups aren't theirs to count.
   client ??= createEmailClient({ adapters: [adapter(process.env.EMAIL_PROVIDER)], telemetry: false });
-  await client.send({ from: process.env.MAIL_FROM ?? "Wain <hello@mail.wainhq.com>", to, subject, text });
+  const from = process.env.MAIL_FROM ?? "Wain <hello@mail.wainhq.com>";
+  await client.send({ from: fromName ? `${fromName} <${from.match(/<([^>]+)>/)?.[1] ?? from}>` : from, to, subject, text, ...(html && { html }) });
 }
 
 /// The adapter for one provider, from that provider's env vars.

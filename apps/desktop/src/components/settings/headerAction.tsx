@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 /// The node a tab hangs a control on when that control belongs beside the
@@ -17,4 +17,25 @@ export const SettingsHeaderSlot = createContext<HTMLElement | null>(null);
 export default function SettingsHeaderAction({ children }: { children: ReactNode }) {
   const slot = useContext(SettingsHeaderSlot);
   return slot ? createPortal(children, slot) : null;
+}
+
+/// A page inside a tab — Cloud's project setup — standing in for the tab's own
+/// heading: its title, and a way back to the tab, drawn above it.
+export type SettingsHeading = { title: string; back: { label: string; onBack: () => void } };
+
+/// What a tab sets its heading through. Rendered by `SettingsTabs`.
+export const SettingsHeadingSlot = createContext<(heading: SettingsHeading | null) => void>(() => {});
+
+/// Puts `heading` in place of the tab's own while the caller is mounted.
+export function useSettingsHeading(heading: SettingsHeading | null) {
+  const set = useContext(SettingsHeadingSlot);
+  const back = useRef(heading?.back.onBack);
+  back.current = heading?.back.onBack;
+  const title = heading?.title;
+  const label = heading?.back.label;
+  useEffect(() => {
+    if (title === undefined || label === undefined) return;
+    set({ title, back: { label, onBack: () => back.current?.() } });
+    return () => set(null);
+  }, [set, title, label]);
 }

@@ -65,6 +65,8 @@ struct SettingsView: View {
                     }
                     .buttonStyle(RowButtonStyle())
 
+                    autoMerge
+
                     RowGroup {
                         SettingsRow("Version", value: version, trailing: nil)
                         RowDivider()
@@ -116,6 +118,25 @@ struct SettingsView: View {
         }
     }
 
+    /// Each bot's Auto merge switch, the same one under its chat's merge cards. Only bots whose
+    /// agent takes the permission. Drawn to "Settings with Auto merge group" in Paper
+    /// ("Wain — Design System" › iPhone — tabs).
+    @ViewBuilder private var autoMerge: some View {
+        let bots = store.allBots.filter { $0.bot.autoMerge != nil }
+        if !bots.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                GroupLabel("Auto merge")
+                RowGroup {
+                    ForEach(Array(bots.enumerated()), id: \.element.bot.id) { i, b in
+                        if i > 0 { RowDivider(inset: 56) }
+                        AutoMergeSwitch(server: b.server, bot: b.bot, machine: store.live.count > 1 ? store.name(of: b.server) : nil)
+                    }
+                }
+                GroupLabel("Lets a bot merge work you approve with 👍.")
+            }
+        }
+    }
+
     /// Off, or the bot whose chat a launch opens; Back is the list as ever.
     private var launchBotRow: some View {
         let bots = store.allBots
@@ -149,16 +170,16 @@ private struct ServerCards: View {
 
     var body: some View {
         // The full page leads with Add server; Settings keeps it under its few.
-        let addCard = Button { adding = true } label: { AddServerCard(first: store.servers.isEmpty) }
+        let addCard = Button { adding = true } label: { AddServerCard(first: store.listedServers.isEmpty) }
         VStack(spacing: Theme.Space.s) {
             if limit == nil { addCard }
-            ForEach(store.servers.prefix(limit ?? .max)) { s in
+            ForEach(store.listedServers.prefix(limit ?? .max)) { s in
                 NavigationLink(value: SettingsPage.server(s.id)) { ServerCard(server: s) }
             }
-            if let limit, store.servers.count > limit {
+            if let limit, store.listedServers.count > limit {
                 RowGroup {
                     NavigationLink(value: SettingsPage.servers) {
-                        SettingsRow("All servers", value: "\(store.servers.count)")
+                        SettingsRow("All servers", value: "\(store.listedServers.count)")
                     }
                 }
                 .accessibilityIdentifier("settings.allServers")
@@ -803,7 +824,7 @@ struct DictationSettings: View {
                     GroupLabel("Transcribe on").padding(.horizontal, Theme.Space.m)
                     RowGroup {
                         appleRow
-                        ForEach(store.servers, id: \.id) { s in
+                        ForEach(store.listedServers, id: \.id) { s in
                             RowDivider(inset: 48)
                             serverRow(s)
                         }
@@ -1078,4 +1099,39 @@ private func switchRow(_ label: String, detail: String, _ on: Binding<Bool>) -> 
     .toggleStyle(SwitchStyle())
     .font(Theme.Font.body)
     .padding(.leading, Theme.Space.l).padding(.trailing, 14).padding(.vertical, Theme.Space.m)
+}
+
+/// One bot's Auto merge switch: on the moment it moves, as the desktop's is.
+private struct AutoMergeSwitch: View {
+    @Environment(Store.self) private var store
+    let server: UUID
+    let bot: Bot
+    let machine: String?
+    @State private var failed = false
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { bot.autoMerge == true }, set: { on in Task { await set(on) } })) {
+            HStack(spacing: Theme.Space.m) {
+                BotFace(bot: bot, size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(machine.map { "\(bot.name) · \($0)" } ?? bot.name).lineLimit(1)
+                    if failed {
+                        Text("Couldn't change Auto merge").font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
+                    }
+                }
+            }
+        }
+        .toggleStyle(SwitchStyle())
+        .font(Theme.Font.body)
+        .padding(.leading, Theme.Space.l).padding(.trailing, 14)
+        .frame(minHeight: 52)
+    }
+
+    private func set(_ on: Bool) async {
+        failed = false
+        do { try await store.setAutoMerge(server, bot, on) } catch {
+            failed = true
+            Haptic.error()
+        }
+    }
 }

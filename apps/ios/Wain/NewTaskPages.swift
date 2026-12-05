@@ -14,8 +14,12 @@ struct ProjectPage: View {
     @State private var failure: String?
 
     var body: some View {
+        if task.onCloud { CloudProjects(task: task) } else { local }
+    }
+
+    private var local: some View {
         let machine = task.server.map(store.name(of:)) ?? "this machine"
-        ScrollView {
+        return ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 if !task.projectChoices.isEmpty {
                     PickSection("On \(machine)") {
@@ -133,6 +137,129 @@ struct ProjectPage: View {
     }
 }
 
+/// A Cloud task's repo: every repo the reader's orgs connected on GitHub, by org. None has
+/// to be on any of the reader's machines; the Cloud machine clones it.
+struct CloudProjects: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var task: NewTask
+
+    var body: some View {
+        let groups = store.cloud.repos
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.xl) {
+                if groups.isEmpty {
+                    Text(store.cloud.reposLoading ? "Reading repositories…" : "None of your organizations has connected GitHub yet.")
+                        .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                        .padding(.horizontal, Theme.Space.l)
+                }
+                ForEach(Array(groups.enumerated()), id: \.element.id) { i, group in
+                    PickSection(group.org.name, footer: i == groups.count - 1
+                                ? "Repos each organization connected on GitHub. The Cloud machine clones the one you pick." : nil) {
+                        PickCard {
+                            ForEach(Array(group.repos.enumerated()), id: \.element) { j, slug in
+                                if j > 0 { PickDivider() }
+                                row(slug)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.vertical, Theme.Space.m)
+        }
+        .scrollIndicators(.hidden)
+        .background(Theme.card)
+        .navigationTitle("Project")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await store.cloud.loadRepos(store) }
+    }
+
+    private func row(_ slug: String) -> some View {
+        let picked = task.cloudRepo?.lowercased() == slug.lowercased()
+        return Button {
+            task.pick(cloudRepo: slug)
+            Haptic.select()
+            dismiss()
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(slug.split(separator: "/").last.map(String.init) ?? slug).font(Theme.Font.body).foregroundStyle(Theme.text)
+                    Text(slug).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if picked {
+                    Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.link)
+                }
+            }
+            .padding(.vertical, 10)
+            .rowFrame()
+        }
+        .accessibilityAddTraits(picked ? .isSelected : [])
+        .accessibilityIdentifier("cloudRepo.\(slug)")
+    }
+}
+
+/// "Which organization pays?": asked once where two of the reader's orgs hold the repo,
+/// each with its plan and balance. The server remembers the pick for the repo.
+struct PayerPage: View {
+    @Environment(Store.self) private var store
+    @Bindable var task: NewTask
+    let picked: () -> Void
+
+    var body: some View {
+        let state = store.cloud.state
+        let held = state?.repo?.orgIds ?? []
+        let orgs = (state?.orgs ?? []).filter { held.contains($0.id) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                Text("Which organization pays?")
+                    .font(Theme.Font.title).foregroundStyle(Theme.text)
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.bottom, Theme.Space.xs)
+                PickCard {
+                    ForEach(Array(orgs.enumerated()), id: \.element.id) { i, org in
+                        if i > 0 { PickDivider() }
+                        row(org)
+                    }
+                }
+                Text("You're in \(CloudText.count(orgs.count)) organizations with Cloud. The task's time comes out of the one you pick.")
+                    .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                    .padding(.horizontal, Theme.Space.l)
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.vertical, Theme.Space.m)
+        }
+        .scrollIndicators(.hidden)
+        .background(Theme.card)
+        .navigationTitle("Cloud")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func row(_ org: CloudOrg) -> some View {
+        let on = task.payer?.id == org.id
+        return Button {
+            task.cloudOrg = org.id
+            Haptic.select()
+            picked()
+        } label: {
+            HStack(spacing: Theme.Space.m) {
+                OrgBadge(org: org, side: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(org.name).font(Theme.Font.body).foregroundStyle(Theme.text)
+                    Text(CloudText.planLine(org)).font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if on { Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.link) }
+            }
+            .padding(.vertical, 12)
+            .rowFrame()
+        }
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityIdentifier("payer.\(org.name)")
+    }
+}
+
 /// What runs the task: the picked machine's agents, the model, and effort, fast mode and
 /// permissions where the agent offers them. Where it runs is the sheet's to pick, never this page's.
 struct AgentPage: View {
@@ -144,7 +271,7 @@ struct AgentPage: View {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 let agents = task.available.filter(\.available)
                 if !agents.isEmpty {
-                    PickSection("Agents on \(task.server.map(store.name(of:)) ?? "this machine")") {
+                    PickSection("Agents on \(task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "this machine")") {
                         Flow {
                             ForEach(agents, id: \.harness) { a in
                                 PickChip(label: a.label, selected: a.harness == task.harness, harness: a.harness) { task.harness = a.harness }

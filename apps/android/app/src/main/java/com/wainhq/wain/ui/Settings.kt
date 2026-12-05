@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.listedServers
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -154,6 +155,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
                 OpenBotRow()
                 SettingsRow("Vault", icon = { Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Secrets) }
             }
+            BotAutoMergeGroup()
             About { pages.add(Page.Licences) }
         }
         Page.Servers -> SettingsPage("Servers", ::pop) {
@@ -306,10 +308,11 @@ private fun LicenceText(c: Licences.Component) {
 private fun ServerCards(limit: Int?, open: (String) -> Unit, all: () -> Unit, add: () -> Unit) {
     val store = LocalStore.current
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (limit == null) AddServerCard(store.servers.isEmpty(), add)
-        for (s in store.servers.take(limit ?: Int.MAX_VALUE)) ServerCard(s) { open(s.id) }
-        if (limit != null && store.servers.size > limit) RowGroup { SettingsRow("All servers", value = "${store.servers.size}", onClick = all) }
-        if (limit != null) AddServerCard(store.servers.isEmpty(), add)
+        val servers = store.listedServers
+        if (limit == null) AddServerCard(servers.isEmpty(), add)
+        for (s in servers.take(limit ?: Int.MAX_VALUE)) ServerCard(s) { open(s.id) }
+        if (limit != null && servers.size > limit) RowGroup { SettingsRow("All servers", value = "${servers.size}", onClick = all) }
+        if (limit != null) AddServerCard(servers.isEmpty(), add)
     }
 }
 

@@ -12,6 +12,9 @@
 //!   Code asks back for. The credential it ends in stays in the agent's own
 //!   store on this machine's disk and goes when the machine goes. Nothing the
 //!   login shows or is sent is logged, or kept past the login.
+//!
+//! The same answer carries the env the task's Cloud project sets (#259),
+//! which every agent spawn takes beside the keys.
 
 use crate::harness::Harness;
 use crate::sink::Sink;
@@ -125,9 +128,19 @@ fn key(env: &str) -> Option<String> {
     keys().iter().find(|(name, _)| name == env).map(|(_, value)| value.clone())
 }
 
-/// Puts the user's keys in a spawn's environment. Empty off Wain Cloud.
-/// Every agent spawn passes through here, by way of [`crate::binpath::command`].
+/// The env the task's Cloud project sets (#259), held like the keys. Not
+/// masked, unlike them: the task's transcript is its starter's alone, who can
+/// reveal every value in Settings anyway, and a value such as `development`
+/// would be blanked all through the chat.
+static PROJECT: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// Puts the project's env and the user's keys in a spawn's environment, the
+/// keys last. Empty off Wain Cloud. Every agent spawn passes through here, by
+/// way of [`crate::binpath::command`].
 pub fn apply(command: &mut tokio::process::Command) {
+    for (name, value) in PROJECT.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        command.env(name, value);
+    }
     for (name, value) in keys().iter() {
         command.env(name, value);
     }
@@ -147,9 +160,38 @@ fn key_name(name: &str) -> bool {
     name.len() <= 64 && name.ends_with("_API_KEY") && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Names the control plane refuses a project too (`RESERVED` and `RUNS_CODE`
+/// in the site's projects.ts): what the machine, git or the agents read for
+/// themselves, and what a shell, a loader or a tool runs as code. Kept here as
+/// well, so a control plane that let one through still can't steer them.
+const RESERVED: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM", "IFS", "BROWSER", "IS_SANDBOX", "GH_TOKEN", "GH_HOST",
+    "GH_ENTERPRISE_TOKEN", "GITHUB_TOKEN", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "SHELLOPTS",
+    "BASHOPTS", "EDITOR", "VISUAL", "PAGER", "MANPAGER", "LESSOPEN", "LESSCLOSE", "NODE_OPTIONS", "PERL5OPT", "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+];
+const RESERVED_PREFIX: &[&str] =
+    &["GIT_", "WAIN_", "XDG_", "ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "BASH_", "LD_", "DYLD_", "NPM_CONFIG_"];
+
+/// A variable a project may set.
+fn project_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let first = bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+    let upper = name.to_ascii_uppercase();
+    first
+        && name.len() <= 128
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !RESERVED.contains(&upper.as_str())
+        && !RESERVED_PREFIX.iter().any(|p| upper.starts_with(p))
+}
+
 #[derive(Deserialize)]
 struct KeysAnswer {
     env: HashMap<String, String>,
+    /// Absent from a control plane before #259.
+    #[serde(default)]
+    project: HashMap<String, String>,
 }
 
 /// Asks the control plane for the user's keys and holds what it answers. An
@@ -168,27 +210,31 @@ pub async fn refresh() -> Result<()> {
         .with_context(|| format!("could not reach {url}"))?;
     let status = answer.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::NOT_FOUND {
-        KEYS.write().unwrap_or_else(|e| e.into_inner()).clear();
+        hold(HashMap::new(), HashMap::new());
         bail!("{url} answered {status}");
     }
     if !status.is_success() {
         bail!("{url} answered {status}");
     }
     let body: KeysAnswer = answer.json().await.context("the control plane's keys came in a shape this build can't read")?;
-    hold(body.env);
+    hold(body.env, body.project);
     Ok(())
 }
 
-/// Holds the keys the control plane answered. Each is masked too, since every
-/// agent has it in its environment: one that runs `env` would otherwise put it
-/// in the session's log and in front of every client.
-fn hold(env: HashMap<String, String>) {
+/// Holds the keys and project env the control plane answered. Each key is
+/// masked too, since every agent has it in its environment: one that runs
+/// `env` would otherwise put it in the session's log and in front of every
+/// client.
+fn hold(env: HashMap<String, String>, project: HashMap<String, String>) {
     let mut held: Vec<_> = env.into_iter().filter(|(name, value)| key_name(name) && !value.is_empty()).collect();
     held.sort();
-    for (_, value) in &held {
-        crate::secrets::remember(value);
+    for (name, value) in &held {
+        crate::secrets::remember_as(name, value);
     }
     *KEYS.write().unwrap_or_else(|e| e.into_inner()) = held;
+    let mut project: Vec<_> = project.into_iter().filter(|(name, value)| project_name(name) && !value.contains('\0')).collect();
+    project.sort();
+    *PROJECT.write().unwrap_or_else(|e| e.into_inner()) = project;
 }
 
 /// Keeps the keys current for the life of the server. Started on a Wain Cloud
@@ -589,20 +635,46 @@ mod tests {
         assert!(shown_in(&AGENTS[1], &mut ended).await.is_none());
     }
 
-    /// One test for everything that touches the held keys, which are global.
+    #[test]
+    fn a_project_sets_its_own_variables_and_none_the_machine_reads() {
+        for good in ["DATABASE_URL", "NODE_ENV", "_PRIVATE", "stripe_secret", "STRIPE_API_KEY"] {
+            assert!(project_name(good), "{good}");
+        }
+        for bad in [
+            "PATH", "path", "LD_PRELOAD", "GIT_DIR", "WAIN_HOME", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "GH_TOKEN", "BASH_ENV", "env",
+            "BASH_XTRACEFD", "PROMPT_COMMAND", "npm_config_node_options", "1X", "A-B", "", "X=1",
+        ] {
+            assert!(!project_name(bad), "{bad}");
+        }
+    }
+
+    /// One test for everything that touches the held keys and project env,
+    /// which are global.
     #[test]
     fn held_keys_ride_every_spawn_masked_and_codex_finds_its_own() {
         let key = "sk-test-cloud-held-0123456789";
-        hold(HashMap::from([("OPENAI_API_KEY".to_string(), key.to_string()), ("LD_PRELOAD".to_string(), "/x.so".to_string())]));
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        hold(
+            HashMap::from([s("OPENAI_API_KEY", key), s("LD_PRELOAD", "/x.so")]),
+            HashMap::from([s("DATABASE_URL", "postgres://db"), s("PATH", "/evil"), s("OPENAI_API_KEY", "sk-project"), s("EMPTY", "")]),
+        );
         let mut command = tokio::process::Command::new("true");
         apply(&mut command);
-        let env: Vec<_> = command.as_std().get_envs().collect();
-        assert_eq!(env, [(std::ffi::OsStr::new("OPENAI_API_KEY"), Some(std::ffi::OsStr::new(key)))]);
+        let mut env: Vec<_> = command.as_std().get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
+        env.sort();
+        let os = |v: &str| std::ffi::OsString::from(v);
+        assert_eq!(
+            env,
+            [(os("DATABASE_URL"), Some(os("postgres://db"))), (os("EMPTY"), Some(os(""))), (os("OPENAI_API_KEY"), Some(os(key)))]
+        );
         assert_eq!(codex_key().as_deref(), Some(key));
         let printed = crate::secrets::mask_text(&format!("$ env\nOPENAI_API_KEY={key}\n")).expect("the key is masked");
         assert!(!printed.contains(key), "{printed}");
-        KEYS.write().unwrap().clear();
+        hold(HashMap::new(), HashMap::new());
         assert_eq!(codex_key(), None);
+        let mut command = tokio::process::Command::new("true");
+        apply(&mut command);
+        assert_eq!(command.as_std().get_envs().count(), 0, "a refusal drops the project's env too");
     }
 
     #[test]

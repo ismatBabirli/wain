@@ -4,10 +4,12 @@ import ReactDOM from "react-dom/client";
 
 import SettingsPage from "@/components/SettingsPage";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { projectsMock } from "@/demo/cloudProjects";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
+import { refreshBots } from "@/lib/bots";
 import { ALL_SETTINGS_TABS, type SettingsTab } from "@/lib/settingsTabs";
-import type { LinkState, ServerInfo, ServerKind } from "@/types/events";
+import type { Bot, LinkState, ServerInfo, ServerKind } from "@/types/events";
 import "../App.css";
 
 /// The real Settings page, every tab, with Rust answered in the page: the
@@ -17,7 +19,8 @@ import "../App.css";
 /// Cloud (#254): `?cloud=notlinked|notconnected|member|none` picks the GitHub
 /// card's state, `?org=chatale` opens Chatale AI; `signedout` and `closed` list
 /// no Cloud tab, so `?tab=cloud` lands on Servers. `?cloudWait=2000` holds the
-/// answer back, for the tab while the site hasn't answered.
+/// answer back, for the tab while the site hasn't answered. Projects (#259):
+/// `?project=` and the rest are in `cloudProjects.ts`.
 
 const params = new URLSearchParams(location.search);
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
@@ -50,6 +53,8 @@ const server = (id: string, name: string, kind: ServerKind, extra: Partial<Serve
   botTemplates: true,
   alerts: true,
   kind,
+  cloudMachine: null,
+  cloudListedAt: null,
   ...extra,
 });
 
@@ -96,7 +101,16 @@ const CLOUD_CARDS: Record<string, unknown> = {
   side: { account: { id: 42, login: "ismatBabirli" }, canManage: true, owners: [] },
 };
 const CLOUD_REPOS: Record<number, unknown> = {
-  500: { selection: "all", repos: [{ id: 1, fullName: "plorigo/wain", private: false }, { id: 2, fullName: "plorigo/infra", private: true }] },
+  500: {
+    selection: "all",
+    repos: [
+      { id: 1, fullName: "plorigo/wain", private: false },
+      { id: 2, fullName: "plorigo/infra", private: true },
+      { id: 5, fullName: "plorigo/wainhq-site", private: true },
+      { id: 6, fullName: "plorigo/brand", private: true },
+      { id: 7, fullName: "plorigo/notes", private: true },
+    ],
+  },
   600: {
     selection: "selected",
     repos: [
@@ -114,6 +128,15 @@ const link = (id: string): LinkState => {
     error: null,
   };
 };
+
+// Auto merge's group on Accounts (#295): Senior Engineer is on, and the
+// Codex bot (no `autoMerge`) is left out.
+let bots: Bot[] = [
+  { id: "wain", name: "Wain Bot", path: "/Users/ismat/bots/wain", created: "2026-10-01T10:00:00Z", autoMerge: false },
+  { id: "manager", name: "Wain ADE: Manager", group: "Wain ADE", path: "/Users/ismat/bots/manager", created: "2026-11-01T10:00:00Z", autoMerge: false },
+  { id: "engineer", name: "Wain ADE: Senior Engineer", group: "Wain ADE", path: "/Users/ismat/bots/engineer", created: "2026-11-02T10:00:00Z", autoMerge: true },
+  { id: "designer", name: "Designer", path: "/Users/ismat/bots/designer", created: "2026-11-03T10:00:00Z" },
+];
 
 mockIPC(async (cmd, args) => {
   const call =
@@ -183,8 +206,12 @@ mockIPC(async (cmd, args) => {
     case "check_agent_updates":
     case "mcp_assistants":
     case "list_local_servers":
-    case "list_bots":
       return [];
+    case "list_bots":
+      return call.server === "local" ? bots : [];
+    case "set_bot_auto_merge":
+      bots = bots.map((b) => (b.id === call.args.id ? { ...b, autoMerge: Boolean(call.args.on) } : b));
+      return null;
     case "list_secrets":
       return [
         { name: "GITHUB_TOKEN", modified: new Date(Date.now() - 3 * 86400e3).toISOString(), always: true },
@@ -237,12 +264,25 @@ mockIPC(async (cmd, args) => {
       return { url: "https://github.com/apps/wain-cloud/installations/new?state=demo" };
     case "cloud_github_disconnect":
       return { removed: true };
+    case "cloud_projects":
+    case "cloud_project":
+    case "cloud_project_add":
+    case "cloud_project_save":
+    case "cloud_project_remove":
+    case "cloud_project_detect":
+    case "cloud_project_reveal":
+    case "cloud_project_build":
+    case "cloud_project_cancel":
+    case "cloud_repo_projects":
+      return projectsMock(call.cmd, call.args);
     case "notify_state":
       return { toggles: { asks: true, messages: true, ready: true, failures: false, at: null }, chats: [] };
     default:
       return null;
   }
 });
+
+void refreshBots();
 
 function Demo() {
   const integrations = useIntegrations(true);

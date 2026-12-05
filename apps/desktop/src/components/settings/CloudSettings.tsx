@@ -2,9 +2,11 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
-import { OrgBadge, RowMenu } from "@/components/settings/ServersSettings";
+import OrgBadge from "@/components/OrgBadge";
+import { RowMenu } from "@/components/settings/ServersSettings";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -25,6 +27,7 @@ import {
   type GithubOwner,
   type GithubRepos,
 } from "@/lib/cloudGithub";
+import { takeCloudProject } from "@/lib/cloudProjects";
 import { invoke, LOCAL } from "@/lib/transport";
 
 /// The org the page last showed, so it opens there again.
@@ -42,8 +45,16 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
   const [picked, setPicked] = useState(() => localStorage.getItem(PICKED));
   const [card, setCard] = useState<(GithubCard & { org: string }) | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The project whose setup page is open, if one is; the composer's Set up
+  // asks for one through `requestCloudProject` before it opens Settings.
+  const [opened, setOpened] = useState<{ org: string; id: string; repo: string } | null>(() => {
+    const asked = takeCloudProject();
+    if (!asked) return null;
+    localStorage.setItem(PICKED, asked.org);
+    return { org: asked.org, id: asked.project, repo: "" };
+  });
 
-  const org = orgs.orgs.find((o) => o.id === picked) ?? orgs.orgs[0] ?? null;
+  const org = orgs.orgs.find((o) => o.id === (opened?.org ?? picked)) ?? orgs.orgs[0] ?? null;
 
   // Every fresh `cloud_orgs` answer reads the card again too: that read is the
   // page's clock, each minute, on focus and after a disconnect.
@@ -65,6 +76,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
   const pick = (id: string) => {
     localStorage.setItem(PICKED, id);
     setPicked(id);
+    setOpened(null);
     setError(null);
   };
 
@@ -73,6 +85,22 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       <EmptyCard icon={<OrganizationIcon />} text="Cloud belongs to an organization.">
         <Button onClick={() => open(orgs.createOrgUrl)}>Create organization</Button>
       </EmptyCard>
+    );
+  }
+  if (opened?.org === org.id) {
+    return (
+      <ProjectPage
+        key={opened.id}
+        org={org}
+        site={orgs.siteUrl}
+        id={opened.id}
+        repo={opened.repo}
+        onBack={() => {
+          // The composer's Set up may have opened another org's project.
+          setPicked(opened.org);
+          setOpened(null);
+        }}
+      />
     );
   }
   const shown = card?.org === org.id ? card : null;
@@ -89,6 +117,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
         )}
       </SettingsSection>
       {error && <Failure text={error} />}
+      <ProjectsSection org={org} clock={orgs} onOpen={(p) => setOpened({ org: org.id, ...p })} />
       <Notes>
         <Note>Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows.</Note>
       </Notes>

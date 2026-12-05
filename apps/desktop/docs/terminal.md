@@ -1,0 +1,47 @@
+# The built-in terminal
+
+Every session can open terminals: real shells on the session's machine, in its folder, shared between the reader's devices and the session's agent (#270). The core lives in [terminal/](../src-tauri/src/terminal/); the desktop screens are a client of it, and so are the phones next (#271) and Wain Cloud's agent sign-in (#257).
+
+## Where a terminal lives
+
+**The server holds every terminal, never a window.** Closing a tab, quitting Wain or losing the connection leaves the shell running; a client that attaches later is replayed its scrollback, then streamed what follows. Several clients can watch one terminal at once. Only the server ending ends it.
+
+- **A pty per terminal** (`portable-pty`, ConPTY on Windows) running the reader's login shell (`getpwuid`, PowerShell on Windows; no picker, #270 decision 6) in the session's `cwd`, with the agent's own environment: `WAIN_SESSION_ID` and `WAIN_ENDPOINT`, so `wain` typed there is the session.
+- **Output is kept twice**: a 2 MB ring in memory, and `<home>/terminals/<id>.log` on disk, rewritten down to the ring once it doubles. `<id>.json` holds the rest (name, number, marks, last command, size). Owner-only, since output holds anything a command printed.
+- **A restart ends every terminal**, and its output stays: the next start loads each as ended (`EndReason::Restart`), read-only, until its tab is closed. A terminal of a settled or deleted session is dropped. Settling ends a session's terminals before its worktree goes.
+
+## The wire
+
+Terminal commands run **in the connection's own loop** (`terminal::COMMANDS`), like the headless browser's: keys reach the shell in the order typed, and an attach registers before the output after it.
+
+- `terminal_attach` answers the whole ring as `items` (output and marks, in order) and subscribes the connection. The reply goes **through the connection's `Outbox`**, queued under the terminal's lock before its pending entry, so the writer sends it ahead of any output after the snapshot. Through the writer's own channel, output pulled meanwhile could overtake it.
+- **Output is pulled, never broadcast.** Each connection has an `Outbox`: per terminal, the offset and mark it has been sent up to. New output only marks it pending and wakes the writer, which reads the ring from there (`take`). A slow client lets its range grow rather than queueing copies; one left behind the ring gets `terminal_reset` and attaches again. Frames are at most 64 KB and cut on a character's edge — a split character waits for its last byte.
+- Everything else a client draws rides `terminal_changed` (a whole `TerminalInfo`) to every client, and `terminal_removed` once a terminal closes for good. `live_state` carries `terminals`, so a client connecting later starts right.
+- **The size follows one device**: the last connection that opened the terminal on screen (`show`), claimed it (`claim`) or typed in it — `driver` names it.
+
+Lock order is the terminal's `inner`, then an outbox's `pending`. `take` settles `pending` while holding `inner`, so output landing between its drain and its read is neither lost nor sent twice.
+
+## What the shell says
+
+**Shell integration** — OSC 133 `A`/`B`/`C`/`D;code` and 633 `E;cmdline`, the sequences VS Code prints — tells the core where the prompt ends, what command runs and how it exited. The scripts sit in [terminal/shell/](../src-tauri/src/terminal/shell/) and are written to `<home>/terminals/shell/` on every open:
+
+- zsh: our `ZDOTDIR` whose `.zshenv`, `.zprofile` and `.zshrc` source the reader's own (from `WAIN_USER_ZDOTDIR`), then hand `ZDOTDIR` back for good. The status hook is **first** in `precmd_functions`, so no theme has touched `$?`; the `B` mark goes on **last**, since themes rebuild `PS1` in their own hook.
+- bash: `--init-file`, which reads what a login shell reads, then `PROMPT_COMMAND` and a `DEBUG` trap armed last thing before the prompt, so the reader's own `PROMPT_COMMAND` never reads as a command. Works on macOS's bash 3.2.
+- fish: `-C` with its `fish_preexec`/`fish_postexec`/`fish_prompt` events. PowerShell: a wrapped `prompt` and PSReadLine's Enter.
+
+A shell with none (cmd.exe, a plain `sh`) still runs; its commands are told off the pty's foreground process group, and a Windows one reports none.
+
+**Never trust the integration for safety.** It is what the user's shell config makes of it. A password prompt is read off the pty itself: echo off with line editing on, while something other than the shell holds the foreground (the shell's own line editor turns echo off too).
+
+## The agent's side
+
+`wain terminal ls|new|read|run|type|key|wait|stop|end|rename` (protocol v41). Hidden from `wain --help`, and absent from the agents' prompts and the skill, until the app draws terminals.
+
+- **You first** (decision 1). The agent types only when the reader's line is empty and they have paused 2.5 s: at a prompt the screen is read from where `B` left the cursor (a right prompt past a two-space gap is not typing); elsewhere their keystrokes since Enter count. It waits up to 60 s, saying so in the strip, then is told to try later.
+- **Never a password.** `type`, `key` and `run` refuse while a password is asked, judged again after the you-first wait and before every write, since an earlier line can start a prompt. `run` takes one line for the same reason. A password asked by the agent's command raises a "Needs you" alert and puts the session among the asking ones.
+- **Plan mode reads only** (decision 7), refused by the server: no `run`, `type`, `key`, `stop` or `end`.
+- **Interrupts and ends are the agent's own.** Ctrl-C or Ctrl-D into the reader's command or terminal, and stopping or ending theirs, need `--user-asked`.
+- **The permission flow is the harness's.** Claude Code's allow list names every `wain` verb but `terminal run`, `type` and `key`, which go through the session's stance like any Bash call. The CLI refuses `--machine` on `terminal`, since `Bash(wain --machine:*)` is allowed.
+- A command the agent runs logs `terminal_command` in the chat, and `terminal_command_ended` when the shell says it ended. One nothing waited on is reported to the agent as a hidden prompt 8 s after it ends, unless the agent read the terminal meanwhile.
+- **Stop** is Ctrl-C, then on a second Stop a kill of what the command was made of; whatever of it outlives the command is killed once the command ends, so a stopped dev server frees its port. Every kill, End's included, is a SIGTERM (SIGHUP to the shell) and 5 s before SIGKILL, wind_down's grace, since a `claude` run there and cut off mid-refresh signs the machine out (#161). **Stopping the turn stops only a command the turn is waiting on** (decision 3), never one the agent left running.
+- Reads are plain text: colours dropped, progress bars settled, Vault values shown as `[secret NAME]`, token shapes as `[secret github]` and the like (decision 5).

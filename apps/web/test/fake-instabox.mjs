@@ -26,7 +26,8 @@ const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
 
 /// Starts the fake. `key` is the API key it accepts; `freePlan` refuses any
 /// idle pause but the default, as Instabox's free plan does. Every call lands
-/// in `calls`; each machine's `files` holds what exec wrote.
+/// in `calls`; each machine's `files` holds what exec wrote. Any other exec is
+/// answered by the handler `onExec` sets, and refused without one.
 export async function fakeInstabox({
   key,
   freePlan = false,
@@ -39,12 +40,16 @@ export async function fakeInstabox({
   const calls = [];
   let n = 0;
   let drops = 0;
+  let onExec = null;
   const now = () => new Date().toISOString();
+  // The counter's own digits end each id: the pattern alone repeats every 32
+  // mints, and a repeated snapshot id replaced the image a later create needs.
   const mint = (prefix, len) => {
     n++;
+    const tail = n.toString(32).replace(/./g, (d) => alphabet[parseInt(d, 32)]);
     let id = prefix;
-    for (let i = 0; i < len; i++) id += alphabet[(n * 7 + i * 5) % alphabet.length];
-    return id;
+    for (let i = 0; i < len - tail.length; i++) id += alphabet[(n * 7 + i * 5) % alphabet.length];
+    return id + tail;
   };
 
   function add(fields) {
@@ -159,6 +164,7 @@ export async function fakeInstabox({
         const m = machines.get(op.machineId);
         if (m && op.type === "create") m.state = m.desiredState === "stopped" ? "stopped" : "running";
         if (m && (op.type === "start" || op.type === "resume")) m.state = "running";
+        if (m && op.type === "stop") m.state = "stopped";
       }
       return ok(res, 200, { ...op, machine: machines.has(op.machineId) ? view(machines.get(op.machineId)) : undefined });
     }
@@ -178,9 +184,16 @@ export async function fakeInstabox({
         if (freePlan) return fail(res, 403, "spec_not_allowed", "a free machine's disk is fixed");
         m.diskGiB = body.persistentDiskGiB;
       }
+      if (body.apply !== undefined && body.apply !== "restart") return fail(res, 400, "bad_request", "apply takes restart");
       if (body.vcpus !== undefined || body.memMiB !== undefined) {
-        if (m.state !== "stopped") return fail(res, 409, "machine_not_stopped");
+        // A running or paused machine resizes only by one restarting operation.
+        if (m.state !== "stopped" && body.apply !== "restart") return fail(res, 409, "machine_not_stopped");
         m.spec = { vcpus: body.vcpus, memMiB: body.memMiB };
+        if (m.state !== "stopped") {
+          m.state = "starting";
+          const op = operation(m.id, "resize");
+          return ok(res, 202, op);
+        }
       }
       return ok(res, 200, view(m));
     }
@@ -211,9 +224,12 @@ export async function fakeInstabox({
       if (m.state !== "running") return fail(res, 409, "machine_not_running");
       // The file writer this provider sends, read back as the shell would run it.
       const [, , script, , rel] = body.argv ?? [];
-      if (!script?.includes('cat > "$p.tmp"') || typeof rel !== "string") return fail(res, 400, "bad_request", "unexpected command");
+      const done = { stdout: "", stderr: "", exitCode: 0, timedOut: false, truncated: false };
+      if (!script?.includes('cat > "$p.tmp"') || typeof rel !== "string") {
+        return onExec ? ok(res, 200, { ...done, ...onExec(m, body) }) : fail(res, 400, "bad_request", "unexpected command");
+      }
       m.files.set(rel, body.stdin ?? "");
-      return ok(res, 200, { stdout: "", stderr: "", exitCode: 0, timedOut: false, truncated: false });
+      return ok(res, 200, done);
     }
     if (action === "activity-leases" && req.method === "PUT") {
       const bad = unknown(body, LEASE_KEYS);
@@ -231,6 +247,12 @@ export async function fakeInstabox({
       if (m.state !== "running") return fail(res, 409, "operation_conflict");
       m.state = "suspending";
       return ok(res, 202, operation(m.id, "suspend"));
+    }
+    if (action === "stop") {
+      if (unknown(body, new Set())) return fail(res, 400, "unknown_field");
+      if (m.state !== "running" && m.state !== "suspended") return fail(res, 409, "operation_conflict");
+      m.state = "stopping";
+      return ok(res, 202, operation(m.id, "stop"));
     }
     if (action === "start") {
       const bad = unknown(body, START_KEYS);
@@ -272,6 +294,9 @@ export async function fakeInstabox({
     /// Hangs up on the next call without answering, the way a refused
     /// connection or a dropped socket looks to fetch.
     dropNext: () => drops++,
+    /// `(machine, body) => ({stdout?, stderr?, exitCode?})` for an exec that
+    /// isn't the file writer.
+    onExec: (handler) => (onExec = handler),
     close: () => new Promise((r) => server.close(r)),
   };
 }

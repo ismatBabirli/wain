@@ -52,6 +52,11 @@ mod deep_link;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 #[path = "headless/headless.rs"]
 pub mod headless;
+// The built-in terminal (#270): shells on the session's machine, held by
+// whichever server runs the session, never by a window.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+#[path = "terminal/terminal.rs"]
+pub mod terminal;
 // Without a browser too, for the same reason: its tests need no Chromium.
 #[cfg_attr(not(any(feature = "cef", feature = "serve")), allow(dead_code))]
 pub mod recording;
@@ -122,10 +127,14 @@ pub mod archive;
 pub mod cloud_github;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_settings;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod wain_cloud;
 #[cfg(feature = "desktop")]
 pub mod boat;
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod cloud_tasks;
 #[cfg(feature = "desktop")]
 pub mod file_picker;
 #[cfg(feature = "desktop")]
@@ -1379,9 +1388,6 @@ pub fn run() {
             servers::resume_boat,
             servers::extend_boat,
             servers::cloud_info,
-            servers::set_cloud_key,
-            servers::set_cloud_on,
-            servers::start_cloud_machine,
             servers::drop_cloud_machine,
             servers::save_cloud_transcript,
             servers::cloud_transcript,

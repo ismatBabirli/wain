@@ -196,6 +196,13 @@ reads and drives it over the same WebSocket the desktop and iOS use
   desktop's `sessionMedia` restated, so keep the three in step. A tool's
   picture is named "Image" in a bot's chat: the bot read blanks the call that
   named the file, and the kept copy is named by an id.
+- **Wain Cloud tasks** (#256, `model/Cloud.kt`, `store/StoreCloud.kt`,
+  `ui/CloudViews.kt`), iOS's word for word: the account's server answers
+  `cloud_state` and places the machine, Cloud leads the machine menu with a
+  Size row, a Project page by org and a payer page, the task opens on its
+  start steps (`Route.CloudStart`) and lands on the relayed machine. A Cloud
+  machine is never offline, a send wakes it, and Machines and Settings leave
+  it out. No prices on the phone.
 
 Left for the tasks building on this: creating, editing or running a routine
 from the phone (the wire has list, pause and delete), the rest of Settings,

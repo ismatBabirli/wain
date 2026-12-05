@@ -47,6 +47,13 @@ export type DodoPayment = {
   refunds?: { refund_id: string; status: string }[] | null;
 };
 
+/// A saved payment method: only the fields the Billing page shows.
+export type DodoPaymentMethod = {
+  payment_method_id: string;
+  payment_method: string;
+  card?: { last4_digits?: string | null; card_network?: string | null; expiry_month?: string | null; expiry_year?: string | null } | null;
+};
+
 export type Products = { plus: string; pro: string; credit: string; trial: string };
 
 export type Dodo = ReturnType<typeof dodoClient>;
@@ -110,6 +117,21 @@ export function dodoClient({ apiKey, baseUrl, products }: { apiKey: string; base
           `/customers/${encodeURIComponent(customerId)}/customer-portal/session?${new URLSearchParams({ return_url: returnUrl })}`,
         )
       ).link,
+    /// The customer's saved payment methods, the card ones carrying `card`.
+    paymentMethods: async (customerId: string) =>
+      (await api<{ items: DodoPaymentMethod[] }>("GET", `/customers/${encodeURIComponent(customerId)}/payment-methods`)).items,
+    /// A payment's invoice, as Dodo's own PDF.
+    invoice: async (paymentId: string): Promise<Response> => {
+      const res = await fetch(`${baseUrl.replace(/\/$/, "")}/invoices/payments/${encodeURIComponent(paymentId)}`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      }).catch((e: Error) => {
+        throw new DodoError(502, "dodo_unreachable", e.message);
+      });
+      if (!res.ok) throw new DodoError(res.status, `http_${res.status}`, res.statusText);
+      return res;
+    },
     subscription: (id: string) => api<DodoSubscription>("GET", `/subscriptions/${encodeURIComponent(id)}`),
     updateSubscription: (id: string, body: Record<string, unknown>) => api<DodoSubscription>("PATCH", `/subscriptions/${encodeURIComponent(id)}`, body),
     changePlan: (id: string, body: Record<string, unknown>) => api<unknown>("POST", `/subscriptions/${encodeURIComponent(id)}/change-plan`, body),

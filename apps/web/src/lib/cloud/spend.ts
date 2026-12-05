@@ -1,8 +1,10 @@
+import { capture } from "../capture.ts";
 import { pool } from "../db.ts";
 import { SITE } from "../links.ts";
 import { sendMail } from "../mail.ts";
 import { DEFAULT_MACHINE, machineById, PLANS, TRIAL_AWAKE } from "../plans.ts";
 import { billingPath } from "./checkout.ts";
+import { cloudMail, type Mail } from "./email.ts";
 import { type Balance, balance, type Db, trialOpen } from "./ledger.ts";
 import { Refused } from "./refused.ts";
 
@@ -15,6 +17,9 @@ export const money = (cents: number) => `$${(Math.max(0, cents) / 100).toLocaleS
 
 /// A price or a plan's included time: "$20", or "$12.50" where it has cents.
 export const price = (cents: number) => (cents % 100 === 0 ? `$${(cents / 100).toLocaleString("en-US")}` : money(cents));
+
+/// "31 Jan".
+export const day = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
 
 const DEFAULT = machineById(DEFAULT_MACHINE)!;
 
@@ -81,12 +86,18 @@ export async function managers(orgId: string): Promise<string[]> {
   return rows.map((r) => r.email);
 }
 
-/// Sends one email to each address, once each; a failure is said and the rest still go.
-export async function mailEach(to: Iterable<string>, subject: string, text: string) {
+/// Sends one email to each address, once each, from Wain Cloud; a failure is
+/// said and the rest still go.
+export async function mailEach(to: Iterable<string>, mail: Mail) {
   for (const address of new Set(to)) {
-    await sendMail({ to: address, subject, text }).catch((e) => console.error(`cloud billing: mail "${subject}" not sent:`, e));
+    await sendMail({ to: address, ...mail, fromName: "Wain Cloud" }).catch((e) => console.error(`cloud billing: mail "${mail.subject}" not sent:`, e));
   }
 }
+
+/// Why each reader of a billing email got it.
+export const managerFooter = (org: string) => `You get this because you manage ${org}'s Cloud billing.`;
+export const memberFooter = (org: string) => `You get this because you have Cloud tasks in ${org}.`;
+export const askAdmin = (org: string) => `Ask an admin of ${org} to add credit or pick a plan.`;
 
 /// Emails one org's spend warning, if it is due and not yet sent this month.
 /// At $0 the members whose machines paused for it are told too, and an org
@@ -100,13 +111,22 @@ async function notifyOrg(orgId: string, now: Date) {
   const key = b.account.periodStart.toISOString();
   if (!(await claim(pool, orgId, w.kind, key))) return;
   if (w.kind === "out") await claim(pool, orgId, "low", key);
-  const billing = `Billing: ${siteUrl(billingPath(org.slug))}`;
-  if (w.kind === "low") return mailEach(await managers(orgId), `${org.name} has used 80% of its Cloud time`, `${w.text}\n\n${billing}\n`);
-  if (w.kind === "credit") return mailEach(await managers(orgId), `${org.name} is now spending its Cloud credit`, `${w.text}\n\n${billing}\n`);
+  void capture("cloud_warning_sent", { warning: w.kind }, new Headers());
+  const button = { label: "Open Billing", url: siteUrl(billingPath(org.slug)) };
+  const footer = managerFooter(org.name);
+  if (w.kind === "low") {
+    const blocks = [w.text, "At $0 its Cloud machines pause. Add credit or change the plan to keep them running."];
+    return mailEach(await managers(orgId), cloudMail({ subject: `${org.name} has used 80% of its Cloud time`, blocks, button, footer }));
+  }
+  if (w.kind === "credit") {
+    return mailEach(await managers(orgId), cloudMail({ subject: `${org.name} is now spending its Cloud credit`, blocks: [w.text], button, footer }));
+  }
+  const subject = `${org.name} is out of Cloud time`;
   const lapse = b.paid
-    ? ""
-    : `\n\nIf ${org.name} has no plan or credit for 30 days, its saved Cloud tasks, bots on Cloud and project setups are deleted. We'll warn you 7 days and 1 day before.`;
-  await mailEach(await managers(orgId), `${org.name} is out of Cloud time`, `${w.text}${lapse}\n\n${billing}\n`);
+    ? []
+    : [`If ${org.name} has no plan or credit for 30 days, its saved Cloud tasks, bots on Cloud and project setups are deleted. We'll warn you 7 days and 1 day before.`];
+  const blocks = [w.text, "Add credit or pick a plan and they wake up and finish what they were doing.", ...lapse];
+  await mailEach(await managers(orgId), cloudMail({ subject, blocks, button, footer }));
   const { rows } = await pool.query<{ email: string }>(
     `select distinct u.email from cloud_machine c join "user" u on u.id = c."userId"
        join member m on m."organizationId" = c."organizationId" and m."userId" = c."userId"
@@ -115,8 +135,7 @@ async function notifyOrg(orgId: string, now: Date) {
   );
   await mailEach(
     rows.map((r) => r.email),
-    `${org.name} is out of Cloud time`,
-    `${w.text}${lapse}\n\nAsk an admin of ${org.name} to add credit or pick a plan.\n`,
+    cloudMail({ subject, blocks: [w.text, ...lapse, askAdmin(org.name)], footer: memberFooter(org.name) }),
   );
 }
 

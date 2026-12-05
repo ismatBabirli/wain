@@ -67,7 +67,6 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
@@ -81,7 +80,6 @@ import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.Shot
 import com.wainhq.wain.model.chatTime
-import com.wainhq.wain.model.lessonKind
 import com.wainhq.wain.model.prStatus
 import com.wainhq.wain.model.previewLine
 import com.wainhq.wain.model.runningLabel
@@ -406,7 +404,12 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
                 }
             }
             is BotItem.Notice -> FailureRow(item.text)
-            is BotItem.Card -> MergeCardView(key.server, item.card, late, openTask)
+            is BotItem.Card -> Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                MergeCardView(key.server, item.card, late, openTask)
+                val pr = store.marks[com.wainhq.wain.model.ProjectKey(key.server, item.card.prPath)]?.values?.firstOrNull { it.number == item.card.number }
+                val owner = store.bot(key)
+                if (pr?.state == "OPEN" && owner != null) AutoMergeStrip(key.server, owner)
+            }
             is BotItem.Issues -> IssueCardView(key.server, item, settled = store.items[key]?.archived == true)
             is BotItem.Task -> line("Started a new task") { taskChip(item.sessionId, item.title) }
             is BotItem.BotMessage -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -414,16 +417,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
                 BotUserBubble(item.text)
             }
             is BotItem.BotSent -> line("Messaged") { botChip(item.botId, item.name) }
-            is BotItem.Learned -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(lessonKind(item.lesson), style = Wain.Font.subhead.copy(color = Wain.tertiary))
-                Text(
-                    item.lesson.summary, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = Wain.Font.subhead.copy(
-                        color = Wain.text.copy(alpha = if (item.undone) 0.5f else 0.8f),
-                        textDecoration = if (item.undone) TextDecoration.LineThrough else null,
-                    ),
-                )
-            }
+            is BotItem.Learned -> LearnedRow(SessionKey(key.server, item.sessionId), item)
             is BotItem.Secret -> SecretAnswerLine(item.answer, key.server)
             is BotItem.Login -> LoginAnswerLine(item.answer, key.server)
             is BotItem.Restart -> RestartLine(item.cut)

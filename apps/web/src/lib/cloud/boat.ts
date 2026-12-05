@@ -146,6 +146,13 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused }
     });
   }
 
+  /// Boat has no pause: a stop keeps the disk, not the memory.
+  async function stop(m: Machine): Promise<Machine> {
+    if (m.state === "stopped" || m.state === "stopping") return m;
+    await boat("POST", `/sandboxes/${m.id}/stop`, {});
+    return { ...m, state: "stopping" };
+  }
+
   return {
     name: "boat",
 
@@ -200,12 +207,8 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused }
       return machine({ ...res.sandbox, subdomain: res.sandbox.subdomain ?? fromUrl });
     },
 
-    /// Boat has no pause: a stop keeps the disk, not the memory.
-    async pause(m) {
-      if (m.state === "stopped" || m.state === "stopping") return m;
-      await boat("POST", `/sandboxes/${m.id}/stop`, {});
-      return { ...m, state: "stopping" };
-    },
+    pause: stop,
+    stop,
 
     async resume(m) {
       await boat("POST", `/sandboxes/${m.id}/resume`, { ttlSeconds: plan.idleSeconds });
@@ -234,8 +237,17 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused }
     },
     async deleteSnapshot() {},
 
+    /// Only a base build runs commands on a machine, and bases build on Wain's own.
+    async exec() {
+      throw new ProviderError(409, "not_run", "A Boat machine doesn't run Wain's commands.");
+    },
+
     async resizeDisk() {
       throw new ProviderError(409, "not_resized", "A Boat machine's disk comes with its size.");
+    },
+    /// Only a bot's machine is resized, and a bot runs on Wain Cloud alone.
+    async resize() {
+      throw new ProviderError(409, "not_resized", "A machine on your Boat keeps the size it was made at.");
     },
 
     /// The sizes this account may create now, of Cloud's three.
