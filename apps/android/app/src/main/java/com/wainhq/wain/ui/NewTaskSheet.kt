@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.BranchList
@@ -176,11 +177,14 @@ private fun Picks(
     val machine = server?.let { store.name(it) }
     Column(Modifier.fillMaxWidth().imePadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
         Text("New task", Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 16.dp), style = TitleStyle())
+        val (value, setValue) = rememberCaretValue(task.text)
+        val edit = { v: TextFieldValue -> setValue(v); if (v.text != task.text) task.text = v.text }
+        val dictating = Dictations.state(NEW_SESSION) != Dictation.Idle
         Box(Modifier.padding(horizontal = 16.dp).releaseEndsHold(NEW_SESSION, store)) {
-            if (Dictations.state(NEW_SESSION) != Dictation.Idle) DictationStrip(NEW_SESSION, task.text)
+            if (dictating) DictationStrip(NEW_SESSION, task.text)
             else {
                 TextField(
-                    task.text, { task.text = it }, Modifier.fillMaxWidth().heightIn(min = 168.dp),
+                    value, edit, Modifier.fillMaxWidth().heightIn(min = 168.dp),
                     label = { Text("Prompt") },
                     placeholder = { Text("What should it do?", color = Wain.tertiary) },
                     textStyle = Wain.Font.body.copy(lineHeight = 24.sp),
@@ -191,6 +195,12 @@ private fun Picks(
                     ),
                 )
                 if (!store.typesOnly) Box(Modifier.align(Alignment.BottomEnd).padding(12.dp)) { MicButton(NEW_SESSION, 40.dp, Wain.tile) }
+            }
+        }
+        // Under the prompt, over the picks: the picked agent in the picked folder, none while a clone is still to come.
+        if (!dictating && server != null && task.clone == null) task.cwd?.let { cwd ->
+            Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
+                AssistMenu(AssistSource(server, cwd, task.harness, files = task.bot == null), value, edit)
             }
         }
         Dictations.notes[NEW_SESSION]?.let { KeptNote(it, NEW_SESSION, Modifier.padding(start = 24.dp, end = 24.dp, top = 8.dp)) }

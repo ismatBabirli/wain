@@ -39,13 +39,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,7 +59,9 @@ import com.wainhq.wain.model.TurnPrompt
 import com.wainhq.wain.model.buildTurns
 import com.wainhq.wain.model.plural
 import com.wainhq.wain.wire.ImageRef
+import com.wainhq.wain.store.cancelQueued
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** One task's transcript, live, with the reply dock at its foot. */
 @Composable
@@ -73,6 +79,10 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     var runs by remember { mutableStateOf<String?>(null) }
     var showingRuns by remember { mutableStateOf(false) }
     var subagent by remember { mutableStateOf<String?>(null) }
+    var assistTop by remember { mutableFloatStateOf(0f) }
+    val scope = rememberCoroutineScope()
+    // One take-back at a time: a second tap before the answer would take the next prompt back too.
+    var cancelling by remember(key) { mutableStateOf(false) }
 
     LaunchedEffect(key) { store.open(key) }
 
@@ -121,7 +131,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
         Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
             TitleBar(key, back, openChanges)
-            Box(Modifier.weight(1f)) {
+            Box(Modifier.weight(1f).onGloballyPositioned { assistTop = it.positionInWindow().y }) {
                 SelectionContainer {
                     LazyColumn(
                         Modifier.fillMaxSize(),
@@ -145,7 +155,14 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                         if (transcript != null) store.transcriptErrors[key]?.let { err ->
                             item("refresh-error") { MaxWidth { RefreshError(err) { store.retryLoad(key) } } }
                         }
-                        queued.reversed().forEach { q -> item("queued-${q.id}") { MaxWidth { UserBubble(TurnPrompt(q.text, null, emptyList()), queued = true) } } }
+                        queued.reversed().forEach { q ->
+                            val cancel = if (q != queued.last() || cancelling) null else ({
+                                cancelling = true
+                                scope.launch { store.cancelQueued(key); cancelling = false }
+                                Unit
+                            })
+                            item("queued-${q.id}") { MaxWidth { UserBubble(TurnPrompt(q.text, null, emptyList()), queued = true, cancel = cancel) } }
+                        }
                         turns.reversed().forEach { t -> item(t.id) { MaxWidth { TurnView(t) } } }
                         if (!store.checking(key)) placeholder(key, transcript == null, turns.isEmpty() && !busy && queued.isEmpty())
                         if (transcript?.olderBefore != null) item("older") { MaxWidth { Older(key) } }
@@ -153,7 +170,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                 }
                 Box(Modifier.align(Alignment.TopCenter)) { SessionBanner(key.server) { openSettings(key.server) } }
             }
-            ReplyDock(key)
+            CompositionLocalProvider(LocalAssistTop provides assistTop) { ReplyDock(key) }
         }
         subagent?.let { SubagentChat(key, it) { subagent = null } }
         gallery?.let { (shots, at) -> ImageViewer(shots, at) { gallery = null } }

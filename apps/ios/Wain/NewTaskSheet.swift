@@ -20,8 +20,10 @@ struct NewTaskSheet: View {
                 VStack(alignment: .leading, spacing: Theme.Space.l) {
                     // Locked while starting: a clone can take minutes, and the start runs on the picks it began with.
                     Composer(draft: .newSession, placeholder: task.bot.map { "Message \($0.bot.name)" } ?? "What should it do?",
-                             form: true)
+                             form: true, assist: assist)
                         .disabled(task.sending)
+                        // Its picker hangs over the picks below.
+                        .zIndex(1)
                     if let failure = task.failure {
                         Text(sentence(failure)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
                             .padding(.horizontal, Theme.Space.xs)
@@ -77,6 +79,8 @@ struct NewTaskSheet: View {
                 .padding(Theme.Space.l)
             }
             .scrollDismissesKeyboard(.interactively)
+            // Read inside Start's inset, so the form's picker stops above the button.
+            .assistBand()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 Button {
                     Task {
@@ -125,6 +129,13 @@ struct NewTaskSheet: View {
         .onDisappear {
             if Dictations.shared.state(.newSession) == .recording { Task { await Dictations.shared.stop(store, draft: .newSession) } }
         }
+    }
+
+    /// Where `/` and `@` look: the picked agent in the picked folder. None until there is a folder,
+    /// nor while the project is still to be cloned; a bot's folder holds its notes, so no files.
+    private var assist: AssistScope? {
+        guard let server = task.server, let cwd = task.cwd, task.cloning == nil else { return nil }
+        return AssistScope(server: server, cwd: cwd, harness: task.harness, files: task.bot == nil)
     }
 
     /// Me, or a bot on a machine that is up.

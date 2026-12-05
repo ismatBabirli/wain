@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,10 +50,12 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wainhq.wain.model.Assist
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
@@ -60,9 +63,11 @@ import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.AgentPick
 import com.wainhq.wain.store.botSend
 import com.wainhq.wain.store.rememberedModel
+import com.wainhq.wain.store.setAutoContinue
 import com.wainhq.wain.store.usagePercent
 import com.wainhq.wain.voice.Dictation
 import com.wainhq.wain.voice.Dictations
+import com.wainhq.wain.wire.parseDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -148,6 +153,12 @@ fun ReplyDock(key: SessionKey) {
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
+        else item.continueAt?.let { at ->
+            AutoContinue(at, item.continueOff == true, item.cut != null) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                store.setAutoContinue(key, it)
+            }
+        }
         failed?.let {
             Text("Couldn't send. ${sentence(it)}", Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp).clickable { failed = null },
                 style = Wain.Font.footnote.copy(color = Wain.destructive))
@@ -163,6 +174,7 @@ fun ReplyDock(key: SessionKey) {
             send = ::send,
             stop = { store.interrupt(key) },
             focus = focus,
+            assist = AssistSource(key.server, item.cwd, harness, files = bot == null),
         ) {
             ComposerChip(
                 model?.label ?: modelId.ifEmpty { Picks.agentLabels[harness] ?: harness },
@@ -187,6 +199,47 @@ fun ReplyDock(key: SessionKey) {
         onModel = { picks = picks.copy(model = it, effort = null) },
         onEffort = { picks = picks.copy(effort = it) }, onStance = { picks = picks.copy(stance = it) },
         onFast = { picks = picks.copy(fast = it) }) { sheet = false }
+}
+
+/**
+ * The `continue` the server sends once the usage limit resets, and its switch: Cancel turns it
+ * off, and the line stays as the way back on until it goes out. Never holds a send back; any send
+ * drops the schedule. `cut` is a restart's resume instead, whose time is only a slot in the
+ * restart's stagger. The desktop's `AutoContinueNotice`.
+ */
+@Composable
+private fun AutoContinue(at: String, off: Boolean, cut: Boolean, toggle: (Boolean) -> Unit) {
+    val time = parseDate(at)?.let { Assist.resetTime(it) } ?: return
+    val edge = Modifier.padding(horizontal = 12.dp)
+    if (off) {
+        Row(
+            edge.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.sm)).clickable(onClickLabel = "Turn auto-continue back on") { toggle(true) }
+                .padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(Modifier.height(20.dp), contentAlignment = Alignment.Center) { Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp), tint = Wain.text) }
+            Text(if (cut) "Resume" else "Continue when limit resets", style = Wain.Font.pill)
+        }
+        return
+    }
+    val line = @Composable { m: Modifier ->
+        Row(m, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.height(20.dp), contentAlignment = Alignment.Center) { Orb(OrbKind.Waiting, 18.dp) }
+            Text(if (cut) "Resuming after a restart…" else "Continues automatically at $time", style = Wain.Font.subhead)
+        }
+    }
+    val cancel = @Composable { m: Modifier ->
+        Box(m.heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.sm)).clickable(onClickLabel = "Cancel auto-continue") { toggle(false) },
+            contentAlignment = Alignment.CenterStart) { Text("Cancel", style = Wain.Font.pill) }
+    }
+    // At a large font the words take the width they need and Cancel goes under them.
+    if (LocalDensity.current.fontScale >= 1.5f) Column(edge.fillMaxWidth().padding(start = 16.dp, top = 8.dp)) {
+        line(Modifier.fillMaxWidth())
+        cancel(Modifier.padding(end = 12.dp))
+    } else Row(edge.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        line(Modifier.weight(1f))
+        cancel(Modifier.padding(start = 12.dp, end = 4.dp))
+    }
 }
 
 /**

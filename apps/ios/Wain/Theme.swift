@@ -18,6 +18,8 @@ enum Theme {
     static let raised = Color(dark: 0x262626, light: 0xE6E6E6)
     /// `--surface-selected`: the current row.
     static let selected = Color(dark: 0x2B2B2B, light: 0xEBEBEB)
+    /// A menu floating over the page: the composer's `/` and `@` pickers. A card on dark, the page itself on light.
+    static let menu = Color(dark: 0x1A1A1A, light: 0xFFFFFF)
     /// An icon's tile or a control on a raised card: a server, Add server,
     /// Scan QR code, Local servers' round and pill buttons, the PR sheet's
     /// Reopen and avatar placeholder.

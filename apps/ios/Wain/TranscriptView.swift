@@ -68,8 +68,13 @@ struct TranscriptView: View {
                     }
                     if bot != nil { BotChatRows(key: key, items: chat, newFrom: newFrom ?? nil) }
                     ForEach(turns) { TurnView(key: key, turn: $0).heldRow($0.id) }
-                    ForEach(store.queued[key] ?? [], id: \.id) { q in
-                        UserBubble(text: q.text, from: nil, queued: true)
+                    // Cancel on the newest alone: `cancel_queued` takes back the newest, as the desktop's Esc does.
+                    let queued = store.queued[key] ?? []
+                    ForEach(queued, id: \.id) { q in
+                        UserBubble(text: q.text, from: nil, queued: true, cancel: q.id == queued.last?.id ? {
+                            Haptic.tap()
+                            Task { await store.cancelQueued(key) }
+                        } : nil)
                     }
                     // Turns held but the refresh failed: what is on screen may be missing newer messages.
                     if transcript != nil, let error = store.transcriptErrors[key] {
@@ -159,6 +164,8 @@ struct TranscriptView: View {
         // A card arriving is the agent stopping to ask: felt, once per card.
         .onChange(of: asks.count + taskAsks.count) { old, new in if new > old { Haptic.warning() } }
         .safeAreaInset(edge: .bottom, spacing: 0) { if !readOnly { ReplyDock(key: key) } }
+        // Read with the dock inside, so the dock's pickers learn where the bar ends.
+        .assistBand()
         .overlay(alignment: .top) {
             // The bar draws no shade here, so rows fade out under the clock rather than sit on it.
             if bot != nil {
@@ -621,8 +628,35 @@ struct UserBubble: View {
     var queued = false
     /// A bot's emoji on this message, beside the bubble's top corner.
     var reaction: String? = nil
+    /// Takes a queued prompt back into the composer; set on the newest alone.
+    var cancel: (() -> Void)? = nil
 
     var body: some View {
+        // The message dims, the line under it doesn't: Cancel there is a control.
+        VStack(alignment: .trailing, spacing: 2) {
+            message.opacity(queued ? 0.55 : 1)
+            if queued {
+                HStack(spacing: Theme.Space.xs) {
+                    Text("Queued").foregroundStyle(Theme.tertiary)
+                    if let cancel {
+                        Button("Cancel", action: cancel)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(Theme.text)
+                            .padding(.leading, Theme.Space.s)
+                            .padding(.trailing, Theme.Space.xs)
+                            .frame(minHeight: 44)
+                            .buttonStyle(RowButtonStyle())
+                            .accessibilityLabel("Cancel queued message")
+                    }
+                }
+                .font(Theme.Font.footnote)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 48)
+    }
+
+    private var message: some View {
         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
             if let from {
                 Label("From \(from)", systemImage: "arrow.turn.down.right")
@@ -641,13 +675,7 @@ struct UserBubble: View {
             } else if images.isEmpty, let reaction {
                 ReactionBadge(emoji: reaction)
             }
-            if queued {
-                Text("Queued").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
-            }
         }
-        .opacity(queued ? 0.55 : 1)
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 48)
     }
 }
 

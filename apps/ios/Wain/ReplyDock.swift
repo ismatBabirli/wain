@@ -38,6 +38,10 @@ struct ReplyDock: View {
     private var effortNow: String? { effort ?? (moving ? nil : item?.effort) }
     private var stanceNow: String { stance ?? item?.permissionMode ?? "" }
     private var fastNow: Bool { fast ?? item?.fast ?? false }
+    /// Where `/` and `@` look: the agent the next reply goes to, in the session's own folder.
+    private var assist: AssistScope? {
+        item.map { AssistScope(server: key.server, cwd: $0.cwd, harness: harness, files: store.bot(key) == nil) }
+    }
     /// This machine's reading for the agent, which the model chip's ring draws.
     private var reading: UsageReading? { store.usage[key.server]?.first { $0.harness == harness } }
 
@@ -50,6 +54,11 @@ struct ReplyDock: View {
                         .font(Theme.Font.footnoteMedium).foregroundStyle(Theme.text).lineLimit(1)
                 }
                 .padding(.leading, Theme.Space.xs)
+            } else if let item, let at = item.continueAt {
+                AutoContinueNotice(at: at, off: item.continueOff == true, cut: item.cut != nil) { on in
+                    Haptic.tap()
+                    Task { await store.setAutoContinue(key, on: on) }
+                }
             }
             if let failed {
                 Text("Couldn't send. \(sentence(failed))").font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
@@ -57,7 +66,7 @@ struct ReplyDock: View {
             }
             Composer(draft: key, placeholder: busy ? "Queue a message" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
                      busy: busy, sending: sending, canSend: connected && dictation == .idle, send: send,
-                     stop: { Task { await store.interrupt(key) } })
+                     stop: { Task { await store.interrupt(key) } }, assist: assist)
             .opacity(away ? 0.6 : 1)
             picks.opacity(away ? 0.4 : 1)
         }
@@ -75,6 +84,7 @@ struct ReplyDock: View {
         }
         .animation(Theme.motion, value: connected)
         .animation(Theme.motion, value: failed)
+        .animation(Theme.motion, value: item?.continueOff)
         .onChange(of: text) { if !text.isEmpty { failed = nil } }
         // The bot sheet's pick is the newer word on model and effort; the dock's own would override it.
         .onChange(of: pick) {
