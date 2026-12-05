@@ -371,7 +371,7 @@ automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUse
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+model: ModelId | null, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "agent_signed_in", harness: Harness, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
 /**
  * What the stopped background subagents were doing, as their spawn
  * described it. Shells are left out: a restart takes them by design.
@@ -3217,7 +3217,12 @@ end: number,
 /**
  * Whether the shell reports its commands (zsh, bash, fish, PowerShell).
  */
-integrated: boolean, };
+integrated: boolean, 
+/**
+ * An agent's own sign-in on a Wain Cloud machine (#257): the reader's
+ * alone, kept on no disk and out of the agent's reach.
+ */
+private: boolean, };
 
 /**
  * The four switches, on unless turned off. `at` is when they were last set,

@@ -1,9 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { ErrorDot, useNow } from "@/components/chat/CloudStart";
 import OrgBadge from "@/components/OrgBadge";
 import Spinner from "@/components/ui/spinner";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { CloudIcon } from "@/components/WainIcons";
 import {
   awakeLine,
@@ -14,14 +14,17 @@ import {
   useCloudStart,
   type MachinePhase,
 } from "@/lib/cloud";
+import { SIGN_IN_NAME } from "@/lib/cloudAccounts";
 import { useServers } from "@/lib/servers";
-import type { ServerId } from "@/lib/transport";
+import { invoke, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
+import type { Harness } from "@/types/events";
 
 /// The task header's machine for a Cloud task (#256): its size and state,
 /// and one click away who pays, how long it has been awake and what that has
-/// cost so far (E1). Draws nothing for a task off Cloud.
-export default function CloudMachineChip({ sessionId, server }: { sessionId: string; server: ServerId }) {
+/// cost so far (E1), and Sign out of Claude where the agent signed in on the
+/// machine itself (#257). Draws nothing for a task off Cloud.
+export default function CloudMachineChip({ sessionId, server, harness }: { sessionId: string; server: ServerId; harness: Harness }) {
   const start = useCloudStart(sessionId);
   const info = useServers().find((s) => s.id === server && s.cloud) ?? null;
   const machine = info?.cloudMachine ?? null;
@@ -34,6 +37,7 @@ export default function CloudMachineChip({ sessionId, server }: { sessionId: str
       ? phaseOf(machine, info?.boat?.phase === "resuming")
       : null;
   const now = useNow(open && phase === "awake");
+  const signedIn = useSignedInHere(open && phase === "awake", server, harness);
   if (!phase) return null;
   const size = start?.size ?? machine?.size ?? "";
   const org = start?.org ?? machine?.org ?? null;
@@ -77,9 +81,40 @@ export default function CloudMachineChip({ sessionId, server }: { sessionId: str
         <Row icon={<span className="flex size-4 shrink-0 items-center justify-center"><PhaseMark phase={phase} /></span>} title={PHASE_LABEL[phase]}>
           {spent ? awakeLine(spent.seconds, spent.cents) : start?.error ? `Couldn't start: ${start.error}` : "Making the machine"}
         </Row>
+        {signedIn && (
+          <>
+            <DropdownMenuSeparator className="mx-0 my-1" />
+            <DropdownMenuItem
+              className="gap-2.5 px-2 py-[7px] text-ui"
+              onSelect={() => void invoke("sign_out_agent", { harness }, server).catch(console.error)}
+            >
+              <svg viewBox="0 0 24 24" className="size-4 shrink-0 text-muted-foreground" aria-hidden>
+                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              Sign out of {SIGN_IN_NAME[harness]} on this machine
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
+}
+
+/// Whether `harness` on the machine is signed in by its own sign-in, read
+/// each time the menu opens: an API key in use has nothing here to sign out.
+function useSignedInHere(open: boolean, server: ServerId, harness: Harness): boolean {
+  const [signedIn, setSignedIn] = useState(false);
+  useEffect(() => {
+    if (!open || !SIGN_IN_NAME[harness]) return;
+    let live = true;
+    invoke<{ harness: Harness; way: string | null }[]>("cloud_agent_sign_ins", {}, server)
+      .then((all) => live && setSignedIn(all.some((a) => a.harness === harness && a.way === "machine")))
+      .catch(() => live && setSignedIn(false));
+    return () => {
+      live = false;
+    };
+  }, [open, server, harness]);
+  return signedIn;
 }
 
 function Row({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {

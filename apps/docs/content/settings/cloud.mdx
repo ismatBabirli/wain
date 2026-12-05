@@ -77,6 +77,16 @@ A change made on GitHub, such as a repo added or the app removed, shows the next
 
 A Cloud task checks its access every time it renews. If your GitHub account is unlinked, you can no longer push to the repo, or the app is removed from it, the task stops reaching GitHub and its chat shows one line saying why, such as "Lost access to acme/app: your GitHub account is no longer linked." The first case has a **Link GitHub** button beside it.
 
+## Your accounts
+
+How the agents on your Cloud tasks' machines sign in. These are yours, not the organization's: the same in every organization, and no other member's. There is one row for **Claude (Anthropic)** and one for **Codex (OpenAI)**.
+
+- **Signs in on each machine**: no key. Each new task asks you to sign in on its machine, and that sign-in stays there. See [Sign in to the agent](/using-wain/cloud#sign-in-to-the-agent).
+- **Add API key** opens "Add an Anthropic API key" (or OpenAI). Paste the key and press **Save**; **Get a key from Anthropic** opens the page that makes one. The key is kept sealed in your Vault on wainhq.com and never on your computer. Afterwards the row reads "API key ····4f2a · in your Vault", with **Replace** and **Remove**.
+- **Cloud tasks use**: with a key added, pick **API key** or **Sign in on each machine**. Switching keeps the key.
+
+API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.
+
 ## Projects
 
 A **project** is one repo set up for Cloud. Its **base** is a saved machine with the repo cloned, its dependencies installed and its apps built, so a Cloud task of that repo starts from it and only fetches the latest from GitHub. Without a base, a task starts from a bare machine and installs as it goes.

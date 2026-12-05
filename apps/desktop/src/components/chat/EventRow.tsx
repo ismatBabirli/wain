@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { LogIn } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
+import { SignedInLine } from "@/components/chat/CloudStart";
 import Reasoning from "@/components/chat/Reasoning";
 import ToolCall from "@/components/chat/ToolCall";
 import UserMessage from "@/components/chat/UserMessage";
@@ -365,6 +366,9 @@ export default function EventRow({
 
     case "cloud_github_lost":
       return <CloudGithubLost repo={payload.repo} reason={payload.reason} message={payload.message} />;
+
+    case "agent_signed_in":
+      return <SignedInLine harness={payload.harness} />;
 
     case "notify_set":
       return (

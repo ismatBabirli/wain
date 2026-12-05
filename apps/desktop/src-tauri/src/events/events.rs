@@ -429,6 +429,13 @@ pub enum AgentEventPayload {
         message: String,
     },
 
+    /// The reader signed `harness` in on this task's Wain Cloud machine
+    /// (#257), logged after the first prompt, which waited on it. Says only
+    /// that: the sign-in itself stays on the machine, out of every log.
+    AgentSignedIn {
+        harness: Harness,
+    },
+
     /// A server restart cut this session's turn off (#165), logged by the next
     /// start: just before the hidden prompt that resumes it, or at once where
     /// it does not resume. One per cut.

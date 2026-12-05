@@ -82,6 +82,36 @@ const CLOUD_ORGS = [
 if (params.get("org")) localStorage.setItem("wain.cloudOrg", params.get("org")!);
 else localStorage.removeItem("wain.cloudOrg");
 const SITE = "https://www.wainhq.com";
+// Your accounts (#257): `?accounts=none` has no keys, `claude` a Claude key in
+// use and Codex on each machine. The site's own rules: a save makes the key
+// the way, and a refused paste never echoes it.
+const PROVIDERS = [
+  { provider: "anthropic", name: "Anthropic", agent: "claude_code", agentName: "Claude", fits: /^sk-ant-[A-Za-z0-9_-]{20,}$/ },
+  { provider: "openai", name: "OpenAI", agent: "codex", agentName: "Codex", fits: /^sk-(?!ant-)[A-Za-z0-9_-]{20,}$/ },
+] as const;
+const keys: Record<string, { last4: string; addedAt: string; on: boolean }> =
+  params.get("accounts") === "claude" ? { anthropic: { last4: "4f2a", addedAt: "2026-12-01T10:00:00Z", on: true } } : {};
+const accountView = (p: (typeof PROVIDERS)[number]) => {
+  const k = keys[p.provider];
+  const { fits: _, ...rest } = p;
+  return { ...rest, key: k ? { last4: k.last4, addedAt: k.addedAt } : null, way: k?.on ? "key" : "machine" };
+};
+function accountsMock(cmd: string, args: Record<string, unknown>) {
+  if (cmd === "cloud_accounts") return { accounts: PROVIDERS.map(accountView) };
+  const p = PROVIDERS.find((p) => p.provider === args.provider);
+  if (!p) throw "Wain Cloud takes no API key for that.";
+  if (cmd === "cloud_account_save") {
+    const key = String(args.key ?? "").trim();
+    if (!p.fits.test(key)) throw `That isn't an ${p.name} API key.`;
+    keys[p.provider] = { last4: key.slice(-4), addedAt: new Date().toISOString(), on: true };
+  } else if (cmd === "cloud_account_way") {
+    if (!keys[p.provider] && args.way === "key") throw `Add an ${p.name} API key first.`;
+    if (keys[p.provider]) keys[p.provider].on = args.way === "key";
+  } else if (cmd === "cloud_account_remove") {
+    delete keys[p.provider];
+  }
+  return { account: accountView(p) };
+}
 const owner = (id: number, login: string, repos: "all" | number, extra = {}) => ({
   id,
   login,
@@ -398,6 +428,11 @@ mockIPC(async (cmd, args) => {
     case "cloud_project_cancel":
     case "cloud_repo_projects":
       return projectsMock(call.cmd, call.args);
+    case "cloud_accounts":
+    case "cloud_account_save":
+    case "cloud_account_way":
+    case "cloud_account_remove":
+      return accountsMock(call.cmd, call.args);
     case "notify_state":
       return { toggles: { asks: true, messages: true, ready: true, failures: false, at: null }, chats: [] };
     default:

@@ -2319,8 +2319,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // their own sign-in, run here for the user: the link and code go out,
         // Claude's code comes in, and the credential stays on this disk.
         cloud_agent_sign_ins() => crate::cloud_agents::sign_ins().await;
-        cloud_agent_sign_in(harness: Harness) => crate::cloud_agents::sign_in(harness, sink).await;
-        cloud_agent_sign_in_code(harness: Harness, code: String) => crate::cloud_agents::sign_in_code(harness, code).await;
+        cloud_agent_sign_in(harness: Harness, session_id: String) => crate::cloud_agents::sign_in(harness, session_id, sink).await;
         cloud_agent_sign_in_cancel(harness: Harness) => crate::cloud_agents::cancel_sign_in(harness).await;
         note_typing(session_id: String) => ok(crate::idle::note_typing(session_id));
         // Remote access on every server, so an app can pair a phone with a
@@ -2618,6 +2617,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
         cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
         cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        // Your accounts (#257): the reader's own keys for Cloud's agents.
+        cloud_accounts() => crate::cloud_settings::accounts().await;
+        cloud_account_save(provider: String, key: String) => crate::cloud_settings::save_account(provider, key).await;
+        cloud_account_way(provider: String, way: String) => crate::cloud_settings::account_way(provider, way).await;
+        cloud_account_remove(provider: String) => crate::cloud_settings::remove_account(provider).await;
         read_doc(path: String) => crate::docs::read_doc(path).await;
         save_doc(path: String, text: String, expect: Option<String>) => crate::docs::save_doc(path, text, expect).await;
         watch_docs(scope: String, paths: Vec<String>) => {

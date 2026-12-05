@@ -94,7 +94,7 @@ import HandoffSettings from "@/components/settings/HandoffSettings";
 import SettingRow from "@/components/settings/SettingRow";
 import NotificationsSettings from "@/components/settings/NotificationsSettings";
 import PrivacySettings from "@/components/settings/PrivacySettings";
-import { CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
+import { CardRow, IconTile, Note, Notes, SegmentedRadio, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import { version as APP_VERSION } from "../../src-tauri/tauri.conf.json";
 import ShortcutsSettings from "@/components/settings/ShortcutsSettings";
 import SpacesSettings from "@/components/settings/SpacesSettings";
@@ -583,59 +583,6 @@ const MODE_DETAIL: Record<ThemeMode, string> = {
   light: "Always light",
   dark: "Always dark",
 };
-
-/// Track and thumb, the way a segmented control reads everywhere: the selected
-/// one is a raised card sitting *in* a recessed rail, so the group says "one of
-/// these" before any label is read. Shared so every pick on this page has one
-/// radius and one rail.
-function SegmentedRadio<T extends string>({
-  options,
-  value,
-  onPick,
-  labelledBy,
-}: {
-  options: readonly { id: T; label: string }[];
-  value: T;
-  onPick: (next: T) => void;
-  labelledBy: string;
-}) {
-  const index = options.findIndex((o) => o.id === value);
-  const { refs, onKeyDown } = useRovingGroup(options.length, index, (next) =>
-    onPick(options[next].id),
-  );
-
-  return (
-    <div
-      role="radiogroup"
-      aria-labelledby={labelledBy}
-      onKeyDown={onKeyDown}
-      className="inline-flex w-fit gap-0.5 rounded-md bg-(--fill-soft,var(--muted)) p-0.5"
-    >
-      {options.map(({ id, label }, i) => (
-        <button
-          key={id}
-          ref={(el) => {
-            refs.current[i] = el;
-          }}
-          type="button"
-          role="radio"
-          aria-checked={value === id}
-          tabIndex={value === id ? 0 : -1}
-          onClick={() => onPick(id)}
-          className={cn(
-            "flex h-6 cursor-pointer items-center rounded-sm px-2.5 text-ui leading-4 transition-colors",
-            "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-            value === id
-              ? "bg-card font-medium text-foreground ring-1 ring-hairline dark:bg-veil-strong"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
-  );
-}
 
 /// Which manifest updates come from.
 ///
