@@ -176,6 +176,12 @@ pub(crate) async fn held() -> Option<Held> {
     read().await
 }
 
+/// The app sign-in's bearer and the site it was made on, which Wain Cloud's
+/// routes take (#256).
+pub(crate) async fn app_session() -> Option<(String, String)> {
+    held().await.map(|h| (h.token, h.site))
+}
+
 async fn read() -> Option<Held> {
     serde_json::from_slice(&tokio::fs::read(path().await.ok()?).await.ok()?).ok()
 }

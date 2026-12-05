@@ -5,7 +5,8 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
-import { OrgBadge, RowMenu } from "@/components/settings/ServersSettings";
+import OrgBadge from "@/components/OrgBadge";
+import { RowMenu } from "@/components/settings/ServersSettings";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {

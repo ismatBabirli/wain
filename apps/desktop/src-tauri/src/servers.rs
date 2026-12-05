@@ -116,6 +116,10 @@ pub struct ServerInfo {
     /// A Wain Cloud machine (#857): drawn as no row of its own, and read as
     /// "Cloud" wherever a machine is named.
     pub cloud: bool,
+    /// The Cloud machine as its task's header draws it (#256), as of
+    /// `cloudListedAt` (ms since the epoch), from which the menu counts on.
+    pub cloud_machine: Option<cloud::CloudMachine>,
+    pub cloud_listed_at: Option<u64>,
     /// The server this machine is reached through (#53), which lists it: no
     /// row in Settings, since it is that server's to add and remove.
     pub via: Option<String>,
@@ -218,6 +222,8 @@ struct Conn {
     via: Option<Via>,
     /// A relayed copy of a server this app reaches directly, kept off the list.
     twin: bool,
+    /// A Cloud machine's last listing, and when it was read.
+    cloud_view: Option<(cloud::CloudMachine, u64)>,
 }
 
 /// A machine a remote server relays to this app (#53): one it shares, or one
@@ -288,6 +294,7 @@ impl Conn {
             boat: None,
             via: None,
             twin: false,
+            cloud_view: None,
         };
         conn.restart();
         conn
@@ -380,6 +387,8 @@ fn info(conn: &Conn) -> ServerInfo {
             note: row.note.clone(),
         }),
         cloud: conn.saved.cloud.is_some(),
+        cloud_machine: conn.cloud_view.as_ref().map(|(view, _)| view.clone()),
+        cloud_listed_at: conn.cloud_view.as_ref().map(|(_, at)| *at),
         via: conn.via.as_ref().map(|v| v.parent.clone()),
         live_browser: conn.met.as_ref().is_some_and(|w| w.live_browser.is_some()),
         bot_groups: conn.met.as_ref().is_some_and(|w| w.bot_groups.is_some()),
@@ -1473,10 +1482,7 @@ async fn wake_boat(id: String, sleeper: Sleeper) {
         }
         Sleeper::Cloud { started: true, .. } => {}
         Sleeper::Cloud { sandbox, started: false } => {
-            let resumed = match cloud_key().await {
-                Some(key) => cloud::resume(&key, sandbox).await,
-                None => Err(NO_CLOUD_KEY.into()),
-            };
+            let resumed = cloud::resume(sandbox).await.map_err(String::from);
             match resumed {
                 Ok(machine) => cloud_moved(&id, machine.url.as_deref()).await,
                 Err(why) => {
@@ -1538,15 +1544,14 @@ pub async fn extend_boat(id: String, minutes: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// The Wain Cloud row in Settings. The machines themselves ride
-/// `servers_changed`, each a server marked `cloud`.
+/// Whether Wain Cloud is reachable from here: on while this machine is signed
+/// in to Wain (#256). The machines themselves ride `servers_changed`, each a
+/// server marked `cloud`.
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "events.ts")]
 #[serde(rename_all = "camelCase")]
 pub struct CloudInfo {
     pub on: bool,
-    /// A key is saved. The key itself never leaves Rust.
-    pub keyed: bool,
     /// Why the last listing failed.
     pub error: Option<String>,
 }
@@ -1558,30 +1563,24 @@ static CLOUD_LISTED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// One listing applied at a time, or two at once mint two rows for one machine.
 static CLOUD_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Moved, under [`CLOUD_SYNC`], by everything that changes what a listing
-/// would be applied to: the key, the switch, and every listing applied.
+/// would be applied to: a machine dropped, and every listing applied.
 static CLOUD_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Sandboxes this app deleted. Boat deletes in the background, so one can stay
 /// listed a while, and a listing must not bring its row back.
 static CLOUD_DROPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-const NO_CLOUD_KEY: &str = "Wain Cloud has no key. Add it in Settings, Servers.";
 
 /// How often the machines are listed while Wain Cloud is on. A stopped one is
 /// noticed resuming from elsewhere within this, as a parked boat row is.
 const CLOUD_READ: Duration = Duration::from_secs(30);
 const CLOUD_RETRY_GAP: Duration = Duration::from_secs(10);
 
-async fn cloud_key() -> Option<String> {
-    crate::issues::credential(cloud::KEY).await
+async fn signed_in() -> bool {
+    crate::wain_account::app_session().await.is_some()
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn cloud_info() -> CloudInfo {
-    CloudInfo {
-        on: crate::settings::read().await.wain_cloud,
-        keyed: cloud_key().await.is_some(),
-        error: CLOUD_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }
+    CloudInfo { on: signed_in().await, error: CLOUD_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 }
 
 async fn announce_cloud() {
@@ -1615,20 +1614,21 @@ async fn cloud_moved(id: &str, url: Option<&str>) {
 
 /// Where a machine's row goes on a listing. A resume in flight is
 /// `wake_boat`'s to close: the list can lag it, and a row flipped early would
-/// fail the send waiting on it.
-fn cloud_phase(was: Option<BoatPhase>, state: cloud::State) -> BoatPhase {
+/// fail the send waiting on it. Paused, saved and deleted are all stopped
+/// here; only the header tells them apart.
+fn cloud_phase(was: Option<BoatPhase>, phase: &str, state: cloud::State) -> BoatPhase {
     use cloud::State::*;
-    match (was, state) {
-        (Some(BoatPhase::Resuming), _) => BoatPhase::Resuming,
-        (_, Running | Starting) => BoatPhase::Running,
-        (_, Stopping | Stopped | Error) => BoatPhase::Stopped,
-        (was, Unknown) => was.unwrap_or(BoatPhase::Running),
+    match (was, phase, state) {
+        (Some(BoatPhase::Resuming), _, _) => BoatPhase::Resuming,
+        (_, "paused" | "saved" | "deleted", _) => BoatPhase::Stopped,
+        (_, _, Running | Starting) => BoatPhase::Running,
+        (_, _, Stopping | Stopped | Error) => BoatPhase::Stopped,
+        (was, _, Unknown) => was.unwrap_or(BoatPhase::Running),
     }
 }
 
-/// A sandbox id goes into a URL path, so only one that cannot step out of it.
-fn valid_sandbox(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Lists the machines and brings the cloud connections in line: a row per
@@ -1641,10 +1641,10 @@ async fn sync_cloud() -> Result<(), String> {
     // applied. Any of those moved the generation, and the list is read again.
     for _ in 0..3 {
         let generation = CLOUD_GENERATION.load(Ordering::SeqCst);
-        let (Some(key), true) = (cloud_key().await, crate::settings::read().await.wain_cloud) else {
+        if !signed_in().await {
             return Ok(());
-        };
-        let listed = cloud::list(&key).await;
+        }
+        let listed = cloud::list().await.map_err(String::from);
         let _one = CLOUD_SYNC.lock().await;
         if CLOUD_GENERATION.load(Ordering::SeqCst) != generation {
             continue;
@@ -1670,30 +1670,28 @@ async fn sync_cloud_soon() {
 }
 
 /// Called under [`CLOUD_SYNC`].
-async fn apply_listing(listing: cloud::Listing) {
+async fn apply_listing(listing: Vec<cloud::Listed>) {
     CLOUD_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let read_at = now_ms();
     let known: HashMap<String, String> =
         conns().iter().filter_map(|c| Some((c.saved.cloud.clone()?, c.saved.id.clone()))).collect();
-    // Every machine listed keeps its row, but one boat has given no address
-    // yet gets none until it has one: a fork's first listings come before it.
     let dropped = CLOUD_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let listed: Vec<String> =
-        listing.machines.iter().map(|m| m.id.clone()).filter(|id| !dropped.contains(id)).collect();
-    let machines: Vec<(cloud::Machine, String, String)> = listing
-        .machines
+    let machines: Vec<(cloud::Listed, String)> = listing
         .into_iter()
-        .filter(|m| valid_sandbox(&m.id) && listed.contains(&m.id))
-        .filter_map(|m| {
-            let url = normalize(m.url.as_deref()?).ok()?;
-            let id = known.get(&m.id).cloned().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
-            Some((m, url, id))
+        .filter(|m| cloud::valid_id(&m.view.id) && !dropped.contains(&m.view.id))
+        .map(|m| {
+            let id = known.get(&m.view.id).cloned().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
+            (m, id)
         })
         .collect();
-    // Before any row exists: `run` reads the token the moment one does.
+    let listed: Vec<String> = machines.iter().map(|(m, _)| m.view.id.clone()).collect();
+    // Before any row exists: `run` reads the token the moment one does. Each
+    // machine has its own.
     let mut rekeyed = Vec::new();
-    for (_, _, id) in &machines {
-        if crate::issues::credential(&credential_name(id)).await.as_deref() != Some(listing.token.as_str()) {
-            let _ = crate::issues::set_credential(&credential_name(id), Some(&listing.token)).await;
+    for (m, id) in &machines {
+        let Some(token) = m.token.as_deref() else { continue };
+        if crate::issues::credential(&credential_name(id)).await.as_deref() != Some(token) {
+            let _ = crate::issues::set_credential(&credential_name(id), Some(token)).await;
             rekeyed.push(id.clone());
         }
     }
@@ -1712,46 +1710,55 @@ async fn apply_listing(listing: cloud::Listing) {
             listed
         });
         let relayed = prune(&mut list);
-        for (machine, url, id) in machines {
+        for (machine, id) in machines {
+            let state = machine.state();
+            let url = machine.url.as_deref().and_then(|u| normalize(u).ok());
             match list.iter_mut().find(|c| c.saved.id == id) {
                 Some(conn) => {
                     let was = conn.boat.as_ref().map(|row| row.phase);
-                    let phase = cloud_phase(was, machine.state);
-                    saved |= conn.saved.url != url;
-                    let moved = conn.saved.url != url || rekeyed.contains(&id);
-                    conn.saved.url = url;
+                    let phase = cloud_phase(was, &machine.view.phase, state);
+                    // A paused or saved machine has no address; the last one stays.
+                    let moved = url.as_ref().is_some_and(|u| *u != conn.saved.url);
+                    if let Some(url) = url {
+                        saved |= conn.saved.url != url;
+                        conn.saved.url = url;
+                    }
                     let row = conn.boat.get_or_insert_with(|| BoatRow::new(phase));
                     row.phase = phase;
                     // Set, never cleared: a failed connect asks for a listing at
                     // once, which otherwise wiped the reason `wake_boat` had just
                     // left for its waiter. `wake` clears it on the next try.
-                    if machine.state == cloud::State::Error {
+                    if state == cloud::State::Error {
                         row.note = Some("Wain Cloud reports an error on it.".into());
                     }
+                    conn.cloud_view = Some((machine.view, read_at));
                     let woke = was == Some(BoatPhase::Stopped) && phase == BoatPhase::Running;
                     let slept = was != Some(BoatPhase::Stopped) && phase == BoatPhase::Stopped;
-                    if moved || woke || slept {
+                    if moved || woke || slept || rekeyed.contains(&id) {
                         conn.restart();
                     }
                 }
+                // A machine first met with no address (paused, saved, still
+                // being made) gets its row once it has one.
                 None => {
-                    let name = format!("cloud-{}", machine.id.strip_prefix("bx_").unwrap_or(&machine.id));
+                    let Some(url) = url else { continue };
                     let added = Saved {
                         id,
-                        name,
+                        name: format!("cloud-{}", &machine.view.id[..machine.view.id.len().min(8)]),
                         url,
                         ssh: None,
                         off: false,
                         beta: false,
                         ignored: None,
                         boat: None,
-                        cloud: Some(machine.id),
+                        cloud: Some(machine.view.id.clone()),
                         os: None,
                         unknown: Default::default(),
                     };
                     // Under the lock, so `run` reads the phase before it connects.
                     let mut conn = Conn::new(added);
-                    conn.boat = Some(BoatRow::new(cloud_phase(None, machine.state)));
+                    conn.boat = Some(BoatRow::new(cloud_phase(None, &machine.view.phase, state)));
+                    conn.cloud_view = Some((machine.view, read_at));
                     list.push(conn);
                     saved = true;
                 }
@@ -1784,78 +1791,32 @@ async fn watch_cloud() {
     }
 }
 
-/// Saves the Wain Cloud key once the control plane takes it, and turns Wain
-/// Cloud on. An empty key forgets it and every cloud machine with it.
-#[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn set_cloud_key(key: String) -> Result<(), String> {
-    let key = key.trim();
-    let listing = match key.is_empty() {
-        true => cloud::Listing { token: String::new(), machines: Vec::new() },
-        false => cloud::list(key).await?,
-    };
-    let one = CLOUD_SYNC.lock().await;
-    crate::issues::set_credential(cloud::KEY, Some(key).filter(|k| !k.is_empty())).await?;
-    *CLOUD_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if !key.is_empty() {
-        switch_cloud(true).await?;
+/// A machine the Mac's server just started for a task (`place_cloud_task`),
+/// made a connection here, since the app holds the connections while it is
+/// open. Answers its server id once it is connected, so the task can clone
+/// onto it straight away.
+pub async fn start_cloud_machine(sandbox: String) -> Result<String, String> {
+    if !cloud::valid_id(&sandbox) {
+        return Err("That isn't a Wain Cloud machine.".into());
     }
-    apply_listing(listing).await;
-    drop(one);
-    announce_cloud().await;
-    Ok(())
-}
-
-/// Wain Cloud's switch. Off keeps every machine's row and stops connecting to
-/// them, the way a server's own switch does; the machines stop on their timer.
-#[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn set_cloud_on(on: bool) -> Result<(), String> {
-    let one = CLOUD_SYNC.lock().await;
-    switch_cloud(on).await?;
-    drop(one);
-    announce_cloud().await;
-    if on {
-        tokio::spawn(sync_cloud());
-    }
-    Ok(())
-}
-
-/// The switch itself, under [`CLOUD_SYNC`].
-async fn switch_cloud(on: bool) -> Result<(), String> {
-    CLOUD_GENERATION.fetch_add(1, Ordering::SeqCst);
-    crate::settings::update(|s| s.wain_cloud = on).await.map_err(|e| format!("{e:#}"))?;
-    let touched = {
-        let mut list = conns();
-        let mut touched = false;
-        for conn in list.iter_mut().filter(|c| c.saved.cloud.is_some() && c.saved.off == on) {
-            conn.saved.off = !on;
-            conn.restart();
-            touched = true;
-        }
-        touched
-    };
-    if touched {
-        save().await?;
-    }
-    announce();
-    Ok(())
-}
-
-/// A new machine for one task, on Wain Cloud or, with `host` `boat`, on the
-/// user's own Boat (#260). Answers its server id once it is connected, so
-/// the task can clone onto it straight away.
-#[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn start_cloud_machine(host: Option<String>) -> Result<String, String> {
-    let key = cloud_key().await.ok_or(NO_CLOUD_KEY)?;
-    let machine = cloud::start(&key, host.as_deref()).await?;
-    crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_started" }));
-    let reached = reach_new_machine(&machine.id).await;
+    let reached = reach_new_machine(&sandbox).await;
     // Started but never reached: kept, it would run on unseen, and every
     // Retry would start another beside it.
-    if reached.is_err() && cloud::delete(&key, &machine.id).await.is_ok() {
-        let row = conns().iter().find(|c| c.saved.cloud.as_deref() == Some(machine.id.as_str())).map(|c| c.saved.id.clone());
-        let _ = forget_cloud_machine(row, machine.id).await;
+    if reached.is_err() && cloud::delete(&sandbox).await.is_ok() {
+        let row = conns().iter().find(|c| c.saved.cloud.as_deref() == Some(sandbox.as_str())).map(|c| c.saved.id.clone());
+        let _ = forget_cloud_machine(row, sandbox).await;
     }
     reached
+}
+
+/// Wakes the task machine `sandbox` for a client of the Mac's server
+/// (`wake_cloud_machine`), through the app's own connection while it is open.
+pub async fn wake_cloud_machine(sandbox: String) -> Result<(), String> {
+    let id = conns().iter().find(|c| c.saved.cloud.as_deref() == Some(sandbox.as_str())).map(|c| c.saved.id.clone());
+    match id {
+        Some(id) => wake(id, false).await,
+        None => Err("Wain Cloud no longer has that machine.".into()),
+    }
 }
 
 /// The new machine's server id once it is connected. A create can answer
@@ -1885,8 +1846,7 @@ pub async fn drop_cloud_machine(id: String) -> Result<(), String> {
         .find(|c| c.saved.id == id)
         .and_then(|c| c.saved.cloud.clone())
         .ok_or("That is not a Wain Cloud machine.")?;
-    let key = cloud_key().await.ok_or(NO_CLOUD_KEY)?;
-    cloud::delete(&key, &sandbox).await?;
+    cloud::delete(&sandbox).await?;
     crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_dropped" }));
     forget_cloud_machine(Some(id), sandbox).await
 }
@@ -3417,22 +3377,25 @@ mod tests {
     #[test]
     fn a_cloud_listing_moves_rows_but_not_a_resume() {
         use cloud::State;
-        assert_eq!(cloud_phase(None, State::Starting), BoatPhase::Running);
-        assert_eq!(cloud_phase(Some(BoatPhase::Running), State::Stopping), BoatPhase::Stopped);
-        assert_eq!(cloud_phase(Some(BoatPhase::Stopped), State::Running), BoatPhase::Running);
-        assert_eq!(cloud_phase(Some(BoatPhase::Running), State::Error), BoatPhase::Stopped);
-        assert_eq!(cloud_phase(Some(BoatPhase::Resuming), State::Stopped), BoatPhase::Resuming);
-        assert_eq!(cloud_phase(Some(BoatPhase::Resuming), State::Running), BoatPhase::Resuming);
-        assert_eq!(cloud_phase(Some(BoatPhase::Stopped), State::Unknown), BoatPhase::Stopped);
-        assert_eq!(cloud_phase(None, State::Unknown), BoatPhase::Running);
+        assert_eq!(cloud_phase(None, "awake", State::Starting), BoatPhase::Running);
+        assert_eq!(cloud_phase(Some(BoatPhase::Running), "awake", State::Stopping), BoatPhase::Stopped);
+        assert_eq!(cloud_phase(Some(BoatPhase::Stopped), "awake", State::Running), BoatPhase::Running);
+        assert_eq!(cloud_phase(Some(BoatPhase::Running), "awake", State::Error), BoatPhase::Stopped);
+        assert_eq!(cloud_phase(Some(BoatPhase::Resuming), "awake", State::Stopped), BoatPhase::Resuming);
+        assert_eq!(cloud_phase(Some(BoatPhase::Resuming), "saved", State::Stopped), BoatPhase::Resuming);
+        assert_eq!(cloud_phase(Some(BoatPhase::Stopped), "awake", State::Unknown), BoatPhase::Stopped);
+        assert_eq!(cloud_phase(None, "awake", State::Unknown), BoatPhase::Running);
+        assert_eq!(cloud_phase(Some(BoatPhase::Running), "paused", State::Unknown), BoatPhase::Stopped);
+        assert_eq!(cloud_phase(None, "deleted", State::Unknown), BoatPhase::Stopped);
     }
 
     #[test]
     fn a_sandbox_id_cannot_leave_its_path() {
-        assert!(valid_sandbox("bx_ab23cdef"));
-        assert!(!valid_sandbox("../stop"));
-        assert!(!valid_sandbox("a/b"));
-        assert!(!valid_sandbox(""));
+        assert!(cloud::valid_id("bx_ab23cdef"));
+        assert!(cloud::valid_id("6f1c2d3e-0000-4000-8000-000000000000"));
+        assert!(!cloud::valid_id("../stop"));
+        assert!(!cloud::valid_id("a/b"));
+        assert!(!cloud::valid_id(""));
     }
 
     /// An older build carries the mark back untouched, and one without it

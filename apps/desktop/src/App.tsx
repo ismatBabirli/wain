@@ -204,10 +204,12 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { CloudBaseNotice, CloudFailedNotice, CloudNotice } from "@/components/composer/CloudNotice";
+import { CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
+import CloudMachineChip from "@/components/CloudMachineChip";
+import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
-import { githubSlug, onCloud, setCloudFailure, useCloud, useCloudFailure, usePlacing } from "@/lib/cloud";
+import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
 import { pickable, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
@@ -366,6 +368,7 @@ function App() {
     runCheckout,
     setUseWorktree,
     handleSendMsg,
+    retryCloudStart,
     handleInterrupt,
     handleStopTask,
     queuedMessages,
@@ -545,12 +548,13 @@ function App() {
     }
   };
 
-  /// Sends what a failed cloud step left in the composer, as Enter would.
-  const retryCloud = () => {
+
+  /// Sends what the composer holds, as Enter would: the no-base notice's
+  /// Start anyway.
+  const sendComposer = () => {
     const trayKey = attachmentKey(selectedSessionId, composerCwd);
     const text = readDraft(composerKey).trim();
     const attachments = readAttachments(trayKey);
-    setCloudFailure(null);
     if (!text && !attachments.length) return;
     writeDraft(composerKey, "");
     clearAttachments(trayKey);
@@ -615,13 +619,13 @@ function App() {
   );
   // Stopped or waking, which a send can do something about, unlike offline.
   const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud);
-  const placing = usePlacing();
-  const cloudFailure = useCloudFailure();
+  // A saved Cloud task counting down to deletion, or one already deleted.
+  const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
   useCloud();
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
   const cloudTask = !selectedSessionId && onCloud(projects, projectPath);
-  const cloudRepo = cloudTask ? githubSlug(projects.find((p) => p.path === projectPath)?.remote) : null;
+  const cloudPick = useCloudPick(projects.find((p) => p.path === projectPath)?.remote);
   useEffect(restoreHeld, []);
   // A turn or a background task on that server, which auto-extend keeps alive.
   // Read off the live maps, which hold every session whatever the sidebar
@@ -4194,6 +4198,7 @@ function App() {
     onRespondPermission: handleRespondPermission,
     onAnswerQuestions: handleAnswerQuestions,
     onSendNow: handleInterrupt,
+    onRetryCloud: retryCloudStart,
   };
 
   /// A lit Diff or Files pick: the view on the picked session, its side
@@ -4690,6 +4695,8 @@ function App() {
               ? pickedRow && <PanelToggle onToggle={() => setPickedPr(null)} />
             : shownSession && (
                 <>
+                  {/* A Cloud task names its machine and its state (#256). */}
+                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} />
                   <PanelActions
                     // In the Files view alone: the file on screen, or the
                     // session's directory where no file is open.
@@ -4959,7 +4966,13 @@ function App() {
         // `shownSession`, like the rest of the layout: gated on the snapshot,
         // the composer came up under Files or Diff for as long as a transcript
         // took to load.
-        pageOpen || (shownSession && viewTab !== "chat") ? null : (
+        pageOpen || (shownSession && viewTab !== "chat") ? null : cloudBanner?.tone === "gone" ? (
+          <div className="px-4 pb-4">
+            <div className="mx-auto max-w-3xl">
+              <CloudBanner tone="gone" text={cloudBanner.text} />
+            </div>
+          </div>
+        ) : (
         <ChatInput
           onSend={(message, attachments) => void sendFromComposer(message, attachments)}
           commands={slashCommands}
@@ -5050,18 +5063,13 @@ function App() {
             ) : null
           }
           pending={
-            cloudFailure && cloudFailure.sessionId === selectedSessionId ? (
-              <CloudFailedNotice
-                message={cloudFailure.message}
-                onRetry={retryCloud}
-                onDismiss={() => setCloudFailure(null)}
-              />
-            ) : placing && !selectedSessionId ? (
-              <CloudNotice step={placing} />
-            ) : cloudTask && cloudRepo ? (
+            cloudBanner?.tone === "warn" ? (
+              <CloudBanner tone="warn" text={cloudBanner.text} />
+            ) : cloudTask && cloudPick ? (
               <CloudBaseNotice
-                repo={cloudRepo}
-                onStart={retryCloud}
+                repo={cloudPick.repo}
+                org={cloudPick.org.id}
+                onStart={sendComposer}
                 onOpenSettings={() => {
                   setSettingsTab("cloud");
                   setSettingsOpen(true);
@@ -5462,7 +5470,8 @@ function App() {
     />
     <SettingsReady onReady={setSettingsReady} />
     </MountOnce>
-    <WorktreeDialog
+    <CloudSettleDialog />
+      <WorktreeDialog
       prompt={worktreePrompt}
       onConfirm={(sessionId) => removeWorktree(sessionId)}
       onClose={() => setWorktreePrompt(null)}
