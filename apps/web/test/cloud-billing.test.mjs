@@ -678,16 +678,21 @@ describe("cloud billing", { skip }, () => {
     const fresh = await page.billingPage(OWNER, org, dodo);
     assert.deepEqual([fresh.termsAccepted, fresh.receipts, fresh.card, fresh.month.spent, fresh.payments], [false, [], null, false, true]);
 
-    await subscribed(org);
+    const start = new Date(Date.now() - 3 * DAY);
+    await subscribed(org, "plus", start);
     await paid(org, { credit: 2500 });
     await spent(org, 100);
     fake.cards.set((await account(org)).dodoCustomerId, [
       { payment_method_id: "pm_1", payment_method: "card", card: { last4_digits: "4242", card_network: "VISA", expiry_month: "8", expiry_year: "2028" } },
     ]);
     const month = new Date().toLocaleDateString("en-US", { month: "long", timeZone: "UTC" });
+    const first = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
+    // Named by Dodo's month, which started three days ago, unless that was the 1st.
+    const since = spend.day(start) === spend.day(first) ? month : `Since ${spend.day(start)}`;
     const mine = await page.billingPage(OWNER, org, dodo);
     assert.equal(mine.termsAccepted, true);
-    assert.deepEqual(mine.month, { title: `${month}: $1.00`, sizes: [{ name: "4 vCPU · 8 GB", hours: "0 h", cost: "$1.00" }], spent: true });
+    assert.deepEqual(mine.month, { title: `${since}: $1.00`, sizes: [{ name: "4 vCPU · 8 GB", hours: "0 h", cost: "$1.00" }], spent: true });
+    assert.equal(fresh.month.title, `${month}: $0.00`, "a Free org's month is the calendar's");
     assert.deepEqual(mine.receipts.map((r) => [r.label, r.amount]).sort(), [["Credit", "$25.00"], [`Plus, ${month}`, "$20.00"]]);
     assert.deepEqual(mine.card, { label: "Visa ····4242", expires: "08/28" });
 

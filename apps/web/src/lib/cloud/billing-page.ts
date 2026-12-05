@@ -41,13 +41,15 @@ async function cardOf(dodo: Dodo, customerId: string) {
 
 export async function billingPage(userId: string, orgId: string, dodo: Dodo | null = dodoFromEnv(), now = new Date()) {
   const summary = await planSummary(userId, orgId, now);
-  const from = summary.period ? new Date(summary.period.start) : month(now).from;
+  const calendar = month(now).from;
+  const from = summary.period ? new Date(summary.period.start) : calendar;
   const sizes = (await sizeSpend(orgId, from, now, now.getTime())).filter((s) => s.cents >= 0.5);
   const spentCents = sizes.reduce((sum, s) => sum + Math.round(s.cents), 0);
   const base = {
     summary,
     month: {
-      title: `${monthName(now)}: ${money(spentCents)}`,
+      // A paid plan's month is Dodo's, which can start on any day.
+      title: `${day(from) === day(calendar) ? monthName(now) : `Since ${day(from)}`}: ${money(spentCents)}`,
       sizes: sizes.map((s) => ({ name: s.name, hours: `${Math.round(s.seconds / 3600).toLocaleString("en-US")} h`, cost: money(Math.round(s.cents)) })),
       spent: spentCents > 0,
     },

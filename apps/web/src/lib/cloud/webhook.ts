@@ -164,9 +164,11 @@ export async function applyWebhook(dodo: Dodo, id: string, event: WebhookEvent, 
   };
   // An event for no org of Wain's is still recorded, so it is never looked at twice.
   const { applied, replaced } = await withBilling(orgId ?? `event:${id}`, apply);
+  // Counted first: a Dodo call below that throws gets the event redelivered,
+  // and a redelivery is a duplicate, which counts nothing.
+  if (applied === "applied" && orgId) await countPurchase(dodo, orgId, event, checkout).catch((e) => console.error(`cloud billing ${orgId}: not counted:`, e));
   if (replaced) await dodo.updateSubscription(replaced, { status: "cancelled" });
   if (cardCheck) await refundCardCheck(dodo, p.payment_id);
-  if (applied === "applied" && orgId) await countPurchase(dodo, orgId, event, checkout).catch((e) => console.error(`cloud billing ${orgId}: not counted:`, e));
   return applied;
 }
 
