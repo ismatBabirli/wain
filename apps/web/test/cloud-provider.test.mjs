@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { boatProvider } from "../src/lib/cloud/boat.ts";
 import { fakeProvider } from "../src/lib/cloud/fake.ts";
 import { instaboxProvider } from "../src/lib/cloud/instabox.ts";
+import { openBoat } from "./fake-boat.mjs";
 import { openInstabox } from "./fake-instabox.mjs";
 
 /// Every Wain Cloud provider against one contract, so a new provider is added
@@ -11,8 +13,9 @@ const PLAN = { image: "wain-cloud", port: 7417, idleSeconds: 900 };
 const FILES = [{ path: ".wain/serve-token", content: "t" }];
 
 /// A harness: the provider, a way to move a machine's state as its provider
-/// would, and `settle` for work left in the background.
-function contract(name, open) {
+/// would, and `settle` for work left in the background. `saves: false` is a
+/// provider that keeps no snapshots, whose machine keeps its disk instead.
+function contract(name, open, { saves = true } = {}) {
   describe(`${name} keeps the provider contract`, () => {
     let h;
     before(async () => (h = await open()));
@@ -55,7 +58,7 @@ function contract(name, open) {
       await h.settle();
     });
 
-    test("a snapshot is saved under its name, looked at, and deleted", async () => {
+    test("a snapshot is saved under its name, looked at, and deleted", { skip: !saves && "keeps no snapshots" }, async () => {
       h.setState(made.id, "running");
       assert.equal(await h.provider.snapshotState("wain-task-x"), null);
       const state = await h.provider.snapshot(await h.provider.get(made.id), "wain-task-x");
@@ -89,3 +92,5 @@ contract("fake", async () => {
 });
 
 contract("instabox", () => openInstabox({ instaboxProvider, plan: PLAN }));
+
+contract("boat", () => openBoat({ boatProvider, plan: { ...PLAN, image: "bsh_wain" } }), { saves: false });

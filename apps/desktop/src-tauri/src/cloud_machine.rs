@@ -120,7 +120,7 @@ async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport) -> R
     let answer = crate::http()
         .post(&url)
         .bearer_auth(cloud.secret.trim())
-        .json(&serde_json::json!({ "sandbox": sandbox, "busy": !report.idle, "idle": report }))
+        .json(&serde_json::json!({ "sandbox": sandbox, "busy": !report.idle, "idle": report, "disk": report.disk }))
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -175,6 +175,7 @@ mod tests {
                 Vec::new()
             },
             last: Default::default(),
+            disk: Some(crate::idle::Disk { used_bytes: 9 << 30, total_bytes: 10 << 30 }),
         }
     }
 
@@ -233,7 +234,10 @@ mod tests {
                     "lastActivityAt": "2026-12-03T10:00:00Z",
                     "busy": [{ "kind": "turn", "sessionId": "s1", "waiting": false }],
                     "last": { "agent": null, "terminal": null, "browser": null, "typing": null },
+                    "disk": { "usedBytes": 9u64 << 30, "totalBytes": 10u64 << 30 },
                 },
+                // Where the control plane reads it to grow the disk.
+                "disk": { "usedBytes": 9u64 << 30, "totalBytes": 10u64 << 30 },
             })
         );
         std::fs::remove_dir_all(&home).unwrap();

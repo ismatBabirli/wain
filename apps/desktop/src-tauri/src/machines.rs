@@ -153,7 +153,8 @@ async fn write(list: &[Saved]) -> Result<(), String> {
 /// bot's Tasks tab finds a task one hop further away.
 pub async fn sharing() -> Value {
     let on = crate::settings::read().await.share_machines;
-    let machines: Vec<Value> = relayed(on).await.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect();
+    let machines: Vec<Value> =
+        relayed(on).await.iter().map(|s| json!({ "id": s.id, "name": s.name, "cloud": s.cloud })).collect();
     json!({ "on": on, "machines": machines })
 }
 
@@ -167,9 +168,11 @@ async fn relayed(on: bool) -> Vec<Saved> {
 }
 
 /// [`relayed`]'s rule on a list in hand: every machine on with sharing on,
-/// else the ones in `tasks`, and never one turned off.
+/// else the ones in `tasks`, and never one turned off. A Wain Cloud task's
+/// machine always: it is the signed-in user's own task, which their phone
+/// reaches through this server whatever sharing says (#256).
 fn relayable(list: Vec<Saved>, on: bool, tasks: &std::collections::HashSet<String>) -> Vec<Saved> {
-    list.into_iter().filter(|s| !s.off && (on || tasks.contains(&s.id))).collect()
+    list.into_iter().filter(|s| !s.off && (on || tasks.contains(&s.id) || s.cloud.is_some())).collect()
 }
 
 /// The switch on Settings → Servers and `wain machine share`.
@@ -920,6 +923,8 @@ mod tests {
         let ids = |l: Vec<Saved>| l.into_iter().map(|s| s.id).collect::<Vec<_>>();
         assert_eq!(ids(relayable(list(), false, &tasks)), ["task"]);
         assert_eq!(ids(relayable(list(), true, &Default::default())), ["task", "idle"]);
+        let cloud = Saved { cloud: Some("6f1c".into()), ..saved("cloud", false) };
+        assert_eq!(ids(relayable(vec![cloud], false, &Default::default())), ["cloud"], "a Cloud task's machine is always the user's own");
     }
 
     /// A stopped machine's tasks can't be settled, so unsettled alone says

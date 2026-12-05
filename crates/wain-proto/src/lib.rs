@@ -67,8 +67,11 @@ pub mod login;
 /// answers like success. v37 added `github_token`, a Wain Cloud machine's
 /// GitHub token for git and `gh`, which an older server reads as a broken CLI.
 /// v38 added `wain notify` and `wain session for-user`, which an older app
-/// reads as a broken CLI, and v39 `wain terminal`.
-pub const PROTOCOL_VERSION: u32 = 39;
+/// reads as a broken CLI. v39 added `cloud` on `on_machine`, the size and
+/// payer of a `--machine cloud` task: an older app ignores it and starts the
+/// default size, billed to whichever org it guesses, which answers like success.
+/// v41 added `wain terminal` (v40 is the Cloud bots PR's).
+pub const PROTOCOL_VERSION: u32 = 41;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -149,6 +152,7 @@ impl Request {
             Request::SetRemoteAccess(_) => 11,
             // Its inner request's too: an older app parses that inner request
             // and drops fields it does not know before passing it on.
+            Request::OnMachine(on) if on.cloud.is_some() => on.request.version().max(39),
             Request::OnMachine(on) => on.request.version().max(12),
             Request::AddVideo(_) => 13,
             Request::ShareMachines(_) => 14,
@@ -184,7 +188,7 @@ impl Request {
             Request::SetBotGroup(_) => 34,
             Request::GithubToken => 37,
             Request::SetChatNotify(_) | Request::ListChatNotify | Request::ForUser(_) => 38,
-            Request::Terminal(_) => 39,
+            Request::Terminal(_) => 41,
         }
     }
 }
@@ -766,6 +770,20 @@ pub struct OnMachine {
     /// connected machine and this one.
     pub machine: String,
     pub request: Box<Request>,
+    /// `--size` and `--org` for `--machine cloud` (#256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudPick>,
+}
+
+/// A Wain Cloud task's size (`4cpu-8gb`) and the org that pays, by name, slug
+/// or id; each left out takes the one last picked.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPick {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 /// Remote access on or off: the server's own listener behind a public
@@ -1946,8 +1964,15 @@ mod tests {
         let elsewhere = Request::OnMachine(OnMachine {
             machine: "vps".into(),
             request: Box::new(Request::ListSessions(Default::default())),
+            cloud: None,
         });
         assert_eq!(Envelope::new(elsewhere.clone()).v, 12);
+        let sized = Request::OnMachine(OnMachine {
+            machine: "cloud".into(),
+            request: Box::new(Request::CreateSession(Default::default())),
+            cloud: Some(CloudPick { size: Some("8cpu-16gb".into()), org: None }),
+        });
+        assert_eq!(Envelope::new(sized.clone()).v, 39);
         // A newer request sent elsewhere keeps its own version, or an older
         // app would drop what it cannot read and pass the rest on.
         let stanced_elsewhere = Request::OnMachine(OnMachine {
@@ -1956,6 +1981,7 @@ mod tests {
                 permission_mode: Some("plan".into()),
                 ..Default::default()
             })),
+            cloud: None,
         });
         assert_eq!(Envelope::new(stanced_elsewhere).v, 32);
         let video = Request::AddVideo(AddVideo { session_id: "s".into(), path: "/v.mov".into(), name: None });
@@ -2066,7 +2092,7 @@ mod tests {
             assert_eq!(Envelope::new(request.clone()).v, 38, "{request:?}");
         }
         let terminal = Request::Terminal(TerminalRequest { session_id: "s".into(), action: TerminalAction::List });
-        assert_eq!(Envelope::new(terminal.clone()).v, 39);
+        assert_eq!(Envelope::new(terminal.clone()).v, 41);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -2089,7 +2115,7 @@ mod tests {
             .chain(&grouped)
             .chain([&templated, &routed, &github])
             .chain(&notify)
-            .chain([&terminal])
+            .chain([&sized, &terminal])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));
@@ -2111,7 +2137,7 @@ mod tests {
         let line = encode_line(&Envelope::new(Request::Terminal(TerminalRequest { session_id: "s".into(), action: run }))).unwrap();
         assert_eq!(
             line.trim(),
-            r#"{"v":39,"cmd":"terminal","sessionId":"s","action":{"action":"run","terminal":"2","command":"pnpm dev","new":false,"waitFor":"ready","waitExit":false}}"#
+            r#"{"v":41,"cmd":"terminal","sessionId":"s","action":{"action":"run","terminal":"2","command":"pnpm dev","new":false,"waitFor":"ready","waitExit":false}}"#
         );
         let back: Envelope = serde_json::from_str(&line).unwrap();
         assert!(matches!(back.request, Request::Terminal(TerminalRequest { action: TerminalAction::Run { .. }, .. })));
@@ -2131,7 +2157,7 @@ mod tests {
     #[test]
     fn a_request_on_another_machine_round_trips() {
         let send = Request::SendMessage(SendMessage { session_id: "s".into(), prompt: "hi".into(), from_session_id: None });
-        let line = encode_line(&Envelope::new(Request::OnMachine(OnMachine { machine: "vps".into(), request: Box::new(send) }))).unwrap();
+        let line = encode_line(&Envelope::new(Request::OnMachine(OnMachine { machine: "vps".into(), request: Box::new(send), cloud: None }))).unwrap();
         let back: Envelope = serde_json::from_str(&line).unwrap();
         let Request::OnMachine(on) = back.request else { panic!("wrong variant") };
         assert_eq!(on.machine, "vps");

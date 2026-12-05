@@ -149,7 +149,7 @@ import { cycledModels } from "@/lib/starredModels";
 import ViewTabs, { closeActiveTab, ItemTab, type ViewTab } from "@/components/layout/ViewTabs";
 import ShortcutKeys from "@/components/ShortcutKeys";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { attachmentKey, clearAttachments, pickAttachments, readAttachments, restoreAttachments } from "@/hooks/useAttachments";
+import { attachmentKey, clearAttachments, pickAttachments, restoreAttachments } from "@/hooks/useAttachments";
 import { useCodeTheme } from "@/hooks/useCodeTheme";
 import { docsFor, filesDocKey, isDirty, refreshActiveDoc, saveActiveDoc, saveDoc, useDocs } from "@/hooks/useDocs";
 import { isMarkdownPath } from "@/lib/markdown";
@@ -204,10 +204,12 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { CloudFailedNotice, CloudNotice } from "@/components/composer/CloudNotice";
+import { CloudBanner } from "@/components/composer/CloudNotice";
+import CloudMachineChip from "@/components/CloudMachineChip";
+import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
-import { onCloud, setCloudFailure, useCloud, useCloudFailure, usePlacing } from "@/lib/cloud";
+import { machineBanner, machineOf, onCloud, useCloud } from "@/lib/cloud";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
 import { pickable, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
@@ -366,6 +368,7 @@ function App() {
     runCheckout,
     setUseWorktree,
     handleSendMsg,
+    retryCloudStart,
     handleInterrupt,
     handleStopTask,
     queuedMessages,
@@ -545,17 +548,6 @@ function App() {
     }
   };
 
-  /// Sends what a failed cloud step left in the composer, as Enter would.
-  const retryCloud = () => {
-    const trayKey = attachmentKey(selectedSessionId, composerCwd);
-    const text = readDraft(composerKey).trim();
-    const attachments = readAttachments(trayKey);
-    setCloudFailure(null);
-    if (!text && !attachments.length) return;
-    writeDraft(composerKey, "");
-    clearAttachments(trayKey);
-    void sendFromComposer(text, attachments);
-  };
 
   // ⌘S inside a draft has nothing to do, so the "Changes auto-saved" hint
   // lights up for a moment to say why.
@@ -615,8 +607,8 @@ function App() {
   );
   // Stopped or waking, which a send can do something about, unlike offline.
   const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud);
-  const placing = usePlacing();
-  const cloudFailure = useCloudFailure();
+  // A saved Cloud task counting down to deletion, or one already deleted.
+  const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
   useCloud();
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
@@ -4193,6 +4185,7 @@ function App() {
     onRespondPermission: handleRespondPermission,
     onAnswerQuestions: handleAnswerQuestions,
     onSendNow: handleInterrupt,
+    onRetryCloud: retryCloudStart,
   };
 
   /// A lit Diff or Files pick: the view on the picked session, its side
@@ -4689,6 +4682,8 @@ function App() {
               ? pickedRow && <PanelToggle onToggle={() => setPickedPr(null)} />
             : shownSession && (
                 <>
+                  {/* A Cloud task names its machine and its state (#256). */}
+                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} />
                   <PanelActions
                     // In the Files view alone: the file on screen, or the
                     // session's directory where no file is open.
@@ -4958,7 +4953,13 @@ function App() {
         // `shownSession`, like the rest of the layout: gated on the snapshot,
         // the composer came up under Files or Diff for as long as a transcript
         // took to load.
-        pageOpen || (shownSession && viewTab !== "chat") ? null : (
+        pageOpen || (shownSession && viewTab !== "chat") ? null : cloudBanner?.tone === "gone" ? (
+          <div className="px-4 pb-4">
+            <div className="mx-auto max-w-3xl">
+              <CloudBanner tone="gone" text={cloudBanner.text} />
+            </div>
+          </div>
+        ) : (
         <ChatInput
           onSend={(message, attachments) => void sendFromComposer(message, attachments)}
           commands={slashCommands}
@@ -5049,14 +5050,8 @@ function App() {
             ) : null
           }
           pending={
-            cloudFailure && cloudFailure.sessionId === selectedSessionId ? (
-              <CloudFailedNotice
-                message={cloudFailure.message}
-                onRetry={retryCloud}
-                onDismiss={() => setCloudFailure(null)}
-              />
-            ) : placing && !selectedSessionId ? (
-              <CloudNotice step={placing} />
+            cloudBanner?.tone === "warn" ? (
+              <CloudBanner tone="warn" text={cloudBanner.text} />
             ) : sleepingBoat ? (
               <BoatNotice server={sleepingBoat} />
             ) : selectedSession && harness !== selectedSession.harness ? (
@@ -5452,7 +5447,8 @@ function App() {
     />
     <SettingsReady onReady={setSettingsReady} />
     </MountOnce>
-    <WorktreeDialog
+    <CloudSettleDialog />
+      <WorktreeDialog
       prompt={worktreePrompt}
       onConfirm={(sessionId) => removeWorktree(sessionId)}
       onClose={() => setWorktreePrompt(null)}
