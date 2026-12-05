@@ -371,6 +371,7 @@ const RENDERS = new Set([
   "browser_login_answered",
   "restart_cut",
   "notify_set",
+  "cloud_github_lost",
 ]);
 
 /// A card a newer one replaced closes silently: the newer card is the row.
@@ -727,12 +728,13 @@ function groupTurns(events: AgentEvent[], subagentIds: Set<string>): Turn[] {
       continue;
     }
 
-    // Where a secret went, and what a restart did to the turn, are always in
-    // view, never folded behind tool calls.
+    // Where a secret went, what a restart did to the turn, and a Cloud
+    // machine losing GitHub are always in view, never folded behind tool calls.
     if (
       event.payload.type === "merge_card" ||
       event.payload.type === "issue_card" ||
       event.payload.type === "restart_cut" ||
+      event.payload.type === "cloud_github_lost" ||
       drawsSecretLine(event.payload)
     ) {
       current.cards.push(event);

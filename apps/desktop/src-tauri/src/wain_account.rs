@@ -169,8 +169,9 @@ pub async fn signed_in_user() -> Option<WainUser> {
     read().await.map(|h| h.user)
 }
 
-/// The account this server is signed in with, for a call it makes as the
-/// user: a bot's own Cloud machine (#258).
+/// The app's sign-in, for a call made to the site on the reader's behalf:
+/// Settings → Cloud's reads, which every client asks this server for, and a
+/// bot's own Cloud machine (#258).
 pub(crate) async fn held() -> Option<Held> {
     let _file = FILE.lock().await;
     read().await

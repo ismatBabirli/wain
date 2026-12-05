@@ -1398,7 +1398,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::RequestSecret(ask) => crate::secrets::request(ask, app).await,
         Request::SecretPath(secret) => crate::secrets::path_of(&secret.name).await,
         Request::ListSecrets => crate::secrets::list().await,
-        Request::GithubToken(token) => crate::cloud_github::github_token(token.repo)
+        Request::GithubToken(token) => crate::cloud_github::github_token(token.repo, app)
             .await
             .map(|(token, expires_at)| Response::GithubToken { token, expires_at }),
         request @ (Request::ListTranscription
