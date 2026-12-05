@@ -10,6 +10,7 @@ enum SettingsPage: Hashable {
     case servers
     case cloud
     case cloudRepos(CloudReposPage)
+    case cloudSpenders(CloudSpendersPage)
     case dictation
     case notifications
     case privacy
@@ -31,7 +32,9 @@ struct SettingsView: View {
     /// not answered yet, Settings has no Cloud at all.
     @State private var cloud = false
 
-    init(focus: UUID?) { _path = State(initialValue: focus.map { [.server($0)] } ?? []) }
+    init(focus: UUID?, cloud: Bool = false) {
+        _path = State(initialValue: cloud ? [.cloud] : focus.map { [.server($0)] } ?? [])
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -106,6 +109,7 @@ struct SettingsView: View {
                         .navigationBarTitleDisplayMode(.inline)
                 case .cloud: CloudSettings()
                 case .cloudRepos(let page): CloudRepos(page: page)
+                case .cloudSpenders(let page): CloudSpenders(page: page)
                 case .dictation: DictationSettings()
                 case .notifications: NotificationSettings()
                 case .privacy: PrivacySettings()

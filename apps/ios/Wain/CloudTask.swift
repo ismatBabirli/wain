@@ -28,6 +28,11 @@ struct CloudOrg: Decodable, Hashable, Identifiable {
     let plan: Plan?
     let trial: Trial?
     let leftCents: Double?
+    /// `cloud_orgs`' alone: the org's path on the site, and whether the reader manages it.
+    var slug: String?
+    var manage: Bool?
+    /// At the 80% warning (#255): the machine menu's Cloud row says "80% used".
+    var low: Bool?
     /// Sizes past the plan, with the line each shows ("Plus and up").
     let blocked: [String: String]?
     let refused: CloudRefusal?
@@ -93,6 +98,8 @@ struct CloudRow: Equatable {
     /// The repo's owner is held by none of the reader's orgs: Connect GitHub.
     let connect: Bool
     let org: CloudOrg?
+    /// At 80%: the row names the org alone, and "80% used" sits at its end.
+    var low = false
 }
 
 /// The words every Cloud surface draws, kept apart from the views so both phones agree.
@@ -173,6 +180,7 @@ enum CloudText {
             ?? orgs.first { held.contains($0.id) } ?? orgs.first { $0.refused == nil } ?? orgs.first
         guard let org else { return nil }
         if let refused = org.refused { return CloudRow(line: refused.message, greyed: true, connect: false, org: org) }
+        if org.low == true { return CloudRow(line: org.name, greyed: false, connect: false, org: org, low: true) }
         return CloudRow(line: "\(org.name) · \(dollars(org.leftCents ?? 0)) left", greyed: false, connect: false, org: org)
     }
 

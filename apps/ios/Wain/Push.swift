@@ -16,6 +16,10 @@ final class Push: NSObject, UNUserNotificationCenterDelegate {
 
     /// A chat a tapped alert asks to open, taken by the root view.
     var opening: SessionKey?
+    /// The org a tapped Cloud warning names (#255), which opens Settings → Cloud on it.
+    var openingCloud: String?
+    /// A Cloud warning's session: `cloud:<org>:<warning>`, never a chat.
+    static let cloudSession = "cloud:"
     /// The chat on screen, which raises no banner of its own, and whose server holds its push.
     @ObservationIgnored var viewing: SessionKey? { didSet { if viewing != oldValue { report() } } }
     /// The app in front: only then is the chat on screen one the reader sees.
@@ -206,7 +210,11 @@ final class Push: NSObject, UNUserNotificationCenterDelegate {
         var args: [String: JSON] = ["sessionId": .string(alert.session)]
         switch action {
         case UNNotificationDefaultActionIdentifier:
-            opening = alert.key
+            if alert.session.hasPrefix(Self.cloudSession) {
+                openingCloud = alert.session.dropFirst(Self.cloudSession.count).split(separator: ":").first.map(String.init)
+            } else {
+                opening = alert.key
+            }
             return
         case "allow", "deny":
             guard let request = alert.request, let option = action == "allow" ? alert.allow : alert.deny else { return }
