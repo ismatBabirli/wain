@@ -206,8 +206,7 @@ final class SecretCardTests: XCTestCase {
         let mode = env["WAIN_SEVERAL"] ?? "local"
         attach("several-\(mode)-opens")
         if mode == "large" {
-            for _ in 0..<4 { app.swipeDown() }
-            sleep(1)
+            nudge(to: app.frame.height * 0.45)
             attach("several-large-top")
         }
         let decline = env["WAIN_ANSWER"] == "decline"
@@ -226,16 +225,15 @@ final class SecretCardTests: XCTestCase {
         webhook.typeText("made-up-webhook-value")
         element("Save to Vault, STRIPE_WEBHOOK_SECRET").tap()
         if mode == "large" {
-            for _ in 0..<4 { app.swipeUp() }
-            sleep(1)
+            nudge(app.buttons["Share"].firstMatch, to: app.frame.height * 0.6)
             attach("several-large-foot")
         } else {
-            nudgeDown()
+            nudge()
             attach("several-\(mode)-filled")
         }
         if mode == "local" {
             element("Decline REVENUECAT_API_KEY").tap()
-            nudgeDown()
+            nudge()
             attach("several-local-declined")
             element("Use saved STRIPE_SECRET_KEY, or pick another").tap()
             XCTAssertTrue(app.navigationBars["Saved secrets"].waitForExistence(timeout: 5), "no picker sheet")
@@ -258,6 +256,8 @@ final class SecretCardTests: XCTestCase {
             attach("several-local-sharing")
             FileManager.default.createFile(atPath: "\(signals)/cont", contents: nil)
         } else {
+            // At the largest text the keyboard covers Share.
+            if mode == "large" { nudge(app.buttons["Share"].firstMatch, to: app.frame.height * 0.6) }
             app.buttons["Share"].tap()
         }
         expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: webhook)
@@ -270,23 +270,26 @@ final class SecretCardTests: XCTestCase {
         attach("several-\(mode)-answered")
     }
 
-    /// Puts the keyboard away and drags the chat so the card's heading sits at `y`. Both drags
+    /// Puts the keyboard away and drags the chat so `head`, the card's heading unless named, sits at `y`. Both drags
     /// start in the margin beside the card, where a press hits nothing; iOS blanks the keyboard
     /// out of screenshots while a secure field has it, so it must go first.
-    private func nudgeDown(to y: CGFloat = 190) {
+    private func nudge(_ head: XCUIElement? = nil, to y: CGFloat = 190) {
         let edge = app.coordinate(withNormalizedOffset: .zero)
         if app.keyboards.count > 0 {
             let from = edge.withOffset(CGVector(dx: 6, dy: app.frame.height * 0.3))
             from.press(forDuration: 0.05, thenDragTo: edge.withOffset(CGVector(dx: 6, dy: app.frame.height * 0.97)))
             sleep(1)
         }
-        let head = app.staticTexts["Payment keys"].firstMatch
-        let dy = y - head.frame.midY
-        if head.exists, abs(dy) > 12 {
+        let head = head ?? app.staticTexts["Payment keys"].firstMatch
+        // A drag stays on screen, so a long way goes in steps.
+        let step = app.frame.height * 0.4
+        for _ in 0..<4 {
+            let dy = y - head.frame.midY
+            guard head.exists, abs(dy) > 12 else { break }
             let from = edge.withOffset(CGVector(dx: 6, dy: app.frame.height * 0.5))
-            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: dy)))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: max(-step, min(step, dy)))))
+            sleep(1)
         }
-        sleep(1)
     }
 
     private func attach(_ name: String) {

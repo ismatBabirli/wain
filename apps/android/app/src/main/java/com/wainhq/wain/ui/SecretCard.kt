@@ -461,7 +461,7 @@ private fun GroupRow(
         return
     }
     Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        NameLine(4.dp, name = { Text(ask.name, style = nameStyle.copy(color = Wain.text)) }) {
+        NameLine(4.dp, wrap = ask.closest == null, name = { Text(ask.name, style = nameStyle.copy(color = Wain.text)) }) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 // On the name's line, so the field keeps the row's whole width.
                 if (ask.closest != null) RowLink(if (field.pasting) "Use saved" else "Paste a new one", strong = false, enabled = !busy) {
@@ -525,18 +525,19 @@ private fun GroupRow(
 }
 
 /**
- * The name beside what follows it while 150dp of name still fits there, the name taking the rest
- * and wrapping inside it; otherwise what follows drops to its own line, at the end. At 200% text a
- * name and "Paste a new one" no longer share a line.
+ * The name beside what follows it while it fits there whole, or, with [wrap], while 150dp of it
+ * still fits, the name taking the rest and wrapping inside it; otherwise what follows drops to its
+ * own line, at the end. A link never splits a name, as on the iPhone; a lone × does, as drawn.
  */
 @Composable
-private fun NameLine(gap: Dp, modifier: Modifier = Modifier, name: @Composable () -> Unit, trailing: @Composable () -> Unit) {
+private fun NameLine(gap: Dp, modifier: Modifier = Modifier, wrap: Boolean = true, name: @Composable () -> Unit, trailing: @Composable () -> Unit) {
     Layout(listOf(name, trailing), modifier.fillMaxWidth()) { (n, t), c ->
         val width = c.maxWidth
         val end = t.first().measure(Constraints(maxWidth = width))
         val g = gap.roundToPx()
-        val one = 150.dp.roundToPx() + g + end.width <= width
-        val nameWidth = if (one) width - g - end.width else width
+        val room = width - g - end.width
+        val one = n.first().maxIntrinsicWidth(Constraints.Infinity) <= room || (wrap && 150.dp.roundToPx() <= room)
+        val nameWidth = if (one) room else width
         val text = n.first().measure(Constraints.fixedWidth(nameWidth))
         val height = if (one) maxOf(text.height, end.height) else text.height + end.height
         layout(width, height) {
