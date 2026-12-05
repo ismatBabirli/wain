@@ -24,7 +24,8 @@ import { botSections, groupsOn, refreshBots, serverOfBot, useBots } from "@/lib/
 import { sizeLabel, useBotCloudState } from "@/lib/cloud";
 import { botCloudShown, cloudBotMachine, resizeCloudBot, type BotCloudPick, type CloudBotAsk } from "@/lib/cloudBots";
 import { stanceFor } from "@/lib/permission";
-import { serverName, useServers } from "@/lib/servers";
+import { resumeBoat } from "@/lib/boat";
+import { serverConnected, serverName, useServers, wokenBySend } from "@/lib/servers";
 import { invoke, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type {
@@ -162,8 +163,9 @@ export default function NewBotDialog({
   };
 
   const save = async (bot: Bot, restart = false) => {
-    if (!(await resize(restart))) return false;
     const at = serverOfBot(bot);
+    // A paused bot's machine is asked back first, as a send would.
+    if (wokenBySend(at) && !serverConnected(at)) await resumeBoat(at);
     const stance = harness && stanceFor(harness, permissionMode);
     const moved = harness && seeded.current !== null && stance !== stanceFor(harness, seeded.current);
     // Sent only when changed, and empty to take it out, as `edit_bot` reads it.
@@ -175,7 +177,8 @@ export default function NewBotDialog({
     );
     await refreshBots(at);
     if (regrouped && group) trackFeature("bot_grouped");
-    return true;
+    // Last: a resize restarts the machine, and nothing reaches it until it is back.
+    return resize(restart);
   };
 
   const create = async () => {

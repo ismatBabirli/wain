@@ -1530,7 +1530,8 @@ function App() {
   const startAsks = useRef(new Map<string, CloudBotAsk>());
   // What the reader sent while a start ran, sent once that bot's chat is on
   // screen: at once if they waited, else when they next open it.
-  const [heldSend, setHeldSend] = useState<{ path: string; text: string } | null>(null);
+  // Keyed by bot path, since two starts can finish while neither is on screen.
+  const [heldSends, setHeldSends] = useState<Record<string, string>>({});
 
   const runBotStart = async (key: string) => {
     const ask = startAsks.current.get(key);
@@ -1539,7 +1540,7 @@ function App() {
     if (!done) return;
     startAsks.current.delete(key);
     const held = endBotStart(key)?.held;
-    if (held) setHeldSend({ path: done.bot.path, text: held });
+    if (held) setHeldSends((h) => ({ ...h, [done.bot.path]: held }));
     if (openStartRef.current !== key) return;
     setOpenStart(null);
     const chat = done.chat;
@@ -4021,13 +4022,14 @@ function App() {
   // The message held through a start goes once that bot's chat is on screen;
   // a turn already running queues it.
   useEffect(() => {
-    if (!heldSend) return;
-    if ((shownSession ? selectedBot?.path : newBot?.path) !== heldSend.path) return;
-    setHeldSend(null);
-    void handleSendMsg(heldSend.text);
+    const path = shownSession ? selectedBot?.path : newBot?.path;
+    const text = path && heldSends[path];
+    if (!text) return;
+    setHeldSends(({ [path]: _, ...rest }) => rest);
+    void handleSendMsg(text);
     // `handleSendMsg` is rebuilt every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [heldSend, shownSession, selectedBot?.path, newBot?.path]);
+  }, [heldSends, shownSession, selectedBot?.path, newBot?.path]);
   // Onboarding (#1421) introduces Wain Bot and ends in its chat.
   const wainBot = bots.find((b) => b.welcome) ?? bots[0];
   const onWainBot =

@@ -330,8 +330,13 @@ async function answer(cmd: string, a: Record<string, unknown>, server: string): 
     }
     case "resize_cloud_bot":
       if (BUSY && !a.restart) return { busy: "Designer is working. Restart its machine now?" };
-      servers = servers.map((s) => (s.cloudMachine?.id === a.id ? { ...s, cloudMachine: { ...s.cloudMachine!, size: String(a.size) } } : s));
+      // The machine restarts at the new size: nothing reaches it until it is back.
+      servers = servers.map((s) => (s.cloudMachine?.id === a.id ? { ...s, status: "connecting", cloudMachine: { ...s.cloudMachine!, size: String(a.size) } } : s));
       serversChanged();
+      setTimeout(() => {
+        servers = servers.map((s) => (s.cloudMachine?.id === a.id ? { ...s, status: "connected" } : s));
+        serversChanged();
+      }, 4000 * PACE);
       return {};
     case "edit_bot": {
       const at = mine.findIndex((b) => b.id === a.id);
@@ -380,6 +385,9 @@ mockConvertFileSrc("macos");
 mockIPC(
   async (cmd, args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    const to = cmd === "server_invoke" ? servers.find((s) => s.id === a.server) : undefined;
+    // As `server_invoke` answers a machine still starting or restarting.
+    if (to?.status === "connecting") throw `${to.name} is not connected`;
     return cmd === "server_invoke"
       ? answer(String(a.cmd), (a.args ?? {}) as Record<string, unknown>, String(a.server ?? LOCAL))
       : answer(cmd, a, LOCAL);
