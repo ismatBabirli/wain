@@ -14,19 +14,24 @@ import java.util.concurrent.ConcurrentHashMap
  * Takes back the newest prompt still queued for a running turn and puts its text in the
  * composer, after whatever is typed there: the desktop's Esc. Null back means the flush won, or
  * the queue died with its child, so the bubble drawn is one the server no longer holds.
+ * Runs on the store's scope: the server drops the prompt either way, so a screen closed
+ * mid-call must not take its words with it.
  */
-suspend fun Store.cancelQueued(key: SessionKey) {
-    try {
-        val cancelled = decodeOrNull<Queued>(call(key.server, "cancel_queued", jsonOf("sessionId" to key.id)))
-        if (cancelled == null) {
-            queued.remove(key)
-        } else {
-            queued[key] = queued[key].orEmpty().filter { it.id != cancelled.id }
-            val before = drafts[key].orEmpty()
-            drafts[key] = if (before.isBlank()) cancelled.text else "$before\n${cancelled.text}"
+fun Store.cancelQueued(key: SessionKey, done: () -> Unit = {}) {
+    scope.launch {
+        try {
+            val cancelled = decodeOrNull<Queued>(call(key.server, "cancel_queued", jsonOf("sessionId" to key.id)))
+            if (cancelled == null) {
+                queued.remove(key)
+            } else {
+                queued[key] = queued[key].orEmpty().filter { it.id != cancelled.id }
+                val before = drafts[key].orEmpty()
+                drafts[key] = if (before.isBlank()) cancelled.text else "$before\n${cancelled.text}"
+            }
+        } catch (e: Exception) {
+            lastError = e.message
         }
-    } catch (e: Exception) {
-        lastError = e.message
+        done()
     }
 }
 

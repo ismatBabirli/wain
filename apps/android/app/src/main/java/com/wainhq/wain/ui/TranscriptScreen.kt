@@ -42,7 +42,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -65,7 +64,6 @@ import com.wainhq.wain.model.plural
 import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.store.cancelQueued
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** One task's transcript, live, with the reply dock at its foot. */
 @Composable
@@ -84,7 +82,6 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     var showingRuns by remember { mutableStateOf(false) }
     var subagent by remember { mutableStateOf<String?>(null) }
     var assistTop by remember { mutableFloatStateOf(0f) }
-    val scope = rememberCoroutineScope()
     // One take-back at a time: a second tap before the answer would take the next prompt back too.
     var cancelling by remember(key) { mutableStateOf(false) }
 
@@ -162,7 +159,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                         queued.reversed().forEach { q ->
                             val cancel = if (q != queued.last() || cancelling) null else ({
                                 cancelling = true
-                                scope.launch { store.cancelQueued(key); cancelling = false }
+                                store.cancelQueued(key) { cancelling = false }
                                 Unit
                             })
                             item("queued-${q.id}") { MaxWidth { UserBubble(TurnPrompt(q.text, null, emptyList()), queued = true, cancel = cancel) } }
