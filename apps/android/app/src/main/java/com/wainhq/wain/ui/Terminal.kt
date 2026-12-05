@@ -568,7 +568,8 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     }
 
     Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
-        if (selecting && signIn == null) SelectionBar(::addToChat) { selection?.clearSelection() }
+        // Off the terminal's own flag: a private one outlives its start, which lives in memory alone.
+        if (selecting && info?.isPrivate != true) SelectionBar(::addToChat) { selection?.clearSelection() }
         else TopBar(key, info, signIn, landscape, link, keyboard, close, { keyboard = !keyboard }, { switching = true }, if (talkBack) ::readAsText else null)
         if (link != Link.Up) LinkBanner(store.name(key.server), link) { store.retry(key.server) }
         Box(

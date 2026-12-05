@@ -307,7 +307,7 @@ struct TerminalScreen: View {
             if link != .up { linkBanner }
             TerminalHost(model: host, key: key, id: id, live: link == .up && info?.isEnded == false,
                          driving: info.map(drivesHere) ?? true, size: info.map { ($0.cols, $0.rows) },
-                         openLink: openLink, paste: paste, addToChat: signIn == nil ? addToChat : nil)
+                         openLink: openLink, paste: paste, addToChat: info?.isPrivate == true ? nil : addToChat)
                 .id(id)
                 .accessibilityIdentifier("terminal")
                 .opacity(link == .up ? 1 : 0.45)
