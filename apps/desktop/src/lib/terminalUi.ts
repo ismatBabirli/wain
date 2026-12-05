@@ -4,7 +4,7 @@ import { readLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import { trackTerminal } from "@/lib/analytics";
 import { channel } from "@/lib/channel";
 import type { ScreenPrefs } from "@/lib/terminalScreen";
-import { keepTerminal, openTerminal } from "@/lib/terminals";
+import { keepTerminal, openTerminal, terminal } from "@/lib/terminals";
 import { LOCAL } from "@/lib/transport";
 
 /// Settings → Terminal. `fontStep` moves the size away from Wain's zoom,
@@ -96,13 +96,25 @@ export function screenPrefs(s: TerminalSettings): ScreenPrefs {
 const places = new Map<string, "tab" | "drawer">();
 const placesChanged = channel<void>();
 
+/// Where `id` is drawn: a tab wherever its session draws no drawer, so
+/// a drawer terminal there is never left with nowhere to show.
 export function placeOf(id: string): "tab" | "drawer" {
   let p = places.get(id);
   if (!p) {
     p = settings.place;
     places.set(id, p);
   }
-  return p;
+  const sessionId = terminal(id)?.sessionId;
+  return p === "drawer" && sessionId && drawerless(sessionId) ? "tab" : p;
+}
+
+let drawerless: (sessionId: string) => boolean = () => false;
+
+/// A bot chat and a split draw no drawer; App answers which sessions those are.
+export function setDrawerless(answer: (sessionId: string) => boolean) {
+  drawerless = answer;
+  placeVersion++;
+  placesChanged.emit();
 }
 
 export function setPlace(id: string, place: "tab" | "drawer") {

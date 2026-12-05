@@ -1058,7 +1058,7 @@ function TerminalRows() {
       </Section>
       <Notes>
         <Note>{open ? `${open} opens a terminal. ` : ""}It starts in the task's folder with your login shell.</Note>
-        <Note>Hide secrets changes only what is drawn. The agent still reads the real output.</Note>
+        <Note>Hide secrets changes only what is drawn. What the agent reads has secrets masked either way.</Note>
       </Notes>
     </>
   );

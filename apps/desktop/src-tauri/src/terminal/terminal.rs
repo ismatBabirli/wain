@@ -524,9 +524,9 @@ impl Inner {
         self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE) || self.user_line_dirty()
     }
 
-    fn start_command(&mut self, text: Option<String>) -> bool {
+    fn start_command(&mut self, text: Option<String>, fx: &mut Effects) {
         if self.command.is_some() {
-            return false;
+            return;
         }
         let pending = self.pending.take();
         let by = if pending.is_some() { Who::Agent } else { Who::User };
@@ -551,10 +551,12 @@ impl Inner {
         self.at_prompt = false;
         self.user_typed = false;
         // They describe the last command to finish. One a restart cuts off
-        // never finishes, and the one before's failure would read as its own.
+        // never finishes, and the one before's failure would read as its own,
+        // so the clearing is saved too.
         self.meta.last_command = None;
         self.meta.last_exit = None;
-        true
+        fx.changed = true;
+        fx.meta = true;
     }
 
     /// Closes the running command, leaving what the caller must do outside the lock.
@@ -628,7 +630,14 @@ impl Inner {
             // Fed up to the mark, so one it leaves sits where the shell said.
             self.feed(&chunk[fed..at]);
             fed = at;
-            fx.changed |= !self.integrated;
+            if !self.integrated {
+                // The shell's first mark: what the probe took for a command
+                // before it was the shell starting up, and no mark will end it.
+                if self.command.as_ref().is_some_and(|c| c.by == Who::User) {
+                    self.command = None;
+                }
+                fx.changed = true;
+            }
             self.integrated = true;
             match mark {
                 ShellMark::PromptStart => {
@@ -645,7 +654,7 @@ impl Inner {
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
                 ShellMark::CommandStart => {
                     let line = self.next_line.take();
-                    fx.changed |= self.start_command(line);
+                    self.start_command(line, fx);
                 }
                 ShellMark::CommandEnd(code) => self.finish_command(id, code, fx),
             }
@@ -1277,13 +1286,13 @@ async fn poll() {
                 let id = term.id.clone();
                 if !inner.integrated {
                     match (probe.foreground, inner.command.is_some()) {
-                        (Some(name), false) => fx.changed |= inner.start_command(Some(name)),
+                        (Some(name), false) => inner.start_command(Some(name), &mut fx),
                         (None, true) => inner.finish_command(&id, None, &mut fx),
                         _ => {}
                     }
                     // A command too quick for the poll to see still ran.
                     if inner.pending.as_ref().is_some_and(|p| p.at.elapsed() > Duration::from_secs(3)) && inner.command.is_none() {
-                        inner.start_command(None);
+                        inner.start_command(None, &mut fx);
                         inner.finish_command(&id, None, &mut fx);
                     }
                 }

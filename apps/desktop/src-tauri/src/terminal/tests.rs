@@ -67,6 +67,16 @@ fn output(events: &[Value]) -> String {
 const PROMPT: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07";
 
 #[test]
+fn the_first_prompt_drops_what_the_probe_saw_the_shell_start() {
+    let term = term();
+    lock(&term.inner).start_command(Some("mv".into()), &mut Effects::default());
+    ingest(&term, PROMPT);
+    let inner = lock(&term.inner);
+    assert!(inner.command.is_none(), "the shell's startup reads as a command that never ends");
+    assert!(inner.at_prompt);
+}
+
+#[test]
 fn shell_marks_open_and_close_a_command() {
     let term = term();
     ingest(&term, PROMPT);
@@ -540,8 +550,9 @@ fn the_agent_stopping_its_own_command_is_not_reported_back() {
     ingest(&term, b"\x1b]133;C\x07\x1b]133;D;64\x07");
     assert_eq!(lock(&term.inner).meta.last_exit, Some(64));
     lock(&term.inner).pending = Some(Pending { text: "ping".into(), id: "e".into(), at: Instant::now() });
-    ingest(&term, b"\x1b]133;C\x07");
+    let fx = ingest(&term, b"\x1b]133;C\x07");
     assert_eq!(lock(&term.inner).meta.last_exit, None, "a running command keeps the last one's exit");
+    assert!(fx.meta, "the cleared exit is not saved, so a restart brings it back");
     lock(&term.inner).pending = None;
     lock(&term.inner).command = None;
     lock(&term.inner).agent = None;

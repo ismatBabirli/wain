@@ -245,6 +245,7 @@ import {
   newTerminal,
   placeOf,
   setDrawer,
+  setDrawerless,
   setTerminalOpener,
   setTerminalQuoter,
   setTerminalReporter,
@@ -3095,6 +3096,14 @@ function App() {
     // `goToSession` and the select only move state through stable setters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSessionId, viewTab]);
+
+  // The same two the drawer's slot below leaves out.
+  useEffect(() => {
+    setDrawerless((id) => {
+      const cwd = sessionIndexItems.find((i) => i.sessionId === id)?.cwd;
+      return (!!cwd && !!botAt(bots, cwd)) || !!groupOf(spaceGroups, id);
+    });
+  }, [bots, sessionIndexItems, spaceGroups]);
 
   // ⌃`: from inside a terminal, back to the chat; from anywhere else, to
   // the terminal last on screen, or a new one where the session has none.
