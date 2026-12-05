@@ -8,6 +8,7 @@ import { IssueCardChatContext } from "@/components/chat/IssueCard";
 import { MergeCardChatContext } from "@/components/chat/MergeCard";
 import ApiRetryIndicator from "@/components/chat/ApiRetryIndicator";
 import PermissionRequest from "@/components/chat/PermissionRequest";
+import CloudPaused from "@/components/chat/CloudPaused";
 import CloudStartCard, { ErrorDot } from "@/components/chat/CloudStart";
 import { useCloudDisk, useCloudStart } from "@/lib/cloud";
 import QueuedMessages from "@/components/chat/QueuedMessages";
@@ -961,6 +962,7 @@ export default function Chat({
                 <p className="min-w-0 text-tool text-foreground">{diskFull}</p>
               </div>
             )}
+            <CloudPaused server={session ? serverOfPath(session.cwd) : null} />
 
             {cards.map((ask) =>
               ask.type === "secret_requested" ? (

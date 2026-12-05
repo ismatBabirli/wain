@@ -18,6 +18,9 @@ import "../App.css";
 /// card's state, `?org=chatale` opens Chatale AI; `signedout` and `closed` list
 /// no Cloud tab, so `?tab=cloud` lands on Servers. `?cloudWait=2000` holds the
 /// answer back, for the tab while the site hasn't answered.
+/// Plans and spend (#255): `?plan=plus|try|low|credit|out|ending|lapse7|lapse1|deleted`
+/// picks the shown org's plan card, dated off today; `try` reads best with
+/// `?org=side` and `low` with `?org=chatale`, as their boards are drawn.
 
 const params = new URLSearchParams(location.search);
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
@@ -107,6 +110,124 @@ const CLOUD_REPOS: Record<number, unknown> = {
     ],
   },
 };
+
+const DAY = 86_400_000;
+const today = new Date();
+const monthStart = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
+const monthEnd = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1));
+const iso = (d: Date) => d.toISOString();
+const daysIn = Math.round((monthEnd.getTime() - monthStart.getTime()) / DAY);
+const spentDays = [250, 410, 180, 270, 160, 90, 220];
+const spender = (key: string, title: string, by: string, size: string, h: number) => ({
+  key,
+  kind: "task",
+  title,
+  by,
+  size,
+  seconds: h * 3600,
+  cents: h * (size === "8cpu-16gb" ? 20 : 10),
+});
+const USAGE = {
+  from: iso(monthStart),
+  to: iso(monthEnd),
+  days: Array.from({ length: daysIn }, (_, i) => (i <= today.getUTCDate() - 1 ? (spentDays[i] ?? 120) : 0)),
+  totalCents: 1380,
+  sizes: [
+    { size: "4cpu-8gb", seconds: 96 * 3600, cents: 960 },
+    { size: "8cpu-16gb", seconds: 21 * 3600, cents: 420 },
+  ],
+  spenders: [
+    spender("a", "Fix the login redirect loop", "Senior Engineer", "8cpu-16gb", 14),
+    spender("b", "Redo the settings cards", "Ismat", "4cpu-8gb", 22),
+    spender("c", "Write the Cloud docs", "Manager", "4cpu-8gb", 9),
+    spender("d", "Stripe webhook retries", "Engineer", "8cpu-16gb", 4),
+    spender("e", "Renew the TLS certs", "Ismat", "4cpu-8gb", 8),
+    spender("f", "Onboarding copy pass", "Designer", "4cpu-8gb", 8),
+    spender("g", "Sidebar search loses focus", "Ismat", "4cpu-8gb", 8),
+    spender("h", "Fix the Linear sync", "Senior Engineer", "4cpu-8gb", 8),
+    spender("i", "Paywall plan goes first", "Manager", "4cpu-8gb", 8),
+    spender("j", "PR #212 follow-up", "Engineer", "4cpu-8gb", 8),
+    spender("k", "Webhook retries", "Engineer", "4cpu-8gb", 6),
+    spender("l", "Docs screenshots", "Ismat", "4cpu-8gb", 5),
+    spender("m", "Island tab", "Designer", "4cpu-8gb", 3),
+    spender("n", "Changelog pass", "Manager", "4cpu-8gb", 1),
+  ],
+};
+const plan = params.get("plan") ?? "plus";
+const PLUS = { id: "plus", name: "Plus", priceCents: 2000 };
+const FREE = { id: "free", name: "Free", priceCents: 0 };
+function billing(orgId: string) {
+  const org = CLOUD_ORGS.find((o) => o.id === orgId) ?? CLOUD_ORGS[0];
+  const base = {
+    organization: { id: org.id, name: org.name },
+    plan: PLUS,
+    status: "active",
+    period: { start: iso(monthStart), end: iso(monthEnd) },
+    renewsAt: iso(monthEnd),
+    endsAt: null as string | null,
+    nextPlan: null,
+    includedCents: 2000,
+    includedUsedCents: 1380,
+    creditCents: 2500,
+    leftCents: 3120,
+    left: "$31.20 left · about 312 hours at 4 vCPU",
+    trial: { open: false, on: false, cents: 500 },
+    awakeCap: 10,
+    warning: null as { kind: string; text: string } | null,
+    deletesAt: null as string | null,
+    lapsedAt: null as string | null,
+    ended: null as { plan: string; at: string } | null,
+    usage: USAGE as typeof USAGE | null,
+    manage: org.manage,
+  };
+  const free = { ...base, plan: FREE, renewsAt: null, includedCents: 0, includedUsedCents: 0, creditCents: 0, leftCents: 0, left: "$0.00 left · about 0 hours at 4 vCPU", usage: null };
+  const lapsing = (days: number) => ({
+    ...free,
+    ended: { plan: "Plus", at: iso(new Date(today.getTime() - (30 - days) * DAY)) },
+    deletesAt: iso(new Date(today.getTime() + days * DAY)),
+  });
+  switch (plan) {
+    case "try":
+      return { ...free, trial: { open: true, on: false, cents: 500 } };
+    case "low":
+      return {
+        ...free,
+        trial: { open: false, on: true, cents: 500 },
+        creditCents: 90,
+        leftCents: 90,
+        left: "$0.90 left · about 9 hours at 4 vCPU",
+        warning: { kind: "low", text: `${org.name} has used 80% of its Cloud time this month: $0.90 left, about 9 hours at 4 vCPU.` },
+        usage: { ...USAGE, totalCents: 410 },
+      };
+    case "credit":
+      return {
+        ...base,
+        includedUsedCents: 2000,
+        leftCents: 2500,
+        left: "$25.00 left · about 250 hours at 4 vCPU",
+        warning: { kind: "credit", text: `Plus's $20 is used up. Cloud is now spending ${org.name}'s credit: $25.00 left.` },
+      };
+    case "out":
+      return {
+        ...base,
+        includedUsedCents: 2000,
+        creditCents: 0,
+        leftCents: 0,
+        left: "$0.00 left · about 0 hours at 4 vCPU",
+        warning: { kind: "out", text: `${org.name} is out of Cloud time. Its Cloud machines are paused.` },
+      };
+    case "ending":
+      return { ...base, renewsAt: null, endsAt: iso(monthEnd) };
+    case "lapse7":
+      return lapsing(6.5);
+    case "lapse1":
+      return lapsing(0.6);
+    case "deleted":
+      return { ...free, ended: { plan: "Plus", at: iso(new Date(today.getTime() - 33 * DAY)) }, lapsedAt: iso(new Date(today.getTime() - 3 * DAY)) };
+    default:
+      return base;
+  }
+}
 
 const link = (id: string): LinkState => {
   const org = ORG_OF[id] ?? null;
@@ -239,6 +360,8 @@ mockIPC(async (cmd, args) => {
       return { url: "https://github.com/apps/wain-cloud/installations/new?state=demo" };
     case "cloud_github_disconnect":
       return { removed: true };
+    case "cloud_billing":
+      return billing(String(call.args.org));
     case "notify_state":
       return { toggles: { asks: true, messages: true, ready: true, failures: false, at: null }, chats: [] };
     default:

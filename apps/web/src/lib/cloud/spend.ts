@@ -1,10 +1,11 @@
 import { pool } from "../db.ts";
 import { SITE } from "../links.ts";
 import { sendMail } from "../mail.ts";
-import { DEFAULT_MACHINE, machineById, PLANS, TRIAL_AWAKE } from "../plans.ts";
+import { DEFAULT_MACHINE, machineById, PLANS, TRIAL_AWAKE, TRIAL_CENTS } from "../plans.ts";
 import { billingPath } from "./checkout.ts";
 import { type Balance, balance, type Db, trialOpen } from "./ledger.ts";
 import { Refused } from "./refused.ts";
+import { orgUsage } from "./usage.ts";
 
 /// What an org has left, said the way #255 says it everywhere: dollars, with
 /// rough hours at the default size beside them, never "credits". And the
@@ -130,10 +131,15 @@ export async function spendNotices(now = new Date()) {
   for (const { organizationId } of rows) await notifyOrg(organizationId, now).catch((e) => console.error(`cloud billing ${organizationId}: not warned:`, e));
 }
 
-/// Settings → Cloud's plan card for one org, as any member reads it: the
-/// plan, its month, the included time used, credit, the balance, the trial,
-/// the awake cap, the warning, and the 30-day clock. Prices and buying are
-/// the website's; `manage` says whether the reader may buy there.
+/// Whether the org is at its 80% warning: what the machine picker's "80%
+/// used" mark shows.
+export const isLow = (b: Balance | null, org: string) => !!b && warningOf(b, org)?.kind === "low";
+
+/// Settings → Cloud's plan and usage cards for one org, as any member reads
+/// them: the plan and its price, its month, the included time used, credit,
+/// the balance, the trial, the awake cap, the warning, the 30-day clock, the
+/// plan that last ended, and the month's usage. Buying is the website's;
+/// `manage` says whether the reader may buy there.
 export async function planSummary(userId: string, orgId: string, now = new Date()) {
   const { rows } = await pool.query<Org & { role: string }>(
     `select o.id, o.name, o.slug, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 and o.id = $2`,
@@ -147,7 +153,7 @@ export async function planSummary(userId: string, orgId: string, now = new Date(
   const deletesAt = a?.outSince ? new Date(a.outSince.getTime() + 30 * 86_400_000) : null;
   return {
     organization: { id: org.id, name: org.name },
-    plan: { id: plan.id, name: plan.name },
+    plan: { id: plan.id, name: plan.name, priceCents: plan.priceCents },
     status: a?.status ?? "active",
     period: a ? { start: a.periodStart, end: a.periodEnd } : null,
     renewsAt: a?.dodoSubscriptionId && !a.cancelAtPeriodEnd ? a.periodEnd : null,
@@ -158,11 +164,13 @@ export async function planSummary(userId: string, orgId: string, now = new Date(
     creditCents: Math.round(b?.creditLeftCents ?? 0),
     leftCents: Math.round(b?.leftCents ?? 0),
     left: leftLine(b?.leftCents ?? 0),
-    trial: { open: await trialOpen(pool, orgId, userId), on: !!b?.trial },
+    trial: { open: await trialOpen(pool, orgId, userId), on: !!b?.trial, cents: TRIAL_CENTS },
     awakeCap: b?.trial ? TRIAL_AWAKE : plan.awake,
     warning: b ? warningOf(b, org.name) : null,
     deletesAt,
     lapsedAt: a?.lapsedAt ?? null,
+    ended: a?.plan === "free" && a.endedPlan ? { plan: PLANS[a.endedPlan].name, at: a.endedAt } : null,
+    usage: a ? await orgUsage(orgId, a.periodStart, a.periodEnd, now) : null,
     manage: org.role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin"),
   };
 }

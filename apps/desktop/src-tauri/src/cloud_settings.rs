@@ -44,14 +44,14 @@ async fn call(held: &crate::wain_account::Held, method: reqwest::Method, path: &
     }
 }
 
-/// One call to an org's GitHub routes, refused before it leaves where the org
-/// id could reach another path.
+/// One call to an org's routes, refused before it leaves where the org id
+/// could reach another path.
 async fn org_call(org: &str, method: reqwest::Method, rest: &str) -> Result<Value, String> {
     if org.is_empty() || !org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("No such organization.".into());
     }
     let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
-    call(&held, method, &format!("/api/app/cloud/orgs/{org}/github{rest}")).await.map_err(|(_, e)| e)
+    call(&held, method, &format!("/api/app/cloud/orgs/{org}{rest}")).await.map_err(|(_, e)| e)
 }
 
 fn owner_path(owner: i64) -> Result<String, String> {
@@ -97,24 +97,31 @@ pub async fn orgs() -> Result<Value, String> {
 
 /// `cloud_github {org}`: the GitHub card, `{account, canManage, owners}`.
 pub async fn github(org: String) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::GET, "").await
+    org_call(&org, reqwest::Method::GET, "/github").await
+}
+
+/// `cloud_billing {org}`: the plan and usage cards (#255), the site's summary
+/// whole: plan, month, included time used, credit, balance, warning, the
+/// 30-day clock and the month's usage. Buying stays on the website.
+pub async fn billing(org: String) -> Result<Value, String> {
+    org_call(&org, reqwest::Method::GET, "/billing").await
 }
 
 /// `cloud_github_connect {org}`: `{url}`, GitHub's install page, which the
 /// client opens in the browser.
 pub async fn connect(org: String) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::POST, "/connect").await
+    org_call(&org, reqwest::Method::POST, "/github/connect").await
 }
 
 /// `cloud_github_disconnect {org, owner}`: `{removed}`. The app stays
 /// installed on GitHub.
 pub async fn disconnect(org: String, owner: i64) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::DELETE, &owner_path(owner)?).await
+    org_call(&org, reqwest::Method::DELETE, &format!("/github{}", owner_path(owner)?)).await
 }
 
 /// `cloud_github_repos {org, owner}`: `{selection, repos: [{id, fullName, private}]}`.
 pub async fn repos(org: String, owner: i64) -> Result<Value, String> {
-    org_call(&org, reqwest::Method::GET, &format!("{}/repos", owner_path(owner)?)).await
+    org_call(&org, reqwest::Method::GET, &format!("/github{}/repos", owner_path(owner)?)).await
 }
 
 #[cfg(test)]
@@ -134,6 +141,7 @@ mod tests {
     async fn an_org_or_owner_id_never_reaches_another_path() {
         for org in ["", "../me", "a/b", "a?b"] {
             assert_eq!(github(org.into()).await.unwrap_err(), "No such organization.", "{org}");
+            assert_eq!(billing(org.into()).await.unwrap_err(), "No such organization.", "{org}");
         }
         assert_eq!(owner_path(0).unwrap_err(), "No such GitHub account.");
         assert_eq!(owner_path(42).unwrap(), "/42");

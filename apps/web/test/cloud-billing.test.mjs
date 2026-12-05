@@ -462,6 +462,56 @@ describe("cloud billing", { skip }, () => {
     await deliver("subscription.cancelled", { subscription_id: sub.subscription_id });
     b = await balance(org);
     assert.deepEqual([b.account.plan, b.account.dodoSubscriptionId, b.includedLeftCents, b.creditLeftCents], ["free", null, 0, 700]);
+    const ended = await spend.planSummary(OWNER, org);
+    assert.deepEqual([ended.plan, ended.ended.plan, !!ended.ended.at], [{ id: "free", name: "Free", priceCents: 0 }, "Pro", true]);
+  });
+
+  test("the summary carries the month's usage: a bar per day, hours by size, and what spent it with who started it", async () => {
+    const org = await newOrg();
+    await paid(org, { credit: 2500 });
+    const bot = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_machine (id, "organizationId", "userId", kind, slug, size, title, state, "resumeTurn", "createdAt", "updatedAt")
+       values ($1, $2, $3, 'bot', '', '4cpu-8gb', 'Senior Engineer', 'paused', false, now(), now())`,
+      [bot, org, OWNER],
+    );
+    const fix = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_machine (id, "organizationId", "userId", slug, size, title, "botId", state, "resumeTurn", "createdAt", "updatedAt")
+       values ($1, $2, $3, 'o/r', '8cpu-16gb', 'Fix the login redirect loop', $4, 'paused', false, now(), now())`,
+      [fix, org, OWNER, bot],
+    );
+    await db.query(`update "user" set name = 'Ismat Babirli' where id = $1`, [MEMBER]);
+    const docs = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_machine (id, "organizationId", "userId", slug, size, title, state, "resumeTurn", "createdAt", "updatedAt")
+       values ($1, $2, $3, 'o/r', '4cpu-8gb', 'Write the Cloud docs', 'paused', false, now(), now())`,
+      [docs, org, MEMBER],
+    );
+    const { periodStart } = (await balance(org)).account;
+    const hour = 3_600_000;
+    const run = (machine, size, from, hours, rate) =>
+      db.query(
+        `insert into machine_run (id, "organizationId", "userId", "machineId", size, "startedAt", "endedAt", "lastSeenAt", "perHourCents")
+         values ($1, $2, null, $3, $4, $5, $6, $6, $7)`,
+        [crypto.randomUUID(), org, machine, size, new Date(periodStart.getTime() + from * hour), new Date(periodStart.getTime() + (from + hours) * hour), rate],
+      );
+    await run(fix, "8cpu-16gb", 1, 2, 20);
+    await run(docs, "4cpu-8gb", 2, 3, 10);
+    await run(docs, "4cpu-8gb", 30, 1, 10);
+    const { usage } = await spend.planSummary(MEMBER, org);
+    assert.deepEqual([usage.days[0], usage.days[1], usage.totalCents], [70, 10, 80]);
+    assert.deepEqual(
+      usage.sizes.map((s) => [s.size, s.seconds / 3600, s.cents]),
+      [["4cpu-8gb", 4, 40], ["8cpu-16gb", 2, 40]],
+    );
+    assert.deepEqual(
+      usage.spenders.map((s) => [s.kind, s.title, s.by, s.size, s.seconds / 3600, s.cents]),
+      [
+        ["task", "Write the Cloud docs", "Ismat", "4cpu-8gb", 4, 40],
+        ["task", "Fix the login redirect loop", "Senior Engineer", "8cpu-16gb", 2, 40],
+      ],
+    );
   });
 
   test("a change inside a month Dodo keeps, as the portal may make, moves included time by the part of the month left", async () => {
