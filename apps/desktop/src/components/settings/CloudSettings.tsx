@@ -2,9 +2,11 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
-import { OrgBadge, RowMenu } from "@/components/settings/ServersSettings";
+import OrgBadge from "@/components/OrgBadge";
+import { RowMenu } from "@/components/settings/ServersSettings";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -15,7 +17,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import Spinner from "@/components/ui/spinner";
-import { CloudIcon, FolderIcon, OrganizationIcon, UserIcon } from "@/components/WainIcons";
+import { FolderIcon, OrganizationIcon, UserIcon } from "@/components/WainIcons";
 import {
   ownerLine,
   reachLine,
@@ -25,16 +27,11 @@ import {
   type GithubOwner,
   type GithubRepos,
 } from "@/lib/cloudGithub";
-import { gatesSignIn } from "@/lib/signInGate";
-import { askSignIn } from "@/lib/signInNudge";
+import { takeCloudProject } from "@/lib/cloudProjects";
 import { invoke, LOCAL } from "@/lib/transport";
 
 /// The org the page last showed, so it opens there again.
 const PICKED = "wain.cloudOrg";
-/// GitHub sends nothing when repos change there, so the card is read again
-/// this often, and whenever the window comes back (from GitHub's own pages).
-const RECHECK_MS = 60_000;
-const CAN_SIGN_IN = gatesSignIn(import.meta.env);
 
 const open = (url: string) => void openUrl(url).catch(console.error);
 
@@ -42,36 +39,25 @@ const open = (url: string) => void openUrl(url).catch(console.error);
 /// GitHub card — the reader's own GitHub account, each GitHub owner the org
 /// holds, Connect GitHub. Everything is asked of wainhq.com through This
 /// Mac's server, which holds the sign-in. Drawn to the "Cloud 1 · GitHub"
-/// boards in Paper ("Wain — Design System" › Desktop).
-export default function CloudSettings() {
-  const [tick, setTick] = useState(0);
-  const [orgs, setOrgs] = useState<CloudOrgs | null>(null);
+/// boards in Paper ("Wain — Design System" › Desktop). Settings lists the tab
+/// only for a signed-in account Cloud is open to, so `orgs` is always one.
+export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; onRefresh: () => void }) {
   const [picked, setPicked] = useState(() => localStorage.getItem(PICKED));
   const [card, setCard] = useState<(GithubCard & { org: string }) | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const refresh = () => setTick((t) => t + 1);
+  // The project whose setup page is open, if one is; the composer's Set up
+  // asks for one through `requestCloudProject` before it opens Settings.
+  const [opened, setOpened] = useState<{ org: string; id: string; repo: string } | null>(() => {
+    const asked = takeCloudProject();
+    if (!asked) return null;
+    localStorage.setItem(PICKED, asked.org);
+    return { org: asked.org, id: asked.project, repo: "" };
+  });
 
-  useEffect(() => {
-    const timer = setInterval(refresh, RECHECK_MS);
-    window.addEventListener("focus", refresh);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-    };
-  }, []);
+  const org = orgs.orgs.find((o) => o.id === (opened?.org ?? picked)) ?? orgs.orgs[0] ?? null;
 
-  useEffect(() => {
-    let live = true;
-    invoke<CloudOrgs>("cloud_orgs", {}, LOCAL)
-      .then((o) => live && setOrgs(o))
-      .catch((e) => live && setError(String(e)));
-    return () => {
-      live = false;
-    };
-  }, [tick]);
-
-  const org = orgs?.orgs.find((o) => o.id === picked) ?? orgs?.orgs[0] ?? null;
-
+  // Every fresh `cloud_orgs` answer reads the card again too: that read is the
+  // page's clock, each minute, on focus and after a disconnect.
   useEffect(() => {
     if (!org) return;
     let live = true;
@@ -85,30 +71,36 @@ export default function CloudSettings() {
     return () => {
       live = false;
     };
-  }, [org?.id, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [org?.id, orgs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pick = (id: string) => {
     localStorage.setItem(PICKED, id);
     setPicked(id);
+    setOpened(null);
     setError(null);
   };
 
-  if (!orgs) return error ? <Failure text={error} /> : null;
-  if (!orgs.signedIn) {
-    return (
-      <EmptyCard icon={<CloudIcon />} text="Sign in to Wain to use Cloud.">
-        {CAN_SIGN_IN && <Button onClick={askSignIn}>Sign in</Button>}
-      </EmptyCard>
-    );
-  }
-  // Not drawn on the boards: Cloud is open to chosen accounts while payments
-  // are in test mode (#287), and the site answers anyone else as if unset.
-  if (orgs.open === false) return <EmptyCard icon={<CloudIcon />} text="Wain Cloud isn't open to your account yet." />;
   if (!org) {
     return (
       <EmptyCard icon={<OrganizationIcon />} text="Cloud belongs to an organization.">
         <Button onClick={() => open(orgs.createOrgUrl)}>Create organization</Button>
       </EmptyCard>
+    );
+  }
+  if (opened?.org === org.id) {
+    return (
+      <ProjectPage
+        key={opened.id}
+        org={org}
+        site={orgs.siteUrl}
+        id={opened.id}
+        repo={opened.repo}
+        onBack={() => {
+          // The composer's Set up may have opened another org's project.
+          setPicked(opened.org);
+          setOpened(null);
+        }}
+      />
     );
   }
   const shown = card?.org === org.id ? card : null;
@@ -119,12 +111,13 @@ export default function CloudSettings() {
       </SettingsHeaderAction>
       <SettingsSection title="GitHub">
         {shown ? (
-          <GithubRows card={shown} org={org} orgs={orgs} onChanged={refresh} onError={setError} />
+          <GithubRows card={shown} org={org} orgs={orgs} onChanged={onRefresh} onError={setError} />
         ) : (
           <SettingsCard className="items-center py-6">{!error && <Spinner />}</SettingsCard>
         )}
       </SettingsSection>
       {error && <Failure text={error} />}
+      <ProjectsSection org={org} clock={orgs} onOpen={(p) => setOpened({ org: org.id, ...p })} />
       <Notes>
         <Note>Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows.</Note>
       </Notes>

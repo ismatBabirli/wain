@@ -1,7 +1,9 @@
+import { capture } from "../capture.ts";
 import { pool } from "../db.ts";
 import { CREDIT_PACKS, type PlanId, PLANS, TRIAL_CENTS } from "../plans.ts";
 import type { Dodo, DodoPayment } from "./dodo.ts";
 import { addCredit, type Db, grantTrial, recordPayment, syncPlan, takeBack, withBilling } from "./ledger.ts";
+import { claim } from "./spend.ts";
 
 /// Applies Dodo's webhooks to the ledger (#255). Each is applied once: its
 /// `webhook-id` is written in the transaction that applies it, under the
@@ -86,12 +88,22 @@ function planCents(p: DodoPayment, plan: PlanId): number {
 /// credited. Answers the subscription a second one replaced, if any.
 async function applyPayment(dodo: Dodo, db: Db, orgId: string, p: DodoPayment, checkout: Checkout | null, now: Date) {
   const userId = checkout?.userId ?? str(p.metadata?.wain_user);
-  const record = (kind: "plan" | "credit" | "trial", boughtCents: number) =>
-    recordPayment(db, { id: p.payment_id, orgId, userId, kind, boughtCents, totalCents: p.total_amount, currency: p.currency, paidAt: new Date(p.created_at) });
+  const record = (kind: "plan" | "credit" | "trial", boughtCents: number, plan: PlanId | null = null) =>
+    recordPayment(db, {
+      id: p.payment_id,
+      orgId,
+      userId,
+      kind,
+      plan,
+      boughtCents,
+      totalCents: p.total_amount,
+      currency: p.currency,
+      paidAt: new Date(p.created_at),
+    });
   if (p.subscription_id) {
     const sub = dodo.read(await dodo.subscription(p.subscription_id));
     const { replaced } = await syncPlan(db, orgId, sub, now);
-    if (sub.plan) await record("plan", planCents(p, sub.plan));
+    if (sub.plan) await record("plan", planCents(p, sub.plan), sub.plan);
     return replaced;
   }
   const kind = kindOf(dodo, p, checkout);
@@ -152,9 +164,43 @@ export async function applyWebhook(dodo: Dodo, id: string, event: WebhookEvent, 
   };
   // An event for no org of Wain's is still recorded, so it is never looked at twice.
   const { applied, replaced } = await withBilling(orgId ?? `event:${id}`, apply);
+  // Counted first: a Dodo call below that throws gets the event redelivered,
+  // and a redelivery is a duplicate, which counts nothing.
+  if (applied === "applied" && orgId) await countPurchase(dodo, orgId, event, checkout).catch((e) => console.error(`cloud billing ${orgId}: not counted:`, e));
   if (replaced) await dodo.updateSubscription(replaced, { status: "cancelled" });
   if (cardCheck) await refundCardCheck(dodo, p.payment_id);
   return applied;
+}
+
+/// Counts what an applied event bought, once per event: a plan when its
+/// subscription first turns active, a credit pack by its size, the trial.
+/// No amount tied to anyone, no org.
+async function countPurchase(dodo: Dodo, orgId: string, event: WebhookEvent, checkout: Checkout | null) {
+  const d = event.data;
+  if (event.type === "subscription.active") {
+    void capture("cloud_bought", { kind: "plan", plan: dodo.planOf(str(d.product_id)) ?? undefined }, new Headers());
+    return countWonBack(orgId);
+  }
+  const p = d as unknown as DodoPayment;
+  if (event.type !== "payment.succeeded" || p.subscription_id) return;
+  const kind = kindOf(dodo, p, checkout);
+  if (kind === "trial") void capture("cloud_bought", { kind }, new Headers());
+  if (kind === "credit") {
+    const pack = checkout?.cents || Number(p.metadata?.wain_cents);
+    void capture("cloud_bought", { kind, pack: isPack(pack) ? String(pack) : "other" }, new Headers());
+    return countWonBack(orgId);
+  }
+}
+
+/// Counts an org buying a plan or credit after a deletion warning, once per
+/// warning: the newest one sent in the last 30 days.
+async function countWonBack(orgId: string) {
+  const { rows } = await pool.query<{ kind: string; key: string }>(
+    `select kind, key from cloud_notice where "organizationId" = $1 and kind in ('lapse7', 'lapse1') and "sentAt" > now() - interval '30 days' order by "sentAt" desc limit 1`,
+    [orgId],
+  );
+  const w = rows[0];
+  if (w && (await claim(pool, orgId, "won_back", w.key))) void capture("cloud_bought_after_warning", { warning: w.kind }, new Headers());
 }
 
 /// Refunds the trial's $1 card check, unless it was refunded already.

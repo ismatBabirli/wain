@@ -261,6 +261,8 @@ struct Bot: Codable, Hashable {
     var created: String? = nil
     /// The template it was made from (#192), as `wain bot new --template` names it.
     var template: String? = nil
+    /// Its Auto merge switch (#295); absent where its agent takes no such permission, or from an older server.
+    var autoMerge: Bool? = nil
 }
 
 /// `bot_previews`' answer per chat: its row's line, worded by the server ("You: …", "Reacted 👍 to …", or the newest reply), and how many replies came since the reader last wrote.
@@ -463,7 +465,12 @@ struct BoatAlert: Decodable, Hashable {
 /// What `share_machines` answers and `machines_shared` carries: the machines a
 /// server lets this phone reach through it (#847). None while it shares none.
 struct Sharing: Decodable {
-    struct Machine: Decodable { let id: String; let name: String }
+    struct Machine: Decodable {
+        let id: String
+        let name: String
+        /// The Wain Cloud machine this is (#256), by its `cloud_machines` id: a task's own, never offline.
+        var cloud: String? = nil
+    }
     let on: Bool
     let machines: [Machine]
 }
@@ -908,6 +915,8 @@ enum Payload: Decodable {
     case loginRequested(LoginRequest)
     case loginAnswered(LoginAnswer)
     case restartCut(RestartCut)
+    /// A Cloud machine's GitHub access stopped (#254), logged once per reason.
+    case cloudGitHubLost(CloudGitHubLost)
     /// A bot set or cleared a chat's own notification setting (#224), logged where the reader asked.
     case notifySet(NotifySet)
     case error(String)
@@ -1003,6 +1012,8 @@ enum Payload: Decodable {
                 self = .loginAnswered(try LoginAnswer(from: decoder))
             case "restart_cut":
                 self = .restartCut(try RestartCut(from: decoder))
+            case "cloud_github_lost":
+                self = .cloudGitHubLost(try CloudGitHubLost(from: decoder))
             case "notify_set":
                 self = .notifySet(try NotifySet(from: decoder))
             default:
@@ -1102,4 +1113,19 @@ struct Lesson: Decodable, Hashable {
     /// `added`, `changed` or `removed`.
     let change: String
     let summary: String
+}
+
+/// One file of a Learned row, before and after, as `bot_learned_diff` answers it; empty where it did not exist.
+struct LearnedDiff: Decodable {
+    let path: String
+    let before: String
+    let after: String
+}
+
+/// `cloud_github_lost`: a Cloud machine's GitHub access stopped at a renewal (#254).
+/// `reason` is `unlinked`, `no_push`, `app_removed` or `machine_gone`.
+struct CloudGitHubLost: Decodable, Hashable {
+    let repo: String
+    let reason: String
+    let message: String
 }

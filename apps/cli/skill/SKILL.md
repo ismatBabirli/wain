@@ -482,7 +482,12 @@ wain bot send --ask "Ops" "<question>"         # its answer comes back to you
 wain bot rename "Ops" "Release Ops"
 wain bot group "Ops" "Wain"                    # file it under a group; --none takes it out
 wain bot rm "Ops"                              # settles its chat, deletes its folder
+wain bot new "Ops" --machine cloud             # on a Wain Cloud machine of its own; --size, --org
 ```
+
+A bot on Wain Cloud bills one of the user's orgs on Plus or Pro. If the
+command asks which, pass `--org` with one the user names. Its machine is
+listed as "<name> on Cloud", and `wain bot rm` deletes it with the bot.
 
 A bot is one long-lived chat with instructions and memory of its own, listed
 at the top of the user's sidebar. A bot is named by its name, in any case, or

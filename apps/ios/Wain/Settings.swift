@@ -3,10 +3,13 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// Where Settings can go: a server's page, every server, Dictation, Notifications, Privacy, Vault, the licences.
+/// Where Settings can go: a server's page, every server, Cloud and an owner's repos,
+/// Dictation, Notifications, Privacy, Vault, the licences.
 enum SettingsPage: Hashable {
     case server(UUID)
     case servers
+    case cloud
+    case cloudRepos(CloudReposPage)
     case dictation
     case notifications
     case privacy
@@ -15,7 +18,7 @@ enum SettingsPage: Hashable {
     case licence(Licences.Component)
 }
 
-/// The one Settings screen: a card per server, then Add server, Dictation, Notifications,
+/// The one Settings screen: a card per server, then Add server, Cloud, Dictation, Notifications,
 /// Privacy, Vault and about. Opened on one server's page when a banner's Fix asks.
 struct SettingsView: View {
     @Environment(Store.self) private var store
@@ -24,6 +27,9 @@ struct SettingsView: View {
     @AppStorage(Dictations.serverKey) private var dictationPick = ""
     @AppStorage(Push.allowKey) private var notify = true
     @AppStorage(LaunchBot.key) private var launchBot = ""
+    /// Shown only once a server says Cloud is open to its account (#254); closed, signed out or
+    /// not answered yet, Settings has no Cloud at all.
+    @State private var cloud = false
 
     init(focus: UUID?) { _path = State(initialValue: focus.map { [.server($0)] } ?? []) }
 
@@ -34,6 +40,10 @@ struct SettingsView: View {
                     ServerCards(limit: 5)
 
                     RowGroup {
+                        if cloud {
+                            NavigationLink(value: SettingsPage.cloud) { SettingsRow("Cloud", icon: "cloud") }
+                            RowDivider(inset: 48)
+                        }
                         NavigationLink(value: SettingsPage.dictation) {
                             SettingsRow("Dictation", icon: "mic",
                                         value: store.dictationEngine(dictationPick).map { store.name(of: $0) } ?? "None")
@@ -54,6 +64,8 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(RowButtonStyle())
+
+                    autoMerge
 
                     RowGroup {
                         SettingsRow("Version", value: version, trailing: nil)
@@ -79,6 +91,11 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() }.fontWeight(.semibold) }
+            // Again on every return to this screen, so a page closed by Cloud closing takes the row too.
+            .task(id: Cloud.servers(store)) {
+                let answers = await Cloud.answers(store)
+                if !answers.isEmpty { cloud = answers.contains { $0.orgs.available } }
+            }
             .navigationDestination(for: SettingsPage.self) { page in
                 switch page {
                 case .server(let id): ServerDetail(id: id)
@@ -87,6 +104,8 @@ struct SettingsView: View {
                         .background(Theme.card.ignoresSafeArea())
                         .navigationTitle("Servers")
                         .navigationBarTitleDisplayMode(.inline)
+                case .cloud: CloudSettings()
+                case .cloudRepos(let page): CloudRepos(page: page)
                 case .dictation: DictationSettings()
                 case .notifications: NotificationSettings()
                 case .privacy: PrivacySettings()
@@ -96,6 +115,25 @@ struct SettingsView: View {
                 }
             }
             .task { await Releases.shared.refresh() }
+        }
+    }
+
+    /// Each bot's Auto merge switch, the same one under its chat's merge cards. Only bots whose
+    /// agent takes the permission. Drawn to "Settings with Auto merge group" in Paper
+    /// ("Wain — Design System" › iPhone — tabs).
+    @ViewBuilder private var autoMerge: some View {
+        let bots = store.allBots.filter { $0.bot.autoMerge != nil }
+        if !bots.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                GroupLabel("Auto merge")
+                RowGroup {
+                    ForEach(Array(bots.enumerated()), id: \.element.bot.id) { i, b in
+                        if i > 0 { RowDivider(inset: 56) }
+                        AutoMergeSwitch(server: b.server, bot: b.bot, machine: store.live.count > 1 ? store.name(of: b.server) : nil)
+                    }
+                }
+                GroupLabel("Lets a bot merge work you approve with 👍.")
+            }
         }
     }
 
@@ -132,16 +170,16 @@ private struct ServerCards: View {
 
     var body: some View {
         // The full page leads with Add server; Settings keeps it under its few.
-        let addCard = Button { adding = true } label: { AddServerCard(first: store.servers.isEmpty) }
+        let addCard = Button { adding = true } label: { AddServerCard(first: store.listedServers.isEmpty) }
         VStack(spacing: Theme.Space.s) {
             if limit == nil { addCard }
-            ForEach(store.servers.prefix(limit ?? .max)) { s in
+            ForEach(store.listedServers.prefix(limit ?? .max)) { s in
                 NavigationLink(value: SettingsPage.server(s.id)) { ServerCard(server: s) }
             }
-            if let limit, store.servers.count > limit {
+            if let limit, store.listedServers.count > limit {
                 RowGroup {
                     NavigationLink(value: SettingsPage.servers) {
-                        SettingsRow("All servers", value: "\(store.servers.count)")
+                        SettingsRow("All servers", value: "\(store.listedServers.count)")
                     }
                 }
                 .accessibilityIdentifier("settings.allServers")
@@ -786,7 +824,7 @@ struct DictationSettings: View {
                     GroupLabel("Transcribe on").padding(.horizontal, Theme.Space.m)
                     RowGroup {
                         appleRow
-                        ForEach(store.servers, id: \.id) { s in
+                        ForEach(store.listedServers, id: \.id) { s in
                             RowDivider(inset: 48)
                             serverRow(s)
                         }
@@ -1061,4 +1099,39 @@ private func switchRow(_ label: String, detail: String, _ on: Binding<Bool>) -> 
     .toggleStyle(SwitchStyle())
     .font(Theme.Font.body)
     .padding(.leading, Theme.Space.l).padding(.trailing, 14).padding(.vertical, Theme.Space.m)
+}
+
+/// One bot's Auto merge switch: on the moment it moves, as the desktop's is.
+private struct AutoMergeSwitch: View {
+    @Environment(Store.self) private var store
+    let server: UUID
+    let bot: Bot
+    let machine: String?
+    @State private var failed = false
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { bot.autoMerge == true }, set: { on in Task { await set(on) } })) {
+            HStack(spacing: Theme.Space.m) {
+                BotFace(bot: bot, size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(machine.map { "\(bot.name) · \($0)" } ?? bot.name).lineLimit(1)
+                    if failed {
+                        Text("Couldn't change Auto merge").font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
+                    }
+                }
+            }
+        }
+        .toggleStyle(SwitchStyle())
+        .font(Theme.Font.body)
+        .padding(.leading, Theme.Space.l).padding(.trailing, 14)
+        .frame(minHeight: 52)
+    }
+
+    private func set(_ on: Bool) async {
+        failed = false
+        do { try await store.setAutoMerge(server, bot, on) } catch {
+            failed = true
+            Haptic.error()
+        }
+    }
 }

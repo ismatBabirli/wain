@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import com.wainhq.wain.store.listedServers
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Mic
@@ -119,6 +121,8 @@ private sealed interface Page {
     data object Privacy : Page
     data object Licences : Page
     data object Secrets : Page
+    data object Cloud : Page
+    data class CloudRepos(val pick: CloudReposPick) : Page
     data class Licence(val component: com.wainhq.wain.model.Licences.Component) : Page
 }
 
@@ -132,10 +136,18 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
     fun pop() = if (pages.size > 1) { pages.removeAt(pages.lastIndex); Unit } else back()
     BackHandler(onBack = ::pop)
     LaunchedEffect(Unit) { Releases.refresh() }
+    val store = LocalStore.current
+    // Shown only once a server says Cloud is open to its account (#254); closed, signed out or not
+    // answered yet, Settings has no Cloud at all.
+    var cloud by remember { mutableStateOf(false) }
     when (val page = pages.last()) {
         Page.Root -> SettingsPage("Settings", ::pop) {
+            // Again on every return to this screen, so a page closed by Cloud closing takes the row too.
+            val servers = cloudServers(store)
+            LaunchedEffect(servers) { cloudAnswers(store, servers).takeIf { it.isNotEmpty() }?.let { a -> cloud = a.any { it.second.available } } }
             ServerCards(5, open = { pages.add(Page.Server(it)) }, all = { pages.add(Page.Servers) }, add = add)
             RowGroup {
+                if (cloud) SettingsRow("Cloud", icon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Cloud) }
                 SettingsRow("Dictation", icon = { Icon(Icons.Outlined.Mic, null, Modifier.size(20.dp), tint = Wain.secondary) }, onClick = dictation)
                 SettingsRow("Notifications", icon = { Icon(Icons.Outlined.Notifications, null, Modifier.size(20.dp), tint = Wain.secondary) },
                     value = if (com.wainhq.wain.push.Push.enabled && com.wainhq.wain.push.Push.available) "On" else "Off", onClick = notifications)
@@ -143,6 +155,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
                 OpenBotRow()
                 SettingsRow("Vault", icon = { Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Secrets) }
             }
+            BotAutoMergeGroup()
             About { pages.add(Page.Licences) }
         }
         Page.Servers -> SettingsPage("Servers", ::pop) {
@@ -151,6 +164,8 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
         is Page.Server -> ServerDetail(page.id, ::pop)
         Page.Privacy -> SettingsPage("Privacy", ::pop) { Privacy() }
         Page.Secrets -> SecretsSettings(::pop)
+        Page.Cloud -> CloudSettings(::pop) { pages.add(Page.CloudRepos(it)) }
+        is Page.CloudRepos -> CloudRepos(page.pick, ::pop)
         Page.Licences -> SettingsPage("Open source licences", ::pop) { LicenceList { pages.add(Page.Licence(it)) } }
         is Page.Licence -> SettingsPage(page.component.name, ::pop) { LicenceText(page.component) }
     }
@@ -293,10 +308,11 @@ private fun LicenceText(c: Licences.Component) {
 private fun ServerCards(limit: Int?, open: (String) -> Unit, all: () -> Unit, add: () -> Unit) {
     val store = LocalStore.current
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (limit == null) AddServerCard(store.servers.isEmpty(), add)
-        for (s in store.servers.take(limit ?: Int.MAX_VALUE)) ServerCard(s) { open(s.id) }
-        if (limit != null && store.servers.size > limit) RowGroup { SettingsRow("All servers", value = "${store.servers.size}", onClick = all) }
-        if (limit != null) AddServerCard(store.servers.isEmpty(), add)
+        val servers = store.listedServers
+        if (limit == null) AddServerCard(servers.isEmpty(), add)
+        for (s in servers.take(limit ?: Int.MAX_VALUE)) ServerCard(s) { open(s.id) }
+        if (limit != null && servers.size > limit) RowGroup { SettingsRow("All servers", value = "${servers.size}", onClick = all) }
+        if (limit != null) AddServerCard(servers.isEmpty(), add)
     }
 }
 

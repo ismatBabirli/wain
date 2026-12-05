@@ -138,6 +138,8 @@ data class Bot(
     val created: String? = null,
     /** The template it was made from (#192), absent for a blank bot. */
     val template: String? = null,
+    /** Whether it may merge PRs itself (`set_bot_auto_merge`, #295); absent where its agent takes no such permission, or the server is older. */
+    val autoMerge: Boolean? = null,
 )
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */
@@ -184,7 +186,12 @@ data class Project(
 @Serializable
 data class Sharing(val on: Boolean = false, val machines: List<Machine> = emptyList()) {
     @Serializable
-    data class Machine(val id: String, val name: String)
+    data class Machine(
+        val id: String,
+        val name: String,
+        /** Set where the machine is a Wain Cloud task's own, by its `cloud_machines` id (#256). */
+        val cloud: String? = null,
+    )
 }
 
 @Serializable
@@ -375,6 +382,8 @@ sealed interface Payload {
     data class RestartCutLine(val cut: RestartCut) : Payload
     /** A bot set or cleared a chat's own notification setting (#224), logged where the reader asked. */
     data class NotifySetLine(val set: NotifySet) : Payload
+    /** A Cloud machine's GitHub access stopped at a renewal (#254), once per reason. */
+    data class CloudGitHubLostLine(val lost: CloudGitHubLost) : Payload
     data class BackgroundTasks(val tasks: List<BackgroundTask>) : Payload
     /** A subagent or backgrounded shell's lifecycle; which run is on the event's `subagent`. */
     data class SubagentStarted(val agentId: String, val label: String?, val description: String?) : Payload
@@ -460,6 +469,7 @@ sealed interface Payload {
                     decodeOrNull<ChatSetting>(o["previous"]),
                 ),
             )
+            "cloud_github_lost" -> CloudGitHubLostLine(decodeOrNull<CloudGitHubLost>(o) ?: return null)
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)
@@ -515,3 +525,7 @@ data class Snapshot(val events: List<AgentEvent>, val olderBefore: Int?) {
 
 /** The answer to `send_msg`: the new index entry only on the send that created it. */
 data class SendOutcome(val snapshot: SessionItem?, val queued: Queued?)
+
+/** `reason` is `unlinked`, `no_push`, `app_removed` or `machine_gone`; `message` is the server's own sentence. */
+@Serializable
+data class CloudGitHubLost(val repo: String = "", val reason: String = "", val message: String)

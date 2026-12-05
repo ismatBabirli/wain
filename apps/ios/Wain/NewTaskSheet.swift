@@ -8,8 +8,14 @@ struct NewTaskSheet: View {
     @Environment(Store.self) private var store
     @Environment(NewTask.self) private var task
     @Environment(\.dismiss) private var dismiss
-    let started: (SessionKey) -> Void
+    @Environment(\.openURL) private var openURL
+    let started: (Route) -> Void
     @State private var confirming = false
+    /// "Which organization pays?" on screen; `thenStart` where Start asked it.
+    @State private var paying = false
+    @State private var thenStart = false
+    /// Orgs to connect the repo's GitHub owner to, where the reader is in several.
+    @State private var connecting: [CloudOrg]?
 
     private var idle: Bool { Dictations.shared.state(.newSession) == .idle }
 
@@ -31,37 +37,31 @@ struct NewTaskSheet: View {
                     // Machine before Project: the Project page lists what the picked machine holds.
                     PickCard {
                         runBy
-                        if !task.connected.isEmpty {
+                        if !task.connected.isEmpty || task.cloudRow != nil {
                             PickDivider()
-                            PickMenu("Machine", value: task.server.map(store.name(of:)) ?? "") {
-                                Picker("Machine", selection: Binding(get: { task.server }, set: task.pick(server:))) {
-                                    ForEach(task.connected) { Text($0.name).tag(Optional($0.id)) }
-                                }
-                            }
+                            machine
+                        }
+                        if task.onCloud {
+                            PickDivider()
+                            size
                         }
                         if task.bot == nil {
                             PickDivider()
                             NavigationLink { ProjectPage(task: task) } label: {
-                                PickRow("Project") {
-                                    Text(task.cloning?.name ?? task.projectChoice?.label ?? "None").foregroundStyle(Theme.secondary)
-                                    chevron
-                                }
+                                ValueRow("Project", value: projectValue, wide: task.onCloud ? task.cloudRepo : nil)
                             }
                             .disabled(task.server == nil)
                             .accessibilityIdentifier("row.Project")
-                            if task.cloning != nil || !task.projectChoices.isEmpty {
+                            // A Cloud task always runs in a worktree on a new branch.
+                            if !task.onCloud && (task.cloning != nil || !task.projectChoices.isEmpty) {
                                 PickDivider()
                                 WorktreeRows(task: task)
                             }
                         }
                         PickDivider()
                         NavigationLink { AgentPage(task: task) } label: {
-                            PickRow("Agent") {
-                                Text([task.model?.label ?? "Default", task.effort.map { Picks.effortLabels[$0] ?? $0 }]
-                                    .compactMap { $0 }.joined(separator: " · "))
-                                    .foregroundStyle(Theme.secondary)
-                                chevron
-                            }
+                            ValueRow("Agent", value: [task.model?.label ?? "Default", task.effort.map { Picks.effortLabels[$0] ?? $0 }]
+                                .compactMap { $0 }.joined(separator: " · "))
                         }
                         .accessibilityIdentifier("row.Agent")
                     }
@@ -83,10 +83,11 @@ struct NewTaskSheet: View {
             .assistBand()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 Button {
-                    Task {
-                        guard let key = await task.start() else { return }
-                        dismiss()
-                        started(key)
+                    if task.onCloud && task.asksPayer {
+                        thenStart = true
+                        paying = true
+                    } else {
+                        Task { await start() }
                     }
                 } label: { startLabel }
                 .buttonStyle(CapsuleButtonStyle(height: 52))
@@ -97,6 +98,13 @@ struct NewTaskSheet: View {
             }
             .navigationTitle("New task")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $paying) {
+                PayerPage(task: task) {
+                    paying = false
+                    if thenStart { Task { await start() } }
+                    thenStart = false
+                }
+            }
             .toolbar {
                 // No way out mid-start: a clone dropped half way would still start its task after a Discard.
                 ToolbarItem(placement: .cancellationAction) {
@@ -106,12 +114,14 @@ struct NewTaskSheet: View {
                 // A bot's folder holds no drafts: its words are a message, not a task to start later.
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { Task { if await task.saveDraft() { dismiss() } } }
-                        .disabled(!task.hasText || task.bot != nil || task.cloning != nil || task.sending || !idle)
+                        .disabled(!task.hasText || task.bot != nil || task.cloning != nil || task.onCloud || task.sending || !idle)
                 }
             }
             .background(Theme.card.ignoresSafeArea())
             .confirmationDialog("Keep this task?", isPresented: $confirming, titleVisibility: .visible) {
-                if task.bot == nil && task.cloning == nil { Button("Save draft") { Task { if await task.saveDraft() { dismiss() } } } }
+                if task.bot == nil && task.cloning == nil && !task.onCloud {
+                    Button("Save draft") { Task { if await task.saveDraft() { dismiss() } } }
+                }
                 Button("Discard", role: .destructive) {
                     Dictations.shared.cancel(.newSession)
                     task.discard()
@@ -119,8 +129,15 @@ struct NewTaskSheet: View {
                 }
                 Button("Keep editing", role: .cancel) {}
             }
+            .confirmationDialog("Connect GitHub to which organization?", isPresented: Binding(
+                get: { connecting != nil }, set: { if !$0 { connecting = nil } }
+            ), titleVisibility: .visible, presenting: connecting) { orgs in
+                ForEach(orgs) { org in Button(org.name) { Task { await connect(org) } } }
+            }
         }
         .task(id: "\(task.server?.uuidString ?? "")|\(task.harness)") { await task.load() }
+        // The Cloud row speaks for the repo picked, so it is asked again whenever that moves.
+        .task(id: task.cloudAsk ?? "") { await store.cloud.refresh(store, repo: task.cloudAsk) }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.card)
@@ -132,17 +149,29 @@ struct NewTaskSheet: View {
     }
 
     /// Where `/` and `@` look: the picked agent in the picked folder. None until there is a folder,
-    /// nor while the project is still to be cloned; a bot's folder holds its notes, so no files.
+    /// nor while the project is still to be cloned or the task goes to Cloud, whose checkout is not
+    /// that folder; a bot's folder holds its notes, so no files.
     private var assist: AssistScope? {
-        guard let server = task.server, let cwd = task.cwd, task.cloning == nil else { return nil }
+        guard let server = task.server, let cwd = task.cwd, task.cloning == nil, !task.onCloud else { return nil }
         return AssistScope(server: server, cwd: cwd, harness: task.harness, files: task.bot == nil)
+    }
+
+    private func start() async {
+        guard let route = await task.start() else { return }
+        dismiss()
+        started(route)
+    }
+
+    private var projectValue: String {
+        if task.onCloud { return task.cloudRepo.map { String($0.split(separator: "/").last ?? "") } ?? "None" }
+        return task.cloning?.name ?? task.projectChoice?.label ?? "None"
     }
 
     /// Me, or a bot on a machine that is up.
     private var runBy: some View {
         let bots = store.allBots.filter { b in task.connected.contains { $0.id == b.server } }
         let several = Set(bots.map(\.server)).count > 1
-        return PickMenu("Run by", value: task.bot?.bot.name ?? "Me") {
+        return Menu {
             Picker("Run by", selection: Binding(
                 get: { task.bot.map { "\($0.server.uuidString)/\($0.bot.id)" } ?? "" },
                 set: { ref in
@@ -154,11 +183,81 @@ struct NewTaskSheet: View {
                         .tag("\(b.server.uuidString)/\(b.bot.id)")
                 }
             }
+        } label: { ValueRow("Run by", value: task.bot?.bot.name ?? "Me", menu: true) }
+        .accessibilityIdentifier("row.Run by")
+    }
+
+    /// Cloud first, with its org and balance or why it can't be picked, then the machines that are up.
+    private var machine: some View {
+        let row = task.cloudRow
+        let pick = Binding<String>(
+            get: { task.onCloud ? "cloud" : task.server?.uuidString ?? "" },
+            set: { tag in
+                if tag == "cloud" { pickCloud() } else { task.pick(server: UUID(uuidString: tag)) }
+            })
+        return Menu {
+            if let row {
+                Section {
+                    // A Toggle, not a Picker option: a Picker drops the second line.
+                    Toggle(isOn: Binding(get: { task.onCloud }, set: { if $0 { pick.wrappedValue = "cloud" } })) {
+                        Label("Cloud", systemImage: "cloud")
+                        Text(row.line)
+                    }
+                    .disabled(row.greyed)
+                    if row.connect { Button("Connect GitHub") { connectGitHub() } }
+                }
+            }
+            Picker("Machine", selection: pick) {
+                ForEach(task.connected) { Text($0.name).tag($0.id.uuidString) }
+            }
+        } label: {
+            ValueRow("Machine", value: task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "",
+                     note: task.onCloud ? row?.line : nil, menu: true)
+        }
+        .accessibilityIdentifier("row.Machine")
+    }
+
+    /// The sizes, the default marked and those past the payer's plan greyed with the plan they need.
+    private var size: some View {
+        let state = store.cloud.state
+        let sizes = state?.sizes ?? []
+        let blocked = task.payer?.blocked ?? [:]
+        return Menu {
+            ForEach(sizes) { s in
+                Toggle(isOn: Binding(get: { task.size == s.id }, set: { if $0 { task.cloudSize = s.id } })) {
+                    Text(s.name)
+                    if let line = blocked[s.id] ?? (s.id == state?.defaultSize ? "Default" : nil) { Text(line) }
+                }
+                .disabled(blocked[s.id] != nil)
+            }
+        } label: { ValueRow("Size", value: CloudText.sizeName(task.size, sizes) ?? "", menu: true) }
+        .accessibilityIdentifier("row.Size")
+    }
+
+    /// Picks Cloud; where two orgs hold the repo, who pays is asked as its own step.
+    private func pickCloud() {
+        task.pickCloud()
+        Haptic.select()
+        if (store.cloud.state?.repo?.orgIds?.count ?? 0) > 1 {
+            thenStart = false
+            paying = true
         }
     }
 
-    private var chevron: some View {
-        Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.tertiary)
+    /// The repo's owner is in none of the reader's orgs: GitHub's page to install Wain's app for one.
+    private func connectGitHub() {
+        let orgs = store.cloud.state?.orgs ?? []
+        if orgs.count == 1 { Task { await connect(orgs[0]) } } else if !orgs.isEmpty { connecting = orgs }
+    }
+
+    private func connect(_ org: CloudOrg) async {
+        guard let server = store.cloud.server else { return }
+        do {
+            let link: [String: String] = try await store.call(server, "cloud_github_connect", ["org": .string(org.id)], timeout: .seconds(30))
+            if let url = link["url"].flatMap(URL.init(string:)) { openURL(url) }
+        } catch {
+            task.failure = error.localizedDescription
+        }
     }
 
     /// Start, or Clone and start where the project is still to be cloned; a clone in flight shows git's own line.
@@ -173,7 +272,58 @@ struct NewTaskSheet: View {
         } else if let bot = task.bot {
             Text("Send to \(bot.bot.name)")
         } else {
-            Text(task.cloning == nil ? "Start task" : "Clone and start")
+            Text(task.cloning == nil || task.onCloud ? "Start task" : "Clone and start")
         }
+    }
+}
+
+/// A New task row: its value beside the label, or under it at the largest text sizes,
+/// where `note` joins it and `wide` stands in for the value, as Paper's "largest text" draws it.
+struct ValueRow: View {
+    let label: String
+    let value: String
+    var note: String?
+    var wide: String?
+    var menu = false
+    @Environment(\.dynamicTypeSize) private var type
+
+    init(_ label: String, value: String, note: String? = nil, wide: String? = nil, menu: Bool = false) {
+        self.label = label
+        self.value = value
+        self.note = note
+        self.wide = wide
+        self.menu = menu
+    }
+
+    var body: some View {
+        if type.isAccessibilitySize {
+            HStack(spacing: Theme.Space.s) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label).foregroundStyle(Theme.text)
+                    Text(wide ?? value).foregroundStyle(Theme.secondary)
+                    if let note { Text(note).foregroundStyle(Theme.secondary) }
+                }
+                // A menu's label centres wrapped lines.
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                accessory
+            }
+            .font(Theme.Font.body)
+            .padding(.vertical, 12)
+            .rowFrame()
+        } else if menu {
+            PickRow(label) { MenuValue(value) }
+        } else {
+            PickRow(label) {
+                Text(value).foregroundStyle(Theme.secondary)
+                accessory
+            }
+        }
+    }
+
+    private var accessory: some View {
+        Image(systemName: menu ? "chevron.up.chevron.down" : "chevron.right")
+            .font(.system(size: menu ? 12 : 13, weight: .semibold))
+            .foregroundStyle(Theme.tertiary)
     }
 }

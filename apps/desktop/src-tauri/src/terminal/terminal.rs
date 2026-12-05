@@ -1,0 +1,2254 @@
+//! The built-in terminal (#270): shells that live on the session's machine,
+//! in its folder, shared between the reader's devices and the session's agent.
+//!
+//! A terminal belongs to this server, never to a window: closing a tab,
+//! quitting Wain or losing the connection leaves it running, and any client
+//! that attaches is replayed its scrollback and then streamed what follows.
+//! Only this process ending ends it, and then its output stays on disk so the
+//! tab can still show how it ended.
+//!
+//! Output goes only to connections that attached, through each connection's
+//! [`Outbox`], which the serve writer drains: a slow client lets its pending
+//! range grow rather than queueing copies, and one left too far behind is told
+//! to attach again. Everything else a client draws — name, the running
+//! command, port, the agent's activity — rides `terminal_changed` to every
+//! client, and `live_state` carries the list for one that connects later.
+//!
+//! The agent reaches the same terminals through `wain terminal` (see
+//! [`agent`]): it reads, types and waits, under "you first" — it types only
+//! once the reader's line is empty and they have paused — and never into a
+//! password prompt.
+
+pub mod pty;
+pub mod text;
+
+use crate::{events::AgentEventPayload, sink::Sink, store};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use text::ShellMark;
+use tokio::sync::Notify;
+use ts_rs::TS;
+
+/// Every client hears this with a terminal's [`TerminalInfo`] whenever what it
+/// draws changes.
+pub const CHANGED: &str = "terminal_changed";
+/// A terminal ended and closed for good: `{ id, sessionId }`.
+pub const REMOVED: &str = "terminal_removed";
+
+/// Output kept per terminal, in memory and on disk. 10,000 lines of a busy
+/// build with its colours is about this much.
+const RING: usize = 2 << 20;
+/// The log on disk is rewritten down to [`RING`] once it doubles.
+const LOG_CAP: u64 = 2 * RING as u64;
+/// An agent opening terminals in a loop stops here.
+const PER_SESSION: usize = 16;
+/// The reader's pause that lets the agent type: "you first".
+const PAUSE: Duration = Duration::from_millis(2500);
+/// How long the agent's input waits on the reader before it is told to try later.
+const GATE: Duration = Duration::from_secs(60);
+/// A command quiet this long on a line that reads like a question is waiting for input.
+const QUIET: Duration = Duration::from_secs(4);
+/// A command that ran at least this long leaves an "exited" line in the scrollback.
+const LONG_RUN: Duration = Duration::from_secs(5);
+/// A command the agent left unwatched is reported this long after it ends,
+/// unless the agent read the terminal meanwhile.
+const REPORT_AFTER: Duration = Duration::from_secs(8);
+/// What the agent's typing paces itself at, so the reader sees it type.
+const TYPE_STEP: Duration = Duration::from_millis(10);
+const TYPE_STEPS: usize = 60;
+/// A terminal opened before any client says how big it is.
+const DEFAULT_SIZE: (u16, u16) = (120, 32);
+
+static SINK: OnceLock<Sink> = OnceLock::new();
+static TERMS: LazyLock<Mutex<HashMap<String, Arc<Term>>>> = LazyLock::new(Default::default);
+/// The terminal each session's agent last used, which a verb naming none means.
+static LAST_USED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn emit(event: &str, payload: Value) {
+    if let Some(sink) = SINK.get() {
+        let _ = sink.emit(event, payload);
+    }
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Who opened a terminal, started a command or typed a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "events.ts")]
+pub enum Who {
+    User,
+    Agent,
+}
+
+/// A place in a terminal's output that clients annotate: a line the agent
+/// typed (the gutter mark), a command stopped, a long command's exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "events.ts")]
+pub enum MarkKind {
+    Agent,
+    Stopped,
+    Exited,
+}
+
+/// `at` is a byte offset into the terminal's output, always where a frame
+/// begins: the line holding the cursor once the output before it is written
+/// is the line marked. `seq` orders marks, for a client to apply each once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct Mark {
+    #[ts(type = "number")]
+    pub seq: u64,
+    #[ts(type = "number")]
+    pub at: u64,
+    pub kind: MarkKind,
+    /// Stopped: the agent, or the user and their name where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<Who>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Exited: the command that exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Exited: its code, where the shell said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "events.ts")]
+pub enum EndReason {
+    /// The shell exited: `exit`, or it died.
+    Exit,
+    /// The server it ran under stopped or restarted.
+    Restart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct Ended {
+    pub reason: EndReason,
+    pub code: Option<i32>,
+    pub at: String,
+}
+
+/// What a running command waits on. `Password` is read off the pty itself:
+/// echo off with line editing on is what `sudo`, `ssh` and `read -s` set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "events.ts")]
+pub enum Waiting {
+    Password,
+    Input,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "events.ts")]
+pub enum AgentState {
+    Typing,
+    Running,
+    WaitingForUser,
+}
+
+/// What the strip says the agent is doing in this terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct AgentActivity {
+    pub state: AgentState,
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct RunningCommand {
+    pub text: String,
+    pub by: Who,
+    pub since: String,
+}
+
+/// The device whose size the terminal has: the one that last opened it or
+/// typed in it. `client` is the id the client chose, `label` what the strip
+/// reads ("Ismat's iPhone").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct Driver {
+    pub client: String,
+    pub label: String,
+}
+
+/// One terminal as every client draws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct TerminalInfo {
+    pub id: String,
+    pub session_id: String,
+    pub number: u32,
+    /// "Terminal", "Terminal 2", or the name it was given.
+    pub name: String,
+    pub custom_name: bool,
+    pub opened_by: Who,
+    pub cwd: String,
+    pub created_at: String,
+    /// Its tab was closed with Keep running: listed under Running terminals.
+    pub kept: bool,
+    pub ended: Option<Ended>,
+    pub command: Option<RunningCommand>,
+    pub last_command: Option<String>,
+    pub last_exit: Option<i32>,
+    pub ports: Vec<u16>,
+    pub waiting: Option<Waiting>,
+    /// The agent's command waits on a password only the reader can type.
+    pub needs_you: bool,
+    pub agent: Option<AgentActivity>,
+    /// Stop was pressed and the command has not ended: the next Stop kills it.
+    pub stop_pending: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub driver: Option<Driver>,
+    /// Bytes written so far, the offset the next output starts at.
+    #[ts(type = "number")]
+    pub end: u64,
+    /// Whether the shell reports its commands (zsh, bash, fish, PowerShell).
+    pub integrated: bool,
+}
+
+/// What survives this process, beside the output log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Meta {
+    id: String,
+    session_id: String,
+    number: u32,
+    #[serde(default)]
+    name: Option<String>,
+    opened_by: Who,
+    cwd: String,
+    created_at: String,
+    #[serde(default)]
+    kept: bool,
+    #[serde(default)]
+    marks: Vec<Mark>,
+    #[serde(default)]
+    mark_seq: u64,
+    /// The output offset of the log file's first byte.
+    #[serde(default)]
+    log_start: u64,
+    #[serde(default)]
+    ended: Option<Ended>,
+    #[serde(default)]
+    last_exit: Option<i32>,
+    #[serde(default)]
+    last_command: Option<String>,
+    cols: u16,
+    rows: u16,
+}
+
+/// Where the reader's line begins, as the shell's `133;B` left the screen.
+struct Prompt {
+    col: u16,
+    text: String,
+}
+
+struct Command {
+    id: String,
+    text: String,
+    by: Who,
+    since: (Instant, String),
+    /// The agent's own id for it, from `wain terminal run`.
+    agent_id: Option<String>,
+    /// Where its output begins, past the line that typed it.
+    start_at: u64,
+}
+
+/// The command that ended last, for a wait that started before it ended.
+#[derive(Clone)]
+struct Done {
+    id: String,
+    agent_id: Option<String>,
+    text: String,
+    code: Option<i32>,
+    stopped: Option<Stopper>,
+    start_at: u64,
+}
+
+/// Who pressed Stop: the agent itself, or the user, by name where known.
+#[derive(Clone, Debug, PartialEq)]
+enum Stopper {
+    Agent,
+    User(Option<String>),
+}
+
+impl Stopper {
+    fn name(&self) -> Option<String> {
+        match self {
+            Stopper::Agent => None,
+            Stopper::User(name) => name.clone(),
+        }
+    }
+
+    fn who(&self) -> Who {
+        match self {
+            Stopper::Agent => Who::Agent,
+            Stopper::User(_) => Who::User,
+        }
+    }
+}
+
+/// The agent pressed Enter on a command the shell has not started yet.
+struct Pending {
+    text: String,
+    id: String,
+    at: Instant,
+}
+
+struct Stop {
+    command_id: String,
+    by: Stopper,
+    /// The processes the command ran as when Stop was pressed: what is left of
+    /// them once it ends is killed, so nothing holds its port.
+    pids: Vec<u32>,
+}
+
+struct Sub {
+    outbox: Arc<Outbox>,
+    client: String,
+    label: String,
+    name: Option<String>,
+    cols: u16,
+    rows: u16,
+}
+
+struct Running {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    input: std::sync::mpsc::Sender<Vec<u8>>,
+    pid: Option<u32>,
+}
+
+struct Inner {
+    meta: Meta,
+    ring: Vec<u8>,
+    /// Offset of `ring[0]`.
+    start: u64,
+    end: u64,
+    screen: vt100::Parser,
+    scanner: text::OscScanner,
+    prompt: Option<Prompt>,
+    at_prompt: bool,
+    integrated: bool,
+    next_line: Option<String>,
+    command: Option<Command>,
+    last_done: Option<Done>,
+    pending: Option<Pending>,
+    ports: Vec<u16>,
+    waiting: Option<Waiting>,
+    agent: Option<AgentActivity>,
+    user_key_at: Option<Instant>,
+    user_typed: bool,
+    /// The agent's read cursor: `read --new` starts here.
+    agent_read: u64,
+    agent_seen: Option<Instant>,
+    subs: HashMap<u64, Sub>,
+    driver: Option<Driver>,
+    running: Option<Running>,
+    stop: Option<Stop>,
+    last_output: Instant,
+    log: Option<std::fs::File>,
+    log_len: u64,
+    /// `wain terminal wait`s in flight, so a finished command is not reported twice.
+    waits: u32,
+    /// Ending on purpose, so the shell's exit is not reported as one.
+    ending: bool,
+}
+
+pub struct Term {
+    pub id: String,
+    pub session_id: String,
+    inner: Mutex<Inner>,
+    /// Wakes waits on output and on every state change.
+    changed: Notify,
+    /// True once removed. Held across each meta write and the delete, so a
+    /// late save can never bring a closed terminal back at the next start.
+    disk: Mutex<bool>,
+}
+
+/// What a change under the lock leaves to do once it is released.
+#[derive(Default)]
+struct Effects {
+    changed: bool,
+    meta: bool,
+    logs: Vec<AgentEventPayload>,
+    /// An agent command ended and nothing was watching it.
+    report: Option<String>,
+    needs_you: bool,
+    kill: Vec<u32>,
+}
+
+/// One connection's pending output: per terminal, the offset and mark it has
+/// been sent up to. The serve writer drains it when `ready` fires.
+#[derive(Default)]
+pub struct Outbox {
+    pub ready: Notify,
+    pending: Mutex<HashMap<String, Sent>>,
+    /// Attach replies, sent ahead of any output: through the writer's own
+    /// channel, output pulled meanwhile could overtake them.
+    first: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct Sent {
+    at: u64,
+    mark: u64,
+}
+
+impl Inner {
+    fn info(&self, id: &str) -> TerminalInfo {
+        let base = if self.meta.number <= 1 { "Terminal".to_string() } else { format!("Terminal {}", self.meta.number) };
+        TerminalInfo {
+            id: id.to_string(),
+            session_id: self.meta.session_id.clone(),
+            number: self.meta.number,
+            custom_name: self.meta.name.is_some(),
+            name: self.meta.name.clone().unwrap_or(base),
+            opened_by: self.meta.opened_by,
+            cwd: self.meta.cwd.clone(),
+            created_at: self.meta.created_at.clone(),
+            kept: self.meta.kept,
+            ended: self.meta.ended.clone(),
+            command: self.command.as_ref().map(|c| RunningCommand { text: c.text.clone(), by: c.by, since: c.since.1.clone() }),
+            last_command: self.meta.last_command.clone(),
+            last_exit: self.meta.last_exit,
+            ports: self.ports.clone(),
+            waiting: self.waiting,
+            needs_you: self.needs_you(),
+            agent: self.agent.clone(),
+            stop_pending: self.stop.is_some(),
+            cols: self.meta.cols,
+            rows: self.meta.rows,
+            driver: self.driver.clone(),
+            end: self.end,
+            integrated: self.integrated,
+        }
+    }
+
+    fn name(&self) -> String {
+        self.info("").name
+    }
+
+    fn needs_you(&self) -> bool {
+        self.waiting == Some(Waiting::Password) && self.command.as_ref().is_some_and(|c| c.by == Who::Agent)
+    }
+
+    fn marks_after(&self, seq: u64) -> impl Iterator<Item = &Mark> {
+        self.meta.marks.iter().filter(move |m| m.seq > seq)
+    }
+
+    /// Every subscriber gets a pending entry from where it stood, and a wake.
+    fn wake_subs(&self, id: &str) {
+        let mark = self.meta.mark_seq;
+        for sub in self.subs.values() {
+            lock(&sub.outbox.pending).entry(id.to_string()).or_insert(Sent { at: self.end, mark });
+            sub.outbox.ready.notify_one();
+        }
+    }
+
+    fn add_mark(&mut self, id: &str, kind: MarkKind, by: Option<&Stopper>, command: Option<String>, code: Option<i32>) {
+        // Entries first, from before this mark, so it is sent once.
+        self.wake_subs(id);
+        self.meta.mark_seq += 1;
+        let (who, by) = (by.map(Stopper::who), by.and_then(Stopper::name));
+        self.meta.marks.push(Mark { seq: self.meta.mark_seq, at: self.end, kind, who, by, command, code });
+    }
+
+    /// The text on screen row `row`, from column `from`.
+    fn row_text(&self, row: u16, from: u16) -> String {
+        let screen = self.screen.screen();
+        let cols = screen.size().1.get();
+        screen.rows(from, cols.saturating_sub(from)).nth(row as usize).unwrap_or_default()
+    }
+
+    /// Whether the reader's line holds something: what they typed at the
+    /// prompt, read off the screen where the shell says where the line begins,
+    /// and their keystrokes since Enter where it does not.
+    fn user_line_dirty(&self) -> bool {
+        if self.at_prompt && self.command.is_none() {
+            if let Some(prompt) = &self.prompt {
+                let (row, col) = self.screen.screen().cursor_position();
+                if col != prompt.col {
+                    return true;
+                }
+                let before = self.row_text(row, 0);
+                let before: String = before.chars().take(prompt.col as usize).collect();
+                let after = self.row_text(row, prompt.col);
+                // A right prompt sits past a gap; what the reader typed does not.
+                let empty = after.trim().is_empty() || after.starts_with("  ");
+                return !(before.trim_end() == prompt.text.trim_end() && empty);
+            }
+        }
+        self.user_typed
+    }
+
+    fn user_busy(&self) -> bool {
+        self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE) || self.user_line_dirty()
+    }
+
+    fn start_command(&mut self, text: Option<String>) -> bool {
+        if self.command.is_some() {
+            return false;
+        }
+        let pending = self.pending.take();
+        let by = if pending.is_some() { Who::Agent } else { Who::User };
+        // The agent's own words first: without integration `text` is only a
+        // process name.
+        let text = pending
+            .as_ref()
+            .map(|p| p.text.clone())
+            .or_else(|| text.filter(|t| !t.is_empty()))
+            .unwrap_or_else(|| "command".to_string());
+        if by == Who::Agent {
+            self.agent = Some(AgentActivity { state: AgentState::Running, command: Some(text.clone()) });
+        }
+        self.command = Some(Command {
+            id: uuid::Uuid::now_v7().to_string(),
+            text,
+            by,
+            since: (Instant::now(), now_rfc3339()),
+            agent_id: pending.map(|p| p.id),
+            start_at: self.end,
+        });
+        self.at_prompt = false;
+        self.user_typed = false;
+        true
+    }
+
+    /// Closes the running command, leaving what the caller must do outside the lock.
+    fn finish_command(&mut self, id: &str, code: Option<i32>, fx: &mut Effects) {
+        let Some(command) = self.command.take() else { return };
+        let stopped = self.stop.take().filter(|s| s.command_id == command.id);
+        let ran = command.since.0.elapsed();
+        if ran >= LONG_RUN && stopped.is_none() {
+            self.add_mark(id, MarkKind::Exited, None, Some(command.text.clone()), code);
+        }
+        self.meta.last_command = Some(command.text.clone());
+        self.meta.last_exit = code;
+        self.waiting = None;
+        let stopper = stopped.as_ref().map(|s| s.by.clone());
+        if command.by == Who::Agent {
+            self.agent = None;
+            if let Some(agent_id) = &command.agent_id {
+                fx.logs.push(AgentEventPayload::TerminalCommandEnded {
+                    command_id: agent_id.clone(),
+                    terminal_id: id.to_string(),
+                    exit_code: code,
+                    stopped: stopped.is_some(),
+                    stopped_by: stopper.as_ref().and_then(Stopper::name),
+                });
+            }
+            // Nothing waited on it: the agent hears how it ended, unless it
+            // stopped it itself.
+            if self.waits == 0 {
+                fx.report = match &stopper {
+                    Some(Stopper::Agent) => None,
+                    Some(Stopper::User(name)) => Some(format!(
+                        "{} stopped `{}` in {} (Ctrl-C). Don't run it again unless they ask.",
+                        name.as_deref().unwrap_or("The user"),
+                        command.text,
+                        self.name()
+                    )),
+                    None => Some(format!(
+                        "`{}` in {} {}. Read it with `wain terminal read {} --new`.",
+                        command.text,
+                        self.name(),
+                        exited(code),
+                        self.meta.number
+                    )),
+                };
+            }
+        }
+        if let Some(stop) = &stopped {
+            fx.kill.extend(&stop.pids);
+        }
+        self.last_done = Some(Done {
+            id: command.id,
+            agent_id: command.agent_id,
+            text: command.text,
+            code,
+            stopped: stopper,
+            start_at: command.start_at,
+        });
+        fx.changed = true;
+        fx.meta = true;
+    }
+
+    /// Takes in a chunk of output: the screen, the shell's marks, the ring
+    /// and the log, and a wake for every attached client.
+    fn ingest(&mut self, id: &str, chunk: &[u8], fx: &mut Effects) {
+        // First, while every subscriber's place is still where this chunk begins.
+        self.wake_subs(id);
+        let marks = self.scanner.scan(chunk);
+        let mut fed = 0;
+        for (at, mark) in marks {
+            // Fed up to the mark, so one it leaves sits where the shell said.
+            self.feed(&chunk[fed..at]);
+            fed = at;
+            fx.changed |= !self.integrated;
+            self.integrated = true;
+            match mark {
+                ShellMark::PromptStart => {
+                    self.at_prompt = false;
+                }
+                ShellMark::PromptEnd => {
+                    let screen = self.screen.screen();
+                    let (row, col) = screen.cursor_position();
+                    let text = screen.rows(0, col).nth(row as usize).unwrap_or_default();
+                    self.prompt = Some(Prompt { col, text });
+                    self.at_prompt = true;
+                    self.user_typed = false;
+                }
+                ShellMark::CommandLine(line) => self.next_line = Some(line),
+                ShellMark::CommandStart => {
+                    let line = self.next_line.take();
+                    fx.changed |= self.start_command(line);
+                }
+                ShellMark::CommandEnd(code) => self.finish_command(id, code, fx),
+            }
+        }
+        self.feed(&chunk[fed..]);
+        self.last_output = Instant::now();
+        if self.waiting == Some(Waiting::Input) {
+            self.waiting = None;
+            fx.changed = true;
+        }
+        self.append_log(chunk, &mut fx.meta);
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        self.screen.process(bytes);
+        self.ring.extend_from_slice(bytes);
+        self.end += bytes.len() as u64;
+        if self.ring.len() > RING {
+            let cut = self.ring.len() - RING * 3 / 4;
+            self.ring.drain(..cut);
+            self.start += cut as u64;
+            let start = self.start;
+            self.meta.marks.retain(|m| m.at >= start);
+        }
+    }
+
+    fn append_log(&mut self, chunk: &[u8], meta: &mut bool) {
+        use std::io::Write;
+        let Some(log) = self.log.as_mut() else { return };
+        if log.write_all(chunk).is_err() {
+            self.log = None;
+            return;
+        }
+        self.log_len += chunk.len() as u64;
+        if self.log_len > LOG_CAP {
+            if let Some(path) = log_path(&self.meta.id) {
+                if write_atomic(&path, &self.ring).is_ok() {
+                    self.log = open_log(&path);
+                    self.log_len = self.ring.len() as u64;
+                    self.meta.log_start = self.start;
+                    *meta = true;
+                }
+            }
+        }
+    }
+
+    /// The output from `from` to the end as frames: text split at each mark
+    /// after `mark`, the mark between. Trailing bytes of a character not yet
+    /// whole are left for the next read. `None` where `from` fell out of the
+    /// ring, so the client must attach again.
+    fn frames(&self, id: &str, from: u64, mark: u64, items: &mut Vec<Value>) -> Option<Sent> {
+        if from < self.start {
+            return None;
+        }
+        let whole = whole_end(&self.ring[(from - self.start) as usize..]);
+        let to = from + whole as u64;
+        let mut at = from;
+        let mut last_mark = mark;
+        for m in self.marks_after(mark) {
+            if m.at > to {
+                break;
+            }
+            if m.at > at {
+                push_output(items, id, at, &self.ring[(at - self.start) as usize..(m.at - self.start) as usize]);
+                at = m.at;
+            }
+            items.push(json!({ "id": id, "mark": m }));
+            last_mark = m.seq;
+        }
+        if to > at {
+            push_output(items, id, at, &self.ring[(at - self.start) as usize..(to - self.start) as usize]);
+        }
+        Some(Sent { at: to, mark: last_mark })
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<()> {
+        let running = self.running.as_ref().context("this terminal has ended")?;
+        running.input.send(bytes.to_vec()).ok().context("this terminal has ended")
+    }
+
+    /// Makes `driver` the size-setter and applies its size.
+    fn drive(&mut self, conn: u64) -> bool {
+        let Some(sub) = self.subs.get(&conn) else { return false };
+        let driver = Driver { client: sub.client.clone(), label: sub.label.clone() };
+        let (cols, rows) = (sub.cols, sub.rows);
+        let moved = self.driver.as_ref() != Some(&driver);
+        self.driver = Some(driver);
+        self.resize(cols, rows) || moved
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        let (cols, rows) = (cols.clamp(10, 500), rows.clamp(2, 300));
+        if (cols, rows) == (self.meta.cols, self.meta.rows) {
+            return false;
+        }
+        self.meta.cols = cols;
+        self.meta.rows = rows;
+        if let (Some(c), Some(r)) = (std::num::NonZeroU16::new(cols), std::num::NonZeroU16::new(rows)) {
+            self.screen.set_size(r, c);
+        }
+        if let Some(running) = &self.running {
+            let _ = running.master.resize(portable_pty::PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        }
+        true
+    }
+}
+
+fn exited(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exited with code {code}"),
+        None => "finished".to_string(),
+    }
+}
+
+/// Output as frames of at most 64 KB, each cut on a character's edge: a
+/// client far behind catches up in steps rather than one frame of megabytes.
+fn push_output(items: &mut Vec<Value>, id: &str, at: u64, bytes: &[u8]) {
+    const FRAME: usize = 64 * 1024;
+    let mut off = 0;
+    while off < bytes.len() {
+        let mut cut = (off + FRAME).min(bytes.len());
+        while cut < bytes.len() && cut > off && bytes[cut] & 0xC0 == 0x80 {
+            cut -= 1;
+        }
+        if cut == off {
+            cut = (off + FRAME).min(bytes.len());
+        }
+        items.push(output_item(id, at + off as u64, &bytes[off..cut]));
+        off = cut;
+    }
+}
+
+fn output_item(id: &str, at: u64, bytes: &[u8]) -> Value {
+    json!({ "id": id, "at": at, "end": at + bytes.len() as u64, "data": String::from_utf8_lossy(bytes) })
+}
+
+/// How many leading bytes of `bytes` end on a whole UTF-8 character.
+fn whole_end(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=3.min(len) {
+        let b = bytes[len - back];
+        if b & 0xC0 == 0x80 {
+            continue;
+        }
+        // A lead byte: is its sequence complete?
+        let need = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if back < need { len - back } else { len };
+    }
+    len
+}
+
+impl Term {
+    fn info(&self) -> TerminalInfo {
+        lock(&self.inner).info(&self.id)
+    }
+
+    fn changed(&self) {
+        emit(CHANGED, serde_json::to_value(self.info()).unwrap_or_default());
+        self.changed.notify_waiters();
+    }
+
+    /// Does what a change left to do: tell every client, log the chat rows,
+    /// save, report to the agent, kill what a Stop left behind.
+    fn apply(self: &Arc<Self>, fx: Effects) {
+        if fx.meta {
+            self.save();
+        }
+        if fx.changed {
+            self.changed();
+        } else {
+            self.changed.notify_waiters();
+        }
+        if fx.needs_you {
+            let name = lock(&self.inner).name();
+            if let Some(sink) = SINK.get() {
+                crate::notify::raise(
+                    &self.session_id,
+                    crate::notify::AlertKind::Asks,
+                    &format!("Needs you in {name}"),
+                    Some("A command is asking for a password.".to_string()),
+                    None,
+                    sink,
+                );
+            }
+        }
+        if !fx.kill.is_empty() {
+            let pids = fx.kill;
+            tokio::spawn(async move { pty::kill_all(pids).await });
+        }
+        if !fx.logs.is_empty() {
+            let (session, logs) = (self.session_id.clone(), fx.logs);
+            tokio::spawn(async move { log_rows(&session, logs).await });
+        }
+        if let Some(report) = fx.report {
+            let term = self.clone();
+            tokio::spawn(async move {
+                let ended = Instant::now();
+                tokio::time::sleep(REPORT_AFTER).await;
+                let seen = lock(&term.inner).agent_seen;
+                if seen.is_some_and(|at| at > ended) {
+                    return;
+                }
+                if let Some(sink) = SINK.get() {
+                    let prompt = format!("[Wain] {report}");
+                    let _ = crate::orchestration::send_review(term.session_id.clone(), prompt, sink.clone()).await;
+                }
+            });
+        }
+    }
+
+    /// Writes the meta off the async threads, reading it under `disk` so the
+    /// newest always lands last and nothing lands once the terminal is removed.
+    fn save(self: &Arc<Self>) {
+        let term = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let removed = lock(&term.disk);
+            if *removed {
+                return;
+            }
+            let meta = lock(&term.inner).meta.clone();
+            if let Some(path) = meta_path(&meta.id) {
+                let _ = write_atomic(&path, &serde_json::to_vec(&meta).unwrap_or_default());
+            }
+        });
+    }
+
+    /// The agent typed into this terminal or looked at it.
+    fn agent_touched(&self) {
+        lock(&self.inner).agent_seen = Some(Instant::now());
+        lock(&LAST_USED).insert(self.session_id.clone(), self.id.clone());
+    }
+
+    fn set_agent(&self, activity: Option<AgentActivity>) {
+        let moved = {
+            let mut inner = lock(&self.inner);
+            let moved = inner.agent != activity;
+            inner.agent = activity;
+            moved
+        };
+        if moved {
+            self.changed();
+        }
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<()> {
+        lock(&self.inner).write(bytes)
+    }
+}
+
+/// `<home>/terminals`, set once [`start`] has made it.
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(super) fn dir() -> Option<PathBuf> {
+    DIR.get().cloned()
+}
+
+fn meta_path(id: &str) -> Option<PathBuf> {
+    dir().map(|d| d.join(format!("{id}.json")))
+}
+
+fn log_path(id: &str) -> Option<PathBuf> {
+    dir().map(|d| d.join(format!("{id}.log")))
+}
+
+/// Output can hold anything a command printed, so every file here is the owner's alone.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    store::write_private_atomic(path, bytes)
+}
+
+fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).ok()
+}
+
+async fn log_rows(session_id: &str, rows: Vec<AgentEventPayload>) {
+    let (Some(sink), Ok(Some(item))) = (SINK.get(), store::get_session_index_item(session_id).await) else { return };
+    for row in rows {
+        if let Err(e) = crate::session::manager().log_event(session_id, item.harness, row, sink).await {
+            eprintln!("[terminal] could not log a row in {session_id}: {e:#}");
+        }
+    }
+}
+
+fn get(id: &str) -> Option<Arc<Term>> {
+    lock(&TERMS).get(id).cloned()
+}
+
+fn of_session(session_id: &str) -> Vec<Arc<Term>> {
+    let mut terms: Vec<Arc<Term>> = lock(&TERMS).values().filter(|t| t.session_id == session_id).cloned().collect();
+    terms.sort_by_key(|t| lock(&t.inner).meta.number);
+    terms
+}
+
+/// Every terminal here, for `live_state`.
+pub fn infos() -> Vec<TerminalInfo> {
+    let mut all: Vec<TerminalInfo> = lock(&TERMS).values().map(|t| t.info()).collect();
+    all.sort_by(|a, b| (&a.session_id, a.number).cmp(&(&b.session_id, b.number)));
+    all
+}
+
+/// Sessions with a terminal waiting on the reader, for the asking flags.
+pub fn asking() -> Vec<String> {
+    lock(&TERMS).values().filter(|t| lock(&t.inner).needs_you()).map(|t| t.session_id.clone()).collect()
+}
+
+/// Loads what an earlier run left — every terminal it held ended with it —
+/// and starts the poll. Terminals of a session no longer here are dropped.
+pub async fn start(sink: Sink) {
+    let _ = SINK.set(sink);
+    match store::app_subdir("terminals").await {
+        Ok(dir) => drop(DIR.set(dir)),
+        Err(e) => eprintln!("[terminal] no folder for terminals: {e:#}"),
+    }
+    if let Some(dir) = dir() {
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                if path.to_string_lossy().ends_with(".tmp") {
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+                continue;
+            }
+            let Some(mut meta) = tokio::fs::read(&path).await.ok().and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) else {
+                continue;
+            };
+            let alive = store::get_session_index_item(&meta.session_id).await.ok().flatten().is_some_and(|i| !i.archived);
+            if !alive {
+                forget_files(&meta.id).await;
+                continue;
+            }
+            if meta.ended.is_none() {
+                meta.ended = Some(Ended { reason: EndReason::Restart, code: None, at: now_rfc3339() });
+                let _ = write_atomic(&path, &serde_json::to_vec(&meta).unwrap_or_default());
+            }
+            let log = log_path(&meta.id).and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+            let keep = log.len().min(RING);
+            let ring = log[log.len() - keep..].to_vec();
+            let start = meta.log_start + (log.len() - keep) as u64;
+            let term = Arc::new(Term::new(meta, ring, start, None));
+            lock(&TERMS).insert(term.id.clone(), term);
+        }
+    }
+    tokio::spawn(poll());
+}
+
+async fn forget_files(id: &str) {
+    for path in [meta_path(id), log_path(id)].into_iter().flatten() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+impl Term {
+    fn new(meta: Meta, ring: Vec<u8>, start: u64, running: Option<Running>) -> Self {
+        let rows = std::num::NonZeroU16::new(meta.rows).unwrap_or(std::num::NonZeroU16::MIN);
+        let cols = std::num::NonZeroU16::new(meta.cols).unwrap_or(std::num::NonZeroU16::MIN);
+        let mut screen = vt100::Parser::new(rows, cols, 1000);
+        screen.process(&ring);
+        let end = start + ring.len() as u64;
+        let log = log_path(&meta.id).and_then(|p| open_log(&p));
+        let log_len = log.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
+        Term {
+            id: meta.id.clone(),
+            session_id: meta.session_id.clone(),
+            inner: Mutex::new(Inner {
+                meta,
+                ring,
+                start,
+                end,
+                screen,
+                scanner: Default::default(),
+                prompt: None,
+                at_prompt: false,
+                integrated: false,
+                next_line: None,
+                command: None,
+                last_done: None,
+                pending: None,
+                ports: Vec::new(),
+                waiting: None,
+                agent: None,
+                user_key_at: None,
+                user_typed: false,
+                agent_read: end,
+                agent_seen: None,
+                subs: HashMap::new(),
+                driver: None,
+                running,
+                stop: None,
+                last_output: Instant::now(),
+                log,
+                log_len,
+                waits: 0,
+                ending: false,
+            }),
+            changed: Notify::new(),
+            disk: Mutex::new(false),
+        }
+    }
+}
+
+/// Opens a terminal in the session's folder, on this machine.
+pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<(u16, u16)>) -> Result<Arc<Term>> {
+    let item = store::get_session_index_item(session_id).await?.with_context(|| format!("no session {session_id}"))?;
+    if item.archived {
+        bail!("This session is settled. Unsettle it to open a terminal.");
+    }
+    let mine = of_session(session_id);
+    if mine.iter().filter(|t| lock(&t.inner).running.is_some()).count() >= PER_SESSION {
+        bail!("This session already has {PER_SESSION} terminals running. End one first.");
+    }
+    let taken: Vec<u32> = mine.iter().map(|t| lock(&t.inner).meta.number).collect();
+    let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+    let cwd = [&item.cwd, &item.project_path]
+        .into_iter()
+        .find(|p| !p.is_empty() && std::path::Path::new(p).is_dir())
+        .cloned()
+        .or_else(|| std::env::home_dir().map(|h| h.to_string_lossy().into_owned()))
+        .context("this session's folder is gone")?;
+    let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
+    let (cols, rows) = (cols.clamp(10, 500), rows.clamp(2, 300));
+    let id = uuid::Uuid::now_v7().to_string();
+    let spawned = pty::spawn(&cwd, cols, rows, session_id).await?;
+    let meta = Meta {
+        id: id.clone(),
+        session_id: session_id.to_string(),
+        number,
+        name: name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+        opened_by: by,
+        cwd,
+        created_at: now_rfc3339(),
+        kept: false,
+        marks: Vec::new(),
+        mark_seq: 0,
+        log_start: 0,
+        ended: None,
+        last_exit: None,
+        last_command: None,
+        cols,
+        rows,
+    };
+    let pty::Spawned { master, reader, writer, child, pid } = spawned;
+    let (input, inputs) = std::sync::mpsc::channel::<Vec<u8>>();
+    let term = Arc::new(Term::new(meta, Vec::new(), 0, Some(Running { master, input, pid })));
+    term.save();
+    lock(&TERMS).insert(id.clone(), term.clone());
+
+    // Keys in order, off every async thread: a program not reading its input
+    // blocks the write, and must never block a connection's loop.
+    pty::write_loop(writer, inputs);
+    let (chunks_tx, chunks) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    pty::read_loop(reader, chunks_tx);
+    tokio::spawn(pump(term.clone(), chunks));
+    let exited = pty::wait_loop(child);
+    let waiter = term.clone();
+    tokio::spawn(async move {
+        let code = exited.await.ok().flatten();
+        finish(&waiter, EndReason::Exit, code);
+    });
+    term.changed();
+    Ok(term)
+}
+
+async fn pump(term: Arc<Term>, mut chunks: tokio::sync::mpsc::Receiver<Vec<u8>>) {
+    while let Some(mut chunk) = chunks.recv().await {
+        // Whatever else is already here goes in the same pass: under a flood
+        // the batches grow rather than the frames multiplying.
+        while chunk.len() < 64 * 1024 {
+            match chunks.try_recv() {
+                Ok(more) => chunk.extend(more),
+                Err(_) => break,
+            }
+        }
+        let mut fx = Effects::default();
+        lock(&term.inner).ingest(&term.id, &chunk, &mut fx);
+        term.apply(fx);
+    }
+}
+
+/// The shell is gone: the terminal stays, read-only, until its tab closes.
+fn finish(term: &Arc<Term>, reason: EndReason, code: Option<i32>) {
+    let mut fx = Effects::default();
+    {
+        let mut inner = lock(&term.inner);
+        if inner.meta.ended.is_some() {
+            return;
+        }
+        let id = term.id.clone();
+        inner.finish_command(&id, None, &mut fx);
+        // The shell's own end reported as a command's would be a second row.
+        fx.report = fx.report.filter(|_| !inner.ending);
+        inner.meta.ended = Some(Ended { reason, code, at: now_rfc3339() });
+        inner.running = None;
+        inner.agent = None;
+        inner.waiting = None;
+        inner.pending = None;
+        fx.changed = true;
+        fx.meta = true;
+    }
+    term.apply(fx);
+}
+
+/// Ends a terminal and everything started in it, and forgets it: its tab is gone.
+pub async fn end(id: &str) -> Result<()> {
+    let term = get(id).context("no such terminal")?;
+    let pid = {
+        let mut inner = lock(&term.inner);
+        inner.ending = true;
+        inner.running.as_ref().and_then(|r| r.pid)
+    };
+    if let Some(pid) = pid {
+        pty::kill_tree(pid).await;
+    }
+    finish(&term, EndReason::Exit, None);
+    remove(&term).await;
+    Ok(())
+}
+
+async fn remove(term: &Arc<Term>) {
+    lock(&TERMS).remove(&term.id);
+    {
+        let mut inner = lock(&term.inner);
+        inner.running = None;
+        inner.log = None;
+    }
+    term.changed.notify_waiters();
+    let gone = term.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        *lock(&gone.disk) = true;
+        for path in [meta_path(&gone.id), log_path(&gone.id)].into_iter().flatten() {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+    .await;
+    emit(REMOVED, json!({ "id": term.id, "sessionId": term.session_id }));
+}
+
+/// Settling or deleting a session ends its terminals and what they started.
+pub async fn end_session(session_id: &str) {
+    for term in of_session(session_id) {
+        let _ = end(&term.id).await;
+    }
+    lock(&LAST_USED).remove(session_id);
+}
+
+/// Ctrl-C to the running command; a second Stop before it ends kills it and
+/// everything it started. What it leaves behind once it ends is killed too,
+/// so a dev server stopped here leaves nothing holding its port.
+async fn stop(term: &Arc<Term>, by: Stopper, typed: bool) -> Result<String> {
+    let (command_id, again) = {
+        let inner = lock(&term.inner);
+        let command = inner.command.as_ref().context("nothing is running in this terminal")?;
+        (command.id.clone(), inner.stop.as_ref().is_some_and(|s| s.command_id == command.id))
+    };
+    if again {
+        let pids = lock(&term.inner).stop.as_ref().map(|s| s.pids.clone()).unwrap_or_default();
+        pty::kill_all(pids).await;
+        return Ok("Killed it and everything it started.".into());
+    }
+    let pids = pty::foreground(term).await;
+    let mut fx = Effects::default();
+    {
+        let mut inner = lock(&term.inner);
+        if inner.command.as_ref().map(|c| &c.id) != Some(&command_id) {
+            return Ok("It had already ended.".into());
+        }
+        let id = term.id.clone();
+        inner.add_mark(&id, MarkKind::Stopped, Some(&by), None, None);
+        inner.stop = Some(Stop { command_id, by, pids });
+        if !typed {
+            inner.write(b"\x03")?;
+        }
+        fx.changed = true;
+        fx.meta = true;
+    }
+    term.apply(fx);
+    Ok("Sent Ctrl-C.".into())
+}
+
+/// Stopping the agent's turn stops the command it is waiting on in that turn,
+/// never one it left running on purpose (#270, decision 3).
+pub fn turn_stopped(session_id: &str) {
+    for term in of_session(session_id) {
+        let waited = {
+            let inner = lock(&term.inner);
+            inner.waits > 0 && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
+        };
+        if waited {
+            tokio::spawn(async move {
+                let _ = stop(&term, Stopper::User(None), false).await;
+            });
+        }
+    }
+}
+
+/// Watches what a pty alone can say: whether a command runs (for a shell
+/// that reports nothing), whether it waits on a password or an answer, its
+/// ports, and what a Stop left behind.
+async fn poll() {
+    let mut tick: u64 = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tick += 1;
+        let live: Vec<Arc<Term>> = lock(&TERMS).values().filter(|t| lock(&t.inner).running.is_some()).cloned().collect();
+        let mut busy = Vec::new();
+        for term in &live {
+            let probe = pty::probe(term);
+            let mut fx = Effects::default();
+            {
+                let mut inner = lock(&term.inner);
+                let id = term.id.clone();
+                if !inner.integrated {
+                    match (probe.foreground, inner.command.is_some()) {
+                        (Some(name), false) => fx.changed |= inner.start_command(Some(name)),
+                        (None, true) => inner.finish_command(&id, None, &mut fx),
+                        _ => {}
+                    }
+                    // A command too quick for the poll to see still ran.
+                    if inner.pending.as_ref().is_some_and(|p| p.at.elapsed() > Duration::from_secs(3)) && inner.command.is_none() {
+                        inner.start_command(None);
+                        inner.finish_command(&id, None, &mut fx);
+                    }
+                }
+                if inner.command.is_some() {
+                    busy.push(term.clone());
+                    let was = inner.waiting;
+                    let quiet = inner.last_output.elapsed() >= QUIET;
+                    inner.waiting = if probe.password {
+                        Some(Waiting::Password)
+                    } else if quiet && probe.line_mode && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent) {
+                        let (row, _) = inner.screen.screen().cursor_position();
+                        text::looks_like_question(&inner.row_text(row, 0)).then_some(Waiting::Input)
+                    } else {
+                        None
+                    };
+                    if inner.waiting != was {
+                        fx.changed = true;
+                        fx.needs_you = inner.needs_you();
+                    }
+                } else if !inner.ports.is_empty() || inner.waiting.is_some() {
+                    inner.ports.clear();
+                    inner.waiting = None;
+                    fx.changed = true;
+                }
+            }
+            term.apply(fx);
+        }
+        if !busy.is_empty() {
+            crate::idle::touch(crate::idle::Kind::Terminal);
+        }
+        if tick % 6 == 0 && !busy.is_empty() {
+            let roots: Vec<u32> = busy.iter().filter_map(|t| lock(&t.inner).running.as_ref().and_then(|r| r.pid)).collect();
+            let ports = tokio::task::spawn_blocking(move || crate::local_servers::ports_under(&roots)).await.unwrap_or_default();
+            let mut ports = ports.into_iter();
+            for term in busy.iter().filter(|t| lock(&t.inner).running.as_ref().and_then(|r| r.pid).is_some()) {
+                let found = ports.next().unwrap_or_default();
+                let moved = {
+                    let mut inner = lock(&term.inner);
+                    let moved = inner.ports != found;
+                    inner.ports = found;
+                    moved
+                };
+                if moved {
+                    term.changed();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The serve wire.
+
+/// The commands a connection answers in its own loop, in the order sent: keys
+/// must reach the shell in the order typed, and an attach must register before
+/// the output that follows it.
+pub const COMMANDS: &[&str] = &[
+    "terminal_list",
+    "terminal_open",
+    "terminal_attach",
+    "terminal_detach",
+    "terminal_input",
+    "terminal_resize",
+    "terminal_stop",
+    "terminal_end",
+    "terminal_rename",
+    "terminal_keep",
+];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Client {
+    /// The client's own id for this window or device, to tell drivers apart.
+    #[serde(default)]
+    client: String,
+    /// What the strip says while this one drives: "Ismat's iPhone".
+    #[serde(default)]
+    label: String,
+    /// The reader's name, for "Stopped by Ismat".
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn args<T: for<'de> Deserialize<'de>>(cmd: &str, args: Value) -> Result<T, String> {
+    let args = if args.is_null() { json!({}) } else { args };
+    serde_json::from_value(args).map_err(|e| format!("invalid arguments to {cmd}: {e}"))
+}
+
+fn term_arg(id: &str) -> Result<Arc<Term>, String> {
+    get(id).ok_or_else(|| "This terminal is gone.".to_string())
+}
+
+/// Answers one terminal command for connection `conn`. `reply` builds the
+/// reply frame; an attach queues it before it registers, under the
+/// terminal's lock, so no output can overtake the snapshot it describes.
+pub fn call(
+    conn: u64,
+    outbox: &Arc<Outbox>,
+    replies: &tokio::sync::mpsc::UnboundedSender<String>,
+    cmd: &str,
+    raw: Value,
+    reply: impl FnOnce(Result<Value, String>) -> String + Send + 'static,
+) {
+    // A macro, not a closure: each arm moves `reply` on its own.
+    macro_rules! send {
+        ($answer:expr) => {
+            drop(replies.send(reply($answer)))
+        };
+    }
+    match cmd {
+        "terminal_list" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                session_id: Option<String>,
+            }
+            match args::<A>(cmd, raw) {
+                Ok(A { session_id }) => {
+                    let list: Vec<TerminalInfo> = infos().into_iter().filter(|t| session_id.as_ref().is_none_or(|s| &t.session_id == s)).collect();
+                    send!(Ok(serde_json::to_value(list).unwrap_or_default()));
+                }
+                Err(e) => send!(Err(e)),
+            }
+        }
+        "terminal_open" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                session_id: String,
+                #[serde(default)]
+                cols: Option<u16>,
+                #[serde(default)]
+                rows: Option<u16>,
+                #[serde(default)]
+                name: Option<String>,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let size = a.cols.zip(a.rows);
+                let answer = open(&a.session_id, Who::User, a.name, size)
+                    .await
+                    .map(|t| serde_json::to_value(t.info()).unwrap_or_default())
+                    .map_err(|e| format!("{e:#}"));
+                let _ = replies.send(reply(answer));
+            });
+        }
+        "terminal_attach" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                id: String,
+                #[serde(default)]
+                cols: Option<u16>,
+                #[serde(default)]
+                rows: Option<u16>,
+                /// On screen now: this device takes the terminal's size.
+                #[serde(default)]
+                show: bool,
+                #[serde(flatten)]
+                client: Client,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            let term = match term_arg(&a.id) {
+                Ok(t) => t,
+                Err(e) => return send!(Err(e)),
+            };
+            let moved = {
+                let mut inner = lock(&term.inner);
+                let mut items = Vec::new();
+                let start = inner.start;
+                let sent = inner.frames(&term.id, start, 0, &mut items).unwrap_or(Sent { at: start, mark: 0 });
+                let (cols, rows) = (a.cols.unwrap_or(inner.meta.cols), a.rows.unwrap_or(inner.meta.rows));
+                inner.subs.insert(
+                    conn,
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows },
+                );
+                let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
+                let info = inner.info(&term.id);
+                // Queued before the pending entry: `take` drains entries first,
+                // so any entry it finds has its reply waiting to go ahead.
+                lock(&outbox.first).push(reply(Ok(json!({ "info": info, "start": start, "items": items }))));
+                // Registered with what the snapshot left out, so a split
+                // character still arrives.
+                let mut pending = lock(&outbox.pending);
+                pending.remove(&term.id);
+                if sent.at < inner.end {
+                    pending.insert(term.id.clone(), sent);
+                }
+                drop(pending);
+                outbox.ready.notify_one();
+                moved
+            };
+            if moved {
+                term.changed();
+            }
+        }
+        "terminal_detach" => {
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+            }
+            match args::<A>(cmd, raw) {
+                Ok(A { id }) => {
+                    if let Some(term) = get(&id) {
+                        lock(&term.inner).subs.remove(&conn);
+                    }
+                    lock(&outbox.pending).remove(&id);
+                    send!(Ok(Value::Null));
+                }
+                Err(e) => send!(Err(e)),
+            }
+        }
+        "terminal_input" => {
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+                data: String,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            let term = match term_arg(&a.id) {
+                Ok(t) => t,
+                Err(e) => return send!(Err(e)),
+            };
+            send!(input(&term, conn, a.data.as_bytes()).map(|()| Value::Null));
+        }
+        "terminal_resize" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                id: String,
+                cols: u16,
+                rows: u16,
+                /// The tab came on screen: take the size even if another drives.
+                #[serde(default)]
+                claim: bool,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            let term = match term_arg(&a.id) {
+                Ok(t) => t,
+                Err(e) => return send!(Err(e)),
+            };
+            let moved = {
+                let mut inner = lock(&term.inner);
+                let driving = inner
+                    .subs
+                    .get(&conn)
+                    .is_some_and(|s| inner.driver.as_ref().is_none_or(|d| d.client == s.client));
+                if let Some(sub) = inner.subs.get_mut(&conn) {
+                    sub.cols = a.cols;
+                    sub.rows = a.rows;
+                }
+                (driving || a.claim) && inner.running.is_some() && inner.drive(conn)
+            };
+            if moved {
+                term.save();
+                term.changed();
+            }
+            send!(Ok(Value::Null));
+        }
+        "terminal_stop" => {
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            let term = match term_arg(&a.id) {
+                Ok(t) => t,
+                Err(e) => return send!(Err(e)),
+            };
+            let by = lock(&term.inner).subs.get(&conn).and_then(|s| s.name.clone());
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let answer = stop(&term, Stopper::User(by), false).await.map(Value::String).map_err(|e| format!("{e:#}"));
+                let _ = replies.send(reply(answer));
+            });
+        }
+        "terminal_end" => {
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let answer = end(&a.id).await.map(|()| Value::Null).map_err(|e| format!("{e:#}"));
+                let _ = replies.send(reply(answer));
+            });
+        }
+        "terminal_rename" => {
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+                name: Option<String>,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            match term_arg(&a.id) {
+                Ok(term) => {
+                    lock(&term.inner).meta.name = a.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                    term.save();
+                    term.changed();
+                    send!(Ok(Value::Null));
+                }
+                Err(e) => send!(Err(e)),
+            }
+        }
+        "terminal_keep" => {
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+                kept: bool,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            match term_arg(&a.id) {
+                Ok(term) => {
+                    lock(&term.inner).meta.kept = a.kept;
+                    term.save();
+                    term.changed();
+                    send!(Ok(Value::Null));
+                }
+                Err(e) => send!(Err(e)),
+            }
+        }
+        _ => send!(Err(format!("unknown command {cmd}"))),
+    }
+}
+
+/// The reader's keys. Typing takes the terminal's size for this device, and
+/// their own Ctrl-C on the agent's command is the same as Stop.
+fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> {
+    let (moved, stop_by) = {
+        let mut inner = lock(&term.inner);
+        if inner.running.is_none() {
+            return Err("This terminal has ended.".into());
+        }
+        let moved = inner.drive(conn);
+        inner.user_key_at = Some(Instant::now());
+        for &b in bytes {
+            match b {
+                b'\r' | b'\n' | 0x03 | 0x15 => inner.user_typed = false,
+                _ => inner.user_typed = true,
+            }
+        }
+        let stop_by = (bytes.contains(&0x03)
+            && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
+            && inner.stop.is_none())
+        .then(|| inner.subs.get(&conn).and_then(|s| s.name.clone()));
+        inner.write(bytes).map_err(|e| e.to_string())?;
+        (moved, stop_by)
+    };
+    crate::idle::touch(crate::idle::Kind::Terminal);
+    if moved {
+        term.save();
+        term.changed();
+    }
+    if let Some(by) = stop_by {
+        let term = term.clone();
+        tokio::spawn(async move {
+            let _ = stop(&term, Stopper::User(by), true).await;
+        });
+    }
+    Ok(())
+}
+
+/// Hands the serve writer every frame pending for its connection.
+pub fn take(outbox: &Outbox) -> Vec<String> {
+    let pending: Vec<(String, Sent)> = lock(&outbox.pending).drain().collect();
+    let mut frames = std::mem::take(&mut *lock(&outbox.first));
+    for (id, sent) in pending {
+        let Some(term) = get(&id) else { continue };
+        let mut items = Vec::new();
+        {
+            let inner = lock(&term.inner);
+            let next = inner.frames(&id, sent.at, sent.mark, &mut items);
+            // Under the lock, so an entry output added since the drain, already
+            // covered by these frames, is replaced. A character still arriving
+            // is kept, and woken again by the bytes that finish it.
+            let mut pending = lock(&outbox.pending);
+            match next {
+                Some(next) if next.at < inner.end => drop(pending.insert(id.clone(), next)),
+                _ => drop(pending.remove(&id)),
+            }
+            if next.is_none() {
+                frames.push(json!({ "event": "terminal_reset", "payload": { "id": id } }).to_string());
+            }
+        }
+        for item in items {
+            let event = if item.get("mark").is_some() { "terminal_mark" } else { "terminal_output" };
+            frames.push(json!({ "event": event, "payload": item }).to_string());
+        }
+    }
+    frames
+}
+
+/// A connection closed: it no longer drives or receives anything.
+pub fn connection_closed(conn: u64) {
+    for term in lock(&TERMS).values() {
+        lock(&term.inner).subs.remove(&conn);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The agent's side: `wain terminal`.
+
+use wain_proto::{Response, TerminalAction, TerminalRequest};
+
+/// Every answer to the agent masked whole: a command line or a name can carry
+/// a token as surely as output can (#270, decision 5).
+fn answer(output: impl Into<String>, data: Value) -> Response {
+    let masked = serde_json::to_string(&data).ok().and_then(|json| serde_json::from_str(&text::mask(&json)).ok());
+    Response::Terminal { output: text::mask(&output.into()), data: masked.unwrap_or(data) }
+}
+
+/// Finds the terminal a verb names: a number, a name, an id or its start, or
+/// with none the one the agent used last, or the session's only one.
+fn find(session_id: &str, which: Option<&str>) -> Result<Arc<Term>> {
+    let terms = of_session(session_id);
+    if let Some(which) = which.map(str::trim).filter(|w| !w.is_empty()) {
+        let w = which.trim_start_matches('#');
+        let lower = w.to_lowercase();
+        return terms
+            .iter()
+            .find(|t| {
+                let inner = lock(&t.inner);
+                inner.meta.number.to_string() == w || inner.name().to_lowercase() == lower
+            })
+            .or_else(|| terms.iter().find(|t| t.id == w || (w.len() >= 6 && t.id.starts_with(w))))
+            .cloned()
+            .with_context(|| format!("no terminal {which} in this session. {}", listing(&terms)));
+    }
+    if let Some(last) = lock(&LAST_USED).get(session_id).and_then(|id| terms.iter().find(|t| &t.id == id)) {
+        return Ok(last.clone());
+    }
+    let live: Vec<&Arc<Term>> = terms.iter().filter(|t| lock(&t.inner).running.is_some()).collect();
+    match live.as_slice() {
+        [only] => Ok((*only).clone()),
+        [] => bail!("this session has no terminal open. Open one with `wain terminal new`."),
+        _ => bail!("which terminal? {}", listing(&terms)),
+    }
+}
+
+fn listing(terms: &[Arc<Term>]) -> String {
+    if terms.is_empty() {
+        return "It has none.".into();
+    }
+    let names: Vec<String> = terms.iter().map(|t| { let i = lock(&t.inner); format!("{} ({})", i.name(), i.meta.number) }).collect();
+    format!("It has: {}.", names.join(", "))
+}
+
+/// One line per terminal, as `wain terminal ls` prints it.
+fn describe(info: &TerminalInfo) -> String {
+    let mut line = format!("{}  {}", info.number, info.name);
+    line.push_str(match info.opened_by {
+        Who::Agent => "  opened by you",
+        Who::User => "  opened by the user",
+    });
+    if let Some(ended) = &info.ended {
+        line.push_str(match ended.reason {
+            EndReason::Exit => "  ended",
+            EndReason::Restart => "  ended when the server restarted",
+        });
+    } else if let Some(command) = &info.command {
+        let by = if command.by == Who::Agent { "you" } else { "the user" };
+        line.push_str(&format!("  running `{}` (started by {by})", command.text));
+    } else {
+        line.push_str("  at the prompt");
+        if let (Some(cmd), Some(code)) = (&info.last_command, info.last_exit) {
+            line.push_str(&format!(", `{cmd}` exited {code}"));
+        }
+    }
+    for port in &info.ports {
+        line.push_str(&format!("  :{port}"));
+    }
+    match info.waiting {
+        Some(Waiting::Password) => line.push_str("  waiting for a password"),
+        Some(Waiting::Input) => line.push_str("  waiting for input"),
+        None => {}
+    }
+    line
+}
+
+/// Whether this session may type, stop or end: never in Plan mode (#270, decision 7).
+async fn may_type(session_id: &str) -> Result<()> {
+    let item = store::get_session_index_item(session_id).await?.with_context(|| format!("no session {session_id}"))?;
+    if item.permission_mode == crate::events::ApprovalPolicy::Plan {
+        bail!("This session is in Plan mode: you can read terminals, but not type into, stop or end them.");
+    }
+    Ok(())
+}
+
+/// Refuses what would type into a password prompt, which only the reader answers.
+fn not_a_password(term: &Term) -> Result<()> {
+    // Read off the pty now, not the last poll: a prompt that appeared since
+    // must still refuse.
+    let asking = pty::probe(term).password;
+    let inner = lock(&term.inner);
+    if inner.running.is_none() {
+        bail!("{} has ended. Open another with `wain terminal new`.", inner.name());
+    }
+    if asking || inner.waiting == Some(Waiting::Password) {
+        bail!(
+            "{} is asking for a password. Never type one: the user has been asked to type it there. \
+             Wait with `wain terminal wait {} --exit`.",
+            inner.name(),
+            inner.meta.number
+        );
+    }
+    Ok(())
+}
+
+/// "You first": waits until the reader's line is empty and they have paused.
+/// `check` runs on every pass, so what it refuses (a password prompt, the
+/// reader's own command) is judged when the agent types, not when it asked.
+async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<Option<Duration>> {
+    let started = Instant::now();
+    let mut said = false;
+    loop {
+        if let Err(e) = check(term) {
+            if said {
+                term.set_agent(None);
+            }
+            return Err(e);
+        }
+        let (busy, name) = {
+            let inner = lock(&term.inner);
+            (inner.user_busy(), inner.name())
+        };
+        if !busy {
+            return Ok(said.then(|| started.elapsed()));
+        }
+        if !said {
+            said = true;
+            term.set_agent(Some(AgentActivity { state: AgentState::WaitingForUser, command: None }));
+        }
+        if started.elapsed() > GATE {
+            term.set_agent(None);
+            bail!("The user is typing in {name}. Try again later, or ask them; never type over their line.");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Types `text` as the agent, a line at a time, each line marked, at a pace
+/// the reader can watch. Every write checks for a password prompt first,
+/// since an earlier line may have started one.
+async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim_end_matches('\r');
+        {
+            let mut inner = lock(&term.inner);
+            let id = term.id.clone();
+            inner.add_mark(&id, MarkKind::Agent, None, None, None);
+            inner.agent = Some(AgentActivity { state: AgentState::Typing, command: Some(line.to_string()) });
+        }
+        term.save();
+        term.changed();
+        let chars: Vec<char> = line.chars().collect();
+        let step = chars.len().div_ceil(TYPE_STEPS).max(1);
+        for chunk in chars.chunks(step) {
+            not_a_password(term)?;
+            term.write(chunk.iter().collect::<String>().as_bytes())?;
+            tokio::time::sleep(TYPE_STEP).await;
+        }
+        if i + 1 < lines.len() || enter {
+            not_a_password(term)?;
+            term.write(b"\r")?;
+        }
+    }
+    Ok(())
+}
+
+/// What a wait settled on.
+enum Settled {
+    Found,
+    Exited(Done),
+    Waiting(Waiting),
+    Ended,
+    TimedOut,
+}
+
+/// Waits for `text` in the output from `from`, or for the command `target`
+/// (an agent command id, or a running command's id) to end — returning early
+/// when the command waits on input or the terminal ends.
+async fn wait_on(term: &Arc<Term>, from: u64, text: Option<&str>, target: Option<String>, timeout: Duration) -> Settled {
+    let deadline = Instant::now() + timeout;
+    let _watch = Watch::new(term);
+    let mut searched = from;
+    let settled = loop {
+        let notified = term.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let inner = lock(&term.inner);
+            if let Some((text, origin)) = text.zip(search_origin(&inner, from, target.as_deref())) {
+                let begin = searched.saturating_sub(text.len() as u64 + 256).max(inner.start).max(origin);
+                let seen = text::plain(&inner.ring[(begin - inner.start) as usize..]);
+                if seen.contains(text) {
+                    break Settled::Found;
+                }
+                searched = inner.end;
+            }
+            if let Some(target) = &target {
+                let done = inner.last_done.as_ref().filter(|d| &d.id == target || d.agent_id.as_ref() == Some(target));
+                if let Some(done) = done {
+                    break Settled::Exited(done.clone());
+                }
+            }
+            if inner.running.is_none() {
+                break Settled::Ended;
+            }
+            if let Some(waiting) = inner.waiting {
+                break Settled::Waiting(waiting);
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break Settled::TimedOut;
+        }
+        tokio::select! {
+            () = notified => {}
+            () = tokio::time::sleep(left.min(Duration::from_millis(500))) => {}
+        }
+    };
+    settled
+}
+
+/// A wait on a terminal, counted while it lives: a command ending meanwhile
+/// is the wait's to report, not a hidden prompt's, and stopping the turn
+/// stops it. Dropped with a cancelled wait too.
+struct Watch(Arc<Term>);
+
+impl Watch {
+    fn new(term: &Arc<Term>) -> Self {
+        lock(&term.inner).waits += 1;
+        Watch(term.clone())
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.0.inner);
+        inner.waits = inner.waits.saturating_sub(1);
+    }
+}
+
+/// Where a wait for text starts reading: past the line that typed the
+/// command `target`, so its own words never satisfy the wait. `None` while
+/// that command has not started.
+fn search_origin(inner: &Inner, from: u64, target: Option<&str>) -> Option<u64> {
+    let Some(target) = target else { return Some(from) };
+    let ours = |id: &str, agent: &Option<String>| id == target || agent.as_deref() == Some(target);
+    if inner.integrated {
+        let running = inner.command.as_ref().filter(|c| ours(&c.id, &c.agent_id)).map(|c| c.start_at);
+        let done = inner.last_done.as_ref().filter(|d| ours(&d.id, &d.agent_id)).map(|d| d.start_at);
+        return running.or(done).map(|at| at.max(from));
+    }
+    // Without integration nothing says where the command began: past the
+    // first line after `from`, its echo.
+    let begin = from.max(inner.start);
+    let tail = &inner.ring[(begin - inner.start) as usize..];
+    tail.iter().position(|&b| b == b'\n').map(|i| begin + i as u64 + 1)
+}
+
+/// The agent's read: from `from` to now, plain and masked, and the cursor moved.
+fn read_new(term: &Term, from: u64, lines: usize) -> String {
+    let mut inner = lock(&term.inner);
+    let begin = from.max(inner.start);
+    // From the start of its line: a shell redrawing the line it was typed on
+    // then reads as that one line, not a fragment and the whole.
+    let ring = &inner.ring[..(begin - inner.start) as usize];
+    let begin = ring.iter().rposition(|&b| b == b'\n').map_or(inner.start, |i| inner.start + i as u64 + 1);
+    let out = text::plain(&inner.ring[(begin - inner.start) as usize..]);
+    inner.agent_read = inner.end;
+    let mut out = text::tail(&out, lines);
+    if from < inner.start {
+        out = format!("(earlier output is no longer kept)\n{out}");
+    }
+    text::mask(&out)
+}
+
+fn screen_text(term: &Term) -> String {
+    let mut inner = lock(&term.inner);
+    inner.agent_read = inner.end;
+    let contents = inner.screen.screen().contents();
+    let trimmed: Vec<&str> = contents.lines().map(str::trim_end).collect();
+    let last = trimmed.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
+    text::mask(&trimmed[..last].join("\n"))
+}
+
+fn settled_text(term: &Term, settled: Settled, from: u64) -> String {
+    let (name, number) = {
+        let inner = lock(&term.inner);
+        (inner.name(), inner.meta.number)
+    };
+    let output = read_new(term, from, 60);
+    let head = match settled {
+        Settled::Found => "The text appeared.".to_string(),
+        Settled::Exited(done) => match done.stopped {
+            Some(Stopper::Agent) => format!("`{}` was stopped.", done.text),
+            Some(Stopper::User(name)) => format!(
+                "`{}` was stopped by {}. Don't run it again unless they ask.",
+                done.text,
+                name.as_deref().unwrap_or("the user")
+            ),
+            None => format!("`{}` {}.", done.text, exited(done.code)),
+        },
+        Settled::Waiting(Waiting::Password) => format!(
+            "{name} is asking for a password. Never type one: the user has been asked to type it there. \
+             Wait again with `wain terminal wait {number} --exit`."
+        ),
+        Settled::Waiting(Waiting::Input) => format!(
+            "{name} seems to be waiting for input. Answer with `wain terminal type -t {number} …` or \
+             `wain terminal key -t {number} Enter` if you can, or ask the user."
+        ),
+        Settled::Ended => format!("{name} has ended."),
+        Settled::TimedOut => "Still going; the wait timed out. Wait again or read it later.".to_string(),
+    };
+    format!("{head}\n{output}")
+}
+
+/// Answers a `wain terminal` request from the session's own agent.
+pub async fn agent(request: TerminalRequest) -> Result<Response> {
+    let session_id = request.session_id;
+    let session = session_id.as_str();
+    match request.action {
+        TerminalAction::List => {
+            let infos: Vec<TerminalInfo> = of_session(session).iter().map(|t| t.info()).collect();
+            let text = if infos.is_empty() {
+                "No terminals. Open one with `wain terminal new`.".to_string()
+            } else {
+                infos.iter().map(describe).collect::<Vec<_>>().join("\n")
+            };
+            Ok(answer(text, serde_json::to_value(infos)?))
+        }
+        TerminalAction::New { name } => {
+            let term = open(session, Who::Agent, name, None).await?;
+            term.agent_touched();
+            let info = term.info();
+            Ok(answer(
+                format!("Opened {} ({}) in {}.", info.name, info.number, info.cwd),
+                serde_json::to_value(info)?,
+            ))
+        }
+        TerminalAction::Read { terminal, new, lines } => {
+            let term = find(session, terminal.as_deref())?;
+            term.agent_touched();
+            let info = term.info();
+            let body = match (new, lines) {
+                (true, _) => {
+                    let from = lock(&term.inner).agent_read;
+                    read_new(&term, from, lines.unwrap_or(400))
+                }
+                (false, Some(n)) => read_new(&term, 0, n),
+                (false, None) => screen_text(&term),
+            };
+            Ok(answer(format!("{}\n{}", describe(&info), body), json!({ "terminal": info, "text": body })))
+        }
+        TerminalAction::Run { terminal, command, new, name, wait_for, wait_exit, timeout_secs } => {
+            may_type(session).await?;
+            let command = command.trim().to_string();
+            if command.is_empty() {
+                bail!("say what to run");
+            }
+            // One line is one command the chat can name; later lines would land in whatever the first started.
+            if command.contains('\n') {
+                bail!("`run` takes one command line. Join commands with `&&` or `;`, or put them in a script.");
+            }
+            let term = match (new, terminal) {
+                (true, _) => open(session, Who::Agent, name, None).await?,
+                (false, Some(t)) => find(session, Some(&t))?,
+                (false, None) => match find(session, None) {
+                    Ok(t) => t,
+                    Err(_) if of_session(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
+                        open(session, Who::Agent, name, None).await?
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            term.agent_touched();
+            let idle = |term: &Term| -> Result<()> {
+                not_a_password(term)?;
+                let inner = lock(&term.inner);
+                if let Some(running) = &inner.command {
+                    bail!(
+                        "{} is busy running `{}`. Run it in another terminal: `wain terminal run --new …`.",
+                        inner.name(),
+                        running.text
+                    );
+                }
+                Ok(())
+            };
+            let waited = gate(&term, idle).await?;
+            // Counted before typing: a fast command can end before the wait starts.
+            let _watch = (wait_for.is_some() || wait_exit).then(|| Watch::new(&term));
+            let id = uuid::Uuid::now_v7().simple().to_string();
+            let (from, name, number) = {
+                let mut inner = lock(&term.inner);
+                inner.pending = Some(Pending { text: command.clone(), id: id.clone(), at: Instant::now() });
+                (inner.end, inner.name(), inner.meta.number)
+            };
+            if let Err(e) = type_in(&term, &command, true).await {
+                lock(&term.inner).pending = None;
+                term.set_agent(None);
+                return Err(e);
+            }
+            {
+                let mut inner = lock(&term.inner);
+                inner.agent_read = from;
+                if inner.agent.as_ref().is_some_and(|a| a.state == AgentState::Typing) {
+                    inner.agent = Some(AgentActivity { state: AgentState::Running, command: Some(command.clone()) });
+                }
+            }
+            term.changed();
+            let row = AgentEventPayload::TerminalCommand {
+                command_id: id.clone(),
+                terminal_id: term.id.clone(),
+                terminal: name.clone(),
+                command: command.clone(),
+            };
+            log_rows(session, vec![row]).await;
+            let mut head = format!("Ran `{command}` in {name} ({number}).");
+            if let Some(waited) = waited {
+                head.push_str(&format!(" Waited {}s for the user to finish typing first.", waited.as_secs()));
+            }
+            if wait_for.is_none() && !wait_exit {
+                head.push_str(&format!(
+                    " Read it with `wain terminal read {number} --new`, or wait with `wain terminal wait {number} --exit`."
+                ));
+                return Ok(answer(head, json!({ "terminal": term.info(), "commandId": id })));
+            }
+            let timeout = Duration::from_secs(timeout_secs.unwrap_or(90).min(600));
+            let settled = wait_on(&term, from, wait_for.as_deref(), Some(id.clone()), timeout).await;
+            Ok(answer(format!("{head}\n{}", settled_text(&term, settled, from)), json!({ "terminal": term.info(), "commandId": id })))
+        }
+        TerminalAction::Type { terminal, text, enter } => {
+            may_type(session).await?;
+            let term = find(session, terminal.as_deref())?;
+            term.agent_touched();
+            let waited = gate(&term, not_a_password).await?;
+            let result = type_in(&term, &text, enter).await;
+            let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
+            if !keep {
+                term.set_agent(None);
+            }
+            result?;
+            let name = lock(&term.inner).name();
+            let mut out = format!("Typed into {name}.");
+            if let Some(waited) = waited {
+                out.push_str(&format!(" Waited {}s for the user to finish typing first.", waited.as_secs()));
+            }
+            Ok(answer(out, json!({ "terminal": term.info() })))
+        }
+        TerminalAction::Key { terminal, keys, user_asked } => {
+            may_type(session).await?;
+            let term = find(session, terminal.as_deref())?;
+            term.agent_touched();
+            let bytes: Vec<u8> = keys.iter().map(|k| text::key_bytes(k)).collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::msg)?.concat();
+            // An interrupt cancels a password prompt rather than answering it.
+            let interrupt_only = bytes.iter().all(|b| matches!(b, 0x03 | 0x04 | 0x1a | 0x1c));
+            let interrupts = text::interrupts(&bytes);
+            let check = |term: &Term| -> Result<()> {
+                if !interrupt_only {
+                    not_a_password(term)?;
+                }
+                if interrupts && !user_asked {
+                    let inner = lock(&term.inner);
+                    let theirs = match &inner.command {
+                        Some(c) => c.by == Who::User,
+                        None => inner.meta.opened_by == Who::User,
+                    };
+                    if theirs {
+                        bail!(
+                            "That would interrupt what the user runs in {}. Send it only when they ask you to, with --user-asked.",
+                            inner.name()
+                        );
+                    }
+                }
+                Ok(())
+            };
+            // Stopping its own command is a Stop, which never waits on the reader.
+            if interrupts && lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent) {
+                check(&term)?;
+            } else {
+                gate(&term, &check).await?;
+            }
+            term.write(&bytes)?;
+            let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
+            if !keep {
+                term.set_agent(None);
+            }
+            let name = lock(&term.inner).name();
+            Ok(answer(format!("Sent {} to {name}.", keys.join(" ")), json!({ "terminal": term.info() })))
+        }
+        TerminalAction::Wait { terminal, for_text, exit, timeout_secs } => {
+            let term = find(session, terminal.as_deref())?;
+            term.agent_touched();
+            if for_text.is_none() && !exit {
+                bail!("wait for what? Pass --for <text> or --exit.");
+            }
+            let (from, target) = {
+                let inner = lock(&term.inner);
+                let target = inner
+                    .command
+                    .as_ref()
+                    .map(|c| c.agent_id.clone().unwrap_or_else(|| c.id.clone()))
+                    .or_else(|| inner.pending.as_ref().map(|p| p.id.clone()));
+                (inner.agent_read, target)
+            };
+            if exit && target.is_none() && for_text.is_none() {
+                let inner = lock(&term.inner);
+                let last = match (&inner.meta.last_command, inner.meta.last_exit) {
+                    (Some(cmd), code) => format!(" The last one, `{cmd}`, {}.", exited(code)),
+                    _ => String::new(),
+                };
+                return Ok(answer(format!("Nothing is running in {}.{last}", inner.name()), json!({ "terminal": inner.info(&term.id) })));
+            }
+            let timeout = Duration::from_secs(timeout_secs.unwrap_or(90).min(600));
+            // The running command bounds a wait for text too: once it ends,
+            // nothing more of its output can come.
+            let settled = wait_on(&term, from, for_text.as_deref(), target, timeout).await;
+            Ok(answer(settled_text(&term, settled, from), json!({ "terminal": term.info() })))
+        }
+        TerminalAction::Stop { terminal, user_asked } => {
+            may_type(session).await?;
+            let term = find(session, terminal.as_deref())?;
+            term.agent_touched();
+            {
+                let inner = lock(&term.inner);
+                match &inner.command {
+                    None => bail!("Nothing is running in {}.", inner.name()),
+                    Some(c) if c.by == Who::User && !user_asked => bail!(
+                        "`{}` in {} is the user's. Stop it only when they ask you to, with --user-asked.",
+                        c.text,
+                        inner.name()
+                    ),
+                    _ => {}
+                }
+            }
+            let said = stop(&term, Stopper::Agent, false).await?;
+            Ok(answer(said, json!({ "terminal": term.info() })))
+        }
+        TerminalAction::End { terminal, user_asked } => {
+            may_type(session).await?;
+            let term = find(session, terminal.as_deref())?;
+            let (name, theirs) = {
+                let inner = lock(&term.inner);
+                (inner.name(), inner.meta.opened_by == Who::User)
+            };
+            if theirs && !user_asked {
+                bail!("{name} is the user's. End it only when they ask you to, with --user-asked.");
+            }
+            end(&term.id).await?;
+            Ok(answer(format!("Ended {name} and everything started in it."), Value::Null))
+        }
+        TerminalAction::Rename { terminal, name } => {
+            let term = find(session, terminal.as_deref())?;
+            lock(&term.inner).meta.name = Some(name.trim().to_string()).filter(|n| !n.is_empty());
+            term.save();
+            term.changed();
+            Ok(answer(format!("Renamed it {}.", lock(&term.inner).name()), json!({ "terminal": term.info() })))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

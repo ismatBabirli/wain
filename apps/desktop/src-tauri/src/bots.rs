@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use ts_rs::TS;
 
+pub mod auto_merge;
 pub mod compact;
 pub mod learn;
 pub mod react;
@@ -80,6 +81,12 @@ pub struct Bot {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(skip)]
     pub counted_here: bool,
+    /// Whether the bot may merge pull requests itself, worked out by
+    /// `list_bots` from its agent's own settings and never saved. Absent where
+    /// its agent takes no such permission. See [`auto_merge`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auto_merge: Option<bool>,
 }
 
 /// A Blobatar face: which silhouette and which hue. Strings and degrees rather
@@ -138,10 +145,12 @@ pub async fn list_bots() -> Result<Vec<Bot>, Fail> {
         eprintln!("[wain bot] {e:#}");
     }
     let mut bots = read_list().await?;
+    let index = crate::store::read_index().await.unwrap_or_default();
     for bot in &mut bots {
         if greets(bot) {
             bot.greeting = greeting(bot, &name_for(bot).await);
         }
+        bot.auto_merge = auto_merge::state(bot, &index).await;
     }
     Ok(bots)
 }
@@ -1704,6 +1713,7 @@ pub async fn summary(bot: Bot) -> wain_proto::BotSummary {
         role: None,
         working: false,
         tasks: Vec::new(),
+        machine: None,
     }
 }
 
@@ -1864,6 +1874,7 @@ async fn make_bot(
         opening: template.filter(|(_, opens)| *opens).map(|(t, _)| t.opening.to_string()),
         // Inside a serve call from a counting app, the app reports the create.
         counted_here: template.is_some() && !crate::analytics::client_counts(),
+        auto_merge: None,
     };
     let mut bots = read_list().await?;
     bots.push(bot.clone());
@@ -1934,7 +1945,23 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
     if Path::new(&bot.path).starts_with(bots_dir().await?) {
         tokio::fs::remove_dir_all(&bot.path).await.ok();
     }
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if bots.is_empty() && crate::cloud_machine::bot_file().await.is_some() {
+        retire_soon();
+    }
     Ok(())
+}
+
+/// A bot's own Cloud machine (#258) goes with its bot, whichever client
+/// deleted it: a few seconds on, so the delete is answered first.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+fn retire_soon() {
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if let Err(e) = crate::wain_cloud::retire().await {
+            eprintln!("[wain cloud] this machine outlives its bot: {e}");
+        }
+    });
 }
 
 /// A bot chat's inbox row: its newest line — the reader's own message, the
@@ -2758,7 +2785,7 @@ mod tests {
     use super::*;
 
     fn bot() -> Bot {
-        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None, template: None, opening: None, counted_here: false }
+        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None, template: None, opening: None, counted_here: false, auto_merge: None }
     }
 
     /// The real file passes over a log in memory, at chunk sizes that cut

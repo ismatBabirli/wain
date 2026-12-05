@@ -234,6 +234,16 @@ phone reads and drives it over the same WebSocket the desktop uses
     or an attached repo's issue, opens the issue screen in a sheet over the
     chat; every PR, and anything unread within 1.5s, opens Safari. A server
     whose welcome lacks `issueLinks` sends every link to Safari.
+  - **Wain Cloud tasks** (#256, `CloudTask.swift`, `CloudViews.swift`): the
+    phone holds no Wain account, so New task asks each paired server for
+    `cloud_state` until one is signed in, and that server places the machine
+    (`place_cloud_task`). Cloud is first in the machine menu; its Project page
+    lists each org's repos through `cloud_github`/`cloud_github_repos`, and
+    "Which organization pays?" is its own page. The task opens on its start
+    steps (`cloud_task_step`), then the first message goes to the new machine
+    through the server's relay, where `machines_shared` marks it `cloud`. A
+    Cloud machine is never offline: a send calls `wake_cloud_machine` first.
+    It is left out of Machines and Settings. No prices on the phone.
 
 Left out: push, attachments, the Diff/Files/Browser views,
 forks, settle/pin, the settled list, spaces.

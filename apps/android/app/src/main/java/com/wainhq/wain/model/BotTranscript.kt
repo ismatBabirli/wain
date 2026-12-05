@@ -1,6 +1,7 @@
 package com.wainhq.wain.model
 
 import com.wainhq.wain.wire.AgentEvent
+import com.wainhq.wain.wire.CloudGitHubLost
 import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.wire.LoginAnswer
 import com.wainhq.wain.wire.IssueCard
@@ -50,7 +51,8 @@ sealed interface BotItem {
     data class BotMessage(override val id: String, val botId: String, val title: String, val text: String, override val ts: String?) : BotItem
     /** "Messaged" another bot, by the id `wain bot send` printed where it did. */
     data class BotSent(override val id: String, val name: String, val botId: String?, override val ts: String?) : BotItem
-    data class Learned(override val id: String, val lesson: Lesson, val commit: String, val undone: Boolean, override val ts: String?) : BotItem
+    /** `sessionId`: the session whose log holds it, where its undo is logged. */
+    data class Learned(override val id: String, val sessionId: String, val lesson: Lesson, val commit: String, val undone: Boolean, override val ts: String?) : BotItem
     /** A closed secret card: "Sent GH_TOKEN to <task>", "Saved…", "Declined…". Never the value. */
     data class Secret(override val id: String, val answer: SecretAnswer, override val ts: String?) : BotItem
     /** A closed login card: "Logged in to linear.app · kept on worker-ai", "Declined the login". */
@@ -59,6 +61,8 @@ sealed interface BotItem {
     data class Restart(override val id: String, val cut: RestartCut, override val ts: String?) : BotItem
     /** A bot's change to a chat's notifications (#224), with Undo while the chat still holds it. */
     data class Notify(override val id: String, val set: NotifySet, override val ts: String?) : BotItem
+    /** A Cloud task lost GitHub (#254), one line. */
+    data class CloudLost(override val id: String, val lost: CloudGitHubLost, override val ts: String?) : BotItem
 }
 
 /** A routine run's report: the routine's name (its run session's title) and when the report came. */
@@ -144,8 +148,9 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
             is Payload.LoginAnswered -> if (p.answer.draws) items += BotItem.Login(e.id, p.answer, e.ts)
             is Payload.RestartCutLine -> if (p.cut.line() != null) items += BotItem.Restart(e.id, p.cut, e.ts)
             is Payload.NotifySetLine -> items += BotItem.Notify(e.id, p.set, e.ts)
+            is Payload.CloudGitHubLostLine -> items += BotItem.CloudLost(e.id, p.lost, e.ts)
             is Payload.Learned -> for (f in p.files) {
-                items += BotItem.Learned("${e.id}:${f.path}", f, p.commit, "${p.commit}\u0000${f.path}" in undone, e.ts)
+                items += BotItem.Learned("${e.id}:${f.path}", e.sessionId, f, p.commit, "${p.commit}\u0000${f.path}" in undone, e.ts)
             }
             is Payload.TurnCompleted -> if (p.failed) {
                 val said = p.finalText?.trim().orEmpty()

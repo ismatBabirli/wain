@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronLeft, Minus, Plus, RotateCcw } from "lucide-react";
 
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -55,6 +55,7 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import Spinner from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCloudOrgs } from "@/hooks/useCloudOrgs";
 import type { useIntegrations } from "@/hooks/useIntegrations";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
 import { chordFor, useShortcutOverrides } from "@/hooks/useShortcuts";
@@ -75,7 +76,7 @@ import AccountCard from "@/components/settings/AccountCard";
 import AccountsSettings from "@/components/settings/AccountsSettings";
 import AppShell from "@/components/layout/AppShell";
 import WindowControls from "@/components/layout/WindowControls";
-import SettingsHeaderAction, { SettingsHeaderSlot } from "@/components/settings/headerAction";
+import SettingsHeaderAction, { type SettingsHeading, SettingsHeaderSlot, SettingsHeadingSlot } from "@/components/settings/headerAction";
 import CloudSettings from "@/components/settings/CloudSettings";
 import ServersSettings from "@/components/settings/ServersSettings";
 import SecretsSettings from "@/components/settings/SecretsSettings";
@@ -91,7 +92,8 @@ import TranscriptionSettings from "@/components/settings/TranscriptionSettings";
 import { useTranscriptionSettings } from "@/hooks/useTranscription";
 import { IS_LINUX, IS_MAC, IS_WINDOWS, MACHINE } from "@/lib/platform";
 import { formatChord, type ShortcutId } from "@/lib/shortcuts";
-import { SETTINGS_TABS as SETTINGS_TAB_IDS, type SettingsTab } from "@/lib/settingsTabs";
+import { cloudListed } from "@/lib/cloudGithub";
+import { listedSettingsTabs, shownSettingsTab, type SettingsTab } from "@/lib/settingsTabs";
 import { applyIsland, ISLAND_ENABLED, ISLAND_KEY, ISLAND_KEYS, type IslandKey } from "@/lib/island";
 import { captureCaps, captureFrom, decodeCapture, DEFAULT_CAPTURE, encodeCapture } from "@/lib/islandCapture";
 import { useWindowFocused } from "@/lib/focus";
@@ -202,11 +204,12 @@ export default function SettingsPage({
   sessionItems: SessionIndexItem[];
 }) {
   const transcription = useTranscriptionSettings(open);
+  const cloud = useCloudOrgs(open);
 
   if (!open) return null;
 
   return (
-    <SettingsTabs initialTab={initialTab} onClose={onClose}>
+    <SettingsTabs initialTab={initialTab} cloud={cloudListed(cloud.orgs)} onClose={onClose}>
       {(goTo) => ({
         appearance: (
           <>
@@ -250,7 +253,7 @@ export default function SettingsPage({
           />
         ),
         servers: <ServersSettings />,
-        cloud: <CloudSettings />,
+        cloud: cloud.orgs && <CloudSettings orgs={cloud.orgs} onRefresh={cloud.refresh} />,
         accounts: <AccountsSettings cwd={cwd} />,
         secrets: <SecretsSettings />,
         transcription: (
@@ -1355,8 +1358,6 @@ const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaletteIcon }
 
 export type { SettingsTab };
 
-const SETTINGS_TABS = SETTINGS_TAB_IDS.map((id) => ({ id, ...TAB_LOOKS[id] }));
-
 /// The page's groups as a list down the left, standing where the sidebar
 /// stands, with the picked group filling the rest of the window.
 ///
@@ -1371,31 +1372,43 @@ const SETTINGS_TABS = SETTINGS_TAB_IDS.map((id) => ({ id, ...TAB_LOOKS[id] }));
 /// wanted. The pick resets on close, since this only mounts while open.
 function SettingsTabs({
   initialTab,
+  cloud,
   onClose,
   children,
 }: {
   initialTab: SettingsTab;
+  /// Whether Cloud is listed: only for a signed-in account it is open to.
+  cloud: boolean;
   onClose: () => void;
   /// Handed a way to switch tab, which About's link to the changelog needs.
   children: (goTo: (tab: SettingsTab) => void) => Record<SettingsTab, ReactNode>;
 }) {
   const id = useId();
-  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [want, setTab] = useState<SettingsTab>(initialTab);
   // A route in from outside — the What's new card's View all, the mic's
   // missing model — can land while the page is already open.
   useEffect(() => setTab(initialTab), [initialTab]);
+  const tabs = useMemo(() => listedSettingsTabs(cloud).map((t) => ({ id: t, ...TAB_LOOKS[t] })), [cloud]);
+  // Drawn rather than set, so a route to Cloud still lands there once the
+  // site's answer lists it, and falls to the first tab meanwhile.
+  const tab = shownSettingsTab(want, tabs.map((t) => t.id));
   // State rather than a ref, since a portal needs the node during render and a
   // ref holds nothing on the first one.
   const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [heading, setHeading] = useState<SettingsHeading | null>(null);
 
-  const index = SETTINGS_TABS.findIndex((t) => t.id === tab);
-  const { refs, onKeyDown } = useRovingGroup(SETTINGS_TABS.length, index, (next) =>
-    setTab(SETTINGS_TABS[next].id),
-  );
+  const index = tabs.findIndex((t) => t.id === tab);
+  const { refs, onKeyDown } = useRovingGroup(tabs.length, index, (next) => setTab(tabs[next].id));
 
   // Focus lands on the picked group, so the arrows work at once and nothing
-  // behind the page keeps it.
-  useEffect(() => refs.current[index]?.focus(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  // behind the page keeps it. It follows a pick moved under it — a route to
+  // Cloud landing once the site lists it — but only while it is on a tab.
+  const placed = useRef(false);
+  useEffect(() => {
+    if (placed.current && !refs.current.some((el) => el && el === document.activeElement)) return;
+    placed.current = true;
+    refs.current[index]?.focus();
+  }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // On the document, so Escape leaves from wherever focus is, body included.
   // Anything inside that answers Escape itself — a menu, the chord recorder,
@@ -1450,7 +1463,7 @@ function SettingsTabs({
             onKeyDown={onKeyDown}
             className="flex flex-col gap-0.5"
           >
-            {SETTINGS_TABS.map(({ id: value, label, Icon }, i) => (
+            {tabs.map(({ id: value, label, Icon }, i) => (
               <button
                 key={value}
                 ref={(el) => {
@@ -1493,9 +1506,21 @@ function SettingsTabs({
               the title. */}
           {/* No line under the title: what a tab is for is said in its notes,
               under its cards. */}
-          <div className="flex h-8 items-center gap-2">
-            <h1 className="text-xl leading-[26px] font-semibold">{SETTINGS_TABS[index].label}</h1>
-            <div ref={setSlot} className="contents" />
+          <div className="flex flex-col gap-1.5">
+            {heading && (
+              <button
+                type="button"
+                onClick={heading.back.onBack}
+                className="flex h-[18px] w-fit cursor-pointer items-center gap-1 rounded-sm text-ui leading-4 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+              >
+                <ChevronLeft className="size-3" strokeWidth={2.4} />
+                {heading.back.label}
+              </button>
+            )}
+            <div className="flex h-8 items-center gap-2">
+              <h1 className="truncate text-xl leading-[26px] font-semibold">{heading?.title ?? tabs[index].label}</h1>
+              <div ref={setSlot} className="contents" />
+            </div>
           </div>
           <div
             role="tabpanel"
@@ -1503,7 +1528,9 @@ function SettingsTabs({
             aria-labelledby={`${id}-${tab}`}
             className="flex flex-col gap-6 [&>*]:shrink-0"
           >
-            <SettingsHeaderSlot.Provider value={slot}>{children(setTab)[tab]}</SettingsHeaderSlot.Provider>
+            <SettingsHeadingSlot.Provider value={setHeading}>
+              <SettingsHeaderSlot.Provider value={slot}>{children(setTab)[tab]}</SettingsHeaderSlot.Provider>
+            </SettingsHeadingSlot.Provider>
           </div>
         </div>
       </div>

@@ -1,6 +1,7 @@
 import { capture } from "../capture.ts";
 import { pool } from "../db.ts";
 import type { Row } from "./cloud.ts";
+import { taskEnv } from "./projects.ts";
 import { Refused } from "./refused.ts";
 import type { Vault } from "./vault.ts";
 
@@ -163,13 +164,15 @@ export function countKeySignIn(signIn: { provider: ProviderId; way: Way } | null
 }
 
 /// The env a machine's agents take the starter's keys from: every key they
-/// have switched on, opened. Only an awake machine whose starter is still in
-/// its org gets any, so a paused, saved or deleted task's machine, or a
-/// leaver's, is handed nothing.
-export async function machineKeys(vault: Vault, row: Row): Promise<{ env: Record<string, string> }> {
-  if (row.state !== "awake" || !row.userId) return { env: {} };
+/// have switched on, opened. `project` is the env its Cloud project sets on
+/// every task (#259), which the machine puts beside them. Only an awake
+/// machine whose starter is still in its org gets any, so a paused, saved or
+/// deleted task's machine, or a leaver's, is handed nothing.
+export async function machineKeys(vault: Vault, row: Row): Promise<{ env: Record<string, string>; project: Record<string, string> }> {
+  const none = { env: {}, project: {} };
+  if (row.state !== "awake" || !row.userId) return none;
   const member = await pool.query(`select 1 from member where "organizationId" = $1 and "userId" = $2`, [row.organizationId, row.userId]);
-  if (!member.rowCount) return { env: {} };
+  if (!member.rowCount) return none;
   const env: Record<string, string> = {};
   for (const r of await keyRows(row.userId)) {
     const p = PROVIDERS.find((p) => p.id === r.provider);
@@ -179,7 +182,8 @@ export async function machineKeys(vault: Vault, row: Row): Promise<{ env: Record
     if (key === null) console.error(`cloud ${row.id}: a sealed ${p.id} key would not open`);
     else env[p.env] = key;
   }
-  return { env };
+  // A bot's machine has no one repo, so no project's env.
+  return { env, project: row.kind === "bot" ? {} : await taskEnv(vault, row.organizationId, row.repoId, row.slug) };
 }
 
 /// A machine saying how its agent's own sign-in ended, `{agent, outcome}`,

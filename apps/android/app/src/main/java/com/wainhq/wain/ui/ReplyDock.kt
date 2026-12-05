@@ -56,12 +56,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.Assist
+import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.AgentPick
 import com.wainhq.wain.store.botSend
+import com.wainhq.wain.store.cloudMachine
+import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.rememberedModel
 import com.wainhq.wain.store.setAutoContinue
 import com.wainhq.wain.store.usagePercent
@@ -93,7 +96,12 @@ fun ReplyDock(key: SessionKey) {
     var modelsOf by remember { mutableStateOf("" to emptyList<Model>()) }
     var agents by remember { mutableStateOf(emptyList<com.wainhq.wain.model.AgentAvailability>()) }
     val connected = store.serverState[key.server] == ConnState.Connected
-    val away = key.server in store.lost
+    val away = store.offline(key.server)
+    // A Cloud task's machine: a send wakes it, so its being down never holds the send.
+    val cloud = store.cloudMachine(key.server)
+    val notice = cloud?.let { CloudText.notice(store.cloud.machines[it]) }
+    // A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
+    val asleep = cloud?.let { store.cloud.machines[it] }?.let { it.phase != "awake" } ?: false
     val draft = store.drafts[key].orEmpty()
     // The agent and model picked for this reply. Another agent moves the chat: a task in place
     // through `switch_agent`, a bot chat to a new session.
@@ -116,7 +124,7 @@ fun ReplyDock(key: SessionKey) {
     fun send() {
         val text = draft.trim()
         // Spoken words still on their way would land after this send, as a reply of their own.
-        if (text.isEmpty() || sending || !connected || Dictations.state(key) != Dictation.Idle) return
+        if (text.isEmpty() || sending || (!connected && cloud == null) || Dictations.state(key) != Dictation.Idle) return
         sending = true
         failed = null
         scope.launch {
@@ -144,7 +152,9 @@ fun ReplyDock(key: SessionKey) {
 
     val bot = store.bot(key)
     val stance = Picks.stanceFor(harness, picks.stance ?: item.permissionMode)
-    Column(Modifier.alpha(if (away) 0.4f else 1f)) {
+    notice?.let { Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)) { CloudNoticeCard(it) } }
+    // A deleted task's machine is gone with everything on it: nothing left to send to.
+    if (notice?.deleted != true) Column(Modifier.alpha(if (away) 0.4f else 1f)) {
         if (moving) Row(Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AgentMark(harness, 13.dp)
             Text(
@@ -167,10 +177,10 @@ fun ReplyDock(key: SessionKey) {
         LaunchedEffect(focus) { if (focus) ComposerFocus.key = null }
         Composer(
             draft = key,
-            placeholder = bot?.let { "Message ${it.name}" } ?: "Message",
+            placeholder = if (asleep) "Queue a message" else bot?.let { "Message ${it.name}" } ?: "Message",
             busy = item.busy,
             sending = sending,
-            canSend = connected && !sending,
+            canSend = (connected || cloud != null) && !sending,
             send = ::send,
             stop = { store.interrupt(key) },
             focus = focus,
