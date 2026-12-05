@@ -54,6 +54,10 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
     // The row whose menu is open, and the bot New group… is naming one for.
     var menuFor by remember { mutableStateOf<String?>(null) }
     var naming by remember { mutableStateOf<Pair<String, Bot>?>(null) }
+    var editing by remember { mutableStateOf<Pair<String, Bot>?>(null) }
+    var deleting by remember { mutableStateOf<Pair<String, Bot>?>(null) }
+    editing?.let { BotSheet(editing = it, close = { editing = null }) }
+    deleting?.let { (server, bot) -> DeleteBotConfirm(server, bot) { deleting = null } }
     naming?.let { (server, bot) ->
         GroupNameDialog("New group", "Create", groups, close = { naming = null }) { store.moveBot(server, bot, it) }
     }
@@ -89,7 +93,10 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
                             server, bot, store.botChat(server, bot).lastOrNull(), label = names?.get(i) ?: bot.name,
                             pressed = menuFor == id, onLongClick = { menuFor = id }, actions = actions,
                         ) { store.openBot(nav, server, bot) }
-                        if (menuFor == id) BotGroupMenu(server, bot, groups, MenuPlace(above = true, inset = 24.dp), newGroup = { naming = server to bot }) { menuFor = null }
+                        if (menuFor == id) BotGroupMenu(
+                            server, bot, groups, MenuPlace(above = true, inset = 24.dp), newGroup = { naming = server to bot },
+                            edit = { editing = server to bot }, delete = { deleting = server to bot },
+                        ) { menuFor = null }
                     }
                 }
             }

@@ -9,6 +9,9 @@ struct BotsView: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
     @AppStorage(BotFolds.key) private var foldsRaw = ""
+    @State private var editing: BotStart?
+    /// The bot whose Delete is waiting on its confirm.
+    @State private var deleting: BotStart?
 
     var body: some View {
         let shown = nav.shownIds(store)
@@ -65,6 +68,21 @@ struct BotsView: View {
             }
         }
         .tabBar("Bots")
+        .sheet(item: $editing) { BotSheet(editing: ($0.server, $0.bot)) }
+        .confirmationDialog("Delete \(deleting?.bot.name ?? "")?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), titleVisibility: .visible, presenting: deleting) { b in
+            Button("Delete", role: .destructive) {
+                Task {
+                    let chat = Set(store.botChat(b.server, b.bot))
+                    guard await store.deleteBot(b.server, b.bot) else { return Haptic.error() }
+                    // Its chat open falls back to the list, as a deleted session does.
+                    if case .session(let open)? = nav.paths[.bots]?.last, chat.contains(open) { nav.paths[.bots] = [] }
+                }
+            }
+        } message: { _ in
+            Text("Its instructions and memory go with it, and its chat is settled.")
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 // On with no machine up too: the sheet shows the templates and says what Add needs.
@@ -83,6 +101,10 @@ struct BotsView: View {
         .buttonStyle(RowButtonStyle())
         .notifyMenu(store.chatSetting(b.server, store.botChat(b.server, b.bot).last?.id, bot: b.bot.id)) {
             MoveToGroupMenu(server: b.server, bot: b.bot)
+            // The desktop sidebar's Edit… and Delete bot….
+            Divider()
+            Button("Edit…", systemImage: "pencil") { editing = BotStart(server: b.server, bot: b.bot) }
+            Button("Delete bot…", systemImage: "trash", role: .destructive) { deleting = BotStart(server: b.server, bot: b.bot) }
         } row: {
             BotListRow(server: b.server, bot: b.bot, chat: store.botChat(b.server, b.bot).last, label: label).environment(store)
         }
