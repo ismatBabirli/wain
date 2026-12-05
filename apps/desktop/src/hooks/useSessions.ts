@@ -19,6 +19,7 @@ import {
   notePlaced,
   placeCloudTask,
   setStep,
+  recheckSignIns,
   signInEnded,
   startOf,
   unpushedWork,
@@ -1441,8 +1442,11 @@ useEffect(() => {
     if (payload.state === "signed_in") retryCloudRef.current(start.sessionId);
     else signInEnded(start.sessionId);
   });
+  // Every connect opens with `live_state`, after a drop that may have hidden the event above.
+  const connectPromise = listen("live_state", ({ server }) => void recheckSignIns(server, (id) => retryCloudRef.current(id)));
   return () => {
     listenerPromise.then((unlisten) => unlisten());
+    connectPromise.then((unlisten) => unlisten());
   };
 }, []);
 

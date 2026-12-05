@@ -324,11 +324,12 @@ pub async fn refusal(harness: Harness) -> Option<String> {
 
 /// What a task's card needs once an agent's sign-in starts: the private
 /// terminal it runs in, which the app puts in the task's own Terminal tab,
-/// and for Claude the link its page opens at.
+/// and for Claude the link its page opens at. No terminal where the agent is
+/// signed in here already, as after a drop that hid how a login ended.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignIn {
-    terminal: crate::terminal::TerminalInfo,
+    terminal: Option<crate::terminal::TerminalInfo>,
     url: Option<String>,
 }
 
@@ -342,7 +343,7 @@ struct Running {
 
 impl Running {
     fn shown(&self) -> SignIn {
-        SignIn { terminal: self.term.info(), url: self.url.clone() }
+        SignIn { terminal: Some(self.term.info()), url: self.url.clone() }
     }
 }
 
@@ -367,6 +368,9 @@ pub async fn sign_in(harness: Harness, session_id: String, sink: Sink) -> Result
     }
     if let Some(r) = RUNNING.lock().await.iter().find(|r| r.harness == harness) {
         return Ok(r.shown());
+    }
+    if crate::accounts::signed_in(harness).await == Some(true) {
+        return Ok(SignIn { terminal: None, url: None });
     }
     let bin = crate::binpath::agent_binary(harness).await;
     if !bin.is_absolute() {

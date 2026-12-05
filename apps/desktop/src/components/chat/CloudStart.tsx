@@ -45,7 +45,7 @@ export default function CloudStartCard({
       {start.signIn === "declined" ? (
         <NotSignedIn name={SIGN_IN_NAME[harness] ?? AGENT_LABELS[harness]} />
       ) : (
-        start.signIn && <SignInCard start={start} harness={harness} onKeySaved={onRetry} />
+        start.signIn && <SignInCard start={start} harness={harness} onReady={onRetry} />
       )}
       {start.error && (
         <div className="flex items-center gap-2 py-0.5">
@@ -172,7 +172,7 @@ const SIGN_IN_ICON = "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15
 /// agent's own login in the task's Terminal tab; Use an API key adds one to
 /// the Vault; × leaves the prompt waiting. Drawn to "Cloud 4 · Agent sign-in"
 /// in Paper ("Wain — Design System" › Desktop).
-function SignInCard({ start, harness, onKeySaved }: { start: CloudStart; harness: Harness; onKeySaved: () => void }) {
+function SignInCard({ start, harness, onReady }: { start: CloudStart; harness: Harness; onReady: () => void }) {
   const name = SIGN_IN_NAME[harness] ?? AGENT_LABELS[harness];
   const [adding, setAdding] = useState<CloudAccount | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -224,7 +224,7 @@ function SignInCard({ start, harness, onKeySaved }: { start: CloudStart; harness
         {said && <p className="text-code leading-5 text-destructive">{said}</p>}
       </div>
       <div className="flex items-center gap-2">
-        <Button onClick={() => void startSignIn(start.sessionId)} disabled={!start.placed}>
+        <Button onClick={() => void startSignIn(start.sessionId, onReady)} disabled={!start.placed}>
           <SignInGlyph className="size-4" />
           Sign in with {harness === "codex" ? "ChatGPT" : name}
         </Button>
@@ -232,7 +232,7 @@ function SignInCard({ start, harness, onKeySaved }: { start: CloudStart; harness
           Use an API key
         </Button>
       </div>
-      {adding && <ApiKeyDialog account={adding} onClose={() => setAdding(null)} onSaved={onKeySaved} />}
+      {adding && <ApiKeyDialog account={adding} onClose={() => setAdding(null)} onSaved={onReady} />}
     </div>
   );
 }

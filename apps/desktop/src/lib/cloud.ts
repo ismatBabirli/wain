@@ -399,8 +399,27 @@ type AgentSignIn = { harness: Harness; way: "key" | "machine" | null; signingIn:
 /// nothing; the machine refuses the send itself if it must.
 export async function needsSignIn(machine: ServerId, harness: Harness): Promise<boolean> {
   if (!SIGN_IN_NAME[harness]) return false;
-  const all = await invoke<AgentSignIn[]>("cloud_agent_sign_ins", {}, machine).catch(() => []);
-  return all.some((a) => a.harness === harness && a.needed);
+  return !!(await signInOf(machine, harness))?.needed;
+}
+
+/// How `harness` signs in on `machine` now, or null where that can't be read.
+async function signInOf(machine: ServerId, harness: Harness): Promise<AgentSignIn | null> {
+  const all = await invoke<AgentSignIn[]>("cloud_agent_sign_ins", {}, machine).catch(() => null);
+  return all?.find((a) => a.harness === harness) ?? null;
+}
+
+/// A connect to `machine`. `agent_sign_in` is never logged, so one sent while
+/// the connection was down is gone: ask again for each start there still
+/// signing in. Signed in sends its prompt (`onSigned`); a login no longer
+/// running puts the card back. A status that can't be read changes nothing.
+export async function recheckSignIns(machine: ServerId, onSigned: (sessionId: string) => void) {
+  for (const start of [...startsById.values()]) {
+    if (start.signIn !== "signing_in" || start.placed?.machine !== machine) continue;
+    const now = await signInOf(machine, start.harness);
+    if (!now || startsById.get(start.sessionId)?.signIn !== "signing_in") continue;
+    if (now.way) onSigned(start.sessionId);
+    else if (!now.signingIn) askSignIn(start.sessionId);
+  }
 }
 
 /// Shows the sign-in card under a held prompt.
@@ -408,19 +427,21 @@ export const askSignIn = (sessionId: string) => patchStart(sessionId, { signIn: 
 
 /// Sign in with Claude (or ChatGPT): starts the agent's own login on the
 /// machine, in a private terminal the task's Terminal tab shows, and opens
-/// Claude's page in the browser. How it ends arrives as `agent_sign_in`.
-export async function startSignIn(sessionId: string): Promise<void> {
+/// Claude's page in the browser. How it ends arrives as `agent_sign_in`. An
+/// agent the machine says is signed in already sends the prompt (`onSigned`).
+export async function startSignIn(sessionId: string, onSigned: (sessionId: string) => void): Promise<void> {
   const start = startsById.get(sessionId);
   if (!start?.placed) return;
   const machine = start.placed.machine;
   patchStart(sessionId, { signIn: "signing_in", signInError: null });
   trackFeature("cloud_sign_in_started");
   try {
-    const { terminal, url } = await invoke<{ terminal: TerminalInfo; url: string | null }>(
+    const { terminal, url } = await invoke<{ terminal: TerminalInfo | null; url: string | null }>(
       "cloud_agent_sign_in",
       { harness: start.harness, sessionId },
       machine,
     );
+    if (!terminal) return onSigned(sessionId);
     adoptTerminal(terminal, machine);
     setPlace(terminal.id, "tab");
     showTerminal(sessionId, terminal.id);
