@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { pool } from "../db.ts";
-import { allows, machineById, type MachineId, PLANS, TRIAL_AWAKE } from "../plans.ts";
+import { allows, MACHINES, machineById, type MachineId, PLANS, TRIAL_AWAKE } from "../plans.ts";
 import type { Billing } from "./billing.ts";
 import type { Spec } from "./provider.ts";
 import { Refused } from "./refused.ts";
@@ -51,6 +51,16 @@ export async function orgSpend(orgId: string, from: Date, to: Date, now = Date.n
     [orgId, from, to],
   );
   return spent(rows, from.getTime(), to.getTime(), now);
+}
+
+/// What the org's machines cost inside `[from, to)`, per size, for the
+/// Billing page's hours by size.
+export async function sizeSpend(orgId: string, from: Date, to: Date, now = Date.now()) {
+  const { rows } = await pool.query<Run & { size: string }>(
+    `select size, ${RUN} from machine_run where "organizationId" = $1 and "startedAt" < $3 and ("endedAt" is null or "endedAt" > $2)`,
+    [orgId, from, to],
+  );
+  return MACHINES.map((m) => ({ size: m.id, name: m.name, ...spent(rows.filter((r) => r.size === m.id), from.getTime(), to.getTime(), now) }));
 }
 
 /// Each machine's time awake and cost, over all its runs.

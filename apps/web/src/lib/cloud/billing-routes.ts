@@ -2,6 +2,7 @@ import { auth } from "@/lib/auth";
 import { pool } from "@/lib/db";
 import { bearer, userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
+import { receipt } from "./billing-page.ts";
 import { buy, portal } from "./checkout.ts";
 import { error } from "./cloud.ts";
 import { type Dodo, DodoError, dodoFromEnv, verifyWebhook } from "./dodo.ts";
@@ -49,6 +50,33 @@ export const checkoutRoute = siteRoute((dodo, userId, orgId, body, origin) => bu
 
 /// Dodo's customer portal for the org's payment method and invoices.
 export const portalRoute = siteRoute((dodo, userId, orgId, _body, origin) => portal(dodo, userId, orgId, origin));
+
+/// A receipt's PDF, Dodo's invoice for one of the org's payments, for those
+/// who manage it, signed in to the site.
+export async function receiptRoute(req: Request, ctx: { params: Promise<{ org: string; payment: string }> }) {
+  const dodo = dodoFromEnv();
+  if (!dodo) return new Response(null, { status: 404 });
+  const session = await auth.api.getSession({ headers: req.headers });
+  if (!session) return error(401, "unauthorized");
+  const { org, payment } = await ctx.params;
+  try {
+    const pdf = await receipt(dodo, session.user.id, org, payment);
+    return new Response(pdf.body, {
+      headers: {
+        "Content-Type": "application/pdf",
+        "Content-Disposition": `inline; filename="wain-cloud-receipt-${payment.replace(/[^\w-]/g, "")}.pdf"`,
+        "Cache-Control": "private, no-store",
+      },
+    });
+  } catch (e) {
+    if (e instanceof Refused) return error(e.status, e.code, e.message);
+    if (e instanceof DodoError) {
+      console.error(`dodo invoice ${payment} ${e.status}: ${e.message}`);
+      return error(502, "payments_unavailable", "Payments aren't answering. Try again in a minute.");
+    }
+    throw e;
+  }
+}
 
 /// Settings → Cloud's plan card, for any member, with the app's own sign-in.
 export async function summaryRoute(req: Request, ctx: { params: Promise<{ org: string }> }) {
