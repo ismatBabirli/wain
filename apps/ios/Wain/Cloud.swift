@@ -173,6 +173,8 @@ struct CloudSettings: View {
     @State private var card: GitHubCard?
     @State private var billing: CloudBilling?
     @State private var linksOut = false
+    // `.task` runs again on coming back from a page pushed over Cloud; one open counts once.
+    @State private var counted = false
     @State private var error: String?
     @State private var busy = false
     @State private var disconnecting: GitHubOwner?
@@ -221,8 +223,11 @@ struct CloudSettings: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: connectedServers) { await loadOrgs() }
         .task {
-            Analytics.send("feature_used", ["feature": "cloud_settings_opened",
-                                            "device": UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"])
+            if !counted {
+                counted = true
+                Analytics.send("feature_used", ["feature": "cloud_settings_opened",
+                                                "device": UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"])
+            }
             linksOut = await Storefronts.linksOut()
         }
         .task(id: server) { await store.cloud.loadBoat(store, on: server, fresh: true) }
