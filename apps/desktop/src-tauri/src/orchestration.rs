@@ -616,6 +616,8 @@ fn session_named(request: &Request) -> Option<&str> {
         Request::SetAside(r) => Some(&r.session_id),
         Request::Share(r) => Some(&r.session_id),
         Request::Browser(r) => Some(&r.session_id),
+        // A session's terminals live on its own machine.
+        Request::Terminal(r) => Some(&r.session_id),
         Request::MergeCard(r) => Some(&r.session_id),
         Request::IssueCard(r) => Some(&r.session_id),
         Request::RequestSecret(r) => Some(&r.session_id),
@@ -1292,6 +1294,8 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
         Request::GithubToken => crate::cloud_github::github_token()
             .await
             .map(|(token, expires_at)| Response::GithubToken { token, expires_at }),
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        Request::Terminal(request) => crate::terminal::agent(request).await,
         request @ (Request::ListTranscription
         | Request::DownloadTranscription(_)
         | Request::CancelTranscriptionDownload(_)

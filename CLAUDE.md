@@ -407,6 +407,7 @@ Detail per subsystem lives in [apps/desktop/docs/](apps/desktop/docs/). **Read t
 - [MCP-PLAN.md](apps/desktop/MCP-PLAN.md) — Remote MCP: `/mcp` on every server for Grok Bot, Claude and ChatGPT, OAuth with pairing codes, the tools. **Off in release builds** until Wain accounts land; [MCP-HELD.md](apps/desktop/MCP-HELD.md) is how to turn it back on.
 - [boat.md](apps/desktop/docs/boat.md) — Boat sandboxes: detecting, stopped rows, resume and send, repointing the SSH alias, the auto-stop warning.
 - [windows.md](apps/desktop/docs/windows.md) — Windows: named-pipe socket, hidden console, process tree, paths, what is not there yet, testing on a VM.
+- [terminal.md](apps/desktop/docs/terminal.md) — Built-in terminals: held by the server, pulled output, shell integration, you-first typing, the agent's `wain terminal`.
 - [secrets.md](apps/desktop/docs/secrets.md) — `wain secret`: the masked card, owner-only files, one-time vs saved, Settings → Vault, a bot's tasks on other machines, masking.
 - [cloud.md](apps/desktop/docs/cloud.md) — Wain Cloud: one machine per task as a hidden connection, the Settings row, the Cloud pick, delete on settle, kept transcripts, the machine's idle report, the machine image and its credential audit, archiving a task and restoring it on a fresh machine; the machine plane in `apps/web`: runs, idle and save, the awake cap, the billing seam; agent sign-in: API keys sealed in the Vault and held in memory on the machine, the agents' own sign-in run there, never a subscription token on the site.
 

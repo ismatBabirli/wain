@@ -77,6 +77,23 @@ fn discover(root: Option<u32>, tree: Option<&Path>) -> Vec<LocalServer> {
     out
 }
 
+/// The ports anything under each root listens on, one list per root: a
+/// terminal's shell, whose dev server the tab names (#270).
+pub(crate) fn ports_under(roots: &[u32]) -> Vec<Vec<u16>> {
+    let procs = processes();
+    let listeners = listening();
+    roots
+        .iter()
+        .map(|&root| {
+            let tree = subtree(&procs.children, root);
+            let mut ports: Vec<u16> = listeners.iter().filter(|(pid, _, _)| tree.contains(pid)).map(|(_, _, port)| *port).collect();
+            ports.sort_unstable();
+            ports.dedup();
+            ports
+        })
+        .collect()
+}
+
 /// Every pid under `root`, `root` included.
 pub(crate) fn descendants(root: u32) -> HashSet<u32> {
     subtree(&processes().children, root)

@@ -46,6 +46,11 @@ ts-rs = { version = "12", features = ["serde-json-impl"] }
 # `kill(pid, 0)`: whether the process named in a worktree lock is still alive,
 # which is what separates a lock Wain may clear from one it must not.
 libc = "0.2"
+# The built-in terminal (#270): a pty per terminal, ConPTY on Windows, and a
+# screen model the agent reads. Both servers hold terminals, never the client.
+portable-pty = { version = "0.9", optional = true }
+vt100 = { version = "0.18", optional = true }
+regex = "1"
 wain-proto = { path = "../../../crates/wain-proto" }
 # The portal backend, not the default `gtk3`: that one links rfd 0.17's gtk
 # 0.18 beside tauri 2.13's gtk 0.19, and only one gtk-3 may link. Linux picks
@@ -264,6 +269,8 @@ desktop = [
   "dep:zbus",
   # Windows' speaker mute while dictating. See transcription/audio.rs.
   "dep:windows",
+  "dep:portable-pty",
+  "dep:vt100",
 ]
 cef = ["desktop", "dep:cef", "dep:gtk", "dep:gdkx11", "dep:x11"]
 # `connect` and TLS: a server reaches other machines too (machines.rs).
@@ -279,6 +286,8 @@ serve = [
   # +3.8MB stripped on Linux x64, no library beside the binary to install.
   "dep:transcribe-serve",
   "dep:earshot",
+  "dep:portable-pty",
+  "dep:vt100",
 ]
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies.cef]

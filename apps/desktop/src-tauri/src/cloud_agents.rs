@@ -185,8 +185,8 @@ pub async fn refresh() -> Result<()> {
 fn hold(env: HashMap<String, String>) {
     let mut held: Vec<_> = env.into_iter().filter(|(name, value)| key_name(name) && !value.is_empty()).collect();
     held.sort();
-    for (_, value) in &held {
-        crate::secrets::remember(value);
+    for (name, value) in &held {
+        crate::secrets::remember_as(name, value);
     }
     *KEYS.write().unwrap_or_else(|e| e.into_inner()) = held;
 }

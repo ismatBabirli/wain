@@ -510,7 +510,7 @@ async fn resolve(bin: &str) -> Option<PathBuf> {
 
 /// Walks the `PATH` this process actually inherited. Covers `tauri dev` and any
 /// launch from a terminal, where nothing further is needed.
-fn search_path(bin: &str) -> Option<PathBuf> {
+pub(crate) fn search_path(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .flat_map(|dir| spellings(dir.join(bin)))

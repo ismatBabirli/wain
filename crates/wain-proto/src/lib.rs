@@ -67,8 +67,8 @@ pub mod login;
 /// answers like success. v37 added `github_token`, a Wain Cloud machine's
 /// GitHub token for git and `gh`, which an older server reads as a broken CLI.
 /// v38 added `wain notify` and `wain session for-user`, which an older app
-/// reads as a broken CLI.
-pub const PROTOCOL_VERSION: u32 = 38;
+/// reads as a broken CLI, and v39 `wain terminal`.
+pub const PROTOCOL_VERSION: u32 = 39;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -184,6 +184,7 @@ impl Request {
             Request::SetBotGroup(_) => 34,
             Request::GithubToken => 37,
             Request::SetChatNotify(_) | Request::ListChatNotify | Request::ForUser(_) => 38,
+            Request::Terminal(_) => 39,
         }
     }
 }
@@ -275,6 +276,9 @@ pub enum Request {
     /// `wain session for-user`: the calling session's turn, which another
     /// session or bot started, ends in a reply the user should hear about.
     ForUser(SessionRef),
+    /// `wain terminal`: the calling session's built-in terminals (#270).
+    /// Answers [`Response::Terminal`].
+    Terminal(TerminalRequest),
 }
 
 /// A chat's own notification setting, set on the user's word.
@@ -1061,6 +1065,100 @@ pub enum Is {
     Checked,
 }
 
+/// `wain terminal`: always about the calling session's own terminals, which
+/// live on the machine it runs on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRequest {
+    pub session_id: String,
+    pub action: TerminalAction,
+}
+
+/// `terminal` names one by number, name or id; absent, the one the agent
+/// used last, or the session's only one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum TerminalAction {
+    List,
+    New {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// The screen as it stands; with `new`, everything since the agent last
+    /// read; with `lines`, the last that many lines of output.
+    Read {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        #[serde(default)]
+        new: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<usize>,
+    },
+    /// Types `command` and Enter, once the user's line is empty and they
+    /// have paused. Waits for `wait_for` to appear or, with `wait_exit`, for
+    /// the command to end.
+    Run {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        command: String,
+        /// In a terminal of its own, named `name`.
+        #[serde(default)]
+        new: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for: Option<String>,
+        #[serde(default)]
+        wait_exit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+    /// Text into whatever runs there, Enter after it with `enter`.
+    Type {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        text: String,
+        #[serde(default)]
+        enter: bool,
+    },
+    /// Named keys: `Enter`, `Ctrl+C`, `Up`, `q`.
+    Key {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        keys: Vec<String>,
+        /// The user asked for an interrupt in what they run.
+        #[serde(default)]
+        user_asked: bool,
+    },
+    Wait {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_text: Option<String>,
+        #[serde(default)]
+        exit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        #[serde(default)]
+        user_asked: bool,
+    },
+    End {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        #[serde(default)]
+        user_asked: bool,
+    },
+    Rename {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        name: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BrowserAction {
@@ -1376,6 +1474,8 @@ pub enum Response {
     /// What a browser action answers: `output` as text for the agent to
     /// read, `data` the same answer for `--json`.
     Browser { output: String, data: serde_json::Value },
+    /// What a `wain terminal` verb answers, the same two ways.
+    Terminal { output: String, data: serde_json::Value },
     /// Where a video landed, the path the chat plays.
     Video { path: String },
     /// The pull request a merge card was posted for, and the task's title.
@@ -1965,6 +2065,8 @@ mod tests {
         for request in &notify {
             assert_eq!(Envelope::new(request.clone()).v, 38, "{request:?}");
         }
+        let terminal = Request::Terminal(TerminalRequest { session_id: "s".into(), action: TerminalAction::List });
+        assert_eq!(Envelope::new(terminal.clone()).v, 39);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -1987,10 +2089,32 @@ mod tests {
             .chain(&grouped)
             .chain([&templated, &routed, &github])
             .chain(&notify)
+            .chain([&terminal])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));
         assert!(OLDEST_SPOKEN <= PROTOCOL_VERSION);
+    }
+
+    /// The action nests under its own tag, its fields camelCase.
+    #[test]
+    fn a_terminal_request_round_trips() {
+        let run = TerminalAction::Run {
+            terminal: Some("2".into()),
+            command: "pnpm dev".into(),
+            new: false,
+            name: None,
+            wait_for: Some("ready".into()),
+            wait_exit: false,
+            timeout_secs: None,
+        };
+        let line = encode_line(&Envelope::new(Request::Terminal(TerminalRequest { session_id: "s".into(), action: run }))).unwrap();
+        assert_eq!(
+            line.trim(),
+            r#"{"v":39,"cmd":"terminal","sessionId":"s","action":{"action":"run","terminal":"2","command":"pnpm dev","new":false,"waitFor":"ready","waitExit":false}}"#
+        );
+        let back: Envelope = serde_json::from_str(&line).unwrap();
+        assert!(matches!(back.request, Request::Terminal(TerminalRequest { action: TerminalAction::Run { .. }, .. })));
     }
 
     /// A unit variant inside a flattened, internally tagged enum: the one shape

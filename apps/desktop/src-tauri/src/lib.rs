@@ -52,6 +52,11 @@ mod deep_link;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 #[path = "headless/headless.rs"]
 pub mod headless;
+// The built-in terminal (#270): shells on the session's machine, held by
+// whichever server runs the session, never by a window.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+#[path = "terminal/terminal.rs"]
+pub mod terminal;
 // Without a browser too, for the same reason: its tests need no Chromium.
 #[cfg_attr(not(any(feature = "cef", feature = "serve")), allow(dead_code))]
 pub mod recording;

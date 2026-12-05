@@ -41,7 +41,25 @@ pub(super) const APPEND_SYSTEM_PROMPT: &str = concat!(include_str!("system_promp
 /// `system`/`permission_denied`. Test it with a command that *mutates* — a
 /// read-only one like `echo` is auto-allowed whatever the rule says, so it
 /// reports success for a pattern that matches nothing.
-const ALLOWED_TOOLS: &str = "Bash(wain:*)";
+///
+/// Every verb but three: `wain terminal run`, `type` and `key` put keys into
+/// a shell, so they go through the session's stance like any Bash call (#270)
+/// — a card under Ask every time, the classifier under Auto. Listed by group
+/// rather than `wain:*` minus those, since the CLI has no deny-that-still-asks.
+/// `--machine` comes first in the skill's examples; the CLI refuses it on
+/// `terminal`, so allowing it opens no way around the three.
+const ALLOWED_TOOLS: &str = concat!(
+    "Bash(wain session:*),Bash(wain issue:*),Bash(wain draft:*),Bash(wain bot:*),",
+    "Bash(wain secret:*),Bash(wain notify:*),Bash(wain browser:*),Bash(wain video:*),",
+    "Bash(wain image:*),Bash(wain share:*),Bash(wain upload:*),Bash(wain transcription:*),",
+    "Bash(wain machine:*),Bash(wain server:*),Bash(wain login:*),Bash(wain logout:*),",
+    "Bash(wain update:*),Bash(wain skill:*),Bash(wain completion:*),Bash(wain github:*),",
+    "Bash(wain new:*),Bash(wain ls:*),Bash(wain send:*),Bash(wain setup:*),Bash(wain serve:*),",
+    "Bash(wain service:*),Bash(wain tunnel:*),Bash(wain --machine:*),Bash(wain --help:*),",
+    "Bash(wain terminal ls:*),Bash(wain terminal read:*),Bash(wain terminal new:*),",
+    "Bash(wain terminal wait:*),Bash(wain terminal stop:*),Bash(wain terminal end:*),",
+    "Bash(wain terminal rename:*)",
+);
 
 /// The CLI's own schedulers, OpenBot's list. Kept out of a bot's chat.
 const BOT_DISALLOWED_TOOLS: &str =
