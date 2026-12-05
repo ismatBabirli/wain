@@ -980,6 +980,18 @@ export type ChromiumStatus = { "state": "absent" } | { "state": "downloading", r
 export type CloneProgress = { slug: string, line: string, };
 
 /**
+ * What a bot's machine says of its bot: its name as its beats last said, and
+ * the one line its chat and sidebar row show, if any holds.
+ */
+export type CloudBot = { name: string | null, line: CloudBotLine | null, };
+
+/**
+ * `kind` is the site's: `deleted`, `deletes`, `needs_plan`, `out_of_time`,
+ * `waiting` or `disk_full`. A string, so a new one still draws its text.
+ */
+export type CloudBotLine = { kind: string, text: string, };
+
+/**
  * Whether Wain Cloud is reachable from here: on while this machine is signed
  * in to Wain (#256). The machines themselves ride `servers_changed`, each a
  * server marked `cloud`.
@@ -1013,7 +1025,12 @@ state: string, phase: string,
  */
 pausedFor: string | null, 
 /**
- * Time awake and cost so far, as of the listing.
+ * `cloud`, or `boat` on the reader's own Boat account (#260).
+ */
+host: string, 
+/**
+ * Time awake and cost so far, as of the listing. On a Boat, which
+ * bills it, no cost and only this stretch awake, both null otherwise.
  */
 seconds: number, cents: number, 
 /**
@@ -1027,12 +1044,29 @@ deletesAt: string | null, deletedAt: string | null,
 /**
  * `lapsed` where Wain deleted it because the org paid nothing for 30 days.
  */
-deletedFor: string | null, };
+deletedFor: string | null, 
+/**
+ * Set on a bot's own machine (#258), which the server that made the bot
+ * keeps as a machine of its own (`Saved::cloud_machine`): never a task's
+ * connection, nor one a settle deletes.
+ */
+bot: CloudBot | null, 
+/**
+ * Set on a Boat machine while Wain can't use that Boat: removed, or its
+ * key or sign-in refused.
+ */
+unreachable: CloudUnreachable | null, };
 
 /**
  * The org a machine bills, by name for "Plorigo pays".
  */
 export type CloudOrg = { id: string, name: string, };
+
+/**
+ * Why a machine on the reader's Boat can't be reached, `code` being
+ * `boat_not_connected`, `boat_key_refused` or `boat_sign_in_ended`.
+ */
+export type CloudUnreachable = { code: string, message: string, };
 
 /**
  * What kind of entry a timeline row is. A review carries a verdict where a
@@ -2556,6 +2590,12 @@ boat: BoatStatus | null,
  * "Cloud" wherever a machine is named.
  */
 cloud: boolean, 
+/**
+ * A bot's own Wain Cloud machine (#258), "<name> on Cloud": a row of its
+ * own in Settings, but parked while paused and woken by a send, as a
+ * task's machine is.
+ */
+cloudBot: boolean, 
 /**
  * The Cloud machine as its task's header draws it (#256), as of
  * `cloudListedAt` (ms since the epoch), from which the menu counts on.

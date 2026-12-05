@@ -38,6 +38,7 @@ const info = (id: string, name: string, extra: Partial<ServerInfo> = {}): Server
   restarting: false,
   boat: null,
   cloud: false,
+  cloudBot: false,
   via: null,
   liveBrowser: false,
   botGroups: true,
@@ -58,6 +59,7 @@ const MACHINE = info("cloud-1", "Fix the login redirect loop", {
     state: "stopped",
     phase: "paused",
     pausedFor: "no_credit",
+    host: "cloud",
     seconds: 3600,
     cents: 10,
     perHourCents: null,
@@ -65,6 +67,8 @@ const MACHINE = info("cloud-1", "Fix the login redirect loop", {
     deletesAt: null,
     deletedAt: null,
     deletedFor: null,
+    bot: null,
+    unreachable: null,
   },
 });
 

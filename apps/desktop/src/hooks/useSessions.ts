@@ -1,7 +1,7 @@
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, isBotPath, keepBots, refreshBots, useBots } from "@/lib/bots";
-import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers } from "@/lib/servers";
+import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
 import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, withKept } from "@/lib/serverCache";
 import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
@@ -1033,7 +1033,7 @@ const handleSendMsg = async (
   const before = navGen.current;
   const provisional = provisionalId();
   const pick = retrying
-    ? { repo: retrying.repo, org: retrying.org, size: retrying.size }
+    ? { repo: retrying.repo, org: retrying.org, size: retrying.size, host: retrying.host }
     : isNewSession && !switching
       ? cloudPickFor(projects.find((p) => p.path === cwd)?.remote)
       : null;
@@ -1098,6 +1098,7 @@ const handleSendMsg = async (
       repo: pick.repo,
       size: pick.size,
       org: { id: pick.org.id, name: pick.org.name },
+      host: pick.host,
       harness,
       projectPath: cwd,
       eventId: retrying?.eventId ?? provisional,
@@ -1110,7 +1111,7 @@ const handleSendMsg = async (
     try {
       const where =
         already ??
-        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id }));
+        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id, host: pick.host }));
       setStep(id, "machine", "done");
       setStep(id, "clone", "done");
       setStep(id, "agent", "running");
@@ -1183,7 +1184,7 @@ const handleSendMsg = async (
   // cloud machine that is merely unreachable is asked back the same way: the
   // listing that would say it stopped can be 30s behind.
   const target = serverOfPath(cwd);
-  const asleep = boatAsleepById(target) || (isCloud(target) && !serverConnected(target));
+  const asleep = boatAsleepById(target) || (wokenBySend(target) && !serverConnected(target));
   const letGo = asleep ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
 
   if (isNewSession) {
@@ -1234,7 +1235,7 @@ const handleSendMsg = async (
         await ahead;
         if (asleep) {
           await resumeBoat(server).catch((e) => {
-            throw isCloud(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
+            throw wokenBySend(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
         }
         return remote ? Promise.all(attachments.map((a) => upload(server, a.path, a.size))) : attachmentPaths;
@@ -3411,7 +3412,7 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   // catches up once a send brings the machine back.
   const item = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
   const server = item ? serverOfPath(item.cwd) : serverOfSession(sessionId);
-  const kept = isCloud(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
+  const kept = wokenBySend(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
   const abort = new AbortController();
   const as = readAs(server, item?.cwd);
   const above = (before: number) =>
@@ -3676,7 +3677,7 @@ const evictSessions = (force?: { sessionId: string; status?: SessionStatus }) =>
 useEffect(() => {
   for (const s of sessions) {
     const server = serverOfSession(s.sessionId);
-    if (isCloud(server) && statusBySession[s.sessionId] !== "in_progress") keepCloudTranscript(server, s);
+    if (wokenBySend(server) && statusBySession[s.sessionId] !== "in_progress") keepCloudTranscript(server, s);
   }
 }, [sessions, statusBySession]);
 const evictSessionsRef = useRef(evictSessions);

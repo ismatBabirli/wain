@@ -117,6 +117,7 @@ import StalledTasks from "@/components/chat/StalledTasks";
 import { MergeCardHostContext, type MergeCardHost } from "@/components/chat/MergeCard";
 import { cardRepos } from "@/lib/mergeCard";
 import BotWelcome, { TemplateWelcome } from "@/components/chat/BotWelcome";
+import { BotStartChat } from "@/components/chat/CloudStart";
 import { templateOf } from "@/lib/botTemplates";
 import { takeWainBotAsk, useWainBotAsk } from "@/components/onboarding/state";
 import SplitView, { DragGhost, DropZone, type PaneChat } from "@/components/SplitView";
@@ -205,16 +206,26 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
+import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
+import {
+  beginBotStart,
+  botAsks,
+  endBotStart,
+  holdBotMessage,
+  startCloudBot,
+  useBotStarts,
+  type CloudBotAsk,
+} from "@/lib/cloudBots";
+import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoat";
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
-import { pickable, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
+import { pickable, remoteServers, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
 import { notePrMerged, prMergedNoted } from "@/lib/signInNudge";
 import { canTagFrom } from "@/lib/sessionTag";
 import { useReachableSessions } from "@/hooks/useReachableSessions";
@@ -520,6 +531,13 @@ function App() {
   /// and that clear would otherwise be saved as the draft's prompt. It goes
   /// once a session exists, and comes back open if none was made.
   const sendFromComposer = async (message: string, attachments: Attachment[]) => {
+    // A bot on Cloud still starting keeps the text for its chat. Its pictures
+    // wait in the tray, since nothing is sent yet to carry them.
+    if (startShownRef.current) {
+      if (message.trim()) holdBotMessage(startShownRef.current, message);
+      if (attachments.length) restoreAttachments(attachmentKey(composerKey, composerCwd), attachments);
+      return;
+    }
     // A new task in a project other than the filtered one would land outside
     // the list it was started from, so the filter follows it. All Projects
     // already shows it and stays.
@@ -638,12 +656,14 @@ function App() {
   const allServers = useServers();
   // A cloud machine is neither: it is Wain's own, and a send wakes it.
   const offlineServer = allServers.find(
-    (s) => !!selectedSessionId && s.id === activeServer && s.status !== "connected" && !s.cloud,
+    (s) => !!selectedSessionId && s.id === activeServer && s.status !== "connected" && !s.cloud && !s.cloudBot,
   );
   // Stopped or waking, which a send can do something about, unlike offline.
-  const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud);
+  const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud && !s.cloudBot);
   // A saved Cloud task counting down to deletion, or one already deleted.
   const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
+  // A task whose machine sits on a Boat Wain can't use now (#260).
+  const boatGone = !!selectedSessionId && !!machineOf(activeServer)?.unreachable;
   useCloudBillingAlerts(useCloud().on);
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
@@ -937,6 +957,18 @@ function App() {
     setSettingsTab("servers");
     setNamingSpace(false);
   }, []);
+  // The picker's Fix and a Boat task's Connect again (#260), which land on
+  // the Boat row; it is read again on the way, since that is what changed.
+  useEffect(
+    () =>
+      onCloudSettingsAsked(() => {
+        void loadBoat(true);
+        setSettingsTab("cloud");
+        setSettingsOpen(true);
+      }),
+    [],
+  );
+
   /// Settings → Cloud on one org: where a Wain Cloud alert goes.
   const openCloudSettings = useCallback((orgId: string) => {
     localStorage.setItem(CLOUD_ORG_KEY, orgId);
@@ -1503,6 +1535,8 @@ function App() {
   // New bot's two ways in: the template gallery, or the dialog above.
   const [botChoicesOpen, setBotChoicesOpen] = useState(false);
   const [botToDelete, setBotToDelete] = useState<Bot | null>(null);
+  /// A bot on its own Cloud machine, whose delete deletes the machine too.
+  const onCloudMachine = (bot: Bot) => remoteServers().some((s) => s.id === serverOfBot(bot) && s.cloudBot);
   const [botToEdit, setBotToEdit] = useState<Bot | null>(null);
   // Folded on this device alone (#183): bot groups by `groupKey`, and the task
   // list under its header.
@@ -1528,6 +1562,67 @@ function App() {
     );
   };
   const [openedUnread, setOpenedUnread] = useState<string | null>(null);
+
+  // Bots on Cloud being made (#258): each start draws its own chat until the
+  // bot's real one exists, and `openStart` is the one on screen.
+  const botStarts = useBotStarts();
+  const [openStart, setOpenStart] = useState<string | null>(null);
+  const openStartRef = useRef(openStart);
+  openStartRef.current = openStart;
+  const shownStart = openStart ? botStarts.find((s) => s.key === openStart) : undefined;
+  const startAsks = useRef(new Map<string, CloudBotAsk>());
+  // What the reader sent while a start ran, sent once that bot's chat is on
+  // screen: at once if they waited, else when they next open it.
+  // Keyed by bot path, since two starts can finish while neither is on screen.
+  const [heldSends, setHeldSends] = useState<Record<string, string>>({});
+
+  const runBotStart = async (key: string) => {
+    const ask = startAsks.current.get(key);
+    if (!ask) return;
+    const done = await startCloudBot(ask).catch(() => null);
+    if (!done) return;
+    startAsks.current.delete(key);
+    const held = endBotStart(key)?.held;
+    if (held) setHeldSends((h) => ({ ...h, [done.bot.path]: held }));
+    if (openStartRef.current !== key) return;
+    setOpenStart(null);
+    const chat = done.chat;
+    if (chat) goToSession(() => void handleSelectSessionIndexItem(chat.sessionId));
+    else openBot(done.bot);
+  };
+
+  /// New bot or a template with Cloud picked: the dialog has closed, and the
+  /// start runs in the bot's own chat.
+  const startBotOnCloud = (ask: Omit<CloudBotAsk, "key">) => {
+    const key = crypto.randomUUID();
+    startAsks.current.set(key, { ...ask, key });
+    beginBotStart({ key, name: ask.name, avatar: ask.avatar, harness: ask.harness });
+    goToSession(() => {
+      handleNewSession();
+      setOpenStart(key);
+    });
+    void runBotStart(key);
+  };
+  const retryBotStart = (key: string) => {
+    const ask = startAsks.current.get(key);
+    if (!ask) return;
+    beginBotStart({ key, name: ask.name, avatar: ask.avatar, harness: ask.harness });
+    void runBotStart(key);
+  };
+  // Settings → Cloud's Bots card opens a bot's chat, or asks to delete it.
+  const botAsked = useRef<(ask: { server: string; delete?: boolean }) => void>(() => {});
+  botAsked.current = ({ server, delete: del }) => {
+    const bot = bots.find((b) => serverOfBot(b) === server);
+    if (!bot) return;
+    if (del) setBotToDelete(bot);
+    else openBot(bot);
+  };
+  useEffect(() => botAsks.subscribe((ask) => botAsked.current(ask)), []);
+  const cancelBotStart = (key: string) => {
+    startAsks.current.delete(key);
+    endBotStart(key);
+    if (openStartRef.current === key) setOpenStart(null);
+  };
 
   // A launch opens on the first bot rather than the new-task page (#1076),
   // once the live index is in so its chat is found rather than a new one
@@ -3139,6 +3234,7 @@ function App() {
     setPage(null);
     closeSettings();
     setOpenDraftId(null);
+    setOpenStart(null);
     go();
   };
 
@@ -4026,6 +4122,24 @@ function App() {
   // A bot whose empty chat opens on a welcome (Wain Bot) draws as a chat
   // already under way: the welcome in the transcript, the composer below it.
   const welcomeBot = newBot && greetingOf(newBot).length > 0 ? newBot : undefined;
+  // A bot on Cloud's start draws on the empty composer alone.
+  const startShown = shownStart && !selectedSessionId && !newBot ? shownStart : undefined;
+  const startShownRef = useRef<string | null>(null);
+  startShownRef.current = startShown?.key ?? null;
+  useEffect(() => {
+    if (selectedSessionId) setOpenStart(null);
+  }, [selectedSessionId]);
+  // The message held through a start goes once that bot's chat is on screen;
+  // a turn already running queues it.
+  useEffect(() => {
+    const path = shownSession ? selectedBot?.path : newBot?.path;
+    const text = path && heldSends[path];
+    if (!text) return;
+    setHeldSends(({ [path]: _, ...rest }) => rest);
+    void handleSendMsg(text);
+    // `handleSendMsg` is rebuilt every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heldSends, shownSession, selectedBot?.path, newBot?.path]);
   // Onboarding (#1421) introduces Wain Bot and ends in its chat.
   const wainBot = bots.find((b) => b.welcome) ?? bots[0];
   const onWainBot =
@@ -4451,7 +4565,7 @@ function App() {
       lead={`${tabsLead}px`}
       // The issues page fills the column, so the centred empty-composer state
       // is wrong there even with no session selected.
-      centered={!shownSession && !pageOpen && !welcomeBot}
+      centered={!shownSession && !pageOpen && !welcomeBot && !startShown}
       panelLeft={panelSide === "left"}
       panelOpen={issuesOpen ? !!pickedIssue : pullsOpen ? !!pickedRow : !!shownSession && panelShown}
       overlay={singleDrop && <DropZone region={singleDrop.region} label={singleDrop.label} />}
@@ -4486,6 +4600,14 @@ function App() {
           bots={botList}
           newBotId={pageOpen ? undefined : newBot?.id}
           onOpenBot={openBot}
+          botStarts={botStarts}
+          openStartKey={pageOpen ? undefined : startShown?.key}
+          onOpenStart={(key) =>
+            goToSession(() => {
+              handleNewSession();
+              setOpenStart(key);
+            })
+          }
           onNewBot={() => setBotChoicesOpen(true)}
           collapsedBotGroups={collapsedBotGroups}
           onCollapsedBotGroupsChange={setCollapsedBotGroups}
@@ -5136,12 +5258,13 @@ function App() {
           queuedCount={queuedMessages.length}
           busy={busy}
           sessionId={composerKey}
-          isNewTask={!shownSession && !welcomeBot}
+          isNewTask={!shownSession && !welcomeBot && !startShown}
           target={composerTarget}
           issuesConnected={issuesConnected}
           issueTrackers={integrations.connected}
           sessions={composerSessions}
-          bots={composerBots}
+          // A starting bot's own Cloud machine holds no other bot.
+          bots={startShown ? [] : composerBots}
           onSessionPickerOpen={refreshReachableSessions}
           modelTakesImages={modelTakesImages}
           error={error}
@@ -5164,7 +5287,7 @@ function App() {
           }
           // None in a bot's chat: its folder holds notes, not work to hand off.
           handoff={
-            inBotFolder ? null : (
+            inBotFolder || startShown ? null : (
               <HandoffRow
                 actions={handoffActions(workStatus, sessionHasPr, !!selectedSessionId, handoffConfig)}
                 // Straight out as a prompt, exactly as if it had been typed. A
@@ -5195,6 +5318,10 @@ function App() {
           pending={
             cloudBanner?.tone === "warn" ? (
               <CloudBanner tone="warn" text={cloudBanner.text} />
+            ) : boatGone ? (
+              <BoatUnreachable onConnect={askCloudSettings} />
+            ) : cloudTask && cloudPick?.host === "boat" ? (
+              <BoatBaseNotice pick={cloudPick} onStart={sendComposer} />
             ) : cloudTask && cloudPick ? (
               <CloudBaseNotice
                 repo={cloudPick.repo}
@@ -5230,7 +5357,7 @@ function App() {
           }
           held={sendHeld}
           draftHint={
-            openDraftId ? (
+            startShown ? null : openDraftId ? (
               <span className={cn("transition-colors duration-300", draftNudge && "text-foreground")}>
                 Changes auto-saved
               </span>
@@ -5240,7 +5367,7 @@ function App() {
             )
           }
           agentUpdate={
-            !selectedSessionId && (
+            !selectedSessionId && !startShown && (
               <AgentUpdateLine
                 harness={harness}
                 waiting={overwritesInPlace(harness) && agentTurnRunning(harness)}
@@ -5248,7 +5375,7 @@ function App() {
             )
           }
           toolbar={
-            <ComposerToolbar
+            startShown ? undefined : <ComposerToolbar
               server={activeServer}
               harness={harness}
               onHarnessChange={setHarness}
@@ -5387,7 +5514,13 @@ function App() {
       <div className="min-h-0 flex-1">
         {/* A transcript its server has not answered for yet; the reconnect
             loads it. One already loaded keeps drawing what it has. */}
-        {offlineServer && !selectedSession ? (
+        {startShown ? (
+          <BotStartChat
+            start={startShown}
+            onRetry={() => retryBotStart(startShown.key)}
+            onCancel={() => cancelBotStart(startShown.key)}
+          />
+        ) : offlineServer && !selectedSession ? (
           <TranscriptSkeleton still={offlineServer.status !== "connecting"} sessionId={selectedSessionId} />
         ) : welcomeBot && !selectedSessionId ? (
           templateOf(welcomeBot) ? (
@@ -5639,6 +5772,8 @@ function App() {
         setNewBotOpen(true);
       }}
       onAdded={openBot}
+      harness={harness}
+      onCloudAdd={startBotOnCloud}
     />
     <NewBotDialog
       open={newBotOpen}
@@ -5679,6 +5814,7 @@ function App() {
         fast,
       }}
       onStarted={(chat) => goToSession(() => void handleSelectSessionIndexItem(chat.sessionId))}
+      onCloudStart={startBotOnCloud}
     />
     <AlertDialog open={!!botToDelete} onOpenChange={(open) => !open && setBotToDelete(null)}>
       <AlertDialogContent>
@@ -5686,6 +5822,7 @@ function App() {
           <AlertDialogTitle>Delete {botToDelete?.name}?</AlertDialogTitle>
           <AlertDialogDescription>
             Its instructions and memory go with it, and its chat is settled.
+            {botToDelete && onCloudMachine(botToDelete) && " Its Cloud machine and everything on it go too."}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -5699,7 +5836,14 @@ function App() {
                 // `delete_bot` settles the bot's open chat itself: with the
                 // settled list up, the open one is not held here to settle.
                 const server = serverOfBot(bot);
-                await invoke("delete_bot", { id: bot.id }, server).catch((e) => setError(String(e)));
+                if (onCloudMachine(bot)) {
+                  // Its machine goes either way, so a machine asleep or already
+                  // deleted is no reason to stop.
+                  await invoke("delete_bot", { id: bot.id }, server).catch(() => {});
+                  await invoke("drop_cloud_bot", { server }, LOCAL).catch((e) => setError(String(e)));
+                } else {
+                  await invoke("delete_bot", { id: bot.id }, server).catch((e) => setError(String(e)));
+                }
                 await refreshBots(server);
                 setBotDeleted(bot.id);
               })();

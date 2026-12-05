@@ -98,7 +98,8 @@ fn zone() -> Option<String> {
 /// Makes the bot's own Cloud machine for the signed-in user: `name` its
 /// row's until its beats say otherwise, billed to `pick.org` or the one org
 /// of theirs on Plus or Pro, at `pick.size` or the org's size for bots.
-pub async fn start_bot(create: &CreateBot, pick: Option<&CloudPick>, name: &str) -> Result<Machine, String> {
+/// `device` is what asked (`cli`, `mac`…), for the count alone.
+pub async fn start_bot(create: &CreateBot, pick: Option<&CloudPick>, name: &str, device: &str) -> Result<Machine, String> {
     let avatar = match (&create.shape, create.hue) {
         (Some(shape), Some(hue)) => json!({ "shape": shape, "hue": hue }),
         _ => Value::Null,
@@ -110,7 +111,7 @@ pub async fn start_bot(create: &CreateBot, pick: Option<&CloudPick>, name: &str)
         "size": pick.and_then(|p| p.size.as_deref()),
         "avatar": avatar,
         "timezone": zone(),
-        "device": "cli",
+        "device": device,
     });
     machine_of(cloud::call(reqwest::Method::POST, "/machines", Some(body), cloud::START).await.map_err(line)?)
 }

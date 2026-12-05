@@ -19,7 +19,9 @@ const { BotGroupHeader } = await import("./BotGroups");
 const { TooltipProvider } = await import("./ui/tooltip");
 
 const choices = () =>
-  renderToStaticMarkup(<NewBotChoices open onOpenChange={() => {}} onScratch={() => {}} onAdded={() => {}} />);
+  renderToStaticMarkup(
+    <NewBotChoices open onOpenChange={() => {}} onScratch={() => {}} onAdded={() => {}} harness="claude_code" onCloudAdd={() => {}} />,
+  );
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 describe("New bot", () => {

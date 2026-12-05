@@ -28,6 +28,8 @@ export type BoatSetup = {
   plan: Plan;
   client: { id: string; secret: string } | null;
   background: (task: () => Promise<void>) => void;
+  /// `BoatConfig.portUrl`, where a stand-in Boat moves it.
+  portUrl?: string;
 };
 
 /// What Wain asks a sign-in for: reading the account, and making, waking,
@@ -261,6 +263,7 @@ export async function boatConnection(cloud: Cloud, userId: string | null, accoun
     credential: bearerOf(got.credential),
     plan: setup.plan,
     background: setup.background,
+    portUrl: setup.portUrl,
     onRefused: () => markBroken(row),
   });
   return { provider, accountId: row.accountId };
@@ -310,14 +313,23 @@ export function countBoatRefused(e: unknown, headers?: Headers) {
   if (e instanceof Refused && e.code === "boat_refused") count("cloud_boat_refused", { reason: String(e.details.reason) }, headers);
 }
 
-/// The user's tasks with a machine on their Boat, as Remove lists them.
+/// The user's tasks with a machine on their Boat, as Remove lists them, each
+/// `awake` or `paused`.
 async function boatTasks(userId: string) {
-  const { rows } = await pool.query<{ id: string; repo: string; title: string | null }>(
-    `select id, slug as repo, title from cloud_machine where "userId" = $1 and host = 'boat' and state <> 'deleted' order by "createdAt"`,
+  const { rows } = await pool.query<{ id: string; repo: string; title: string | null; state: string }>(
+    `select id, slug as repo, title, state from cloud_machine where "userId" = $1 and host = 'boat' and state <> 'deleted' order by "createdAt"`,
     [userId],
   );
   return rows;
 }
+
+/// The Boat account `userId` connected, by name, for the website's return page.
+export async function boatAccountName(userId: string): Promise<string | null> {
+  return (await accountRow(userId))?.accountName ?? null;
+}
+
+/// How long Settings waits on Boat for its sizes before calling it unreachable.
+const STATUS_WAIT = 8_000;
 
 /// Cloud's sizes Boat would make for this account now, or null where Boat
 /// didn't say.
@@ -336,8 +348,14 @@ export async function boatStatus(cloud: Cloud, userId: string) {
   const row = await accountRow(userId);
   const base = { signIn: !!setup.client, available: !!setup.plan.image };
   if (!row) return { ...base, boat: null };
-  const conn = row.brokenFor ? null : await boatConnection(cloud, userId).catch(() => null);
-  const sizes = conn ? await boatSizes(conn.provider) : null;
+  // Boat answering at all is what the size read tells; one that hangs reads
+  // as unreachable rather than holding the row up for Boat's own timeout.
+  const read = async () => {
+    const conn = await boatConnection(cloud, userId).catch(() => null);
+    return conn ? await boatSizes(conn.provider) : null;
+  };
+  const late = new Promise<null>((r) => setTimeout(() => r(null), STATUS_WAIT).unref());
+  const sizes = row.brokenFor ? null : await Promise.race([read(), late]);
   // The size read can find the credential refused, which marks it.
   const now = (await accountRow(userId)) ?? row;
   return {
@@ -346,6 +364,8 @@ export async function boatStatus(cloud: Cloud, userId: string) {
       way: now.way,
       account: { id: now.accountId, name: now.accountName },
       broken: now.brokenFor ? { reason: now.brokenFor, message: BROKEN[now.brokenFor] } : null,
+      // Boat didn't answer just now: not broken, and nothing on the row changes.
+      unreachable: !now.brokenFor && sizes === null,
       checkedAt: now.checkedAt,
       connectedAt: now.createdAt,
       sizes,
@@ -363,7 +383,7 @@ export async function saveBoatKey(cloud: Cloud, userId: string, body: unknown, h
   // The line never repeats what was sent.
   if (key.length > MAX_KEY || !KEY.test(key)) throw new Refused(400, "invalid_key", "That isn't a Boat API key.");
   const account = await check(setup, key).catch((e) => {
-    throw worded(e, "Boat refused that key.");
+    throw worded(e, "Boat refused the key. Check it and try again.");
   });
   await save(cloud, userId, "key", { key }, account);
   count("cloud_boat_connected", { way: "key" }, headers);
@@ -447,7 +467,7 @@ async function dropBoatMachines(cloud: Cloud, userId: string) {
 }
 
 /// The site's own sign-in is Boat's return: each piece of a connect lands on
-/// `/app/account?boat=…`, as codes, never as text.
+/// `/cloud/boat?boat=…`, as codes, never as text.
 export type Outcome = { boat: "connected" } | { boat: "cancelled" } | { boat: "failed"; reason: string };
 
 const STATE_PREFIX = "boat-connect:";

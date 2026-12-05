@@ -262,6 +262,48 @@ pub async fn remove_account(provider: String) -> Result<Value, String> {
     account_call(reqwest::Method::DELETE, &account_path(&provider)?, None).await
 }
 
+/// One call to the reader's own Boat routes (#260), which are the reader's
+/// alone and name no org.
+async fn boat_call(method: reqwest::Method, rest: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
+    let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
+    call(&held, method, &format!("/api/app/cloud/boat{rest}"), body.as_ref(), timeout).await.map_err(|(_, e)| e)
+}
+
+/// `cloud_boat`: Settings → Cloud → Your accounts → Boat, `{signIn,
+/// available, boat}`, `boat` null until one is connected.
+pub async fn boat() -> Result<Value, String> {
+    boat_call(reqwest::Method::GET, "", None, TIMEOUT).await
+}
+
+/// `cloud_boat_key {key}`: connects Boat with an API key, which goes to the
+/// site's Vault and nowhere else: never a log, never an answer.
+pub async fn boat_key(key: String) -> Result<Value, String> {
+    boat_call(reqwest::Method::PUT, "", Some(json!({ "key": key.trim() })), TIMEOUT).await
+}
+
+/// `cloud_boat_connect`: `{url}`, the site's page that starts Sign in with
+/// Boat, which the client opens in the browser.
+pub async fn boat_connect() -> Result<Value, String> {
+    boat_call(reqwest::Method::POST, "/connect", None, TIMEOUT).await
+}
+
+/// `cloud_boat_test`: checks the connection with Boat now and answers as
+/// `cloud_boat` does.
+pub async fn boat_test() -> Result<Value, String> {
+    boat_call(reqwest::Method::POST, "/test", None, TIMEOUT).await
+}
+
+/// `cloud_boat_remove {machines}`: forgets the Boat. With tasks on it the
+/// site wants `delete` (their machines go first) or `keep`.
+pub async fn boat_remove(machines: Option<String>) -> Result<Value, String> {
+    let rest = match machines.as_deref() {
+        None => String::new(),
+        Some(m @ ("delete" | "keep")) => format!("?machines={m}"),
+        Some(_) => return Err("Say whether to delete those machines or keep them.".into()),
+    };
+    boat_call(reqwest::Method::DELETE, &rest, None, SLOW).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +330,7 @@ mod tests {
         }
         assert_eq!(project_path("3f2c-9a_b").unwrap(), "/3f2c-9a_b");
         assert_eq!(save_project("acme".into(), "p1".into(), json!("install")).await.unwrap_err(), "Nothing to save.");
+        assert_eq!(boat_remove(Some("all&x=1".into())).await.unwrap_err(), "Say whether to delete those machines or keep them.");
     }
 
     #[tokio::test]

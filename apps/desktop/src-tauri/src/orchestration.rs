@@ -703,8 +703,8 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     if placing && !creates {
         bail!("only `wain session new` takes --machine {machine}, and `wain bot new` --machine cloud — a cloud machine is named on its row");
     }
-    if cloud.is_some() && machine != elsewhere::CLOUD {
-        bail!("--size and --org take --machine cloud");
+    if cloud.is_some() && !placing {
+        bail!("--size and --org take --machine cloud or --machine boat");
     }
     // Machines this server made on Wain Cloud go with what they were for.
     let ends = matches!(request, Request::RemoveBot(_) | Request::SettleSession(_));
@@ -1022,15 +1022,7 @@ pub(crate) mod elsewhere {
         let face = bots::face(create.shape.as_deref().or(template.map(|t| t.shape)), create.hue.or(template.map(|t| t.hue)))?;
         create.shape = Some(face.shape);
         create.hue = Some(face.hue);
-        let machine = crate::wain_cloud::start_bot(&create, pick.as_ref(), &name).await.map_err(anyhow::Error::msg)?;
-        let cloud = machine.id.clone();
-        let saved = match save_cloud(machine, &format!("{name} on Cloud")).await {
-            Ok(saved) => saved,
-            Err(e) => {
-                crate::wain_cloud::drop(&cloud).await;
-                bail!("couldn't reach the bot's Cloud machine: {e}");
-            }
-        };
+        let saved = bot_machine(&create, pick.as_ref(), &name, "cli").await.map_err(anyhow::Error::msg)?;
         let forward = prepare(Request::CreateBot(create)).await?;
         let answer = forward_to(&saved, &forward).await;
         if let Ok(Response::Bot { mut bot }) = answer {
@@ -1045,6 +1037,58 @@ pub(crate) mod elsewhere {
             Err(e) => Err(e),
             Ok(other) => bail!("{} answered the new bot with {other:?}", saved.name),
         }
+    }
+
+    /// A bot's own Cloud machine, started for `name`, saved here as "<name> on
+    /// Cloud" once it answers, or deleted where it never does.
+    async fn bot_machine(create: &wain_proto::CreateBot, pick: Option<&wain_proto::CloudPick>, name: &str, device: &str) -> Result<machines::Saved, String> {
+        let machine = crate::wain_cloud::start_bot(create, pick, name, device).await?;
+        let cloud = machine.id.clone();
+        match save_cloud(machine, &format!("{name} on Cloud")).await {
+            Ok(saved) => Ok(saved),
+            Err(e) => {
+                crate::wain_cloud::drop(&cloud).await;
+                Err(format!("couldn't reach the bot's Cloud machine: {e}"))
+            }
+        }
+    }
+
+    /// The app's New bot on Cloud (#258), its first step: the bot's own
+    /// machine, made and saved here, answering its row's id. The app then
+    /// makes the bot there over its own connection, as for any server, and
+    /// drops the machine with [`drop_cloud_bot`] where that fails.
+    pub async fn start_cloud_bot(
+        name: String,
+        avatar: Option<crate::bots::BotAvatar>,
+        org: Option<String>,
+        size: Option<String>,
+        device: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("a bot needs a name".into());
+        }
+        let create = wain_proto::CreateBot {
+            name: name.clone(),
+            shape: avatar.as_ref().map(|a| a.shape.clone()),
+            hue: avatar.map(|a| a.hue),
+            ..Default::default()
+        };
+        let pick = wain_proto::CloudPick { size, org };
+        let saved = bot_machine(&create, Some(&pick), &name, device.as_deref().unwrap_or("other")).await?;
+        Ok(json!({ "server": saved.id, "name": saved.name }))
+    }
+
+    /// Deletes a bot's own Cloud machine and its row here (#258): its bot was
+    /// deleted, or never made, or its machine already went with its org's
+    /// lapse. Only a row this server made for a Cloud machine.
+    pub async fn drop_cloud_bot(server: String) -> Result<(), String> {
+        let saved = machines::find(&machines::load().await, &server)?;
+        if saved.cloud_machine.is_none() {
+            return Err(format!("{} isn't a bot's Cloud machine", saved.name));
+        }
+        drop_saved(&saved).await;
+        Ok(())
     }
 
     /// Whether `saved` answers with no bots on it. One that does not answer

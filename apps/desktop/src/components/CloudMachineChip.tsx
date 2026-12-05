@@ -4,9 +4,10 @@ import { ErrorDot, useNow } from "@/components/chat/CloudStart";
 import OrgBadge from "@/components/OrgBadge";
 import Spinner from "@/components/ui/spinner";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { CloudIcon } from "@/components/WainIcons";
+import { BoatIcon, CloudIcon } from "@/components/WainIcons";
 import {
   awakeLine,
+  onBoat,
   PHASE_LABEL,
   phaseOf,
   sizeLabel,
@@ -22,8 +23,10 @@ import type { Harness } from "@/types/events";
 
 /// The task header's machine for a Cloud task (#256): its size and state,
 /// and one click away who pays, how long it has been awake and what that has
-/// cost so far (E1), and Sign out of Claude where the agent signed in on the
-/// machine itself (#257). Draws nothing for a task off Cloud.
+/// cost so far (E1). On the reader's own Boat (#260) it says Boat bills it,
+/// and how long the machine has been awake. Sign out of Claude shows where
+/// the agent signed in on the machine itself (#257). Draws nothing for a task
+/// off Cloud.
 export default function CloudMachineChip({ sessionId, server, harness }: { sessionId: string; server: ServerId; harness: Harness }) {
   const start = useCloudStart(sessionId);
   const info = useServers().find((s) => s.id === server && s.cloud) ?? null;
@@ -41,13 +44,16 @@ export default function CloudMachineChip({ sessionId, server, harness }: { sessi
   if (!phase) return null;
   const size = start?.size ?? machine?.size ?? "";
   const org = start?.org ?? machine?.org ?? null;
+  const boat = start ? start.host === "boat" : onBoat(machine);
+  const Icon = boat ? BoatIcon : CloudIcon;
+  const title = `${boat ? "Your Boat" : "Cloud"} · ${sizeLabel(size)}`;
   const face = (
     <>
-      <CloudIcon className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="truncate text-muted-foreground">Cloud · {sizeLabel(size)}</span>
+      <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="truncate text-muted-foreground">{title}</span>
       <span className="ml-1 flex shrink-0 items-center gap-[5px]">
         <PhaseMark phase={phase} />
-        <span className={cn("font-medium", phase === "failed" ? "text-destructive" : "text-foreground")}>
+        <span className={cn("font-medium", phase === "failed" || phase === "unreachable" ? "text-destructive" : "text-foreground")}>
           {PHASE_LABEL[phase]}
         </span>
       </span>
@@ -69,8 +75,10 @@ export default function CloudMachineChip({ sessionId, server, harness }: { sessi
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-[270px] p-[5px]">
-        <Row icon={<CloudIcon className="size-4 shrink-0 text-foreground" />} title={`Cloud · ${sizeLabel(size)}`}>
-          {org && (
+        <Row icon={<Icon className="size-4 shrink-0 text-foreground" />} title={title}>
+          {boat ? (
+            "Billed by Boat"
+          ) : org && (
             <span className="flex items-center gap-1.5">
               <OrgBadge org={org} small className="size-3 rounded-[3px] text-[7px]" />
               {org.name} pays
@@ -79,7 +87,15 @@ export default function CloudMachineChip({ sessionId, server, harness }: { sessi
         </Row>
         <DropdownMenuSeparator className="mx-0 my-1" />
         <Row icon={<span className="flex size-4 shrink-0 items-center justify-center"><PhaseMark phase={phase} /></span>} title={PHASE_LABEL[phase]}>
-          {spent ? awakeLine(spent.seconds, spent.cents) : start?.error ? `Couldn't start: ${start.error}` : "Making the machine"}
+          {machine?.unreachable
+            ? machine.unreachable.message
+            : spent
+              ? phase === "awake" || !boat
+                ? awakeLine(spent.seconds, boat ? null : spent.cents)
+                : "Wakes on your next message"
+              : start?.error
+                ? `Couldn't start: ${start.error}`
+                : "Making the machine"}
         </Row>
         {signedIn && (
           <>
@@ -140,6 +156,7 @@ function PhaseMark({ phase }: { phase: MachinePhase }) {
   if (phase === "starting" || phase === "waking" || phase === "restoring") return <Spinner className="size-3 shrink-0 text-foreground" />;
   if (phase === "failed") return <ErrorDot className="size-3" />;
   if (phase === "awake") return <span className="size-[7px] shrink-0 rounded-full bg-accent-add" />;
+  if (phase === "unreachable") return <span className="size-[7px] shrink-0 rounded-full bg-destructive" />;
   const path: Record<"paused" | "out_of_time" | "saved" | "deleted", [string, string]> = {
     paused: ["M7 5h3.5v14H7ZM13.5 5H17v14h-3.5Z", "var(--muted-foreground)"],
     out_of_time: [

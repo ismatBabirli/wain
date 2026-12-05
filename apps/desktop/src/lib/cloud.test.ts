@@ -128,6 +128,8 @@ describe("a task's machine", () => {
     state: "running",
     phase: "awake",
     pausedFor: null,
+    host: "cloud",
+    unreachable: null,
     seconds: 7800,
     cents: 43,
     perHourCents: 20,
@@ -135,6 +137,7 @@ describe("a task's machine", () => {
     deletesAt: null,
     deletedAt: null,
     deletedFor: null,
+    bot: null,
     ...over,
   });
 
@@ -147,6 +150,9 @@ describe("a task's machine", () => {
     expect(cloud.phaseOf(machine({ phase: "saved" }), false)).toBe("saved");
     expect(cloud.phaseOf(machine({ phase: "saved" }), true)).toBe("restoring");
     expect(cloud.phaseOf(machine({ phase: "deleted" }), true)).toBe("deleted");
+    const gone = { code: "boat_not_connected", message: "Can't reach your Boat." };
+    expect(cloud.phaseOf(machine({ host: "boat", phase: "paused", unreachable: gone }), true)).toBe("unreachable");
+    expect(cloud.PHASE_LABEL.unreachable).toBe("Can't reach");
   });
 
   it("counts time awake and cost on from the listing at the open run's rate", () => {
@@ -156,6 +162,8 @@ describe("a task's machine", () => {
     // A paused machine costs nothing more.
     expect(cloud.spentSince(machine({ phase: "paused" }), listed, later)).toEqual({ seconds: 7800, cents: 43 });
     expect(cloud.awakeLine(7800, 43)).toBe("Awake 2 h 10 min · $0.43");
+    // On a Boat, which bills it, no cost at all.
+    expect(cloud.awakeLine(7800, null)).toBe("Awake 2 h 10 min");
     expect(cloud.duration(9)).toBe("9 s");
     expect(cloud.duration(240)).toBe("4 min");
   });

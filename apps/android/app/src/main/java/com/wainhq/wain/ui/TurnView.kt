@@ -125,6 +125,7 @@ fun ItemRow(item: Item) {
         is Item.Group -> GroupRow(item)
         is Item.Prompt -> UserBubble(TurnPrompt(item.text, item.from, item.images))
         is Item.Failure -> FailureRow(item.text)
+        is Item.Terminal -> TerminalRunRow(item)
         is Item.Secret -> SecretItemLine(item)
     }
 }

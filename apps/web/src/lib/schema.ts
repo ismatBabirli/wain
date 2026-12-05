@@ -235,6 +235,9 @@ export const wainTables = {
         // The Boat account a `boat` machine was made on, so a connection to
         // another account never reaches it.
         boatAccountId: { type: "string", required: false },
+        // Since when a `boat` machine has been awake, for its task's menu:
+        // Wain keeps no runs for a machine Boat bills.
+        awakeSince: { type: "date", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },

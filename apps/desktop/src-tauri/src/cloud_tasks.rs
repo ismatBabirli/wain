@@ -170,7 +170,8 @@ async fn place_once(sink: &Sink, p: Place) -> Result<Placed, String> {
             return Err(failed(sink, &p, "machine", code, line));
         }
     };
-    let size = p.size.clone().or(cloud::picks().await.size);
+    let picks = cloud::picks().await;
+    let size = p.size.clone().or(if counted { picks.size } else { picks.boat_size });
     let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent, "host": p.host });
     let machine = match cloud::start(body).await {
         Ok(machine) => machine,
@@ -200,7 +201,7 @@ async fn place_once(sink: &Sink, p: Place) -> Result<Placed, String> {
         return Err(failed(sink, &p, "clone", "clone", format!("Couldn't clone {}: the machine didn't list it afterwards.", p.repo)));
     };
     step(sink, &p, "clone", "done", None);
-    cloud::remember(&p.repo, size.as_deref(), org.as_deref()).await;
+    cloud::remember(&p.repo, size.as_deref(), org.as_deref(), !counted).await;
     if counted {
         crate::analytics::track("cloud_started", json!({ "size": size.as_deref().unwrap_or("default"), "device": device }));
     }
@@ -317,7 +318,7 @@ pub async fn list() -> Result<Value, String> {
     let machines: Vec<Value> = cloud::list()
         .await?
         .into_iter()
-        .filter(|m| m.bot.is_none())
+        .filter(|m| m.view.bot.is_none())
         .map(|m| {
             let mut view = serde_json::to_value(&m.view).unwrap_or_default();
             view["server"] = json!(rows.iter().find(|s| s.cloud.as_deref() == Some(m.view.id.as_str())).map(|s| &s.id));

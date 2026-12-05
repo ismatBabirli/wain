@@ -3,7 +3,8 @@ import { ArrowUpRight, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
-import { CardRow, SegmentedRadio, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
+import { BoatRow } from "@/components/settings/CloudBoat";
+import { CardRow, IconTile, SegmentedRadio, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -27,8 +28,8 @@ const WAYS = [
 /// Settings → Cloud → Your accounts (#257): how the agents on the reader's
 /// Cloud machines sign in, per provider: an API key sealed in Wain's Vault,
 /// or the agent's own sign-in on each machine, which Wain never sees. The
-/// reader's own, the same in every org. Drawn to "Cloud 4 · Agent sign-in" in
-/// Paper ("Wain — Design System" › Desktop).
+/// reader's own, the same in every org, with their Boat's row last. Drawn to
+/// "Cloud 4 · Agent sign-in" in Paper ("Wain — Design System" › Desktop).
 export function AccountsSection({ orgName }: { orgName: string }) {
   const accounts = useCloudAccounts();
   const [adding, setAdding] = useState<CloudAccount | null>(null);
@@ -48,6 +49,7 @@ export function AccountsSection({ orgName }: { orgName: string }) {
         ) : (
           <div className="flex justify-center py-6">{!error && <Spinner />}</div>
         )}
+        <BoatRow />
       </SettingsCard>
       {error && <p className="px-0.5 text-ui text-destructive">{error}</p>}
       <p className="px-0.5 text-xs leading-4 text-muted-foreground">
@@ -73,9 +75,9 @@ function AccountRow({ account, onAdd, onError }: { account: CloudAccount; onAdd:
   return (
     <CardRow
       icon={
-        <span className="flex size-7 shrink-0 items-center justify-center self-start rounded-md bg-card ring-1 ring-hairline dark:bg-veil-strong [&>svg]:size-4">
+        <IconTile>
           <AgentsIcon />
-        </span>
+        </IconTile>
       }
       // Wraps rather than truncating, so the largest text still names the account.
       title={<span className="min-w-0">{`${account.agentName} (${account.name})`}</span>}
