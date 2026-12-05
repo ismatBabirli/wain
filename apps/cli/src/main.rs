@@ -93,9 +93,7 @@ enum Command {
     Browser(BrowserCommand),
     /// Use this session's terminals, which the user sees too: read them, run
     /// commands, type, wait, stop.
-    // Hidden until the app draws terminals (#270), so no agent opens one the
-    // user cannot see.
-    #[command(arg_required_else_help = true, hide = true)]
+    #[command(arg_required_else_help = true)]
     Terminal(terminal::TerminalArgs),
     /// Put a video where this session's chat plays it.
     #[command(subcommand, arg_required_else_help = true)]

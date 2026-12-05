@@ -31,6 +31,7 @@ import { useDockBadge } from "@/hooks/useDockBadge";
 import { readLocalStorage, useLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import { forgetOpenFiles } from "@/hooks/useOpenFiles";
 import { forgetClosedTabs } from "@/lib/tabOrder";
+import { useAllTerminals } from "@/lib/terminals";
 import { forgetParkedTabs } from "@/lib/browser";
 import {
   ANSWERED_BY_OPENING,
@@ -4211,11 +4212,16 @@ const busy = selectedStatus === "in_progress";
 // The sessions standing still behind a card the reader has to answer. A set
 // rather than the id lists themselves: the sidebar only asks whether a row is
 // waiting, and passing the lists would re-render every row on each request.
+const terminals = useAllTerminals();
 const allAsks = useMemo(() => {
   const merged: Record<string, string[]> = { ...asksBySession };
   for (const [id, ids] of Object.entries(secretAsks)) merged[id] = [...(merged[id] ?? []), ...ids];
+  // A password prompt in a terminal holds the agent the way a card does.
+  for (const t of terminals) {
+    if (t.needsYou && !t.ended) merged[t.sessionId] = [...(merged[t.sessionId] ?? []), `terminal:${t.id}`];
+  }
   return merged;
-}, [asksBySession, secretAsks]);
+}, [asksBySession, secretAsks, terminals]);
 const askingSessions = useMemo(
   () =>
     new Set(

@@ -2509,6 +2509,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
             ok(crate::track_issue_link(kind, bare, destination));
         track_side_panel(event: crate::SidePanelEvent) => ok(crate::track_side_panel(event));
+        track_terminal(event: crate::TerminalUse) => ok(crate::track_terminal(event));
         track_alert(kind: String, surface: String) => ok(crate::track_alert(kind, surface));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
@@ -3220,6 +3221,29 @@ mod tests {
             let err = dispatch("track_side_panel", json!({ "event": event }), sink.clone()).await.unwrap_err();
             let err: Value = serde_json::from_str(&err.0).unwrap();
             assert!(err.as_str().unwrap().starts_with("invalid arguments to track_side_panel"));
+        }
+    }
+
+    /// A terminal count (#270) takes closed tags and a bool, so a path or a
+    /// command in their place is refused rather than reported.
+    #[tokio::test]
+    async fn a_terminal_count_takes_closed_tags_alone() {
+        let sink = Sink::new(|_, _| {});
+        for event in [
+            json!({ "action": "opened", "place": "drawer", "remote": false }),
+            json!({ "action": "reconnected" }),
+            json!({ "action": "kept" }),
+        ] {
+            assert!(dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.is_ok());
+        }
+        for event in [
+            json!({ "action": "opened", "place": "npm run dev", "remote": false }),
+            json!({ "action": "opened", "place": "tab", "remote": "/Users/me" }),
+            json!({ "action": "typed", "text": "ls" }),
+        ] {
+            let err = dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.unwrap_err();
+            let err: Value = serde_json::from_str(&err.0).unwrap();
+            assert!(err.as_str().unwrap().starts_with("invalid arguments to track_terminal"));
         }
     }
 
