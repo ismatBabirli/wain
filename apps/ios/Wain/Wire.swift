@@ -178,6 +178,8 @@ struct Welcome: Decodable {
     /// It decides every alert and keeps the reader's switches and chats' own settings (#224):
     /// `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
     var alerts: Int? = nil
+    /// Its sessions have terminals, reached over the `terminal_*` commands (#270, #271).
+    var terminals: Int? = nil
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }
@@ -932,6 +934,9 @@ enum Payload: Decodable {
     case cloudGitHubLost(CloudGitHubLost)
     /// A bot set or cleared a chat's own notification setting (#224), logged where the reader asked.
     case notifySet(NotifySet)
+    /// The agent ran a command in one of the session's terminals (#270), and how it ended.
+    case terminalCommand(commandId: String, terminalId: String, terminal: String, command: String)
+    case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool)
     case error(String)
     case other(String)
 
@@ -1029,6 +1034,15 @@ enum Payload: Decodable {
                 self = .cloudGitHubLost(try CloudGitHubLost(from: decoder))
             case "notify_set":
                 self = .notifySet(try NotifySet(from: decoder))
+            case "terminal_command":
+                self = .terminalCommand(commandId: try c.decode(String.self, forKey: "commandId"),
+                                        terminalId: try c.decode(String.self, forKey: "terminalId"),
+                                        terminal: (try? c.decode(String.self, forKey: "terminal")) ?? "Terminal",
+                                        command: try c.decode(String.self, forKey: "command"))
+            case "terminal_command_ended":
+                self = .terminalCommandEnded(commandId: try c.decode(String.self, forKey: "commandId"),
+                                             exitCode: try? c.decodeIfPresent(Int.self, forKey: "exitCode"),
+                                             stopped: (try? c.decode(Bool.self, forKey: "stopped")) ?? false)
             default:
                 self = .other(type)
             }

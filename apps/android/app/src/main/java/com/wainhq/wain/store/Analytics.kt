@@ -102,6 +102,20 @@ object Analytics {
         ).toMap()))
     }
 
+    /** A terminal opened full screen on this phone (#271). */
+    fun terminalOpened() = send("terminal_opened", JsonObject(mapOf("device" to JsonPrimitive("android"))))
+
+    /** Stop pressed on a terminal's command from this phone. */
+    fun terminalStopped() = send("terminal_stopped", JsonObject(mapOf("device" to JsonPrimitive("android"))))
+
+    /** A terminal screen closing: whether the reader typed, each extra key's presses and the reconnects. Never the text. */
+    fun terminalUsed(typed: Boolean, keys: Map<String, Int>, reconnects: Int) {
+        send("terminal_used", JsonObject(mapOf(
+            "device" to JsonPrimitive("android"), "typed" to JsonPrimitive(typed),
+            "keys" to JsonObject(keys.mapValues { JsonPrimitive(it.value) }), "reconnects" to JsonPrimitive(reconnects),
+        )))
+    }
+
     fun turnUsage(on: Boolean) { usage = on; saved() }
     fun turnCrashes(on: Boolean) { crashes = on; saved() }
 

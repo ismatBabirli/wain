@@ -13,6 +13,10 @@ packages:
   ThinkingOrbs:
     url: https://github.com/yogesharc/thinking-orbs
     revision: 78760661f652ffb1fa1955cd7ea41657fb7beae7
+  SwiftTerm:
+    # The built-in terminal's emulator (#271). 1.19 on adds a build plugin that CI would have to trust.
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.18.0
 targets:
   Wain:
     type: application
@@ -32,6 +36,7 @@ targets:
       - path: WainNotify/Dress.swift
     dependencies:
       - package: ThinkingOrbs
+      - package: SwiftTerm
       - target: WainNotify
     entitlements:
       # Push, and a bot's alert drawn as a message from it (#1299).
