@@ -29,8 +29,9 @@ export type Plan = {
 export type Spec = { vcpus: number; memMiB: number };
 
 /// What one create may set apart from the plan: the saved image (a task's
-/// own snapshot, on a restore) and a size.
-export type CreateOptions = { image?: string; spec?: Spec };
+/// own snapshot, on a restore), a size, and a disk size in GiB, which a
+/// provider whose disks come at one fixed size leaves out.
+export type CreateOptions = { image?: string; spec?: Spec; diskGiB?: number };
 
 export type SnapshotState = "saving" | "ready" | "failed";
 
@@ -83,6 +84,9 @@ export interface Provider {
   deleteSnapshot(name: string): Promise<void>;
   /// Grows the machine's disk to `gib`, while it runs.
   resizeDisk(m: Machine, gib: number): Promise<void>;
+  /// Restarts the machine at another size, from running, paused or stopped
+  /// alike; its disk is kept and its memory isn't. Answers it starting.
+  resize(m: Machine, spec: Spec): Promise<Machine>;
   /// The sizes this account may create, or null where it takes any.
   sizes(): Promise<Spec[] | null>;
   /// Runs `argv` with no shell as the machine's user, in its home, and waits

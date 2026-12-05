@@ -2163,6 +2163,7 @@ mod tests {
             &["wain", "--machine", "vps", "bot", "send", "--ask", "Ops", "hi"],
             &["wain", "--machine", "vps", "bot", "rename", "Ops", "Release"],
             &["wain", "--machine", "vps", "bot", "new", "Ops", "--group", "Wain"],
+            &["wain", "--machine", "vps", "bot", "new", "Designer", "--size", "2cpu-4gb", "--org", "Plorigo"],
             &["wain", "--machine", "vps", "bot", "group", "Ops", "Wain"],
             &["wain", "--machine", "vps", "bot", "group", "Ops", "--none"],
             &["wain", "--machine", "vps", "bot", "rm", "Ops"],

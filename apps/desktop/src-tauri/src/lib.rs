@@ -122,6 +122,8 @@ pub mod archive;
 pub mod cloud_github;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_settings;
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub mod wain_cloud;
 #[cfg(feature = "desktop")]
 pub mod boat;
 #[cfg(any(feature = "serve", feature = "desktop"))]
