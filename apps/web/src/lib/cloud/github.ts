@@ -80,16 +80,21 @@ export async function linkedGitHub(userId: string): Promise<number[]> {
   return rows.map((r) => Number(r.accountId)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
-/// Checks `userId` may run `slug` on Cloud and makes the machine's grant.
-/// The answer's `nonce` must be put on the machine where `alive` can find it,
-/// and `grant` and `author` into its `cloud.json`.
-export async function bind(userId: string, slug: string, key: string) {
-  if (!appConfigured()) throw new Error("bind called with no GitHub App configured");
+/// The repo as GitHub names it today, by its id, which outlives a rename.
+export type RepoRef = { id: number; fullName: string; defaultBranch: string };
+
+/// Checks `userId` may work on `slug` on Cloud: the Wain GitHub App is on the
+/// repo and the GitHub account they linked can push to it. Answers the
+/// installation, the GitHub owner it is on (`ownerId`, as `org_github_account`
+/// keys it), that account, and the repo. Refused, worded for them, otherwise.
+export async function repoAccess(userId: string, slug: string) {
+  if (!appConfigured()) throw new Error("repoAccess called with no GitHub App configured");
   const [githubId] = await linkedGitHub(userId);
   if (!githubId) throw new RepoRefused("unlinked", slug, "Link GitHub to your Wain account to run tasks on Cloud.");
   const notInstalled = new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
-  const installation = (await installationFor(slug))?.id;
-  if (installation === undefined) throw notInstalled;
+  const found = await installationFor(slug);
+  if (!found) throw notInstalled;
+  const installation = found.id;
   // Metadata alone: this token only reads the repo's id and who may push.
   // Refused where the app is on the account but this repo isn't picked.
   const look = await mintToken(installation, { name: slug.split("/")[1] }, { metadata: "read" }).catch((e) => {
@@ -99,17 +104,27 @@ export async function bind(userId: string, slug: string, key: string) {
     const repo = await repoInfo(look.token, slug);
     const { login, push } = await canPush(look.token, repo.full_name, githubId);
     if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
-    const nonce = randomBytes(12).toString("hex");
-    const grant: Grant = { v: 1, u: userId, g: githubId, i: installation, r: repo.id, s: repo.full_name, n: nonce };
-    return {
-      nonce,
-      grant: signGrant(grant, key),
-      // Commits on the machine are the user's; pushes and PRs are the app's.
-      author: { name: login, email: `${githubId}+${login}@users.noreply.github.com` },
-    };
+    const ref: RepoRef = { id: repo.id, fullName: repo.full_name, defaultBranch: repo.default_branch };
+    return { installation, ownerId: found.account.id, githubId, login, repo: ref };
   } finally {
     await revoke(look.token);
   }
+}
+
+/// Checks `userId` may run `slug` on Cloud and makes the machine's grant.
+/// The answer's `nonce` must be put on the machine where `alive` can find it,
+/// and `grant` and `author` into its `cloud.json`.
+export async function bind(userId: string, slug: string, key: string) {
+  const { installation, githubId, login, repo } = await repoAccess(userId, slug);
+  const nonce = randomBytes(12).toString("hex");
+  const grant: Grant = { v: 1, u: userId, g: githubId, i: installation, r: repo.id, s: repo.fullName, n: nonce };
+  return {
+    nonce,
+    grant: signGrant(grant, key),
+    // Commits on the machine are the user's; pushes and PRs are the app's.
+    author: { name: login, email: `${githubId}+${login}@users.noreply.github.com` },
+    repo,
+  };
 }
 
 const lost = (reason: Refusal, repo: string, why: string) => new RepoRefused(reason, repo, `Lost access to ${repo}: ${why}`);

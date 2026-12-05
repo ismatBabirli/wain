@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { pool } from "../db.ts";
 import { allows, machineById, type MachineId, PLANS, TRIAL_AWAKE } from "../plans.ts";
 import type { Billing } from "./billing.ts";
-import type { Spec } from "./provider.ts";
+import type { Provider, Spec } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
 /// Wain Cloud's meter. `machine_run` is the one record of spend: a run per
@@ -16,6 +16,20 @@ export const isSize = (v: unknown): v is MachineId => !!machineById(v);
 export function specOf(size: MachineId): Spec {
   const m = machineById(size)!;
   return { vcpus: m.vcpu, memMiB: m.memoryGb * 1024 };
+}
+
+export const unavailable = (size: MachineId) =>
+  new Refused(409, "size_unavailable", `${machineById(size)!.name} machines aren't available on Wain Cloud yet.`);
+
+/// A size the provider can't make here is the reader's to change, not a
+/// failure. `onBoat` where the provider is the user's own Boat.
+export async function checkOffered(provider: Provider, size: MachineId, onBoat = false) {
+  const offered = await provider.sizes();
+  const spec = specOf(size);
+  if (offered && !offered.some((o) => o.vcpus === spec.vcpus && o.memMiB === spec.memMiB)) {
+    if (onBoat) throw new Refused(409, "size_unavailable", `Your Boat doesn't offer ${machineById(size)!.name} machines.`);
+    throw unavailable(size);
+  }
 }
 
 /// How long past its last heartbeat an open run still counts: a beat is a
@@ -89,8 +103,13 @@ async function locked<T>(orgId: string, work: (q: PoolClient) => Promise<T>): Pr
   }
 }
 
-/// `from` is the state a wake moves the row out of, back to awake.
-export type RunStart = { machineId: string; userId: string | null; size: MachineId; from?: "paused" | "saved" };
+/// What a run is of: a task's machine, `from` the state a wake moves its row
+/// out of back to awake; or one build of a project's base (#259), whose
+/// machine is no `cloud_machine`.
+export type RunStart = { userId: string | null; size: MachineId } & (
+  | { machineId: string; from?: "paused" | "saved" }
+  | { buildId: string }
+);
 
 /// Opens a run for a machine about to start or wake, once billing's standing
 /// allows it. Answers the run's id, and `opened` false where the machine
@@ -103,10 +122,11 @@ export type RunStart = { machineId: string; userId: string | null; size: Machine
 /// past the plan, nothing left, or the awake cap reached.
 export async function admit(billing: Billing, orgId: string, run: RunStart): Promise<{ id: string; opened: boolean }> {
   const standing = await billing.standing(orgId);
+  const [column, of] = "buildId" in run ? ['"buildId"', run.buildId] : ['"machineId"', run.machineId];
   return locked(orgId, async (q) => {
-    const open = await q.query<{ id: string }>(`select id from machine_run where "machineId" = $1 and "endedAt" is null`, [run.machineId]);
+    const open = await q.query<{ id: string }>(`select id from machine_run where ${column} = $1 and "endedAt" is null`, [of]);
     if (open.rows[0]) return { id: open.rows[0].id, opened: false };
-    if (run.from) {
+    if ("machineId" in run && run.from) {
       // Saved or deleted by the sweep or the user since the row was read.
       const claimed = await q.query(`update cloud_machine set state = 'awake', "updatedAt" = now() where id = $1 and state = $2`, [run.machineId, run.from]);
       if (!claimed.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
@@ -124,9 +144,9 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
     }
     const id = crypto.randomUUID();
     await q.query(
-      `insert into machine_run (id, "organizationId", "userId", "machineId", size, "startedAt", "lastSeenAt", "perHourCents")
+      `insert into machine_run (id, "organizationId", "userId", ${column}, size, "startedAt", "lastSeenAt", "perHourCents")
        values ($1, $2, $3, $4, $5, now(), now(), $6)`,
-      [id, orgId, run.userId, run.machineId, run.size, size.perHourCents],
+      [id, orgId, run.userId, of, run.size, size.perHourCents],
     );
     return { id, opened: true };
   });
@@ -147,6 +167,22 @@ export async function cancelRun(runId: string) {
 /// A heartbeat: the machine's open run counts on to now.
 export async function seen(machineId: string) {
   await pool.query(`update machine_run set "lastSeenAt" = now() where "machineId" = $1 and "endedAt" is null`, [machineId]);
+}
+
+/// A base build moved on: its open run counts on to now, as a heartbeat does
+/// a machine's. A build nobody moves on stops costing [`GRACE`] later.
+export async function seenBuild(buildId: string) {
+  await pool.query(`update machine_run set "lastSeenAt" = now() where "buildId" = $1 and "endedAt" is null`, [buildId]);
+}
+
+/// Ends a base build's run now, however the build ended, and never later
+/// than an open run would have counted to.
+export async function closeBuildRun(buildId: string) {
+  await pool.query(
+    `update machine_run set "endedAt" = greatest("startedAt", least(now(), coalesce("lastSeenAt", "startedAt") + make_interval(secs => $2)))
+      where "buildId" = $1 and "endedAt" is null`,
+    [buildId, GRACE / 1000],
+  );
 }
 
 /// Ends the machine's open run: now, or at its last heartbeat where the

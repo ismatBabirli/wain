@@ -306,9 +306,9 @@ describe("cloud routes", { skip }, () => {
     const handed = await keys(hmac(`machine:${id}`));
     assert.equal(handed.status, 200);
     assert.equal(handed.headers.get("cache-control"), "no-store");
-    assert.deepEqual(await handed.json(), { env: { ANTHROPIC_API_KEY: key } });
+    assert.deepEqual(await handed.json(), { env: { ANTHROPIC_API_KEY: key }, project: {} });
     await db.query(`update cloud_machine set state = 'paused' where id = $1`, [id]);
-    assert.deepEqual(await (await keys(hmac(`machine:${id}`))).json(), { env: {} }, "a paused machine is handed nothing");
+    assert.deepEqual(await (await keys(hmac(`machine:${id}`))).json(), { env: {}, project: {} }, "a paused machine is handed nothing");
     await db.query(`update cloud_machine set state = 'awake' where id = $1`, [id]);
 
     // How a sign-in on the machine ended, counted and nothing kept.
@@ -324,7 +324,7 @@ describe("cloud routes", { skip }, () => {
 
     const removed = await call("DELETE", "/api/app/cloud/accounts/anthropic");
     assert.equal((await removed.json()).account.key, null);
-    assert.deepEqual(await (await keys(hmac(`machine:${id}`))).json(), { env: {} });
+    assert.deepEqual(await (await keys(hmac(`machine:${id}`))).json(), { env: {}, project: {} });
 
     // Gone, its run costing nothing, so the billing tests start from an untouched balance.
     await db.query(`update machine_run set "endedAt" = "startedAt" where "machineId" = $1`, [id]);
