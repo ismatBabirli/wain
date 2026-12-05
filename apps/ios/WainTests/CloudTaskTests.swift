@@ -165,6 +165,29 @@ final class CloudTaskTests: XCTestCase {
      "sizes": ["2cpu-4gb", "4cpu-8gb"], "tasks": []}
     """
 
+    /// The terms step's title, and the line Not now leaves: changed only for someone already connected.
+    func testBoatTerms() throws {
+        let open = """
+        {"signIn": true, "available": true, "terms": {"version": "2026-12-04", "accepted": false,
+         "url": "https://www.wainhq.com/docs/reference/cloud-terms", "changes": "https://www.wainhq.com/docs/reference/cloud-terms#changes"}, "boat":
+        """
+        let first = try JSONDecoder().decode(BoatState.self, from: Data((open + "null}").utf8))
+        XCTAssertEqual(first.terms?.changes, "https://www.wainhq.com/docs/reference/cloud-terms#changes")
+        XCTAssertFalse(CloudText.renewsTerms(first))
+        XCTAssertEqual(CloudText.termsTitle(first), "Accept the Cloud terms")
+        let renew = try JSONDecoder().decode(BoatState.self, from: Data((open + connected + "}").utf8))
+        XCTAssertTrue(CloudText.renewsTerms(renew))
+        XCTAssertEqual(CloudText.termsTitle(renew), "The Cloud terms changed")
+        XCTAssertFalse(CloudText.renewsTerms(try boat(connected)))
+        XCTAssertFalse(CloudText.renewsTerms(nil))
+        XCTAssertNil(try boat("null").terms?.url, "a site from before the links sends none")
+
+        XCTAssertEqual(CloudText.boatDetail(nil, declined: true), "Not connected · Cloud terms not accepted")
+        XCTAssertEqual(CloudText.boatDetail(renew.boat, declined: true), "Connected as plorigo-boat · Cloud terms not accepted")
+        let broken = connected.replacingOccurrences(of: #""broken": null"#, with: #""broken": {"reason": "key_refused", "message": "Boat refused the key. It may have been revoked."}"#)
+        XCTAssertEqual(CloudText.boatDetail(try boat(broken).boat, declined: true), "Boat refused the key. It may have been revoked.")
+    }
+
     /// Settings' Boat row says who it is, why it broke, or that Boat didn't answer.
     func testBoatDetail() throws {
         XCTAssertEqual(CloudText.boatDetail(nil), "Not connected")

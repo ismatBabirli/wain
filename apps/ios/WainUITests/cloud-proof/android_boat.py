@@ -3,23 +3,7 @@ servers proof.sh starts (`TEST=boat proof.sh android light|dark [large]`): New t
 and its machine menu, then Settings › Cloud's Boat row connected with its menu open, not
 connected, and with its key refused. "Cloud 7 · Your own Boat" on "Android — tabs"."""
 from droid import *  # noqa: F403
-
-
-def open_cloud():
-    tap("Machines", timeout=30)
-    tap("Settings", exact=True)
-    tap("Cloud", exact=True, timeout=30)
-
-
-def boat_row(line):
-    """Scrolls Settings › Cloud down to the Boat row, below the fold at 200%, and waits for its line."""
-    check("Your accounts", "no Your accounts", timeout=30)
-    for _ in range(4):
-        if find(line, timeout=2):
-            break
-        adb("shell", "input", "swipe", "540", "1700", "540", "700", "600")
-        time.sleep(1)
-    check(line, f"the Boat row doesn't say {line!r}")
+from android_boat_steps import open_cloud, boat_row
 
 
 # The Boat is read when Cloud first is, so it is connected before the app asks.

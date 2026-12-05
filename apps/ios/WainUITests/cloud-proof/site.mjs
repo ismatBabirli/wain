@@ -210,11 +210,26 @@ const account = (p, k) => ({ provider: p.provider, name: p.name, agent: p.agent,
 
 // The reader's own Boat (#260), by the scenario's `boat`: absent is not connected, else
 // `connected`, `key_refused`, `sign_in_ended` or `unreachable`. `boatTasks` lists tasks with
-// machines there, `boatOff` turns Boat off on the site, `termsUnaccepted` leaves the terms open.
+// machines there, `boatOff` turns Boat off on the site, `termsUnaccepted` leaves the terms open
+// until a connect or `/boat/terms` sends their version, which holds until the scenario changes.
 const BROKEN = {
   key_refused: { reason: "key_refused", message: "Boat refused the key. It may have been revoked." },
   sign_in_ended: { reason: "sign_in_ended", message: "Your Boat sign-in ended." },
 };
+const TERMS = "2026-12-04";
+let termsTaken = false;
+let termsFrom = null;
+function termsAccepted(s) {
+  const seed = JSON.stringify(s);
+  if (seed !== termsFrom) { termsTaken = false; termsFrom = seed; }
+  return !s.termsUnaccepted || termsTaken;
+}
+// The site's own refusal, which only a connect without the version shown meets.
+function boatTerms(s, body) {
+  const sent = (() => { try { return JSON.parse(body || "{}").terms; } catch { return null; } })();
+  if (sent === TERMS) { termsAccepted(s); termsTaken = true; return null; }
+  return termsAccepted(s) ? null : [400, { error: "terms_not_accepted", message: "Accept the Wain Cloud terms to connect your Boat.", terms: TERMS }];
+}
 function boat(s) {
   const kind = s.boat;
   const account = kind && {
@@ -223,7 +238,9 @@ function boat(s) {
     checkedAt: "2026-12-05T09:00:00.000Z", connectedAt: "2026-12-01T09:00:00.000Z",
     sizes: kind === "unreachable" ? null : ["2cpu-4gb", "4cpu-8gb"], tasks: s.boatTasks ?? [],
   };
-  return { signIn: true, available: !s.boatOff, terms: { version: "2026-12-04", accepted: !s.termsUnaccepted }, boat: account ?? null };
+  const terms = { version: TERMS, accepted: termsAccepted(s), url: "http://127.0.0.1:47310/docs/reference/cloud-terms",
+    changes: "http://127.0.0.1:47310/docs/reference/cloud-terms#changes" };
+  return { signIn: true, available: !s.boatOff, terms, boat: account ?? null };
 }
 
 // Cloud projects (#259), as apps/web/src/lib/cloud/projects.ts answers them. Kept in memory so a
@@ -397,9 +414,14 @@ function answer(req, body) {
   }
   if (path.match(/^\/api\/app\/cloud\/orgs\/\w+\/github\/connect$/)) return [200, { url: "https://github.com/apps/wain-cloud/installations/new?state=proof" }];
   if (path === "/api/app/cloud/boat" && req.method === "GET") return [200, boat(s)];
-  if (path === "/api/app/cloud/boat" && req.method === "PUT") return [200, boat({ ...s, boat: "connected" })];
+  if (path === "/api/app/cloud/boat" && req.method === "PUT") return boatTerms(s, body) ?? [200, boat({ ...s, boat: "connected" })];
   if (path === "/api/app/cloud/boat/test") return [200, boat(s)];
-  if (path === "/api/app/cloud/boat/connect") return [200, { url: "http://127.0.0.1:47310/boat/authorize?state=proof" }];
+  if (path === "/api/app/cloud/boat/connect") return boatTerms(s, body) ?? [200, { url: "http://127.0.0.1:47310/boat/authorize?state=proof" }];
+  if (path === "/api/app/cloud/boat/terms") {
+    if (JSON.parse(body || "{}").terms !== TERMS) return [400, { error: "terms_not_accepted", message: "The Wain Cloud terms have changed. Read them again.", terms: TERMS }];
+    boatTerms(s, body);
+    return [200, boat(s)];
+  }
   if (path === "/api/app/cloud/boat" && req.method === "DELETE") {
     if ((s.boatTasks ?? []).length && !url.searchParams.get("machines")) {
       return [409, { error: "has_tasks", message: "Tasks still have machines on your Boat." }];
