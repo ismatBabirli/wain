@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -77,6 +78,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
@@ -93,6 +101,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -309,6 +318,13 @@ fun CloudSettings(
     var askingKey by remember { mutableStateOf(false) }
     // Remove's keep-or-delete question, with the tasks whose machines are on the Boat.
     var removing by remember { mutableStateOf<List<BoatTask>?>(null) }
+    // The Cloud terms step (#260), and what its Continue goes on to.
+    var termsAsk by remember { mutableStateOf<TermsAsk?>(null) }
+    // Not now on the terms: the Boat row says so until they're accepted or the page is left.
+    var termsDeclined by remember { mutableStateOf(false) }
+    var askedRenewal by remember { mutableStateOf(false) }
+    // The terms version the key goes with, where the reader accepted them on the way to it.
+    var keyTerms by remember { mutableStateOf<String?>(null) }
     var resumed by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val org = orgs?.orgs?.let { all -> all.firstOrNull { it.id == picked } ?: all.firstOrNull() }
@@ -345,8 +361,15 @@ fun CloudSettings(
             delay(60_000)
         }
     }
-    // Again on coming back, since Sign in with Boat ends in the browser.
-    LaunchedEffect(server, resumed) { server?.let { store.loadBoat(it, fresh = true) } }
+    // Again on coming back, since Sign in with Boat ends in the browser. Connected but not on the
+    // terms in force: asked once each time Settings › Cloud opens.
+    LaunchedEffect(server, resumed) {
+        server?.let { store.loadBoat(it, fresh = true) }
+        if (!askedRenewal && termsAsk == null && com.wainhq.wain.model.CloudText.renewsTerms(store.cloud.boat)) {
+            askedRenewal = true
+            termsAsk = TermsAsk.Renew
+        }
+    }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumed++ }
     LaunchedEffect(server) {
         val s = server ?: return@LaunchedEffect
@@ -373,19 +396,20 @@ fun CloudSettings(
             busy = false
         }
     }
-    // Connecting needs the Cloud terms accepted first (#260); a site from before them sends none.
-    fun termsAccepted(): Boolean {
-        if (store.cloud.boat?.terms?.accepted != false) return true
-        // TODO(#260): the terms step goes here once its boards are drawn (see CloudText.TERMS_FIRST).
-        error = com.wainhq.wain.model.CloudText.TERMS_FIRST
-        return false
-    }
-    fun askKey() { if (termsAccepted()) askingKey = true }
-    fun signInBoat() {
+    fun go(ask: TermsAsk, terms: String?) {
         val s = server ?: return
-        if (!termsAccepted()) return
-        boatCall { open(context, store.call(s, "cloud_boat_connect")["url"].str) }
+        when (ask) {
+            TermsAsk.SignIn -> boatCall { open(context, store.call(s, "cloud_boat_connect", jsonOf("terms" to terms))["url"].str) }
+            TermsAsk.Key -> { keyTerms = terms; askingKey = true }
+            // Accepts the terms in force for a Boat already connected, which changes nothing else.
+            TermsAsk.Renew -> if (terms != null) boatCall {
+                store.cloud.heardBoat(decodeOrNull<BoatState>(store.call(s, "cloud_boat_terms", jsonOf("terms" to terms))))
+            }
+        }
     }
+    // Connecting goes through the Cloud terms step first (#260), unless the reader accepted the version
+    // in force, at a checkout say. A site from before the terms sends none.
+    fun connect(ask: TermsAsk) { if (store.cloud.boat?.terms?.accepted == false) termsAsk = ask else go(ask, null) }
     fun testBoat() {
         val s = server ?: return
         boatCall { store.cloud.heardBoat(decodeOrNull<BoatState>(store.call(s, "cloud_boat_test"))) }
@@ -468,7 +492,9 @@ fun CloudSettings(
                     org.name, store.cloud.accounts, accountsError,
                     add = { adding = it }, remove = { removingKey = it },
                     way = { a, way -> act { s -> store.setCloudWay(s, a.provider, way) } },
-                    boat = store.cloud.boat?.let { b -> { BoatAccountRow(b, busy, ::signInBoat, ::askKey, ::testBoat, ::askRemove) } },
+                    boat = store.cloud.boat?.let { b ->
+                        { BoatAccountRow(b, termsDeclined, busy, { connect(TermsAsk.SignIn) }, { connect(TermsAsk.Key) }, ::testBoat, ::askRemove) }
+                    },
                 )
                 server?.let { s -> CloudProjectsGroup(s, org, project) { addProject(s, org) } }
             }
@@ -492,9 +518,21 @@ fun CloudSettings(
             dismissButton = { TextButton({ removingKey = null }) { Text("Cancel", style = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)) } },
         )
     }
-    if (askingKey) BoatKeyDialog({ askingKey = false }) { key ->
+    termsAsk?.let { ask ->
+        store.cloud.boat?.terms?.let { terms ->
+            CloudTermsSheet(
+                terms, com.wainhq.wain.model.CloudText.termsTitle(store.cloud.boat),
+                changed = com.wainhq.wain.model.CloudText.renewsTerms(store.cloud.boat), toBoat = ask == TermsAsk.SignIn,
+                accept = { termsAsk = null; termsDeclined = false; go(ask, terms.version) },
+                notNow = { termsAsk = null; termsDeclined = true },
+            )
+        }
+    }
+    if (askingKey) BoatKeyDialog({ askingKey = false; keyTerms = null }) { key ->
         askingKey = false
-        server?.let { s -> boatCall { store.cloud.heardBoat(decodeOrNull<BoatState>(store.call(s, "cloud_boat_key", jsonOf("key" to key)))) } }
+        val terms = keyTerms
+        keyTerms = null
+        server?.let { s -> boatCall { store.cloud.heardBoat(decodeOrNull<BoatState>(store.call(s, "cloud_boat_key", jsonOf("key" to key, "terms" to terms)))) } }
     }
     removing?.let { tasks ->
         val button = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -707,7 +745,7 @@ private fun BotLineBox(line: CloudBotLine) {
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BoatAccountRow(state: BoatState, busy: Boolean, signIn: () -> Unit, askKey: () -> Unit, test: () -> Unit, remove: () -> Unit) {
+private fun BoatAccountRow(state: BoatState, declined: Boolean, busy: Boolean, signIn: () -> Unit, askKey: () -> Unit, test: () -> Unit, remove: () -> Unit) {
     val account: BoatAccount? = state.boat
     val big = bigText()
     var menu by remember { mutableStateOf(false) }
@@ -718,7 +756,7 @@ private fun BoatAccountRow(state: BoatState, busy: Boolean, signIn: () -> Unit, 
         Box(Modifier.padding(top = 8.dp)) { Glyph24(if (big) 32.dp else 24.dp) { boatGlyph(Wain.secondary) } }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text("Boat", style = Wain.Font.body)
-            Text(com.wainhq.wain.model.CloudText.boatDetail(account),
+            Text(com.wainhq.wain.model.CloudText.boatDetail(account, declined),
                 style = Wain.Font.footnote.copy(color = if (account?.broken != null) Wain.destructive else Wain.tertiary))
             val pills: @Composable () -> Unit = {
                 if (account == null) {
@@ -745,6 +783,102 @@ private fun BoatAccountRow(state: BoatState, busy: Boolean, signIn: () -> Unit, 
                     leadingIcon = { Icon(Icons.Outlined.Delete, null, Modifier.size(20.dp), tint = Wain.destructive) },
                     onClick = { menu = false; remove() },
                 )
+            }
+        }
+    }
+}
+
+/** Where the Cloud terms step goes on to: Boat's sign-in, the key, or nothing more for a Boat already connected whose terms changed. */
+private enum class TermsAsk { SignIn, Key, Renew }
+
+/**
+ * The Cloud terms step (#260), "Cloud 7 · Your own Boat" on "Android — tabs": what they say in short,
+ * a link to them, and Continue once ticked, as the website's checkout asks. Not now, back or a swipe
+ * away all say no. At 200% the heading stays put, the rest scrolls and the buttons stack.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CloudTermsSheet(terms: BoatState.Terms, title: String, changed: Boolean, toBoat: Boolean, accept: () -> Unit, notNow: () -> Unit) {
+    val context = LocalContext.current
+    val big = bigText()
+    var ticked by remember { mutableStateOf(false) }
+    val box = if (Wain.dark) Wain.raised else Wain.card
+    val ink = if (Wain.dark) Wain.primary else Wain.text
+    val button = Wain.Font.subhead.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.14.sp)
+    // At 200% the sheet fills the screen; as drawn, the status bar stays on the scrim above it.
+    ModalBottomSheet(notNow, Modifier.statusBarsPadding(), sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Wain.menu,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+            Column(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(title, style = Wain.Font.body.copy(fontSize = 22.sp, lineHeight = 28.sp))
+                Text(com.wainhq.wain.model.CloudText.TERMS_INTRO, style = Wain.Font.subhead.copy(color = Wain.secondary, fontSize = 14.sp))
+                terms.changes?.takeIf { changed }?.let { page ->
+                    Row(
+                        Modifier.padding(top = 2.dp).clickable { open(context, page) },
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("What changed", style = button.copy(textDecoration = TextDecoration.Underline))
+                        Icon(Icons.AutoMirrored.Filled.CallMade, null, Modifier.size(14.dp), tint = Wain.text)
+                    }
+                }
+            }
+            if (big) HorizontalDivider(color = Wain.hairline)
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = if (big) 12.dp else 0.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(box).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("In short", style = Wain.Font.subhead.copy(color = Wain.secondary, fontSize = 14.sp, fontWeight = FontWeight.Medium))
+                    // A fixed 24sp leading swallows the gap between lines at 200%; the board keeps it tight there.
+                    val lines = Wain.Font.body.copy(lineHeight = if (big) 1.27.em else 24.sp)
+                    for (line in com.wainhq.wain.model.CloudText.termsInShort) Text(line, style = lines)
+                }
+                // The tick is its own control, so the link in the sentence still opens the terms.
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        ticked, { ticked = it }, Modifier.offset(x = (-7).dp).semantics { contentDescription = "I accept the Cloud terms" },
+                        colors = CheckboxDefaults.colors(checkedColor = ink, checkmarkColor = Wain.onPrimary, uncheckedColor = Wain.secondary),
+                    )
+                    Text(
+                        buildAnnotatedString {
+                            append("I accept the ")
+                            val words = SpanStyle(textDecoration = TextDecoration.Underline)
+                            val url = terms.url
+                            if (url == null) withStyle(words) { append("Cloud terms") }
+                            else withLink(LinkAnnotation.Url(url, TextLinkStyles(words))) { append("Cloud terms") }
+                            append(".")
+                        },
+                        Modifier.weight(1f).offset(x = (-4).dp).pointerInput(Unit) { detectTapGestures { ticked = !ticked } },
+                        style = Wain.Font.body.copy(lineHeight = 24.sp),
+                    )
+                }
+                val next = if (toBoat) "Continue to Boat" else "Continue"
+                val go: @Composable (Modifier) -> Unit = { m ->
+                    Row(
+                        m.heightIn(min = if (big) 56.dp else 40.dp).clip(CircleShape).background(if (ticked) ink else Wain.raised)
+                            .clickable(enabled = ticked, onClick = accept).padding(horizontal = 24.dp, vertical = if (big) 10.dp else 0.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    ) {
+                        Text(next, style = button.copy(color = if (ticked) Wain.onPrimary else Wain.tertiary))
+                        if (toBoat) Icon(Icons.AutoMirrored.Filled.CallMade, "Opens your browser", Modifier.size(if (big) 24.dp else 16.dp),
+                            tint = if (ticked) Wain.onPrimary else Wain.tertiary)
+                    }
+                }
+                if (big) Column(Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    go(Modifier.fillMaxWidth())
+                    Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(CircleShape).clickable(onClick = notNow), Alignment.Center) {
+                        Text("Not now", style = button)
+                    }
+                } else Row(
+                    Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(notNow) { Text("Not now", style = button) }
+                    go(Modifier)
+                }
             }
         }
     }

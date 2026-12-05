@@ -70,6 +70,62 @@ final class CloudBoatTests: XCTestCase {
         scenario([:])
     }
 
+    /// The Cloud terms step (#260): Sign in with Boat asks first, ticked as drawn, Not now leaves its
+    /// line on the row, Use an API key goes on to the key, and a Boat connected on an earlier version
+    /// is asked again, titled "The Cloud terms changed", as Settings → Cloud opens. With TEXT=large,
+    /// the step at the largest text, scrolled to Continue.
+    func testCloudTerms() throws {
+        guard let url = env["WAIN_URL"], let token = env["WAIN_TOKEN"], env["CLOUD_SCENARIO"] != nil else {
+            throw XCTSkip("set TEST_RUNNER_WAIN_URL, TEST_RUNNER_WAIN_TOKEN and TEST_RUNNER_CLOUD_SCENARIO")
+        }
+        let large = env["TEXT"] == "large"
+        scenario(["termsUnaccepted": true])
+        let app = launch(url, token)
+        openCloud(app)
+        boatRow(app, "Not connected")
+
+        app.buttons["Sign in with Boat"].tap()
+        let tick = app.buttons["I accept the Cloud terms"]
+        XCTAssertTrue(tick.waitForExistence(timeout: 10), "Sign in with Boat opened no terms step")
+        XCTAssertTrue(text(app, "Accept the Cloud terms").exists)
+        XCTAssertFalse(app.buttons["Continue to Boat"].isEnabled, "Continue before the tick")
+        tick.tap()
+        XCTAssertTrue(app.buttons["Continue to Boat"].isEnabled, "the tick didn't enable Continue")
+        if large {
+            let next = app.buttons["Continue to Boat"]
+            for _ in 0..<4 where !next.isHittable { app.swipeUp(velocity: .slow) }
+            // As drawn: scrolled to the end, Not now on screen.
+            app.swipeUp(velocity: .slow)
+            snap(app, "terms-largest")
+            return
+        }
+        snap(app, "terms-accept")
+        app.buttons["Not now"].tap()
+        boatRow(app, "Not connected · Cloud terms not accepted")
+        snap(app, "terms-not-now")
+
+        // Use an API key: the same step, its button Continue, then the key.
+        app.buttons["Use an API key"].tap()
+        XCTAssertTrue(app.buttons["I accept the Cloud terms"].waitForExistence(timeout: 10), "Use an API key opened no terms step")
+        XCTAssertTrue(app.buttons["Continue"].exists, "the key path's button isn't Continue")
+        app.buttons["I accept the Cloud terms"].tap()
+        app.buttons["Continue"].tap()
+        XCTAssertTrue(app.alerts["Add a Boat API key"].waitForExistence(timeout: 10), "Continue didn't go on to the key")
+        app.alerts.buttons["Cancel"].tap()
+
+        // Connected on an earlier version: asked again on opening, and Continue accepts alone.
+        scenario(["boat": "connected", "termsUnaccepted": true])
+        app.navigationBars.buttons.firstMatch.tap()
+        openCloud(app, again: true)
+        XCTAssertTrue(text(app, "The Cloud terms changed").waitForExistence(timeout: 20), "a connected reader wasn't asked again")
+        XCTAssertTrue(app.buttons["What changed"].exists, "no What changed link")
+        app.buttons["I accept the Cloud terms"].tap()
+        snap(app, "terms-changed")
+        app.buttons["Continue"].tap()
+        boatRow(app, "Connected as plorigo-boat")
+        scenario([:])
+    }
+
     // MARK: Steps
 
     private func launch(_ url: String, _ token: String) -> XCUIApplication {

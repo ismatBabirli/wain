@@ -65,9 +65,15 @@ struct CloudState: Decodable {
 
 /// `cloud_boat` (#260): the reader's own Boat account, null until one is connected, whether
 /// Sign in with Boat and tasks on a Boat are set up on the site, and the Cloud terms in force
-/// with whether the reader accepted them. A site from before the terms sends none.
+/// with whether the reader accepted them, their page and what changed in them. A site from
+/// before the terms sends none.
 struct BoatState: Decodable {
-    struct Terms: Decodable { let version: String; let accepted: Bool }
+    struct Terms: Decodable {
+        let version: String
+        let accepted: Bool
+        var url: String?
+        var changes: String?
+    }
     let signIn: Bool?
     let available: Bool?
     let terms: Terms?
@@ -315,16 +321,31 @@ enum CloudText {
     static let billedByBoat = "Billed by Boat"
     static let couldntReachBoat = "Couldn't reach Boat"
     static let removeOnly = "Remove only keeps those machines on Boat, and the tasks can't reach them until you connect again."
-    // TODO(#260): the Cloud terms step, once its boards are drawn: show the terms and send their
-    // version with the connect. Until then a reader who hasn't accepted them is told this.
-    static let termsFirst = "Accept the Wain Cloud terms to connect your Boat."
 
-    /// Settings → Cloud's Boat row: who it is connected as, why it broke, or not connected.
-    static func boatDetail(_ a: BoatAccount?) -> String {
-        guard let a else { return "Not connected" }
+    /// The Cloud terms step (#260), "Cloud 7 · Your own Boat". The In short lines are draft copy,
+    /// to be checked before launch.
+    static let termsIntro = "They cover tasks on your own Boat too."
+    static let termsInShort = [
+        "Tasks on your Boat follow the same use rules as Wain Cloud.",
+        "Each task gets its own machine on your Boat, on your Boat bill. It's deleted when the task is settled.",
+        "Your Boat key or sign-in is kept sealed, and used only for your machines.",
+    ]
+    static let termsNotAccepted = "Cloud terms not accepted"
+
+    /// Connected, but not on the terms in force: their Boat tasks keep running, and opening
+    /// Settings → Cloud asks again.
+    static func renewsTerms(_ b: BoatState?) -> Bool { b?.boat != nil && b?.terms?.accepted == false }
+
+    static func termsTitle(_ b: BoatState?) -> String { renewsTerms(b) ? "The Cloud terms changed" : "Accept the Cloud terms" }
+
+    /// Settings → Cloud's Boat row: who it is connected as, why it broke, or not connected, and
+    /// that the terms weren't accepted where the reader said Not now to them.
+    static func boatDetail(_ a: BoatAccount?, declined: Bool = false) -> String {
+        guard let a else { return declined ? "Not connected · \(termsNotAccepted)" : "Not connected" }
         if let broken = a.broken { return broken.message }
         let who = "Connected as \(a.account.name)"
-        return a.unreachable == true ? "\(who) · \(couldntReachBoat)" : who
+        if a.unreachable == true { return "\(who) · \(couldntReachBoat)" }
+        return declined ? "\(who) · \(termsNotAccepted)" : who
     }
 
     /// "2 tasks have machines on your Boat.": the Remove confirm's line.

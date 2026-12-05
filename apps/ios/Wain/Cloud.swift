@@ -185,6 +185,15 @@ struct CloudSettings: View {
     @State private var boatKey = ""
     /// Remove's keep-or-delete question, with the tasks whose machines are on the Boat.
     @State private var removing: [BoatTask]?
+    /// The Cloud terms step (#260), and what its Continue goes on to.
+    @State private var termsAsk: TermsAsk?
+    /// Set by Continue, so the sheet closing goes on rather than counting as Not now.
+    @State private var termsTaken: TermsAsk?
+    /// Not now on the terms: the Boat row says so until they're accepted or the page is left.
+    @State private var termsDeclined = false
+    @State private var askedRenewal = false
+    /// The terms version the key goes with, where the reader accepted them on the way to it.
+    @State private var keyTerms: String?
 
     private var org: CloudOrg? {
         let all = orgs?.orgs ?? []
@@ -236,7 +245,10 @@ struct CloudSettings: View {
             }
             linksOut = await Storefronts.linksOut()
         }
-        .task(id: server) { await store.cloud.loadBoat(store, on: server, fresh: true) }
+        .task(id: server) {
+            await store.cloud.loadBoat(store, on: server, fresh: true)
+            askRenewal()
+        }
         .task(id: "\(server?.uuidString ?? "")|\(org?.id ?? "")") {
             // Every minute while open: a repo added on GitHub shows without a reopen.
             while !Task.isCancelled {
@@ -250,9 +262,18 @@ struct CloudSettings: View {
             // Sign in with Boat ends in the browser too.
             if now == .active { Task { await loadOrgs(); await loadCard(); await loadBilling(); await store.cloud.loadBoat(store, on: server, fresh: true) } }
         }
+        .sheet(item: $termsAsk, onDismiss: termsClosed) { ask in
+            if let terms = store.cloud.boat?.terms {
+                CloudTermsSheet(terms: terms, title: CloudText.termsTitle(store.cloud.boat), changed: CloudText.renewsTerms(store.cloud.boat),
+                                toBoat: ask == .signIn) {
+                    termsTaken = ask
+                    termsAsk = nil
+                }
+            }
+        }
         .alert("Add a Boat API key", isPresented: $askingKey) {
             SecureField("API key", text: $boatKey)
-            Button("Cancel", role: .cancel) { boatKey = "" }
+            Button("Cancel", role: .cancel) { boatKey = ""; keyTerms = nil }
             Button("Save") { Task { await saveBoatKey() } }
         } message: {
             Text(CloudText.boatKeyNote)
@@ -397,7 +418,7 @@ struct CloudSettings: View {
     /// open to the account).
     @ViewBuilder private func boatRows(_ state: BoatState) -> some View {
         let account = state.boat
-        row(title: "Boat", detail: CloudText.boatDetail(account), alarm: account?.broken != nil) {
+        row(title: "Boat", detail: CloudText.boatDetail(account, declined: termsDeclined), alarm: account?.broken != nil) {
             BoatGlyph().fill(Theme.secondary).frame(width: 22, height: 22)
         } trailing: {
             if account != nil {
@@ -413,15 +434,15 @@ struct CloudSettings: View {
             if state.signIn == true {
                 RowDivider(inset: 0)
                 boatAction("Sign in with Boat") { SignInGlyph().stroke(Theme.text, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)) } do: {
-                    Task { await signInBoat() }
+                    connect(.signIn)
                 }
             }
             RowDivider(inset: 0)
-            boatAction("Use an API key") { Image(systemName: "plus").font(.system(size: 18)) } do: { askKey() }
+            boatAction("Use an API key") { Image(systemName: "plus").font(.system(size: 18)) } do: { connect(.key) }
         } else if account?.broken != nil {
             RowDivider(inset: 0)
             boatAction("Connect again") { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .medium)) } do: {
-                if account?.way == "sign_in" { Task { await signInBoat() } } else { askKey() }
+                connect(account?.way == "sign_in" ? .signIn : .key)
             }
         }
     }
@@ -680,38 +701,68 @@ struct CloudSettings: View {
 
     // MARK: Your Boat
 
-    /// Connecting needs the Cloud terms accepted first (#260); a site from before them sends none.
-    private func termsAccepted() -> Bool {
-        guard store.cloud.boat?.terms?.accepted == false else { return true }
-        // TODO(#260): the terms step goes here once its boards are drawn (see CloudText.termsFirst).
-        error = CloudText.termsFirst
-        Haptic.error()
-        return false
+    /// Connecting goes through the Cloud terms step first (#260), unless the reader accepted the
+    /// version in force, at a checkout say. A site from before the terms sends none.
+    private func connect(_ ask: TermsAsk) {
+        if store.cloud.boat?.terms?.accepted == false { termsAsk = ask } else { go(ask, terms: nil) }
     }
 
-    private func askKey() {
-        guard termsAccepted() else { return }
-        boatKey = ""
-        askingKey = true
+    /// Connected, but not on the terms in force: asked once each time Settings → Cloud opens.
+    private func askRenewal() {
+        guard !askedRenewal, termsAsk == nil, CloudText.renewsTerms(store.cloud.boat) else { return }
+        askedRenewal = true
+        termsAsk = .renew
+    }
+
+    /// The sheet is gone: Continue goes on with the version shown, anything else is Not now.
+    private func termsClosed() {
+        guard let ask = termsTaken else {
+            termsDeclined = true
+            return
+        }
+        termsTaken = nil
+        termsDeclined = false
+        go(ask, terms: store.cloud.boat?.terms?.version)
+    }
+
+    private func go(_ ask: TermsAsk, terms: String?) {
+        switch ask {
+        case .signIn: Task { await signInBoat(terms: terms) }
+        case .key:
+            keyTerms = terms
+            boatKey = ""
+            askingKey = true
+        case .renew: Task { await acceptTerms(terms) }
+        }
     }
 
     /// The key goes to the site's Vault through the server and is never kept here. Boat refusing
     /// it saves nothing, and the site's line says why.
     private func saveBoatKey() async {
         let key = boatKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = keyTerms
         boatKey = ""
+        keyTerms = nil
         guard let server, !key.isEmpty else { return }
-        await boatCall { store.cloud.setBoat(try await store.call(server, "cloud_boat_key", ["key": .string(key)], as: BoatState.self)) }
+        await boatCall {
+            store.cloud.setBoat(try await store.call(server, "cloud_boat_key", ["key": .string(key), "terms": JSON(terms)], as: BoatState.self))
+        }
     }
 
     /// Boat's sign-in in the browser; coming back reads the Boat again.
-    private func signInBoat() async {
-        guard termsAccepted(), let server else { return }
+    private func signInBoat(terms: String?) async {
+        guard let server else { return }
         struct Started: Decodable { let url: String }
         await boatCall {
-            let started = try await store.call(server, "cloud_boat_connect", as: Started.self)
+            let started = try await store.call(server, "cloud_boat_connect", ["terms": JSON(terms)], as: Started.self)
             if let url = URL(string: started.url) { openURL(url) }
         }
+    }
+
+    /// Accepts the terms in force for a Boat already connected, which changes nothing else.
+    private func acceptTerms(_ terms: String?) async {
+        guard let server, let terms else { return }
+        await boatCall { store.cloud.setBoat(try await store.call(server, "cloud_boat_terms", ["terms": .string(terms)], as: BoatState.self)) }
     }
 
     private func testBoat() async {
@@ -867,6 +918,177 @@ struct CloudKeySheet: View {
             Haptic.error()
             error = sentence(e.localizedDescription)
             busy = false
+        }
+    }
+}
+
+/// Where the Cloud terms step goes on to: Boat's sign-in, the key, or nothing more for a Boat
+/// already connected whose terms changed.
+private enum TermsAsk: String, Identifiable {
+    case signIn, key, renew
+    var id: String { rawValue }
+}
+
+/// The Cloud terms step (#260), "Cloud 7 · Your own Boat" on "iPhone — tabs": what they say in
+/// short, a link to them, and Continue once ticked, as the website's checkout asks. At the largest
+/// text the heading stays put and the rest scrolls.
+struct CloudTermsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var scheme
+    let terms: BoatState.Terms
+    let title: String
+    /// Titled "The Cloud terms changed", with What changed.
+    let changed: Bool
+    /// Continue opens Boat's sign-in in the browser.
+    let toBoat: Bool
+    let accept: () -> Void
+    @State private var ticked = false
+    @State private var headerHeight: CGFloat = 80
+    @State private var bodyHeight: CGFloat = 420
+
+    private var big: Bool { typeSize.isAccessibilitySize }
+    /// The board's group: white on light, raised on dark.
+    private var group: Color { scheme == .dark ? Theme.raised : Theme.page }
+    /// The tick and Continue: near-black on light, the primary grey on dark.
+    private var ink: Color { scheme == .dark ? Theme.primary : Theme.text }
+
+    /// The scale's rung, or at the accessibility sizes the size the board's largest text draws, so
+    /// the heading stays put and Continue keeps to one line.
+    private func type(_ style: TypeStyle, _ largest: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        big ? .system(size: largest, weight: weight) : style.font
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.top, 26)
+                .padding(.bottom, big ? Theme.Space.m : Theme.Space.l)
+                .overlay(alignment: .bottom) { if big { Rectangle().fill(Theme.hairline).frame(height: 0.5) } }
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { headerHeight = $0 }
+            ScrollView {
+                VStack(spacing: Theme.Space.l) {
+                    inShort
+                    acceptRow
+                    buttons
+                }
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.top, big ? Theme.Space.l : 0)
+                .padding(.bottom, Theme.Space.s)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { bodyHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        // Fitted to the step; past the screen's height iOS holds it at full and the rest scrolls.
+        .presentationDetents([.height(headerHeight + bodyHeight)])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.card)
+    }
+
+    private var header: some View {
+        VStack(spacing: Theme.Space.xs) {
+            Text(title).font(type(Theme.Font.headline, 22, .semibold))
+            Text(CloudText.termsIntro).font(type(Theme.Font.subhead, 26)).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, Theme.Space.l)
+            if changed, let page = terms.changes.flatMap(URL.init(string:)) {
+                Button { openURL(page) } label: {
+                    HStack(spacing: 5) {
+                        Text("What changed").underline()
+                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
+                    }
+                    .font(type(Theme.Font.subhead, 26)).foregroundStyle(Theme.text)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, Theme.Space.xs)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .foregroundStyle(Theme.text)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var inShort: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("In short").font(type(Theme.Font.footnote, 22)).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.l)
+            VStack(spacing: 0) {
+                ForEach(Array(CloudText.termsInShort.enumerated()), id: \.offset) { i, line in
+                    if i > 0 { Rectangle().fill(Theme.hairline).frame(height: 0.5) }
+                    Text(line).font(type(Theme.Font.subhead, 26)).foregroundStyle(Theme.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, Theme.Space.l)
+                        .padding(.vertical, Theme.Space.m)
+                }
+            }
+            .background(group, in: .rect(cornerRadius: Theme.Radius.group, style: .continuous))
+        }
+    }
+
+    /// The tick is its own control, so the link in the sentence still opens the terms.
+    private var acceptRow: some View {
+        HStack(alignment: big ? .top : .center, spacing: Theme.Space.m) {
+            Button { ticked.toggle() } label: {
+                ZStack {
+                    Circle().fill(ticked ? ink : .clear)
+                    Circle().strokeBorder(ticked ? .clear : Theme.tertiary, lineWidth: 1.5)
+                    if ticked {
+                        Image(systemName: "checkmark").font(.system(size: big ? 15 : 11, weight: .bold)).foregroundStyle(Theme.onPrimary)
+                    }
+                }
+                .frame(width: big ? 32 : 24, height: big ? 32 : 24)
+                // A 44pt target around the drawn tick, without moving the sentence off the board's place.
+                .padding(10)
+                .contentShape(.rect)
+                .padding(-10)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("I accept the Cloud terms")
+            .accessibilityValue(ticked ? "Checked" : "Not checked")
+            Text(acceptLine).font(type(Theme.Font.body, 28)).foregroundStyle(Theme.text)
+                .tint(Theme.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+                .onTapGesture { ticked.toggle() }
+        }
+        .padding(.leading, Theme.Space.l)
+        .padding(.trailing, Theme.Space.l)
+        .padding(.vertical, big ? Theme.Space.m : Theme.Space.xs)
+        .frame(minHeight: 52)
+        .background(group, in: .rect(cornerRadius: Theme.Radius.group, style: .continuous))
+    }
+
+    /// "I accept the Cloud terms.", the last two words underlined and opening the terms.
+    private var acceptLine: AttributedString {
+        var line = AttributedString("I accept the ")
+        var link = AttributedString("Cloud terms")
+        link.underlineStyle = .single
+        if let url = terms.url.flatMap(URL.init(string:)) { link.link = url }
+        line.append(link)
+        line.append(AttributedString("."))
+        return line
+    }
+
+    private var buttons: some View {
+        VStack(spacing: Theme.Space.xs) {
+            Button(action: accept) {
+                HStack(spacing: 6) {
+                    Text(toBoat ? "Continue to Boat" : "Continue").font(type(Theme.Font.headline, 28, .semibold))
+                    if toBoat { Image(systemName: "arrow.up.right").font(.system(size: big ? 18 : 13, weight: .bold)) }
+                }
+                .foregroundStyle(ticked ? Theme.onPrimary : Theme.tertiary)
+                .frame(maxWidth: .infinity, minHeight: big ? 64 : 50)
+                .background(ticked ? ink : Theme.raised, in: .rect(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(!ticked)
+            .accessibilityHint(toBoat ? "Opens Boat in your browser" : "")
+            Button { dismiss() } label: {
+                Text("Not now").font(type(TypeStyle(17, 22, .regular, .headline), 28)).foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity, minHeight: big ? 56 : 44)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
         }
     }
 }

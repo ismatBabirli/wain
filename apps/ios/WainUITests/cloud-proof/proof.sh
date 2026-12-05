@@ -8,7 +8,8 @@
 #
 # TEST=CloudProjectsTests (iOS) or TEST=projects (Android) runs the Projects pass (#259) instead,
 # TEST=CloudBotsTests (iOS) or TEST=bots (Android) the bots on Cloud pass (#258),
-# TEST=CloudBoatTests (iOS) or TEST=boat (Android) the reader's own Boat (#260), and
+# TEST=CloudBoatTests (iOS) or TEST=boat (Android) the reader's own Boat (#260),
+# TEST=CloudBoatTests/testCloudTerms (iOS) or TEST=terms (Android) its Cloud terms step, and
 # TEST=CloudBillingTests (iOS) or TEST=billing (Android) plans and spend (#255).
 # SIGN_IN=1 runs the agent sign-in pass instead (#257): Settings → Cloud's Your accounts and the
 # paste sheet, then a start on the spare machine whose claude is signed out, its card, its login
@@ -53,6 +54,8 @@ case $1 in
     LOG="$R/logs/ios-$(echo "$test" | tr / -)-$2${3:-}.log"
     # A fresh app: no org, skipped notice or pairing left from a pass before.
     xcrun simctl uninstall "$SIM" com.plorigo.wain.ios 2>/dev/null
+    # XCUIDevice's appearance switch alone leaves a fresh simulator light.
+    xcrun simctl ui "$SIM" appearance "$2"
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       TEST_RUNNER_PROOF="$R" \
@@ -62,7 +65,7 @@ case $1 in
     grep -E "error:|Test Case .*(passed|failed)" "$LOG" ;;
   android)
     case ${TEST:-} in
-      projects|boat|bots|billing) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
+      projects|boat|bots|billing|terms) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
       *) SIGN_IN=$SIGN_IN python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
     esac ;;
   *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;
