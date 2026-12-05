@@ -43,6 +43,10 @@ static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// without waiting. Loaded by [`start`].
 static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Held starts [`release`] is starting now, so a second release beside it
+/// leaves them alone.
+static STARTING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 async fn held_path() -> Result<std::path::PathBuf> {
     Ok(store::get_home_app_dir().await?.join("cloud-held.json"))
 }
@@ -103,37 +107,30 @@ pub async fn hold(item: SessionIndexItem, create: wain_proto::CreateSession, cal
 pub async fn release(app: &Sink) {
     let ready = {
         let _held = LOCK.lock().await;
-        let held = read_held().await;
-        if held.is_empty() {
-            return;
-        }
-        let (mut ready, mut kept) = (Vec::new(), Vec::new());
-        for h in held {
-            if crate::cloud_agents::refusal(h.harness).await.is_none() {
+        let mut ready = Vec::new();
+        for h in read_held().await {
+            if !STARTING.lock().unwrap().contains(&h.session_id) && crate::cloud_agents::refusal(h.harness).await.is_none() {
                 ready.push(h);
-            } else {
-                kept.push(h);
             }
         }
-        if ready.is_empty() {
-            return;
-        }
-        if let Err(e) = write_held(kept).await {
-            eprintln!("[cloud held] {e:#}");
-            return;
-        }
+        STARTING.lock().unwrap().extend(ready.iter().map(|h| h.session_id.clone()));
         ready
     };
+    // Each stays held until it has started, so a failed start is still
+    // reported, its card stays open, and the next release tries again.
     for h in ready {
-        // shortcut: a start that fails now leaves the row with no turn and says
-        // so only here; the bot hears nothing until someone opens the task.
-        if let Err(e) = crate::orchestration::start_held(h.create, h.caller, h.session_id.clone(), app).await {
-            eprintln!("[cloud held] {} didn't start: {e:#}", h.session_id);
+        match crate::orchestration::start_held(h.create, h.caller, h.session_id.clone(), app).await {
+            Ok(()) => forget(&h.session_id).await,
+            // shortcut: a start that keeps failing is tried on every release and
+            // said only here; tell the bot if one is ever seen failing for good.
+            Err(e) => eprintln!("[cloud held] {} didn't start: {e:#}", h.session_id),
         }
+        STARTING.lock().unwrap().retain(|id| *id != h.session_id);
     }
 }
 
-/// Drops a settled or deleted session's held start and its open cards.
+/// Drops a session's held start, once started, settled or deleted, and its
+/// open cards.
 pub async fn forget(session_id: &str) {
     let _held = LOCK.lock().await;
     let held = read_held().await;
@@ -271,13 +268,26 @@ async fn relay_one(saved: &crate::machines::Saved, ask: SignInAsk, chat: &str, a
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[SignInAsk], children: &[String], gone: &[String], app: &Sink) {
     SENT.lock().unwrap().retain(|(m, r)| *m != saved.id || asks.iter().any(|a| a.request_id == *r));
+    close_where(app, |t| vanished(t, &saved.id, asks, children, gone)).await;
+}
+
+/// Closes as gone every card whose task was on `machine`, a machine row
+/// removed here, which no collect reaches again: a Cloud task's machine goes
+/// as soon as its task is settled.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub async fn close_machine(machine: &str, app: &Sink) {
+    SENT.lock().unwrap().retain(|(m, _)| m != machine);
+    close_where(app, |t| (t.machine_id == machine).then_some(SignInOutcome::Gone)).await;
+}
+
+/// Closes each open card `outcome` answers for, and drops it from the list.
+async fn close_where(app: &Sink, outcome: impl Fn(&SecretTask) -> Option<SignInOutcome>) {
     let _held = LOCK.lock().await;
     let Ok(open) = read_cards().await else { return };
     let before = open.len();
     let mut kept = Vec::with_capacity(open.len());
     for event in open {
-        let outcome = card_of(&event).and_then(|(_, _, t)| vanished(t, &saved.id, asks, children, gone));
-        if let Some(outcome) = outcome {
+        if let Some(outcome) = card_of(&event).and_then(|(_, _, t)| outcome(t)) {
             if close(&event, outcome, app).await {
                 continue;
             }
@@ -286,7 +296,7 @@ pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[SignInAsk], 
     }
     if kept.len() != before {
         if let Err(e) = write_cards(kept).await {
-            eprintln!("[cloud held] could not drop answered cards from {}: {e:#}", saved.name);
+            eprintln!("[cloud held] could not drop closed cards: {e:#}");
         }
     }
 }

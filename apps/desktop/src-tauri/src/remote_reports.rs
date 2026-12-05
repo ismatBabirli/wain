@@ -512,6 +512,7 @@ mod collect {
             let Some(saved) = machines.iter().find(|m| m.id == id) else {
                 // Removed, token and all: nothing will ever reach it again.
                 untrack(&mine.iter().map(|r| r.child.clone()).collect::<Vec<_>>()).await;
+                crate::cloud_held::close_machine(id, app).await;
                 continue;
             };
             if saved.off {
