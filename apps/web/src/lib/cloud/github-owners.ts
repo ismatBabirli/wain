@@ -36,6 +36,9 @@ const STATE_PREFIX = "github-install:";
 
 type Org = { id: string; name: string; slug: string; manage: boolean };
 
+// Better Auth keeps several roles comma-separated.
+const manages = (role: string) => role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin");
+
 /// The org as `userId` sees it, or a 404 for anyone not in it, so nobody
 /// learns it exists.
 async function memberOf(userId: string, orgId: string): Promise<Org> {
@@ -45,9 +48,18 @@ async function memberOf(userId: string, orgId: string): Promise<Org> {
     [userId, orgId],
   );
   if (!rows[0]) throw new OwnerRefused(404, "not_found", "No such organization.");
-  // Better Auth keeps several roles comma-separated.
-  const manage = rows[0].role.split(",").some((r) => r.trim() === "owner" || r.trim() === "admin");
-  return { id: orgId, name: rows[0].name, slug: rows[0].slug, manage };
+  return { id: orgId, name: rows[0].name, slug: rows[0].slug, manage: manages(rows[0].role) };
+}
+
+/// Every org `userId` is in, oldest membership first, as the organization
+/// picker lists them.
+export async function userOrgs(userId: string): Promise<Org[]> {
+  const { rows } = await pool.query<{ id: string; name: string; slug: string; role: string }>(
+    `select o.id, o.name, o.slug, m.role from member m join organization o on o.id = m."organizationId"
+      where m."userId" = $1 order by m."createdAt", o.name`,
+    [userId],
+  );
+  return rows.map((r) => ({ id: r.id, name: r.name, slug: r.slug, manage: manages(r.role) }));
 }
 
 function mustManage(org: Org): Org {
@@ -219,11 +231,13 @@ export async function unlinkOwner(userId: string, orgId: string, githubAccountId
 }
 
 /// One owner row as Settings → Cloud shows it. `repos` is `"all"`, a count
-/// of the chosen ones, or null while the app isn't reaching it. `manageUrl`
+/// of the chosen ones, or null while the app isn't reaching it. `type` is
+/// null while it isn't installed, since only the install says. `manageUrl`
 /// is GitHub's page for choosing repos and for uninstalling.
 export type OwnerView = {
   id: number;
   login: string;
+  type: "User" | "Organization" | null;
   avatar: string;
   state: "connected" | "not_installed" | "suspended";
   repos: "all" | number | null;
@@ -277,6 +291,7 @@ export async function listOwners(userId: string, orgId: string) {
       return {
         id,
         login: found?.account.login ?? row.login,
+        type: found?.account.type ?? null,
         avatar: `https://avatars.githubusercontent.com/u/${id}`,
         state,
         repos,
