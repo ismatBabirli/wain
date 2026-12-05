@@ -37,6 +37,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.secretCard
 import com.wainhq.wain.model.toolArgument
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.Payload
@@ -60,7 +61,12 @@ fun AskCard(key: SessionKey, event: AgentEvent, modifier: Modifier = Modifier, a
         val login = event.payload as? Payload.LoginRequested
         if (secret != null) {
             val party = asker ?: secret.request.task?.let { store.secretTaskParty(key.server, it) }
-            SecretCard(key, secret.request, party, modifier)
+            // A group's later names draw inside its first one's card; one left open is an ordinary card.
+            val asks = secretCard(store.asks[key].orEmpty(), secret.request)
+            when {
+                asks.size > 1 -> SecretGroupCard(key, asks, party, modifier)
+                asks.size == 1 -> SecretCard(key, asks.single(), party, modifier)
+            }
         } else if (login != null) {
             val party = asker ?: login.request.task?.let { store.secretTaskParty(key.server, it) }
             LoginCard(key, login.request, party, modifier)

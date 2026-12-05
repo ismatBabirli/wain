@@ -412,6 +412,7 @@ your turn without writing anything after it.
 ```bash
 wain secret ls                    # names saved on this machine, and which agents use without asking
 wain secret request GITHUB_TOKEN --reason "Sign gh in" --url https://github.com/settings/tokens
+wain secret request R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY --label "Cloudflare R2" --reason "Upload builds"
 wain secret cancel GITHUB_TOKEN   # take that card back: you no longer need it
 ```
 
@@ -434,6 +435,12 @@ it with `wain secret request`: the card offers the saved one in one click. Where
 the user lets agents use a saved name without asking, the request posts no card
 and prints the file's path at once: use it and carry on. Asking again for a
 name whose card is still open replaces that card.
+
+**Secrets that go together go in one card**: name them all in one `wain secret
+request`, and `--label` heads the card. The user fills a row each, declines any
+they won't give, and shares them at once, and one message names every file and
+what was declined. A name agents may use without asking is printed at once and
+left off the card. `cancel` still takes names back one at a time.
 
 **Take back a card you no longer need** with `wain secret cancel NAME`: you
 found another way in, the user switched login method, the work moved on. The

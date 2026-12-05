@@ -182,6 +182,113 @@ final class SecretCardTests: XCTestCase {
         XCTAssertTrue(waitFor("label CONTAINS %@", "Used saved", timeout: 15), "no Used saved line")
     }
 
+    /// Several names in one card (#296), in a bot's chat, asked by one of its tasks:
+    ///   TEST_RUNNER_WAIN_BOT=Manager TEST_RUNNER_WAIN_SEVERAL=local|remote|large
+    ///   TEST_RUNNER_WAIN_ANSWER=share|decline TEST_RUNNER_WAIN_SIGNALS=<a host folder>
+    /// The card asks for STRIPE_SECRET_KEY (saved), STRIPE_WEBHOOK_SECRET and REVENUECAT_API_KEY.
+    /// Sharing… is held by the host stopping the server: the test writes `stop` in the signals
+    /// folder, waits for `stopped`, shares, then writes `cont`.
+    func testSeveralInOneCard() throws {
+        try pair()
+        let bot = env["WAIN_BOT"] ?? "Manager"
+        let row = app.buttons["bot.\(bot)"]
+        for _ in 0..<15 where !row.exists {
+            app.tabBars.buttons["Bots"].tap()
+            _ = row.waitForExistence(timeout: 2)
+        }
+        row.tap()
+        let card = app.staticTexts["Payment keys"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 30), "no grouped card")
+        // The other task's stall note sits under the card and is not what this shows.
+        let dismiss = app.buttons["Dismiss"].firstMatch
+        if dismiss.waitForExistence(timeout: 2) { dismiss.tap() }
+        sleep(2)
+        let mode = env["WAIN_SEVERAL"] ?? "local"
+        attach("several-\(mode)-opens")
+        if mode == "large" {
+            for _ in 0..<4 { app.swipeDown() }
+            sleep(1)
+            attach("several-large-top")
+        }
+        let decline = env["WAIN_ANSWER"] == "decline"
+        if decline {
+            element("Decline").tap()
+            XCTAssertTrue(waitFor("label CONTAINS %@", "Declined", timeout: 15), "no Declined line")
+            sleep(2)
+            attach("several-\(mode)-declined-all")
+            return
+        }
+        // Every saved STRIPE_* name is near STRIPE_WEBHOOK_SECRET, so its row starts on Use saved.
+        let webhook = app.secureTextFields["STRIPE_WEBHOOK_SECRET"]
+        if !webhook.exists { app.buttons.matching(identifier: "Paste a new one").element(boundBy: 1).tap() }
+        XCTAssertTrue(webhook.waitForExistence(timeout: 5), "no webhook field")
+        webhook.tap()
+        webhook.typeText("made-up-webhook-value")
+        element("Save to Vault, STRIPE_WEBHOOK_SECRET").tap()
+        if mode == "large" {
+            for _ in 0..<4 { app.swipeUp() }
+            sleep(1)
+            attach("several-large-foot")
+        } else {
+            nudgeDown()
+            attach("several-\(mode)-filled")
+        }
+        if mode == "local" {
+            element("Decline REVENUECAT_API_KEY").tap()
+            nudgeDown()
+            attach("several-local-declined")
+            element("Use saved STRIPE_SECRET_KEY, or pick another").tap()
+            XCTAssertTrue(app.navigationBars["Saved secrets"].waitForExistence(timeout: 5), "no picker sheet")
+            sleep(1)
+            attach("several-local-pick")
+            app.buttons["STRIPE_SECRET_KEY"].firstMatch.tap()
+            sleep(1)
+        } else {
+            let revenuecat = app.secureTextFields["REVENUECAT_API_KEY"]
+            revenuecat.tap()
+            revenuecat.typeText("made-up-revenuecat-value")
+        }
+        if mode == "local", let signals = env["WAIN_SIGNALS"] {
+            FileManager.default.createFile(atPath: "\(signals)/stop", contents: nil)
+            let stopped = "\(signals)/stopped"
+            for _ in 0..<50 where !FileManager.default.fileExists(atPath: stopped) { usleep(200_000) }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: stopped), "the host never stopped the server")
+            app.buttons["Share"].tap()
+            sleep(1)
+            attach("several-local-sharing")
+            FileManager.default.createFile(atPath: "\(signals)/cont", contents: nil)
+        } else {
+            app.buttons["Share"].tap()
+        }
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: webhook)
+        waitForExpectations(timeout: 30)
+        // A task on this machine keeps its lines in its own chat; one elsewhere leaves them here.
+        if mode == "remote" {
+            XCTAssertTrue(waitFor("label CONTAINS %@", "Sent", timeout: 30), "no Sent line")
+        }
+        sleep(3)
+        attach("several-\(mode)-answered")
+    }
+
+    /// Puts the keyboard away and drags the chat so the card's heading sits at `y`. Both drags
+    /// start in the margin beside the card, where a press hits nothing; iOS blanks the keyboard
+    /// out of screenshots while a secure field has it, so it must go first.
+    private func nudgeDown(to y: CGFloat = 190) {
+        let edge = app.coordinate(withNormalizedOffset: .zero)
+        if app.keyboards.count > 0 {
+            let from = edge.withOffset(CGVector(dx: 6, dy: app.frame.height * 0.3))
+            from.press(forDuration: 0.05, thenDragTo: edge.withOffset(CGVector(dx: 6, dy: app.frame.height * 0.97)))
+            sleep(1)
+        }
+        let head = app.staticTexts["Payment keys"].firstMatch
+        let dy = y - head.frame.midY
+        if head.exists, abs(dy) > 12 {
+            let from = edge.withOffset(CGVector(dx: 6, dy: app.frame.height * 0.5))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: dy)))
+        }
+        sleep(1)
+    }
+
     private func attach(_ name: String) {
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = name

@@ -321,15 +321,20 @@ struct Flow: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         for (i, p) in lines(bounds.width, subviews).points.enumerated() {
-            subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified)
+            subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: fit(subviews[i], bounds.width))
         }
+    }
+
+    /// Its own size, or wrapped to the row where that would run past it.
+    private func fit(_ s: LayoutSubview, _ width: CGFloat) -> ProposedViewSize {
+        s.sizeThatFits(.unspecified).width > width ? ProposedViewSize(width: width, height: nil) : .unspecified
     }
 
     private func lines(_ width: CGFloat, _ subviews: Subviews) -> (points: [CGPoint], size: CGSize) {
         var points: [CGPoint] = []
         var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
         for s in subviews {
-            let size = s.sizeThatFits(.unspecified)
+            let size = s.sizeThatFits(fit(s, width))
             if x > 0, x + size.width > width {
                 x = 0
                 y += line + spacing

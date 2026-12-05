@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
-use wain_proto::{CancelSecret, RequestSecret, Response, SecretSummary};
+use wain_proto::{CancelSecret, RequestSecret, Response, SecretAsked, SecretSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::events::{AgentEvent, AgentEventPayload, SecretOutcome};
@@ -383,6 +383,12 @@ fn tidy_value(value: &str) -> Result<String> {
     Ok(value.to_string())
 }
 
+/// [`tidy_value`] for one field of a card, named in the error where the card
+/// asked for several, so the reader knows which to fix.
+fn field_value(value: &str, name: &str, several: bool) -> Result<String> {
+    tidy_value(value).map_err(|e| if several { anyhow::anyhow!("{name}: {e}") } else { e })
+}
+
 fn card_of(event: &AgentEvent) -> Option<(&str, &str)> {
     match &event.payload {
         AgentEventPayload::SecretRequested { request_id, name, .. } => Some((request_id, name)),
@@ -390,12 +396,25 @@ fn card_of(event: &AgentEvent) -> Option<(&str, &str)> {
     }
 }
 
+/// The most names one card asks for: past this it is a form, not a card.
+const MAX_NAMES: usize = 12;
+
 /// `wain secret request`: posts the card in the calling chat and answers at
 /// once. An open card for the same name there is closed as replaced, so a
-/// retry never leaves two.
+/// retry never leaves two. Several names share one card, each still its own
+/// ask: a name agents may use without asking goes back at once, the rest wait.
 pub async fn request(ask: RequestSecret, app: &Sink) -> Result<Response> {
-    let name = ask.name.trim().to_string();
-    check_name(&name)?;
+    let mut names: Vec<String> = Vec::new();
+    for name in std::iter::once(&ask.name).chain(&ask.more) {
+        let name = name.trim().to_string();
+        check_name(&name)?;
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.len() > MAX_NAMES {
+        bail!("ask for at most {MAX_NAMES} secrets in one card");
+    }
     let reason = ask.reason.trim().to_string();
     if reason.is_empty() {
         bail!("say why with --reason: the user reads it before pasting anything");
@@ -406,57 +425,103 @@ pub async fn request(ask: RequestSecret, app: &Sink) -> Result<Response> {
     let chat = store::get_session_index_item(&ask.session_id)
         .await?
         .with_context(|| format!("no session {}", ask.session_id))?;
-    let label = tidy(ask.label);
+    let group = (names.len() > 1).then(|| uuid::Uuid::new_v4().to_string());
+    let card = Card { label: tidy(ask.label), reason, url, group };
     // Only where the bot's server has said it collects asks: an older one
     // would never draw the card, and the agent would wait on nothing.
     if let Some(root) = bot_root(&chat).await {
         if crate::remote_reports::collects_secrets(&root).await {
-            return ask_bot(chat, name, label, reason, url, app).await;
+            return Ok(asked(ask_bot(chat, names, card, app).await?, true));
         }
     }
 
     let _held = LOCK.lock().await;
-    let names = saved_names().await;
-    let resolved = resolve(&name, &names).await;
-    let auto = match &resolved {
-        Some(r) if read_always().await.contains(r) => saved_path(r).await?,
-        _ => None,
-    };
-    if let Some(path) = &auto {
-        // Used without asking: no card, and the path goes back in the tool's own answer.
-        let payload = AgentEventPayload::SecretAnswered {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            name: name.clone(),
-            outcome: SecretOutcome::Used,
-            kept: true,
-            always: true,
-            auto: true,
-            task: None,
-            from: resolved.clone().filter(|r| *r != name),
-        };
-        manager().log_event(&chat.session_id, chat.harness, payload, app).await?;
-        let path = path.display().to_string();
-        return Ok(Response::SecretRequested { request_id: String::new(), name, replaced: false, path: Some(path), bot: false });
-    }
+    let saved = saved_names().await;
+    let always = read_always().await;
     let mut open = read_pending().await?;
-    let replaced = close_replaced(&mut open, &chat, &name, app).await?;
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let payload = AgentEventPayload::SecretRequested {
-        request_id: request_id.clone(),
-        name: name.clone(),
-        label,
-        reason,
-        url,
-        saved: names.contains(&name),
-        closest: resolved.or_else(|| closest_name(&name, &names)),
-        saved_names: names,
-        bot: false,
-        task: None,
-    };
-    let event = manager().log_event(&chat.session_id, chat.harness, payload, app).await?;
-    open.push(event);
+    let mut out = Vec::new();
+    let posted = async {
+        for name in names {
+            let resolved = resolve(&name, &saved).await;
+            let auto = match &resolved {
+                Some(r) if always.contains(r) => saved_path(r).await?,
+                _ => None,
+            };
+            if let Some(path) = auto {
+                // Used without asking: no card, and the path goes back in the tool's own answer.
+                let payload = AgentEventPayload::SecretAnswered {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    from: resolved.clone().filter(|r| *r != name),
+                    name: name.clone(),
+                    outcome: SecretOutcome::Used,
+                    kept: true,
+                    always: true,
+                    auto: true,
+                    task: None,
+                };
+                manager().log_event(&chat.session_id, chat.harness, payload, app).await?;
+                out.push((String::new(), SecretAsked { name, replaced: false, path: Some(path.display().to_string()) }));
+                continue;
+            }
+            let replaced = close_replaced(&mut open, &chat, &name, app).await?;
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let payload = AgentEventPayload::SecretRequested {
+                request_id: request_id.clone(),
+                name: name.clone(),
+                label: card.label.clone(),
+                reason: card.reason.clone(),
+                url: card.url.clone(),
+                saved: saved.contains(&name),
+                closest: resolved.or_else(|| closest_name(&name, &saved)),
+                saved_names: saved.clone(),
+                bot: false,
+                task: None,
+                group: card.group.clone(),
+            };
+            open.push(manager().log_event(&chat.session_id, chat.harness, payload, app).await?);
+            out.push((request_id, SecretAsked { name, replaced, path: None }));
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    // Whatever was logged is open, even where a later name failed.
     write_pending(open).await?;
-    Ok(Response::SecretRequested { request_id, name, replaced, path: None, bot: false })
+    posted?;
+    Ok(asked(out, false))
+}
+
+/// What a card says besides its names, the same on each of them.
+struct Card {
+    label: Option<String>,
+    reason: String,
+    url: Option<String>,
+    group: Option<String>,
+}
+
+/// The CLI's answer: one name the way it always was, several as a list.
+fn asked(mut out: Vec<(String, SecretAsked)>, bot: bool) -> Response {
+    if out.len() == 1 {
+        let (request_id, SecretAsked { name, replaced, path }) = out.remove(0);
+        return Response::SecretRequested { request_id, name, replaced, path, bot };
+    }
+    Response::SecretsRequested { secrets: out.into_iter().map(|(_, a)| a).collect(), bot }
+}
+
+/// Groups already alerted for, newest last: the names of one card log an ask
+/// each, and the reader is told of the card once.
+static ALERTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether an ask in `group` is the first of its card to raise an alert.
+pub fn first_of_group(group: &str) -> bool {
+    let mut seen = ALERTED.lock().unwrap();
+    if seen.iter().any(|g| g == group) {
+        return false;
+    }
+    if seen.len() >= 64 {
+        seen.remove(0);
+    }
+    seen.push(group.to_string());
+    true
 }
 
 /// `wain secret cancel`: the agent takes back its own open card for `name`,
@@ -514,6 +579,25 @@ fn declined_prompt(name: &str) -> String {
     )
 }
 
+/// One field of a card as the reader answered it: `value` pasted (kept under
+/// its name with `keep`), the saved `from` used with `use_saved`, or neither
+/// to decline.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretReply {
+    pub request_id: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub keep: bool,
+    #[serde(default)]
+    pub use_saved: bool,
+    #[serde(default)]
+    pub always: bool,
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
 /// The reader answered a secret card: `value` saved (kept under its name with
 /// `keep`), or `None` to decline. The agent is told in a hidden prompt, then
 /// the card is closed in the log. The value goes to the file alone.
@@ -528,79 +612,252 @@ pub async fn answer_secret_request(
     from: Option<String>,
     sink: Sink,
 ) -> Result<(), Fail> {
-    let use_saved = use_saved.unwrap_or(false);
-    if let Some(from) = &from {
-        check_name(from)?;
+    let reply = SecretReply {
+        request_id,
+        value,
+        keep,
+        use_saved: use_saved.unwrap_or(false),
+        always: always.unwrap_or(false),
+        from,
+    };
+    answer_secret_requests(session_id, vec![reply], sink).await
+}
+
+/// The reader answered a card asking for several names with one Share or one
+/// Decline: each value to its own file, and the agent told of them all in one
+/// hidden prompt.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn answer_secret_requests(session_id: String, answers: Vec<SecretReply>, sink: Sink) -> Result<(), Fail> {
+    if answers.is_empty() {
+        return Err(anyhow::anyhow!("nothing to answer").into());
     }
-    let always = always.unwrap_or(false);
-    // Using it without asking only makes sense for a secret that stays.
-    let keep = keep || always;
+    for reply in &answers {
+        if let Some(from) = &reply.from {
+            check_name(from)?;
+        }
+    }
     let _held = LOCK.lock().await;
     let mut open = read_pending().await?;
-    let at = open
-        .iter()
-        .position(|e| e.session_id == session_id && card_of(e).is_some_and(|(id, _)| id == request_id))
-        .context("this card is already closed")?;
-    let name = card_of(&open[at]).map(|(_, n)| n.to_string()).unwrap_or_default();
-    #[cfg(any(feature = "serve", feature = "desktop"))]
-    if let AgentEventPayload::SecretRequested { task: Some(task), .. } = &open[at].payload {
-        let task = task.clone();
-        let answer = Relayed { value, keep, use_saved, always, from };
-        answer_relayed(&session_id, &request_id, &name, task, answer, &sink).await?;
-        open.remove(at);
+    let mut cards = Vec::new();
+    for reply in answers {
+        let Some(AgentEventPayload::SecretRequested { name, task, .. }) = open
+            .iter()
+            .find(|e| e.session_id == session_id && card_of(e).is_some_and(|(id, _)| id == reply.request_id))
+            .map(|e| &e.payload)
+        else {
+            return Err(anyhow::anyhow!("this card is already closed").into());
+        };
+        cards.push(Answered { name: name.clone(), task: task.clone(), reply });
+    }
+    let mut closed = Vec::new();
+    let answered = answer_cards(&session_id, cards, &mut closed, &sink).await;
+    if !closed.is_empty() {
+        open.retain(|e| !(e.session_id == session_id && card_of(e).is_some_and(|(id, _)| closed.iter().any(|c| c == id))));
         write_pending(open).await?;
+    }
+    answered
+}
+
+/// A field's answer beside what its card asked.
+struct Answered {
+    name: String,
+    task: Option<crate::events::SecretTask>,
+    reply: SecretReply,
+}
+
+/// Answers `cards`, putting each request id it closed in `closed`: those
+/// relayed from a task go back to it, one call per task, the rest go here.
+async fn answer_cards(session_id: &str, cards: Vec<Answered>, closed: &mut Vec<String>, sink: &Sink) -> Result<(), Fail> {
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    let cards = {
+        let (mut relayed, here): (Vec<Answered>, Vec<Answered>) = cards.into_iter().partition(|c| c.task.is_some());
+        while let Some(task) = relayed.first().and_then(|c| c.task.clone()) {
+            let (same, rest): (Vec<Answered>, Vec<Answered>) = relayed
+                .into_iter()
+                .partition(|c| c.task.as_ref().is_some_and(|t| t.machine_id == task.machine_id && t.session_id == task.session_id));
+            relayed = rest;
+            let ids: Vec<String> = same.iter().map(|c| c.reply.request_id.clone()).collect();
+            answer_relayed(session_id, same, sink).await?;
+            closed.extend(ids);
+        }
+        here
+    };
+    if cards.is_empty() {
         return Ok(());
     }
-    let item = store::get_session_index_item(&session_id).await?.context("no such session")?;
+    let ids: Vec<String> = cards.iter().map(|c| c.reply.request_id.clone()).collect();
+    let item = store::get_session_index_item(session_id).await?.context("no such session")?;
     if crate::bots::current_chat(item.clone()).await.archived {
-        open.remove(at);
-        write_pending(open).await?;
+        closed.extend(ids);
         return Err(anyhow::anyhow!("this chat is settled, so nobody is waiting on it").into());
     }
+    answer_here(&item, cards, sink).await?;
+    closed.extend(ids);
+    Ok(())
+}
 
-    let (prompt, written, outcome) = match value {
-        _ if use_saved => {
-            let from = from.clone().unwrap_or_else(|| name.clone());
+/// What one field handed over, before and after its file is written.
+struct Handed {
+    request_id: String,
+    name: String,
+    outcome: SecretOutcome,
+    /// The saved secret used, which Auto belongs to: `name` unless another.
+    used: String,
+    path: Option<PathBuf>,
+    /// A pasted value not yet written to `path`.
+    value: Option<String>,
+    kept: bool,
+    always: bool,
+}
+
+impl Handed {
+    fn declined(request_id: String, name: String) -> Self {
+        Handed {
+            request_id,
+            used: name.clone(),
+            name,
+            outcome: SecretOutcome::Declined,
+            path: None,
+            value: None,
+            kept: false,
+            always: false,
+        }
+    }
+}
+
+/// Writes each pasted value in `handed` to its file, answering the one-time
+/// files written, which a failed send deletes again.
+async fn write_handed(handed: &mut [Handed]) -> Result<Vec<PathBuf>> {
+    let mut once = Vec::new();
+    for h in handed {
+        let (Some(path), Some(value)) = (&h.path, h.value.take()) else { continue };
+        write_private(path.clone(), value.clone()).await?;
+        remember(&value);
+        if !h.kept {
+            once.push(path.clone());
+        }
+    }
+    Ok(once)
+}
+
+/// A card answered on this machine for a chat here.
+async fn answer_here(item: &store::SessionIndexItem, cards: Vec<Answered>, sink: &Sink) -> Result<()> {
+    let several = cards.len() > 1;
+    // Every field checked before any is written, so one wrong leaves the card as it was.
+    let mut handed = Vec::new();
+    for Answered { name, reply, .. } in cards {
+        // Using it without asking only makes sense for a secret that stays.
+        let keep = reply.keep || reply.always;
+        let mut h = Handed::declined(reply.request_id, name);
+        if reply.use_saved {
+            let from = reply.from.unwrap_or_else(|| h.name.clone());
             let path = saved_path(&from).await?.with_context(|| format!("{from} is no longer saved here; paste it instead"))?;
-            set_alias(&name, Some(&from)).await?;
-            (saved_prompt(&name, &path, true, always), None, SecretOutcome::Used)
-        }
-        Some(value) => {
-            let value = tidy_value(&value)?;
+            (h.outcome, h.path, h.used, h.kept) = (SecretOutcome::Used, Some(path), from, true);
+        } else if let Some(value) = reply.value {
+            let value = field_value(&value, &h.name, several)?;
             let path = if keep {
-                dir(Some("saved")).await?.join(&name)
+                dir(Some("saved")).await?.join(&h.name)
             } else {
-                dir(Some("once")).await?.join(format!("{name}-{}", uuid::Uuid::new_v4().simple()))
+                dir(Some("once")).await?.join(format!("{}-{}", h.name, uuid::Uuid::new_v4().simple()))
             };
-            write_private(path.clone(), value.clone()).await?;
-            remember(&value);
-            (saved_prompt(&name, &path, keep, always), Some(path), SecretOutcome::Saved)
+            (h.outcome, h.path, h.value, h.kept) = (SecretOutcome::Saved, Some(path), Some(value), keep);
         }
-        None => (declined_prompt(&name), None, SecretOutcome::Declined),
+        h.always = reply.always && h.kept;
+        handed.push(h);
+    }
+    let once = write_handed(&mut handed).await?;
+    let prompt = match handed.as_slice() {
+        [h] => match &h.path {
+            Some(path) => saved_prompt(&h.name, path, h.kept, h.always),
+            None => declined_prompt(&h.name),
+        },
+        _ => several_prompt(&handed, false),
     };
     // Told before the card closes, so a send that fails leaves it open to retry.
-    if let Err(e) = crate::orchestration::send_review(session_id.clone(), prompt, sink.clone()).await {
-        if let (Some(path), false) = (written, keep) {
+    if let Err(e) = crate::orchestration::send_review(item.session_id.clone(), prompt, sink.clone()).await {
+        for path in once {
             let _ = tokio::fs::remove_file(path).await;
         }
-        return Err(e.into());
+        return Err(e);
     }
-    let kept = (keep && outcome == SecretOutcome::Saved) || outcome == SecretOutcome::Used;
-    let always = always && kept;
-    // The saved secret it was answered with, which the switch belongs to.
-    let used = if outcome == SecretOutcome::Used { from.clone().unwrap_or_else(|| name.clone()) } else { name.clone() };
-    if always {
-        set_always(&used, true).await?;
+    for h in &handed {
+        if h.outcome == SecretOutcome::Used {
+            set_alias(&h.name, Some(&h.used)).await?;
+        }
+        if h.always {
+            set_always(&h.used, true).await?;
+        }
     }
-    let from = (used != name).then_some(used);
-    let payload = AgentEventPayload::SecretAnswered { request_id, name, outcome, kept, always, auto: false, task: None, from };
-    manager().log_event(&session_id, item.harness, payload, &sink).await?;
-    open.remove(at);
-    write_pending(open).await?;
+    let kept = handed.iter().any(|h| h.kept);
+    for h in handed {
+        let payload = AgentEventPayload::SecretAnswered {
+            request_id: h.request_id,
+            from: (h.used != h.name).then_some(h.used),
+            name: h.name,
+            outcome: h.outcome,
+            kept: h.kept,
+            always: h.always,
+            auto: false,
+            task: None,
+        };
+        manager().log_event(&item.session_id, item.harness, payload, sink).await?;
+    }
     if kept {
         sink.emit(SECRETS_CHANGED, ()).ok();
     }
     Ok(())
+}
+
+/// "A", "A and B", "A, B and C".
+fn and_list(names: &[&str]) -> String {
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
+/// What the agent is told of a card that asked for several names, answered
+/// whole: each file, and which were declined. `bot` for a task given them
+/// from its bot's machine, where every file is one-time.
+fn several_prompt(handed: &[Handed], bot: bool) -> String {
+    let given: Vec<(&Handed, &PathBuf)> = handed.iter().filter_map(|h| Some((h, h.path.as_ref()?))).collect();
+    let declined: Vec<&str> = handed.iter().filter(|h| h.path.is_none()).map(|h| h.name.as_str()).collect();
+    if given.is_empty() {
+        return format!(
+            "The user declined the secret card for {}. Don't ask for them in chat. Carry on without them, or say what you can't do without them and stop.",
+            and_list(&declined)
+        );
+    }
+    let whence = if bot { "from your bot's machine" } else { "through Wain's secret card" };
+    let names: Vec<&str> = given.iter().map(|(h, _)| h.name.as_str()).collect();
+    let mut out = format!("The user gave you {} {whence}. Each value is in its own file here, readable only by this user:\n", and_list(&names));
+    for (h, path) in &given {
+        let name = &h.name;
+        let life = if bot || !h.kept {
+            "one-time: deleted after 24 hours".to_string()
+        } else if h.always {
+            format!("saved on this machine, and agents may use it without asking: a later `wain secret request {name}` answers with its path at once")
+        } else {
+            format!("saved on this machine: a later `wain secret request {name}` lets the user hand it over in one click")
+        };
+        out += &format!("- {name}: {} ({life})\n", path.display());
+    }
+    if !declined.is_empty() {
+        let it = if declined.len() == 1 { "it" } else { "them" };
+        out += &format!("They declined {}: don't ask for {it} in chat.\n", and_list(&declined));
+    }
+    if bot {
+        out += "Ask with `wain secret request` again when you need them after that: your bot's machine keeps the saved ones.\n";
+    }
+    let example: Vec<String> = given.iter().map(|(h, path)| format!("{}=\"$(cat {})\"", h.name, path.display())).collect();
+    out += &format!(
+        "Use each inside the command that needs it: redirect a file into a command that reads it on stdin (<command> < <file>), pass it to a flag that takes a file, \
+         or set them for that one command, like {} <command>. A login command that stores the credential wants stdin: a variable set beside it can stop it storing anything. \
+         Never print, echo or log a value, never copy one into another file, a commit or a message, and never ask the user for them in chat. \
+         Carry on with what you needed them for.",
+        example.join(" ")
+    );
+    out
 }
 
 /// The saved secrets here, by name, never a value.
@@ -712,37 +969,39 @@ pub(crate) async fn bot_root(item: &crate::store::SessionIndexItem) -> Option<St
     None
 }
 
-/// A bot's task on another machine asking: no card here. The ask waits in
-/// `pending.json` for the bot's server, which collects it with the task's
-/// reports, draws the card in the bot's chat and sends the answer back.
-async fn ask_bot(
-    chat: crate::store::SessionIndexItem,
-    name: String,
-    label: Option<String>,
-    reason: String,
-    url: Option<String>,
-    app: &Sink,
-) -> Result<Response> {
+/// A bot's task on another machine asking: no card here. The asks wait in
+/// `pending.json` for the bot's server, which collects them with the task's
+/// reports, draws the card in the bot's chat and sends the answers back.
+async fn ask_bot(chat: store::SessionIndexItem, names: Vec<String>, card: Card, app: &Sink) -> Result<Vec<(String, SecretAsked)>> {
     let _held = LOCK.lock().await;
     let mut open = read_pending().await?;
-    let replaced = close_replaced(&mut open, &chat, &name, app).await?;
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let payload = AgentEventPayload::SecretRequested {
-        request_id: request_id.clone(),
-        name: name.clone(),
-        label,
-        reason,
-        url,
-        saved: false,
-        saved_names: Vec::new(),
-        closest: None,
-        bot: true,
-        task: None,
-    };
-    let event = manager().log_event(&chat.session_id, chat.harness, payload, app).await?;
-    open.push(event);
+    let mut out = Vec::new();
+    let posted = async {
+        for name in names {
+            let replaced = close_replaced(&mut open, &chat, &name, app).await?;
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let payload = AgentEventPayload::SecretRequested {
+                request_id: request_id.clone(),
+                name: name.clone(),
+                label: card.label.clone(),
+                reason: card.reason.clone(),
+                url: card.url.clone(),
+                saved: false,
+                saved_names: Vec::new(),
+                closest: None,
+                bot: true,
+                task: None,
+                group: card.group.clone(),
+            };
+            open.push(manager().log_event(&chat.session_id, chat.harness, payload, app).await?);
+            out.push((request_id, SecretAsked { name, replaced, path: None }));
+        }
+        anyhow::Ok(())
+    }
+    .await;
     write_pending(open).await?;
-    Ok(Response::SecretRequested { request_id, name, replaced, path: None, bot: true })
+    posted?;
+    Ok(out)
 }
 
 /// A task's ask of its bot, as the bot's server collects it.
@@ -761,6 +1020,9 @@ pub struct BotAsk {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The names asked together share it, and share a card in the bot's chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// The open asks under `children`, for `parent_reports`.
@@ -768,12 +1030,21 @@ pub async fn asks_for(children: &[String]) -> Vec<BotAsk> {
     let mut out = Vec::new();
     let cards: Vec<AgentEvent> = OPEN.lock().unwrap().clone();
     for event in cards.into_iter().filter(asks_bot) {
-        let AgentEventPayload::SecretRequested { request_id, name, label, reason, url, .. } = event.payload else { continue };
+        let AgentEventPayload::SecretRequested { request_id, name, label, reason, url, group, .. } = event.payload else { continue };
         let Ok(Some(item)) = store::get_session_index_item(&event.session_id).await else { continue };
         let Some(child) = bot_root(&item).await.filter(|c| children.contains(c)) else { continue };
-        out.push(BotAsk { request_id, session_id: event.session_id, child, title: item.title, name, label, reason, url });
+        out.push(BotAsk { request_id, session_id: event.session_id, child, title: item.title, name, label, reason, url, group });
     }
     out
+}
+
+/// One relayed field's answer as it crosses to the task's machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    pub request_id: String,
+    #[serde(default)]
+    pub value: Option<String>,
 }
 
 /// The bot's server answering a task's ask here: `value` becomes a one-time
@@ -781,38 +1052,67 @@ pub async fn asks_for(children: &[String]) -> Vec<BotAsk> {
 /// the user declined. Answers false, changing nothing, for an ask no longer
 /// open here: replaced, or its task settled.
 pub async fn deliver(session_id: String, request_id: String, value: Option<String>, sink: Sink) -> Result<bool, Fail> {
+    Ok(!deliver_many(session_id, vec![Delivery { request_id, value }], sink).await?.is_empty())
+}
+
+/// [`deliver`] for a card that asked for several: one prompt tells the task of
+/// them all. Answers the request ids it took; one no longer open is left out.
+pub async fn deliver_many(session_id: String, deliveries: Vec<Delivery>, sink: Sink) -> Result<Vec<String>, Fail> {
     let _held = LOCK.lock().await;
     let mut open = read_pending().await?;
-    let Some(at) = open
-        .iter()
-        .position(|e| e.session_id == session_id && asks_bot(e) && card_of(e).is_some_and(|(id, _)| id == request_id))
-    else {
-        return Ok(false);
-    };
-    let name = card_of(&open[at]).map(|(_, n)| n.to_string()).unwrap_or_default();
-    let item = store::get_session_index_item(&session_id).await?.context("no such session")?;
-    let (prompt, written, outcome) = match value {
-        Some(value) => {
+    let mut handed = Vec::new();
+    for Delivery { request_id, value } in deliveries {
+        let Some(name) = open
+            .iter()
+            .filter(|e| e.session_id == session_id && asks_bot(e))
+            .filter_map(card_of)
+            .find_map(|(id, name)| (id == request_id).then(|| name.to_string()))
+        else {
+            continue;
+        };
+        let mut h = Handed::declined(request_id, name);
+        if let Some(value) = value {
             let value = tidy_value(&value)?;
-            let path = dir(Some("once")).await?.join(format!("{name}-{}", uuid::Uuid::new_v4().simple()));
-            write_private(path.clone(), value.clone()).await?;
-            remember(&value);
-            (bot_prompt(&name, &path), Some(path), SecretOutcome::Saved)
+            let path = dir(Some("once")).await?.join(format!("{}-{}", h.name, uuid::Uuid::new_v4().simple()));
+            (h.outcome, h.path, h.value) = (SecretOutcome::Saved, Some(path), Some(value));
         }
-        None => (declined_prompt(&name), None, SecretOutcome::Declined),
+        handed.push(h);
+    }
+    if handed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let item = store::get_session_index_item(&session_id).await?.context("no such session")?;
+    let written = write_handed(&mut handed).await?;
+    let prompt = match handed.as_slice() {
+        [h] => match &h.path {
+            Some(path) => bot_prompt(&h.name, path),
+            None => declined_prompt(&h.name),
+        },
+        _ => several_prompt(&handed, true),
     };
     if let Err(e) = crate::orchestration::send_review(session_id.clone(), prompt, sink.clone()).await {
-        if let Some(path) = written {
+        for path in written {
             let _ = tokio::fs::remove_file(path).await;
         }
         return Err(e.into());
     }
-    let payload =
-        AgentEventPayload::SecretAnswered { request_id, name, outcome, kept: false, always: false, auto: false, task: None, from: None };
-    manager().log_event(&session_id, item.harness, payload, &sink).await?;
-    open.remove(at);
+    let ids: Vec<String> = handed.iter().map(|h| h.request_id.clone()).collect();
+    for h in handed {
+        let payload = AgentEventPayload::SecretAnswered {
+            request_id: h.request_id,
+            name: h.name,
+            outcome: h.outcome,
+            kept: false,
+            always: false,
+            auto: false,
+            task: None,
+            from: None,
+        };
+        manager().log_event(&session_id, item.harness, payload, &sink).await?;
+    }
+    open.retain(|e| !(e.session_id == session_id && card_of(e).is_some_and(|(id, _)| ids.contains(&id.to_string()))));
     write_pending(open).await?;
-    Ok(true)
+    Ok(ids)
 }
 
 /// What a bot's task is told of a secret sent from its bot's machine.
@@ -826,16 +1126,6 @@ fn bot_prompt(name: &str, path: &Path) -> String {
          Never print, echo or log the value, never copy it into another file, a commit or a message, and never ask the user for it in chat. \
          Carry on with what you needed it for."
     )
-}
-
-/// A relayed card's answer, as the reader gave it.
-#[cfg(any(feature = "serve", feature = "desktop"))]
-struct Relayed {
-    value: Option<String>,
-    keep: bool,
-    use_saved: bool,
-    always: bool,
-    from: Option<String>,
 }
 
 /// The bot's server, given a task's ask collected from `saved`: an
@@ -916,6 +1206,7 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
         saved_names: names,
         bot: false,
         task: Some(task),
+        group: ask.group,
     };
     let event = manager().log_event(&chat_item.session_id, chat_item.harness, payload, app).await?;
     open.push(event);
@@ -927,16 +1218,32 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
 /// Answers whether the task still held the ask and took it.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn send_to_task(task: &crate::events::SecretTask, value: Option<String>) -> Result<bool, String> {
+    let one = Delivery { request_id: task.request_id.clone(), value };
+    Ok(!send_many_to_task(task, vec![one]).await?.is_empty())
+}
+
+/// Several of one task's asks answered at once go as one
+/// `secret_deliver_many`, so the task hears of them in one prompt. One alone
+/// goes as `secret_deliver`, which every task's server knows. Answers the
+/// request ids the task still held and took.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn send_many_to_task(task: &crate::events::SecretTask, mut deliveries: Vec<Delivery>) -> Result<Vec<String>, String> {
     let machines = crate::machines::load().await;
     let saved = machines
         .iter()
         .find(|m| m.id == task.machine_id)
         .ok_or_else(|| format!("{} is no longer one of this machine's machines", task.machine))?;
-    let args = serde_json::json!({ "sessionId": task.session_id, "requestId": task.request_id, "value": value });
-    let took = crate::machines::call_private(saved, "secret_deliver", args).await?.as_bool() == Some(true);
-    if took {
-        SENT.lock().unwrap().push((task.machine_id.clone(), task.request_id.clone()));
-    }
+    let took: Vec<String> = if deliveries.len() == 1 {
+        let Delivery { request_id, value } = deliveries.remove(0);
+        let args = serde_json::json!({ "sessionId": task.session_id, "requestId": request_id, "value": value });
+        let took = crate::machines::call_private(saved, "secret_deliver", args).await?.as_bool() == Some(true);
+        took.then_some(request_id).into_iter().collect()
+    } else {
+        let args = serde_json::json!({ "sessionId": task.session_id, "answers": deliveries });
+        let answer = crate::machines::call_private(saved, "secret_deliver_many", args).await?;
+        serde_json::from_value(answer).unwrap_or_default()
+    };
+    SENT.lock().unwrap().extend(took.iter().map(|r| (task.machine_id.clone(), r.clone())));
     Ok(took)
 }
 
@@ -983,65 +1290,79 @@ async fn close_silently(card: &AgentEvent, app: &Sink) -> bool {
     }
 }
 
-/// The reader answered a card relayed from a task on another machine: the
-/// value is kept here where asked (this is the bot's machine, its vault),
-/// and sent to the task's machine as a one-time file.
+/// The reader answered `cards`, all relayed into this chat from one task on
+/// another machine: values are kept here where asked (this is the bot's
+/// machine, its vault), and sent to the task's machine as one-time files.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-async fn answer_relayed(
-    chat: &str,
-    request_id: &str,
-    name: &str,
-    task: crate::events::SecretTask,
-    answer: Relayed,
-    sink: &Sink,
-) -> Result<(), Fail> {
-    let Relayed { value, keep, use_saved, always, from } = answer;
-    let used = from.unwrap_or_else(|| name.to_string());
-    let (value, outcome) = match value {
-        _ if use_saved => {
+async fn answer_relayed(chat: &str, cards: Vec<Answered>, sink: &Sink) -> Result<(), Fail> {
+    let several = cards.len() > 1;
+    let mut sent = Vec::new();
+    for Answered { name, task, reply } in cards {
+        let Some(task) = task else { continue };
+        let used = reply.from.clone().unwrap_or_else(|| name.clone());
+        let (value, outcome) = if reply.use_saved {
             let path = saved_path(&used).await?.with_context(|| format!("{used} is no longer saved here; paste it instead"))?;
-            set_alias(name, Some(&used)).await?;
             (Some(tokio::fs::read_to_string(path).await.map_err(anyhow::Error::from)?), SecretOutcome::Used)
-        }
-        Some(value) => {
-            let value = tidy_value(&value)?;
-            remember(&value);
-            (Some(value), SecretOutcome::Saved)
-        }
-        None => (None, SecretOutcome::Declined),
-    };
+        } else if let Some(value) = &reply.value {
+            (Some(field_value(value, &name, several)?), SecretOutcome::Saved)
+        } else {
+            (None, SecretOutcome::Declined)
+        };
+        sent.push((name, task, reply, used, value, outcome));
+    }
+    let Some(first) = sent.first().map(|s| s.1.clone()) else { return Ok(()) };
+    // Each ask under the task's own id for it, which its server finds it by.
+    let deliveries = sent.iter().map(|(_, task, _, _, value, _)| Delivery { request_id: task.request_id.clone(), value: value.clone() }).collect();
     // Sent before anything is kept or logged, so a machine that does not
     // answer leaves the card open to retry. One whose task stopped waiting
     // took nothing: the card stays to say so, and the next collect closes it.
-    if !send_to_task(&task, value.clone()).await.map_err(anyhow::Error::msg)? {
-        return Err(anyhow::anyhow!("{} is no longer waiting on this, so nothing was sent", task.title).into());
-    }
-    let kept = match (&value, outcome) {
-        (Some(v), SecretOutcome::Saved) if keep => {
-            write_private(dir(Some("saved")).await?.join(name), v.clone()).await?;
-            true
-        }
-        (_, SecretOutcome::Used) => true,
-        _ => false,
-    };
-    let always = always && kept;
-    let used = if outcome == SecretOutcome::Used { used } else { name.to_string() };
-    if always {
-        set_always(&used, true).await?;
+    let took = send_many_to_task(&first, deliveries).await.map_err(anyhow::Error::msg)?;
+    if took.is_empty() {
+        return Err(anyhow::anyhow!("{} is no longer waiting on this, so nothing was sent", first.title).into());
     }
     let item = store::get_session_index_item(chat).await?.context("no such session")?;
-    let payload = AgentEventPayload::SecretAnswered {
-        request_id: request_id.to_string(),
-        name: name.to_string(),
-        outcome,
-        kept,
-        always,
-        auto: false,
-        from: (used != name).then_some(used),
-        task: Some(task),
-    };
-    manager().log_event(chat, item.harness, payload, sink).await?;
-    if kept {
+    let mut any_kept = false;
+    for (name, task, reply, used, value, outcome) in sent {
+        // A field its task let go meanwhile went nowhere: closed without a row.
+        if !took.contains(&task.request_id) {
+            let payload = closed(&reply.request_id, &name, SecretOutcome::Replaced, Some(task));
+            manager().log_event(chat, item.harness, payload, sink).await?;
+            continue;
+        }
+        if outcome == SecretOutcome::Used {
+            set_alias(&name, Some(&used)).await?;
+        }
+        let kept = match (&value, outcome) {
+            (Some(v), SecretOutcome::Saved) => {
+                remember(v);
+                let keep = reply.keep || reply.always;
+                if keep {
+                    write_private(dir(Some("saved")).await?.join(&name), v.clone()).await?;
+                }
+                keep
+            }
+            (_, SecretOutcome::Used) => true,
+            _ => false,
+        };
+        any_kept |= kept;
+        let always = reply.always && kept;
+        let used = if outcome == SecretOutcome::Used { used } else { name.clone() };
+        if always {
+            set_always(&used, true).await?;
+        }
+        let payload = AgentEventPayload::SecretAnswered {
+            request_id: reply.request_id,
+            from: (used != name).then_some(used),
+            name,
+            outcome,
+            kept,
+            always,
+            auto: false,
+            task: Some(task),
+        };
+        manager().log_event(chat, item.harness, payload, sink).await?;
+    }
+    if any_kept {
         sink.emit(SECRETS_CHANGED, ()).ok();
     }
     Ok(())
@@ -1103,6 +1424,7 @@ mod tests {
                 closest: None,
                 bot,
                 task,
+                group: None,
             },
         }
     }
@@ -1176,6 +1498,61 @@ mod tests {
         assert!(kept.contains("one click"));
         assert!(saved_prompt("GH_TOKEN", Path::new("/p"), true, true).contains("without asking"));
         assert!(declined_prompt("GH_TOKEN").contains("Don't ask for it in chat"));
+    }
+
+    fn handed(name: &str, path: Option<&str>, kept: bool, always: bool) -> Handed {
+        let mut h = Handed::declined("r".into(), name.into());
+        h.path = path.map(PathBuf::from);
+        (h.kept, h.always) = (kept, always);
+        h
+    }
+
+    #[test]
+    fn several_answered_in_one_prompt_name_every_file() {
+        let given = [
+            handed("R2_ACCOUNT_ID", Some("/s/once/R2_ACCOUNT_ID-1"), false, false),
+            handed("R2_ACCESS_KEY_ID", Some("/s/saved/R2_ACCESS_KEY_ID"), true, false),
+            handed("R2_SECRET_ACCESS_KEY", Some("/s/saved/R2_SECRET_ACCESS_KEY"), true, true),
+        ];
+        let prompt = several_prompt(&given, false);
+        assert!(prompt.starts_with("The user gave you R2_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY through Wain's secret card"));
+        assert!(prompt.contains("- R2_ACCOUNT_ID: /s/once/R2_ACCOUNT_ID-1 (one-time"));
+        assert!(prompt.contains("- R2_ACCESS_KEY_ID: /s/saved/R2_ACCESS_KEY_ID (saved on this machine:"));
+        assert!(prompt.contains("R2_SECRET_ACCESS_KEY (saved on this machine, and agents may use it without asking"));
+        assert!(prompt.contains("R2_ACCOUNT_ID=\"$(cat /s/once/R2_ACCOUNT_ID-1)\" R2_ACCESS_KEY_ID=\"$(cat /s/saved/R2_ACCESS_KEY_ID)\""));
+        assert!(!prompt.contains("declined"));
+
+        let bot = several_prompt(&given, true);
+        assert!(bot.contains("from your bot's machine"));
+        assert_eq!(bot.matches("one-time: deleted after 24 hours").count(), 3, "a task's copies are all one-time");
+
+        let declined = [handed("A", None, false, false), handed("B", None, false, false)];
+        assert!(several_prompt(&declined, false).starts_with("The user declined the secret card for A and B. Don't ask for them in chat."));
+        let mixed = [handed("A", Some("/a"), false, false), handed("B", None, false, false)];
+        assert!(several_prompt(&mixed, false).contains("They declined B: don't ask for it in chat."));
+    }
+
+    #[test]
+    fn a_wrong_field_is_named_only_among_several() {
+        assert_eq!(field_value("  v  ", "A", true).unwrap(), "v");
+        assert_eq!(field_value(" ", "R2_BUCKET", true).unwrap_err().to_string(), "R2_BUCKET: paste the value first");
+        assert_eq!(field_value(" ", "R2_BUCKET", false).unwrap_err().to_string(), "paste the value first");
+    }
+
+    #[test]
+    fn a_card_of_several_alerts_once() {
+        let group = uuid::Uuid::new_v4().to_string();
+        assert!(first_of_group(&group));
+        assert!(!first_of_group(&group), "the card's second name");
+        assert!(first_of_group(&uuid::Uuid::new_v4().to_string()), "another card");
+    }
+
+    #[test]
+    fn a_reply_reads_the_wire_shape() {
+        let declined: SecretReply = serde_json::from_str(r#"{"requestId":"a"}"#).unwrap();
+        assert!(declined.value.is_none() && !declined.use_saved && !declined.keep);
+        let saved: SecretReply = serde_json::from_str(r#"{"requestId":"b","useSaved":true,"always":true,"from":"GH"}"#).unwrap();
+        assert!(saved.use_saved && saved.always && saved.from.as_deref() == Some("GH"));
     }
 
     #[tokio::test]
