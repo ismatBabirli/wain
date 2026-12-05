@@ -550,15 +550,17 @@ function App() {
 
 
   /// Sends what the composer holds, as Enter would: the no-base notice's
-  /// Start anyway.
+  /// Start anyway. Hands over before clearing, as the composer's own submit
+  /// does, so an open draft is closed before the clear could autosave over it.
   const sendComposer = () => {
-    const trayKey = attachmentKey(selectedSessionId, composerCwd);
+    if (sendHeld) return;
+    const trayKey = attachmentKey(composerKey, composerCwd);
     const text = readDraft(composerKey).trim();
     const attachments = readAttachments(trayKey);
     if (!text && !attachments.length) return;
+    void sendFromComposer(text, attachments);
     writeDraft(composerKey, "");
     clearAttachments(trayKey);
-    void sendFromComposer(text, attachments);
   };
 
   // ⌘S inside a draft has nothing to do, so the "Changes auto-saved" hint

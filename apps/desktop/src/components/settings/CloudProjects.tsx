@@ -1019,6 +1019,8 @@ function AppRows({
 /// A build or test command drawn as text, edited in place and saved when left.
 function CommandField({ value, label, dim, canEdit, onSave }: { value: string; label: string; dim: boolean; canEdit: boolean; onSave: (value: string) => void }) {
   const [text, setText] = useState(value);
+  // Escape's blur runs before the reset renders, so it must not save the edit.
+  const cancelled = useRef(false);
   useEffect(() => setText(value), [value]);
   const look = cn("min-w-0 flex-1 font-mono text-xs leading-4", dim ? "text-muted-foreground" : "text-foreground");
   if (!canEdit) return <span className={cn(look, "truncate")}>{value || <span className="text-muted-foreground">none</span>}</span>;
@@ -1026,10 +1028,14 @@ function CommandField({ value, label, dim, canEdit, onSave }: { value: string; l
     <input
       value={text}
       onChange={(e) => setText(e.target.value)}
-      onBlur={() => text.trim() !== value && onSave(text.trim())}
+      onBlur={() => {
+        if (cancelled.current) cancelled.current = false;
+        else if (text.trim() !== value) onSave(text.trim());
+      }}
       onKeyDown={(e) => {
         if (e.key === "Enter") e.currentTarget.blur();
         if (e.key === "Escape") {
+          cancelled.current = true;
           setText(value);
           e.currentTarget.blur();
         }
