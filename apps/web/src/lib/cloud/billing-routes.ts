@@ -2,6 +2,7 @@ import { auth } from "@/lib/auth";
 import { pool } from "@/lib/db";
 import { bearer, userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
+import { cloudOpenTo } from "./access.ts";
 import { buy, portal } from "./checkout.ts";
 import { error } from "./cloud.ts";
 import { type Dodo, DodoError, dodoFromEnv, verifyWebhook } from "./dodo.ts";
@@ -28,9 +29,9 @@ async function answer(work: () => Promise<unknown>): Promise<Response> {
 }
 
 /// Wraps a route the site's Billing page posts to, signed in with the site's
-/// own session: 404 where payments aren't set up, 401 signed out. JSON only,
-/// which a cross-site form can't send, so a page elsewhere can't buy with
-/// the reader's cookie.
+/// own session: 404 where payments aren't set up or Cloud isn't open to the
+/// account, 401 signed out. JSON only, which a cross-site form can't send, so
+/// a page elsewhere can't buy with the reader's cookie.
 function siteRoute(handler: (dodo: Dodo, userId: string, orgId: string, body: unknown, origin: string) => Promise<unknown>) {
   return async (req: Request, ctx: { params: Promise<{ org: string }> }) => {
     const dodo = dodoFromEnv();
@@ -38,6 +39,7 @@ function siteRoute(handler: (dodo: Dodo, userId: string, orgId: string, body: un
     if (!req.headers.get("content-type")?.startsWith("application/json")) return error(415, "json_only");
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session) return error(401, "unauthorized");
+    if (!cloudOpenTo(session.user.email)) return new Response(null, { status: 404 });
     const { org } = await ctx.params;
     const body = await req.json().catch(() => null);
     return answer(() => handler(dodo, session.user.id, org, body, requestOrigin(req)));
@@ -50,11 +52,13 @@ export const checkoutRoute = siteRoute((dodo, userId, orgId, body, origin) => bu
 /// Dodo's customer portal for the org's payment method and invoices.
 export const portalRoute = siteRoute((dodo, userId, orgId, _body, origin) => portal(dodo, userId, orgId, origin));
 
-/// Settings → Cloud's plan card, for any member, with the app's own sign-in.
+/// Settings → Cloud's plan card, for any member, with the app's own sign-in;
+/// 404 where Cloud isn't open to the account.
 export async function summaryRoute(req: Request, ctx: { params: Promise<{ org: string }> }) {
   const token = bearer(req);
   const user = token ? await userForAppToken(token, pool, req) : null;
   if (!user) return error(401, "unauthorized");
+  if (!cloudOpenTo(user.email)) return new Response(null, { status: 404 });
   const { org } = await ctx.params;
   return answer(() => planSummary(user.id, org));
 }

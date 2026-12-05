@@ -4,6 +4,7 @@ import { pool } from "@/lib/db";
 import { appKindFor, userForAppToken } from "@/lib/link";
 import { requestOrigin } from "@/lib/origin";
 import { DEFAULT_MACHINE } from "@/lib/plans";
+import { cloudOpenTo } from "./access.ts";
 import { countKeySignIn, listAccounts, machineKeys, removeKey, saveKey, setWay, signInReport } from "./accounts.ts";
 import { BOAT_API, BOAT_OAUTH } from "./boat.ts";
 import {
@@ -64,8 +65,8 @@ function boatFromEnv(): BoatSetup {
 }
 
 /// Wraps a route the signed-in app calls with its own `app_session`
-/// credential: 404 where Cloud isn't set up, 401 signed out, and a refusal
-/// turned into its answer.
+/// credential: 404 where Cloud isn't set up or isn't open to the account,
+/// 401 signed out, and a refusal turned into its answer.
 function userRoute<P>(handler: (req: Request, cloud: Cloud, userId: string, params: P) => Promise<unknown>) {
   return async (req: Request, ctx: { params: Promise<P> }) => {
     const cloud = cloudFromEnv();
@@ -73,6 +74,7 @@ function userRoute<P>(handler: (req: Request, cloud: Cloud, userId: string, para
     const token = bearer(req);
     const user = token ? await userForAppToken(token, pool, req) : null;
     if (!user) return error(401, "unauthorized");
+    if (!cloudOpenTo(user.email)) return new Response(null, { status: 404 });
     const params = (await ctx?.params) ?? ({} as P);
     return answer(cloud.provider.name, async () => Response.json(await handler(req, cloud, user.id, params)));
   };
@@ -185,6 +187,7 @@ export async function boatStartRoute(req: Request) {
     const next = `/api/cloud/boat/start?${new URLSearchParams({ state })}`;
     return Response.redirect(`${requestOrigin(req)}/login?${new URLSearchParams({ next })}`, 303);
   }
+  if (!cloudOpenTo(session.user.email)) return new Response(null, { status: 404 });
   const to = await boatAuthorize(cloud, state, session.user.id);
   return "url" in to ? Response.redirect(to.url, 303) : landing(req, to);
 }
@@ -196,6 +199,7 @@ export async function boatCallbackRoute(req: Request) {
   if (!cloud) return new Response(null, { status: 404 });
   const session = await auth.api.getSession({ headers: req.headers });
   if (!session) return landing(req, { boat: "failed", reason: "signed_out" });
+  if (!cloudOpenTo(session.user.email)) return new Response(null, { status: 404 });
   return landing(req, await boatCallback(cloud, new URL(req.url).searchParams, session.user.id, req.headers));
 }
 

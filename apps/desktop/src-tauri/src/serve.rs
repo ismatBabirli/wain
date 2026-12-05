@@ -2555,6 +2555,13 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         account_sign_in_cancel() => ok(crate::wain_account::cancel(sink).await);
         account_reachable() => ok(crate::wain_account::reachable().await);
         account_sign_out() => crate::wain_account::sign_out(sink).await;
+        // Settings → Cloud (#254): the reader's Wain orgs and each one's GitHub
+        // card, asked of wainhq.com with this server's sign-in.
+        cloud_orgs() => crate::cloud_settings::orgs().await;
+        cloud_github(org: String) => crate::cloud_settings::github(org).await;
+        cloud_github_connect(org: String) => crate::cloud_settings::connect(org).await;
+        cloud_github_disconnect(org: String, owner: i64) => crate::cloud_settings::disconnect(org, owner).await;
+        cloud_github_repos(org: String, owner: i64) => crate::cloud_settings::repos(org, owner).await;
         read_doc(path: String) => crate::docs::read_doc(path).await;
         save_doc(path: String, text: String, expect: Option<String>) => crate::docs::save_doc(path, text, expect).await;
         watch_docs(scope: String, paths: Vec<String>) => {
