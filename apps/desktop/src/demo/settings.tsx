@@ -25,6 +25,9 @@ import "../App.css";
 /// Plans and spend (#255): `?plan=plus|try|low|credit|out|ending|lapse7|lapse1|deleted`
 /// picks the shown org's plan card, dated off today; `try` reads best with
 /// `?org=side` and `low` with `?org=chatale`, as their boards are drawn.
+/// Bots on Cloud (#258): `?bots=1` adds two bots' Cloud machines, on Servers
+/// and Cloud's Bots card; `?bots=deletes` and `?bots=deleted` are the card a
+/// week before its machine's deletion and after it.
 /// Your own Boat (#260): `?boat=none|connected|tasks|key_refused|sign_in_ended|unreachable`,
 /// none by default; `tasks` has two tasks with machines there, for Remove's
 /// dialog. A key not starting `boat_` is refused, for the key dialog's error.
@@ -97,17 +100,57 @@ const server = (id: string, name: string, kind: ServerKind, extra: Partial<Serve
   botTemplates: true,
   alerts: true,
   kind,
+  cloudBot: false,
   cloudMachine: null,
   cloudListedAt: null,
   ...extra,
 });
 
 const LOCAL_INFO = server("local", "Ismat's MacBook Pro", "mac", { url: "", app: true });
+const botsShown = params.get("bots");
+const botLine =
+  botsShown === "deletes"
+    ? { kind: "deletes", text: "Plorigo has no Cloud plan or credit. Designer's Cloud machine will be deleted on 31 Jan." }
+    : botsShown === "deleted"
+      ? { kind: "deleted", text: "Designer's Cloud machine was deleted on 31 Jan: Plorigo had no Cloud plan or credit for 30 days." }
+      : null;
+/// A bot's own Cloud machine as This Mac's server lists it.
+const botServer = (id: string, name: string, phase: string, size: string, seconds: number, cents: number) =>
+  server(id, `${name} on Cloud`, "linux", {
+    cloudBot: true,
+    cloudListedAt: Date.now(),
+    cloudMachine: {
+      id: `m-${id}`,
+      repo: "",
+      host: "cloud",
+      unreachable: null,
+      size,
+      state: phase === "awake" ? "running" : "stopped",
+      phase,
+      pausedFor: phase === "paused" ? "idle" : null,
+      seconds,
+      cents,
+      perHourCents: 10,
+      org: { id: "o1", name: "Acme" },
+      deletesAt: null,
+      deletedAt: null,
+      deletedFor: null,
+      bot: { name, line: id === "designer" ? botLine : null },
+    },
+  });
+const BOT_SERVERS = !botsShown
+  ? []
+  : botsShown === "1"
+    ? [botServer("designer", "Designer", "awake", "4cpu-8gb", 31 * 3600, 310), botServer("docs", "Docs", "paused", "2cpu-4gb", 12 * 3600, 60)]
+    : [botServer("designer", "Designer", botsShown === "deleted" ? "deleted" : "paused", "4cpu-8gb", 0, 0)];
 const REMOTES = [
   server("build", "build-box", "linux", { ssh: "ssh build-box" }),
   server("studio", "Studio Mac", "mac", { url: "wss://studio.opentunnel.xyz" }),
   server("win", "Windows PC", "windows", { status: "disconnected", error: "Not reachable" }),
+  ...BOT_SERVERS,
 ];
+const AVATARS: Record<string, { shape: string; hue: number }> = { designer: { shape: "round", hue: 80 }, docs: { shape: "round", hue: 340 } };
+const SINCE: Record<string, string> = { "1": "2026-12-01", deletes: "2027-01-01", deleted: "2027-02-01" };
 const ACME = { id: "o1", name: "Acme", slug: "acme" };
 const SIDE = { id: "o2", name: "Side project", slug: "side" };
 const ORG_OF: Record<string, typeof ACME | null> = withOrgs
@@ -432,6 +475,55 @@ mockIPC(async (cmd, args) => {
       return (boatState = { ...boatState, boat: null });
     case "cloud_github":
       return CLOUD_CARDS[String(call.args.org)];
+    case "cloud_info":
+      return { on: true, error: null };
+    case "cloud_state":
+      return {
+        signedIn: true,
+        sizes: [
+          { id: "2cpu-4gb", name: "Small", vcpu: 2, memoryGb: 4, perHourCents: 5 },
+          { id: "4cpu-8gb", name: "Medium", vcpu: 4, memoryGb: 8, perHourCents: 10 },
+          { id: "8cpu-16gb", name: "Large", vcpu: 8, memoryGb: 16, perHourCents: 20 },
+          { id: "16cpu-32gb", name: "Extra large", vcpu: 16, memoryGb: 32, perHourCents: 40 },
+        ],
+        defaultSize: "4cpu-8gb",
+        lastSize: null,
+        orgs: CLOUD_ORGS.map((o) => ({
+          ...o,
+          plan: { id: "plus", name: "Plus" },
+          trial: { open: false, on: false },
+          leftCents: 3120,
+          awake: 1,
+          awakeCap: 10,
+          largest: "8cpu-16gb",
+          blocked: { "16cpu-32gb": "Pro" },
+          refused: null,
+          bots: true,
+          botSize: "4cpu-8gb",
+        })),
+        repo: null,
+      };
+    case "cloud_org_bots":
+      if (!botsShown) throw "Not found";
+      return {
+        defaultSize: "4cpu-8gb",
+        manage: cloud !== "member",
+        since: `${SINCE[botsShown]}T00:00:00.000Z`,
+        bots: BOT_SERVERS.map((s) => ({
+          id: s.cloudMachine!.id,
+          name: s.cloudMachine!.bot!.name,
+          avatar: AVATARS[s.id],
+          size: s.cloudMachine!.size,
+          phase: s.cloudMachine!.phase,
+          pausedFor: s.cloudMachine!.pausedFor,
+          line: s.cloudMachine!.bot!.line,
+          seconds: s.cloudMachine!.seconds,
+          cents: s.cloudMachine!.cents,
+          mine: true,
+        })),
+      };
+    case "set_cloud_bot_size":
+      return { defaultSize: call.args.size };
     case "cloud_github_repos":
       return CLOUD_REPOS[Number(call.args.owner)];
     case "cloud_github_connect":

@@ -2,15 +2,18 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
+import { BotMachinePickers } from "@/components/BotCloudPickers";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { swatch } from "@/lib/botAvatar";
 import { BOT_TEMPLATES, templateServer, templatesBlocked, type BotTemplate } from "@/lib/botTemplates";
 import { refreshBots, useBots } from "@/lib/bots";
+import { useBotCloudState } from "@/lib/cloud";
+import { botCloudShown, type BotCloudPick, type CloudBotAsk } from "@/lib/cloudBots";
 import { useServers } from "@/lib/servers";
-import { invoke } from "@/lib/transport";
+import { invoke, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
-import type { Bot } from "@/types/events";
+import type { Bot, Harness } from "@/types/events";
 
 /// New bot's two ways in (#192): the template gallery, or the blank bot's
 /// dialog. Add makes the bot at once, with no form, on the server where the
@@ -20,18 +23,30 @@ export default function NewBotChoices({
   onOpenChange,
   onScratch,
   onAdded,
+  harness,
+  onCloudAdd,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onScratch: () => void;
   onAdded: (bot: Bot) => void;
+  /// The agent a template bot's chat starts on, for its Cloud start's steps.
+  harness: Harness;
+  /// Add with Cloud picked (#258): the dialog closes, and the start runs in
+  /// the bot's own chat.
+  onCloudAdd: (ask: Omit<CloudBotAsk, "key">) => void;
 }) {
   const [gallery, setGallery] = useState(false);
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const server = templateServer(useBots());
+  const fallback = templateServer(useBots());
   useServers();
-  const blocked = templatesBlocked(server);
+  const [picked, setPicked] = useState<ServerId | null>(null);
+  const server = picked ?? fallback;
+  const cloudState = useBotCloudState();
+  const offersCloud = botCloudShown(cloudState) ? cloudState : null;
+  const [cloud, setCloud] = useState<BotCloudPick | null>(null);
+  const blocked = templatesBlocked(fallback);
 
   // Reset on opening, not on closing: a reset at close swaps the gallery for
   // the choices while the dialog is still fading out.
@@ -41,6 +56,8 @@ export default function NewBotChoices({
     if (open) {
       setGallery(false);
       setError(null);
+      setPicked(null);
+      setCloud(null);
     }
   }
 
@@ -50,6 +67,13 @@ export default function NewBotChoices({
   // disabled while one is in flight, so a second click makes no second bot.
   const add = async (template: BotTemplate) => {
     if (adding) return;
+    if (cloud) {
+      close();
+      onCloudAdd({ name: template.name, avatar: template.avatar, pick: cloud, template: template.id, harness });
+      return;
+    }
+    const why = templatesBlocked(server);
+    if (why) return setError(why);
     setAdding(template.id);
     setError(null);
     try {
@@ -75,6 +99,24 @@ export default function NewBotChoices({
           <TemplateGallery
             adding={adding}
             error={error}
+            machine={
+              offersCloud && (
+                <div className="flex items-center gap-2.5">
+                  <span className="text-ui text-muted-foreground">Runs on</span>
+                  <span className="flex min-w-0 items-center gap-0.5">
+                    <BotMachinePickers
+                      state={offersCloud}
+                      server={server}
+                      onServerChange={setPicked}
+                      cloud={cloud}
+                      onCloudChange={setCloud}
+                      disabled={!!adding}
+                    />
+                  </span>
+                  {cloud && <span className="ml-auto text-ui text-muted-foreground">Each bot gets its own machine</span>}
+                </div>
+              )
+            }
             onAdd={(t) => void add(t)}
             onBack={() => {
               setGallery(false);
@@ -116,12 +158,15 @@ export default function NewBotChoices({
 export function TemplateGallery({
   adding,
   error,
+  machine,
   onAdd,
   onBack,
 }: {
   /// The template whose Add is in flight, which holds every Add.
   adding: string | null;
   error: string | null;
+  /// Where the bot runs, with Wain Cloud among the choices (#258).
+  machine?: ReactNode;
   onAdd: (template: BotTemplate) => void;
   onBack: () => void;
 }) {
@@ -139,6 +184,7 @@ export function TemplateGallery({
         </button>
         <DialogTitle className="text-lg leading-6 font-semibold">Bot templates</DialogTitle>
       </div>
+      {machine}
       <div className="flex gap-3">
         {BOT_TEMPLATES.map((t) => (
           <div

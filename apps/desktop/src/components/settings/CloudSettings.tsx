@@ -2,6 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { BotsSection } from "@/components/settings/CloudBots";
 import { BoatSection } from "@/components/settings/CloudBoat";
 import { PlanSection, UsageSection } from "@/components/settings/CloudBilling";
 import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
@@ -122,6 +123,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       </SettingsHeaderAction>
       {plan && <PlanSection summary={plan} site={orgs.siteUrl} slug={org.slug} />}
       {plan?.usage && plan.usage.totalCents > 0 && <UsageSection usage={plan.usage} />}
+      <BotsSection org={org} clock={orgs} />
       <SettingsSection title="GitHub">
         {shown ? (
           <GithubRows card={shown} org={org} orgs={orgs} onChanged={onRefresh} onError={setError} />
