@@ -174,9 +174,10 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         push(Route.CloudSettings)
     }
     // A terminal goes with its chat: an alert or a link that takes the chat off the stack closes it.
+    // A Cloud task's sign-in terminal goes with its start, which has no chat yet (#257).
     LaunchedEffect(stack.toList()) {
         val shown = store.terminals.shown ?: return@LaunchedEffect
-        if (stack.none { it is Route.Session && it.key == shown.first }) store.terminals.shown = null
+        if (stack.none { (it is Route.Session && it.key == shown.first) || (it is Route.CloudStart && it.id == shown.first.id) }) store.terminals.shown = null
     }
     LaunchedEffect(stack.last()) {
         Push.viewing = (stack.last() as? Route.Session)?.key

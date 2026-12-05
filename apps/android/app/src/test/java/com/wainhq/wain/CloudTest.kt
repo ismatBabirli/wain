@@ -1,7 +1,11 @@
 package com.wainhq.wain
 
 import androidx.compose.ui.text.LinkAnnotation
+import com.wainhq.wain.model.AgentSignIn
 import com.wainhq.wain.model.BotItem
+import com.wainhq.wain.model.CloudAccounts
+import com.wainhq.wain.model.SignInEnded
+import com.wainhq.wain.model.SignInStarted
 import com.wainhq.wain.model.botItems
 import com.wainhq.wain.model.buildTurns
 import com.wainhq.wain.ui.CloudOrgs
@@ -16,6 +20,7 @@ import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.wireJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -97,5 +102,50 @@ class CloudTest {
         assertEquals(1, turns.size)
         assertEquals(lost, turns[0].segments.single().cards.single().cloudLost)
         assertTrue(botItems(events).any { it is BotItem.CloudLost && it.lost == lost })
+    }
+
+    // Agent sign-in (#257)
+
+    @Test fun accountsDecodeAndSayHowEachSignsIn() {
+        val answer = decode<CloudAccounts>("""
+        {"accounts":[
+          {"provider":"anthropic","name":"Anthropic","agent":"claude_code","agentName":"Claude","key":{"last4":"4f2a","addedAt":"2026-12-01T10:00:00.000Z"},"way":"key"},
+          {"provider":"openai","name":"OpenAI","agent":"codex","agentName":"Codex","key":null,"way":"machine","aNewerField":1}
+        ]}
+        """)
+        val words = com.wainhq.wain.model.CloudText
+        assertEquals(listOf("API key ····4f2a · in your Vault", "Signs in on each machine"), answer.accounts.map(words::accountLine))
+        assertEquals(
+            "These are yours, not Plorigo's. API keys let your bots' Cloud tasks run without you. Anthropic and OpenAI bill you for them.",
+            words.accountsNote("Plorigo"),
+        )
+        assertTrue(words.accountsNote("Plorigo", boat = true).endsWith("Anthropic and OpenAI bill you for them, and Boat bills you for tasks on your Boat."))
+        assertTrue(words.keyPage("openai").startsWith("https://platform.openai.com/"))
+    }
+
+    @Test fun signInWordsAndAnswers() {
+        val words = com.wainhq.wain.model.CloudText
+        assertEquals("Claude", words.signInName("claude_code"))
+        assertNull("only agents a key serves get a card", words.signInName("grok"))
+        assertEquals("codex", words.program("codex"))
+        assertEquals(
+            "Claude Code on this Cloud machine needs you to sign in. Your sign-in stays on this machine. Wain never sees or keeps it.",
+            words.signInBody("claude_code"),
+        )
+        assertTrue(decode<List<AgentSignIn>>("""[{"harness":"claude_code","way":null,"signingIn":false,"needed":true}]""").single().needed)
+        // No terminal means the agent is already signed in: the message goes.
+        assertNull(decode<SignInStarted>("""{"terminal":null,"url":null}""").terminal)
+        assertEquals("signed_in", decode<SignInEnded>("""{"harness":"claude_code","state":"signed_in","sessionId":"s1"}""").state)
+    }
+
+    /** The signed-in line sits under its turn, as the lost-access line does, and is its own row in a bot's chat. */
+    @Test fun signedInLine() {
+        val events = listOf(
+            event("p", """{"type":"user_message","text":"fix it"}"""),
+            event("l", """{"type":"agent_signed_in","harness":"claude_code"}"""),
+        )
+        assertEquals("claude_code", (events[1].payload as Payload.AgentSignedIn).harness)
+        assertEquals("claude_code", buildTurns(events, busy = false)[0].segments.single().cards.single().signedIn)
+        assertTrue(botItems(events).any { it is BotItem.SignedIn && it.harness == "claude_code" })
     }
 }

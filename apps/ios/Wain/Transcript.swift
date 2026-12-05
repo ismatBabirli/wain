@@ -374,7 +374,7 @@ func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
         // Under the cut turn, never folded; or leading the resumed one, whose prompt draws nothing.
         case .restartCut(let cut) where cut.line() != nil:
             secretLine(e)
-        case .cloudGitHubLost:
+        case .cloudGitHubLost, .agentSignedIn:
             secretLine(e)
         case .notifySet:
             secretLine(e)

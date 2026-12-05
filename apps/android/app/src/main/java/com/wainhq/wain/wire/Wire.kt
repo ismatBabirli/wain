@@ -388,6 +388,8 @@ sealed interface Payload {
     data class NotifySetLine(val set: NotifySet) : Payload
     /** A Cloud machine's GitHub access stopped at a renewal (#254), once per reason. */
     data class CloudGitHubLostLine(val lost: CloudGitHubLost) : Payload
+    /** A Cloud task's agent was signed in on its machine for its first prompt (#257): the harness alone, never anything of the sign-in. */
+    data class AgentSignedIn(val harness: String) : Payload
     data class BackgroundTasks(val tasks: List<BackgroundTask>) : Payload
     /** A subagent or backgrounded shell's lifecycle; which run is on the event's `subagent`. */
     data class SubagentStarted(val agentId: String, val label: String?, val description: String?) : Payload
@@ -477,6 +479,7 @@ sealed interface Payload {
                 ),
             )
             "cloud_github_lost" -> CloudGitHubLostLine(decodeOrNull<CloudGitHubLost>(o) ?: return null)
+            "agent_signed_in" -> AgentSignedIn(o["harness"].str ?: return null)
             "terminal_command" -> TerminalCommand(
                 o["commandId"].str ?: return null, o["terminalId"].str ?: return null, o["terminal"].str ?: "Terminal", o["command"].str ?: return null,
             )

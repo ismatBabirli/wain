@@ -2,6 +2,7 @@ package com.wainhq.wain.model
 
 import java.time.Duration
 import java.time.OffsetDateTime
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 // The built-in terminal on the phone (#271): the iPhone's Terminals.swift.
@@ -33,6 +34,8 @@ data class TerminalInfo(
     val rows: Int = 32,
     val driver: Driver? = null,
     val end: Long = 0,
+    /** A Cloud task's sign-in (#257): the agent's own login, shown to the reader alone and never added to a chat. */
+    @SerialName("private") val isPrivate: Boolean = false,
 ) {
     @Serializable data class Ended(val reason: String = "exit", val code: Int? = null)
     @Serializable data class Running(val text: String = "", val by: String = "user", val since: String = "")
