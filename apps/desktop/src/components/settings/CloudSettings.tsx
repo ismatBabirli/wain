@@ -205,13 +205,13 @@ function GithubRows({
         title="Your GitHub account"
         detail={account ? (account.login ? `Linked as ${account.login}` : "Linked") : "Not linked"}
       >
+        {/* No "Link another account": the site has no way to swap a linked account yet. */}
         {account ? (
-          <RowMenu name="Your GitHub account">
-            {account.login && (
+          account.login && (
+            <RowMenu name="Your GitHub account">
               <DropdownMenuItem onSelect={() => open(`https://github.com/${account.login}`)}>Open on GitHub</DropdownMenuItem>
-            )}
-            <DropdownMenuItem onSelect={() => open(orgs.linkGithubUrl)}>Link another account</DropdownMenuItem>
-          </RowMenu>
+            </RowMenu>
+          )
         ) : (
           <Button size="sm" onClick={() => open(orgs.linkGithubUrl)}>
             Link GitHub
