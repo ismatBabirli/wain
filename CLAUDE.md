@@ -69,7 +69,7 @@ It answers JSON whose `url` is the public link. PNG, JPEG, GIF, WebP up to 20 MB
 
 ## Repo layout
 
-pnpm workspace, four apps, no shared JS package yet — plus two native Swift apps, the Android app, the Linux island, the `wain` CLI and one shared Rust crate outside the workspace.
+pnpm workspace, four apps, no shared JS package yet — plus two native Swift apps, the Android app, the Linux island, the `wain` CLI, the relay and two shared Rust crates outside the workspace.
 
 ```
 apps/desktop/       the Tauri app — everything below this section describe it
@@ -82,7 +82,9 @@ apps/island/        Wain Island, the Mac companion panel: SwiftUI, XcodeGen — 
 apps/island-linux/  Wain Island on Linux and Windows: Rust + GPUI, own crate — read apps/island-linux/PLAN.md
 apps/cli/           the `wain` CLI: own crate, own `cli-v*` release tag
 apps/upload-worker/ `wain upload`'s endpoint: a Cloudflare Worker writing to R2, deployed by hand with wrangler
+apps/relay/         Remote access's blind relay in place of opentunnel, own crate, on Coolify — read apps/relay/README.md
 crates/wain-proto/  the CLI's socket protocol, compiled into the CLI and the app
+crates/wain-relay/  the relay's wire and stream pump, compiled into the relay and wain-serve
 charts/             standalone benchmark chart pages, built by nothing
 ```
 
