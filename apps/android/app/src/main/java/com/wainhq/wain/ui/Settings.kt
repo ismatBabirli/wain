@@ -155,6 +155,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
                 OpenBotRow()
                 SettingsRow("Vault", icon = { Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Secrets) }
             }
+            BotAutoMergeGroup()
             About { pages.add(Page.Licences) }
         }
         Page.Servers -> SettingsPage("Servers", ::pop) {

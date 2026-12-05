@@ -825,7 +825,13 @@ template?: string | null,
  * `{name}` are filled on every read. `None` from the CLI: its maker
  * briefs it.
  */
-opening?: string | null, };
+opening?: string | null, 
+/**
+ * Whether the bot may merge pull requests itself, worked out by
+ * `list_bots` from its agent's own settings and never saved. Absent where
+ * its agent takes no such permission. See [`auto_merge`].
+ */
+autoMerge?: boolean, };
 
 /**
  * A Blobatar face: which silhouette and which hue. Strings and degrees rather
