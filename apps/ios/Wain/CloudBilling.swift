@@ -244,8 +244,7 @@ extension CloudText {
 
     /// "96 h", "40 min" under an hour, and "(8 vCPU)" after it where `size` isn't the default.
     static func hours(_ seconds: Double, size: String? = nil) -> String {
-        let h = Int((seconds / 3600).rounded())
-        let time = h >= 1 ? "\(h) h" : "\(max(1, Int((seconds / 60).rounded()))) min"
+        let time = seconds < 3600 ? "\(max(1, Int((seconds / 60).rounded()))) min" : "\(Int((seconds / 3600).rounded())) h"
         guard let size, size != defaultSize, let cpu = Int(size.prefix { $0.isNumber }) else { return time }
         return "\(time) (\(cpu) vCPU)"
     }
