@@ -1,9 +1,14 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
+import { trackFeature } from "@/lib/analytics";
 import { channel } from "@/lib/channel";
+import { SIGN_IN_NAME } from "@/lib/cloudAccounts";
+import { setPlace, showTerminal } from "@/lib/terminalUi";
+import { adoptTerminal } from "@/lib/terminals";
 import { cloudServer, remoteServers, subscribeServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, qualify, qualifyPaths, type ServerId } from "@/lib/transport";
-import type { Attachment, CloudInfo, CloudMachine, Harness, Project, WorkStatus } from "@/types/events";
+import type { Attachment, CloudInfo, CloudMachine, Harness, Project, TerminalInfo, WorkStatus } from "@/types/events";
 
 /// Wain Cloud (#256): a task can run on a machine of its own, started for it
 /// and paid by the organization holding its repo. The server does the work
@@ -312,6 +317,12 @@ export type CloudStart = {
   /// The machine and checkout once placed, so a Retry after the agent failed
   /// to start reuses them rather than starting another.
   placed: Placed | null;
+  /// The agent waits on the reader's own sign-in on the machine (#257): the
+  /// card asks, its sign-in runs in the task's Terminal tab, or the reader
+  /// declined it and the prompt still waits.
+  signIn: "needed" | "signing_in" | "declined" | null;
+  /// Why Sign in couldn't start, under the card.
+  signInError: string | null;
 };
 
 const startsById = new Map<string, CloudStart>();
@@ -319,10 +330,12 @@ const startsById = new Map<string, CloudStart>();
 const fresh = (state: StepState = "waiting") => ({ state, since: Date.now(), took: null });
 
 /// Opens (or reopens, for Retry) a task's start, every step waiting but the first.
-export function beginStart(start: Omit<CloudStart, "steps" | "error">) {
+export function beginStart(start: Omit<CloudStart, "steps" | "error" | "signIn" | "signInError">) {
   startsById.set(start.sessionId, {
     ...start,
     error: null,
+    signIn: null,
+    signInError: null,
     steps: { machine: fresh("running"), clone: fresh(), agent: fresh() },
   });
   changed.emit();
@@ -371,6 +384,87 @@ export function notePlaced(sessionId: string, placed: Placed) {
   changed.emit();
 }
 
+function patchStart(sessionId: string, patch: Partial<CloudStart>) {
+  const start = startsById.get(sessionId);
+  if (!start) return;
+  startsById.set(sessionId, { ...start, ...patch });
+  changed.emit();
+}
+
+/// One agent's sign-in on a Cloud machine, as `cloud_agent_sign_ins` reads it.
+type AgentSignIn = { harness: Harness; way: "key" | "machine" | null; signingIn: boolean; needed: boolean };
+
+/// Whether `harness` on `machine` can't start a task until the reader signs
+/// it in: no key there and signed out. A status that can't be read asks
+/// nothing; the machine refuses the send itself if it must.
+export async function needsSignIn(machine: ServerId, harness: Harness): Promise<boolean> {
+  if (!SIGN_IN_NAME[harness]) return false;
+  return !!(await signInOf(machine, harness))?.needed;
+}
+
+/// How `harness` signs in on `machine` now, or null where that can't be read.
+async function signInOf(machine: ServerId, harness: Harness): Promise<AgentSignIn | null> {
+  const all = await invoke<AgentSignIn[]>("cloud_agent_sign_ins", {}, machine).catch(() => null);
+  return all?.find((a) => a.harness === harness) ?? null;
+}
+
+/// A connect to `machine`. `agent_sign_in` is never logged, so one sent while
+/// the connection was down is gone: ask again for each start there still
+/// signing in. Signed in sends its prompt (`onSigned`); a login no longer
+/// running puts the card back. A status that can't be read changes nothing.
+export async function recheckSignIns(machine: ServerId, onSigned: (sessionId: string) => void) {
+  for (const start of [...startsById.values()]) {
+    if (start.signIn !== "signing_in" || start.placed?.machine !== machine) continue;
+    const now = await signInOf(machine, start.harness);
+    if (!now || startsById.get(start.sessionId)?.signIn !== "signing_in") continue;
+    if (now.way) onSigned(start.sessionId);
+    else if (!now.signingIn) askSignIn(start.sessionId);
+  }
+}
+
+/// Shows the sign-in card under a held prompt.
+export const askSignIn = (sessionId: string) => patchStart(sessionId, { signIn: "needed", signInError: null });
+
+/// Sign in with Claude (or ChatGPT): starts the agent's own login on the
+/// machine, in a private terminal the task's Terminal tab shows, and opens
+/// Claude's page in the browser. How it ends arrives as `agent_sign_in`. An
+/// agent the machine says is signed in already sends the prompt (`onSigned`).
+export async function startSignIn(sessionId: string, onSigned: (sessionId: string) => void): Promise<void> {
+  const start = startsById.get(sessionId);
+  if (!start?.placed) return;
+  const machine = start.placed.machine;
+  patchStart(sessionId, { signIn: "signing_in", signInError: null });
+  trackFeature("cloud_sign_in_started");
+  try {
+    const { terminal, url } = await invoke<{ terminal: TerminalInfo | null; url: string | null }>(
+      "cloud_agent_sign_in",
+      { harness: start.harness, sessionId },
+      machine,
+    );
+    if (!terminal) return onSigned(sessionId);
+    adoptTerminal(terminal, machine);
+    setPlace(terminal.id, "tab");
+    showTerminal(sessionId, terminal.id);
+    if (url) void openUrl(url).catch(console.error);
+  } catch (e) {
+    patchStart(sessionId, { signIn: "needed", signInError: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/// The card's ×: no sign-in now. The prompt keeps waiting, and the machine
+/// ends a login under way and counts the decline.
+export function declineSignIn(sessionId: string) {
+  const start = startsById.get(sessionId);
+  if (!start) return;
+  patchStart(sessionId, { signIn: "declined", signInError: null });
+  if (start.placed) void invoke("cloud_agent_sign_in_cancel", { harness: start.harness }, start.placed.machine).catch(() => {});
+}
+
+/// A sign-in ended without signing in: the card asks again.
+export function signInEnded(sessionId: string) {
+  if (startsById.get(sessionId)?.signIn === "signing_in") askSignIn(sessionId);
+}
+
 /// The first send landed: the task is an ordinary one from here.
 export function endStart(sessionId: string) {
   if (startsById.delete(sessionId)) changed.emit();
@@ -383,11 +477,12 @@ export function useCloudStart(sessionId: string | null | undefined): CloudStart 
   return useSyncExternalStore(subscribe, () => startOf(sessionId));
 }
 
-/// The agent the prompt `eventId` waits on, while its task's machine starts.
-export function useWaitsOnCloud(eventId: string | undefined): Harness | null {
+/// The start the prompt `eventId` waits on, while its task's machine starts
+/// or its agent waits on a sign-in.
+export function useWaitsOnCloud(eventId: string | undefined): CloudStart | null {
   return useSyncExternalStore(subscribe, () => {
     if (!eventId) return null;
-    for (const start of startsById.values()) if (start.eventId === eventId) return start.harness;
+    for (const start of startsById.values()) if (start.eventId === eventId) return start;
     return null;
   });
 }

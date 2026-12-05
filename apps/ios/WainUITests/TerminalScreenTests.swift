@@ -76,6 +76,48 @@ final class TerminalScreenTests: XCTestCase {
         snap(app, "18-typed")
     }
 
+    /// Touch and hold selects; the menu's Add to chat quotes the lines into the task's reply box (board 20).
+    func testAddToChat() throws {
+        let app = try launch()
+        openTask(app)
+        app.buttons["Terminals"].firstMatch.tap()
+        let tests = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH './test.sh'")).firstMatch
+        XCTAssertTrue(tests.waitForExistence(timeout: 10), "the tests' terminal is not in the list")
+        tests.tap()
+        XCTAssertTrue(app.buttons["Close terminal"].waitForExistence(timeout: 10))
+        sleep(2)
+        // Touch and hold raises the keyboard anyway; up first, the rows hold still.
+        showKeyboard(app)
+        let term = app.descendants(matching: .any)["terminal"].firstMatch
+        // Cells grow with Dynamic Type, as the terminal's text does.
+        let scale = UIFontMetrics(forTextStyle: .body).scaledValue(for: 13).rounded() / 13
+        func cell(_ col: Double, _ row: Double) -> XCUICoordinate {
+            term.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 22 + col * 7.8 * scale, dy: 12 + row * 15.5 * scale))
+        }
+        // Row 4 is test.sh's failing file ("src" its first word), under the prompt, a blank line and two
+        // passing files. At accessibility sizes the lines wrap and the last six rows show: "Tests" on the third.
+        let (word, end, to) = scale > 1.5 ? (cell(2, 2.5), cell(6, 2.5), cell(3, 4.5)) : (cell(4, 4.5), cell(6, 4.5), cell(40, 7.5))
+        word.press(forDuration: 1)
+        let select = menuItem(app, "Select")
+        XCTAssertTrue(select.exists, "touch and hold drew no menu")
+        select.tap()
+        sleep(1)
+        // A pan from the selection's end handle extends it, and lets go onto the menu again.
+        end.press(forDuration: 0.3, thenDragTo: to)
+        sleep(1)
+        let add = menuItem(app, "Add to chat")
+        XCTAssertTrue(add.exists, "the selection's menu has no Add to chat")
+        XCTAssertFalse(app.menuItems["Paste"].exists, "Paste shows over a selection")
+        snap(app, "20-selected")
+        add.tap()
+        let field = app.textViews["composer"].exists ? app.textViews["composer"] : app.textFields["composer"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10), "the chat did not come back")
+        let quoted = (field.value as? String) ?? ""
+        XCTAssertTrue(quoted.hasPrefix("From ./test.sh:\n```\n"), "the reply box holds \(quoted.debugDescription)")
+        sleep(1)
+        snap(app, "20-quoted")
+    }
+
     /// A password the agent's command asks for opens its terminal on its own (board 24).
     func testNeedsYou() throws {
         let app = try launch()
@@ -155,6 +197,18 @@ final class TerminalScreenTests: XCTestCase {
         for _ in 0..<5 where !shiftTab.isHittable { app.swipeUp() }
         XCTAssertTrue(shiftTab.waitForExistence(timeout: 5), "Shift+Tab is not offered")
         snap(app, "26-settings-hidden-keys")
+    }
+
+    /// A menu item. Where large text splits the edit menu, Forward opens the rest as a list of buttons.
+    private func menuItem(_ app: XCUIApplication, _ name: String) -> XCUIElement {
+        let item = app.menuItems[name], listed = app.buttons[name]
+        for _ in 0..<3 {
+            if item.waitForExistence(timeout: 3) { return item }
+            if listed.exists { return listed }
+            guard app.buttons["Forward"].exists else { break }
+            app.buttons["Forward"].tap()
+        }
+        return listed.exists ? listed : item
     }
 
     /// Raises the keyboard and its key row, past the keyboard's own first-run tip.

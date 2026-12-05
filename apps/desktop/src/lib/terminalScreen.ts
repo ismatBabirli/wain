@@ -124,6 +124,9 @@ export class Screen {
       macOptionIsMeta: false,
       rightClickSelectsWord: false,
       drawBoldTextInBrightColors: false,
+      // OSC 8 links, as Claude Code prints its sign-in page (#257): opened
+      // where every other link here is, never through window.open.
+      linkHandler: { activate: (_e, url) => host.openLink(url) },
     });
     this.term.loadAddon(this.fit);
     this.term.loadAddon(new Unicode11Addon());

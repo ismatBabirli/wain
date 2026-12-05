@@ -2,7 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { CardRow, IconTile, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
+import { CardRow, IconTile } from "@/components/settings/SettingsCard";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -21,10 +21,11 @@ const open = (url: string) => void openUrl(url).catch(console.error);
 
 /// Settings → Cloud → Your accounts (#260): the reader's own Boat, which
 /// runs their tasks' machines and bills them, the same whichever org's page
-/// is open. Drawn to the "Cloud 7 · Your own Boat" boards in Paper ("Wain —
-/// Design System" › Desktop). Draws nothing until the site answers, and
-/// nothing where it won't (Cloud not open to the account).
-export function BoatSection({ orgName }: { orgName: string }) {
+/// is open. A row of that card, after the agents' accounts. Drawn to the
+/// "Cloud 7 · Your own Boat" boards in Paper ("Wain — Design System" ›
+/// Desktop). Draws nothing until the site answers, and nothing where it
+/// won't (Cloud not open to the account).
+export function BoatRow() {
   const state = useBoat();
   const [dialog, setDialog] = useState<"key" | "remove" | null>(null);
   const [busy, setBusy] = useState<"test" | "remove" | "connect" | null>(null);
@@ -67,60 +68,55 @@ export function BoatSection({ orgName }: { orgName: string }) {
   const again = () => (account?.way === "sign_in" ? signIn() : setDialog("key"));
 
   return (
-    <SettingsSection
-      title="Your accounts"
-      action={<span className="text-xs text-muted-foreground">These are yours, not {orgName}'s.</span>}
-    >
-      <SettingsCard>
-        <CardRow
-          icon={
-            <IconTile>
-              <BoatIcon />
-            </IconTile>
-          }
-          title="Boat"
-          detail={detailOf(account)}
-          below={error && <p className="text-ui text-destructive">{error}</p>}
-        >
-          <span className="flex items-center gap-3">
-          {!account ? (
-            <>
-              <Button variant="outline" size="sm" onClick={() => setDialog("key")}>
-                Use an API key
+    <>
+      <CardRow
+        icon={
+          <IconTile>
+            <BoatIcon />
+          </IconTile>
+        }
+        title="Boat"
+        detail={detailOf(account)}
+        below={error && <p className="text-ui text-destructive">{error}</p>}
+      >
+        <span className="flex items-center gap-3">
+        {!account ? (
+          <>
+            <Button variant="outline" size="sm" onClick={() => setDialog("key")}>
+              Use an API key
+            </Button>
+            {state.signIn && (
+              <Button variant="outline" size="sm" onClick={signIn} disabled={busy === "connect"}>
+                Sign in with Boat
               </Button>
-              {state.signIn && (
-                <Button variant="outline" size="sm" onClick={signIn} disabled={busy === "connect"}>
-                  Sign in with Boat
-                </Button>
-              )}
-            </>
-          ) : account.broken ? (
-            <>
-              <Button variant="outline" size="sm" onClick={remove} disabled={!!busy}>
-                Remove
-              </Button>
-              <Button size="sm" onClick={again} disabled={!!busy}>
-                Connect again
-              </Button>
-            </>
-          ) : (
-            <>
-              <Button variant="outline" size="sm" onClick={test} disabled={!!busy}>
-                {busy === "test" ? "Testing…" : "Test"}
-              </Button>
-              <Button variant="outline" size="sm" onClick={remove} disabled={!!busy}>
-                Remove
-              </Button>
-            </>
-          )}
-          </span>
-        </CardRow>
-      </SettingsCard>
+            )}
+          </>
+        ) : account.broken ? (
+          <>
+            <Button variant="outline" size="sm" onClick={remove} disabled={!!busy}>
+              Remove
+            </Button>
+            <Button size="sm" onClick={again} disabled={!!busy}>
+              Connect again
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="outline" size="sm" onClick={test} disabled={!!busy}>
+              {busy === "test" ? "Testing…" : "Test"}
+            </Button>
+            <Button variant="outline" size="sm" onClick={remove} disabled={!!busy}>
+              Remove
+            </Button>
+          </>
+        )}
+        </span>
+      </CardRow>
       {dialog === "key" && <KeyDialog onClose={() => setDialog(null)} />}
       {dialog === "remove" && account && (
         <RemoveDialog state={state} account={account} onClose={() => setDialog(null)} />
       )}
-    </SettingsSection>
+    </>
   );
 }
 

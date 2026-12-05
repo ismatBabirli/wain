@@ -132,7 +132,7 @@ export default function UserMessage({
   const pictured = images.length > missing.length;
   // Dimmed the way a queued prompt is: the same message a moment early.
   const uploading = useSendProgress(eventId ?? "");
-  // A Cloud task's first prompt, held until its agent is up.
+  // A Cloud task's first prompt, held until its agent is up and signed in.
   const waitsOn = useWaitsOnCloud(eventId);
 
   return (
@@ -424,7 +424,7 @@ export default function UserMessage({
         </span>
       ))}
 
-      {waitsOn && <SendsOnce harness={waitsOn} />}
+      {waitsOn && <SendsOnce harness={waitsOn.harness} signIn={waitsOn.signIn !== null} />}
       {uploading !== null && (
         <span className="pr-1 text-ui text-muted-foreground tabular-nums">
           Uploading {Math.floor(uploading * 100)}%

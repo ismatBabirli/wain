@@ -1,6 +1,7 @@
 import { Plus } from "lucide-react";
 import type { HTMLAttributes, ReactNode, Ref } from "react";
 
+import { useRovingGroup } from "@/components/ThemeSwatches";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
@@ -84,6 +85,7 @@ export function CardRow({
   detail,
   dim = false,
   children,
+  wrap = false,
   below,
   className,
   inert,
@@ -98,6 +100,9 @@ export function CardRow({
   dim?: boolean;
   /// The row's controls, at its end.
   children?: ReactNode;
+  /// Controls too wide to sit whole beside a large-text title: they wrap
+  /// rather than squeeze the title to nothing.
+  wrap?: boolean;
   /// Drawn under the row, indented to the title. A child may draw nothing,
   /// which `empty:` hides.
   below?: ReactNode;
@@ -118,13 +123,13 @@ export function CardRow({
         ) : (
           icon
         )}
-        <div className="flex min-w-0 flex-1 flex-col gap-[3px]">
+        <div className={cn("flex min-w-0 flex-1 flex-col gap-[3px]", wrap && "min-w-24")}>
           <div className={cn("flex min-w-0 items-center gap-1.5 text-ui leading-4 font-medium", dim && "text-muted-foreground")}>
             {typeof title === "string" ? <span className="truncate">{title}</span> : title}
           </div>
           {detail && <div className="flex min-w-0 flex-col items-start gap-1.5 text-ui leading-4 text-muted-foreground">{detail}</div>}
         </div>
-        {children && <div className="flex shrink-0 items-center gap-1">{children}</div>}
+        {children && <div className={cn("flex items-center gap-1", wrap ? "min-w-0" : "shrink-0")}>{children}</div>}
       </div>
       {below && (
         <div
@@ -330,4 +335,57 @@ export function Notes({ children }: { children: ReactNode }) {
 
 export function Note({ children }: { children: ReactNode }) {
   return <p>{children}</p>;
+}
+
+/// Track and thumb, the way a segmented control reads everywhere: the selected
+/// one is a raised card sitting *in* a recessed rail, so the group says "one of
+/// these" before any label is read. Shared so every pick on this page has one
+/// radius and one rail.
+export function SegmentedRadio<T extends string>({
+  options,
+  value,
+  onPick,
+  labelledBy,
+}: {
+  options: readonly { id: T; label: string }[];
+  value: T;
+  onPick: (next: T) => void;
+  labelledBy: string;
+}) {
+  const index = options.findIndex((o) => o.id === value);
+  const { refs, onKeyDown } = useRovingGroup(options.length, index, (next) =>
+    onPick(options[next].id),
+  );
+
+  return (
+    <div
+      role="radiogroup"
+      aria-labelledby={labelledBy}
+      onKeyDown={onKeyDown}
+      className="inline-flex w-fit gap-0.5 rounded-md bg-(--fill-soft,var(--muted)) p-0.5"
+    >
+      {options.map(({ id, label }, i) => (
+        <button
+          key={id}
+          ref={(el) => {
+            refs.current[i] = el;
+          }}
+          type="button"
+          role="radio"
+          aria-checked={value === id}
+          tabIndex={value === id ? 0 : -1}
+          onClick={() => onPick(id)}
+          className={cn(
+            "flex h-6 cursor-pointer items-center rounded-sm px-2.5 text-ui leading-4 transition-colors",
+            "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+            value === id
+              ? "bg-card font-medium text-foreground ring-1 ring-hairline dark:bg-veil-strong"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
 }

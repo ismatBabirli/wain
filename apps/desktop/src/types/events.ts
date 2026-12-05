@@ -371,7 +371,11 @@ automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUse
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+model: ModelId | null, 
+/**
+ * The routine this notice skipped (#258), drawn above it as its prompt.
+ */
+routine?: RoutineNote, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "agent_signed_in", harness: Harness, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
 /**
  * What the stopped background subagents were doing, as their spawn
  * described it. Shells are left out: a restart takes them by design.
@@ -628,6 +632,11 @@ transcription: TranscriptionSettings,
  * Rust starts it at launch, before any webview exists to ask.
  */
 remoteAccess: boolean, 
+/**
+ * Whether Remote access goes over the reader's tailnet rather than
+ * Wain's relay. One or the other, never both.
+ */
+remoteTailscale: boolean, 
 /**
  * Whether a client holding this server's token reaches the machines it
  * lists through it (#847). Off by default: it hands that token every
@@ -1843,9 +1852,15 @@ machine: string | null,
 botId?: string, 
 /**
  * A bot's routine woke it (#972): `session_id` is then the routine's id
- * and `title` its name. Hidden in the bot's chat, like a task's report.
+ * and `title` its name. Hidden in the bot's chat, like a task's report,
+ * unless `prompt` says what the routine asks.
  */
 routine?: boolean, 
+/**
+ * With `routine`, the routine's own prompt (#258), which the bot's chat
+ * draws under the routine's name in place of the report.
+ */
+prompt?: string, 
 /**
  * The bot-to-bot exchange a bot's message belongs to, and how many
  * messages deep it is. Written by the server alone, so no bot can reset it.
@@ -2423,13 +2438,28 @@ hidden?: boolean, };
  */
 export type RemoteAccess = { on: boolean, 
 /**
+ * Over Tailscale rather than Wain's relay. An older server sends none,
+ * which a client reads as the relay.
+ */
+tailscale: boolean, 
+/**
  * `wss://…`, once the relay has it attached.
  */
 address: string | null, 
 /**
  * Why this Mac is not answering, while on.
  */
-error: string | null, };
+error: string | null, 
+/**
+ * What Tailscale still wants on this machine, while on over it.
+ */
+need: TailscaleNeed | null, 
+/**
+ * Remote access has been on here before, so a device may have connected
+ * over the way it last used. An older server sends none, which a client
+ * reads as used.
+ */
+used: boolean, };
 
 export type ReviewerState = "requested" | "approved" | "changes_requested" | "commented";
 
@@ -2438,6 +2468,11 @@ export type Routine = { id: string, botId: string, name: string, prompt: string,
  * RFC3339. `None` while paused.
  */
 nextRun: string | null, lastResult: RunResult | null, };
+
+/**
+ * A routine by what a bot's chat draws of it: its name and its prompt.
+ */
+export type RoutineNote = { name: string, prompt: string, };
 
 /**
  * How a run ended. `outcome` is a string, not an enum, for [`Schedule`]'s
@@ -3222,6 +3257,12 @@ distinctId: string,
 personProperties: Record<string, string | number | boolean>, };
 
 /**
+ * What stands between this machine and serving on its tailnet. `fix` is
+ * whether [`fix`] can see to it here; where it can't, the row shows a guide.
+ */
+export type TailscaleNeed = { "kind": "install", fix: boolean, } | { "kind": "start", fix: boolean, } | { "kind": "sign_in", fix: boolean, url: string | null, } | { "kind": "https", url: string | null, } | { "kind": "operator", user: string, } | { "kind": "taken", target: string, };
+
+/**
  * See [`SessionIndexItem::need`].
  */
 export type TaskNeed = { text: string, 
@@ -3257,7 +3298,12 @@ end: number,
 /**
  * Whether the shell reports its commands (zsh, bash, fish, PowerShell).
  */
-integrated: boolean, };
+integrated: boolean, 
+/**
+ * An agent's own sign-in on a Wain Cloud machine (#257): the reader's
+ * alone, kept on no disk and out of the agent's reach.
+ */
+private: boolean, };
 
 /**
  * The four switches, on unless turned off. `at` is when they were last set,

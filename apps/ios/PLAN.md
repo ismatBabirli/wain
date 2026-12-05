@@ -190,7 +190,7 @@ phone reads and drives it over the same WebSocket the desktop uses
   calls `wain-serve` has had from the start. Reads only, like the repo view.
 - **Terminals** (#271), a button beside Local servers with the session's
   count: the list, then a terminal full screen on SwiftTerm, typing and the
-  extra-key row included, and a transcript row per agent command. The rules
+  extra-key row and Add to chat included, and a transcript row per agent command. The rules
   it shares with Android are in `apps/desktop/docs/terminal.md`'s Phones.
   SwiftTerm is pinned at 1.18.0: later ones add a build plugin xcodebuild
   must be told to trust.

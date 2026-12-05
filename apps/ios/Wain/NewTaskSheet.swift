@@ -18,6 +18,9 @@ struct NewTaskSheet: View {
     @State private var connecting: [CloudOrg]?
     /// Settings → Cloud over the sheet, from Your Boat's Fix (#260).
     @State private var fixing = false
+    /// The no-base notice's target while one is due (#259), and the project Set up opened.
+    @State private var notice: BaseNoticeTarget?
+    @State private var settingUp: CloudProjectRef?
 
     private var idle: Bool { Dictations.shared.state(.newSession) == .idle }
 
@@ -68,6 +71,17 @@ struct NewTaskSheet: View {
                         .accessibilityIdentifier("row.Agent")
                     }
                     .disabled(task.sending)
+                    if let notice, task.onCloud, let repo = task.cloudRepo {
+                        BaseNoticeCard(repo: repo) {
+                            Analytics.send("feature_used", ["feature": "cloud_base_notice_setup"])
+                            Task { await setUp(repo, notice) }
+                        } skip: {
+                            Analytics.send("feature_used", ["feature": "cloud_base_notice_skip"])
+                            ProjectText.skip(repo)
+                            self.notice = nil
+                        }
+                        .disabled(task.sending)
+                    }
                     if let offer = task.cloning, let server = task.server {
                         Label {
                             Text("\(offer.name) isn't on \(store.name(of: server)) yet. Starting clones \(offer.slug) into ~/wain/\(offer.name) first, then the task runs there.")
@@ -85,6 +99,7 @@ struct NewTaskSheet: View {
             .assistBand()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 Button {
+                    if notice != nil && task.onCloud { Analytics.send("feature_used", ["feature": "cloud_base_notice_start"]) }
                     if task.onCloud && task.asksPayer {
                         thenStart = true
                         paying = true
@@ -100,6 +115,7 @@ struct NewTaskSheet: View {
             }
             .navigationTitle("New task")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(item: $settingUp) { CloudProjectPage(ref: $0) }
             .navigationDestination(isPresented: $paying) {
                 PayerPage(task: task) {
                     paying = false
@@ -143,6 +159,16 @@ struct NewTaskSheet: View {
         .task(id: "\(task.server?.uuidString ?? "")|\(task.harness)") { await task.load() }
         // The Cloud row speaks for the repo picked, so it is asked again whenever that moves.
         .task(id: task.cloudAsk ?? "") { await store.cloud.refresh(store, repo: task.cloudAsk) }
+        // Asked again on coming back from Set up, and whenever the repo or who pays moves.
+        .task(id: "\(task.onCloud)|\(task.onBoat)|\(task.cloudRepo ?? "")|\(task.payer?.id ?? "")|\(settingUp == nil)") {
+            guard settingUp == nil else { return }
+            // The old repo's target must not sit behind the new repo's name while this is asked.
+            notice = nil
+            // Bases are Wain Cloud's: a task on the reader's Boat (#260) starts bare either way.
+            let due = task.onCloud && !task.onBoat ? await BaseNotice.due(store, server: store.cloud.server, repo: task.cloudRepo, org: task.payer?.id) : nil
+            // A repo picked meanwhile cancelled this one; its answer is stale.
+            if !Task.isCancelled { notice = due }
+        }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.card)
@@ -159,6 +185,16 @@ struct NewTaskSheet: View {
     private var assist: AssistScope? {
         guard let server = task.server, let cwd = task.cwd, task.cloning == nil, !task.onCloud else { return nil }
         return AssistScope(server: server, cwd: cwd, harness: task.harness, files: task.bot == nil)
+    }
+
+    /// Set up: the repo's project, added first where the org has none, opened in the sheet.
+    private func setUp(_ repo: String, _ target: BaseNoticeTarget) async {
+        guard let server = store.cloud.server else { return }
+        if let ref = await BaseNotice.open(store, server: server, repo: repo, target: target) {
+            settingUp = ref
+        } else {
+            task.failure = "Couldn't add \(repo) to Cloud projects."
+        }
     }
 
     private func start() async {
@@ -294,6 +330,8 @@ struct NewTaskSheet: View {
             }
         } else if let bot = task.bot {
             Text("Send to \(bot.bot.name)")
+        } else if notice != nil && task.onCloud {
+            Text("Start anyway")
         } else {
             Text(task.cloning == nil || task.onCloud ? "Start task" : "Clone and start")
         }

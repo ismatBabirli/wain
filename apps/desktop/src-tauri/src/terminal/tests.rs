@@ -20,6 +20,7 @@ fn meta(id: &str, session: &str, number: u32) -> Meta {
         last_command: None,
         cols: 80,
         rows: 24,
+        private: false,
     }
 }
 
@@ -494,6 +495,29 @@ async fn a_closed_terminal_stays_off_disk() {
     term.save();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!path.exists(), "a save after remove wrote the terminal back");
+}
+
+/// A Wain Cloud sign-in's terminal (#257) is the reader's alone: the agent
+/// never finds it, and nothing of it lands on disk.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_terminal_stays_off_disk_and_out_of_the_agents_reach() {
+    DIR.get_or_init(tempdir);
+    let session = uuid::Uuid::now_v7().to_string();
+    let shared_one = term_in(&session, 1);
+    let mut program = portable_pty::CommandBuilder::new("/bin/sh");
+    program.args(["-c", "echo signing in; exit 3"]);
+    let private = open_private(&session, "/", program).await.unwrap();
+    let info = private.info();
+    assert!(info.private && info.number == 2, "{info:?}");
+    let code = tokio::time::timeout(Duration::from_secs(10), private.watch(|_, ended| ended.map(|e| e.code))).await.unwrap();
+    assert_eq!(code, Some(3));
+    assert!(private.watch(|bytes, _| Some(text::plain(bytes))).await.contains("signing in"));
+    for path in [meta_path(&private.id), log_path(&private.id)].into_iter().flatten() {
+        assert!(!path.exists(), "{} was written", path.display());
+    }
+    assert_eq!(shared(&session).iter().map(|t| t.id.clone()).collect::<Vec<_>>(), [shared_one.id.clone()]);
+    assert!(find(&session, Some("2")).is_err() && find(&session, Some(&private.id)).is_err());
 }
 
 /// The agent's own command line, echoed as it types, must not satisfy its

@@ -8,15 +8,19 @@ import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptPrMark, prMarksChanged } from "@/hooks/usePrMarks";
 import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import {
+  askSignIn,
   beginStart,
   cloudPickFor,
   endStart,
   askSettle,
   failStart,
   isCloud,
+  needsSignIn,
   notePlaced,
   placeCloudTask,
   setStep,
+  recheckSignIns,
+  signInEnded,
   startOf,
   unpushedWork,
 } from "@/lib/cloud";
@@ -1116,6 +1120,13 @@ const handleSendMsg = async (
       noteSession(id, where.machine);
       placed = cwd = where.path;
       notePlaced(id, where);
+      // The agent's own sign-in waits on the reader (#257): the prompt stays
+      // held and the card asks, rather than the machine refusing the send.
+      if (await needsSignIn(where.machine, harness)) {
+        setStep(id, "agent", "done");
+        askSignIn(id);
+        return true;
+      }
     } catch (e) {
       failStart(id, e instanceof Error ? e.message : String(e));
       return true;
@@ -1414,11 +1425,30 @@ const handleSendMsg = async (
 };
 
 /// Starts a Cloud task's machine again after its start failed, sending the
-/// prompt it kept once the agent is up.
+/// prompt it kept once the agent is up. Also how a held prompt goes once its
+/// agent is signed in.
 const retryCloudStart = (sessionId: string) => {
   const start = startOf(sessionId);
   if (start) void handleSendMsg(start.message, start.attachments, start.baseRef, sessionId);
 };
+const retryCloudRef = useRef(retryCloudStart);
+retryCloudRef.current = retryCloudStart;
+
+// A Cloud task's agent signed in on its machine (#257): the held prompt goes.
+useEffect(() => {
+  const listenerPromise = listen<{ harness: Harness; state: string; sessionId: string }>("agent_sign_in", ({ payload }) => {
+    const start = startOf(payload.sessionId);
+    if (!start || start.harness !== payload.harness) return;
+    if (payload.state === "signed_in") retryCloudRef.current(start.sessionId);
+    else signInEnded(start.sessionId);
+  });
+  // Every connect opens with `live_state`, after a drop that may have hidden the event above.
+  const connectPromise = listen("live_state", ({ server }) => void recheckSignIns(server, (id) => retryCloudRef.current(id)));
+  return () => {
+    listenerPromise.then((unlisten) => unlisten());
+    connectPromise.then((unlisten) => unlisten());
+  };
+}, []);
 
 // Takes back the newest prompt still waiting on the backend and hands its text
 // to the caller, which is the composer putting it back where it was typed.
@@ -1537,10 +1567,18 @@ const handleAnswerQuestions = async (
 /// The empty composer pointed at a bot's folder, for a bot with no chat yet.
 /// Not `handleSelectProject`: that remembers the pick, and a bot is no project.
 /// `stance` is the bot's own, set without becoming the reader's default.
-const handleNewBotSession = (path: string, stance?: ApprovalPolicy) => {
+/// A bot's first chat, aimed at its folder. `controls` are the picks a bot on
+/// Cloud's start carries, set through the raw setters as a session's are; a
+/// start itself has no folder yet.
+const handleNewBotSession = (
+  path: string | null,
+  stance?: ApprovalPolicy,
+  controls?: Pick<SessionIndexItem, "harness" | "model" | "effort" | "permissionMode" | "fast">,
+) => {
   handleNewSession();
-  setProjectPath(path);
-  if (stance) setPermissionModeState(stance);
+  if (path) setProjectPath(path);
+  if (controls) restoreSessionControls({ ...controls, sessionId: "" });
+  else if (stance) setPermissionModeState(stance);
 };
 
 const handleNewSession = () => {

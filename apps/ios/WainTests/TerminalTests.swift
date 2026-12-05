@@ -87,6 +87,14 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(pasteNeedsAsk(String(repeating: "a", count: 1001)))
     }
 
+    func testAddToChatQuotesTheLinesUnderTheDraft() {
+        XCTAssertEqual(addingQuote(to: nil, from: "npm test", "  × keeps the session\nAssertionError  \n\n"),
+                       "From npm test:\n```\n  × keeps the session\nAssertionError\n```\n")
+        XCTAssertEqual(addingQuote(to: "Why does this fail?\n", from: "zsh", "x"), "Why does this fail?\n\nFrom zsh:\n```\nx\n```\n")
+        XCTAssertEqual(addingQuote(to: "  ", from: "zsh", "x"), "From zsh:\n```\nx\n```\n")
+        XCTAssertEqual(addingQuote(to: nil, from: "zsh", "a ``` b"), "From zsh:\n````\na ``` b\n````\n")
+    }
+
     func testFindsTheLinkUnderAColumn() {
         let line = "  ➜  Local:   http://localhost:5173/, then"
         let col = Array(line).firstIndex(of: "h")! + 4

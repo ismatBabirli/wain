@@ -253,7 +253,7 @@ data class CloudReposPick(val server: String, val org: CloudOrg, val owner: GitH
  * shows by itself, and every minute while open.
  */
 @Composable
-fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
+fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit, project: (CloudProjectRef) -> Unit, addProject: (String, CloudOrg) -> Unit) {
     val store = LocalStore.current
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("cloud", Context.MODE_PRIVATE) }
@@ -394,6 +394,7 @@ fun CloudSettings(back: () -> Unit, repos: (CloudReposPick) -> Unit) {
                     Text(CloudText.NOTE, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary))
                 }
                 store.cloud.boat?.let { BoatAccounts(it, org.name, busy, ::signInBoat, ::askKey, ::testBoat, ::askRemove) }
+                server?.let { s -> CloudProjectsGroup(s, org, project) { addProject(s, org) } }
             }
         }
         error?.let { Text(it, Modifier.padding(horizontal = 4.dp), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
