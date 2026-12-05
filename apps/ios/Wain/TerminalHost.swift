@@ -161,9 +161,17 @@ final class WainTerminalView: TerminalView {
     override func buildMenu(with builder: UIMenuBuilder) {
         super.buildMenu(with: builder)
         guard builder.system == .context, selection?.active == true, onAddToChat != nil else { return }
-        builder.replaceChildren(ofMenu: .standardEdit) { $0.filter { ($0 as? UICommand)?.action != #selector(UIResponderStandardEditActions.paste(_:)) } }
         let add = UIAction(title: "Add to chat") { [weak self] _ in self?.addToChat() }
-        builder.insertSibling(UIMenu(options: .displayInline, children: [add]), afterMenu: .standardEdit)
+        builder.replaceChildren(ofMenu: .standardEdit) { children in
+            let items = children.flatMap { child -> [UIMenuElement] in
+                switch (child as? UICommand)?.action {
+                case #selector(UIResponderStandardEditActions.paste(_:)): []
+                case #selector(UIResponderStandardEditActions.copy(_:)): [child, add]
+                default: [child]
+                }
+            }
+            return items.contains { $0 === add } ? items : items + [add]
+        }
     }
 
     private func addToChat() {
