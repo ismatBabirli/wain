@@ -279,6 +279,10 @@ struct MachinesSheet: View {
                                     .frame(width: 6, height: 6)
                                 Text(detail).font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1)
                             }
+                            if !connected, health?.action == .retry, tailnetOnly(s.url) {
+                                Text(tailnetOnlyLine).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer(minLength: 0)
                     }

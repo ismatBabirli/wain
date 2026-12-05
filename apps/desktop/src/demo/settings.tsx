@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import React, { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
@@ -10,7 +11,7 @@ import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
 import { refreshBots } from "@/lib/bots";
 import { ALL_SETTINGS_TABS, type SettingsTab } from "@/lib/settingsTabs";
-import type { Bot, LinkState, ServerInfo, ServerKind } from "@/types/events";
+import type { Bot, LinkState, RemoteAccess, ServerInfo, ServerKind, TailscaleNeed } from "@/types/events";
 import "../App.css";
 
 /// The real Settings page, every tab, with Rust answered in the page: the
@@ -28,6 +29,12 @@ import "../App.css";
 /// Your own Boat (#260): `?boat=none|connected|tasks|key_refused|sign_in_ended|unreachable`,
 /// none by default; `tasks` has two tasks with machines there, for Remove's
 /// dialog. A key not starting `boat_` is refused, for the key dialog's error.
+/// Remote access (#312), on This Mac: `?remote=off|tailscale|starting`, or
+/// `?need=install|start|sign_in|https|operator|taken` (`&fix=1` for one Wain
+/// fixes) for what Tailscale still wants. Picking a way starts it a moment
+/// later, as a server does. `starting` starts Studio Mac on the relay too,
+/// `?old=1` makes Studio Mac a server from before Tailscale, and
+/// `?tailnet=1` puts the unreachable Windows PC on a tailnet address.
 
 const params = new URLSearchParams(location.search);
 
@@ -106,7 +113,9 @@ const LOCAL_INFO = server("local", "Ismat's MacBook Pro", "mac", { url: "", app:
 const REMOTES = [
   server("build", "build-box", "linux", { ssh: "ssh build-box" }),
   server("studio", "Studio Mac", "mac", { url: "wss://studio.opentunnel.xyz" }),
-  server("win", "Windows PC", "windows", { status: "disconnected", error: "Not reachable" }),
+  params.get("tailnet")
+    ? server("win", "Dev server", "linux", { url: "wss://dev-server.tail1a2b.ts.net", status: "disconnected", error: "could not reach wss://dev-server.tail1a2b.ts.net: timed out" })
+    : server("win", "Windows PC", "windows", { status: "disconnected", error: "Not reachable" }),
 ];
 const ACME = { id: "o1", name: "Acme", slug: "acme" };
 const SIDE = { id: "o2", name: "Side project", slug: "side" };
@@ -300,6 +309,65 @@ let bots: Bot[] = [
   { id: "designer", name: "Designer", path: "/Users/ismat/bots/designer", created: "2026-11-03T10:00:00Z" },
 ];
 
+const RELAY_AT = (id: string) => `wss://${id}-7f3a.relay.wainhq.com`;
+const TAILNET_AT = (id: string) => `https://${id}.tail1a2b.ts.net`;
+const wanted = params.get("need") as TailscaleNeed["kind"] | null;
+const fixable = params.get("fix") === "1";
+const NEED: TailscaleNeed | null = (() => {
+  switch (wanted) {
+    case "install":
+    case "start":
+      return { kind: wanted, fix: fixable };
+    case "sign_in":
+      return { kind: "sign_in", fix: fixable, url: null };
+    case "https":
+      return { kind: "https", url: null };
+    case "operator":
+      return { kind: "operator", user: "ismat" };
+    case "taken":
+      return { kind: "taken", target: "http://127.0.0.1:3000" };
+    default:
+      return null;
+  }
+})();
+const remoteMode = params.get("remote");
+const remotes: Record<string, RemoteAccess> = {
+  local: (() => {
+    if (NEED) return { on: true, tailscale: true, address: null, error: null, need: NEED, used: true };
+    switch (remoteMode) {
+      case "off":
+        return { on: false, tailscale: false, address: null, error: null, need: null, used: true };
+      case "tailscale":
+        return { on: true, tailscale: true, address: TAILNET_AT("ismat-mbp"), error: null, need: null, used: true };
+      case "starting":
+        return { on: true, tailscale: true, address: null, error: null, need: null, used: true };
+      default:
+        return { on: true, tailscale: false, address: RELAY_AT("ismat-mbp"), error: null, need: null, used: true };
+    }
+  })(),
+  build: { on: false, tailscale: false, address: null, error: null, need: null, used: false },
+  studio:
+    remoteMode === "starting"
+      ? { on: true, tailscale: false, address: null, error: null, need: null, used: true }
+      : { on: false, tailscale: false, address: null, error: null, need: null, used: true },
+};
+// A server from before Tailscale answers the three fields it had.
+const answer = (id: string) => {
+  const now = remotes[id] ?? { on: false, tailscale: false, address: null, error: null, need: null, used: true };
+  return id === "studio" && params.get("old") ? { on: now.on, address: now.address, error: now.error } : now;
+};
+const announce = (id: string) => {
+  const payload = answer(id);
+  void (id === "local" ? emit("remote_access_changed", payload) : emit("server_event", { server: id, event: "remote_access_changed", payload }));
+};
+const serve = (id: string) =>
+  setTimeout(() => {
+    const now = remotes[id];
+    if (!now?.on || now.address || now.need) return;
+    remotes[id] = { ...now, address: now.tailscale ? TAILNET_AT(id) : RELAY_AT(id) };
+    announce(id);
+  }, 1500);
+
 mockIPC(async (cmd, args) => {
   const call =
     cmd === "server_invoke"
@@ -313,9 +381,25 @@ mockIPC(async (cmd, args) => {
     case "org_link_state":
       return link(call.server);
     case "get_remote_access":
-      return call.server === "local"
-        ? { on: true, address: "wss://ismat-mbp.relay.wainhq.com", error: null }
-        : { on: false, address: null, error: null };
+      return answer(call.server);
+    case "set_remote_access": {
+      const was = remotes[call.server];
+      const on = Boolean(call.args.on);
+      const tailscale = params.get("old") && call.server === "studio" ? false : ((call.args.tailscale as boolean | undefined) ?? was?.tailscale ?? false);
+      remotes[call.server] = { on, tailscale, address: null, error: null, need: on && tailscale && call.server === "local" ? NEED : null, used: (was?.used ?? true) || on };
+      // As the server does: every view of it hears the switch, not just the caller.
+      setTimeout(() => announce(call.server));
+      if (on) serve(call.server);
+      return answer(call.server);
+    }
+    case "remote_access_fix":
+      await new Promise((done) => setTimeout(done, 2000));
+      remotes[call.server] = { ...remotes[call.server], need: null };
+      announce(call.server);
+      serve(call.server);
+      return null;
+    case "remote_access_qr":
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="white"/><rect x="1" y="1" width="3" height="3"/><rect x="6" y="1" width="3" height="3"/><rect x="1" y="6" width="3" height="3"/></svg>`;
     case "share_machines":
     case "set_share_machines":
       return { on: Boolean(call.args?.on ?? false) };
@@ -456,7 +540,7 @@ mockIPC(async (cmd, args) => {
     default:
       return null;
   }
-});
+}, { shouldMockEvents: true });
 
 void refreshBots();
 

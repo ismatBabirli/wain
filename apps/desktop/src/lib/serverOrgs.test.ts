@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { connectsVia, groupByOrg, maskAddress, orgsOf, reasonOf, sameHost, serverCards, shows } from "@/lib/serverOrgs";
+import { connectsVia, groupByOrg, maskAddress, orgsOf, reasonOf, sameHost, serverCards, shows, tailnetOnly } from "@/lib/serverOrgs";
 
 const personal = { id: "o1", name: "Personal", slug: "personal" };
 const acme = { id: "o2", name: "Acme Labs", slug: "acme" };
@@ -102,5 +102,15 @@ describe("serverCards", () => {
       [null, ["vps"]],
     ]);
     expect(serverCards(linked, (i) => i.org, [acme], "none").groups.map((g) => g.org)).toEqual([null]);
+  });
+});
+
+describe("tailnetOnly", () => {
+  it("knows a tailnet address by its host alone", () => {
+    expect(tailnetOnly("wss://box.tail1a2b.ts.net")).toBe(true);
+    expect(tailnetOnly("https://box.tail1a2b.ts.net:443/")).toBe(true);
+    expect(tailnetOnly("wss://a.relay.wainhq.com")).toBe(false);
+    expect(tailnetOnly("wss://ts.net.example.com")).toBe(false);
+    expect(tailnetOnly(null)).toBe(false);
   });
 });

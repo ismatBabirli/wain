@@ -267,3 +267,11 @@ func windowLabel(_ w: UsageReading.Window) -> String {
         return m % 1440 == 0 ? "\(m / 1440)-day" : m % 60 == 0 ? "\(m / 60)-hour" : "\(m)-minute"
     }
 }
+
+/// What a machine added by its Tailscale address says when out of reach: nothing else answers there.
+let tailnetOnlyLine = "Only reachable over Tailscale. Turn Tailscale on here and it connects."
+
+/// A tailnet address, `<machine>.<tailnet>.ts.net`, answers no phone off the tailnet.
+func tailnetOnly(_ url: String) -> Bool {
+    URLComponents(string: url)?.host?.lowercased().hasSuffix(".ts.net") ?? false
+}
