@@ -96,7 +96,8 @@ struct CloudRow: Equatable {
 }
 
 /// The words every Cloud surface draws, kept apart from the views so both phones agree.
-extension CloudText {
+/// Declared here, not in Cloud.swift: Wain Island compiles this file and not that one.
+enum CloudText {
     static func dollars(_ cents: Double) -> String {
         String(format: "$%.2f", max(0, cents) / 100)
     }

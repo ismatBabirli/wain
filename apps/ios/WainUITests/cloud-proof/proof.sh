@@ -3,8 +3,8 @@
 # against scratch wain-serves and a stand-in for the site's Cloud routes. No Cloud provider,
 # no billing, no account, nothing of ~/.wain or wainhq.com.
 #
-#   WAIN_SERVE=<wain-serve> SIM=<simulator id> scripts/cloud-proof/proof.sh ios light|dark [large]
-#   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> scripts/cloud-proof/proof.sh android light|dark [large]
+#   WAIN_SERVE=<wain-serve> SIM=<simulator id> apps/ios/WainUITests/cloud-proof/proof.sh ios light|dark [large]
+#   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
 # WAIN_SERVE is `cargo build --no-default-features --features serve --bin wain-serve` from
 # apps/desktop/src-tauri. Android wants the debug app installed on the one running emulator,
@@ -33,7 +33,7 @@ sleep 6
 case $1 in
   ios)
     : "${SIM:?set SIM to a booted simulator id}"
-    cd "$HERE/../../apps/ios" && xcodegen generate -q || exit 1
+    cd "$HERE/../.." && xcodegen generate -q || exit 1
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       ${3:+TEST_RUNNER_TEXT=$3} \

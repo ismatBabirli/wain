@@ -75,7 +75,7 @@ struct CloudReposPage: Hashable {
 // MARK: Words
 
 /// Settings → Cloud's lines, apart so a test can read them. The same words as the desktop.
-enum CloudText {
+extension CloudText {
     static let note = "Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows."
     static let noOrg = "Cloud belongs to an organization."
     static let linkFirst = "Link your GitHub account first."
@@ -135,7 +135,8 @@ struct OrgBadge: View {
 
     var body: some View {
         Text(name.trimmingCharacters(in: .whitespaces).prefix(1).uppercased())
-            .font(.system(size: side * 0.6, weight: .semibold))
+            // 12pt at Settings' 20pt, half the side above that.
+            .font(.system(size: side < 20 ? side * 0.6 : max(12, side / 2), weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: side, height: side)
             .background(badgeColours[CloudText.badge(id)], in: .rect(cornerRadius: side / 4, style: .continuous))

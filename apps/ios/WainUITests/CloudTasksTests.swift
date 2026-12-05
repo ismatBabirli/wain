@@ -4,7 +4,7 @@ import XCTest
 /// size menus, the Project and payer pages, the four greyed rows, a start sitting on its clone,
 /// a refused start with Retry, the chat's machine line and sheet, and a saved and a deleted task.
 /// Runs against scratch servers and a stand-in site, and moves the site between states by
-/// writing its scenario file: `scripts/cloud-proof/proof.sh ios light|dark [large]` sets it up.
+/// writing its scenario file: `cloud-proof/proof.sh ios light|dark [large]` sets it up.
 /// Skipped without them.
 final class CloudTasksTests: XCTestCase {
     private var env: [String: String] { ProcessInfo.processInfo.environment }

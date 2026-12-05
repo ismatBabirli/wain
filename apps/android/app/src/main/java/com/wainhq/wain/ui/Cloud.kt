@@ -209,8 +209,10 @@ fun OrgBadge(org: CloudOrg) = OrgBadge(org.id, org.name, if (bigText()) 30.dp el
 /** An org's square: its first letter on the colour the desktop's `badgeOf` picks for it. */
 @Composable
 fun OrgBadge(id: String, name: String, side: Dp) {
+    // 12sp from 22dp up, as Settings draws it, 16sp at the payer page's 40dp.
+    val letter = if (side < 22.dp) side.value * 0.6f else maxOf(12f, side.value * 0.4f)
     Box(Modifier.size(side).clip(RoundedCornerShape(side * 0.27f)).background(badgeColours[CloudText.badge(id)]), contentAlignment = Alignment.Center) {
-        Text(name.trim().take(1).uppercase(), style = Wain.Font.footnoteStrong.copy(color = Wain.onPrimary, fontSize = (side.value * 0.55f).sp, lineHeight = (side.value * 0.64f).sp))
+        Text(name.trim().take(1).uppercase(), style = Wain.Font.footnoteStrong.copy(color = Wain.onPrimary, fontSize = letter.sp, lineHeight = (letter + 2).sp))
     }
 }
 
