@@ -14,7 +14,7 @@ import "../App.css";
 /// stills the redesign (#274) is judged by beside its "Settings — …" boards.
 /// `?tab=` opens a tab; `?orgs=0` is a reader with no organization linked
 /// (one plain Servers card), the default two orgs and an unlinked server.
-/// Cloud (#254): `?cloud=notlinked|notconnected|member|none|signedout` picks
+/// Cloud (#254): `?cloud=notlinked|notconnected|member|none|signedout|closed` picks
 /// the GitHub card's state, `?org=chatale` opens Chatale AI.
 
 const params = new URLSearchParams(location.search);
@@ -220,7 +220,8 @@ mockIPC(async (cmd, args) => {
     case "cloud_orgs":
       return {
         signedIn: cloud !== "signedout",
-        orgs: cloud === "none" || cloud === "signedout" ? [] : CLOUD_ORGS,
+        open: cloud !== "closed",
+        orgs: cloud === "none" || cloud === "signedout" || cloud === "closed" ? [] : CLOUD_ORGS,
         siteUrl: SITE,
         createOrgUrl: `${SITE}/app/new`,
         linkGithubUrl: `${SITE}/app/link-github`,

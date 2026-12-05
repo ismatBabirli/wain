@@ -6,6 +6,8 @@ export type CloudOrg = { id: string; name: string; slug: string; manage: boolean
 /// `cloud_orgs`: signed out answers `signedIn: false` and no orgs.
 export type CloudOrgs = {
   signedIn: boolean;
+  /// False where the site has no Cloud for this account; absent from an older server.
+  open?: boolean;
   orgs: CloudOrg[];
   siteUrl: string;
   createOrgUrl: string;

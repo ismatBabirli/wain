@@ -101,6 +101,9 @@ export default function CloudSettings() {
       </EmptyCard>
     );
   }
+  // Not drawn on the boards: Cloud is open to chosen accounts while payments
+  // are in test mode (#287), and the site answers anyone else as if unset.
+  if (orgs.open === false) return <EmptyCard icon={<CloudIcon />} text="Wain Cloud isn't open to your account yet." />;
   if (!org) {
     return (
       <EmptyCard icon={<OrganizationIcon />} text="Cloud belongs to an organization.">
