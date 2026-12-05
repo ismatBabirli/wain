@@ -10,6 +10,7 @@ import type { BoatAccount, BoatState } from "@/lib/cloudBoat";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
 import { refreshBots } from "@/lib/bots";
+import { TAILNET_ONLY } from "@/lib/serverOrgs";
 import { ALL_SETTINGS_TABS, type SettingsTab } from "@/lib/settingsTabs";
 import type { Bot, LinkState, RemoteAccess, ServerInfo, ServerKind, TailscaleNeed } from "@/types/events";
 import "../App.css";
@@ -154,7 +155,7 @@ const REMOTES = [
   server("build", "build-box", "linux", { ssh: "ssh build-box" }),
   server("studio", "Studio Mac", "mac", { url: "wss://studio.opentunnel.xyz" }),
   params.get("tailnet")
-    ? server("win", "Dev server", "linux", { url: "wss://dev-server.tail1a2b.ts.net", status: "disconnected", error: "could not reach wss://dev-server.tail1a2b.ts.net: timed out" })
+    ? server("win", "Dev server", "linux", { url: "wss://dev-server.tail1a2b.ts.net", status: "disconnected", error: TAILNET_ONLY })
     : server("win", "Windows PC", "windows", { status: "disconnected", error: "Not reachable" }),
   ...BOT_SERVERS,
 ];

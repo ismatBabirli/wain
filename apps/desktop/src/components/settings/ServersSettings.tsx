@@ -59,7 +59,7 @@ import { sizeLabel } from "@/lib/cloud";
 import { botAsks } from "@/lib/cloudBots";
 import { relativeTime } from "@/lib/format";
 import { DEVICE, MACHINE } from "@/lib/platform";
-import { connectsVia, orgsOf, reasonOf, sameHost, serverCards, tailnetOnly, type OrgFilter } from "@/lib/serverOrgs";
+import { connectsVia, orgsOf, reasonOf, sameHost, serverCards, TAILNET_ONLY, type OrgFilter } from "@/lib/serverOrgs";
 import { serverName, useLocalServer, useServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, type ServerId } from "@/lib/transport";
 import { unfinishedWarning } from "@/lib/serverCache";
@@ -1035,7 +1035,7 @@ function RemoteRow({
       }}
     >
       {remote.line}
-      {failure && tailnetOnly(server.url) && <p>Only reachable over Tailscale. Turn Tailscale on here and it connects.</p>}
+      {failure && server.error === TAILNET_ONLY && <p>{TAILNET_ONLY}</p>}
       <RemoteLine server={server.id} connected={connected} machine={server.kind} />
       {showsUpdate(server, update) && <UpdateLine server={server} state={update} onChange={onUpdateLine} />}
       {linkError && !link?.pending && <p>{linkError}</p>}

@@ -96,23 +96,16 @@ export function connectsVia(server: Pick<ServerInfo, "ssh" | "url" | "kind">): {
   return { route: routeOf(server), address: address ? maskAddress(address) : null };
 }
 
+/// What the server says, off the tailnet, of a machine added by its tailnet
+/// address (machines.rs `unreached`). The row reads "Not reachable" and draws
+/// this under it, as it says only a connect that failed to reach.
+export const TAILNET_ONLY = "Only reachable over Tailscale. Turn Tailscale on here and it connects.";
+
 /// Why a server is not connected, as its row says it: a refused or unanswered
 /// connect is "Not reachable", and any address left inside the server's own
 /// words is masked like the line beside it.
-/// A tailnet address answers nobody off the tailnet, and its server has no
-/// other way in by choice, so a failure there says so. The server says the
-/// same for its own machines list (machines.rs `unreached`).
-export function tailnetOnly(url: string | null | undefined): boolean {
-  if (!url) return false;
-  try {
-    return new URL(url).hostname.endsWith(".ts.net");
-  } catch {
-    return false;
-  }
-}
-
 export function reasonOf(error: string): string {
-  if (/^could not reach /i.test(error)) return "Not reachable";
+  if (/^could not reach /i.test(error) || error === TAILNET_ONLY) return "Not reachable";
   return error.replace(/\bwss?:\/\/[^\s:/]+(:\d+)?\S*/gi, (url) => maskAddress(url));
 }
 
