@@ -1,11 +1,11 @@
 ---
 title: The wain command
-description: Install the wain CLI, keep it up to date, and see every command it has for sessions, bots, drafts, issues, secrets, notifications, the browser, media, sharing, servers and other machines.
+description: Install the wain CLI, keep it up to date, and see every command it has for sessions, bots, drafts, issues, secrets, notifications, the browser, terminals, media, sharing, servers and other machines.
 sidebar:
   order: 1
 ---
 
-`wain` is Wain's command line. It lets you, and the agents running inside Wain, do from a terminal what you would otherwise do in the app: start sessions, list them, message them, make and message bots, save drafts, tag issues, drive a session's browser, share a dev server, and set up a server. Its main use is letting one agent fan work out into several sessions, each with its own worktree and its own row in the sidebar.
+`wain` is Wain's command line. It lets you, and the agents running inside Wain, do from a terminal what you would otherwise do in the app: start sessions, list them, message them, make and message bots, save drafts, tag issues, drive a session's browser, use its terminals, share a dev server, and set up a server. Its main use is letting one agent fan work out into several sessions, each with its own worktree and its own row in the sidebar.
 
 Every command talks to Wain on the same machine. On a Mac that is the background server the app runs, which keeps running after you quit the app. On a Linux server with no app, it is the Wain server. See [Connect a server](/server). To act on another machine, see [Other machines](#other-machines).
 
@@ -95,6 +95,7 @@ Prints a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell`.
 | `wain secret` | Ask the user for a token or password through a private card, and list saved ones | [Secrets](/cli/secrets) |
 | `wain notify` | Give one chat its own notification setting, and list them | [Notify](/cli/notify) |
 | `wain browser` | Drive a session's browser: open, read, click, type, screenshot, record | [Browser](/cli/browser) |
+| `wain terminal` | Use a session's terminals: run, read, type, press keys, wait, stop, end | [Terminal](/cli/terminal) |
 | `wain video add` | Put a video in a session's chat, converting it to MP4 if needed | [Browser](/cli/browser#record-a-video) |
 | `wain image add` | Put a PNG or JPEG screenshot in a session's chat | [Browser](/cli/browser#record-a-video) |
 | `wain share` | Publish a session's dev server as a public link | [Share](/cli/share) |

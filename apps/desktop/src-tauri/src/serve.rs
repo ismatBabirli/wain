@@ -2386,6 +2386,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             session_id: String, request_id: String, value: Option<String>, keep: bool,
             use_saved: Option<bool>, always: Option<bool>, from: Option<String>,
         ) => crate::secrets::answer_secret_request(session_id, request_id, value, keep, use_saved, always, from, sink).await;
+        // A card asking for several names, answered whole.
+        answer_secret_requests(session_id: String, answers: Vec<crate::secrets::SecretReply>) =>
+            crate::secrets::answer_secret_requests(session_id, answers, sink).await;
         set_secret_always(name: String, on: bool) => crate::secrets::set_secret_always(name, on, sink).await;
         list_secrets() => crate::secrets::list_secrets().await;
         save_secret(name: String, value: String) => crate::secrets::save_secret(name, value, sink).await;
@@ -2453,6 +2456,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // rides this call alone and goes straight to a one-time file.
         secret_deliver(session_id: String, request_id: String, value: Option<String>) =>
             crate::secrets::deliver(session_id, request_id, value, sink).await;
+        secret_deliver_many(session_id: String, answers: Vec<crate::secrets::Delivery>) =>
+            crate::secrets::deliver_many(session_id, answers, sink).await;
         // An asking server collecting its questions' answers here (#1463).
         bot_answers(asks: Vec<String>, ack: Vec<String>, undelivered: Vec<String>) =>
             crate::remote_asks::take(asks, ack, undelivered, &sink).await;
@@ -2507,6 +2512,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
             ok(crate::track_issue_link(kind, bare, destination));
         track_side_panel(event: crate::SidePanelEvent) => ok(crate::track_side_panel(event));
+        track_terminal(event: crate::TerminalUse) => ok(crate::track_terminal(event));
         track_alert(kind: String, surface: String) => ok(crate::track_alert(kind, surface));
         track_render_error(code: Option<u32>, frames: Vec<String>) => ok(crate::track_render_error(code, frames));
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
@@ -2569,6 +2575,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         edit_bot(id: String, name: String, avatar: crate::bots::BotAvatar, permission_mode: Option<crate::events::ApprovalPolicy>, group: Option<String>) =>
             crate::bots::edit_bot(id, name, avatar, permission_mode, group, sink).await;
         set_bot_order(places: std::collections::HashMap<String, i64>) => crate::bots::set_bot_order(places, sink).await;
+        set_bot_auto_merge(id: String, on: bool) => crate::bots::auto_merge::set_bot_auto_merge(id, on, sink).await;
         set_bot_group(ids: Vec<String>, group: Option<String>) => crate::bots::set_bot_group(ids, group, sink).await;
         bot_learned_diff(session_id: String, commit: String, path: String) => crate::bots::bot_learned_diff(session_id, commit, path).await;
         bot_undo_learned(session_id: String, commit: String, path: String) => crate::bots::bot_undo_learned(session_id, commit, path, sink).await;
@@ -2599,9 +2606,27 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // card, asked of wainhq.com with this server's sign-in.
         cloud_orgs() => crate::cloud_settings::orgs().await;
         cloud_github(org: String) => crate::cloud_settings::github(org).await;
+        cloud_billing(org: String) => crate::cloud_settings::billing(org).await;
         cloud_github_connect(org: String) => crate::cloud_settings::connect(org).await;
         cloud_github_disconnect(org: String, owner: i64) => crate::cloud_settings::disconnect(org, owner).await;
         cloud_github_repos(org: String, owner: i64) => crate::cloud_settings::repos(org, owner).await;
+        // Its Cloud projects (#259): the setup, the base and its builds.
+        cloud_projects(org: String) => crate::cloud_settings::projects(org).await;
+        cloud_project_add(org: String, repo: String) => crate::cloud_settings::add_project(org, repo).await;
+        cloud_project(org: String, id: String) => crate::cloud_settings::project(org, id).await;
+        cloud_project_save(org: String, id: String, changes: Value) => crate::cloud_settings::save_project(org, id, changes).await;
+        cloud_project_remove(org: String, id: String) => crate::cloud_settings::remove_project(org, id).await;
+        cloud_project_detect(org: String, id: String, apply: Option<Value>) => crate::cloud_settings::detect_project(org, id, apply).await;
+        cloud_project_reveal(org: String, id: String, name: String) => crate::cloud_settings::reveal_env(org, id, name).await;
+        cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
+        cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
+        cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        // The reader's own Boat account (#260).
+        cloud_boat() => crate::cloud_settings::boat().await;
+        cloud_boat_key(key: String) => crate::cloud_settings::boat_key(key).await;
+        cloud_boat_connect() => crate::cloud_settings::boat_connect().await;
+        cloud_boat_test() => crate::cloud_settings::boat_test().await;
+        cloud_boat_remove(machines: Option<String>) => crate::cloud_settings::boat_remove(machines).await;
         read_doc(path: String) => crate::docs::read_doc(path).await;
         save_doc(path: String, text: String, expect: Option<String>) => crate::docs::save_doc(path, text, expect).await;
         watch_docs(scope: String, paths: Vec<String>) => {
@@ -3205,6 +3230,29 @@ mod tests {
             let err = dispatch("track_side_panel", json!({ "event": event }), sink.clone()).await.unwrap_err();
             let err: Value = serde_json::from_str(&err.0).unwrap();
             assert!(err.as_str().unwrap().starts_with("invalid arguments to track_side_panel"));
+        }
+    }
+
+    /// A terminal count (#270) takes closed tags and a bool, so a path or a
+    /// command in their place is refused rather than reported.
+    #[tokio::test]
+    async fn a_terminal_count_takes_closed_tags_alone() {
+        let sink = Sink::new(|_, _| {});
+        for event in [
+            json!({ "action": "opened", "place": "drawer", "remote": false }),
+            json!({ "action": "reconnected" }),
+            json!({ "action": "kept" }),
+        ] {
+            assert!(dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.is_ok());
+        }
+        for event in [
+            json!({ "action": "opened", "place": "npm run dev", "remote": false }),
+            json!({ "action": "opened", "place": "tab", "remote": "/Users/me" }),
+            json!({ "action": "typed", "text": "ls" }),
+        ] {
+            let err = dispatch("track_terminal", json!({ "event": event }), sink.clone()).await.unwrap_err();
+            let err: Value = serde_json::from_str(&err.0).unwrap();
+            assert!(err.as_str().unwrap().starts_with("invalid arguments to track_terminal"));
         }
     }
 

@@ -73,6 +73,10 @@ data class Welcome(
 @Serializable
 data class Need(val text: String, val at: String)
 
+/** A restart's cut on an index entry; only that there was one is read. */
+@Serializable
+data class Cut(val at: String = "")
+
 /** One index entry. Fields the phone does not read are left undecoded, so a newer server adding some costs nothing. */
 @Serializable
 data class SessionItem(
@@ -104,6 +108,12 @@ data class SessionItem(
     val forkFrom: String? = null,
     /** Issues the task was started on or tagged with. */
     val issues: List<IssueLink> = emptyList(),
+    /** When the server sends `continue` after a usage limit resets, RFC3339; cleared by any send. */
+    val continueAt: String? = null,
+    /** The reader cancelled that continue, and may turn it back on until it is due. */
+    val continueOff: Boolean? = null,
+    /** A server restart cut the turn off, and `continueAt` is its resume rather than a usage limit's. */
+    val cut: Cut? = null,
 ) {
     val busy: Boolean get() = status == "in_progress"
     val project: String get() = projectPath.trimEnd('/').substringAfterLast('/')
@@ -130,6 +140,8 @@ data class Bot(
     val created: String? = null,
     /** The template it was made from (#192), absent for a blank bot. */
     val template: String? = null,
+    /** Whether it may merge PRs itself (`set_bot_auto_merge`, #295); absent where its agent takes no such permission, or the server is older. */
+    val autoMerge: Boolean? = null,
 )
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */
@@ -196,6 +208,14 @@ data class DeletedEvent(val sessionId: String)
 
 @Serializable
 data class Queued(val id: String, val text: String, val attachmentPaths: List<String> = emptyList())
+
+/** A command `list_slash_commands` answers: the harness's own, the reader's and every plugin's. */
+@Serializable
+data class SlashCommand(val name: String, val description: String = "", val argumentHint: String = "", val aliases: List<String> = emptyList())
+
+/** One `search_files` match: the path from the project root, split so the row weights the name. */
+@Serializable
+data class FileMatch(val path: String, val name: String = "", val dir: String = "")
 
 @Serializable
 data class QueueChanged(val sessionId: String, val queued: List<Queued> = emptyList())
@@ -266,6 +286,8 @@ data class SecretRequest(
     val closest: String? = null,
     val bot: Boolean = false,
     val task: SecretTask? = null,
+    /** Shared by the names one `wain secret request` asked together, which draw as one card. */
+    val group: String? = null,
 )
 
 /** How a secret card closed, never the value. `replaced` and `withdrawn` draw nothing: the newer card is the row, or the agent took it back. */
@@ -486,6 +508,9 @@ data class AgentEvent(
     val subagent: JsonElement?,
     val payload: Payload,
 ) {
+    /** A card's place in a list: names asked together share their group's, so the card keeps what its rows hold when its first one is answered elsewhere. */
+    val slot: String get() = (payload as? Payload.SecretRequested)?.request?.group ?: id
+
     companion object {
         fun decode(e: JsonElement?): AgentEvent? {
             val o = e.obj ?: return null

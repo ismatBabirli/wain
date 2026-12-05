@@ -155,7 +155,7 @@ describe("a base build's parts", () => {
   test("steps run in the issue's order, a switched-off app and an empty command left out", () => {
     assert.deepEqual(
       buildPlan(setup).map((p) => p.step.name),
-      ["Start machine", "Clone", "Runtime", "Install", "Build web", "Test api", "Save base"],
+      ["Start the machine", "Clone", "Runtime", "Install", "Build web", "Test api", "Save the base"],
     );
     assert.equal(buildPlan({ ...setup, runtime: [], install: " " }).length, 5);
     assert.equal(runtimeScript(setup.runtime), "use_node '22' && use_pnpm ''");

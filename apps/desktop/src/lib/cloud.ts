@@ -78,6 +78,8 @@ export type CloudOrgState = {
   largest: string;
   /// Owner or admin: who gets See plans and Connect GitHub.
   manage: boolean;
+  /// At the 80% warning: the row says "80% used". Absent from an older site.
+  low?: boolean;
   /// Sizes above the plan, each with the plan it needs.
   blocked: Record<string, string>;
   refused: Refusal | null;
@@ -89,6 +91,8 @@ export type CloudState = {
   sizes: CloudSize[];
   defaultSize: string | null;
   lastSize: string | null;
+  /// The size last picked on the reader's own Boat (#260).
+  lastBoatSize?: string | null;
   orgs: CloudOrgState[];
   repo: { slug: string; owner: string; orgIds: string[]; refused: Refusal | null; payer?: string | null } | null;
 };
@@ -192,8 +196,10 @@ export function startingSize(state: CloudState, org: CloudOrgState): string {
 
 // ── the pick ──────────────────────────────────────────────────────────────────
 
-/// Cloud picked for the next new task in `repo`: who pays and how big.
-export type CloudPick = { repo: string; org: CloudOrgState; size: string };
+/// Cloud picked for the next new task in `repo`: who pays and how big, or
+/// with `host` the reader's own Boat (#260), which Boat bills and `org`'s
+/// GitHub access clones.
+export type CloudPick = { repo: string; org: CloudOrgState; size: string; host?: "boat" };
 let pick: CloudPick | null = null;
 
 export function setCloudPick(next: CloudPick | null) {
@@ -278,6 +284,7 @@ export type CloudStart = {
   repo: string;
   size: string;
   org: { id: string; name: string };
+  host?: "boat";
   /// The agent the task starts, named by the card's last step.
   harness: Harness;
   /// The project's path here, which the task belongs to until it is placed.
@@ -385,6 +392,7 @@ export async function placeCloudTask(args: {
   task: string;
   agent: string;
   sessionId: string;
+  host?: "boat";
 }): Promise<Placed> {
   const placed = await invoke<Placed>("place_cloud_task", { ...args, device: "desktop" }, LOCAL);
   return {
@@ -399,6 +407,7 @@ export async function placeCloudTask(args: {
 /// The phase a task's header draws: the site's, or a client's own while its
 /// wake is out, or the start's while there is no machine yet.
 export type MachinePhase =
+  | "unreachable"
   | "starting"
   | "failed"
   | "awake"
@@ -417,6 +426,7 @@ export function machineOf(server: ServerId): CloudMachine | null {
 /// The header's phase for a machine, from the site's and whether its wake is out.
 export function phaseOf(machine: CloudMachine, waking: boolean): MachinePhase {
   if (machine.phase === "deleted") return "deleted";
+  if (machine.unreachable) return "unreachable";
   if (machine.phase === "saved") return waking ? "restoring" : "saved";
   if (machine.phase === "paused") {
     if (waking) return "waking";
@@ -426,6 +436,7 @@ export function phaseOf(machine: CloudMachine, waking: boolean): MachinePhase {
 }
 
 export const PHASE_LABEL: Record<MachinePhase, string> = {
+  unreachable: "Can't reach",
   starting: "Starting",
   failed: "Couldn't start",
   awake: "Awake",
@@ -456,8 +467,12 @@ export function spentSince(machine: CloudMachine, listedAt: number | null, now: 
   };
 }
 
-/// "Awake 2 h 10 min · $0.43".
-export const awakeLine = (seconds: number, cents: number): string => `Awake ${duration(seconds)} · ${money(cents)}`;
+/// "Awake 2 h 10 min · $0.43", or no cost on a Boat, which bills it.
+export const awakeLine = (seconds: number, cents: number | null): string =>
+  cents === null ? `Awake ${duration(seconds)}` : `Awake ${duration(seconds)} · ${money(cents)}`;
+
+/// Whether a machine is on the reader's own Boat rather than Wain Cloud.
+export const onBoat = (machine: CloudMachine | null | undefined): boolean => machine?.host === "boat";
 
 /// "31 Jan" for a date in this year, "31 Jan 2027" otherwise.
 export function shortDate(iso: string, now = new Date()): string {
@@ -530,6 +545,6 @@ export const githubConnectUrl = async (org: string) => {
   return url;
 };
 
-/// The org's page on the site, where its plan is picked.
-export const plansUrl = (site: string, org: CloudOrgState) => `${site.replace(/\/$/, "")}/app/${org.slug}/settings`;
+/// The org's Billing page on the site, where its plan is picked.
+export const plansUrl = (site: string, org: CloudOrgState) => `${site.replace(/\/$/, "")}/app/${org.slug}/billing`;
 

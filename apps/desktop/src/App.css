@@ -1069,6 +1069,52 @@
   --break-ink: #fbf1c7;
 }
 
+/* The built-in terminal's sixteen colours and selection, per mode: Paper's
+   term-light-* and term-dark-* tokens, picked to hold 4.5:1 on their own
+   background. xterm takes its palette as an object, so TerminalPane reads these
+   back through getComputedStyle and redraws when the mode moves. Every palette
+   shares them: a shell's colours are the program's, not the theme's. */
+[data-mode="light"] {
+  --term-bg: #ffffff;
+  --term-black: #1b1b1b;
+  --term-red: #be2323;
+  --term-green: #007535;
+  --term-yellow: #8e5a00;
+  --term-blue: #0062bf;
+  --term-magenta: #90349e;
+  --term-cyan: #006f80;
+  --term-white: #656565;
+  --term-bright-black: #606060;
+  --term-bright-red: #b70002;
+  --term-bright-green: #006e28;
+  --term-bright-yellow: #874e00;
+  --term-bright-blue: #004cbb;
+  --term-bright-magenta: #881998;
+  --term-bright-cyan: #006a7d;
+  --term-bright-white: #484848;
+  --term-selection: #0062bf29;
+}
+[data-mode="dark"] {
+  --term-bg: #1a1a1a;
+  --term-black: #9b9b9b;
+  --term-red: #fd736d;
+  --term-green: #52cd86;
+  --term-yellow: #eec55e;
+  --term-blue: #67b0f9;
+  --term-magenta: #d689e3;
+  --term-cyan: #56d2df;
+  --term-white: #d1d1d1;
+  --term-bright-black: #a6a6a6;
+  --term-bright-red: #ff948c;
+  --term-bright-green: #6fe79f;
+  --term-bright-yellow: #f9dd73;
+  --term-bright-blue: #8ccaff;
+  --term-bright-magenta: #eca7f6;
+  --term-bright-cyan: #80ebf7;
+  --term-bright-white: #fafafa;
+  --term-selection: #67b0f92e;
+}
+
 @theme inline {
   --font-sans: 'Geist Variable', sans-serif;
   --font-heading: var(--font-sans);
@@ -1923,4 +1969,64 @@ body.session-drag * {
       --tab-r: 10px;
     }
   }
+}
+
+/* The built-in terminal (#270). The host's left padding is the gutter the
+   agent's mark sits in; xterm's own canvas starts after it. */
+.terminal-host .terminal-screen {
+  position: relative;
+  height: 100%;
+}
+.terminal-host .xterm {
+  height: 100%;
+}
+.terminal-host .xterm-viewport {
+  background-color: transparent !important;
+}
+.terminal-screen .terminal-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.terminal-overlay > span {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.terminal-gutter {
+  left: -16px;
+  width: 12px;
+  justify-content: center;
+  font-size: 10px;
+  color: var(--muted-foreground);
+}
+.terminal-note {
+  padding-left: 2px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.terminal-note-end {
+  justify-content: flex-end;
+  padding-right: 4px;
+}
+.terminal-note-failed {
+  color: var(--term-red);
+}
+.terminal-secret {
+  border-radius: 2px;
+  background: var(--term-white);
+}
+/* Not live: the reconnect gave up, or the shell is gone. The output stays,
+   dimmed, and xterm's own inactive cursor is the hollow one. */
+.terminal-dim .xterm-screen {
+  opacity: 0.55;
+}
+/* Another device drives at its own width; the rest of the pane goes grey. */
+.terminal-screen[data-foreign] {
+  background: color-mix(in oklab, var(--muted) 60%, transparent);
+}
+.terminal-screen[data-foreign] .xterm-screen {
+  background: var(--term-bg);
 }

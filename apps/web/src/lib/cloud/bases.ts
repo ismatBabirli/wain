@@ -55,7 +55,7 @@ export function runtimeScript(runtime: RuntimeEntry[]): string {
 /// then each switched-on app's build and test, and the save.
 export function buildPlan(p: Setup): Planned[] {
   const out: Planned[] = [
-    { step: step("machine", "Start machine"), run: null },
+    { step: step("machine", "Start the machine"), run: null },
     { step: step("clone", "Clone"), run: "clone" },
   ];
   if (p.runtime.length) out.push({ step: step("runtime", "Runtime"), run: runtimeScript(p.runtime) });
@@ -64,7 +64,7 @@ export function buildPlan(p: Setup): Planned[] {
     if (a.build.trim()) out.push({ step: step("build", `Build ${a.name}`, a.name), run: a.build });
     if (a.test.trim()) out.push({ step: step("test", `Test ${a.name}`, a.name), run: a.test });
   }
-  out.push({ step: step("save", "Save base"), run: "seal" });
+  out.push({ step: step("save", "Save the base"), run: "seal" });
   return out;
 }
 

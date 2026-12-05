@@ -1,8 +1,8 @@
 ---
 title: Cloud tasks
-description: Run a task on a Wain Cloud machine of its own, pick its size and who pays, follow its start, and see its machine's state and cost so far.
+description: Run a task on a Wain Cloud machine of its own, or on your own Boat account, pick its size and who pays, follow its start, and see its machine's state and cost so far.
 sidebar:
-  order: 9
+  order: 10
 ---
 
 A Cloud task runs on a Wain Cloud machine made for it alone. You need no computer of your own for it: the machine clones the repository from GitHub, runs the agent, and pauses when it has nothing to do. The organization that owns the repository pays for the time it is awake.
@@ -37,6 +37,8 @@ Open **New task** and click the machine, just after **+** under the message box.
 - **Which organization pays?** comes up when two of your organizations hold the repository: Cloud reads "2 organizations", and pointing at it lists each with its plan and what it has left. Wain remembers the answer for that repository.
 - With Cloud picked, the button shows the size, for example "Cloud 8 16" for 8 vCPUs and 16 GB.
 
+When the organization has used 80% of its month, the Cloud row ends with **80% used**.
+
 The Cloud row is greyed, with the reason in place of the balance, when Cloud can't start the task: the organization has no plan, is out of Cloud time, or already has as many machines awake as it may. A manager of the organization gets **See plans** beside "No plan", or **Try Cloud: $5 free** while its trial is open. When no organization has connected the repository's GitHub owner, the row offers **Connect GitHub**, which opens GitHub to install Wain's app.
 
 When the checkout you are on holds work GitHub doesn't, a line under the message box says so, for example "2 unpushed commits and 3 changed files on This Mac won't come along." Push first if the task needs them.
@@ -45,6 +47,7 @@ On a Cloud task:
 
 - The machine's size and state sit at the right of the title bar. Click them to see who pays and the time and cost so far.
 - When the machine's disk is full, the chat says "The disk is full" with its size.
+- When the organization runs out of Cloud time, the machine pauses and the chat ends with "Paused: Plorigo is out of Cloud time." An owner or admin gets **Add credit** and **Change plan** beside it, which open wainhq.com. The task carries on once the organization has time again.
 - Settling the task deletes its machine. If the machine holds unpushed commits or changed files, Wain asks first: **Keep it** or **Delete anyway**. The task and its chat stay either way.
 
 ## On iPhone and Android
@@ -60,17 +63,44 @@ With Cloud picked:
 - **Which organization pays?** comes up once, when two of your organizations hold the repository. Wain remembers the answer for that repository.
 - **Worktree** and **Save draft** are not offered: a Cloud task always gets its own worktree, and starts when you send.
 
+## On your own Boat
+
+If you have a [Boat](https://boat.dev) account, a task can run on a machine there instead, and Boat bills you for it. Wain bills the organization nothing for it. Connect your Boat once in [Settings → Cloud](/settings/cloud#your-boat). Bots always run on Wain Cloud.
+
+The repository still needs an organization that connected its GitHub: the machine clones it through that organization's GitHub access, as a Cloud task does.
+
+On the desktop, open **New task** and click the machine. **Your Boat** sits under Cloud, reading "Billed by Boat". Point at it to pick a size. The list shows only the sizes Boat offers you, with no prices, and starts on the size you last picked on your Boat. With it picked, the button reads "Your Boat" with the size.
+
+The row is greyed, with the reason, when Boat can't take the task:
+
+- "Boat refused the key. It may have been revoked." or "Your Boat sign-in ended.": press **Fix** to open Settings → Cloud and connect again.
+- "Couldn't reach Boat": Boat didn't answer just now. Nothing on your side needs fixing.
+
+Project bases run on Wain Cloud only for now. When the repository has a base and Your Boat is picked, a line above the composer says "Bases run on Wain Cloud only for now. On your Boat, this task starts from a bare machine and installs as it goes." **Start anyway** sends the task on your Boat. **Use Wain Cloud** picks Cloud instead.
+
+On a task on your Boat:
+
+- The title bar reads "Your Boat" with the machine's size and state. Click it to see "Billed by Boat" and how long the machine has been awake, or "Wakes on your next message" while it is paused. It shows no cost: that is on your Boat bill.
+- The task list marks it with a small sail instead of a cloud.
+- Settling the task deletes its machine on Boat. If Boat can't be reached then, the machine is left to Boat, which stops it at its own idle limit.
+- If you remove your Boat and keep the task's machine, the title bar reads **Can't reach** and a line above the composer says "Can't reach your Boat. This task's machine is still on Boat. Connect again to pick up where it left off." **Connect again** opens Settings → Cloud.
+
+Your Boat is on the desktop and the command line for now, not on iPhone or Android.
+
 ## From the command line
 
 ```bash
 wain --machine cloud session new "Fix the flaky test" --size 8cpu-16gb
 wain --machine cloud session new "Update the docs" --org Plorigo
+wain --machine boat session new "Fix the login redirect loop" --size 2cpu-4gb
 ```
 
 `--machine cloud` starts a new Cloud machine for the task, clones the repository there from GitHub, and starts the session on it. The repository is the one you are in, or the one `--project` names, and it needs a GitHub remote. Only `wain session new` takes `--machine cloud`.
 
-- `--size` picks the machine: `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`. It starts on the size you last picked, then `4cpu-8gb`. Any other size is refused, with the sizes there are.
-- `--org` names the organization that pays, by name, where two of yours hold the repository. Without it, Wain uses the one picked last for that repository, or asks you to pick.
-- `--size` and `--org` work only with `--machine cloud`.
+`--machine boat` does the same on [your own Boat](#on-your-own-boat), once it is connected.
+
+- `--size` picks the machine: `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`. It starts on the size you last picked there, then `4cpu-8gb`. Any other size is refused, with the sizes there are. On your Boat, a size Boat doesn't offer you is refused too.
+- `--org` names the organization by name, where two of yours hold the repository. On Cloud it is the one that pays; on your Boat, the one whose GitHub access clones the repository. Without it, Wain uses the one picked last for that repository, or asks you to pick.
+- `--size` and `--org` work only with `--machine cloud` or `--machine boat`.
 
 If the machine starts but the session doesn't, Wain deletes the machine.

@@ -235,6 +235,9 @@ export const wainTables = {
         // The Boat account a `boat` machine was made on, so a connection to
         // another account never reaches it.
         boatAccountId: { type: "string", required: false },
+        // Since when a `boat` machine has been awake, for its task's menu:
+        // Wain keeps no runs for a machine Boat bills.
+        awakeSince: { type: "date", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
@@ -350,6 +353,9 @@ export const wainTables = {
         outSince: { type: "date", required: false },
         // When that last happened.
         lapsedAt: { type: "date", required: false },
+        // The paid plan the org last had and when it ended, for "Plus ended 1 Jan".
+        endedPlan: { type: "string", required: false },
+        endedAt: { type: "date", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
@@ -399,6 +405,9 @@ export const wainTables = {
         },
         // `plan`, `credit` or `trial`.
         kind: { type: "string", required: true },
+        // A plan payment's `PLANS` id, for its receipt's line; null on rows
+        // from before it was kept.
+        plan: { type: "string", required: false },
         boughtCents: { type: "number", required: true },
         // What Dodo charged, tax included, in `currency`: a refund's share is
         // its amount over this.

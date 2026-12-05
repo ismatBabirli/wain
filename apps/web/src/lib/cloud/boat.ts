@@ -88,11 +88,16 @@ export type BoatConfig = {
   background: (task: () => Promise<void>) => void;
   /// Called once Boat refuses the credential, so its connection notes it.
   onRefused?: () => Promise<void>;
+  /// Where a machine's hosted port answers, `{subdomain}` and `{port}` filled
+  /// in. Boat's own unless a fake Boat on this machine stands in.
+  portUrl?: string;
 };
+
+export const BOAT_PORT_URL = "wss://{subdomain}-{port}.on.boat.dev";
 
 const NO_SAVE = "Tasks on your Boat aren't saved: Boat keeps a stopped machine's disk.";
 
-export function boatProvider({ apiUrl, credential, plan, background, onRefused }: BoatConfig): Provider {
+export function boatProvider({ apiUrl, credential, plan, background, onRefused, portUrl = BOAT_PORT_URL }: BoatConfig): Provider {
   async function boat<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
     try {
       return await boatCall<T>(apiUrl, credential, method, path, body, headers);
@@ -102,7 +107,8 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused }
     }
   }
 
-  const url = (subdomain: string | null | undefined) => (subdomain ? `wss://${subdomain}-${plan.port}.on.boat.dev` : null);
+  const url = (subdomain: string | null | undefined) =>
+    subdomain ? portUrl.replace("{subdomain}", subdomain).replace("{port}", String(plan.port)) : null;
   const machine = (s: Sandbox): Machine => ({ id: s.id, state: stateOf(s.state), url: url(s.subdomain) });
   const ours = (s: Sandbox) => s.labels?.[LABEL.key] === LABEL.value && !gone(s);
 

@@ -42,7 +42,7 @@ describe("cloud billing", { skip }, () => {
   const OTHER = `bx-${tag}`;
   const orgs = [];
   const users = [OWNER, MEMBER, OTHER];
-  let db, fake, dodo, ledger, checkout, webhook, spend, lapse, meter, plane, cloudMod, terms, provider, cloud;
+  let db, fake, dodo, ledger, checkout, webhook, spend, lapse, meter, plane, cloudMod, page, terms, provider, cloud;
   let mail = [];
   const log = console.log;
 
@@ -74,6 +74,7 @@ describe("cloud billing", { skip }, () => {
     meter = await import("../src/lib/cloud/meter.ts");
     plane = await import("../src/lib/cloud/machines.ts");
     cloudMod = await import("../src/lib/cloud/cloud.ts");
+    page = await import("../src/lib/cloud/billing-page.ts");
     terms = checkout.CLOUD_TERMS;
     db = new pg.Client({ connectionString: DB });
     await db.connect();
@@ -191,7 +192,7 @@ describe("cloud billing", { skip }, () => {
     const sent = fake.checkouts.get(sessionId);
     assert.deepEqual(sent.product_cart, [{ product_id: PRODUCTS.credit, quantity: 1, amount: 2500 }]);
     assert.equal(sent.billing_currency, "USD");
-    assert.equal(sent.return_url, `${SITE}/app/${org}/billing`);
+    assert.equal(sent.return_url, `${SITE}/app/${org}/billing/done`);
     const row = (await db.query(`select * from cloud_checkout where id = $1`, [sessionId])).rows[0];
     assert.deepEqual([row.organizationId, row.userId, row.kind, row.cents, row.terms], [org, OWNER, "credit", 2500, terms]);
 
@@ -378,7 +379,8 @@ describe("cloud billing", { skip }, () => {
       [[`${OWNER}@example.com`, "Plorigo has used 80% of its Cloud time"]],
     );
     assert.match(mail[0].text, /^Plorigo has used 80% of its Cloud time this month: \$4\.00 left, about 40 hours at 4 vCPU\./);
-    assert.match(mail[0].text, new RegExp(`Billing: ${SITE}/app/${org}/billing`));
+    assert.match(mail[0].text, /At \$0 its Cloud machines pause\. Add credit or change the plan to keep them running\./);
+    assert.match(mail[0].text, new RegExp(`Open Billing: ${SITE}/app/${org}/billing\n\nYou get this because you manage Plorigo's Cloud billing\.`));
     await spend.spendNotices();
     assert.equal(mail.length, 1, "once a month");
 
@@ -462,6 +464,56 @@ describe("cloud billing", { skip }, () => {
     await deliver("subscription.cancelled", { subscription_id: sub.subscription_id });
     b = await balance(org);
     assert.deepEqual([b.account.plan, b.account.dodoSubscriptionId, b.includedLeftCents, b.creditLeftCents], ["free", null, 0, 700]);
+    const ended = await spend.planSummary(OWNER, org);
+    assert.deepEqual([ended.plan, ended.ended.plan, !!ended.ended.at], [{ id: "free", name: "Free", priceCents: 0 }, "Pro", true]);
+  });
+
+  test("the summary carries the month's usage: a bar per day, hours by size, and what spent it with who started it", async () => {
+    const org = await newOrg();
+    await paid(org, { credit: 2500 });
+    const bot = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_machine (id, "organizationId", "userId", kind, slug, size, title, state, "resumeTurn", "createdAt", "updatedAt")
+       values ($1, $2, $3, 'bot', '', '4cpu-8gb', 'Senior Engineer', 'paused', false, now(), now())`,
+      [bot, org, OWNER],
+    );
+    const fix = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_machine (id, "organizationId", "userId", slug, size, title, "botId", state, "resumeTurn", "createdAt", "updatedAt")
+       values ($1, $2, $3, 'o/r', '8cpu-16gb', 'Fix the login redirect loop', $4, 'paused', false, now(), now())`,
+      [fix, org, OWNER, bot],
+    );
+    await db.query(`update "user" set name = 'Ismat Babirli' where id = $1`, [MEMBER]);
+    const docs = crypto.randomUUID();
+    await db.query(
+      `insert into cloud_machine (id, "organizationId", "userId", slug, size, title, state, "resumeTurn", "createdAt", "updatedAt")
+       values ($1, $2, $3, 'o/r', '4cpu-8gb', 'Write the Cloud docs', 'paused', false, now(), now())`,
+      [docs, org, MEMBER],
+    );
+    const { periodStart } = (await balance(org)).account;
+    const hour = 3_600_000;
+    const run = (machine, size, from, hours, rate) =>
+      db.query(
+        `insert into machine_run (id, "organizationId", "userId", "machineId", size, "startedAt", "endedAt", "lastSeenAt", "perHourCents")
+         values ($1, $2, null, $3, $4, $5, $6, $6, $7)`,
+        [crypto.randomUUID(), org, machine, size, new Date(periodStart.getTime() + from * hour), new Date(periodStart.getTime() + (from + hours) * hour), rate],
+      );
+    await run(fix, "8cpu-16gb", 1, 2, 20);
+    await run(docs, "4cpu-8gb", 2, 3, 10);
+    await run(docs, "4cpu-8gb", 30, 1, 10);
+    const { usage } = await spend.planSummary(MEMBER, org);
+    assert.deepEqual([usage.days[0], usage.days[1], usage.totalCents], [70, 10, 80]);
+    assert.deepEqual(
+      usage.sizes.map((s) => [s.size, s.seconds / 3600, s.cents]),
+      [["4cpu-8gb", 4, 40], ["8cpu-16gb", 2, 40]],
+    );
+    assert.deepEqual(
+      usage.spenders.map((s) => [s.kind, s.title, s.by, s.size, s.seconds / 3600, s.cents]),
+      [
+        ["task", "Write the Cloud docs", "Ismat", "4cpu-8gb", 4, 40],
+        ["task", "Fix the login redirect loop", "Senior Engineer", "8cpu-16gb", 2, 40],
+      ],
+    );
   });
 
   test("a change inside a month Dodo keeps, as the portal may make, moves included time by the part of the month left", async () => {
@@ -612,6 +664,9 @@ describe("cloud billing", { skip }, () => {
     const toMember = mail.find((m) => m.to.startsWith(MEMBER));
     assert.match(toMember.text, /- 1 saved Cloud task\n\n/, "a project is the org's, so only its managers hear of it");
     assert.match(toMember.text, /Ask an admin of Plorigo to add credit or pick a plan\./);
+    assert.match(toOwner.text, new RegExp(`To keep everything, add credit or pick a plan before ${deletesOn}\.`));
+    assert.ok(!toMember.text.includes("Open Billing") && !toMember.text.includes("To keep everything"), "a member can't buy");
+    assert.match(toMember.text, /You get this because you have Cloud tasks in Plorigo\.\n$/);
     assert.equal(mail.length, 2);
     await lapse.lapse(cloud, on(24));
     assert.equal(mail.length, 2, "each warning once");
@@ -644,6 +699,9 @@ describe("cloud billing", { skip }, () => {
     await lapse.lapse(cloud, new Date(now + 29.5 * DAY));
     assert.equal(mail.filter((m) => m.subject.startsWith("Tomorrow")).length, 1);
     await paid(org, { credit: 1000 });
+    await paid(org, { credit: 1000 });
+    const wonBack = await db.query(`select key from cloud_notice where "organizationId" = $1 and kind = 'won_back'`, [org]);
+    assert.equal(wonBack.rowCount, 1, "bought after a deletion warning, counted once");
     assert.equal((await account(org)).outSince, null);
     await lapse.lapse(cloud, new Date(now + 31 * DAY));
     assert.equal((await machine(t.id)).state, "paused");
@@ -683,5 +741,80 @@ describe("cloud billing", { skip }, () => {
     await buy(browsed, { credit: 1000 });
     assert.equal(await ledger.releaseCloudBilling(browsed, "Browsed"), null);
     assert.equal((await db.query(`select count(*)::int as n from cloud_checkout where "organizationId" = $1`, [browsed])).rows[0].n, 0);
+  });
+
+  test("the Billing page: this month by size, receipts naming the plan, the card and the terms, for those who manage alone", async () => {
+    const org = await newOrg();
+    const fresh = await page.billingPage(OWNER, org, dodo);
+    assert.deepEqual([fresh.termsAccepted, fresh.receipts, fresh.card, fresh.month.spent, fresh.payments], [false, [], null, false, true]);
+
+    const start = new Date(Date.now() - 3 * DAY);
+    await subscribed(org, "plus", start);
+    await paid(org, { credit: 2500 });
+    await spent(org, 100);
+    fake.cards.set((await account(org)).dodoCustomerId, [
+      { payment_method_id: "pm_1", payment_method: "card", card: { last4_digits: "4242", card_network: "VISA", expiry_month: "8", expiry_year: "2028" } },
+    ]);
+    const month = new Date().toLocaleDateString("en-US", { month: "long", timeZone: "UTC" });
+    const first = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
+    // Named by Dodo's month, which started three days ago, unless that was the 1st.
+    const since = spend.day(start) === spend.day(first) ? month : `Since ${spend.day(start)}`;
+    const mine = await page.billingPage(OWNER, org, dodo);
+    assert.equal(mine.termsAccepted, true);
+    assert.deepEqual(mine.month, { title: `${since}: $1.00`, sizes: [{ name: "4 vCPU · 8 GB", hours: "0 h", cost: "$1.00" }], spent: true });
+    assert.equal(fresh.month.title, `${month}: $0.00`, "a Free org's month is the calendar's");
+    assert.deepEqual(mine.receipts.map((r) => [r.label, r.amount]).sort(), [["Credit", "$25.00"], [`Plus, ${month}`, "$20.00"]]);
+    assert.deepEqual(mine.card, { label: "Visa ····4242", expires: "08/28" });
+
+    const theirs = await page.billingPage(MEMBER, org, dodo);
+    assert.deepEqual([theirs.summary.manage, theirs.termsAccepted, theirs.receipts, theirs.card], [false, false, [], null]);
+    assert.deepEqual(theirs.month, mine.month);
+    assert.equal(page.receiptLabel("trial", null, new Date()), "Trial card check, refunded");
+  });
+
+  test("back from checkout: what the org bought once its webhook lands, waiting till then, never another org's", async () => {
+    const org = await newOrg();
+    assert.deepEqual(await page.bought(OWNER, org, { status: "failed", payment_id: "pay_x" }), { kind: "failed" });
+
+    const credit = await buy(org, { credit: 2500 });
+    const payment = fake.pay(credit.url.split("/").pop());
+    assert.deepEqual(await page.bought(OWNER, org, { payment_id: payment.payment_id, status: "succeeded" }), { kind: "pending" });
+    await deliver("payment.succeeded", payment);
+    assert.deepEqual(await page.bought(OWNER, org, { payment_id: payment.payment_id, status: "succeeded" }), {
+      kind: "credit",
+      heading: "$25 credit added to Plorigo.",
+      detail: "$25.00 left · about 250 hours at 4 vCPU",
+    });
+
+    const plan = await buy(org, { plan: "plus" });
+    const { sub, payment: first } = fake.subscribe(plan.url.split("/").pop());
+    assert.deepEqual(await page.bought(OWNER, org, { subscription_id: sub.subscription_id, status: "active" }), { kind: "pending" });
+    await deliver("subscription.active", sub);
+    await deliver("payment.succeeded", first);
+    const active = await page.bought(OWNER, org, { subscription_id: sub.subscription_id, status: "active" });
+    assert.equal(active.heading, "Plus is active for Plorigo.");
+    assert.equal(active.detail, `Plus · $20 a month, plus tax · Renews ${spend.day(new Date(sub.next_billing_date))}`);
+
+    const buyer = await newUser();
+    const side = await newOrg("Side Projects", buyer);
+    const trial = await paid(side, { trial: true }, buyer);
+    assert.deepEqual(await page.bought(buyer, side, { payment_id: trial.payment_id }), {
+      kind: "trial",
+      heading: "Trial started: $5 added. Your $1 is refunded.",
+      detail: "$5.00 left · about 50 hours at 4 vCPU",
+    });
+    assert.deepEqual(await page.bought(OWNER, org, { payment_id: trial.payment_id }), { kind: "pending" }, "another org's payment");
+  });
+
+  test("a receipt is Dodo's PDF of the org's own payment, for those who manage it", async () => {
+    const org = await newOrg();
+    const payment = await paid(org, { credit: 1000 });
+    const pdf = await page.receipt(dodo, OWNER, org, payment.payment_id);
+    assert.equal(pdf.headers.get("content-type"), "application/pdf");
+    assert.equal(await pdf.text(), `%PDF-1.4 invoice ${payment.payment_id}`);
+    await assert.rejects(page.receipt(dodo, MEMBER, org, payment.payment_id), { status: 403, code: "not_manager" });
+    await assert.rejects(page.receipt(dodo, OTHER, org, payment.payment_id), { status: 404 });
+    const elsewhere = await newOrg("Elsewhere");
+    await assert.rejects(page.receipt(dodo, OWNER, elsewhere, payment.payment_id), { status: 404, code: "not_found" });
   });
 });

@@ -51,10 +51,11 @@ const LOG_CAP: u64 = 2 * RING as u64;
 const PER_SESSION: usize = 16;
 /// The reader's pause that lets the agent type: "you first".
 const PAUSE: Duration = Duration::from_millis(2500);
+/// How long the agent waits for a new shell's first prompt; one without
+/// integration never says, so this is all it waits.
+const STARTUP: Duration = Duration::from_secs(3);
 /// How long the agent's input waits on the reader before it is told to try later.
 const GATE: Duration = Duration::from_secs(60);
-/// How long `run` in a terminal it opened waits for the shell's first prompt.
-const FIRST_PROMPT: Duration = Duration::from_secs(5);
 /// A command quiet this long on a line that reads like a question is waiting for input.
 const QUIET: Duration = Duration::from_secs(4);
 /// A command that ran at least this long leaves an "exited" line in the scrollback.
@@ -368,6 +369,9 @@ struct Inner {
     agent: Option<AgentActivity>,
     user_key_at: Option<Instant>,
     user_typed: bool,
+    /// When this process made the terminal: a shell still starting echoes
+    /// what is typed into it above its first prompt.
+    opened: Instant,
     /// The agent's read cursor: `read --new` starts here.
     agent_read: u64,
     agent_seen: Option<Instant>,
@@ -511,13 +515,18 @@ impl Inner {
         self.user_typed
     }
 
+    /// Whether the shell has yet to draw its first prompt.
+    fn shell_starting(&self) -> bool {
+        self.prompt.is_none() && self.opened.elapsed() < STARTUP
+    }
+
     fn user_busy(&self) -> bool {
         self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE) || self.user_line_dirty()
     }
 
-    fn start_command(&mut self, text: Option<String>) -> bool {
+    fn start_command(&mut self, text: Option<String>, fx: &mut Effects) {
         if self.command.is_some() {
-            return false;
+            return;
         }
         let pending = self.pending.take();
         let by = if pending.is_some() { Who::Agent } else { Who::User };
@@ -541,7 +550,13 @@ impl Inner {
         });
         self.at_prompt = false;
         self.user_typed = false;
-        true
+        // They describe the last command to finish. One a restart cuts off
+        // never finishes, and the one before's failure would read as its own,
+        // so the clearing is saved too.
+        self.meta.last_command = None;
+        self.meta.last_exit = None;
+        fx.changed = true;
+        fx.meta = true;
     }
 
     /// Closes the running command, leaving what the caller must do outside the lock.
@@ -553,7 +568,8 @@ impl Inner {
             self.add_mark(id, MarkKind::Exited, None, Some(command.text.clone()), code);
         }
         self.meta.last_command = Some(command.text.clone());
-        self.meta.last_exit = code;
+        // A Stop's 130 is no failure: clients mark a nonzero exit as one.
+        self.meta.last_exit = if stopped.is_some() { None } else { code };
         self.waiting = None;
         let stopper = stopped.as_ref().map(|s| s.by.clone());
         if command.by == Who::Agent {
@@ -614,7 +630,14 @@ impl Inner {
             // Fed up to the mark, so one it leaves sits where the shell said.
             self.feed(&chunk[fed..at]);
             fed = at;
-            fx.changed |= !self.integrated;
+            if !self.integrated {
+                // The shell's first mark: what the probe took for a command
+                // before it was the shell starting up, and no mark will end it.
+                if self.command.as_ref().is_some_and(|c| c.by == Who::User) {
+                    self.command = None;
+                }
+                fx.changed = true;
+            }
             self.integrated = true;
             match mark {
                 ShellMark::PromptStart => {
@@ -631,7 +654,7 @@ impl Inner {
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
                 ShellMark::CommandStart => {
                     let line = self.next_line.take();
-                    fx.changed |= self.start_command(line);
+                    self.start_command(line, fx);
                 }
                 ShellMark::CommandEnd(code) => self.finish_command(id, code, fx),
             }
@@ -1026,6 +1049,7 @@ impl Term {
                 agent: None,
                 user_key_at: None,
                 user_typed: false,
+                opened: Instant::now(),
                 agent_read: end,
                 agent_seen: None,
                 subs: HashMap::new(),
@@ -1053,6 +1077,10 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
     let mine = of_session(session_id);
     if mine.iter().filter(|t| lock(&t.inner).running.is_some()).count() >= PER_SESSION {
         bail!("This session already has {PER_SESSION} terminals running. End one first.");
+    }
+    // The reader's own opens are counted by the app, which alone knows tab or drawer.
+    if by == Who::Agent {
+        crate::analytics::track("feature_used", json!({ "feature": "terminal_open", "by": "agent" }));
     }
     let taken: Vec<u32> = mine.iter().map(|t| lock(&t.inner).meta.number).collect();
     let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
@@ -1197,6 +1225,8 @@ async fn stop(term: &Arc<Term>, by: Stopper, typed: bool) -> Result<String> {
         let command = inner.command.as_ref().context("nothing is running in this terminal")?;
         (command.id.clone(), inner.stop.as_ref().is_some_and(|s| s.command_id == command.id))
     };
+    let who = if matches!(by, Stopper::Agent) { "agent" } else { "user" };
+    crate::analytics::track("feature_used", json!({ "feature": "terminal_stop", "by": who }));
     if again {
         let pids = lock(&term.inner).stop.as_ref().map(|s| s.pids.clone()).unwrap_or_default();
         pty::kill_all(pids).await;
@@ -1256,13 +1286,13 @@ async fn poll() {
                 let id = term.id.clone();
                 if !inner.integrated {
                     match (probe.foreground, inner.command.is_some()) {
-                        (Some(name), false) => fx.changed |= inner.start_command(Some(name)),
+                        (Some(name), false) => inner.start_command(Some(name), &mut fx),
                         (None, true) => inner.finish_command(&id, None, &mut fx),
                         _ => {}
                     }
                     // A command too quick for the poll to see still ran.
                     if inner.pending.as_ref().is_some_and(|p| p.at.elapsed() > Duration::from_secs(3)) && inner.command.is_none() {
-                        inner.start_command(None);
+                        inner.start_command(None, &mut fx);
                         inner.finish_command(&id, None, &mut fx);
                     }
                 }
@@ -1801,6 +1831,10 @@ fn not_a_password(term: &Term) -> Result<()> {
 /// `check` runs on every pass, so what it refuses (a password prompt, the
 /// reader's own command) is judged when the agent types, not when it asked.
 async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<Option<Duration>> {
+    // `run --new` types the moment the terminal exists, before the shell is listening.
+    while lock(&term.inner).shell_starting() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let started = Instant::now();
     let mut said = false;
     loop {
@@ -1820,6 +1854,7 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
         if !said {
             said = true;
             term.set_agent(Some(AgentActivity { state: AgentState::WaitingForUser, command: None }));
+            crate::analytics::feature_used("terminal_agent_waited");
         }
         if started.elapsed() > GATE {
             term.set_agent(None);
@@ -1829,21 +1864,11 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
     }
 }
 
-/// Waits for a new terminal's first prompt. Typed into a shell still starting,
-/// the command's echo lands above the prompt and stays there on an emulator
-/// that starts each prompt on a fresh line, as the phones' do. A shell without
-/// integration never says, hence `cap`.
-async fn first_prompt(term: &Term, cap: Duration) {
-    let started = Instant::now();
-    while !lock(&term.inner).at_prompt && started.elapsed() < cap {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 /// Types `text` as the agent, a line at a time, each line marked, at a pace
 /// the reader can watch. Every write checks for a password prompt first,
 /// since an earlier line may have started one.
 async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
+    crate::analytics::feature_used("terminal_agent_command");
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {
         let line = line.trim_end_matches('\r');
@@ -2066,20 +2091,17 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             if command.contains('\n') {
                 bail!("`run` takes one command line. Join commands with `&&` or `;`, or put them in a script.");
             }
-            let (term, opened) = match (new, terminal) {
-                (true, _) => (open(session, Who::Agent, name, None).await?, true),
-                (false, Some(t)) => (find(session, Some(&t))?, false),
+            let term = match (new, terminal) {
+                (true, _) => open(session, Who::Agent, name, None).await?,
+                (false, Some(t)) => find(session, Some(&t))?,
                 (false, None) => match find(session, None) {
-                    Ok(t) => (t, false),
+                    Ok(t) => t,
                     Err(_) if of_session(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
-                        (open(session, Who::Agent, name, None).await?, true)
+                        open(session, Who::Agent, name, None).await?
                     }
                     Err(e) => return Err(e),
                 },
             };
-            if opened {
-                first_prompt(&term, FIRST_PROMPT).await;
-            }
             term.agent_touched();
             let idle = |term: &Term| -> Result<()> {
                 not_a_password(term)?;

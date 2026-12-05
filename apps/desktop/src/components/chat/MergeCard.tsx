@@ -1,14 +1,17 @@
 import { createContext, useContext, useEffect, useState } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
+import AutoMergeHint from "@/components/chat/AutoMergeHint";
 import Orb from "@/components/Orb";
 import { Button } from "@/components/ui/button";
 import { ChecksRunningIcon } from "@/components/PrPanel";
 import PrStateIcon from "@/components/PrStateIcon";
 import { MergeControl } from "@/components/TasksPanel";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useChatSession } from "@/hooks/useChatSession";
 import { useHoverPrefetch } from "@/hooks/useHoverPrefetch";
 import { seededAvatar } from "@/lib/botAvatar";
+import { botAt, useBots } from "@/lib/bots";
 import { cardRepo, FULL_FOR, runningLabel, type MergeCardPayload } from "@/lib/mergeCard";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { noteSession, serverOfSession } from "@/lib/transport";
@@ -96,6 +99,10 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
     if (payload && found === null) host?.missing(repo, payload.number);
   }, [host, repo, payload, found]);
   const { onPointerEnter, onPointerLeave, onPointerDown } = useHoverPrefetch(payload?.taskId);
+  // The bot whose chat this is, for its Auto merge switch.
+  const { cwd } = useChatSession();
+  const bots = useBots();
+  const owner = chat.bot && cwd ? botAt(bots, cwd) : undefined;
   const warm = { onPointerEnter, onPointerLeave, onPointerDown };
   if (!payload) return null;
   const card = { ...payload, projectPath: repo };
@@ -149,7 +156,7 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
     );
   }
 
-  return (
+  const full = (
     // Light lifts the card with `--shadow-card` alone; dark has no drop to cast
     // (`--shadow-card` is `none` there), so a faint half-pixel edge draws it.
     <div className="merge-card w-full max-w-lg self-start rounded-xl bg-card p-3.5 shadow-[var(--shadow-raised-card,var(--shadow-card))] dark:border-[0.5px] dark:border-border/50">
@@ -194,6 +201,13 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
         {mergeable && merge && <MergeControl onMerge={merge} keep={event.id} named />}
         {conflicted && host && <FixConflicts onFix={() => host.fixConflicts(card)} />}
       </div>
+    </div>
+  );
+  if (pr?.state !== "OPEN" || !owner) return full;
+  return (
+    <div className="flex w-full max-w-lg flex-col gap-1.5 self-start">
+      {full}
+      <AutoMergeHint bot={owner} />
     </div>
   );
 }

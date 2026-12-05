@@ -26,10 +26,12 @@ The Wain desktop app, on Mac, Linux and Windows, and its background server send 
 
 - That the app started, and that you used it on a given day.
 - That a session started: which agent, model, effort and permission mode, and whether it runs in a worktree, on another server, or for a bot or a routine.
-- Which features get used, by name: dictation, forking, merging a pull request, opening the browser, and the like.
+- Which features get used, by name: dictation, forking, merging a pull request, opening the browser, and the like. This includes which button you press on the composer's Wain Cloud "no base yet" notice: Start anyway, Set up or Don't ask. Never the repo.
 - That a bot or a routine was created.
 - That a [Cloud task](/using-wain/cloud) started, by machine size and by where it was started (the desktop app, the command line, an iPhone, an iPad or an Android phone); that one failed to start, by why (such as no plan, or the clone failing); and how long a paused machine took to wake. Never the repository, the organization, or anything the task did.
-- That Wain notified you, by kind (a question, a message, ready to merge, a failure) and by where it showed (a banner, Wain Island, a card in the window, a phone alert); how many events it kept quiet each hour, counted by why; and that a bot changed a chat's notifications, by the setting it chose. Never what the notification said or which chat it was about.
+- That you opened Wain Cloud's Billing page from the app, by which button: a plan, credit or the trial. Never the organization, its plan or any amount.
+- That Wain notified you, by kind (a question, a message, ready to merge, a failure, a Wain Cloud balance or deletion warning) and by where it showed (a banner, Wain Island, a card in the window, a phone alert); how many events it kept quiet each hour, counted by why; and that a bot changed a chat's notifications, by the setting it chose. Never what the notification said or which chat it was about.
+- That you used a [terminal](/using-wain/terminal): that one opened, by you or the agent, in a tab or the drawer, on this machine or a server; that the agent typed a command or waited for you to finish typing; that a command was stopped, by you or the agent; that terminals came back after a reconnect; and that one was kept running when you closed it. Never what was typed or shown.
 - The app's version, your operating system and your processor type.
 
 **Crash reports** say where Wain broke:
@@ -83,11 +85,13 @@ wainhq.com and these docs count visits with [PostHog](https://posthog.com), the 
 
 The site sets one cookie, `ph_…_posthog`, which holds a random id. It lets a return visit count once, and a download count with the visit that led to it. The id is not tied to your Wain account, or to the id the apps use. PostHog reads your IP address once to note the country, then drops it. Nothing else is recorded: no other clicks, no typing, no recordings of the page.
 
-Our server also counts three things no page sees:
+Our server also counts a few things no page sees:
 
 - **The install script being fetched**, with `curl`, `wget` or PowerShell. It notes whether you fetched it, `wain update` did, or the app did while setting up a server, and which tool asked. That is all it notes, apart from the country.
 - **A Wain account being made**, and whether with GitHub, Google or email. It notes no name, email address or account id. It is counted under the cookie's id, so a visit, a download and a sign-up read as one path.
 - **Wain Cloud and GitHub**: that an org connected GitHub, and whether by installing the Wain GitHub App or picking one already there; that it disconnected one; that a connect failed, by why (such as not an admin, or GitHub not linked); and that a Cloud task lost access to its repo, by why (GitHub unlinked, no push access, or the app removed). Never the GitHub account, organization or repository.
+- **Your own Boat on Wain Cloud**: that you connected a Boat account, and whether with an API key or Sign in with Boat; that Boat stopped taking it, by why (the key refused, or the sign-in ended); that a task started on it, by machine size and the app it was started from; that Boat refused to make a machine, by Boat's reason; and that you removed it, and whether its tasks' machines were deleted or kept. Never the key, a token, the Boat account or its name.
+- **Wain Cloud projects and bases**: that a project was added, and whether from Settings or by a Cloud task; that a part of its setup was changed (environment variables, runtime, install or apps); that Detect again ran, how many changes it offered and whether any were applied; that an environment variable's value was revealed; and how each base build ended (passed, failed, cancelled or stopped), how long it took, and on a failure which step failed. Never the repo, a variable's name or a value.
 
 Turn on Do Not Track or Global Privacy Control in your browser, and the site and docs send nothing from it. A new account is then counted without the cookie's id. Blocking cookies for wainhq.com, or a content blocker, works too.
 
@@ -110,6 +114,8 @@ Your account holds:
 | A username, made from your email address | Yours to change in your account settings. |
 | Your orgs and who is in them | So members of an org can share its servers. |
 | The GitHub accounts and organizations an org connected to Wain Cloud: each one's name and GitHub id, who connected it and when, and the id of the Wain GitHub App's installation there | So the org's Cloud machines can reach those repos, and the Cloud tab can list them. The org's link goes when it disconnects. The installation's id stays, with the account's name and GitHub id, so another org can connect it without installing again. No GitHub token reaches the desktop app or a phone. |
+| For each Wain Cloud project: its repo, its setup (environment variable names, runtime versions, install command, apps and their build and test commands), the values of its environment variables, sealed so only a Cloud machine of that org can open them, each base build's steps and log, and a list of who revealed, saved or removed which variable and when | So Cloud tasks of that repo start from its base, with its variables set. A value is shown only to a member who clicks its eye, and the reveal is logged with who and when, never the value. Everything goes when the project is removed. |
+| Your Boat account, if you connect one for Wain Cloud: its API key or sign-in, sealed so only Wain's server can open it to call Boat for you, the Boat account's id and name, whether Boat still takes it, and when Wain last checked | So tasks you start on your Boat run there, billed by Boat. It is never sent to the desktop app, a phone or a machine. It goes when you remove the Boat in Settings → Cloud. |
 | The machines you sign in on or link, by the name each gives itself | So you can see and unlink them. On a Mac this is its computer name. |
 | The IP address and browser of each sign-in on the site | Saved with that sign-in, to spot sign-ins that aren't yours. |
 | For each app signed in: which app, when it signed in, when it was last used (to the hour), and the IP address and rough place it was last used from, as Cloudflare reports them | Listed under Devices in your account settings, so you can spot one you don't know and sign it out. Gone when it signs out, or after 90 days. |
@@ -123,6 +129,23 @@ Change your name and username in your account settings on wainhq.com. To delete 
 ### Your rights
 
 You can ask us for a copy of what your account holds, to correct it, or to delete it, by writing to [support@wainhq.com](mailto:support@wainhq.com). We answer within 30 days. If you live in the EU or the UK, you can also complain to your data protection authority.
+
+### Wain Cloud billing
+
+When an org buys Wain Cloud on its Billing page, wainhq.com keeps:
+
+| What | Why |
+|---|---|
+| The org's plan, its month, its credit, and what its Cloud machines spent, by machine size | To show the balance and stop at $0. |
+| Each payment: when, what it bought, and the amount | For the Billing page's receipts, and to take back what a refund or dispute reverses. |
+| Who started each checkout, and which version of the [Cloud terms](/reference/cloud-terms) they accepted, and when | So the record shows who accepted the terms. |
+| Which billing warnings went out, and when | So each goes out once. |
+
+Payments are taken by [Dodo Payments](https://dodopayments.com), the merchant of record. Your card number goes to Dodo, never to us; the Billing page shows the card's network, last four digits and expiry, read from Dodo. Dodo keeps the org's billing name, email address and country, sends the receipts, and charges tax.
+
+Billing warnings are emailed to the people who manage the org, and to members whose Cloud machines paused or are about to be deleted.
+
+wainhq.com also counts, anonymously and with no org, person or amount attached: checkouts started and purchases, by kind, plan and credit pack size; plan changes, by plan; billing warnings sent, by kind (80%, credit taking over, $0, 7 days and 1 day before deletion); orgs that bought a plan or credit after a deletion warning; and deletions after 30 days, by how many tasks.
 
 ## Wain for iPhone, iPad and Android
 
@@ -162,7 +185,9 @@ Dictation runs on your own machines. Your voice never leaves them: a recording g
 - **netcup**, in Austria, hosts wainhq.com, these docs and the database that holds Wain accounts, on a server we run.
 - **Contabo**, in Germany, hosts the mail server for wainhq.com addresses, on a server we run. Mail you send to support@wainhq.com is kept there.
 - **PostHog**, in the US, receives the usage data and crash reports described above, and the website's counts.
+- **Dodo Payments** takes Wain Cloud payments as the merchant of record: cards, receipts, tax and the customer portal.
 - **GitHub** and **Google** sign you in, when you choose them. GitHub also hosts Wain's source code and releases, and, through the Wain GitHub App, gives Wain Cloud machines access to the repos an org connects.
+- **Boat** runs the machines of Wain Cloud tasks you start on your own Boat account, and bills you for them.
 - **Apple** and **Google** deliver [phone alerts](#phone-alerts), through Apple Push Notification service and Firebase Cloud Messaging.
 - **Google's ML Kit** reads the pairing QR code in the Android app, and sends Google its own diagnostics.
 

@@ -1,0 +1,53 @@
+---
+title: Terminal
+description: Use a session's terminals from the command line with wain terminal — list them, run a command, read the output, type, press keys, wait, stop and end — and the rules an agent follows there.
+sidebar:
+  order: 8
+---
+
+`wain terminal` drives the session's built-in terminals, the same ones you see in the app. It is mostly for agents: an agent runs a dev server in a terminal instead of in the background, reads its output, and you watch and type in the same terminal. See [Terminal](/using-wain/terminal) for what the app shows.
+
+Each command acts on one session's terminals: the session running the command, or the one `--session` names. A terminal is named by its number, its name or its id; with none given, a command acts on the terminal used last.
+
+```bash
+wain terminal run --new --name "dev server" --wait-for "ready on" npm run dev
+wain terminal read --new
+wain terminal stop
+```
+
+## Verbs
+
+| Verb | What it does |
+|---|---|
+| `ls` | The session's terminals: what runs in each, its ports, who opened it. |
+| `new [--name <name>]` | Opens a terminal in the session's folder. |
+| `run [-t <terminal>] <command>` | Types a command and Enter. One line only; join commands with `&&` or `;`. |
+| `read [<terminal>] [--new] [--lines <N>]` | The screen as it stands, everything since you last read with `--new`, or the last N lines. |
+| `type [-t <terminal>] [--enter] <text>` | Types text into what runs there, such as an answer to a prompt. |
+| `key [-t <terminal>] <keys>…` | Presses keys: `Enter`, `Tab`, `Escape`, `Up`, `Down`, `Ctrl+C`, `Ctrl+D`, `q`. |
+| `wait [<terminal>] [--for <text>] [--exit]` | Waits for text to appear, or for the running command to end. |
+| `stop [<terminal>]` | Sends `Ctrl-C`. A second `stop` ends the command and everything it started. |
+| `end [<terminal>]` | Ends the terminal and everything started in it. |
+| `rename [-t <terminal>] <name>` | Renames a terminal. |
+
+## Flags
+
+| Flag | Used by | What it does |
+|---|---|---|
+| `--session <id>` | every verb | The session whose terminals to use. Defaults to the session running the command. |
+| `--json` | every verb | Answer as JSON instead of text. |
+| `--new` | `run` | Runs in a new terminal of the agent's own. |
+| `--name <name>` | `new`, `run --new` | The new terminal's name, like "dev server". |
+| `--wait-for <text>` | `run` | Waits until this text appears, like "ready on". |
+| `--wait-exit` | `run` | Waits until the command ends. |
+| `--timeout <secs>` | `run`, `wait` | How long a wait lasts: 90 seconds unless set, 600 at most. |
+| `--user-asked` | `key`, `stop`, `end` | The user asked to interrupt, stop or end something they started. |
+
+## The rules
+
+- **The user types first.** `run`, `type` and `key` wait until the user's line is empty and they have paused, up to a minute. The app's strip says the agent is waiting.
+- **The permission mode applies.** `run`, `type` and `key` ask for permission like any command, by the session's permission mode. In Plan mode `run`, `type`, `key`, `stop` and `end` are refused; the rest work.
+- **Never a password.** `run`, `type` and `key` refuse while a password prompt is open. A password asked by the agent's command shows "Needs you" in the app, for the user to answer.
+- **The user's commands are theirs.** Stopping or ending what the user started, or sending it `Ctrl-C` or `Ctrl-D`, needs `--user-asked`.
+- **Secrets stay hidden.** `read` drops colours and replaces values from the [Vault](/cli/secrets#the-vault) and known token shapes, like `[secret GITHUB_TOKEN]`.
+- A command the agent runs shows in the chat, with its exit code once it ends. One the agent did not wait on is reported to it shortly after it ends.

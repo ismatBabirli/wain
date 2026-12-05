@@ -84,7 +84,8 @@ import { groupName, members, type SplitGroup } from "@/lib/groups";
 import { sessionBranch } from "@/lib/pr";
 import { checkoutsOf, groupProjects, keyOfPath, leadPath, soleServer } from "@/lib/projectGroups";
 import { cloudServer, offlineLine, projectLabel, serverName, shownOffline, useServers } from "@/lib/servers";
-import { CloudIcon } from "@/components/WainIcons";
+import { BoatIcon, CloudIcon } from "@/components/WainIcons";
+import { machineOf, onBoat } from "@/lib/cloud";
 import { LOCAL, serverOfPath, serverOfSession } from "@/lib/transport";
 import { useResizable } from "@/components/ResizeHandle";
 import { useJumpDigit } from "@/lib/digitChords";
@@ -3930,10 +3931,14 @@ function SessionRow({
           )}
         >
           <span className="min-w-0 truncate">{item.title}</span>
-          {/* A task on its own Cloud machine, told apart from a local one (#256). */}
-          {cloudServer(serverOfSession(item.sessionId)) && (
-            <CloudIcon role="img" aria-hidden={false} aria-label="Runs on Cloud" className="size-3 shrink-0 text-muted-foreground" />
-          )}
+          {/* A task on its own Cloud machine, told apart from a local one (#256),
+              and one on the reader's own Boat by a sail (#260). */}
+          {cloudServer(serverOfSession(item.sessionId)) &&
+            (onBoat(machineOf(serverOfSession(item.sessionId))) ? (
+              <BoatIcon role="img" aria-hidden={false} aria-label="Runs on your Boat" className="size-3 shrink-0 text-muted-foreground" />
+            ) : (
+              <CloudIcon role="img" aria-hidden={false} aria-label="Runs on Cloud" className="size-3 shrink-0 text-muted-foreground" />
+            ))}
           <ChatNotifyMark server={serverOfSession(item.sessionId)} sessionId={item.sessionId} />
         </span>
 

@@ -93,6 +93,18 @@ export type SecretRequestedPayload = Extract<
   { type: "secret_requested" }
 >;
 
+/// The secret asks one card draws, led by `ask`: its whole group where it is
+/// the group's first still open, none where another ask leads, and itself
+/// where it was asked alone. Each stays its own pending ask, so a field
+/// answered elsewhere leaves the card and the rest stay up.
+export function secretCard(asks: PendingAsk[], ask: SecretRequestedPayload): SecretRequestedPayload[] {
+  if (!ask.group) return [ask];
+  const group = asks.filter(
+    (a): a is SecretRequestedPayload => a.type === "secret_requested" && a.group === ask.group,
+  );
+  return group[0] === ask ? group : [];
+}
+
 export type LoginRequestedPayload = Extract<
   AgentEvent["payload"],
   { type: "browser_login_requested" }
@@ -372,6 +384,7 @@ const RENDERS = new Set([
   "restart_cut",
   "notify_set",
   "cloud_github_lost",
+  "terminal_command",
 ]);
 
 /// A card a newer one replaced closes silently: the newer card is the row.
@@ -887,6 +900,19 @@ function build(
     if (event.payload.type === "tool_call_completed") {
       open.delete(event.payload.callId);
       resultByCallId.set(event.payload.callId, event.payload.result);
+    }
+    // A terminal command's end joins its row through this same map, by its
+    // own id, so no second map rides every prop chain down to the row.
+    if (event.payload.type === "terminal_command_ended") {
+      const p = event.payload;
+      resultByCallId.set(p.commandId, {
+        text: "",
+        isError: !!p.exitCode,
+        structured: { stopped: !!p.stopped, stoppedBy: p.stoppedBy ?? null },
+        exitCode: p.exitCode,
+        durationMs: null,
+        images: [],
+      });
     }
     // A patch reworked mid-turn sends its edits again under the same call id;
     // the newest is the one that describes the file as it now stands.

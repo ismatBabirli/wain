@@ -17,6 +17,7 @@ class OrbTest {
         assertEquals(OrbLook(OrbState.Background, OrbVariant.Spiral), OrbKind.Background.look)
         assertEquals(OrbLook(OrbState.Searching, OrbVariant.Lighthouse, 3.0), OrbKind.Reconnecting.look)
         assertEquals(OrbLook(OrbState.Searching), OrbKind.Loading.look)
+        assertEquals(OrbLook(OrbState.Waiting), OrbKind.Waiting.look)
     }
 
     @Test

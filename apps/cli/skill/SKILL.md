@@ -1,6 +1,6 @@
 ---
 name: wain
-description: Create, list and message Wain sessions, and drive this session's browser, from the command line. Use when the user asks to work on several things at once — a batch of issues, tickets, or tasks — and each deserves its own agent, its own branch, and its own place in the sidebar; for checking on sessions you started and messaging between them; and whenever a page needs looking at or acting on — a dev server, a deployed site, docs — through `wain browser`, never a headless browser or a browser MCP.
+description: Create, list and message Wain sessions, drive this session's browser and use its terminals, from the command line. Use when the user asks to work on several things at once — a batch of issues, tickets, or tasks — and each deserves its own agent, its own branch, and its own place in the sidebar; for checking on sessions you started and messaging between them; and whenever a page needs looking at or acting on — a dev server, a deployed site, docs — through `wain browser`, never a headless browser or a browser MCP.
 ---
 
 # Wain sessions
@@ -412,6 +412,7 @@ your turn without writing anything after it.
 ```bash
 wain secret ls                    # names saved on this machine, and which agents use without asking
 wain secret request GITHUB_TOKEN --reason "Sign gh in" --url https://github.com/settings/tokens
+wain secret request R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY --label "Cloudflare R2" --reason "Upload builds"
 wain secret cancel GITHUB_TOKEN   # take that card back: you no longer need it
 ```
 
@@ -434,6 +435,12 @@ it with `wain secret request`: the card offers the saved one in one click. Where
 the user lets agents use a saved name without asking, the request posts no card
 and prints the file's path at once: use it and carry on. Asking again for a
 name whose card is still open replaces that card.
+
+**Secrets that go together go in one card**: name them all in one `wain secret
+request`, and `--label` heads the card. The user fills a row each, declines any
+they won't give, and shares them at once, and one message names every file and
+what was declined. A name agents may use without asking is printed at once and
+left off the card. `cancel` still takes names back one at a time.
 
 **Take back a card you no longer need** with `wain secret cancel NAME`: you
 found another way in, the user switched login method, the work moved on. The
@@ -668,6 +675,41 @@ only they can answer. Say so rather than retrying.
 `open` waits for the page to load; `click` and `press` wait for any navigation
 they cause. A local dev server is the usual page — start it in the background
 first, then open it. `--json` on any verb answers as JSON for scripting.
+
+## Using the terminals
+
+Every session has terminals in the app, drawn as tabs or in a drawer under the
+chat. The user watches them and types in them too, so a command you run there is
+one they can see, stop and answer. Run what lasts or talks back there: a dev
+server, a watcher, a REPL, a command that asks questions. Quick one-off commands
+stay in your own shell tool.
+
+```bash
+wain terminal ls                                   # number, name, what runs, ports, who opened it
+wain terminal run "npm test"                       # in the one you used last, or a fresh one
+wain terminal run --new --name "dev server" --wait-for "ready on" "npm run dev"
+wain terminal run --wait-exit "cargo build"        # waits for it to end; --timeout 600 at most
+wain terminal read --new                           # what came since you last read
+wain terminal read 2 --lines 40                    # the last 40 lines of Terminal 2
+wain terminal type --enter "y"                     # answer a prompt, a REPL line
+wain terminal key Ctrl+C                           # also Enter, Tab, Escape, Up, Down, Ctrl+D, q
+wain terminal wait --for "Compiled"                # or --exit
+wain terminal stop                                 # Ctrl-C; again kills it and what it started
+wain terminal end "dev server"                     # the terminal and everything started in it
+wain terminal rename -t 2 "worker"
+```
+
+A terminal is named by its number, its name or its id, and `-t`/the first
+argument defaults to the one you used last. `run` types the command only once
+the user's line is empty and they have paused, and takes one command line: join
+several with `&&` or `;`, or put them in a script. `run`, `type` and `key` go
+through the session's permission mode, like Bash, and Plan mode reads terminals
+but types into, stops or ends none.
+
+**Never type a password.** When a command asks for one, `run` and `type` stop
+and the user is asked to type it there; wait for it rather than working around
+it. **Leave the user's own commands and terminals alone**: stopping or ending
+one they started takes `--user-asked`, which means they asked you to.
 
 ## Sharing a dev server
 

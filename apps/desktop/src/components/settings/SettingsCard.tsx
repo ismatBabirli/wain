@@ -14,7 +14,7 @@ import type { ServerStatus } from "@/types/events";
 
 /// The boards' switch, a size up from the app's and in the ink colour: on a
 /// card it is the row's whole control, and Default light's blue read as noise.
-const CARD_SWITCH =
+export const CARD_SWITCH =
   "[&_[data-slot=switch]]:h-[18px] [&_[data-slot=switch]]:w-8 [&_[data-slot=switch]]:p-0.5 [&_[data-slot=switch]]:data-[state=checked]:bg-foreground [&_[data-slot=switch]]:data-[state=unchecked]:bg-foreground/16 [&_[data-slot=switch-thumb]]:data-[state=checked]:translate-x-3.5";
 
 /// A heading and the card under it. `detail` sits beside the title in the
@@ -277,6 +277,48 @@ export function RowIconButton({
         </Button>
       </TooltipTrigger>
       <TooltipContent>{tip}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/// A switch drawn as its icon alone, for a row with no room for a label:
+/// filled while on, outlined while off, its name in a tooltip. Vault's Auto
+/// and the secret card's Save to Vault and Auto.
+export function IconSwitch({
+  on,
+  icon,
+  tip,
+  onPress,
+  disabled = false,
+  size = "icon",
+  label = tip,
+}: {
+  on: boolean;
+  icon: ReactNode;
+  tip: string;
+  /// What a screen reader hears, where the tip alone would not say which row.
+  label?: string;
+  onPress: () => void;
+  disabled?: boolean;
+  size?: "icon" | "icon-sm";
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant={on ? "default" : "outline"}
+          size={size}
+          aria-pressed={on}
+          aria-label={label}
+          disabled={disabled}
+          onClick={onPress}
+          className={cn("shrink-0 rounded-md [&_svg]:size-4", !on && "text-muted-foreground")}
+        >
+          {icon}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="top">{tip}</TooltipContent>
     </Tooltip>
   );
 }

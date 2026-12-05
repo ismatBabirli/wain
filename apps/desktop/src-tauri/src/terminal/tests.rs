@@ -67,6 +67,16 @@ fn output(events: &[Value]) -> String {
 const PROMPT: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07";
 
 #[test]
+fn the_first_prompt_drops_what_the_probe_saw_the_shell_start() {
+    let term = term();
+    lock(&term.inner).start_command(Some("mv".into()), &mut Effects::default());
+    ingest(&term, PROMPT);
+    let inner = lock(&term.inner);
+    assert!(inner.command.is_none(), "the shell's startup reads as a command that never ends");
+    assert!(inner.at_prompt);
+}
+
+#[test]
 fn shell_marks_open_and_close_a_command() {
     let term = term();
     ingest(&term, PROMPT);
@@ -424,24 +434,22 @@ async fn the_gate_checks_again_after_waiting() {
     assert_eq!(lock(&term.inner).agent, None, "the strip still says the agent waits");
 }
 
-/// `run` in a terminal it opened waits for the shell's first prompt, and no
-/// longer than its cap where the shell never says.
+/// A new shell echoes what arrives before its first prompt above that prompt,
+/// so the agent waits for it, and says nothing: the reader is not typing.
 #[tokio::test]
-async fn a_new_terminal_is_typed_into_once_its_shell_prompts() {
+async fn the_gate_waits_for_a_new_shells_first_prompt() {
     let term = term();
-    let waiting = tokio::spawn({
+    let _keys = live(&term);
+    let gated = tokio::spawn({
         let term = term.clone();
-        async move { first_prompt(&term, Duration::from_secs(30)).await }
+        async move { gate(&term, |_: &Term| Ok(())).await }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!waiting.is_finished(), "typed before the shell prompted");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!gated.is_finished(), "the agent typed before the shell drew its prompt");
     ingest(&term, PROMPT);
-    tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap();
-
-    let silent = term_in("s2", 1);
-    let started = Instant::now();
-    first_prompt(&silent, Duration::from_millis(300)).await;
-    assert!(started.elapsed() < Duration::from_secs(2));
+    let waited = tokio::time::timeout(Duration::from_secs(2), gated).await.unwrap().unwrap();
+    assert_eq!(waited.unwrap(), None);
+    assert_eq!(lock(&term.inner).agent, None);
 }
 
 /// A password prompt that comes up mid-typing stops the rest: neither the
@@ -535,6 +543,19 @@ fn the_agent_stopping_its_own_command_is_not_reported_back() {
     assert!(fx.report.is_none());
     assert!(matches!(fx.logs.as_slice(), [AgentEventPayload::TerminalCommandEnded { stopped: true, stopped_by: None, .. }]));
     assert_eq!(lock(&term.inner).meta.marks.last().unwrap().who, Some(Who::Agent));
+    assert_eq!(lock(&term.inner).meta.last_exit, None, "a stopped command reads as failed");
+
+    // A new command forgets the last one's exit: cut off by a restart, it
+    // would otherwise wear the failure of the command before it.
+    ingest(&term, b"\x1b]133;C\x07\x1b]133;D;64\x07");
+    assert_eq!(lock(&term.inner).meta.last_exit, Some(64));
+    lock(&term.inner).pending = Some(Pending { text: "ping".into(), id: "e".into(), at: Instant::now() });
+    let fx = ingest(&term, b"\x1b]133;C\x07");
+    assert_eq!(lock(&term.inner).meta.last_exit, None, "a running command keeps the last one's exit");
+    assert!(fx.meta, "the cleared exit is not saved, so a restart brings it back");
+    lock(&term.inner).pending = None;
+    lock(&term.inner).command = None;
+    lock(&term.inner).agent = None;
 
     // The user's Stop is reported, by name.
     lock(&term.inner).pending = Some(Pending { text: "pnpm dev".into(), id: "d".into(), at: Instant::now() });

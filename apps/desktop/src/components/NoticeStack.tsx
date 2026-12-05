@@ -32,6 +32,8 @@ type NoticeStackProps = {
   /// Where the saved-draft card goes. Its id names a draft, not a session, so
   /// it travels apart from `onSelect`.
   onOpenDrafts: () => void;
+  /// Where a Wain Cloud card goes: Settings → Cloud on its org.
+  onOpenCloud: (orgId: string) => void;
   /// Starts the removal, which answers nothing: git finishes in the background
   /// and a refusal comes back as a card of its own.
   onDeleteWorktree: (sessionId: string) => void;
@@ -61,6 +63,7 @@ const ACTION: Record<NoticeKind, string> = {
   "issue-failed": "Dismiss",
   "draft-saved": "View",
   failed: "View",
+  cloud: "Open",
 };
 
 /// The kinds that go somewhere when taken. Everything else is read and
@@ -94,6 +97,7 @@ const BAR: Record<NoticeKind, string> = {
   "issue-failed": "bg-destructive/70",
   "draft-saved": "bg-muted-foreground/40",
   failed: "bg-destructive/70",
+  cloud: "bg-accent-command/70",
 };
 
 /// How long the card lingers after its work is done, to say so. Long enough to
@@ -329,6 +333,7 @@ export default function NoticeStack({
   onSelect,
   onOpenPr,
   onOpenDrafts,
+  onOpenCloud,
   onDeleteWorktree,
 }: NoticeStackProps) {
   const notices = useNotices();
@@ -363,6 +368,7 @@ export default function NoticeStack({
     dismissNotice(notice.sessionId, notice.kind);
     if (notice.kind === "pr") onOpenPr(notice.sessionId);
     else if (notice.kind === "draft-saved") onOpenDrafts();
+    else if (notice.kind === "cloud") onOpenCloud(notice.sessionId);
     else if (NAVIGATES.includes(notice.kind)) onSelect(notice.sessionId);
   };
 

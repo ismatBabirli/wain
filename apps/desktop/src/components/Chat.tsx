@@ -8,12 +8,14 @@ import { IssueCardChatContext } from "@/components/chat/IssueCard";
 import { MergeCardChatContext } from "@/components/chat/MergeCard";
 import ApiRetryIndicator from "@/components/chat/ApiRetryIndicator";
 import PermissionRequest from "@/components/chat/PermissionRequest";
+import CloudPaused from "@/components/chat/CloudPaused";
 import CloudStartCard, { ErrorDot } from "@/components/chat/CloudStart";
 import { useCloudDisk, useCloudStart } from "@/lib/cloud";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
+import TerminalNeedsYou from "@/components/chat/TerminalNeedsYou";
 import LoginRequest from "@/components/chat/LoginRequest";
-import SecretRequest from "@/components/chat/SecretRequest";
+import { SecretCard } from "@/components/chat/SecretRequest";
 import { ReactionsContext, type Reactions } from "@/components/chat/Reactions";
 import Reasoning from "@/components/chat/Reasoning";
 import WorkingIndicator, { OrbLine } from "@/components/chat/WorkingIndicator";
@@ -33,7 +35,7 @@ import { useStreamingBlock, useStreamingKind } from "@/hooks/useStreamingBlock";
 import { RANK_OWN } from "@/lib/cardKeys";
 import { planAsked, setPlan } from "@/lib/plan";
 import { toolArgument } from "@/lib/tools";
-import { buildTranscript, type PendingAsk } from "@/lib/transcript";
+import { buildTranscript, secretCard, type PendingAsk } from "@/lib/transcript";
 import { drawnSegments, earlierTurns, lastTurns } from "@/lib/botTranscript";
 import { readerMessagesAfter } from "@/lib/mergeCard";
 import { isProvisional, rowId } from "@/lib/provisional";
@@ -961,22 +963,15 @@ export default function Chat({
                 <p className="min-w-0 text-tool text-foreground">{diskFull}</p>
               </div>
             )}
+            <CloudPaused server={session ? serverOfPath(session.cwd) : null} />
 
             {cards.map((ask) =>
               ask.type === "secret_requested" ? (
-                <SecretRequest
-                  key={ask.requestId}
-                  sessionId={session.sessionId}
-                  requestId={ask.requestId}
-                  name={ask.name}
-                  label={ask.label}
-                  reason={ask.reason}
-                  url={ask.url}
-                  savedNames={ask.savedNames}
-                  closest={ask.closest}
-                  task={ask.task}
-                  autoFocus={active}
-                />
+                // Names asked together are one card, drawn where the first open one stands, and
+                // keyed by its group so a row answered elsewhere keeps what the others hold.
+                secretCard(cards, ask).length > 0 && (
+                  <SecretCard key={ask.group ?? ask.requestId} sessionId={session.sessionId} asks={secretCard(cards, ask)} autoFocus={active} />
+                )
               ) : ask.type === "browser_login_requested" ? (
                 <LoginRequest
                   key={ask.requestId}
@@ -1027,6 +1022,8 @@ export default function Chat({
                 />
               ),
             )}
+
+            <TerminalNeedsYou sessionId={session.sessionId} />
 
             {!bot && queued}
 
