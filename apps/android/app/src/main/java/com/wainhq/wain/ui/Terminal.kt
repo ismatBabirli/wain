@@ -49,11 +49,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -74,7 +78,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -99,14 +105,18 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.ClipboardManager as ComposeClipboard
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -123,6 +133,7 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.TerminalInfo
 import com.wainhq.wain.model.TerminalMark
 import com.wainhq.wain.model.TerminalStatus
+import com.wainhq.wain.model.addingQuote
 import com.wainhq.wain.model.pasteNeedsAsk
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Analytics
@@ -142,6 +153,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.connectbot.terminal.ModifierManager
+import org.connectbot.terminal.SelectionController
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
@@ -392,9 +404,17 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     var pasting by remember { mutableStateOf<String?>(null) }
     var stopError by remember { mutableStateOf<String?>(null) }
     var size by remember { mutableStateOf(IntSize.Zero) }
+    var reading by remember { mutableStateOf<String?>(null) }
     val usage = remember(id) { Usage() }
+    @Suppress("DEPRECATION") val system = LocalClipboardManager.current
+    val clipboard = remember(system) { HeldClipboard(system) }
+    var selection by remember(id) { mutableStateOf<SelectionController?>(null) }
+    val selecting = selection?.isSelectionActive == true
+    val talkBack = rememberTalkBack()
 
     BackHandler(onBack = close)
+    // Back lets go of a selection first, as a contextual bar does.
+    BackHandler(enabled = selecting) { selection?.clearSelection() }
     LaunchedEffect(info == null) { if (info == null) close() }
 
     val drivingNow by rememberUpdatedState(driving)
@@ -488,6 +508,21 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     fun clip(): String = (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
         ?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
 
+    // Add to chat (board 20): the lines go under the task's draft as a quote, and the chat comes back to type in.
+    fun addToChat() {
+        val text = selection?.let { s -> clipboard.holding { s.copySelection() } }.orEmpty()
+        if (text.isBlank()) return
+        store.drafts[key] = addingQuote(store.drafts[key], info?.title ?: "Terminal", text)
+        ComposerFocus.key = key
+        close()
+    }
+    // Read as text (board 25): the whole scrollback as plain lines, taken through termlib's own Select all.
+    fun readAsText() {
+        val s = selection ?: return
+        // copySelection() leaves an empty selection standing, so it is let go here.
+        reading = clipboard.holding { s.selectAll(); s.copySelection().also { s.clearSelection() } }.trimEnd()
+    }
+
     // A localhost link is the session's machine, not the phone: Local servers on that port (board 21).
     fun openLink(link: String) {
         val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return
@@ -526,7 +561,8 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     }
 
     Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
-        TopBar(key, info, landscape, link, keyboard, close, { keyboard = !keyboard }, { switching = true })
+        if (selecting) SelectionBar(::addToChat) { selection?.clearSelection() }
+        else TopBar(key, info, landscape, link, keyboard, close, { keyboard = !keyboard }, { switching = true }, if (talkBack) ::readAsText else null)
         if (link != Link.Up) LinkBanner(store.name(key.server), link) { store.retry(key.server) }
         Box(
             Modifier.weight(1f).fillMaxWidth()
@@ -546,7 +582,7 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
                 }
                 .padding(start = 14.dp, end = 10.dp, top = 8.dp),
         ) {
-            Terminal(
+            CompositionLocalProvider(LocalClipboardManager provides clipboard) { Terminal(
                 terminalEmulator = emulator,
                 modifier = Modifier.fillMaxSize().onSizeChanged { size = it }.alpha(if (link == Link.Up) 1f else 0.45f),
                 typeface = Typeface.MONOSPACE,
@@ -563,9 +599,10 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
                 onImeVisibilityChanged = { up -> imeUp = up; if (!up) keyboard = false },
                 forcedSize = if (driving || info == null) null else info.rows to info.cols,
                 modifierManager = modifiers,
+                onSelectionControllerAvailable = { selection = it },
                 onHyperlinkClick = ::openLink,
                 onPasteRequest = { paste(clip()) },
-            )
+            ) }
         }
         if (imeUp && live) {
             if (info != null && (info.agent != null || info.needsYou)) AgentStrip(info, agent) { stop(info) }
@@ -577,6 +614,7 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
 
     if (switching) TerminalListSheet(key, id, pick = { switching = false; if (it != id) { switchTo(it); Analytics.terminalOpened() } }) { switching = false }
     servers?.let { port -> LocalServersSheet(key, focus = port) { servers = null } }
+    reading?.let { text -> ReadAsText(info?.title ?: "Terminal", text) { reading = null } }
     pasting?.let { text ->
         val lines = text.trim('\n').split("\n").size
         val into = info?.title ?: "the terminal"
@@ -604,6 +642,30 @@ private class Replay {
     fun settle() { if (on) { handler.removeCallbacks(done); handler.post(done) } }
 }
 
+/**
+ * Compose's clipboard as termlib sees it: termlib copies a selection through it, so Add to chat and
+ * Read as text take that text while held, and the reader's clipboard is left as it was.
+ */
+@Suppress("DEPRECATION")
+private class HeldClipboard(private val system: ComposeClipboard) : ComposeClipboard by system {
+    private var held = false
+    override fun setText(annotatedString: AnnotatedString) { if (!held) system.setText(annotatedString) }
+    fun <T> holding(take: () -> T): T { held = true; try { return take() } finally { held = false } }
+}
+
+/** TalkBack is on: Read as text shows for it, as the screen-reader lines of board 25 ask. */
+@Composable
+private fun rememberTalkBack(): Boolean {
+    val a11y = LocalContext.current.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+    var on by remember { mutableStateOf(a11y.isTouchExplorationEnabled) }
+    DisposableEffect(a11y) {
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { on = it }
+        a11y.addTouchExplorationStateChangeListener(listener)
+        onDispose { a11y.removeTouchExplorationStateChangeListener(listener) }
+    }
+    return on
+}
+
 /** What a terminal's visit counts for `terminal_used`: never what was typed or shown. */
 private class Usage {
     var typed = false
@@ -614,7 +676,7 @@ private class Usage {
 @Composable
 private fun TopBar(
     key: SessionKey, info: TerminalInfo?, landscape: Boolean, link: Link, keyboard: Boolean,
-    close: () -> Unit, toggleKeyboard: () -> Unit, list: () -> Unit,
+    close: () -> Unit, toggleKeyboard: () -> Unit, list: () -> Unit, readAsText: (() -> Unit)?,
 ) {
     val store = LocalStore.current
     val count = store.terminals.list(key).size
@@ -634,9 +696,51 @@ private fun TopBar(
         if (landscape) Chrome(if (keyboard) "Hide keyboard" else "Show keyboard", enabled = link == Link.Up && info?.isEnded == false, onClick = toggleKeyboard) {
             Icon(if (keyboard) Icons.Outlined.KeyboardHide else Icons.Outlined.Keyboard, null, Modifier.size(20.dp), tint = Wain.text)
         }
+        readAsText?.let { Chrome("Read as text", onClick = it) { Icon(Icons.AutoMirrored.Outlined.Article, null, Modifier.size(20.dp), tint = Wain.text) } }
         Chrome("Terminals, $count", onClick = list) { Text("$count", style = Wain.Font.pill) }
     }
     Box(Modifier.fillMaxWidth().height(0.5.dp).background(Wain.hairline))
+}
+
+/**
+ * In the top bar's place while text is selected (board 20), as Android's contextual bars are:
+ * termlib's own buttons by the selection copy it, this one adds it to the chat.
+ */
+@Composable
+private fun SelectionBar(addToChat: () -> Unit, clear: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Chrome("Clear selection", onClick = clear) { Icon(Icons.Filled.Close, null, Modifier.size(20.dp), tint = Wain.text) }
+        Text("Text selected", Modifier.weight(1f), style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Box(
+            Modifier.heightIn(min = 48.dp).clip(CircleShape).background(Wain.primary).clickable(onClick = addToChat).padding(horizontal = 18.dp),
+            Alignment.Center,
+        ) { Text("Add to chat", style = Wain.Font.pill.copy(color = Wain.onPrimary)) }
+    }
+    Box(Modifier.fillMaxWidth().height(0.5.dp).background(Wain.hairline))
+}
+
+/** The scrollback as plain lines TalkBack moves through one at a time; blank lines are skipped. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReadAsText(title: String, text: String, dismiss: () -> Unit) {
+    val lines = remember(text) { text.split("\n") }
+    ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Wain.card) {
+        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f).semantics { heading() }, style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TextButton(dismiss) { Text("Done", style = Wain.Font.pill) }
+        }
+        SelectionContainer {
+            LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
+                items(lines.size) { i ->
+                    val line = lines[i]
+                    Text(line, if (line.isBlank()) Modifier.height(16.dp).clearAndSetSemantics {} else Modifier, style = Wain.Font.code)
+                }
+            }
+        }
+    }
 }
 
 /** The bars' round 48dp chrome: close, the keyboard, the count. */
