@@ -2278,6 +2278,16 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Whether anything runs on this machine and since when, which Wain
         // Cloud pauses an idle one by (#256); clients say when their reader types.
         machine_idle() => ok(crate::idle::report().await);
+        // Wain Cloud tasks for every client of this server, the phones
+        // included (#256): what the machine picker draws, a task's machine
+        // started and its repo cloned, a paused one woken, and the user's
+        // machines as a header draws them. The server calls the site with its
+        // own sign-in.
+        cloud_state(repo: Option<String>) => crate::cloud::state(repo.as_deref()).await.map_err(String::from);
+        place_cloud_task(repo: String, org: Option<String>, size: Option<String>, task: Option<String>, agent: Option<String>, session_id: Option<String>, device: Option<String>) =>
+            crate::cloud_tasks::place(&sink, crate::cloud_tasks::Place { repo, org, size, task, agent, session_id, device }).await;
+        wake_cloud_machine(id: String) => crate::cloud_tasks::wake(id).await;
+        cloud_machines() => crate::cloud_tasks::list().await;
         // How Claude Code and Codex sign in on a Wain Cloud machine (#257), and
         // their own sign-in, run here for the user: the link and code go out,
         // Claude's code comes in, and the credential stays on this disk.

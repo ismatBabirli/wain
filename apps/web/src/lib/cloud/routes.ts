@@ -13,6 +13,7 @@ import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
 import { deleteMachine, listMachines, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
 import { spendNotices } from "./spend.ts";
+import { cloudState } from "./state.ts";
 import { vaultFrom } from "./vault.ts";
 import { refundCardChecks } from "./webhook.ts";
 
@@ -47,6 +48,10 @@ function userRoute<P>(handler: (req: Request, cloud: Cloud, userId: string, para
 
 /// The signed-in user's Cloud machines, each with its own serve token.
 export const listRoute = userRoute((_req, cloud, userId) => listMachines(cloud, userId));
+
+/// What the machine picker draws: sizes, the user's orgs and why Cloud is
+/// greyed in each, and with `?repo=owner/name` which of them hold it.
+export const stateRoute = userRoute((req, cloud, userId) => cloudState(cloud, userId, new URL(req.url).searchParams.get("repo")));
 
 /// A new machine for one task: `{repo, org?, size?, task?, agent?}`. Its
 /// answer's `signIn` says how `agent` signs in there.

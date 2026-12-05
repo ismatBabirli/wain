@@ -53,11 +53,15 @@ export async function orgSpend(orgId: string, from: Date, to: Date, now = Date.n
   return spent(rows, from.getTime(), to.getTime(), now);
 }
 
-/// Each machine's time awake and cost, over all its runs.
+/// Each machine's time awake and cost, over all its runs, and its open run's rate.
 export async function machineSpend(ids: string[], now = Date.now()) {
   const { rows } = await pool.query<Run & { machineId: string }>(`select "machineId", ${RUN} from machine_run where "machineId" = any($1)`, [ids]);
-  const out = new Map<string, { seconds: number; cents: number }>();
-  for (const id of ids) out.set(id, spent(rows.filter((r) => r.machineId === id), 0, Infinity, now));
+  const out = new Map<string, { seconds: number; cents: number; perHourCents: number | null }>();
+  for (const id of ids) {
+    const mine = rows.filter((r) => r.machineId === id);
+    const open = mine.find((r) => !r.endedAt);
+    out.set(id, { ...spent(mine, 0, Infinity, now), perHourCents: open ? Number(open.perHourCents) : null });
+  }
   return out;
 }
 
