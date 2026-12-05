@@ -65,14 +65,12 @@ struct One {
 }
 
 /// One authorized call, answered as JSON or a sentence the Settings row can show.
-async fn call(key: &str, method: reqwest::Method, path: &str, wait: Duration) -> Result<Value, String> {
-    let answer = crate::http()
-        .request(method, format!("{}{path}", base()))
-        .bearer_auth(key)
-        .timeout(wait)
-        .send()
-        .await
-        .map_err(|e| format!("Couldn't reach Wain Cloud: {e}"))?;
+async fn call(key: &str, method: reqwest::Method, path: &str, body: Option<Value>, wait: Duration) -> Result<Value, String> {
+    let mut request = crate::http().request(method, format!("{}{path}", base())).bearer_auth(key).timeout(wait);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let answer = request.send().await.map_err(|e| format!("Couldn't reach Wain Cloud: {e}"))?;
     let status = answer.status().as_u16();
     let body: Value = answer.json().await.unwrap_or(Value::Null);
     match status {
@@ -82,35 +80,39 @@ async fn call(key: &str, method: reqwest::Method, path: &str, wait: Duration) ->
 }
 
 /// What a refused call says. Every route answers 404 while the control plane has
-/// no key set, so 404 and 401 both read as the key being wrong.
+/// no key set, so 404 and 401 both read as the key being wrong. A refusal
+/// carrying its own line, such as Boat's for a task on the user's Boat, says it.
 pub fn refusal(status: u16, body: &Value) -> String {
     match (status, body["error"].as_str()) {
         // A machine already deleted; a key it doesn't take is a bare 404.
         (404, Some("not_found")) => "Wain Cloud no longer has that machine.".into(),
         (401 | 403 | 404, _) => "Wain Cloud didn't accept this key.".into(),
         (500.., None) => format!("Wain Cloud isn't answering right now ({status})."),
+        (_, Some(_)) if body["message"].is_string() => body["message"].as_str().unwrap_or_default().to_string(),
         (_, Some(error)) => format!("Wain Cloud said: {error}"),
         _ => format!("Wain Cloud answered {status}."),
     }
 }
 
 pub async fn list(key: &str) -> Result<Listing, String> {
-    let body = call(key, reqwest::Method::GET, "/machines", READ).await?;
+    let body = call(key, reqwest::Method::GET, "/machines", None, READ).await?;
     serde_json::from_value(body).map_err(|e| format!("Wain Cloud answered in a shape this build can't read: {e}"))
 }
 
-/// A new machine for one task, created from the saved snapshot.
-pub async fn start(key: &str) -> Result<Machine, String> {
-    one(call(key, reqwest::Method::POST, "/machines", START).await?)
+/// A new machine for one task, created from the saved snapshot. `host` is
+/// `boat` for one on the user's own Boat (#260), else Wain Cloud's.
+pub async fn start(key: &str, host: Option<&str>) -> Result<Machine, String> {
+    let body = host.map(|host| serde_json::json!({ "host": host }));
+    one(call(key, reqwest::Method::POST, "/machines", body, START).await?)
 }
 
 /// Deletes a machine for good. One already gone answers the same.
 pub async fn delete(key: &str, id: &str) -> Result<(), String> {
-    call(key, reqwest::Method::DELETE, &format!("/machines/{id}"), READ).await.map(drop)
+    call(key, reqwest::Method::DELETE, &format!("/machines/{id}"), None, READ).await.map(drop)
 }
 
 pub async fn resume(key: &str, id: &str) -> Result<Machine, String> {
-    one(call(key, reqwest::Method::POST, &format!("/machines/{id}/resume"), START).await?)
+    one(call(key, reqwest::Method::POST, &format!("/machines/{id}/resume"), None, START).await?)
 }
 
 fn one(body: Value) -> Result<Machine, String> {
@@ -156,5 +158,7 @@ mod tests {
         assert_eq!(refusal(404, &json!({ "error": "not_found" })), "Wain Cloud no longer has that machine.");
         assert_eq!(refusal(500, &json!({ "error": "boat down" })), "Wain Cloud said: boat down");
         assert_eq!(refusal(502, &Value::Null), "Wain Cloud isn't answering right now (502).");
+        let boat = json!({ "error": "boat_refused", "message": "You've reached your machine limit.", "reason": "limit_reached" });
+        assert_eq!(refusal(429, &boat), "You've reached your machine limit.");
     }
 }

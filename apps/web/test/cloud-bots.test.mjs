@@ -197,6 +197,7 @@ describe("cloud bots", { skip }, () => {
     assert.deepEqual(props("cloud_bot_created"), [{ size: "4cpu-8gb", device: "iphone" }]);
     await assert.rejects(newBot({ name: "  " }), { code: "invalid_name" });
     await assert.rejects(newBot({ kind: "pet" }), { code: "invalid_kind" });
+    await assert.rejects(newBot({ host: "boat" }), { code: "invalid_host" });
     await newBot({ timezone: "Mars/Olympus", device: "toaster" }).then(async ({ machine }) => {
       const files = fake.held((await row(machine.id)).providerId).files;
       assert.equal(JSON.parse(files[1].content).timezone, undefined, "a zone that isn't one is left out");

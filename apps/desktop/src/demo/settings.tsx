@@ -14,8 +14,10 @@ import "../App.css";
 /// stills the redesign (#274) is judged by beside its "Settings — …" boards.
 /// `?tab=` opens a tab; `?orgs=0` is a reader with no organization linked
 /// (one plain Servers card), the default two orgs and an unlinked server.
-/// Cloud (#254): `?cloud=notlinked|notconnected|member|none|signedout|closed` picks
-/// the GitHub card's state, `?org=chatale` opens Chatale AI.
+/// Cloud (#254): `?cloud=notlinked|notconnected|member|none` picks the GitHub
+/// card's state, `?org=chatale` opens Chatale AI; `signedout` and `closed` list
+/// no Cloud tab, so `?tab=cloud` lands on Servers. `?cloudWait=2000` holds the
+/// answer back, for the tab while the site hasn't answered.
 
 const params = new URLSearchParams(location.search);
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
@@ -218,6 +220,7 @@ mockIPC(async (cmd, args) => {
         linearWorkspace: null,
       };
     case "cloud_orgs":
+      await new Promise((done) => setTimeout(done, Number(params.get("cloudWait") ?? 0)));
       return {
         signedIn: cloud !== "signedout",
         open: cloud !== "closed",

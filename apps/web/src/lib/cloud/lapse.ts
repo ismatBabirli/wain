@@ -11,15 +11,16 @@ import { claim, MANAGES, mailEach, orgRow, siteUrl } from "./spend.ts";
 /// holds. A plan or credit before then stops it (`ledger.ts` clears
 /// `outSince` on any purchase), and running out again starts a new one.
 /// Tasks and bots' own machines count alike; project bases join when they do.
+/// Tasks on a user's own Boat are never held: Boat bills them, not Wain.
 
 export const LAPSE_DAYS = 30;
 const DAY = 86_400_000;
 
 type Held = Row;
 
-/// What the org still has on Cloud.
+/// What the org still has on Wain's own Cloud.
 async function held(db: Db, orgId: string): Promise<Held[]> {
-  const { rows } = await db.query<Held>(`select ${ROW_C} from cloud_machine c where c."organizationId" = $1 and c.state <> 'deleted'`, [orgId]);
+  const { rows } = await db.query<Held>(`select ${ROW_C} from cloud_machine c where c."organizationId" = $1 and c.state <> 'deleted' and c.host = 'cloud'`, [orgId]);
   return rows;
 }
 
@@ -33,7 +34,8 @@ async function outOf(db: Db, orgId: string, now: Date) {
 /// Moves every org's clock on: the sweep's, every ten minutes.
 export async function lapse(cloud: Cloud, now = new Date()) {
   const { rows } = await pool.query<{ organizationId: string }>(
-    `select "organizationId" from cloud_machine where state <> 'deleted' union select "organizationId" from cloud_billing where "outSince" is not null`,
+    `select "organizationId" from cloud_machine where state <> 'deleted' and host = 'cloud'
+     union select "organizationId" from cloud_billing where "outSince" is not null`,
   );
   for (const { organizationId } of rows) {
     await lapseOrg(cloud, organizationId, now).catch((e) => console.error(`cloud billing ${organizationId}: clock not moved:`, e));
@@ -80,7 +82,7 @@ async function deleteHeld(cloud: Cloud, orgId: string, since: Date, now: Date) {
     let left = 0;
     for (const row of o.held) {
       await dropRow(cloud, row, "lapsed").then(
-        (dropped) => dropped && row.kind === "bot" && countBot("cloud_bot_deleted", { why: "lapsed" }),
+        (dropped) => dropped.marked && row.kind === "bot" && countBot("cloud_bot_deleted", { why: "lapsed" }),
         (e) => {
           left++;
           console.error(`cloud ${row.id}: not deleted after 30 days without a plan or credit:`, e);

@@ -499,6 +499,7 @@ fun SecretItemLine(item: Item.Secret) {
     val store = LocalStore.current
     val key = LocalCallSession.current
     item.restart?.let { return RestartLine(it) }
+    item.cloudLost?.let { return CloudLostLine(it) }
     item.notify?.let { set ->
         if (key != null) NotifySetLine(key.server, set)
         return

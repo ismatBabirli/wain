@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { pool } from "../db.ts";
 import type { Billing } from "./billing.ts";
+import { type BoatSetup, boatConnection } from "./boat-account.ts";
 import { refusalResponse } from "./github.ts";
 import { botsAllowed, closeRun, seen } from "./meter.ts";
 import { type Machine, type Plan, type Provider, ProviderError } from "./provider.ts";
@@ -15,6 +16,9 @@ import type { Vault } from "./vault.ts";
 /// machine under it: saved, its disk is a snapshot and the provider's machine
 /// is deleted, then made again from the snapshot at the next message. A bot's
 /// is never saved: it only pauses, memory kept, and wakes for its routines.
+/// A row's `host` says whose machine it is: Wain's provider's, or the
+/// starter's own Boat (#260), which Wain neither bills, caps, saves nor
+/// deletes for lapsing, since Boat bills it and keeps its disk.
 
 /// `WAIN_CLOUD_IMAGE` names another saved image, a staging build of it say.
 export const PLAN: Plan = { image: process.env.WAIN_CLOUD_IMAGE || "wain-cloud", port: 7417, idleSeconds: 900 };
@@ -32,7 +36,8 @@ const WAKING = 120;
 /// an idle bot stays awake: the wake job's minute and a resume's seconds.
 export const WAKE_LEAD = 120;
 
-export type Cloud = { provider: Provider; secret: string; billing: Billing; vault: Vault };
+/// `boat` is Your Boat as this deployment reaches it, null where it is off.
+export type Cloud = { provider: Provider; secret: string; billing: Billing; vault: Vault; boat?: BoatSetup | null };
 
 /// Derived, never stored: each machine's serve token and heartbeat secret
 /// come from `WAIN_CLOUD_SECRET` and the row's id, so one machine's token
@@ -71,6 +76,8 @@ export type Routines = { waiting?: string; skipped?: { from: string; until?: str
 /// `ready` once a machine can be made from it.
 export type Saved = { snapshot: string; ready?: boolean; asked?: number } | null;
 
+export type Host = "cloud" | "boat";
+
 export type Row = {
   id: string;
   organizationId: string;
@@ -80,6 +87,8 @@ export type Row = {
   size: string;
   /// The task's title, or the bot's name.
   title: string | null;
+  host: Host;
+  boatAccountId: string | null;
   state: "awake" | "paused" | "saved" | "deleted";
   providerId: string | null;
   saved: Saved;
@@ -91,11 +100,26 @@ export type Row = {
   diskFull: boolean;
 };
 
-export const ROW = `id, "organizationId", "userId", kind, slug, size, title, state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn", "wakeAt", routines, "diskFull"`;
+export const ROW = `id, "organizationId", "userId", kind, slug, size, title, host, "boatAccountId", state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn", "wakeAt", routines, "diskFull"`;
 /// `ROW` with every column on `c.`, for a join.
 export const ROW_C = ROW.split(", ")
   .map((c) => `c.${c}`)
   .join(", ");
+
+/// The provider a row's machine lives at: Wain's, or its starter's Boat,
+/// refused where that Boat can't be reached as the one the machine was made on.
+export async function providerFor(cloud: Cloud, row: Pick<Row, "host" | "userId" | "boatAccountId">): Promise<Provider> {
+  return row.host === "boat" ? (await boatConnection(cloud, row.userId, row.boatAccountId)).provider : cloud.provider;
+}
+
+/// [`providerFor`], or null where the row's Boat can't be reached: what a
+/// job that can leave the machine to Boat's own idle stop wants.
+export async function reachable(cloud: Cloud, row: Pick<Row, "host" | "userId" | "boatAccountId">): Promise<Provider | null> {
+  return providerFor(cloud, row).catch((e) => {
+    if (e instanceof Refused) return null;
+    throw e;
+  });
+}
 
 /// The snapshot a task's machine is saved under. One per task: a later one replaces it.
 export const snapshotName = (id: string) => `wain-task-${id}`;
@@ -156,9 +180,12 @@ export function machineRoute(
 /// Pauses an awake machine and ends its run. A machine already paused, or
 /// deleted meanwhile, is left as it is. A pause starts the clock to its save
 /// where no idle report did, or a machine last seen busy would never be saved.
+/// A Boat out of reach is left to stop the machine itself, at its own idle
+/// limit, which only a heartbeat moves on.
 export async function pauseRow(cloud: Cloud, row: Row, why: PausedFor, resumeTurn = false) {
-  const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
-  if (m) await cloud.provider.pause(m);
+  const provider = await reachable(cloud, row);
+  const m = provider && row.providerId ? await provider.get(row.providerId) : null;
+  if (m) await provider!.pause(m);
   const { rowCount } = await pool.query(
     `update cloud_machine set state = 'paused', "pausedFor" = $2, "resumeTurn" = $3, "idleSince" = coalesce("idleSince", now()), "updatedAt" = now()
       where id = $1 and state = 'awake'`,
@@ -193,8 +220,10 @@ export const diskFullLine = () =>
 /// Grows a machine's disk past `DISK_FULL`, off the heartbeat's report, and
 /// marks a bot's full at its largest, answering the line its chat shows the
 /// first time it is. Failures are said and left: a plan that sizes no disk
-/// refuses every time.
+/// refuses every time. A Boat machine's disk comes with its size, so it is
+/// never grown.
 async function growDisk(cloud: Cloud, row: Row, m: Machine, disk: unknown): Promise<string | null> {
+  if (row.host === "boat") return null;
   const d = disk as { usedBytes?: unknown; totalBytes?: unknown } | null;
   const used = Number(d?.usedBytes);
   const total = Number(d?.totalBytes);
@@ -245,8 +274,10 @@ const answered = (say: (string | null)[]) => {
 /// nothing left to spend has it paused whatever it is doing, as has a bot's
 /// org off Plus or Pro, and a busy one is woken again by itself once the org
 /// can. A disk past 90% is grown. The first beat from a machine made from a
-/// task's snapshot deletes the snapshot. Answers `{say}`, lines for a bot's
-/// chat, where there are any.
+/// task's snapshot deletes the snapshot. A machine on the user's Boat is
+/// never paused for credit, and while its Boat can't be reached nothing is
+/// kept awake, so Boat stops it at its own idle limit. Answers `{say}`, lines
+/// for a bot's chat, where there are any.
 export async function heartbeat(cloud: Cloud, row: Row, body: Record<string, unknown>) {
   if (typeof body.busy !== "boolean") return error(400, "invalid_body");
   if (row.state !== "awake") return new Response(null, { status: 204 });
@@ -264,26 +295,29 @@ export async function heartbeat(cloud: Cloud, row: Row, body: Record<string, unk
   await pool.query(`update cloud_machine set "idleSince" = $2, "wakeAt" = $3, "updatedAt" = now() where id = $1`, [row.id, since, wakeAt]);
   if (bot) await keepBot(row, body.bot);
   await seen(row.id);
-  const standing = await cloud.billing.standing(row.organizationId);
-  if (!standing || standing.leftCents <= 0) {
-    await pauseRow(cloud, row, "no_credit", body.busy);
-    return new Response(null, { status: 204 });
+  if (row.host === "cloud") {
+    const standing = await cloud.billing.standing(row.organizationId);
+    if (!standing || standing.leftCents <= 0) {
+      await pauseRow(cloud, row, "no_credit", body.busy);
+      return new Response(null, { status: 204 });
+    }
+    if (bot && !botsAllowed(standing)) {
+      await pauseRow(cloud, row, "plan", body.busy);
+      return new Response(null, { status: 204 });
+    }
   }
-  if (bot && !botsAllowed(standing)) {
-    await pauseRow(cloud, row, "plan", body.busy);
-    return new Response(null, { status: 204 });
-  }
-  const m = row.providerId ? await cloud.provider.get(row.providerId) : null;
-  if (!m) return new Response(null, { status: 204 });
+  const provider = await reachable(cloud, row);
+  const m = provider && row.providerId ? await provider.get(row.providerId) : null;
+  if (!provider || !m) return new Response(null, { status: 204 });
   if (row.saved?.ready) {
-    await cloud.provider.deleteSnapshot(row.saved.snapshot);
+    await provider.deleteSnapshot(row.saved.snapshot);
     await pool.query(`update cloud_machine set saved = null where id = $1`, [row.id]);
   }
   const full = await growDisk(cloud, row, m, body.disk);
   // A time already past keeps nothing awake, or a stale report would hold the machine up for good.
   const routineSoon = !!wakeAt && Math.abs(wakeAt.getTime() - Date.now()) < WAKE_LEAD * 1000;
   if (body.busy || idleSeconds < PAUSE_AFTER || routineSoon) {
-    if (m.state === "running" || m.state === "starting") await cloud.provider.keepAwake(m);
+    if (m.state === "running" || m.state === "starting") await provider.keepAwake(m);
     return answered([full]);
   }
   await pauseRow(cloud, row, "idle");
@@ -318,29 +352,50 @@ export async function routineDue(_cloud: Cloud, row: Row, body: Record<string, u
 /// paused and its run ended at its last heartbeat; one gone ends its task,
 /// unless it was saved. A task paused past `SAVE_AFTER` is snapshotted, and
 /// its machine deleted once the snapshot is ready. One paused mid-turn for no
-/// credit is kept as it is, to wake and finish.
+/// credit is kept as it is, to wake and finish. Machines on users' own Boats
+/// are read per user, and a user whose Boat can't be reached is skipped.
 export async function sweep(cloud: Cloud, userId?: string) {
+  // A Boat row has no run; its last write stands in for the wake, which a
+  // wake and every heartbeat move.
   const { rows } = await pool.query<SweptRow>(
-    `select ${ROW_C}, r."lastSeenAt", r."startedAt" as "wokeAt"
+    `select ${ROW_C}, r."lastSeenAt", coalesce(r."startedAt", case when c.host = 'boat' then c."updatedAt" end) as "wokeAt"
        from cloud_machine c left join machine_run r on r."machineId" = c.id and r."endedAt" is null
       where c.state in ('awake', 'paused') and c."providerId" is not null ${userId ? `and c."userId" = $1` : ""}`,
     userId ? [userId] : [],
   );
-  if (!rows.length) return;
-  const listed = new Map((await cloud.provider.list()).map((m) => [m.id, m]));
   const now = Date.now();
-  for (const row of rows) {
-    // One machine's failure is said and left to the next sweep.
-    await sweepRow(cloud, row, listed.get(row.providerId!), now).catch((e) => console.error(`cloud ${row.id}: not swept:`, e));
+  const sweepAll = async (provider: Provider, mine: SweptRow[]) => {
+    const listed = new Map((await provider.list()).map((m) => [m.id, m]));
+    for (const row of mine) {
+      // One machine's failure is said and left to the next sweep.
+      await sweepRow(provider, row, listed.get(row.providerId!), now).catch((e) => console.error(`cloud ${row.id}: not swept:`, e));
+    }
+  };
+  const ours = rows.filter((r) => r.host !== "boat");
+  if (ours.length) await sweepAll(cloud.provider, ours);
+  const boats = Map.groupBy(
+    rows.filter((r) => r.host === "boat"),
+    (r) => r.userId,
+  );
+  for (const [owner, mine] of boats) {
+    try {
+      const conn = await boatConnection(cloud, owner);
+      await sweepAll(
+        conn.provider,
+        mine.filter((r) => !r.boatAccountId || r.boatAccountId === conn.accountId),
+      );
+    } catch (e) {
+      if (!(e instanceof Refused)) console.error(`cloud: ${owner}'s Boat not swept:`, e);
+    }
   }
 }
 
 type SweptRow = Row & { lastSeenAt: Date | null; wokeAt: Date | null };
 
-/// [`sweep`] for one row, `m` its provider machine where the list has it.
-async function sweepRow(cloud: Cloud, row: SweptRow, m: Machine | undefined, now: number) {
+/// [`sweep`] for one row at `provider`, `m` its machine where the list has it.
+async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefined, now: number) {
   if (!m) {
-    console.error(`cloud ${row.id}: ${row.providerId} is gone from ${cloud.provider.name}`);
+    console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
     await pool.query(`update cloud_machine set state = $2, "providerId" = null, "updatedAt" = now() where id = $1 and state = $3`, [
       row.id,
       row.saved?.ready ? "saved" : "deleted",
@@ -366,16 +421,18 @@ async function sweepRow(cloud: Cloud, row: SweptRow, m: Machine | undefined, now
       // Its run ends with the row, whatever the provider says: a pause that
       // fails leaves the machine to the provider's own idle suspend.
       await closeRun(row.id, true);
-      if (!stopped) await cloud.provider.pause(m).catch((e) => console.error(`cloud ${row.id}: not paused:`, e));
+      if (!stopped) await provider.pause(m).catch((e) => console.error(`cloud ${row.id}: not paused:`, e));
     }
     return;
   }
+  // Boat keeps a stopped machine's disk itself, so nothing is saved.
+  if (row.host === "boat") return;
   const idleFor = row.idleSince ? (now - row.idleSince.getTime()) / 1000 : 0;
   // A bot's machine only ever pauses: never saved and deleted for being idle.
   if (row.kind === "bot" || row.resumeTurn || idleFor < SAVE_AFTER) return;
   if (!row.saved?.ready) {
     const name = snapshotName(row.id);
-    const state = row.saved ? await cloud.provider.snapshotState(name) : null;
+    const state = row.saved ? await provider.snapshotState(name) : null;
     if (state === "saving") return;
     if (state !== "ready") {
       // None yet, or the last failed: save one, and look again next sweep.
@@ -386,7 +443,7 @@ async function sweepRow(cloud: Cloud, row: SweptRow, m: Machine | undefined, now
       );
       if (!rowCount) return;
       if (state === "failed") console.error(`cloud ${row.id}: snapshot ${name} failed; saving again`);
-      await cloud.provider.snapshot(m, name).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
+      await provider.snapshot(m, name).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
       return;
     }
     row.saved = { snapshot: name, ready: true };
@@ -400,7 +457,7 @@ async function sweepRow(cloud: Cloud, row: SweptRow, m: Machine | undefined, now
   // Claimed first, so a wake landing now finds it saved and restores rather
   // than resuming a machine about to go; put back if the delete fails, for
   // the next sweep to try again.
-  await cloud.provider.delete(m).catch(async (e) => {
+  await provider.delete(m).catch(async (e) => {
     console.error(`cloud ${row.id}: ${row.providerId} not deleted after its save:`, e);
     await pool.query(`update cloud_machine set state = 'paused', "providerId" = $2 where id = $1 and state = 'saved'`, [row.id, row.providerId]);
   });
