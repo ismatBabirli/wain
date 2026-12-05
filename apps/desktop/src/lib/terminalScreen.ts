@@ -6,7 +6,18 @@ import "@xterm/xterm/css/xterm.css";
 
 import { IS_MAC } from "@/lib/platform";
 import { hideSecrets } from "@/lib/terminalSecrets";
-import { attach, detach, resize, sendInput, stream, type Item, type MarkItem, type OutputItem } from "@/lib/terminals";
+import {
+  attach,
+  detach,
+  resize,
+  sendInput,
+  stream,
+  subscribeTerminals,
+  terminal,
+  type Item,
+  type MarkItem,
+  type OutputItem,
+} from "@/lib/terminals";
 import type { Mark } from "@/types/events";
 
 /// What Settings → Terminal sets, applied to every screen.
@@ -433,9 +444,28 @@ function watchTheme() {
   });
 }
 
+/// A terminal kept behind + or gone for good takes its screen with it. One a
+/// pane still holds is left to that pane's unmount, or the pane's next render
+/// would make it again and nothing would drop that one.
+let reaping = false;
+function reapClosed() {
+  if (reaping) return;
+  reaping = true;
+  subscribeTerminals(() => {
+    for (const [id, s] of screens) if (!s.el.isConnected && closed(id)) disposeScreen(id);
+  });
+}
+
+/// Kept behind + or gone: nothing draws the terminal until it comes back.
+export function closed(id: string): boolean {
+  const t = terminal(id);
+  return !t || t.kept;
+}
+
 /// The one screen for terminal `id`, made on first ask.
 export function screenFor(id: string, prefs: ScreenPrefs, host: ScreenHost): Screen {
   watchTheme();
+  reapClosed();
   let s = screens.get(id);
   if (!s) {
     s = new Screen(id, prefs, host);

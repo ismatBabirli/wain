@@ -16,7 +16,7 @@ import { openLink } from "@/lib/openLink";
 import { IS_MAC } from "@/lib/platform";
 import { serverName, useLocalServer, useServers } from "@/lib/servers";
 import { askPaste } from "@/lib/terminalAsk";
-import { screenFor, type ScreenHost } from "@/lib/terminalScreen";
+import { closed, disposeScreen, screenFor, type ScreenHost } from "@/lib/terminalScreen";
 import { stripFor } from "@/lib/terminalStrip";
 import { CLIENT, openTerminal, stopTerminal, useTerminal, type Term } from "@/lib/terminals";
 import { markSeen, quoteToChat, screenPrefs, showTerminal, useTerminalSettings } from "@/lib/terminalUi";
@@ -80,10 +80,12 @@ export default function TerminalPane({
     observer.observe(el);
     return () => {
       observer.disconnect();
-      // Lent, not owned: the next pane to show this terminal takes it.
+      // Lent, not owned: the next pane to show this terminal takes it, unless
+      // it was kept behind + or ended, which is what took this pane away.
       if (screen.el.parentElement === el) el.removeChild(screen.el);
+      if (closed(id)) disposeScreen(id);
     };
-  }, [screen]);
+  }, [screen, id]);
 
   useEffect(() => screen.show(active && connected), [screen, active, connected]);
   useEffect(() => screen.setPrefs(screenPrefs(settings)), [screen, settings]);

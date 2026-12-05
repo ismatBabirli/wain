@@ -60,7 +60,7 @@ export function closeTerminal(id: string, then?: () => void) {
   void end(id);
 }
 
-function closed() {
+function answered() {
   const then = question?.kind === "close" ? question.then : undefined;
   ask(null);
   then?.();
@@ -68,14 +68,12 @@ function closed() {
 
 /// Keep running: the tab goes, the terminal moves to + → Running terminals.
 export async function keep(id: string) {
-  closed();
-  disposeScreen(id);
+  answered();
   trackTerminal({ action: "kept" });
   await keepTerminal(id, true).catch(() => {});
 }
 
 export async function end(id: string) {
-  closed();
-  disposeScreen(id);
+  answered();
   await endTerminal(id).catch(() => {});
 }

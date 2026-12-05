@@ -83,6 +83,7 @@ export function stream(id: string, s: Stream): () => void {
 }
 
 const subscribe = (l: () => void) => changed.subscribe(l);
+export const subscribeTerminals = subscribe;
 
 /// A session's terminals, kept ones included, by number.
 export function useSessionTerminals(sessionId: string | null | undefined): readonly Term[] {
