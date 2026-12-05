@@ -33,6 +33,9 @@ import "../App.css";
 /// Your own Boat (#260): `?boat=none|connected|tasks|key_refused|sign_in_ended|unreachable`,
 /// none by default; `tasks` has two tasks with machines there, for Remove's
 /// dialog. A key not starting `boat_` is refused, for the key dialog's error.
+/// `&terms=0` leaves the Cloud terms unaccepted: Use an API key and Sign in
+/// with Boat go through the terms step, and with a connected `?boat=` it is
+/// "The Cloud terms changed", asked as the tab opens.
 /// Remote access (#312), on This Mac: `?remote=off|tailscale|starting`, or
 /// `?need=install|start|sign_in|https|operator|taken` (`&fix=1` for one Wain
 /// fixes) for what Tailscale still wants. Picking a way starts it a moment
@@ -53,9 +56,11 @@ const boatAccount = (over: Partial<BoatAccount>): BoatAccount => ({
   tasks: [],
   ...over,
 });
+const TERMS_PAGE = "https://www.wainhq.com/docs/reference/cloud-terms";
 let boatState: BoatState = {
   signIn: true,
   available: true,
+  terms: { version: "2026-12-04", accepted: params.get("terms") !== "0", url: TERMS_PAGE, changes: `${TERMS_PAGE}#changes` },
   boat: (() => {
     switch (params.get("boat")) {
       case "connected":
@@ -78,6 +83,15 @@ let boatState: BoatState = {
     }
   })(),
 };
+/// The site's terms step: refused until the version in force is accepted
+/// before or sent now, which records it.
+function acceptBoatTerms(sent: unknown) {
+  const terms = boatState.terms!;
+  if (terms.accepted) return;
+  if (sent !== terms.version) throw "Accept the Wain Cloud terms to connect your Boat.";
+  boatState = { ...boatState, terms: { ...terms, accepted: true } };
+}
+
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
   ? (params.get("tab") as SettingsTab)
   : "servers";
@@ -583,9 +597,14 @@ mockIPC(async (cmd, args) => {
       return boatState;
     case "cloud_boat_key":
       if (!/^boat_/.test(String(call.args.key ?? ""))) throw "Boat refused the key. Check it and try again.";
+      acceptBoatTerms(call.args.terms);
       return (boatState = { ...boatState, boat: boatAccount({}) });
     case "cloud_boat_connect":
+      acceptBoatTerms(call.args.terms);
       return { url: `${SITE}/api/cloud/boat/start` };
+    case "cloud_boat_terms":
+      acceptBoatTerms(call.args.terms);
+      return boatState;
     case "cloud_boat_remove":
       return (boatState = { ...boatState, boat: null });
     case "cloud_github":

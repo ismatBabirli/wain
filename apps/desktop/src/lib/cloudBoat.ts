@@ -22,9 +22,22 @@ export type BoatAccount = {
   sizes: string[] | null;
   tasks: BoatTask[];
 };
+/// The Wain Cloud terms in force, whether the reader accepted them, the
+/// published page and what this version changed. Absent from a site before
+/// the terms; `url` and `changes` from one before their links.
+export type BoatTerms = { version: string; accepted: boolean; url?: string; changes?: string };
 /// `cloud_boat`'s answer: whether Sign in with Boat and tasks on a Boat are
-/// set up on the site, and the connection, null until one is made.
-export type BoatState = { signIn: boolean; available: boolean; boat: BoatAccount | null };
+/// set up on the site, the Cloud terms, and the connection, null until one
+/// is made.
+export type BoatState = { signIn: boolean; available: boolean; terms?: BoatTerms; boat: BoatAccount | null };
+
+/// The Cloud terms step a connect goes through first (#260): none where the
+/// reader accepted the version in force, `changed` for a reader connected on
+/// an earlier one, whose Boat keeps running their tasks until they accept.
+export function termsStep(state: BoatState): "accept" | "changed" | null {
+  if (!state.terms || state.terms.accepted) return null;
+  return state.boat ? "changed" : "accept";
+}
 
 /// Read again after this long, since a revoked key moves nothing here.
 const STALE_MS = 30_000;
