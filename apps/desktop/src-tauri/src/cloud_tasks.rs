@@ -38,7 +38,7 @@ pub struct Place {
     /// The client's own id for the task, carried on each step it hears.
     #[serde(default)]
     pub session_id: Option<String>,
-    /// `desktop`, `cli`, `iphone` or `android`, for the counts.
+    /// `desktop`, `cli`, `iphone`, `ipad` or `android`, for the counts.
     #[serde(default)]
     pub device: Option<String>,
 }
@@ -98,12 +98,25 @@ fn reason(r: &cloud::Refused) -> &str {
     }
 }
 
+/// The client a start came from, as a closed value: anything else a client
+/// sends is counted as `other`, never carried into an event.
+fn device_of(device: Option<&str>) -> &'static str {
+    match device {
+        None | Some("desktop") => "desktop",
+        Some("cli") => "cli",
+        Some("iphone") => "iphone",
+        Some("ipad") => "ipad",
+        Some("android") => "android",
+        Some(_) => "other",
+    }
+}
+
 /// Starts a machine for one task and clones its repo there. Each step is told
 /// as `cloud_task_step`; a failed one carries its line, which is also the
 /// error. A machine whose clone failed is deleted, so a retry starts clean.
 pub async fn place(sink: &Sink, p: Place) -> Result<Placed, String> {
     step(sink, &p, "machine", "running", None);
-    let device = p.device.clone().unwrap_or_else(|| "desktop".into());
+    let device = device_of(p.device.as_deref());
     let failed = |sink: &Sink, p: &Place, which: &str, code: &str, line: String| {
         step(sink, p, which, "failed", Some(&line));
         crate::analytics::track("cloud_start_failed", json!({ "reason": code, "device": device }));
@@ -271,6 +284,13 @@ pub async fn list() -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_counted_only_as_one_wain_knows() {
+        assert_eq!(device_of(None), "desktop");
+        assert_eq!(device_of(Some("ipad")), "ipad");
+        assert_eq!(device_of(Some("ghp_secret")), "other");
+    }
 
     fn state(held: &[&str], payer: Option<&str>) -> Value {
         json!({

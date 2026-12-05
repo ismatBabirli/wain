@@ -47,11 +47,12 @@ import { useRemoteAccess, useServerOrgs } from "@/hooks/useServerOrgs";
 import { boatAsleep, resumeBoat } from "@/lib/boat";
 import { relativeTime } from "@/lib/format";
 import { MACHINE } from "@/lib/platform";
-import { badgeOf, connectsVia, orgsOf, reasonOf, sameHost, serverCards, type OrgFilter } from "@/lib/serverOrgs";
+import { connectsVia, orgsOf, reasonOf, sameHost, serverCards, type OrgFilter } from "@/lib/serverOrgs";
 import { serverName, useLocalServer, useServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, type ServerId } from "@/lib/transport";
 import { unfinishedWarning } from "@/lib/serverCache";
 import { cn } from "@/lib/utils";
+import OrgBadge from "@/components/OrgBadge";
 import type {
   AssistantSummary,
   Failure,
@@ -451,21 +452,6 @@ function ShareServersCard() {
         <Switch aria-label="Share servers" checked={on} onCheckedChange={toggle} />
       </CardRow>
     </SettingsCard>
-  );
-}
-
-/// An org's initial on its own colour, or a dash for the servers linked to none.
-function OrgBadge({ org }: { org: LinkedOrg | null }) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "flex size-[18px] shrink-0 items-center justify-center rounded-[5px] text-[10px] leading-3 font-semibold",
-        org ? cn(badgeOf(org), "text-white") : "bg-(--surface-selected) text-muted-foreground",
-      )}
-    >
-      {org ? org.name.trim()[0]?.toUpperCase() : <span className="h-[2.5px] w-2 rounded-full bg-current" />}
-    </span>
   );
 }
 

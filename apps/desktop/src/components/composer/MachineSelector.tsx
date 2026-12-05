@@ -1,26 +1,53 @@
-import ServerFilledIcon from "@/components/icons/ServerFilledIcon";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { Check, ChevronDown, ChevronRight, Cpu, MemoryStick } from "lucide-react";
+import { useState, type ReactNode } from "react";
+
+import OrgBadge from "@/components/OrgBadge";
 import ShortcutKeys from "@/components/ShortcutKeys";
+import { KindIcon } from "@/components/settings/ServerIcons";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { CloudIcon } from "@/components/WainIcons";
+import {
+  cloudRow,
+  githubConnectUrl,
+  githubSlug,
+  loadCloudState,
+  money,
+  orgLine,
+  plansUrl,
+  setCloudPick,
+  sizeLabel,
+  sizeParts,
+  startingSize,
+  useCloudPick,
+  useCloudState,
+  type CloudAction,
+  type CloudOrgState,
+  type CloudPick,
+  type CloudState,
+} from "@/lib/cloud";
 import { basename } from "@/lib/format";
 import { checkoutsOf, nextCheckout, soleServer } from "@/lib/projectGroups";
-import { pickable, serverConnected, serverName, useServers } from "@/lib/servers";
+import { localServer, pickable, remoteServers, serverConnected, serverName, useServers } from "@/lib/servers";
 import { displayPath, LOCAL, serverOfPath } from "@/lib/transport";
-import type { Project } from "@/types/events";
+import { cn } from "@/lib/utils";
+import type { Project, ServerKind } from "@/types/events";
 
-/// Where a new task runs, among the picked project's checkouts. A project only
-/// on This Mac draws nothing, since no name is what says local. One checkout on
-/// a server is named and disabled: worth saying, with nothing to choose.
-///
-/// A Wain Cloud machine is never offered: each is one task's own, and
-/// `wain session new --machine cloud` is the only way to start one now.
+/// Where a new task runs: Wain Cloud first where the repo's organization can
+/// pay for it (#256), then the picked project's checkouts. A project only on
+/// This Mac with no Cloud row draws nothing, since no name is what says local.
 export default function MachineSelector({
   projects,
   value,
@@ -33,64 +60,273 @@ export default function MachineSelector({
   useServers();
   const all = value ? checkoutsOf(projects, value) : [];
   const current = all.find((p) => p.path === value);
+  const slug = githubSlug(current?.remote);
+  const state = useCloudState(slug);
+  const row = cloudRow(state);
+  const pick = useCloudPick(current?.remote);
   if (!current) return null;
   const checkouts = all.filter((p) => pickable(serverOfPath(p.path)));
   // A draft or a session's project can still point at a cloud task's checkout,
-  // or one on a relayed machine.
-  // It is named but not listed, so the reader can move off it and never onto one.
+  // or one on a relayed machine. It is named but not listed, so the reader can
+  // move off it and never onto one.
   const stranded = !checkouts.includes(current);
-  if (stranded && !checkouts.length) return null;
+  const cloud = row.kind !== "hidden";
+  if (stranded && !checkouts.length && !cloud) return null;
   const only = !stranded && checkouts.length === 1;
-  if (only && serverOfPath(current.path) === LOCAL) return null;
+  if (only && serverOfPath(current.path) === LOCAL && !cloud) return null;
+
+  const button = (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      disabled={only && !cloud}
+      className="max-w-48 gap-1.5 px-1.5 text-ui text-muted-foreground disabled:opacity-100"
+    >
+      {pick ? (
+        <PickedCloud pick={pick} />
+      ) : (
+        <>
+          <KindIcon kind={kindOf(serverOfPath(current.path))} className="size-3.5 shrink-0" />
+          <span className="truncate">{checkoutLabel(current, stranded ? all : checkouts, basename)}</span>
+        </>
+      )}
+      {!(only && !cloud) && <ChevronDown className="size-3 shrink-0 opacity-70" strokeWidth={2.4} />}
+    </Button>
+  );
 
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={(open) => open && slug && void loadCloudState(slug, true)}>
       <Tooltip>
         <TooltipTrigger asChild>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={only}
-              className="max-w-40 gap-1.5 px-1.5 text-ui text-muted-foreground disabled:opacity-100"
-            >
-              <ServerFilledIcon className="size-3.5 shrink-0" />
-              <span className="truncate">{checkoutLabel(current, stranded ? all : checkouts, basename)}</span>
-            </Button>
-          </DropdownMenuTrigger>
+          <DropdownMenuTrigger asChild>{button}</DropdownMenuTrigger>
         </TooltipTrigger>
-        {/* Same test as the chord's own gate in `App`, so the hint never names
-            a key that is unbound — every other machine offline included. */}
-        {nextCheckout(checkouts, current.path) && (
+        {pick ? (
           <TooltipContent side="top" className="max-w-none whitespace-nowrap">
-            Next server
-            <ShortcutKeys ids={["server.next"]} />
+            Cloud · {sizeLabel(pick.size)} · {pick.org.name} pays
           </TooltipContent>
+        ) : (
+          // Same test as the chord's own gate in `App`, so the hint never names
+          // a key that is unbound — every other machine offline included.
+          nextCheckout(checkouts, current.path) && (
+            <TooltipContent side="top" className="max-w-none whitespace-nowrap">
+              Next server
+              <ShortcutKeys ids={["server.next"]} />
+            </TooltipContent>
+          )
         )}
       </Tooltip>
 
-      <DropdownMenuContent align="start" className="w-auto max-w-96 min-w-40">
-        <DropdownMenuRadioGroup value={current.path} onValueChange={onSelect}>
-          {checkouts.map((checkout) => {
-            const reachable = serverConnected(serverOfPath(checkout.path));
-            return (
-              <DropdownMenuRadioItem
-                key={checkout.path}
-                value={checkout.path}
-                title={displayPath(checkout.path)}
-                disabled={!reachable}
-                className="text-ui"
-              >
-                <span className="truncate">{checkoutLabel(checkout, checkouts, (path) => path)}</span>
-                {!reachable && <span className="ml-auto shrink-0 pl-3 opacity-70">disconnected</span>}
-              </DropdownMenuRadioItem>
-            );
-          })}
-        </DropdownMenuRadioGroup>
+      <DropdownMenuContent align="start" className="w-[300px] p-[5px]">
+        {state && row.kind !== "hidden" && (
+          <>
+            {row.kind === "one" && (
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className={ROW} trailingIcon={<More />}>
+                  <CloudIcon className="size-4 shrink-0" />
+                  <Lines title="Cloud" badge={row.org} detail={`${money(row.org.leftCents)} left`} />
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-[270px] p-[5px]" sideOffset={6}>
+                  <Sizes state={state} org={row.org} repo={slug!} pick={pick} />
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            )}
+            {row.kind === "many" && (
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className={ROW} trailingIcon={<More />}>
+                  <CloudIcon className="size-4 shrink-0" />
+                  <Lines title="Cloud" detail={`${row.orgs.length} organizations`} />
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-[280px] p-[5px]" sideOffset={6}>
+                  <DropdownMenuLabel className="px-2 pt-1.5 pb-1 text-ui font-medium text-muted-foreground">
+                    Which organization pays?
+                  </DropdownMenuLabel>
+                  {row.orgs.map((org) =>
+                    org.refused ? (
+                      <div key={org.id} className={cn(ROW, "opacity-60")}>
+                        <OrgBadge org={org} />
+                        <Lines title={org.name} detail={org.refused.message} />
+                      </div>
+                    ) : (
+                      <DropdownMenuSub key={org.id}>
+                        <DropdownMenuSubTrigger
+                          className={ROW}
+                          trailingIcon={pick?.org.id === org.id ? <Tick /> : <More />}
+                        >
+                          <OrgBadge org={org} />
+                          <Lines title={org.name} detail={orgLine(org)} />
+                        </DropdownMenuSubTrigger>
+                        <DropdownMenuSubContent className="w-[270px] p-[5px]" sideOffset={6}>
+                          <Sizes state={state} org={org} repo={slug!} pick={pick} />
+                        </DropdownMenuSubContent>
+                      </DropdownMenuSub>
+                    ),
+                  )}
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            )}
+            {row.kind === "greyed" && <GreyedCloud state={state} org={row.org} reason={row.reason} action={row.action} />}
+            {checkouts.length > 0 && <DropdownMenuSeparator className="mx-0 my-1" />}
+          </>
+        )}
+        {checkouts.map((checkout) => {
+          const server = serverOfPath(checkout.path);
+          const reachable = serverConnected(server);
+          return (
+            <DropdownMenuItem
+              key={checkout.path}
+              title={displayPath(checkout.path)}
+              disabled={!reachable}
+              className={ROW}
+              onSelect={() => {
+                setCloudPick(null);
+                onSelect(checkout.path);
+              }}
+            >
+              <KindIcon kind={kindOf(server)} className="size-4 shrink-0" />
+              <Lines
+                title={checkoutLabel(checkout, checkouts, (path) => path)}
+                detail={reachable ? machineDetail(server) : "disconnected"}
+              />
+              {!pick && checkout.path === current.path ? <Tick /> : <span className="size-3.5 shrink-0" />}
+            </DropdownMenuItem>
+          );
+        })}
       </DropdownMenuContent>
     </DropdownMenu>
   );
+}
+
+/// Every row's shape, the board's: a 16px glyph, two lines, a trailing mark.
+const ROW = "flex items-center gap-2.5 rounded-md px-2 py-[7px] text-ui";
+
+const More = () => <ChevronRight className="ml-auto size-3 shrink-0 text-muted-foreground" strokeWidth={2.4} />;
+const Tick = () => <Check className="ml-auto size-3.5 shrink-0" strokeWidth={2.4} />;
+
+function Lines({ title, detail, badge, muted }: { title: string; detail: ReactNode; badge?: CloudOrgState | null; muted?: boolean }) {
+  return (
+    <span className="flex min-w-0 grow flex-col gap-px">
+      <span className="flex items-center gap-1.5">
+        <span className={cn("truncate font-medium", muted ? "text-muted-foreground" : "text-foreground")}>{title}</span>
+        {badge && <OrgBadge org={badge} small className={cn(muted && "opacity-55")} />}
+      </span>
+      <span className="truncate text-xs leading-[15px] text-muted-foreground tabular-nums">{detail}</span>
+    </span>
+  );
+}
+
+/// The size menu: each size with its rate, the default marked, sizes above
+/// the plan greyed with the plan they need. Picking one picks Cloud.
+function Sizes({ state, org, repo, pick }: { state: CloudState; org: CloudOrgState; repo: string; pick: CloudPick | null }) {
+  const standard = startingSize(state, org);
+  const picked = pick?.org.id === org.id ? pick.size : null;
+  return state.sizes.map((size) => {
+    const needs = org.blocked[size.id];
+    return (
+      <DropdownMenuItem
+        key={size.id}
+        disabled={!!needs}
+        className="flex items-center gap-2.5 rounded-md p-2 text-ui"
+        onSelect={() => setCloudPick({ repo, org, size: size.id })}
+      >
+        <span className="flex grow items-center gap-1.5">
+          <span className={cn("font-medium tabular-nums", needs ? "text-muted-foreground" : "text-foreground")}>
+            {sizeLabel(size.id)}
+          </span>
+          {size.id === standard && (
+            <span className="rounded-[4px] px-[5px] text-xs leading-[14px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--border)]">
+              Default
+            </span>
+          )}
+        </span>
+        <span className="text-xs text-muted-foreground tabular-nums">{needs ?? `${money(size.perHourCents)}/h`}</span>
+        {picked === size.id ? <Tick /> : <span className="size-3.5 shrink-0" />}
+      </DropdownMenuItem>
+    );
+  });
+}
+
+/// Cloud that can't be picked: the reason in place of the balance, and the
+/// one button that can change it, which opens the website.
+function GreyedCloud({
+  state,
+  org,
+  reason,
+  action,
+}: {
+  state: CloudState;
+  org: CloudOrgState | null;
+  reason: string;
+  action: CloudAction | null;
+}) {
+  const [failed, setFailed] = useState<string | null>(null);
+  const act = async () => {
+    if (!action) return;
+    setFailed(null);
+    try {
+      const url =
+        action.kind === "github" ? await githubConnectUrl(action.org.id) : state.site ? plansUrl(state.site, action.org) : null;
+      if (url) await openUrl(url);
+    } catch (e) {
+      setFailed(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <div className="flex items-start gap-2.5 rounded-md px-2 py-[7px] text-ui">
+      <CloudIcon className="mt-px size-4 shrink-0 text-muted-foreground opacity-70" />
+      <span className="flex min-w-0 grow flex-col items-start gap-px">
+        <Lines title="Cloud" badge={org} muted detail={failed ?? reason} />
+        {action && (
+          <Button
+            variant="outline"
+            size="xs"
+            className="mt-1.5 h-[22px] px-2 text-ui font-medium"
+            onClick={() => void act()}
+          >
+            {action.kind === "github" ? "Connect GitHub" : action.label}
+          </Button>
+        )}
+      </span>
+    </div>
+  );
+}
+
+/// The button with Cloud picked: the size as a CPU and a memory chip.
+function PickedCloud({ pick }: { pick: CloudPick }) {
+  const parts = sizeParts(pick.size);
+  return (
+    <>
+      <CloudIcon className="size-3.5 shrink-0" />
+      <span className="text-foreground">Cloud</span>
+      {parts && (
+        <span className="flex items-center gap-1 text-foreground tabular-nums">
+          <Cpu className="size-3 shrink-0 opacity-70" strokeWidth={2.2} />
+          {parts.vcpu}
+          <MemoryStick className="ml-1 size-3 shrink-0 opacity-70" strokeWidth={2.2} />
+          {parts.gb}
+        </span>
+      )}
+    </>
+  );
+}
+
+const KIND_WORD: Record<ServerKind, string> = {
+  mac: "Mac",
+  linux: "Linux",
+  windows: "Windows",
+  boat: "Boat sandbox",
+  cloud: "Cloud",
+  server: "Server",
+};
+
+const kindOf = (server: string): ServerKind | undefined =>
+  server === LOCAL ? (localServer()?.kind ?? "mac") : remoteServers().find((s) => s.id === server)?.kind;
+
+/// The second line of a machine's row: This Mac's own name, else what it is.
+function machineDetail(server: string): string {
+  if (server === LOCAL) return localServer()?.name ?? KIND_WORD.mac;
+  const kind = kindOf(server);
+  return kind ? KIND_WORD[kind] : KIND_WORD.server;
 }
 
 /// A checkout among its project's others: its machine, its folder where that
@@ -98,7 +334,8 @@ export default function MachineSelector({
 function checkoutLabel(checkout: Project, checkouts: Project[], folder: (path: string) => string): string {
   const server = serverOfPath(checkout.path);
   const path = folder(displayPath(checkout.path));
-  if (soleServer(checkouts) === LOCAL) return path;
+  // One checkout alone, listed only beside Cloud, is named by its machine.
+  if (soleServer(checkouts) === LOCAL && checkouts.length > 1) return path;
   const twoHere = checkouts.filter((p) => serverOfPath(p.path) === server).length > 1;
   return twoHere ? `${serverName(server)} · ${path}` : serverName(server);
 }

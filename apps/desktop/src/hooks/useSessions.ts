@@ -7,9 +7,20 @@ import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, with
 import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptPrMark, prMarksChanged } from "@/hooks/usePrMarks";
 import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
-import { CloudError, cloudIo, isCloud, onCloud, placeTask, setCloudFailure, setPlacing } from "@/lib/cloud";
+import {
+  beginStart,
+  cloudPickFor,
+  endStart,
+  askSettle,
+  failStart,
+  isCloud,
+  notePlaced,
+  placeCloudTask,
+  setStep,
+  startOf,
+  unpushedWork,
+} from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
-import { readDraft, writeDraft } from "@/hooks/useDraft";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
@@ -53,7 +64,7 @@ import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KE
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
-import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent } from "../types/events";
+import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, WorkStatus } from "../types/events";
 
 const DEFAULT_EFFORT: Effort = "high";
 
@@ -938,6 +949,9 @@ const handleSendMsg = async (
   // Where a new session's worktree starts, from a draft `wain draft new
   // --base` saved. Without one, the worktree branch picker's.
   baseRef: string | null = null,
+  // A Cloud task whose start failed, sent again by its Retry: the task and
+  // its prompt already exist here, and only the start runs again.
+  retryOf: string | null = null,
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -959,8 +973,12 @@ const handleSendMsg = async (
   }
   if (switching) unsentPicks.current.delete(selected.sessionId);
 
-  let sessionId = switching ? null : selectedSessionId;
-  const isNewSession = !sessionId;
+  let sessionId = retryOf ?? (switching ? null : selectedSessionId);
+  const isNewSession = !!retryOf || !sessionId;
+  if (sessionId && !retryOf && startOf(sessionId)) {
+    setError("This task's Cloud machine is still starting. Send again once it's up.");
+    return false;
+  }
   // The unsent pick this send carries. A later edit made while it is out
   // replaces the map entry, and must survive this send landing.
   const sentPick = sessionId ? unsentPicks.current.get(sessionId) : undefined;
@@ -982,42 +1000,115 @@ const handleSendMsg = async (
   const existing = sessionId ? (selected ?? sessionIndexItems.find((i) => i.sessionId === sessionId)) : undefined;
   // The backend reads the recorded cwd on resume, so this only has to be right
   // for a new session.
-  let cwd = switching ? selected.cwd : isNewSession ? projectPath : existing?.cwd ?? projectPath;
+  const retrying = retryOf ? startOf(retryOf) : null;
+  let cwd = retrying
+    ? retrying.projectPath
+    : switching
+      ? selected.cwd
+      : isNewSession
+        ? projectPath
+        : (existing?.cwd ?? projectPath);
 
   if (!cwd) {
     setError("Attach a project first.");
     return false;
   }
-  // A new task on Cloud has no machine until it is placed, which can start
-  // one and take minutes, so the prompt sits on disk meanwhile as it does
-  // through a resume.
+  // A new task on Cloud has no machine until it is placed, which takes a
+  // minute or so. The task opens at once with its start drawn in steps, and
+  // its prompt waits in the bubble until the agent is up.
   let placed: string | null = null;
   // A new task is a move like any other: the composer is about to belong to
   // it, so an action still out from the new-task view must not report into
   // it. Bumped before placement awaits, since the caller stamps the move it
   // waits on the moment this returns its promise.
-  if (isNewSession) navGen.current++;
+  if (isNewSession && !retryOf) navGen.current++;
   const before = navGen.current;
-  setCloudFailure(null);
-  const remote = projects.find((p) => p.path === cwd)?.remote;
-  if (isNewSession && remote && onCloud(projects, cwd)) {
+  const provisional = provisionalId();
+  const pick = retrying
+    ? { repo: retrying.repo, org: retrying.org, size: retrying.size }
+    : isNewSession && !switching
+      ? cloudPickFor(projects.find((p) => p.path === cwd)?.remote)
+      : null;
+  const shellFor = (
+    id: string,
+    at: string,
+    project: string,
+    onBranch: string | null,
+    stance: ApprovalPolicy,
+  ): SessionSnapshot => ({
+    events: [provisionalPrompt(provisional, id, harness, message, attachments)],
+    olderBefore: null,
+    lite: false,
+    sessionId: id,
+    harness,
+    cwd: at,
+    projectPath: project,
+    branch: onBranch,
+    worktreeName: null,
+    worktreeRemoved: false,
+    // Provisional. The backend truncates its own way and `session_title`
+    // overwrites it again once generation lands, so this only has to be
+    // better than an empty header for the seconds in between.
+    title: message.trim().replace(/\n/g, " ").slice(0, 60),
+    titleLocked: false,
+    model: modelId,
+    effort,
+    permissionMode: stance,
+    fast,
+    status: "in_progress",
+    forkFrom: null,
+    threadId: null,
+    issues: [],
+    parentSessionId: null,
+    created: new Date().toISOString(),
+    modified: new Date().toISOString(),
+    archived: false,
+    pinned: false,
+    hidden: false,
+    aside: false,
+    continueOff: false,
+  });
+  if (pick) {
+    const title = message.trim().replace(/\n/g, " ").slice(0, 60);
+    if (!sessionId) {
+      sessionId = crypto.randomUUID();
+      selectionRequestRef.current = sessionId;
+      setSelectedSessionId(sessionId);
+      // Idle until the agent starts: nothing runs yet that Stop could stop.
+      upsertSession({ ...shellFor(sessionId, cwd, cwd, null, stanceFor(harness, permissionMode)), status: "idle" });
+    }
+    const id = sessionId;
+    const already = retrying?.placed ?? null;
+    beginStart({
+      sessionId: id,
+      repo: pick.repo,
+      size: pick.size,
+      org: { id: pick.org.id, name: pick.org.name },
+      harness,
+      projectPath: cwd,
+      eventId: retrying?.eventId ?? provisional,
+      message,
+      attachments,
+      baseRef,
+      placed: already,
+    });
     const letGo = holdThroughResume(null, message);
     try {
-      const where = await placeTask(remote, cloudIo, setPlacing);
-      setProjects((prev) => mergeFrom(prev, where.server, where.cloned, pathOfProject));
+      const where =
+        already ??
+        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id }));
+      setStep(id, "machine", "done");
+      setStep(id, "clone", "done");
+      setStep(id, "agent", "running");
+      setProjects((prev) => mergeFrom(prev, where.machine, where.projects, pathOfProject));
+      noteSession(id, where.machine);
       placed = cwd = where.path;
+      notePlaced(id, where);
     } catch (e) {
-      setCloudFailure({ sessionId: null, message: e instanceof Error ? e.message : String(e) });
-      // The composer puts the prompt back only for a reader still on it; one
-      // who moved on finds it in the new-task composer, beside the failure.
-      if (before !== navGen.current) {
-        const there = readDraft(null);
-        writeDraft(null, there ? `${there}\n\n${message}` : message);
-      }
-      return false;
+      failStart(id, e instanceof Error ? e.message : String(e));
+      return true;
     } finally {
       letGo();
-      setPlacing(null);
     }
   }
   // A bot's folder is no project, and its chat runs in the folder itself. A
@@ -1067,7 +1158,6 @@ const handleSendMsg = async (
   // Every field is one this call is already passing, so nothing here is a guess.
   // The three the backend alone resolves — the worktree name, the truncated
   // title, the recorded branch — arrive with the snapshot and replace these.
-  const provisional = provisionalId();
   // A stopped sandbox is woken by this send, and it goes once that's done. A
   // cloud machine that is merely unreachable is asked back the same way: the
   // listing that would say it stopped can be 30s behind.
@@ -1076,39 +1166,13 @@ const handleSendMsg = async (
   const letGo = asleep ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
 
   if (isNewSession) {
-    const shell: SessionSnapshot = {
-      events: [provisionalPrompt(provisional, sessionId, harness, message, attachments)],
-      olderBefore: null,
-      lite: false,
+    const shell = shellFor(
       sessionId,
-      harness,
       cwd,
-      projectPath: switching ? selected.projectPath : placed ?? projectPath ?? cwd,
-      branch: !worktree && !placed ? branch : null,
-      worktreeName: null,
-      worktreeRemoved: false,
-      // Provisional. The backend truncates its own way and `session_title`
-      // overwrites it again once generation lands, so this only has to be
-      // better than an empty header for the seconds in between.
-      title: message.trim().replace(/\n/g, " ").slice(0, 60),
-      titleLocked: false,
-      model: modelId,
-      effort,
-      permissionMode: stance,
-      fast,
-      status: "in_progress",
-      forkFrom: null,
-      threadId: null,
-      issues: [],
-      parentSessionId: null,
-      created: new Date().toISOString(),
-      modified: new Date().toISOString(),
-      archived: false,
-      pinned: false,
-      hidden: false,
-      aside: false,
-      continueOff: false,
-    };
+      switching ? selected.projectPath : (placed ?? projectPath ?? cwd),
+      !worktree && !placed ? branch : null,
+      stance,
+    );
     upsertSession(shell);
   } else {
     // The same row for a session already on screen, whose child may have to be
@@ -1149,7 +1213,7 @@ const handleSendMsg = async (
         await ahead;
         if (asleep) {
           await resumeBoat(server).catch((e) => {
-            throw isCloud(server) ? new CloudError(`Couldn't resume its cloud machine: ${e}`) : e;
+            throw isCloud(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
         }
         return remote ? Promise.all(attachments.map((a) => upload(server, a.path, a.size))) : attachmentPaths;
@@ -1212,6 +1276,7 @@ const handleSendMsg = async (
       device: DEVICE,
       sentAt: localNow(),
     });
+    endStart(sessionId);
     if (heldAtSend) {
       void settleAfterSend(heldAtSend, sentAt).catch((e) => console.error("could not settle a held flag", e));
     }
@@ -1311,6 +1376,12 @@ const handleSendMsg = async (
     // names and no child is behind. The selection goes too, which puts the
     // composer back where the reader typed, with `useDraft` still holding the
     // text under the new-task key.
+    // A Cloud task keeps its row and its machine: the start card says why it
+    // failed, and Retry sends the prompt to the same machine.
+    if (startOf(sessionId)) {
+      failStart(sessionId, e instanceof Error ? e.message : String(e));
+      return true;
+    }
     if (isNewSession) {
       setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
       dropHeld(sessionId);
@@ -1322,15 +1393,18 @@ const handleSendMsg = async (
       // the composer still holds the text and the error says why.
       dropProvisional(sessionId, provisional);
     }
-    if (e instanceof CloudError) {
-      if (before === navGen.current) setCloudFailure({ sessionId, message: e.message });
-    } else {
-      fail(e);
-    }
+    fail(e);
     return false;
   } finally {
     letGo?.();
   }
+};
+
+/// Starts a Cloud task's machine again after its start failed, sending the
+/// prompt it kept once the agent is up.
+const retryCloudStart = (sessionId: string) => {
+  const start = startOf(sessionId);
+  if (start) void handleSendMsg(start.message, start.attachments, start.baseRef, sessionId);
 };
 
 // Takes back the newest prompt still waiting on the backend and hands its text
@@ -1893,6 +1967,15 @@ const setSessionFlags = async (
     return false;
   }
   const machine = cloudMachineOf(sessionId);
+  // Settling deletes a Cloud task's machine and anything on it GitHub lacks,
+  // so the reader is asked first where there is any. A paused machine is not
+  // woken to find out.
+  if (flags.archived && machine && serverConnected(machine)) {
+    const cwd = sessionIndexItems.find((i) => i.sessionId === sessionId)?.cwd;
+    const work = cwd ? await invoke<WorkStatus>("work_status", { cwd }, machine).catch(() => null) : null;
+    const lost = unpushedWork(work);
+    if (lost && !(await askSettle(lost))) return false;
+  }
   // Its machine is deleted with it, so a stopped one is not woken just to
   // write a flag it is about to lose.
   if (flags.archived && machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false) {
@@ -4226,6 +4309,6 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

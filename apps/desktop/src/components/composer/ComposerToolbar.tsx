@@ -1,4 +1,5 @@
-import { Plus } from "lucide-react";
+import { Info, Plus } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import BranchSelector from "@/components/composer/BranchSelector";
 import WorktreeBranchSelector from "@/components/composer/WorktreeBranchSelector";
@@ -14,9 +15,10 @@ import TaskStatus from "@/components/composer/TaskStatus";
 import type { TaskCounts } from "@/components/TasksPanel";
 import WorktreeToggle from "@/components/composer/WorktreeToggle";
 import { Button } from "@/components/ui/button";
-import type { ServerId } from "@/lib/transport";
+import { invoke, serverOfPath, type ServerId } from "@/lib/transport";
+import { serverName } from "@/lib/servers";
 import ShortcutKeys from "@/components/ShortcutKeys";
-import { onCloud, useCloud } from "@/lib/cloud";
+import { leftBehind, useCloudPick } from "@/lib/cloud";
 import { lockedMidTurn } from "@/lib/liveControls";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
@@ -28,6 +30,7 @@ import type {
   Model,
   ModelId,
   Project,
+  WorkStatus,
 } from "@/types/events";
 
 type ComposerToolbarProps = {
@@ -150,11 +153,12 @@ export default function ComposerToolbar({
   bot,
   busy,
 }: ComposerToolbarProps) {
-  useCloud();
   // Placement picks the checkout, so a branch checked out here would be one
   // the task never runs on.
-  const cloud = onCloud(projects, projectPath);
-  return (
+  const project = projects.find((p) => p.path === projectPath);
+  const cloud = !!useCloudPick(isNewSession && !bot ? project?.remote : null);
+  const behind = useLeftBehind(cloud ? projectPath : null);
+  const row = (
     <div className="flex min-w-0 items-center gap-0.5 px-1">
       {/* No radius override: `icon-sm` already carries the app's rounded-square,
           and a circle here would be the one round control in a row of them. */}
@@ -176,6 +180,8 @@ export default function ComposerToolbar({
           <ShortcutKeys ids={["attach"]} />
         </TooltipContent>
       </Tooltip>
+
+      {isNewSession && !bot && <MachineSelector projects={projects} value={projectPath} onSelect={onSelectProject} />}
 
       <ModelSelector
         server={server}
@@ -204,7 +210,6 @@ export default function ComposerToolbar({
             onSelect={onSelectProject}
             onAttached={onAttachProject}
           />
-          <MachineSelector projects={projects} value={projectPath} onSelect={onSelectProject} />
 
           {/* Both describe a repo, so neither means anything until one is
               picked — and a worktree has nothing to fork from. */}
@@ -217,9 +222,7 @@ export default function ComposerToolbar({
                   checkout holds means nothing there: it states the real base. */}
               {cloud ? (
                 branches?.defaultBase && (
-                  <span className="truncate px-1.5 text-ui text-muted-foreground/60">
-                    from {branches.defaultBase}
-                  </span>
+                  <span className="truncate px-1.5 text-ui text-muted-foreground">{branches.defaultBase}</span>
                 )
               ) : useWorktree ? (
                 <WorktreeBranchSelector
@@ -277,4 +280,33 @@ export default function ComposerToolbar({
       )}
     </div>
   );
+  if (!behind) return row;
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {row}
+      <p className="flex min-w-0 items-center gap-1.5 px-2.5 text-xs text-muted-foreground">
+        <Info className="size-3 shrink-0" strokeWidth={2.4} />
+        <span className="truncate">{behind}</span>
+      </p>
+    </div>
+  );
+}
+
+/// What a Cloud task leaves behind in the checkout it was picked from, read
+/// while Cloud is picked: the line says so, and sending still starts the task.
+function useLeftBehind(path: string | null): string | null {
+  const [line, setLine] = useState<string | null>(null);
+  useEffect(() => {
+    setLine(null);
+    if (!path) return;
+    let live = true;
+    const server = serverOfPath(path);
+    invoke<WorkStatus>("work_status", { cwd: path }, server)
+      .then((work) => live && setLine(leftBehind(work, serverName(server))))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [path]);
+  return line;
 }

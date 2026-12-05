@@ -2288,6 +2288,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::cloud_tasks::place(&sink, crate::cloud_tasks::Place { repo, org, size, task, agent, session_id, device }).await;
         wake_cloud_machine(id: String) => crate::cloud_tasks::wake(id).await;
         cloud_machines() => crate::cloud_tasks::list().await;
+        cloud_github_connect(org: String) => crate::cloud::github_connect(&org).await.map_err(String::from);
         // How Claude Code and Codex sign in on a Wain Cloud machine (#257), and
         // their own sign-in, run here for the user: the link and code go out,
         // Claude's code comes in, and the credential stays on this disk.

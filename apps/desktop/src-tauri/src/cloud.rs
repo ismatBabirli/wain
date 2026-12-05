@@ -265,12 +265,28 @@ pub async fn state(repo: Option<&str>) -> Result<Value, Refused> {
     };
     let picks = picks().await;
     body["signedIn"] = json!(true);
+    // Where See plans opens: the site this machine is signed in to.
+    body["site"] = json!(crate::wain_account::app_session().await.map(|(_, site)| site));
     body["lastSize"] = json!(picks.size);
     if let (Some(repo), Some(held)) = (repo, body.get_mut("repo").filter(|r| r.is_object())) {
         let payer = picks.payers.get(repo).filter(|org| held["orgIds"].as_array().is_some_and(|ids| ids.iter().any(|id| id == *org)));
         held["payer"] = json!(payer);
     }
     Ok(body)
+}
+
+/// GitHub's install page for connecting `org`'s owner (`cloud_github_connect`),
+/// for the picker's Connect GitHub. Only a manager of `org` gets one.
+pub async fn github_connect(org: &str) -> Result<String, Refused> {
+    if !valid_id(org) {
+        return Err(refused(400, "invalid_org", "That isn't an organization."));
+    }
+    let body = call(reqwest::Method::POST, &format!("/orgs/{org}/github/connect"), None, READ).await?;
+    body["url"]
+        .as_str()
+        .filter(|url| url.starts_with("https://"))
+        .map(String::from)
+        .ok_or_else(|| refused(502, "bad_answer", "Wain Cloud gave no GitHub page."))
 }
 
 /// The `owner/repo` an `origin` like `github.com/owner/repo` names.
