@@ -75,7 +75,7 @@ describe("cloud billing", { skip }, () => {
     plane = await import("../src/lib/cloud/machines.ts");
     cloudMod = await import("../src/lib/cloud/cloud.ts");
     page = await import("../src/lib/cloud/billing-page.ts");
-    terms = checkout.CLOUD_TERMS;
+    terms = (await import("../src/lib/cloud/terms.ts")).CLOUD_TERMS;
     db = new pg.Client({ connectionString: DB });
     await db.connect();
     for (const id of users) await addUser(id);
@@ -195,6 +195,8 @@ describe("cloud billing", { skip }, () => {
     assert.equal(sent.return_url, `${SITE}/app/${org}/billing/done`);
     const row = (await db.query(`select * from cloud_checkout where id = $1`, [sessionId])).rows[0];
     assert.deepEqual([row.organizationId, row.userId, row.kind, row.cents, row.terms], [org, OWNER, "credit", 2500, terms]);
+    const accepted = (await db.query(`select version, via from cloud_terms_acceptance where "userId" = $1`, [OWNER])).rows;
+    assert.deepEqual(accepted, [{ version: terms, via: "checkout" }], "the buyer's acceptance is theirs, recorded once");
 
     const payment = fake.pay(sessionId);
     assert.equal(await deliver("payment.succeeded", payment, `msg_${tag}_once`), "applied");
@@ -287,6 +289,7 @@ describe("cloud billing", { skip }, () => {
     await assert.rejects(buy(org, { credit: 1000 }, MEMBER), { status: 403, code: "not_manager", message: "Ask an admin of Plorigo to change the plan." });
     await assert.rejects(buy(org, { credit: 1000 }, OTHER), { status: 404, code: "not_found" });
     await assert.rejects(checkout.buy(dodo, OWNER, org, { credit: 1000 }, SITE), { status: 400, code: "terms_not_accepted" });
+    assert.equal((await db.query(`select 1 from cloud_terms_acceptance where "userId" = $1`, [MEMBER])).rowCount, 0, "a refused buy accepts nothing");
     await assert.rejects(buy(org, { credit: 1234 }), { status: 400, code: "invalid_pack" });
     await assert.rejects(buy(org, { plan: "max" }), { status: 400, code: "invalid_plan" });
     await assert.rejects(checkout.portal(dodo, OWNER, org, SITE), { status: 404, code: "no_billing" });

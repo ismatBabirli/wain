@@ -4,16 +4,13 @@ import { CREDIT_PACKS, PLANS, planById, type PlanId } from "../plans.ts";
 import type { Dodo } from "./dodo.ts";
 import { ensureAccount, readAccount, syncPlan, trialOpen, withBilling } from "./ledger.ts";
 import { Refused } from "./refused.ts";
+import { acceptTerms, CLOUD_TERMS } from "./terms.ts";
 
 /// Buying Wain Cloud (#255), on wainhq.com only and only by an org's owners
 /// and admins: a plan, a credit pack or the trial through Dodo's hosted
 /// checkout, a plan change in place once the org has a subscription, and
 /// Dodo's customer portal for cards and invoices. What a checkout bought
 /// reaches the ledger by webhook (`webhook.ts`).
-
-/// The version of the Cloud terms a buyer accepts to start a checkout,
-/// recorded on each one. Moves when the published terms change.
-export const CLOUD_TERMS = "2026-12-04";
 
 /// The org's Billing page on the site, where checkout and the portal return.
 export const billingPath = (slug: string) => `/app/${slug}/billing`;
@@ -128,13 +125,15 @@ async function customerFor(dodo: Dodo, org: Org, email: string): Promise<string>
 
 /// What Buy does on the Billing page: answers the URL to send the buyer to,
 /// Dodo's checkout or straight back to the page where nothing needs paying
-/// now. `terms` must be the Cloud terms' current version.
+/// now. `terms` must be the Cloud terms' current version, recorded as the
+/// buyer's acceptance.
 export async function buy(dodo: Dodo, userId: string, orgId: string, body: unknown, origin: string): Promise<{ url: string }> {
   const org = await managed(userId, orgId);
   const purchase = readPurchase(body);
   if ((body as { terms?: unknown }).terms !== CLOUD_TERMS) {
     throw new Refused(400, "terms_not_accepted", "Accept the Wain Cloud terms to buy.");
   }
+  await acceptTerms(userId, "checkout");
   const back = new URL(billingPath(org.slug), origin).toString();
   if (purchase.kind === "plan" && (await changePlan(dodo, org, purchase.plan))) return { url: back };
   if (purchase.kind === "trial" && !(await trialOpen(pool, org.id, userId))) {
