@@ -160,16 +160,19 @@ fn key_name(name: &str) -> bool {
     name.len() <= 64 && name.ends_with("_API_KEY") && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Names the control plane refuses a project too (`RESERVED` in the site's
-/// projects.ts): what the machine, git, a loader or the agents read for
-/// themselves. Kept here as well, so a control plane that let one through
-/// still can't steer them.
+/// Names the control plane refuses a project too (`RESERVED` and `RUNS_CODE`
+/// in the site's projects.ts): what the machine, git or the agents read for
+/// themselves, and what a shell, a loader or a tool runs as code. Kept here as
+/// well, so a control plane that let one through still can't steer them.
 const RESERVED: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM", "IFS", "BROWSER", "IS_SANDBOX", "GH_TOKEN", "GH_HOST",
-    "GH_ENTERPRISE_TOKEN", "GITHUB_TOKEN", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "GH_ENTERPRISE_TOKEN", "GITHUB_TOKEN", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "SHELLOPTS",
+    "BASHOPTS", "EDITOR", "VISUAL", "PAGER", "MANPAGER", "LESSOPEN", "LESSCLOSE", "NODE_OPTIONS", "PERL5OPT", "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
 ];
-const RESERVED_PREFIX: &[&str] = &["LD_", "DYLD_", "GIT_", "WAIN_", "XDG_", "ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"];
+const RESERVED_PREFIX: &[&str] =
+    &["GIT_", "WAIN_", "XDG_", "ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "BASH_", "LD_", "DYLD_", "NPM_CONFIG_"];
 
 /// A variable a project may set.
 fn project_name(name: &str) -> bool {
@@ -637,7 +640,10 @@ mod tests {
         for good in ["DATABASE_URL", "NODE_ENV", "_PRIVATE", "stripe_secret", "STRIPE_API_KEY"] {
             assert!(project_name(good), "{good}");
         }
-        for bad in ["PATH", "path", "LD_PRELOAD", "GIT_DIR", "WAIN_HOME", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "GH_TOKEN", "1X", "A-B", "", "X=1"] {
+        for bad in [
+            "PATH", "path", "LD_PRELOAD", "GIT_DIR", "WAIN_HOME", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "GH_TOKEN", "BASH_ENV", "env",
+            "BASH_XTRACEFD", "PROMPT_COMMAND", "npm_config_node_options", "1X", "A-B", "", "X=1",
+        ] {
             assert!(!project_name(bad), "{bad}");
         }
     }

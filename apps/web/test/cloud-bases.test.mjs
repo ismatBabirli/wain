@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,6 +77,8 @@ describe("cloud projects and bases", { skip }, () => {
   let db, gh, fake, cloud, projects, bases, plane, accounts, fakeProvider, vault, head;
   /// Paths the stub `wain-cloud seal`'s audit reports as found, given a machine's home.
   let findings = () => [];
+  /// Programs put on each new machine ahead of the image's, by name.
+  let bins = {};
 
   /// A machine's own folder: its home, and where `/tmp/wain-base` lands.
   function rootOf(id) {
@@ -96,6 +98,10 @@ esac
 `,
       );
       chmodSync(join(bin, "wain-cloud"), 0o755);
+      for (const [name, body] of Object.entries(bins)) {
+        writeFileSync(join(bin, name), body);
+        chmodSync(join(bin, name), 0o755);
+      }
       roots.set(id, root);
     }
     return roots.get(id);
@@ -467,6 +473,35 @@ esac
     assert.equal(await projects.baseFor(ORG, REPO_ID), good);
     assert.equal((await projects.listProjects(cloud, USER, ORG)).projects[0].step.name, "Install");
     assert.deepEqual(counts("cloud_base_build").at(-1), { outcome: "failed", step: "install", seconds: counts("cloud_base_build").at(-1).seconds, source: "site", $process_person_profile: false });
+  });
+
+  test("the runtime step fetches the Node.js or Go the setup names, built for the machine's arch", async () => {
+    // A curl that answers the release lists and records the download it is asked for.
+    bins.curl = `#!/bin/sh
+for a; do url=$a; done
+echo "$url" >>"$HOME/curl.log"
+case "$url" in
+  */index.json) echo '[{"version":"v99.1.0"}]' ;;
+  *mode=json*) echo '[{"version":"go1.99.0","stable":true}]' ;;
+  *) exit 22 ;;
+esac
+`;
+    const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
+    try {
+      for (const [tool, version, url] of [
+        ["node", "99", `https://nodejs.org/dist/v99.1.0/node-v99.1.0-linux-${arch === "amd64" ? "x64" : arch}.tar.xz`],
+        ["go", "1.99", `https://go.dev/dl/go1.99.0.linux-${arch}.tar.gz`],
+      ]) {
+        await projects.saveProject(cloud, USER, ORG, projectId, { runtime: [{ tool, version }] });
+        const { project } = await projects.startBuild(cloud, USER, ORG, projectId);
+        const b = await until(project.build.id, (b) => b.status !== "building");
+        assert.deepEqual([b.status, b.steps[2].name, b.steps[2].state], ["failed", "Runtime", "failed"]);
+        const log = readFileSync(join(rootOf((await buildRow(project.build.id)).providerId), "home/curl.log"), "utf8").trim().split("\n");
+        assert.equal(log.at(-1), url, tool);
+      }
+    } finally {
+      bins = {};
+    }
   });
 
   test("an audit finding outside the checkout fails the save; one inside it doesn't", async () => {

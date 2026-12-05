@@ -117,6 +117,9 @@ describe("a project's rules", () => {
     for (const ok of ["DATABASE_URL", "STRIPE_API_KEY", "_X", "next_public_url"]) assert.equal(envRefusal(ok), null, ok);
     assert.match(envRefusal("PATH"), /Wain sets PATH itself/);
     assert.match(envRefusal("git_dir"), /Wain sets git_dir itself/);
+    for (const code of ["BASH_ENV", "env", "PROMPT_COMMAND", "BASH_XTRACEFD", "LD_PRELOAD", "NODE_OPTIONS", "npm_config_node_options", "EDITOR", "JAVA_TOOL_OPTIONS"]) {
+      assert.match(envRefusal(code), /run code, in every member's tasks/, code);
+    }
     assert.match(envRefusal("ANTHROPIC_API_KEY"), /Settings → Cloud → Your accounts/);
     assert.match(envRefusal("1ABC"), /isn't a variable name/);
     assert.match(envRefusal(""), /A blank name/);

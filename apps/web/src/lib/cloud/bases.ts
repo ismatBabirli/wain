@@ -107,7 +107,6 @@ DEST="${dest}"
 REMOTE=${q(`${gitBase()}/${slug}.git`)}
 BRANCH=${q(p.branch)}
 GITHUB_API=${q(apiBase())}
-ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 now() { date +%s%3N; }
 step() {
   local i=$1; shift
@@ -130,10 +129,13 @@ clone() {
   echo "commit $(git -C "$DEST" rev-parse HEAD)" >>"$P"
 }
 has() { case "$1" in "$2"|"$2".*) return 0 ;; *) return 1 ;; esac; }
+# A function, not a variable: the runtime step runs these in a bash of its own,
+# which sees exported functions, and a project's own ARCH is left alone.
+wain_arch() { uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/'; }
 use_node() {
   local want=$1 have; have=$(node -v 2>/dev/null | sed 's/^v//')
   if [ -z "$want" ] || has "$have" "$want"; then echo "Node.js $have"; return; fi
-  local arch=\${ARCH/amd64/x64} v
+  local arch v; arch=$(wain_arch); arch=\${arch/amd64/x64}
   v=$(curl -fsSL https://nodejs.org/dist/index.json | jq -r --arg w "v$want" '[.[] | .version | select(. == $w or startswith($w + "."))][0] // empty')
   [ -n "$v" ] || { echo "No Node.js release matches $want."; return 1; }
   local share="$HOME/.local/share/node" tmp; tmp=$(mktemp -d)
@@ -183,7 +185,7 @@ use_go() {
   local v; v=$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | jq -r --arg w "go$1" '[.[] | select(.stable) | .version | select($w == "go" or . == $w or startswith($w + "."))][0] // empty')
   [ -n "$v" ] || { echo "No Go release matches $1."; return 1; }
   rm -rf "$HOME/.local/share/go" && mkdir -p "$HOME/.local/share" "$HOME/.local/bin" || return 1
-  curl -fsSL "https://go.dev/dl/$v.linux-$ARCH.tar.gz" | tar -xz -C "$HOME/.local/share" || return 1
+  curl -fsSL "https://go.dev/dl/$v.linux-$(wain_arch).tar.gz" | tar -xz -C "$HOME/.local/share" || return 1
   ln -sf "$HOME/.local/share/go/bin/go" "$HOME/.local/bin/go" && ln -sf "$HOME/.local/share/go/bin/gofmt" "$HOME/.local/bin/gofmt" && go version
 }
 seal() {
@@ -198,7 +200,7 @@ seal() {
   if [ -n "$left" ]; then echo "$out"; return 1; fi
   echo "Sealed. The audit's findings are all inside the checkout and its package stores."
 }
-export -f has use_node use_global use_pnpm use_yarn use_bun use_uv use_python use_poetry use_rust use_go
+export -f has wain_arch use_node use_global use_pnpm use_yarn use_bun use_uv use_python use_poetry use_rust use_go
 ${steps.join("\n")}
 echo sealed >>"$P"
 `;

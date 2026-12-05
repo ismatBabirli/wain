@@ -100,15 +100,28 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 /// agent, and the key it signs in with, somewhere else.
 const RESERVED = new Set([
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM", "IFS", "BROWSER", "IS_SANDBOX",
-  "GH_TOKEN", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_TOKEN", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+  "GH_TOKEN", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_TOKEN", "NODE_EXTRA_CA_CERTS",
   "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 ]);
-const RESERVED_PREFIX = ["LD_", "DYLD_", "GIT_", "WAIN_", "XDG_", "ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"];
+const RESERVED_PREFIX = ["GIT_", "WAIN_", "XDG_", "ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"];
+/// Names a shell, a loader or a tool runs as code, or reads options from that
+/// can run some. Any member may change the env and it reaches every member's
+/// task with no build, so one of these would run its value under another
+/// member's keys, which Build base's push check is there to stop.
+const RUNS_CODE = new Set([
+  "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "SHELLOPTS", "BASHOPTS",
+  "EDITOR", "VISUAL", "PAGER", "MANPAGER", "LESSOPEN", "LESSCLOSE",
+  "NODE_OPTIONS", "PERL5OPT", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+]);
+const RUNS_CODE_PREFIX = ["BASH_", "LD_", "DYLD_", "NPM_CONFIG_"];
 
 /// Why `name` can't be a project's variable, or null where it can.
 export function envRefusal(name: string): string | null {
   if (!ENV_NAME.test(name)) return `${name || "A blank name"} isn't a variable name.`;
   const upper = name.toUpperCase();
+  if (RUNS_CODE.has(upper) || RUNS_CODE_PREFIX.some((p) => upper.startsWith(p))) {
+    return `${name} makes a shell or a tool run code, in every member's tasks. Use another name.`;
+  }
   if (RESERVED.has(upper) || RESERVED_PREFIX.some((p) => upper.startsWith(p))) {
     return /^(ANTHROPIC|CLAUDE|OPENAI|CODEX)_/.test(upper)
       ? `${name} would steer the agents themselves. Their keys go in Settings → Cloud → Your accounts.`
