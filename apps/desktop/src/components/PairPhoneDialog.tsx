@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import Spinner from "@/components/ui/spinner";
 import { useCopied } from "@/hooks/useCopied";
 import { openAppStore } from "@/lib/appStore";
+import { needLine } from "@/lib/tailscale";
 import { invoke, listen } from "@/lib/transport";
 import type { RemoteAccess } from "@/types/events";
 
@@ -118,7 +119,11 @@ export default function PairPhoneDialog({
                 <Spinner className="size-4 text-black/40" />
                 {remote?.on && !address && (
                   <p className="px-3 text-center text-ui text-black/60">
-                    Starting its public address. The first time takes about 30 seconds.
+                    {remote.tailscale
+                      ? remote.need
+                        ? `${needLine(remote.need)}.`
+                        : "Starting its Tailscale address."
+                      : "Starting its public address. The first time takes about 30 seconds."}
                   </p>
                 )}
               </>

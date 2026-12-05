@@ -33,5 +33,12 @@ fun <T> botOrder(bots: List<T>, rank: (T) -> BotRank): List<T> =
 
 enum class MachineDot { Fine, Unreachable, NeedsYou }
 
+/** What a machine added by its Tailscale address says when out of reach: nothing else answers there. */
+const val TAILNET_ONLY = "Only reachable over Tailscale. Turn Tailscale on here and it connects."
+
+/** A tailnet address, `<machine>.<tailnet>.ts.net`, answers no phone off the tailnet. */
+fun tailnetOnly(url: String): Boolean =
+    url.substringAfter("://").substringBefore('/').substringBefore(':').lowercase().endsWith(".ts.net")
+
 /** The worst of the shown machines: yellow where one needs the reader, grey where one is out of reach, green otherwise. */
 fun machineDot(states: List<MachineDot>): MachineDot? = states.maxByOrNull { it.ordinal }

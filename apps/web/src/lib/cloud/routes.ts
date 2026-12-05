@@ -274,7 +274,8 @@ export async function githubTokenRoute(req: Request) {
 /// on a Boat are set up here.
 export const boatRoute = userRoute((_req, cloud, userId) => boatStatus(cloud, userId));
 
-/// `{key}`: connects the user's Boat by API key, once Boat takes it.
+/// `{key, terms?}`: connects the user's Boat by API key, once the terms step
+/// and Boat take it.
 export const saveBoatKeyRoute = userRoute(async (req, cloud, userId) => saveBoatKey(cloud, userId, await req.json().catch(() => null), req.headers));
 
 /// Test: asks Boat about the connection again.
@@ -288,8 +289,11 @@ export const removeBoatRoute = userRoute(async (req, cloud, userId) => {
   return removeBoat(cloud, userId, body, req.headers);
 });
 
-/// Sign in with Boat, from the app: the site's page to open in the browser.
-export const boatConnectRoute = userRoute((req, cloud, userId) => boatConnectUrl(cloud, userId, requestOrigin(req)));
+/// `{terms?}`: Sign in with Boat, from the app: the site's page to open in
+/// the browser.
+export const boatConnectRoute = userRoute(async (req, cloud, userId) =>
+  boatConnectUrl(cloud, userId, requestOrigin(req), await req.json().catch(() => null)),
+);
 
 /// Where a connect lands on the site, as codes, never as text: the site's
 /// pageviews send the URL whole to PostHog.

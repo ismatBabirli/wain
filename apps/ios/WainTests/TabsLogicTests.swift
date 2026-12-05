@@ -345,4 +345,11 @@ final class RoutineLabelTests: XCTestCase {
         XCTAssertEqual(ts, "2026-11-27T09:01:00Z")
         XCTAssertEqual(botItems(try events(lines)).map(\.id), ["a", "b"], "with no routine runs held, no label")
     }
+
+    func testATailnetAddressIsKnownByItsHostAlone() {
+        XCTAssertTrue(tailnetOnly("wss://box.tail1a2b.ts.net"))
+        XCTAssertTrue(tailnetOnly("https://Box.tail1a2b.TS.NET:443/"))
+        XCTAssertFalse(tailnetOnly("wss://a.relay.wainhq.com"))
+        XCTAssertFalse(tailnetOnly("wss://ts.net.example.com"))
+    }
 }

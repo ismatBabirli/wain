@@ -5,7 +5,8 @@ import type { Purchase } from "@/components/account/BillingActions";
 import { TermsStep } from "@/components/account/TermsStep";
 import { Heading, Label } from "@/components/account/SignInParts";
 import { SignInShell } from "@/components/account/SignInShell";
-import { billingPath, CLOUD_TERMS } from "@/lib/cloud/checkout";
+import { billingPath } from "@/lib/cloud/checkout";
+import { CLOUD_TERMS } from "@/lib/cloud/terms";
 import { CREDIT_PACKS } from "@/lib/plans";
 import { loadOrg } from "@/lib/session";
 
@@ -21,7 +22,8 @@ function purchaseOf(q: Record<string, string | string[] | undefined>): Purchase 
 
 /// "Wain — Design System" › Desktop › "Website: accept the Cloud terms before
 /// first checkout": the step before a reader's first Dodo checkout for an org.
-/// Accepting is recorded with the checkout it starts.
+/// Accepting is recorded as the reader's own (`lib/cloud/terms.ts`), and on
+/// the checkout it starts.
 export default async function TermsPage({
   params,
   searchParams,

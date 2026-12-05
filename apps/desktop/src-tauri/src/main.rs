@@ -38,10 +38,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--serve") {
         ade_lib::platform::apply_launch_args(std::env::args().skip(2).collect());
     }
-    run()
+    ade_lib::runtime().block_on(run())
 }
 
-#[tokio::main]
 async fn run() {
     // The Mac's background server: this same binary, run by launchd with no
     // window. Read before Tauri is touched, so no `NSApplication` exists and
