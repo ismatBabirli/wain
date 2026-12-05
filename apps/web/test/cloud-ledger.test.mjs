@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import { verifyWebhook } from "../src/lib/cloud/dodo.ts";
 import { advance, month } from "../src/lib/cloud/ledger.ts";
 import { leftLine, money, warningOf } from "../src/lib/cloud/spend.ts";
+import { usageOf } from "../src/lib/cloud/usage.ts";
 
 /// Wain Cloud billing's arithmetic and checks that need no database: spend
 /// from included time then credit, nothing past zero, months that don't roll
@@ -148,5 +149,37 @@ describe("what an org is told", () => {
 
   test("an org that never had a plan or credit is told nothing", () => {
     assert.equal(warningOf(balance({ funded: false, paid: false }), "Plorigo"), null);
+  });
+});
+
+describe("usage", () => {
+  const of = (key, size, from, hours, rate, over = {}) => ({ ...run(from, hours, rate), key, size, kind: "task", title: key, by: "Ismat", ...over });
+  const end = new Date("2027-02-01T00:00:00Z");
+
+  test("is a figure per day of the month, with today's open run counted to its last beat", () => {
+    const open = { ...of("b", "4cpu-8gb", 49, 0, 10), endedAt: null, lastSeenAt: at(50) };
+    const u = usageOf([of("a", "4cpu-8gb", 23, 2, 10), open], T0, end, at(51));
+    assert.equal(u.days.length, 31);
+    // The open run's hour, plus the five-minute grace past its last beat.
+    assert.deepEqual(u.days.slice(0, 4), [10, 10, 10.83, 0]);
+    assert.equal(u.days.slice(3).reduce((a, b) => a + b, 0), 0);
+  });
+
+  test("sums hours by size, and puts the biggest spender first at the size it ran longest", () => {
+    const u = usageOf(
+      [of("fix", "8cpu-16gb", 0, 14, 20), of("fix", "4cpu-8gb", 20, 1, 10), of("docs", "4cpu-8gb", 0, 22, 10), of("idle", "2cpu-4gb", 40, 0, 5)],
+      T0,
+      end,
+      at(100),
+    );
+    assert.deepEqual(
+      u.sizes.map((s) => [s.size, s.seconds / 3600, s.cents]),
+      [["4cpu-8gb", 23, 230], ["8cpu-16gb", 14, 280]],
+    );
+    assert.equal(u.totalCents, 510);
+    assert.deepEqual(
+      u.spenders.map((s) => [s.key, s.size, s.seconds / 3600, s.cents]),
+      [["fix", "8cpu-16gb", 15, 290], ["docs", "4cpu-8gb", 22, 220]],
+    );
   });
 });

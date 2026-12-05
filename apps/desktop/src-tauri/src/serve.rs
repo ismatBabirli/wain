@@ -2602,6 +2602,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // card, asked of wainhq.com with this server's sign-in.
         cloud_orgs() => crate::cloud_settings::orgs().await;
         cloud_github(org: String) => crate::cloud_settings::github(org).await;
+        cloud_billing(org: String) => crate::cloud_settings::billing(org).await;
         cloud_github_connect(org: String) => crate::cloud_settings::connect(org).await;
         cloud_github_disconnect(org: String, owner: i64) => crate::cloud_settings::disconnect(org, owner).await;
         cloud_github_repos(org: String, owner: i64) => crate::cloud_settings::repos(org, owner).await;

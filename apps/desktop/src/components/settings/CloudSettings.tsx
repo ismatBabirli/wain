@@ -2,6 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpRight, Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { PlanSection, UsageSection } from "@/components/settings/CloudBilling";
 import { ProjectPage, ProjectsSection } from "@/components/settings/CloudProjects";
 import SettingsHeaderAction from "@/components/settings/headerAction";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
@@ -18,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import Spinner from "@/components/ui/spinner";
 import { FolderIcon, OrganizationIcon, UserIcon } from "@/components/WainIcons";
+import { CLOUD_ORG_KEY, type BillingSummary } from "@/lib/cloudBilling";
 import {
   ownerLine,
   reachLine,
@@ -30,20 +32,22 @@ import {
 import { takeCloudProject } from "@/lib/cloudProjects";
 import { invoke, LOCAL } from "@/lib/transport";
 
-/// The org the page last showed, so it opens there again.
-const PICKED = "wain.cloudOrg";
+const PICKED = CLOUD_ORG_KEY;
 
 const open = (url: string) => void openUrl(url).catch(console.error);
 
-/// Settings → Cloud (#254): an org picker in the title row, and the org's
-/// GitHub card — the reader's own GitHub account, each GitHub owner the org
-/// holds, Connect GitHub. Everything is asked of wainhq.com through This
-/// Mac's server, which holds the sign-in. Drawn to the "Cloud 1 · GitHub"
-/// boards in Paper ("Wain — Design System" › Desktop). Settings lists the tab
-/// only for a signed-in account Cloud is open to, so `orgs` is always one.
+/// Settings → Cloud (#254, #255): an org picker in the title row, the org's
+/// plan and the month's usage, and its GitHub card — the reader's own GitHub
+/// account, each GitHub owner the org holds, Connect GitHub — then its
+/// projects (#259). Everything is
+/// asked of wainhq.com through This Mac's server, which holds the sign-in.
+/// Drawn to the "Cloud 1 · GitHub" and "Cloud 2 · Plans and spend" boards in
+/// Paper ("Wain — Design System" › Desktop). Settings lists the tab only for a
+/// signed-in account Cloud is open to, so `orgs` is always one.
 export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; onRefresh: () => void }) {
   const [picked, setPicked] = useState(() => localStorage.getItem(PICKED));
   const [card, setCard] = useState<(GithubCard & { org: string }) | null>(null);
+  const [billing, setBilling] = useState<(BillingSummary & { org: string }) | null>(null);
   const [error, setError] = useState<string | null>(null);
   // The project whose setup page is open, if one is; the composer's Set up
   // asks for one through `requestCloudProject` before it opens Settings.
@@ -68,6 +72,11 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
         setError(null);
       })
       .catch((e) => live && setError(String(e)));
+    // A failed read draws no plan rather than an error: the GitHub card's
+    // refusal sentences speak for GitHub, and a blip keeps the last answer.
+    invoke<BillingSummary>("cloud_billing", { org: org.id }, LOCAL)
+      .then((b) => live && setBilling({ ...b, org: org.id }))
+      .catch(console.error);
     return () => {
       live = false;
     };
@@ -104,11 +113,14 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
     );
   }
   const shown = card?.org === org.id ? card : null;
+  const plan = billing?.org === org.id ? billing : null;
   return (
     <>
       <SettingsHeaderAction>
         <OrgPicker orgs={orgs.orgs} value={org} onPick={pick} />
       </SettingsHeaderAction>
+      {plan && <PlanSection summary={plan} site={orgs.siteUrl} slug={org.slug} />}
+      {plan?.usage && plan.usage.totalCents > 0 && <UsageSection usage={plan.usage} />}
       <SettingsSection title="GitHub">
         {shown ? (
           <GithubRows card={shown} org={org} orgs={orgs} onChanged={onRefresh} onError={setError} />
@@ -119,7 +131,7 @@ export default function CloudSettings({ orgs, onRefresh }: { orgs: CloudOrgs; on
       {error && <Failure text={error} />}
       <ProjectsSection org={org} clock={orgs} onOpen={(p) => setOpened({ org: org.id, ...p })} />
       <Notes>
-        <Note>Cloud machines use this to reach your repos, one repo at a time. They can't change GitHub Actions workflows.</Note>
+        <Note>Machines are billed only while awake. They pause after 10 idle minutes.</Note>
       </Notes>
     </>
   );
