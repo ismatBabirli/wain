@@ -153,7 +153,10 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                         verticalArrangement = Arrangement.spacedBy(28.dp, Alignment.Bottom),
                     ) {
                         // Built bottom up: the list is reversed, so it rests on its newest row.
-                        cardAsks(asks).forEach { ask -> item("ask-${ask.slot}") { MaxWidth { AskCard(key, ask) } } }
+                                                cardAsks(asks).forEach { ask -> item("ask-${ask.slot}") { MaxWidth { AskCard(key, ask) } } }
+                        store.cloudMachine(key.server)?.let { CloudText.paused(store.cloud.machines[it]) }?.let { paused ->
+                            item("cloud-paused") { MaxWidth { CloudPausedLine(paused) } }
+                        }
                         item("status") {
                             MaxWidth {
                                 when {

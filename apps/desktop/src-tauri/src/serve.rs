@@ -707,6 +707,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
     tokio::spawn(crate::notify::run(sink.clone()));
+    tokio::spawn(crate::cloud_alerts::run());
     tokio::spawn(crate::held_flags::run(sink.clone()));
     tokio::spawn(crate::routines::run(sink.clone()));
     crate::org_link::keep_alive(sink.clone());

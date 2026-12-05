@@ -10,6 +10,7 @@ enum SettingsPage: Hashable {
     case servers
     case cloud
     case cloudRepos(CloudReposPage)
+    case cloudSpenders(CloudSpendersPage)
     case dictation
     case notifications
     case terminal
@@ -112,6 +113,7 @@ struct SettingsView: View {
                         .navigationBarTitleDisplayMode(.inline)
                 case .cloud: CloudSettings()
                 case .cloudRepos(let page): CloudRepos(page: page)
+                case .cloudSpenders(let page): CloudSpenders(page: page)
                 case .dictation: DictationSettings()
                 case .notifications: NotificationSettings()
                 case .terminal: TerminalSettings()

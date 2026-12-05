@@ -13,6 +13,8 @@ struct CloudOrgs: Decodable {
     var orgs: [CloudOrg]?
     var createOrgUrl: String?
     var linkGithubUrl: String?
+    /// The site the server signs in to, whose Billing page Manage on wainhq.com opens.
+    var siteUrl: String?
 
     /// Signed in, and the site lets this account use Cloud: the only case Settings shows Cloud in.
     var available: Bool { signedIn == true && open != false }
@@ -154,9 +156,10 @@ struct OrgBadge: View {
 
 // MARK: Screen
 
-/// Settings → Cloud (#254): which Wain org, and its GitHub card. Read through the first
-/// connected server signed in to Wain; read again on coming back to the app, so a
-/// connect finished in the browser shows by itself, and every minute while open.
+/// Settings → Cloud (#254): which Wain org, its plan, usage and biggest spenders (#255), and
+/// its GitHub card. Read through the first connected server signed in to Wain; read again on
+/// coming back to the app, so a connect finished in the browser shows by itself, and every
+/// minute while open.
 struct CloudSettings: View {
     @Environment(Store.self) private var store
     @Environment(\.openURL) private var openURL
@@ -168,6 +171,10 @@ struct CloudSettings: View {
     @State private var server: UUID?
     @State private var orgs: CloudOrgs?
     @State private var card: GitHubCard?
+    @State private var billing: CloudBilling?
+    @State private var linksOut = false
+    // `.task` runs again on coming back from a page pushed over Cloud; one open counts once.
+    @State private var counted = false
     @State private var error: String?
     @State private var busy = false
     @State private var disconnecting: GitHubOwner?
@@ -194,7 +201,14 @@ struct CloudSettings: View {
                 } else if let org {
                     // The Bots section draws its own gap, so a hidden one leaves none.
                     VStack(alignment: .leading, spacing: 0) {
-                        RowGroup { picker(org) }
+                        VStack(alignment: .leading, spacing: 18) {
+                            RowGroup(fill: Theme.groupFill, radius: Theme.Radius.group) { picker(org) }
+                            if let billing, billing.organization.id == org.id {
+                                CloudPlanCard(billing: billing, manage: manageUrl(org, billing))
+                                if let usage = billing.usage, usage.totalCents > 0 { CloudUsageCard(usage: usage) }
+                                if let usage = billing.usage, !usage.spenders.isEmpty { CloudSpendersCard(org: org.name, usage: usage) }
+                            }
+                        }
                         if let server { CloudBotsSection(org: org, server: server) }
                     }
                     github(org)
@@ -214,18 +228,27 @@ struct CloudSettings: View {
         .navigationTitle("Cloud")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: connectedServers) { await loadOrgs() }
+        .task {
+            if !counted {
+                counted = true
+                Analytics.send("feature_used", ["feature": "cloud_settings_opened",
+                                                "device": UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"])
+            }
+            linksOut = await Storefronts.linksOut()
+        }
         .task(id: server) { await store.cloud.loadBoat(store, on: server, fresh: true) }
         .task(id: "\(server?.uuidString ?? "")|\(org?.id ?? "")") {
             // Every minute while open: a repo added on GitHub shows without a reopen.
             while !Task.isCancelled {
                 await loadCard()
+                await loadBilling()
                 try? await Task.sleep(for: .seconds(60))
             }
         }
         .task(id: server) { await loadAccounts() }
         .onChange(of: phase) { _, now in
             // Sign in with Boat ends in the browser too.
-            if now == .active { Task { await loadOrgs(); await loadCard(); await store.cloud.loadBoat(store, on: server, fresh: true) } }
+            if now == .active { Task { await loadOrgs(); await loadCard(); await loadBilling(); await store.cloud.loadBoat(store, on: server, fresh: true) } }
         }
         .alert("Add a Boat API key", isPresented: $askingKey) {
             SecureField("API key", text: $boatKey)
@@ -283,7 +306,7 @@ struct CloudSettings: View {
 
     private func picker(_ org: CloudOrg) -> some View {
         Menu {
-            Picker("Organization", selection: Binding(get: { org.id }, set: { pickedOrg = $0; card = nil; error = nil })) {
+            Picker("Organization", selection: Binding(get: { org.id }, set: { pickedOrg = $0; card = nil; billing = nil; error = nil })) {
                 ForEach(orgs?.orgs ?? []) { o in
                     Label { Text(o.name) } icon: { Image(uiImage: badgeImage(o)) }.tag(o.id)
                 }
@@ -318,7 +341,7 @@ struct CloudSettings: View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             Text("GitHub").font(Theme.Font.footnote).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.m)
             if let card {
-                RowGroup {
+                RowGroup(fill: Theme.groupFill, radius: Theme.Radius.group) {
                     accountRow(card.account)
                     ForEach(card.owners ?? []) { owner in
                         RowDivider(inset: 0)
@@ -605,6 +628,21 @@ struct CloudSettings: View {
         } catch let e {
             error = sentence(e.localizedDescription)
         }
+    }
+
+    /// The plan and usage. A server from before #255 answers `unknown command`, which leaves
+    /// the page as it was: no cards, and no error line.
+    private func loadBilling() async {
+        guard let server, let org else { return }
+        if let read = try? await store.call(server, "cloud_billing", ["org": .string(org.id)], as: CloudBilling.self) {
+            billing = read
+        }
+    }
+
+    /// Manage on wainhq.com: a manager's, on the US storefront alone, as App Store rules allow.
+    private func manageUrl(_ org: CloudOrg, _ billing: CloudBilling) -> URL? {
+        guard linksOut, billing.manage == true || org.manage == true, let slug = org.slug else { return nil }
+        return CloudText.billingUrl(site: orgs?.siteUrl ?? "https://wainhq.com", slug: slug)
     }
 
     private func link() {

@@ -58,6 +58,8 @@ enum RootSheet: Identifiable {
     /// Settings, opened on one server's page where a banner's Fix asked for it.
     case settings(server: UUID?)
     case add(PairLink?, scan: Bool)
+    /// Settings → Cloud, from a tapped Cloud warning (#255).
+    case cloud
     /// `newBot` is the template sheet (#202); `newBotForm` its Start from scratch, the blank-bot form.
     case machines, usage, newTask, newBot, newBotForm
 
@@ -65,6 +67,7 @@ enum RootSheet: Identifiable {
         switch self {
         case .settings(let s): "settings\(s?.uuidString ?? "")"
         case .add(let link, let scan): "add\(link?.id ?? "")\(scan)"
+        case .cloud: "cloud"
         case .machines: "machines"
         case .usage: "usage"
         case .newTask: "newTask"
@@ -118,6 +121,7 @@ struct RootView: View {
             .sheet(item: $nav.sheet) { s in
                 switch s {
                 case .settings(let server): SettingsView(focus: server)
+                case .cloud: SettingsView(focus: nil, page: .cloud)
                 // Filled in, not added: a link from anywhere should not add a server unasked.
                 case .add(let link, let scan): AddServerView(link: link, scanFirst: scan)
                 case .machines: MachinesSheet()
@@ -137,6 +141,12 @@ struct RootView: View {
                 BotFolds.open(now.flatMap(store.bot)?.group)
             }
             .onChange(of: phase, initial: true) { _, now in Push.shared.active = now == .active }
+            .onChange(of: Push.shared.openingCloud, initial: true) { _, org in
+                guard let org else { return }
+                Push.shared.openingCloud = nil
+                UserDefaults.standard.set(org, forKey: "cloud.org")
+                nav.sheet = .cloud
+            }
             .onChange(of: Push.shared.opening, initial: true) { _, key in
                 guard let key else { return }
                 Push.shared.opening = nil

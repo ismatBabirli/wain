@@ -68,7 +68,7 @@ On a Cloud task:
 
 ## On iPhone and Android
 
-Open **New task** and tap the machine. **Cloud** is first in the list, with the organization that pays and what it has left, for example "Plorigo · $31.20 left".
+Open **New task** and tap the machine. **Cloud** is first in the list, with the organization that pays and what it has left, for example "Plorigo · $31.20 left". Once the organization has used 80% of its month, the row names the organization alone with **80% used**: "Chatale AI · 80% used" on an iPhone, a yellow **80% used** at the end of the row on Android.
 
 The row is greyed, with the reason in place of the balance, when Cloud can't start the task: the organization has no plan, is out of Cloud time, or already has as many machines awake as it may. When no organization has connected the repository's GitHub owner, the row offers **Connect GitHub**, which opens GitHub to install Wain's app.
 
@@ -78,6 +78,8 @@ With Cloud picked:
 - **Size** picks the machine's size. It starts on the default, or on the size you last picked. Sizes past the organization's plan are greyed with the plan they need, for example "Plus and up". The phones show no prices.
 - **Which organization pays?** comes up once, when two of your organizations hold the repository. Wain remembers the answer for that repository.
 - **Worktree** and **Save draft** are not offered: a Cloud task always gets its own worktree, and starts when you send.
+
+When the organization runs out of Cloud time, the task's machine pauses and its chat ends with "Paused: Plorigo is out of Cloud time." There is nothing to buy on the phone; the task carries on once the organization has time again.
 
 When the agent has to [sign in](#sign-in-to-the-agent), the phone shows the same card under your message. **Sign in with Claude** opens the task's terminal full screen, with the agent's own sign-in in it, and Claude's page in your browser. Sign in there, come back, and tap **Paste** at the foot of the terminal to put the code in, then press return. Once you're signed in, the terminal closes and your message is sent. **Use an API key** opens the paste sheet from Settings → Cloud. **×** leaves the message waiting. The sign-in's terminal has no **Add to chat**, so nothing of the sign-in can reach the chat.
 

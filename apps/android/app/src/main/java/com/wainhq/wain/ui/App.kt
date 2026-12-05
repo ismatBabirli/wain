@@ -128,7 +128,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     // Only a fresh launch builds this; a restored one keeps the stack the reader left.
     val stack = rememberSaveable(saver = Route.stackSaver) {
         mutableStateListOf<Route>(Route.List).apply {
-            if (incoming == null && Push.opening == null) launchRoute(store)?.let(::add)
+            if (incoming == null && Push.opening == null && Push.openingCloud == null) launchRoute(store)?.let(::add)
         }
     }
     val forward = remember { mutableStateOf(true) }
@@ -163,6 +163,15 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         if (stack.last() != route) holder.removeState(route.toString())
         stack.removeAll { it != Route.List }
         push(route)
+    }
+    // A tapped Cloud warning opens Settings → Cloud on its org, the pick kept as the page keeps one.
+    val appContext = LocalContext.current.applicationContext
+    LaunchedEffect(Push.openingCloud) {
+        val org = Push.openingCloud ?: return@LaunchedEffect
+        Push.openingCloud = null
+        appContext.getSharedPreferences("cloud", android.content.Context.MODE_PRIVATE).edit().putString("org", org).apply()
+        stack.removeAll { it != Route.List }
+        push(Route.CloudSettings)
     }
     // A terminal goes with its chat: an alert or a link that takes the chat off the stack closes it.
     // A Cloud task's sign-in terminal goes with its start, which has no chat yet (#257).

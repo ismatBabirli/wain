@@ -110,6 +110,9 @@ struct TranscriptView: View {
                         .buttonStyle(RowButtonStyle())
                         .accessibilityIdentifier("backgroundTasks")
                     }
+                    if let paused = store.cloudMachine(of: key.server).flatMap({ CloudText.paused(store.cloud.machines[$0]) }) {
+                        CloudPausedLine(text: paused)
+                    }
                     ForEach(asks, id: \.slot) { AskCard(key: key, event: $0) }
                     // Answered by the task's own key, so the reply reaches its server, not this chat's.
                     ForEach(taskAsks, id: \.event.slot) { t in

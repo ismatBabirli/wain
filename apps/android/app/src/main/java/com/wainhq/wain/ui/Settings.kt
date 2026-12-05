@@ -135,6 +135,7 @@ private sealed interface Page {
     data object Secrets : Page
     data object Cloud : Page
     data class CloudRepos(val pick: CloudReposPick) : Page
+    data class CloudSpenders(val usage: com.wainhq.wain.model.CloudBilling.Usage) : Page
     data class CloudProjectPage(val ref: CloudProjectRef) : Page
     data class CloudAddProject(val server: String, val org: CloudOrg) : Page
     data class Licence(val component: com.wainhq.wain.model.Licences.Component) : Page
@@ -142,13 +143,16 @@ private sealed interface Page {
 
 /**
  * The one Settings screen. Opened on a server's page when a banner's Fix asks, with back going
- * to Settings itself, as on iOS.
+ * to Settings itself, as on iOS; or on Cloud, as a tapped Cloud warning (#255) opens it.
  */
 @Composable
 fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {}, notifications: () -> Unit = {}, openCloud: Boolean = false, add: () -> Unit) {
     // Opened on Cloud, back leaves Settings at once: there is no Settings page under it to return to.
     val pages = remember { mutableStateListOf<Page>(if (openCloud) Page.Cloud else Page.Root).apply { if (focus != null) add(Page.Server(focus)) } }
     fun pop() = if (pages.size > 1) { pages.removeAt(pages.lastIndex); Unit } else back()
+    // Counted where Cloud opens, not where its page composes, which it does again on coming back from a page over it.
+    fun cloudOpened() = Analytics.feature("cloud_settings_opened", device = "android")
+    LaunchedEffect(Unit) { if (openCloud) cloudOpened() }
     BackHandler(onBack = ::pop)
     LaunchedEffect(Unit) { Releases.refresh() }
     val store = LocalStore.current
@@ -162,7 +166,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
             LaunchedEffect(servers) { cloudAnswers(store, servers).takeIf { it.isNotEmpty() }?.let { a -> cloud = a.any { it.second.available } } }
             ServerCards(5, open = { pages.add(Page.Server(it)) }, all = { pages.add(Page.Servers) }, add = add)
             RowGroup {
-                if (cloud) SettingsRow("Cloud", icon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Cloud) }
+                if (cloud) SettingsRow("Cloud", icon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = Wain.secondary) }) { cloudOpened(); pages.add(Page.Cloud) }
                 SettingsRow("Dictation", icon = { Icon(Icons.Outlined.Mic, null, Modifier.size(20.dp), tint = Wain.secondary) }, onClick = dictation)
                 SettingsRow("Notifications", icon = { Icon(Icons.Outlined.Notifications, null, Modifier.size(20.dp), tint = Wain.secondary) },
                     value = if (com.wainhq.wain.push.Push.enabled && com.wainhq.wain.push.Push.available) "On" else "Off", onClick = notifications)
@@ -182,9 +186,10 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
         Page.Terminal -> SettingsPage("Terminal", ::pop) { TerminalSettings { pages.add(Page.ExtraKeys) } }
         Page.ExtraKeys -> SettingsPage("Extra keys", ::pop) { ExtraKeysSettings() }
         Page.Secrets -> SecretsSettings(::pop)
-        Page.Cloud -> CloudSettings(::pop, repos = { pages.add(Page.CloudRepos(it)) }, project = { pages.add(Page.CloudProjectPage(it)) },
+        Page.Cloud -> CloudSettings(::pop, repos = { pages.add(Page.CloudRepos(it)) }, spenders = { pages.add(Page.CloudSpenders(it)) }, project = { pages.add(Page.CloudProjectPage(it)) },
             addProject = { server, org -> pages.add(Page.CloudAddProject(server, org)) })
         is Page.CloudRepos -> CloudRepos(page.pick, ::pop)
+        is Page.CloudSpenders -> CloudSpenders(page.usage, ::pop)
         is Page.CloudProjectPage -> CloudProjectSetup(page.ref, ::pop)
         // Added: the new project's page takes Add project's place, so back goes to Cloud.
         is Page.CloudAddProject -> AddCloudProject(page.server, page.org, ::pop) { pages[pages.lastIndex] = Page.CloudProjectPage(it) }

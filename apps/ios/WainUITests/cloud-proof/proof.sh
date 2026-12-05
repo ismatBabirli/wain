@@ -1,14 +1,15 @@
 #!/bin/sh
-# The Wain Cloud phone proof (#256): one pass of the iPhone UI test or the Android driver
-# against scratch wain-serves and a stand-in for the site's Cloud routes. No Cloud provider,
-# no billing, no account, nothing of ~/.wain or wainhq.com.
+# The Wain Cloud phone proof (#256, #255): one pass of the iPhone UI test or the Android driver
+# against scratch wain-serves and a stand-in for the site's Cloud routes and push relay. No
+# Cloud provider, no billing, no account, nothing of ~/.wain or wainhq.com.
 #
 #   WAIN_SERVE=<wain-serve> SIM=<simulator id> apps/ios/WainUITests/cloud-proof/proof.sh ios light|dark [large]
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
 # TEST=CloudProjectsTests (iOS) or TEST=projects (Android) runs the Projects pass (#259) instead,
-# and TEST=CloudBotsTests (iOS) or TEST=bots (Android) the bots on Cloud pass (#258).
-# and TEST=CloudBoatTests (iOS) or TEST=boat (Android) the reader's own Boat (#260).
+# TEST=CloudBotsTests (iOS) or TEST=bots (Android) the bots on Cloud pass (#258),
+# TEST=CloudBoatTests (iOS) or TEST=boat (Android) the reader's own Boat (#260), and
+# TEST=CloudBillingTests (iOS) or TEST=billing (Android) plans and spend (#255).
 # SIGN_IN=1 runs the agent sign-in pass instead (#257): Settings → Cloud's Your accounts and the
 # paste sheet, then a start on the spare machine whose claude is signed out, its card, its login
 # in the task's terminal, and the task once signed in. The machine's claude is fake-agent/claude.
@@ -28,13 +29,16 @@ python3 "$HERE/seed.py" > /dev/null && echo '{}' > "$R/scenario.json" || exit 1
 SIGN_IN=${SIGN_IN:-}
 
 PIDS=""
-node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
+rm -f "$R"/pushes.jsonl "$R"/push-*.json
+SIM=${SIM:-} node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
 for spec in acct:47301 m1:47303 m2:47304 m3:47305 b1:47306 b3:47308; do
   n=${spec%%:*}; p=${spec##*:}
   path=$PATH; boat=
   [ "$n" = m3 ] && path=$HERE/slow-gh:$PATH
   [ "$n" = m3 ] && [ -n "$SIGN_IN" ] && { path=$HERE/fake-agent:$PATH; boat=c3; }
+  # The account's server relays pushes through the stand-in, and reads Cloud's warnings every 5s.
   env HOME="$R/homes/$n/user" WAIN_HOME="$R/homes/$n" WAIN_NO_ANALYTICS=1 PATH="$path" ${boat:+BOAT_ID=$boat} WAIN_PROOF="$R" \
+    WAIN_ACCOUNT_URL=http://127.0.0.1:47310 WAIN_CLOUD_ALERTS_EVERY=5 \
     "$WAIN_SERVE" --port "$p" > "$R/logs/$n.log" 2>&1 &
   PIDS="$PIDS $!"
 done
@@ -58,7 +62,7 @@ case $1 in
     grep -E "error:|Test Case .*(passed|failed)" "$LOG" ;;
   android)
     case ${TEST:-} in
-      projects|boat|bots) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
+      projects|boat|bots|billing) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
       *) SIGN_IN=$SIGN_IN python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
     esac ;;
   *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;
