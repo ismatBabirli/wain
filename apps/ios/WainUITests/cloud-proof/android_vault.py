@@ -31,7 +31,7 @@ def scroll_to(words, top=300):
     """Swipes until `words` shows, then brings it near the top."""
     for _ in range(5):
         n = find(words, timeout=2)
-        if n not in (None, True):
+        if n:
             y = center(n)[1]
             if y > top + 50:
                 adb("shell", "input", "swipe", "540", str(y), "540", str(top), "800")

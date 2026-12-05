@@ -10,10 +10,9 @@ def open_cloud():
 
 def boat_row(line):
     """Scrolls Settings › Cloud down to the Boat row, below the fold at 200%, and waits for its line."""
-    # At 200% Your accounts itself is below the fold, so scroll before asking for anything. A node
-    # with no children is falsy, hence `is not None`.
+    # At 200% Your accounts itself is below the fold, so scroll before asking for anything.
     for _ in range(6):
-        if find(line, timeout=4, exact=True) is not None:
+        if find(line, timeout=4, exact=True):
             return
         adb("shell", "input", "swipe", "540", "1700", "540", "1000", "600")
         time.sleep(1)
