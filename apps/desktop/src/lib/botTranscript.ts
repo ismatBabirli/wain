@@ -375,7 +375,7 @@ export function botItems(events: readonly AgentEvent[]): BotItem[] {
       else if (!p.kickoff) items.push({ kind: "user", event, reaction: reactions.get(event.id) });
     } else if (p.type === "assistant_text") {
       if (hasText(p.text) && !review) items.push({ kind: "assistant", event });
-    } else if (p.type === "error" || p.type === "notice" || p.type === "restart_cut" || p.type === "notify_set" || p.type === "cloud_github_lost") {
+    } else if (p.type === "error" || p.type === "notice" || p.type === "restart_cut" || p.type === "notify_set" || p.type === "cloud_github_lost" || p.type === "agent_signed_in") {
       if (p.type === "notice" && p.routine) {
         items.push({ kind: "routine", key: `${event.id}:routine`, event, name: p.routine.name, prompt: p.routine.prompt });
       }

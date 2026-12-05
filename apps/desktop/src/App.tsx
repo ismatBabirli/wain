@@ -4970,7 +4970,7 @@ function App() {
             : shownSession && (
                 <>
                   {/* A Cloud task names its machine and its state (#256). */}
-                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} />
+                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} harness={shownSession.harness} />
                   <PanelActions
                     // In the Files view alone: the file on screen, or the
                     // session's directory where no file is open.

@@ -505,8 +505,9 @@ fn restart_now() {
 }
 
 /// Ends the server and everything under it: the Remote access address file,
-/// which would name a server that is gone, and every session's tree, which a
-/// dev server or watcher would otherwise outlive.
+/// which would name a server that is gone, the tailnet handler `--bg` leaves
+/// in tailscaled, which would proxy a freed port to the whole tailnet, and
+/// every session's tree, which a dev server or watcher would otherwise outlive.
 ///
 /// Agents get 3s to exit the way a settle ends them, since pi and fx release
 /// locks on a clean exit and a killed one stalls the next start. Then
@@ -525,7 +526,7 @@ async fn shut_down(code: i32, cause: CutCause) -> ! {
     // Each browser closed cleanly beside the agents, so its cookies are kept.
     let browsers = crate::headless::close_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        tokio::join!(crate::session::manager().stop_all(), browsers)
+        tokio::join!(crate::session::manager().stop_all(), browsers, crate::tailscale::unserve())
     })
     .await;
     // Again, for whatever a send already under way started meanwhile.
@@ -2331,14 +2332,14 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // their own sign-in, run here for the user: the link and code go out,
         // Claude's code comes in, and the credential stays on this disk.
         cloud_agent_sign_ins() => crate::cloud_agents::sign_ins().await;
-        cloud_agent_sign_in(harness: Harness) => crate::cloud_agents::sign_in(harness, sink).await;
-        cloud_agent_sign_in_code(harness: Harness, code: String) => crate::cloud_agents::sign_in_code(harness, code).await;
+        cloud_agent_sign_in(harness: Harness, session_id: String) => crate::cloud_agents::sign_in(harness, session_id, sink).await;
         cloud_agent_sign_in_cancel(harness: Harness) => crate::cloud_agents::cancel_sign_in(harness).await;
         note_typing(session_id: String) => ok(crate::idle::note_typing(session_id));
         // Remote access on every server, so an app can pair a phone with a
         // `wain-serve` straight (#23). Only a client holding the token gets here.
         get_remote_access() => ok(crate::remote_access::get_remote_access());
-        set_remote_access(on: bool) => crate::remote_access::set_remote_access(sink, on).await;
+        set_remote_access(on: bool, tailscale: Option<bool>) => crate::remote_access::set_remote_access(sink, on, tailscale).await;
+        remote_access_fix() => crate::remote_access::remote_access_fix().await;
         remote_access_token() => crate::remote_access::remote_access_token().await;
         remote_access_qr(name: Option<String>) => crate::remote_access::remote_access_qr(name).await;
         // Transcription, on whatever this server holds: a phone's or a
@@ -2630,6 +2631,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
         cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
         cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        // Your accounts (#257): the reader's own keys for Cloud's agents.
+        cloud_accounts() => crate::cloud_settings::accounts().await;
+        cloud_account_save(provider: String, key: String) => crate::cloud_settings::save_account(provider, key).await;
+        cloud_account_way(provider: String, way: String) => crate::cloud_settings::account_way(provider, way).await;
+        cloud_account_remove(provider: String) => crate::cloud_settings::remove_account(provider).await;
         // The reader's own Boat account (#260).
         cloud_boat() => crate::cloud_settings::boat().await;
         cloud_boat_key(key: String, terms: Option<String>) => crate::cloud_settings::boat_key(key, terms).await;

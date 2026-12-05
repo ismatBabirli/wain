@@ -146,6 +146,17 @@ fun isTerminalReply(bytes: ByteArray): Boolean = bytes.firstOrNull() == 0x1b.toB
 /** A paste that asks first, as the desktop does: more than one line, or a very long one. */
 fun pasteNeedsAsk(text: String): Boolean = text.trim('\n', '\r').contains('\n') || text.length > 1000
 
+/**
+ * Add to chat (board 20): the draft with the selected lines quoted under it, fenced and named by their
+ * terminal, as the desktop's `terminalQuote` writes them.
+ */
+fun addingQuote(draft: String?, name: String, text: String): String {
+    val fence = if ("```" in text) "````" else "```"
+    val quote = "From $name:\n$fence\n${text.trimEnd()}\n$fence\n"
+    val before = draft.orEmpty().trimEnd()
+    return if (before.isEmpty()) quote else "$before\n\n$quote"
+}
+
 /** The keys a phone keyboard lacks (#271, one row, F1). `key` is libvterm's for the ones it encodes. */
 enum class ExtraKey(val label: String, val spoken: String) {
     Esc("esc", "Escape"), Tab("tab", "Tab"), Ctrl("ctrl", "Control"), Alt("alt", "Alt"),

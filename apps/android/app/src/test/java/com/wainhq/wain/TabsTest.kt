@@ -13,6 +13,7 @@ import com.wainhq.wain.model.machineDot
 import com.wainhq.wain.model.nextRunLabel
 import com.wainhq.wain.model.routineOrder
 import com.wainhq.wain.model.scheduleLabel
+import com.wainhq.wain.model.tailnetOnly
 import com.wainhq.wain.model.usageChips
 import com.wainhq.wain.model.windowLabel
 import com.wainhq.wain.model.headline
@@ -209,5 +210,12 @@ class TabsTest {
         assertEquals(listOf("claude_code", "codex"), list.map { it.harness })
         assertEquals(2, list[0].windows.size)
         assertEquals("plus", list[1].plan)
+    }
+
+    @Test fun aTailnetAddressIsKnownByItsHostAlone() {
+        assertTrue(tailnetOnly("wss://box.tail1a2b.ts.net"))
+        assertTrue(tailnetOnly("https://Box.tail1a2b.TS.NET:443/"))
+        assertEquals(false, tailnetOnly("wss://a.relay.wainhq.com"))
+        assertEquals(false, tailnetOnly("wss://ts.net.example.com"))
     }
 }

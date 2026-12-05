@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { connectsVia, groupByOrg, maskAddress, orgsOf, reasonOf, sameHost, serverCards, shows } from "@/lib/serverOrgs";
+import { connectsVia, groupByOrg, maskAddress, orgsOf, reasonOf, sameHost, serverCards, shows, TAILNET_ONLY } from "@/lib/serverOrgs";
 
 const personal = { id: "o1", name: "Personal", slug: "personal" };
 const acme = { id: "o2", name: "Acme Labs", slug: "acme" };
@@ -65,6 +65,7 @@ describe("reasonOf", () => {
     expect(reasonOf("could not reach ws://127.0.0.1:7413: IO error: Connection refused (os error 111)")).toBe("Not reachable");
     expect(reasonOf("The token for wss://m7q2xk.relay.wainhq.com was refused")).toBe("The token for wss://m7q2•••• was refused");
     expect(reasonOf("connection lost")).toBe("connection lost");
+    expect(reasonOf(TAILNET_ONLY)).toBe("Not reachable");
   });
 });
 
