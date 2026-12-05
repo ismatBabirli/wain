@@ -8,9 +8,9 @@ import { fakeBoat } from "./fake-boat.mjs";
 import { fakeGitHub } from "./fake-github.mjs";
 
 /// Your Boat (#260) against a fake Boat, a fake GitHub and a real Postgres:
-/// connecting by key and by Boat's sign-in, a task's machine on the user's
-/// Boat through start, refusal, idle stop, wake, sweep and settle, a broken
-/// connection, and Remove. Needs a throwaway database, which it migrates and
+/// connecting by key and by Boat's sign-in, the Cloud terms step before
+/// either, a task's machine on the user's Boat through start, refusal, idle
+/// stop, wake, sweep and settle, a broken connection, and Remove. Needs a throwaway database, which it migrates and
 /// writes to:
 ///
 ///   docker run -d --name wain-test-pg -e POSTGRES_PASSWORD=wain -p 127.0.0.1:55432:5432 postgres:18-alpine
@@ -46,7 +46,7 @@ describe("your boat", { skip }, () => {
   const OWNER = `BoatOwner-${tag}`;
   const REPO = `${OWNER}/app`;
   const [OWNER_ID, INSTALL, REPO_ID, OCTO] = [9_300_001, 9_300_002, 9_300_003, 9_300_004];
-  let db, gh, boat, plane, cloudMod, account, github, fakeProvider, vault, cloud, pending;
+  let db, gh, boat, plane, cloudMod, account, github, terms, fakeProvider, vault, cloud, pending;
   // No plan and no credit, all through: nothing on a Boat needs them.
   const billing = { standing: async () => null };
 
@@ -72,6 +72,7 @@ describe("your boat", { skip }, () => {
     cloudMod = await import("../src/lib/cloud/cloud.ts");
     account = await import("../src/lib/cloud/boat-account.ts");
     github = await import("../src/lib/cloud/github.ts");
+    terms = await import("../src/lib/cloud/terms.ts");
     ({ fakeProvider } = await import("../src/lib/cloud/fake.ts"));
     const { vaultFrom } = await import("../src/lib/cloud/vault.ts");
     vault = vaultFrom(randomBytes(32).toString("base64"));
@@ -98,7 +99,7 @@ describe("your boat", { skip }, () => {
   });
 
   after(async () => {
-    for (const t of ["machine_run", "cloud_machine"]) await db?.query(`delete from ${t} where "organizationId" = $1`, [ORG]);
+    for (const t of ["machine_run", "cloud_machine", "cloud_checkout"]) await db?.query(`delete from ${t} where "organizationId" = $1`, [ORG]);
     await db?.query(`delete from organization where id = $1`, [ORG]);
     for (const id of [USER, OTHER_USER]) {
       await db?.query(`delete from boat_account where "userId" = $1`, [id]);
@@ -128,6 +129,10 @@ describe("your boat", { skip }, () => {
     await db.query(`delete from machine_run where "organizationId" = $1`, [ORG]);
     await db.query(`delete from cloud_machine where "organizationId" = $1`, [ORG]);
     await db.query(`delete from boat_account where "userId" in ($1, $2)`, [USER, OTHER_USER]);
+    await db.query(`delete from cloud_checkout where "organizationId" = $1`, [ORG]);
+    // Both have accepted the current Cloud terms, bar where a test says otherwise.
+    await db.query(`delete from cloud_terms_acceptance where "userId" in ($1, $2)`, [USER, OTHER_USER]);
+    for (const user of [USER, OTHER_USER]) await terms.acceptTerms(user, "boat");
   });
 
   /// Runs the work left for after the answer, as Next's `after` would.
@@ -137,6 +142,10 @@ describe("your boat", { skip }, () => {
   const row = async (id) => (await db.query(`select * from cloud_machine where id = $1`, [id])).rows[0];
   const connection = async (user = USER) => (await db.query(`select * from boat_account where "userId" = $1`, [user])).rows[0];
   const runs = async (id) => (await db.query(`select * from machine_run where "machineId" = $1`, [id])).rows;
+  const acceptances = async (user = USER) =>
+    (await db.query(`select version, via, "acceptedAt" from cloud_terms_acceptance where "userId" = $1 order by "acceptedAt"`, [user])).rows;
+  /// Forgets that `user` accepted the Cloud terms, as for someone who never has.
+  const unaccepted = (user = USER) => db.query(`delete from cloud_terms_acceptance where "userId" = $1`, [user]);
   const refused = (code, extra = {}) => (e) => {
     assert.equal(e.code, code, e.message);
     for (const [k, v] of Object.entries(extra)) assert.deepEqual(k === "message" || k === "status" ? e[k] : e.details[k], v, k);
@@ -174,6 +183,75 @@ describe("your boat", { skip }, () => {
     assert.ok(!saved.sealed.includes(KEY), "the key is kept sealed");
     assert.equal(vault.open(saved.sealed, `boat-account:${USER}`), JSON.stringify({ key: KEY }));
     assert.equal((await account.boatStatus(cloud, OTHER_USER)).boat, null, "the connection is its user's alone");
+  });
+
+  test("a first connect without the Cloud terms is refused and saves nothing; with the current version it saves and records them", async () => {
+    await unaccepted();
+    const status = await account.boatStatus(cloud, USER);
+    assert.deepEqual(status.terms, { version: terms.CLOUD_TERMS, accepted: false }, "the app knows to show the step");
+    const ask = refused("terms_not_accepted", { status: 400, message: "Accept the Wain Cloud terms to connect your Boat.", terms: terms.CLOUD_TERMS });
+    await assert.rejects(account.saveBoatKey(cloud, USER, { key: KEY }), ask);
+    await assert.rejects(account.saveBoatKey(cloud, USER, { key: KEY, terms: "2026-01-01" }), ask, "an old version is no acceptance");
+    assert.equal(await connection(), undefined);
+    assert.deepEqual(await acceptances(), []);
+    assert.ok(!boat.calls.some((c) => c.path.endsWith("/me")), "the key never reached Boat");
+
+    await assert.rejects(account.saveBoatKey(cloud, USER, { key: "boat_revoked0000", terms: terms.CLOUD_TERMS }), refused("key_refused"));
+    assert.deepEqual(await acceptances(), [], "a key Boat refuses records no acceptance either");
+
+    const before = Date.now();
+    const saved = await account.saveBoatKey(cloud, USER, { key: KEY, terms: terms.CLOUD_TERMS });
+    assert.deepEqual([saved.boat.account.name, saved.terms], ["ada", { version: terms.CLOUD_TERMS, accepted: true }]);
+    const [accepted] = await acceptances();
+    assert.deepEqual([accepted.version, accepted.via], [terms.CLOUD_TERMS, "boat"]);
+    assert.ok(accepted.acceptedAt.getTime() >= before - 1000, "when it was accepted");
+
+    await account.removeBoat(cloud, USER, {});
+    await account.saveBoatKey(cloud, USER, { key: OTHER_KEY });
+    assert.equal((await connection()).accountName, "grace", "asked once: connecting again needs no terms");
+    await account.saveBoatKey(cloud, USER, { key: KEY, terms: terms.CLOUD_TERMS });
+    assert.deepEqual((await acceptances()).map((a) => a.acceptedAt.getTime()), [accepted.acceptedAt.getTime()], "the first acceptance is the one kept");
+  });
+
+  test("a user who accepted the current terms at a checkout connects without being asked; an older version asks again", async () => {
+    await unaccepted();
+    const checkout = (id, version) =>
+      db.query(`insert into cloud_checkout (id, "organizationId", "userId", kind, cents, terms, "createdAt") values ($1, $2, $3, 'credit', 1000, $4, now())`, [
+        `cks_${tag}_${id}`,
+        ORG,
+        USER,
+        version,
+      ]);
+    await checkout("old", "2026-01-01");
+    await db.query(`insert into cloud_terms_acceptance (id, "userId", version, via, "acceptedAt") values ($1, $2, '2026-01-01', 'boat', now())`, [`t-${tag}`, USER]);
+    assert.equal((await account.boatStatus(cloud, USER)).terms.accepted, false);
+    await assert.rejects(account.saveBoatKey(cloud, USER, { key: KEY }), refused("terms_not_accepted"), "an older version, anywhere, asks again");
+
+    await checkout("now", terms.CLOUD_TERMS);
+    assert.equal((await account.boatStatus(cloud, USER)).terms.accepted, true, "a checkout before acceptances had their own record counts");
+    await account.saveBoatKey(cloud, USER, { key: KEY });
+    assert.equal((await connection()).accountName, "ada");
+    assert.deepEqual((await acceptances()).map((a) => a.version), ["2026-01-01"], "nothing new to record");
+  });
+
+  test("Sign in with Boat asks for the terms before the browser leaves, and checks them again on the return", async () => {
+    await unaccepted();
+    await assert.rejects(account.boatConnectUrl(cloud, USER, SITE), refused("terms_not_accepted", { terms: terms.CLOUD_TERMS }));
+    await assert.rejects(account.boatConnectUrl(cloud, USER, SITE, { terms: "2026-01-01" }), refused("terms_not_accepted"));
+    assert.equal((await signIn(USER, USER, { terms: terms.CLOUD_TERMS })).boat, "connected");
+    assert.deepEqual((await acceptances()).map((a) => [a.version, a.via]), [[terms.CLOUD_TERMS, "boat"]]);
+
+    await account.removeBoat(cloud, USER, {});
+    await unaccepted();
+    const seen = boat.calls.length;
+    // The terms move while the user is on Boat's page: what they accepted is old by the return.
+    const moved = await signIn(USER, USER, { terms: terms.CLOUD_TERMS }, () =>
+      db.query(`update verification set value = jsonb_set(value::jsonb, '{terms}', '"2026-01-01"')::text where value like $1`, [`%"userId":"${USER}"%`]),
+    );
+    assert.deepEqual([moved.boat, moved.reason], ["failed", "terms_not_accepted"]);
+    assert.ok(!boat.calls.slice(seen).some((c) => c.path === "/api/boat/oauth2/token"), "the code is never traded");
+    assert.equal(await connection(), undefined);
+    assert.deepEqual(await acceptances(), []);
   });
 
   test("a task starts on the user's Boat with no plan, credit or cap, and Wain bills nothing", async () => {
@@ -357,15 +435,17 @@ describe("your boat", { skip }, () => {
   });
 
   /// Runs Boat's sign-in as a browser would, answering Boat's page the way
-  /// the fake is set to, and hands the return to the callback.
-  async function signIn(user = USER, session = user) {
-    const { url } = await account.boatConnectUrl(cloud, user, SITE);
+  /// the fake is set to, and hands the return to the callback. `onBoat` runs
+  /// while the browser is on Boat's page.
+  async function signIn(user = USER, session = user, body = undefined, onBoat = async () => {}) {
+    const { url } = await account.boatConnectUrl(cloud, user, SITE, body);
     const state = new URL(url).searchParams.get("state");
     const to = await account.boatAuthorize(cloud, state, session);
     if (!to.url) return to;
     const res = await fetch(to.url, { redirect: "manual" });
     const back = new URL(res.headers.get("location"));
     assert.equal(back.origin + back.pathname, CLIENT.redirectUri);
+    await onBoat();
     const outcome = await account.boatCallback(cloud, back.searchParams, session);
     return { ...outcome, back };
   }

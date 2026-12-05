@@ -232,21 +232,25 @@ async fn boat_call(method: reqwest::Method, rest: &str, body: Option<Value>, tim
 }
 
 /// `cloud_boat`: Settings → Cloud → Your accounts → Boat, `{signIn,
-/// available, boat}`, `boat` null until one is connected.
+/// available, terms: {version, accepted}, boat}`, `boat` null until one is
+/// connected.
 pub async fn boat() -> Result<Value, String> {
     boat_call(reqwest::Method::GET, "", None, TIMEOUT).await
 }
 
-/// `cloud_boat_key {key}`: connects Boat with an API key, which goes to the
-/// site's Vault and nowhere else: never a log, never an answer.
-pub async fn boat_key(key: String) -> Result<Value, String> {
-    boat_call(reqwest::Method::PUT, "", Some(json!({ "key": key.trim() })), TIMEOUT).await
+/// `cloud_boat_key {key, terms?}`: connects Boat with an API key, which goes
+/// to the site's Vault and nowhere else: never a log, never an answer.
+/// `terms` is the Cloud terms version the client showed and the reader
+/// accepted, where `cloud_boat` said they hadn't yet.
+pub async fn boat_key(key: String, terms: Option<String>) -> Result<Value, String> {
+    boat_call(reqwest::Method::PUT, "", Some(json!({ "key": key.trim(), "terms": terms })), TIMEOUT).await
 }
 
-/// `cloud_boat_connect`: `{url}`, the site's page that starts Sign in with
-/// Boat, which the client opens in the browser.
-pub async fn boat_connect() -> Result<Value, String> {
-    boat_call(reqwest::Method::POST, "/connect", None, TIMEOUT).await
+/// `cloud_boat_connect {terms?}`: `{url}`, the site's page that starts Sign in
+/// with Boat, which the client opens in the browser. `terms` as for
+/// `cloud_boat_key`.
+pub async fn boat_connect(terms: Option<String>) -> Result<Value, String> {
+    boat_call(reqwest::Method::POST, "/connect", Some(json!({ "terms": terms })), TIMEOUT).await
 }
 
 /// `cloud_boat_test`: checks the connection with Boat now and answers as

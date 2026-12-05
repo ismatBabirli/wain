@@ -466,6 +466,25 @@ export const wainTables = {
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
     },
+    // A person's acceptance of one version of the Wain Cloud terms
+    // (`lib/cloud/terms.ts`), the first one kept: at a checkout or on
+    // connecting their own Boat. Theirs, never an org's.
+    cloudTermsAcceptance: {
+      modelName: "cloud_terms_acceptance",
+      fields: {
+        userId: {
+          type: "string",
+          required: true,
+          references: { model: "user", field: "id", onDelete: "cascade" },
+        },
+        // The `CLOUD_TERMS` accepted.
+        version: { type: "string", required: true },
+        // `checkout` or `boat`.
+        via: { type: "string", required: true },
+        acceptedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+      indexes: [{ fields: ["userId", "version"], unique: true }],
+    },
     // Each Dodo webhook applied, keyed on its `webhook-id`, which a redelivery
     // repeats: written in the transaction that applies it.
     cloudBillingEvent: {

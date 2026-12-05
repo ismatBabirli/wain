@@ -7,6 +7,7 @@ import { boatCall, boatProvider, CREDENTIAL_REFUSED, UNREACHABLE } from "./boat.
 import type { Cloud } from "./cloud.ts";
 import { type Plan, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
+import { acceptTerms, CLOUD_TERMS, requireTerms, termsAccepted } from "./terms.ts";
 import type { Vault } from "./vault.ts";
 
 /// Your Boat (#260): a user's own Boat account, connected by API key or by
@@ -165,21 +166,46 @@ function revokeGrant(setup: BoatSetup, credential: Credential | null) {
   );
 }
 
-/// Saves the user's connection, replacing any, as checked a moment ago. A
-/// sign-in it replaces is revoked at Boat.
-async function save(cloud: Cloud, userId: string, way: BoatWay, credential: Credential, account: { accountId: string; accountName: string }, expiresIn?: number) {
+/// Connecting a Boat asks once for the Wain Cloud terms (#260): refused as
+/// `terms_not_accepted` until the user has accepted the current version, at
+/// a checkout or here, or sends it as `terms` now.
+const boatTerms = (userId: string, offered: unknown) => requireTerms(userId, offered, "Accept the Wain Cloud terms to connect your Boat.");
+
+/// Saves the user's connection, replacing any, as checked a moment ago, and
+/// the terms accepted with it where `terms` is the current version: both or
+/// neither. A sign-in it replaces is revoked at Boat.
+async function save(
+  cloud: Cloud,
+  userId: string,
+  way: BoatWay,
+  credential: Credential,
+  account: { accountId: string; accountName: string },
+  terms: unknown,
+  expiresIn?: number,
+) {
   const before = await accountRow(userId);
   const sealed = cloud.vault.seal(JSON.stringify(credential), bound(userId));
   const expires = expiresIn ? new Date(Date.now() + expiresIn * 1000) : null;
-  await pool.query(
-    `insert into boat_account (id, "userId", way, sealed, "accessExpiresAt", "accountId", "accountName", "brokenFor", "checkedAt", "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, $7, null, now(), now(), now())
-     on conflict ("userId") do update
-       set way = excluded.way, sealed = excluded.sealed, "accessExpiresAt" = excluded."accessExpiresAt",
-           "accountId" = excluded."accountId", "accountName" = excluded."accountName", "brokenFor" = null,
-           "checkedAt" = now(), "createdAt" = now(), "updatedAt" = now()`,
-    [crypto.randomUUID(), userId, way, sealed, expires, account.accountId, account.accountName],
-  );
+  const db = await pool.connect();
+  try {
+    await db.query("begin");
+    if (terms === CLOUD_TERMS) await acceptTerms(userId, "boat", db);
+    await db.query(
+      `insert into boat_account (id, "userId", way, sealed, "accessExpiresAt", "accountId", "accountName", "brokenFor", "checkedAt", "createdAt", "updatedAt")
+       values ($1, $2, $3, $4, $5, $6, $7, null, now(), now(), now())
+       on conflict ("userId") do update
+         set way = excluded.way, sealed = excluded.sealed, "accessExpiresAt" = excluded."accessExpiresAt",
+             "accountId" = excluded."accountId", "accountName" = excluded."accountName", "brokenFor" = null,
+             "checkedAt" = now(), "createdAt" = now(), "updatedAt" = now()`,
+      [crypto.randomUUID(), userId, way, sealed, expires, account.accountId, account.accountName],
+    );
+    await db.query("commit");
+  } catch (e) {
+    await db.query("rollback").catch(() => undefined);
+    throw e;
+  } finally {
+    db.release();
+  }
   if (before && before.sealed !== sealed) revokeGrant(setupOf(cloud), open(cloud.vault, before));
 }
 
@@ -340,13 +366,16 @@ async function boatSizes(provider: Provider): Promise<MachineId[] | null> {
 }
 
 /// Settings → Cloud → Your accounts → Boat: the connection as last checked,
-/// with the tasks that have machines there, and whether sign-in and tasks on
-/// a Boat are set up here at all. `sizes` are the ones Boat offers now, of
-/// Cloud's three, or null where it didn't say.
+/// with the tasks that have machines there, whether sign-in and tasks on a
+/// Boat are set up here at all, and the Cloud terms in force with whether the
+/// user accepted them, so a connect skips the terms step where they did.
+/// `sizes` are the ones Boat offers now, of Cloud's three, or null where it
+/// didn't say.
 export async function boatStatus(cloud: Cloud, userId: string) {
   const setup = setupOf(cloud);
   const row = await accountRow(userId);
-  const base = { signIn: !!setup.client, available: !!setup.plan.image };
+  const terms = { version: CLOUD_TERMS, accepted: await termsAccepted(userId) };
+  const base = { signIn: !!setup.client, available: !!setup.plan.image, terms };
   if (!row) return { ...base, boat: null };
   // Boat answering at all is what the size read tells; one that hangs reads
   // as unreachable rather than holding the row up for Boat's own timeout.
@@ -374,18 +403,20 @@ export async function boatStatus(cloud: Cloud, userId: string) {
   };
 }
 
-/// `{key}`: connects the user's Boat by API key, replacing any connection,
-/// once Boat has taken it. A key Boat refuses is never saved.
+/// `{key, terms?}`: connects the user's Boat by API key, replacing any
+/// connection, once the terms step and Boat have taken it. A key Boat refuses
+/// is never saved.
 export async function saveBoatKey(cloud: Cloud, userId: string, body: unknown, headers?: Headers) {
   const setup = setupOf(cloud);
-  const raw = (body as { key?: unknown } | null)?.key;
-  const key = typeof raw === "string" ? raw.trim() : "";
+  const sent = (body ?? {}) as { key?: unknown; terms?: unknown };
+  const key = typeof sent.key === "string" ? sent.key.trim() : "";
   // The line never repeats what was sent.
   if (key.length > MAX_KEY || !KEY.test(key)) throw new Refused(400, "invalid_key", "That isn't a Boat API key.");
+  await boatTerms(userId, sent.terms);
   const account = await check(setup, key).catch((e) => {
     throw worded(e, "Boat refused the key. Check it and try again.");
   });
-  await save(cloud, userId, "key", { key }, account);
+  await save(cloud, userId, "key", { key }, account, sent.terms);
   count("cloud_boat_connected", { way: "key" }, headers);
   return boatStatus(cloud, userId);
 }
@@ -474,25 +505,31 @@ const STATE_PREFIX = "boat-connect:";
 const STATE_LIFE_SECS = 10 * 60;
 const failed = (reason: string): Outcome => ({ boat: "failed", reason });
 
-/// Sign in with Boat, from the app: a one-time state naming the user, kept by
-/// hash in Better Auth's `verification` table with its PKCE verifier, and the
+/// `{terms?}`: Sign in with Boat, from the app, once past the terms step: a
+/// one-time state naming the user, kept by hash in Better Auth's
+/// `verification` table with its PKCE verifier and the terms sent, and the
 /// site's page that sends the browser on to Boat. The browser must be signed
 /// in to the site as the same user, so a link someone else started connects
 /// nobody's Boat to the wrong Wain account.
-export async function boatConnectUrl(cloud: Cloud, userId: string, origin: string) {
+export async function boatConnectUrl(cloud: Cloud, userId: string, origin: string, body?: unknown) {
   const setup = setupOf(cloud);
   if (!setup.client) throw new Refused(404, "sign_in_unavailable", "Sign-in with Boat isn't set up yet. Use an API key.");
+  const terms = (body as { terms?: unknown } | null)?.terms;
+  await boatTerms(userId, terms);
   const state = newSecret("wbs_");
   const verifier = randomBytes(48).toString("base64url");
+  const pending: Pending = { userId, verifier, redirect: `${origin}/api/cloud/boat/callback`, terms: typeof terms === "string" ? terms : null };
   await pool.query(
     `insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
      values ($1, $2, $3, now() + make_interval(secs => $4), now(), now())`,
-    [crypto.randomUUID(), STATE_PREFIX + hashSecret(state), JSON.stringify({ userId, verifier, redirect: `${origin}/api/cloud/boat/callback` }), STATE_LIFE_SECS],
+    [crypto.randomUUID(), STATE_PREFIX + hashSecret(state), JSON.stringify(pending), STATE_LIFE_SECS],
   );
   return { url: `${origin}/api/cloud/boat/start?${new URLSearchParams({ state })}` };
 }
 
-type Pending = { userId: string; verifier: string; redirect: string };
+/// `terms` is what the app sent at the start, checked again at the return:
+/// the version can move in between.
+type Pending = { userId: string; verifier: string; redirect: string; terms?: string | null };
 
 /// Where the site sends a browser carrying `state`: Boat's sign-in, once the
 /// state is live and the site's session is the user who started it. A state
@@ -522,9 +559,10 @@ export async function boatAuthorize(cloud: Cloud, state: string, sessionUser: st
 }
 
 /// Boat's return: claims the state once, checks the site's session is still
-/// its user, trades the code for a sign-in, and saves it once Boat shows the
-/// scopes and account work. Every way it ends is an outcome, never a throw,
-/// since the state is spent and the browser must land somewhere that says so.
+/// its user and the terms step still passes, trades the code for a sign-in,
+/// and saves it once Boat shows the scopes and account work. Every way it
+/// ends is an outcome, never a throw, since the state is spent and the
+/// browser must land somewhere that says so.
 export async function boatCallback(cloud: Cloud, query: URLSearchParams, sessionUser: string, headers?: Headers): Promise<Outcome> {
   const setup = setupOf(cloud);
   const state = query.get("state") ?? "";
@@ -539,6 +577,13 @@ export async function boatCallback(cloud: Cloud, query: URLSearchParams, session
   if (query.get("error") === "access_denied") return { boat: "cancelled" };
   const code = query.get("code");
   if (query.get("error") || !code) return failed("boat_refused");
+  // Before the code is traded, so a refusal leaves no grant on Boat.
+  try {
+    await boatTerms(pending.userId, pending.terms);
+  } catch (e) {
+    if (e instanceof Refused) return failed(e.code);
+    throw e;
+  }
   let credential: Credential | null = null;
   try {
     const t = await tokenCall(setup, "token", { grant_type: "authorization_code", code, redirect_uri: pending.redirect, code_verifier: pending.verifier });
@@ -550,7 +595,7 @@ export async function boatCallback(cloud: Cloud, query: URLSearchParams, session
       return failed("missing_scope");
     }
     const account = await check(setup, credential.access);
-    await save(cloud, pending.userId, "sign_in", credential, account, t.expires_in ?? 3600);
+    await save(cloud, pending.userId, "sign_in", credential, account, pending.terms, t.expires_in ?? 3600);
     count("cloud_boat_connected", { way: "sign_in" }, headers);
     return { boat: "connected" };
   } catch (e) {
