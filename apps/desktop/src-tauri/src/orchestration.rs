@@ -703,8 +703,8 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     if placing && !creates {
         bail!("only `wain session new` takes --machine {machine}, and `wain bot new` --machine cloud — a cloud machine is named on its row");
     }
-    if cloud.is_some() && machine != elsewhere::CLOUD {
-        bail!("--size and --org take --machine cloud");
+    if cloud.is_some() && !placing {
+        bail!("--size and --org take --machine cloud or --machine boat");
     }
     // Machines this server made on Wain Cloud go with what they were for.
     let ends = matches!(request, Request::RemoveBot(_) | Request::SettleSession(_));

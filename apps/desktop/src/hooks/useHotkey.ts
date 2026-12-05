@@ -11,7 +11,7 @@ import {
   sameMods,
 } from "@/lib/digitChords";
 import { IS_MAC } from "@/lib/platform";
-import type { ShortcutId } from "@/lib/shortcuts";
+import type { Chord, ShortcutId } from "@/lib/shortcuts";
 
 type HotkeyOptions = {
   /// False unregisters the listener outright rather than making the handler a
@@ -66,7 +66,7 @@ export const hotkeysSuspended = () => suspended;
 
 /// Stands in for a row the reader unbound. The empty key matches no keystroke,
 /// and `useHotkey` registers no listener at all for it.
-const UNBOUND = { key: "", meta: false, shift: false, alt: false, code: undefined };
+const UNBOUND: Chord = { key: "", meta: false, shift: false, alt: false };
 
 /// Binds a document-level shortcut by id. The chord comes from the registry in
 /// `lib/shortcuts.ts` through the reader's overrides, so a rebinding in
@@ -87,7 +87,7 @@ export function useHotkey(
   // An unbound row answers no chord, and the listener is left unregistered for
   // the same reason `enabled: false` does: this claims every chord it matches,
   // so a binding standing on an empty key would still be a listener to run.
-  const { key, meta, shift, alt, code } = useChord(id) ?? UNBOUND;
+  const { key, meta, shift, alt, code, ctrl = false } = useChord(id) ?? UNBOUND;
   const handlerRef = useRef(handler);
   handlerRef.current = handler;
 
@@ -113,7 +113,8 @@ export function useHotkey(
       // other spelling the OS has already assigned.
       if (meta && platformOnly && !(IS_MAC ? e.metaKey : e.ctrlKey)) return;
       if (meta && !platformOnly && !e.metaKey && !e.ctrlKey) return;
-      if (!meta && (e.metaKey || e.ctrlKey)) return;
+      if (ctrl && (!e.ctrlKey || e.metaKey)) return;
+      if (!meta && !ctrl && (e.metaKey || e.ctrlKey)) return;
       if (e.shiftKey !== shift) return;
       // Exact, so ⌘⌥↑ can't also fire the plain ⌘ bindings.
       if (e.altKey !== alt) return;
@@ -128,7 +129,7 @@ export function useHotkey(
 
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [id, key, meta, shift, alt, code, enabled, platformOnly, skipInTextField]);
+  }, [id, key, meta, shift, alt, code, ctrl, enabled, platformOnly, skipInTextField]);
 }
 
 /// Binds a modifier set over a run of digits — one listener for a whole row of

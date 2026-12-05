@@ -11,6 +11,10 @@ export type Chord = {
   shift: boolean;
   alt: boolean;
   code?: string;
+  /// Control itself, on a Mac too, where `meta` means ⌘. Only for a chord
+  /// whose ⌘ spelling macOS already owns: ⌘` cycles windows, so terminals
+  /// take ⌃` as every editor's terminal does.
+  ctrl?: boolean;
 };
 
 export type ShortcutGroup = "General" | "Sessions" | "Panels and views" | "Composer" | "Notifications";
@@ -94,6 +98,10 @@ export const SHORTCUTS = [
   { id: "tab.next", label: "Next tab", group: "Panels and views", chord: k("}", { shift: true, code: "BracketRight" }) },
   { id: "tab.reopen", label: "Reopen closed tab", group: "Panels and views", chord: k("t", { shift: true }) },
   { id: "chat.bottom", label: "Scroll chat to bottom", group: "Panels and views", chord: k("ArrowDown") },
+  // Ctrl on every platform, so the shell keeps nothing it would miss: no
+  // shell binds Ctrl+`. Pressed inside a terminal it leaves for the chat.
+  { id: "terminal.toggle", label: "Show or leave terminals", group: "Panels and views", chord: k("`", { meta: false, ctrl: true, code: "Backquote" }) },
+  { id: "terminal.new", label: "New terminal", group: "Panels and views", chord: k("~", { meta: false, ctrl: true, shift: true, code: "Backquote" }) },
   { id: "issues.open", label: "Open issues", group: "Panels and views", chord: k("i") },
   { id: "pulls.open", label: "Open pull requests", group: "Panels and views", chord: k("p") },
   { id: "issues.search", label: "Search issues or pull requests", group: "Panels and views", chord: k("f", { shift: true }) },
@@ -148,6 +156,8 @@ export const PREVIOUS_DEFAULTS: Partial<Record<ShortcutId, Chord | null>> = {
   "agent.update": null,
   "server.next": null,
   "mention.kind": null,
+  "terminal.toggle": null,
+  "terminal.new": null,
   // Was ⌘⇧I; ⌘P was free in the app and the menu bar.
   "pulls.open": k("i", { shift: true }),
 };
@@ -211,6 +221,7 @@ export function sameChord(a: Chord, b: Chord): boolean {
   return (
     a.key.toLowerCase() === b.key.toLowerCase() &&
     a.meta === b.meta &&
+    !!a.ctrl === !!b.ctrl &&
     a.shift === b.shift &&
     a.alt === b.alt
   );
@@ -236,7 +247,9 @@ export function chordFromKey(e: {
   shiftKey: boolean;
 }): Chord | null {
   if (["Meta", "Control", "Alt", "Shift", "Escape"].includes(e.key)) return null;
-  const meta = e.metaKey || e.ctrlKey;
+  // Control alone on a Mac is its own modifier, apart from ⌘.
+  const ctrl = IS_MAC && e.ctrlKey && !e.metaKey;
+  const meta = !ctrl && (e.metaKey || e.ctrlKey);
   const alt = e.altKey;
   const shift = e.shiftKey;
   let key = e.key;
@@ -249,12 +262,13 @@ export function chordFromKey(e: {
     code = e.code;
   }
   if (key.length === 1) {
-    if (!meta && !alt) return null;
+    if (!meta && !alt && !ctrl) return null;
     key = key.toLowerCase();
-  } else if (!meta && !alt && !shift) {
+  } else if (!meta && !alt && !shift && !ctrl) {
     return null;
   }
-  return code ? { key, meta, shift, alt, code } : { key, meta, shift, alt };
+  const chord: Chord = code ? { key, meta, shift, alt, code } : { key, meta, shift, alt };
+  return ctrl ? { ...chord, ctrl } : chord;
 }
 
 const KEY_LABELS: Record<string, string> = {
@@ -272,6 +286,7 @@ const KEY_LABELS: Record<string, string> = {
 const CODE_LABELS: Record<string, string> = {
   BracketLeft: "[",
   BracketRight: "]",
+  Backquote: "`",
 };
 
 /// The key's own cap, with the modifiers left off.
@@ -287,6 +302,7 @@ export function keyLabel(chord: Chord): string {
 /// third arrow, and beside a letter as part of it.
 export function modifierLabels(chord: Chord): string[] {
   const caps: string[] = [];
+  if (chord.ctrl) caps.push(IS_MAC ? "⌃" : "Ctrl");
   if (chord.meta) caps.push(IS_MAC ? "⌘" : "Ctrl");
   if (chord.alt) caps.push(IS_MAC ? "⌥" : "Alt");
   if (chord.shift) caps.push("Shift");

@@ -205,12 +205,13 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
+import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
+import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoat";
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
@@ -235,6 +236,24 @@ import { readIssueTracker, setIssueRepo, setIssueTracker } from "@/lib/issueTrac
 import { authFailedTurn } from "@/lib/auth";
 import { basename } from "@/lib/format";
 import { focusComposer } from "@/lib/composerFocus";
+import TerminalDrawer from "@/components/terminal/TerminalDrawer";
+import TerminalPane from "@/components/terminal/TerminalPane";
+import TerminalQuestions from "@/components/terminal/TerminalQuestions";
+import { existingScreen } from "@/lib/terminalScreen";
+import { listenForTerminals, terminal, terminalsOf, useTerminal } from "@/lib/terminals";
+import {
+  drawerOf,
+  newTerminal,
+  placeOf,
+  setDrawer,
+  setDrawerless,
+  setTerminalOpener,
+  setTerminalQuoter,
+  setTerminalReporter,
+  showTerminal,
+  terminalQuote,
+  usePlaces,
+} from "@/lib/terminalUi";
 import { changeRange, lastToolResult, writingTurns } from "@/lib/changes";
 import { closeChangesTab, showInChangesTab, type ChangesTabs } from "@/lib/changesTab";
 import { useOlderWrites } from "@/hooks/useOlderWrites";
@@ -407,6 +426,7 @@ function App() {
   // Listening before `useSessions` reconnects every server, whose `live_state`
   // is the only list of tabs a server already had.
   useEffect(() => startServerBrowsers(), []);
+  useEffect(() => listenForTerminals(), []);
 
   // Tasks saved to start later. One is open while the new-task composer shows
   // it: its text sits under `draftKey(id)` rather than the new-task key, and
@@ -625,6 +645,8 @@ function App() {
   const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud);
   // A saved Cloud task counting down to deletion, or one already deleted.
   const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
+  // A task whose machine sits on a Boat Wain can't use now (#260).
+  const boatGone = !!selectedSessionId && !!machineOf(activeServer)?.unreachable;
   useCloudBillingAlerts(useCloud().on);
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
@@ -768,6 +790,9 @@ function App() {
   const [subagentLit, setSubagentLit] = useState<Record<string, string>>({});
   // The file each session's Changes tab shows: one tab, reused (#248).
   const [changesTabs, setChangesTabs] = useState<ChangesTabs>({});
+  // The terminal each session's `terminal` view shows (#270). The tabs
+  // themselves are the server's list, so only the lit one is kept here.
+  const [terminalLit, setTerminalLit] = useState<Record<string, string>>({});
 
   // Per session and not persisted: which view you were last on is working
   // context for one session rather than a standing preference, and reopening
@@ -852,10 +877,16 @@ function App() {
       ? subagentTabs[selectedSessionId]?.find((t) => t.id === subagentLit[selectedSessionId])
       : undefined;
   const changesTabFile = selectedSessionId ? changesTabs[selectedSessionId] : undefined;
+  usePlaces();
+  const litTerminal = useTerminal(selectedSessionId ? terminalLit[selectedSessionId] : null);
+  // A terminal kept running behind its closed tab, moved to the drawer or
+  // gone leaves its session on Chat.
+  const litTerminalShown = !!litTerminal && !litTerminal.kept && placeOf(litTerminal.id) === "tab";
   const viewTab: ViewTab =
     (storedViewTab === "pick" && !litPick) ||
     (storedViewTab === "subagent" && !litSubagent) ||
-    (storedViewTab === "changesFile" && !changesTabFile)
+    (storedViewTab === "changesFile" && !changesTabFile) ||
+    (storedViewTab === "terminal" && !litTerminalShown)
       ? "chat"
       : storedViewTab;
 
@@ -909,6 +940,18 @@ function App() {
     setSettingsTab("servers");
     setNamingSpace(false);
   }, []);
+  // The picker's Fix and a Boat task's Connect again (#260), which land on
+  // the Boat row; it is read again on the way, since that is what changed.
+  useEffect(
+    () =>
+      onCloudSettingsAsked(() => {
+        void loadBoat(true);
+        setSettingsTab("cloud");
+        setSettingsOpen(true);
+      }),
+    [],
+  );
+
   /// Settings → Cloud on one org: where a Wain Cloud alert goes.
   const openCloudSettings = useCallback((orgId: string) => {
     localStorage.setItem(CLOUD_ORG_KEY, orgId);
@@ -3042,6 +3085,64 @@ function App() {
     return () => setPickHandler(null);
   }, [selectedSessionId, viewTab, setViewTab]);
 
+  // A terminal put on screen from anywhere — the + menu, a chat row, a
+  // notice, ⌃` — lands where it lives: its tab, or the session's drawer.
+  useEffect(() => {
+    setTerminalOpener((sessionId, id) => {
+      if (sessionId !== selectedSessionId) goToSession(() => void handleSelectSessionIndexItem(sessionId));
+      if (placeOf(id) === "drawer") {
+        setDrawer(sessionId, { open: true, lit: id });
+        setViewTabs((prev) => ({ ...prev, [sessionId]: "chat" }));
+      } else {
+        setTerminalLit((prev) => ({ ...prev, [sessionId]: id }));
+        setViewTabs((prev) => ({ ...prev, [sessionId]: "terminal" }));
+      }
+      // After the pane mounts, so the cursor is at the prompt.
+      requestAnimationFrame(() => requestAnimationFrame(() => existingScreen(id)?.focus()));
+    });
+    setTerminalReporter(setError);
+    setTerminalQuoter((sessionId, name, text) => {
+      const current = readDraft(sessionId);
+      writeDraft(sessionId, (current ? `${current.replace(/\s*$/, "")}\n\n` : "") + terminalQuote(name, text));
+      if (sessionId !== selectedSessionId) return;
+      if (viewTab === "terminal") setViewTab("chat");
+      focusComposer();
+    });
+    // `goToSession` and the select only move state through stable setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSessionId, viewTab]);
+
+  // The same two the drawer's slot below leaves out.
+  useEffect(() => {
+    setDrawerless((id) => {
+      const cwd = sessionIndexItems.find((i) => i.sessionId === id)?.cwd;
+      return (!!cwd && !!botAt(bots, cwd)) || !!groupOf(spaceGroups, id);
+    });
+  }, [bots, sessionIndexItems, spaceGroups]);
+
+  // ⌃`: from inside a terminal, back to the chat; from anywhere else, to
+  // the terminal last on screen, or a new one where the session has none.
+  useHotkey("terminal.toggle", () => {
+    if (!selectedSessionId) return;
+    const drawer = drawerOf(selectedSessionId);
+    if (document.activeElement?.closest(".terminal-screen")) {
+      if (viewTab === "terminal") setViewTab("chat");
+      else setDrawer(selectedSessionId, { open: false });
+      focusComposer();
+      return;
+    }
+    const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
+    const last =
+      open.find((t) => t.id === (viewTab === "terminal" ? terminalLit[selectedSessionId] : drawer.lit)) ??
+      open.find((t) => t.id === terminalLit[selectedSessionId]) ??
+      open[open.length - 1];
+    if (last) showTerminal(selectedSessionId, last.id);
+    else void newTerminal(selectedSessionId);
+  }, { enabled: !!selectedSessionId && !pageOpen });
+  useHotkey("terminal.new", () => selectedSessionId && void newTerminal(selectedSessionId), {
+    enabled: !!selectedSessionId && !pageOpen,
+  });
+
   // Every way of arriving at a session, so none of them can forget to leave the
   // issues page. The two sidebar buttons closed it and the chords beside them
   // did not, which made ⌘N and ⌘⇧↑/↓ look inert: they moved the selection under
@@ -3256,7 +3357,11 @@ function App() {
     const up = item?.hidden ? (item.adoptedBy ?? item.parentSessionId) : null;
     const parent = up ? await indexItem(up) : null;
     if (nav !== navGen.current || gen !== filterGen.current) return;
-    await openFromNotice(parent?.sessionId ?? id);
+    const target = parent?.sessionId ?? id;
+    await openFromNotice(target);
+    // Needs you in a terminal: straight to it, cursor at the prompt.
+    const waiting = terminalsOf(target).find((t) => t.needsYou);
+    if (waiting && nav === navGen.current) showTerminal(target, waiting.id);
   };
 
   // A ref, since the listener is registered once and the handler reads state.
@@ -3662,6 +3767,7 @@ function App() {
       viewTab === "changesFile" ||
       viewTab === "pick" ||
       viewTab === "subagent" ||
+      viewTab === "terminal" ||
       fullBrowserOpen ||
       !!strip?.lit);
   const closeTabOrPane = () => {
@@ -3911,6 +4017,10 @@ function App() {
       if (key.startsWith("page:")) return !rowPages || rowPages.some((p) => `page:${p.id}` === key);
       if (key.startsWith("task:")) return !tasksOpen || tasksOpen.some((t) => `task:${t.sessionId}` === key);
       if (key.startsWith("pick:")) return !picksOpen || picksOpen.some((t) => `pick:${t.id}` === key);
+      if (key.startsWith("terminal:")) {
+        const t = terminal(key.slice("terminal:".length));
+        return !!t && !t.kept && placeOf(t.id) === "tab";
+      }
       return true;
     });
   });
@@ -4301,6 +4411,15 @@ function App() {
     if (key.startsWith("file:")) {
       return <SplitFile sessionId={rowSession.sessionId} path={key.slice("file:".length)} />;
     }
+    if (key.startsWith("terminal:")) {
+      return (
+        <TerminalPane
+          id={key.slice("terminal:".length)}
+          active={!pageOpen && shown}
+          agent={AGENT_LABELS[rowSession.harness]}
+        />
+      );
+    }
     if (key.startsWith("task:")) {
       // Read here; the composer sends to the main view's session.
       return <Chat {...paneState(key.slice("task:".length))} {...paneChat} active={false} />;
@@ -4671,6 +4790,17 @@ function App() {
                       },
                     }
               }
+              terminals={
+                stripOwner
+                  ? undefined
+                  : {
+                      lit: viewTab === "terminal" ? (terminalLit[rowSession.sessionId] ?? null) : null,
+                      onPick: (id) => {
+                        setTerminalLit((prev) => ({ ...prev, [rowSession.sessionId]: id }));
+                        setViewTab("terminal");
+                      },
+                    }
+              }
               changesFile={
                 selectedSessionId
                   ? {
@@ -4977,7 +5107,11 @@ function App() {
         // `shownSession`, like the rest of the layout: gated on the snapshot,
         // the composer came up under Files or Diff for as long as a transcript
         // took to load.
-        pageOpen || (shownSession && viewTab !== "chat") ? null : cloudBanner?.tone === "gone" ? (
+        // The terminal drawer comes after it: the composer stays where the
+        // reader's hands expect it, the drawer takes the bottom of the sheet.
+        pageOpen || (shownSession && viewTab !== "chat") ? null : (
+        <>
+        {cloudBanner?.tone === "gone" ? (
           <div className="px-4 pb-4">
             <div className="mx-auto max-w-3xl">
               <CloudBanner tone="gone" text={cloudBanner.text} />
@@ -5076,6 +5210,10 @@ function App() {
           pending={
             cloudBanner?.tone === "warn" ? (
               <CloudBanner tone="warn" text={cloudBanner.text} />
+            ) : boatGone ? (
+              <BoatUnreachable onConnect={askCloudSettings} />
+            ) : cloudTask && cloudPick?.host === "boat" ? (
+              <BoatBaseNotice pick={cloudPick} onStart={sendComposer} />
             ) : cloudTask && cloudPick ? (
               <CloudBaseNotice
                 repo={cloudPick.repo}
@@ -5173,6 +5311,15 @@ function App() {
             />
           }
         />
+        )}
+        {selectedSession && !selectedBot && !mainGroup && (
+          <TerminalDrawer
+            sessionId={selectedSession.sessionId}
+            agent={AGENT_LABELS[selectedSession.harness]}
+            active={!pageOpen && viewTab === "chat"}
+          />
+        )}
+        </>
         )
       }
     >
@@ -5380,6 +5527,15 @@ function App() {
           })()}
         </TabBody>
       )}
+      {litTerminal && litTerminalShown && selectedSession && (
+        <TabBody active={!pageOpen && viewTab === "terminal"}>
+          <TerminalPane
+            id={litTerminal.id}
+            active={!pageOpen && viewTab === "terminal"}
+            agent={AGENT_LABELS[selectedSession.harness]}
+          />
+        </TabBody>
+      )}
       {litPick && selectedBotId && (
         <TabBody active={!pageOpen}>
           <MountOnce when>{pickBody(litPick, selectedBotId)}</MountOnce>
@@ -5391,6 +5547,7 @@ function App() {
     {/* Outside `AppShell` on purpose: it is fixed to the window rather than
         placed in the layout, and the shell has no slot that isn't a pane. */}
     <BoatWarnings busy={boatBusy} />
+    <TerminalQuestions />
     <NoticeStack
       onSelect={(id) => goToSession(() => void openNotice(id))}
       onOpenCloud={openCloudSettings}

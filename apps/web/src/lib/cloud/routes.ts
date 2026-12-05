@@ -79,7 +79,8 @@ export function cloudFromEnv(): Cloud | null {
 /// Your Boat (#260) as this deployment reaches it. `WAIN_BOAT_IMAGE` is
 /// Wain's image as a Boat share code, without which no task starts on a Boat;
 /// `WAIN_BOAT_CLIENT_ID` and `WAIN_BOAT_CLIENT_SECRET` are Wain's OAuth app on
-/// Boat, without which a Boat connects by API key alone.
+/// Boat, without which a Boat connects by API key alone. `WAIN_BOAT_PORT_URL`
+/// moves where machines answer, for a fake Boat on this machine.
 function boatFromEnv(): BoatSetup {
   const id = process.env.WAIN_BOAT_CLIENT_ID;
   const secret = process.env.WAIN_BOAT_CLIENT_SECRET;
@@ -89,6 +90,7 @@ function boatFromEnv(): BoatSetup {
     plan: { ...PLAN, image: process.env.WAIN_BOAT_IMAGE || "" },
     client: id && secret ? { id, secret } : null,
     background: after,
+    portUrl: process.env.WAIN_BOAT_PORT_URL || undefined,
   };
 }
 
@@ -291,7 +293,7 @@ export const boatConnectRoute = userRoute((req, cloud, userId) => boatConnectUrl
 
 /// Where a connect lands on the site, as codes, never as text: the site's
 /// pageviews send the URL whole to PostHog.
-const landing = (req: Request, outcome: Outcome) => Response.redirect(`${requestOrigin(req)}/app/account?${new URLSearchParams(outcome)}`, 303);
+const landing = (req: Request, outcome: Outcome) => Response.redirect(`${requestOrigin(req)}/cloud/boat?${new URLSearchParams(outcome)}`, 303);
 
 /// `GET /api/cloud/boat/start?state=`: the site's page between the app's
 /// Sign in with Boat and Boat's own. Signed out, the browser signs in to the

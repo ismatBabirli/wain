@@ -18,6 +18,16 @@ import {
   ClockIcon,
   CompassIcon,
   ComposerIcon,
+  CopyIcon,
+  CloseIcon,
+  CursorIcon,
+  DrawerIcon,
+  FontIcon,
+  FontSizeIcon,
+  HideIcon,
+  PasteIcon,
+  ScrollbackIcon,
+  TerminalIcon,
   CupIcon,
   DownloadIcon,
   FeedbackIcon,
@@ -100,6 +110,13 @@ import { useWindowFocused } from "@/lib/focus";
 import { invoke } from "@/lib/transport";
 import { hasLightMode, modeFor, THEMES, type ThemeMode } from "@/lib/theme";
 import { stepZoom, useZoom } from "@/lib/zoom";
+import {
+  FONT_STEPS,
+  SCROLLBACK_OPTIONS,
+  setTerminalSettings,
+  type TerminalSettings,
+  useTerminalSettings,
+} from "@/lib/terminalUi";
 import { cn } from "@/lib/utils";
 import type {
   ExternalApp,
@@ -233,6 +250,7 @@ export default function SettingsPage({
           </>
         ),
         composer: <HandoffSettings />,
+        terminal: <TerminalRows />,
         breaks: <BreakRows />,
         privacy: <PrivacySettings />,
         shortcuts: <ShortcutsSettings onOpenIsland={() => goTo("island")} />,
@@ -878,6 +896,174 @@ export function BreakRows() {
   );
 }
 
+const TERMINAL_PLACES = [
+  { id: "tab", label: "Tab" },
+  { id: "drawer", label: "Drawer under the chat" },
+] as const;
+const TERMINAL_FONTS = [
+  { id: "wain", label: "Wain's code font", detail: "Geist Mono, the font Wain shows code in" },
+  { id: "system", label: "System monospace", detail: "Your system's own monospace font" },
+] as const;
+const TERMINAL_CURSORS = [
+  { id: "block", label: "Block" },
+  { id: "bar", label: "Bar" },
+  { id: "underline", label: "Underline" },
+] as const;
+const COPY_KEYS = IS_MAC ? "⌘C" : "Ctrl+Shift+C";
+
+/// Settings → Terminal: where a new one opens, how it draws, and the three
+/// questions that keep a stray close or paste from costing anything.
+function TerminalRows() {
+  const id = useId();
+  const ids = {
+    place: `${id}place`,
+    font: `${id}font`,
+    size: `${id}size`,
+    cursor: `${id}cursor`,
+    blink: `${id}blink`,
+    scroll: `${id}scroll`,
+    copy: `${id}copy`,
+    close: `${id}close`,
+    paste: `${id}paste`,
+    secrets: `${id}secrets`,
+  };
+  const t = useTerminalSettings();
+  const set = (next: Partial<TerminalSettings>) => setTerminalSettings({ ...t, ...next });
+  useShortcutOverrides();
+  const open = keys("terminal.toggle");
+  const font = TERMINAL_FONTS.find((f) => f.id === t.font) ?? TERMINAL_FONTS[0];
+  const size =
+    t.fontStep === 0 ? "Follows Wain's zoom" : `${Math.abs(t.fontStep)} ${t.fontStep > 0 ? "larger" : "smaller"} than Wain's zoom`;
+
+  return (
+    <>
+      <Section title="Where">
+        <SettingRow
+          id={ids.place}
+          asGroup
+          icon={<DrawerIcon />}
+          label="Open terminals in"
+          description={`Where ${open ? `${open} puts` : "Wain opens"} a new terminal. Each one can move later.`}
+        >
+          <SegmentedRadio options={TERMINAL_PLACES} value={t.place} onPick={(place) => set({ place })} labelledBy={ids.place} />
+        </SettingRow>
+      </Section>
+      <Section title="Text">
+        <SettingRow id={ids.font} icon={<FontIcon />} label="Font" description={font.detail}>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button id={ids.font} type="button" size="sm" variant="outline" className="justify-between">
+                {font.label}
+                <ChevronDown className="size-3 shrink-0 opacity-60" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuRadioGroup value={t.font} onValueChange={(next) => set({ font: next as TerminalSettings["font"] })}>
+                {TERMINAL_FONTS.map((f) => (
+                  <DropdownMenuRadioItem key={f.id} value={f.id}>
+                    {f.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </SettingRow>
+        <SettingRow id={ids.size} icon={<FontSizeIcon />} label="Font size" description={size}>
+          <span className="flex items-center gap-1.5">
+            <Button
+              variant="secondary"
+              size="icon-sm"
+              aria-label="Smaller"
+              disabled={t.fontStep <= FONT_STEPS.min}
+              onClick={() => set({ fontStep: t.fontStep - 1 })}
+            >
+              <Minus />
+            </Button>
+            <Button
+              id={ids.size}
+              variant="secondary"
+              size="icon-sm"
+              aria-label="Larger"
+              disabled={t.fontStep >= FONT_STEPS.max}
+              onClick={() => set({ fontStep: t.fontStep + 1 })}
+            >
+              <Plus />
+            </Button>
+          </span>
+        </SettingRow>
+        <SettingRow id={ids.cursor} asGroup icon={<CursorIcon />} label="Cursor" description="The agent's cursor is drawn hollow">
+          <SegmentedRadio options={TERMINAL_CURSORS} value={t.cursor} onPick={(cursor) => set({ cursor })} labelledBy={ids.cursor} />
+          <span className="flex items-center gap-2">
+            <label htmlFor={ids.blink} className="text-ui text-muted-foreground">
+              Blink
+            </label>
+            <Switch id={ids.blink} checked={t.blink} onCheckedChange={(blink) => set({ blink })} />
+          </span>
+        </SettingRow>
+      </Section>
+      <Section title="Output">
+        <SettingRow id={ids.scroll} icon={<ScrollbackIcon />} label="Scrollback" description="Lines each terminal keeps above the screen">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button id={ids.scroll} type="button" size="sm" variant="outline" className="justify-between">
+                {t.scrollback.toLocaleString("en-US")} lines
+                <ChevronDown className="size-3 shrink-0 opacity-60" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuRadioGroup value={String(t.scrollback)} onValueChange={(next) => set({ scrollback: Number(next) })}>
+                {SCROLLBACK_OPTIONS.map((n) => (
+                  <DropdownMenuRadioItem key={n} value={String(n)}>
+                    {n.toLocaleString("en-US")} lines
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </SettingRow>
+        <SettingRow
+          id={ids.copy}
+          icon={<CopyIcon />}
+          label="Copy on select"
+          description={t.copyOnSelect ? "On. Selecting text copies it." : `Off. ${COPY_KEYS} copies what you selected.`}
+        >
+          <Switch id={ids.copy} checked={t.copyOnSelect} onCheckedChange={(copyOnSelect) => set({ copyOnSelect })} />
+        </SettingRow>
+      </Section>
+      <Section title="Safety">
+        <SettingRow
+          id={ids.close}
+          icon={<CloseIcon />}
+          label="Ask before closing a running terminal"
+          description={t.askOnClose ? "Keep it running or end it" : "Off. Closing a terminal ends what runs in it."}
+        >
+          <Switch id={ids.close} checked={t.askOnClose} onCheckedChange={(askOnClose) => set({ askOnClose })} />
+        </SettingRow>
+        <SettingRow
+          id={ids.paste}
+          icon={<PasteIcon />}
+          label="Warn before pasting several lines"
+          description={t.warnPaste ? "Each line runs as its own command" : "Off. A paste goes in at once."}
+        >
+          <Switch id={ids.paste} checked={t.warnPaste} onCheckedChange={(warnPaste) => set({ warnPaste })} />
+        </SettingRow>
+        <SettingRow
+          id={ids.secrets}
+          icon={<HideIcon />}
+          label="Hide secrets on screen"
+          description={t.hideSecrets ? "On. Tokens and keys in the output are covered." : "Off. On covers tokens and keys in the output."}
+        >
+          <Switch id={ids.secrets} checked={t.hideSecrets} onCheckedChange={(hideSecrets) => set({ hideSecrets })} />
+        </SettingRow>
+      </Section>
+      <Notes>
+        <Note>{open ? `${open} opens a terminal. ` : ""}It starts in the task's folder with your login shell.</Note>
+        <Note>Hide secrets changes only what is drawn. What the agent reads has secrets masked either way.</Note>
+      </Notes>
+    </>
+  );
+}
+
 const NEW_TASKS_PANEL: { id: "shown" | "hidden"; label: string }[] = [
   { id: "shown", label: "Shown" },
   { id: "hidden", label: "Hidden" },
@@ -1350,6 +1536,7 @@ const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaletteIcon }
   notifications: { label: "Notifications", Icon: BellIcon },
   island: { label: "Island", Icon: IslandIcon },
   composer: { label: "Composer", Icon: ComposerIcon },
+  terminal: { label: "Terminal", Icon: TerminalIcon },
   breaks: { label: "Breaks", Icon: CupIcon },
   privacy: { label: "Privacy", Icon: ShieldIcon },
   changelog: { label: "Changelog", Icon: ChangelogIcon },

@@ -64,10 +64,10 @@ function digitClash(mods: Mods, slots: number, except?: DigitChordId): string | 
 /// The digit row an ordinary chord would land on. A recorded chord's `meta`
 /// is ⌘ or ⌃ alike, and `useHotkey` answers both, so the keys actually
 /// pressed are checked beside the accelerator they are stored as.
-function digitRowFor(e: KeyboardEvent, chord: { meta: boolean; alt: boolean; shift: boolean }) {
+function digitRowFor(e: KeyboardEvent, chord: { meta: boolean; alt: boolean; shift: boolean; ctrl?: boolean }) {
   const slot = digitSlot(e.code);
   if (slot === null) return null;
-  const stored = { meta: IS_MAC && chord.meta, ctrl: !IS_MAC && chord.meta, alt: chord.alt, shift: chord.shift };
+  const stored = { meta: IS_MAC && chord.meta, ctrl: (!IS_MAC && chord.meta) || !!chord.ctrl, alt: chord.alt, shift: chord.shift };
   return (
     DIGIT_CHORDS.find(
       (c) =>

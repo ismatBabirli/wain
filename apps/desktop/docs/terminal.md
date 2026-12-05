@@ -35,7 +35,7 @@ A shell with none (cmd.exe, a plain `sh`) still runs; its commands are told off 
 
 ## The agent's side
 
-`wain terminal ls|new|read|run|type|key|wait|stop|end|rename` (protocol v41). Hidden from `wain --help`, and absent from the agents' prompts and the skill, until the app draws terminals.
+`wain terminal ls|new|read|run|type|key|wait|stop|end|rename` (protocol v41), in `wain --help`, the skill and every harness's prompt.
 
 - **You first** (decision 1). The agent types only when the reader's line is empty and they have paused 2.5 s: at a prompt the screen is read from where `B` left the cursor (a right prompt past a two-space gap is not typing); elsewhere their keystrokes since Enter count. It waits up to 60 s, saying so in the strip, then is told to try later.
 - **Never a password.** `type`, `key` and `run` refuse while a password is asked, judged again after the you-first wait and before every write, since an earlier line can start a prompt. `run` takes one line for the same reason. A password asked by the agent's command raises a "Needs you" alert and puts the session among the asking ones.
@@ -45,3 +45,17 @@ A shell with none (cmd.exe, a plain `sh`) still runs; its commands are told off 
 - A command the agent runs logs `terminal_command` in the chat, and `terminal_command_ended` when the shell says it ended. One nothing waited on is reported to the agent as a hidden prompt 8 s after it ends, unless the agent read the terminal meanwhile.
 - **Stop** is Ctrl-C, then on a second Stop a kill of what the command was made of; whatever of it outlives the command is killed once the command ends, so a stopped dev server frees its port. Every kill, End's included, is a SIGTERM (SIGHUP to the shell) and 5 s before SIGKILL, wind_down's grace, since a `claude` run there and cut off mid-refresh signs the machine out (#161). **Stopping the turn stops only a command the turn is waiting on** (decision 3), never one the agent left running.
 - Reads are plain text: colours dropped, progress bars settled, Vault values shown as `[secret NAME]`, token shapes as `[secret github]` and the like (decision 5).
+
+## The desktop screens
+
+xterm.js draws each terminal ([terminalScreen.ts](../src/lib/terminalScreen.ts)); [terminals.ts](../src/lib/terminals.ts) holds every server's `TerminalInfo` and [terminalUi.ts](../src/lib/terminalUi.ts) what is this window's own: settings, tab or drawer, the drawer's height, unread.
+
+- **A screen outlives its tab.** Screens live in a module map, never in React: a tab hidden, a pane split or the drawer collapsed re-parents `screen.el` and keeps scrollback, selection and the stream. Close, Keep running and End dispose it, which detaches.
+- **The attach reply and the output race.** `terminal_attach`'s reply and `terminal_output` reach the webview by different channels, so a screen holds frames while an attach is out, replays the reply's items, then the held frames, and drops output whose `end` it already has and marks by `seq`. A gap or an overlap clears the screen and attaches again. `live_state` re-attaches every open screen on that server, since subscriptions die with the connection.
+- **Id-only calls name their server.** `terminal_attach`, `_input`, `_stop` and the rest carry no session id, so each passes the `server` its `Term` was read from, or a remote terminal's keys go to This Mac.
+- **Marks are drawn, never written.** The agent's ✳, "Stopped by …" and a long command's exit note sit on an overlay in the left padding, placed by xterm markers. Writing them into the terminal would move the shell's cursor out from under it.
+- **`` ⌃` `` is literal Control on a Mac too** (`Chord.ctrl` in [shortcuts.ts](../src/lib/shortcuts.ts)), since `` ⌘` `` cycles windows. xterm stops the keys it takes, so the screen's `attachCustomKeyEventHandler` hands `` ⌃` ``, every `⌘` chord and, off a Mac, `Ctrl+Shift+C/V` back to the app; everything else is the shell's.
+- **Tab or drawer is per terminal, in memory**: a terminal first seen takes Settings' answer and keeps it until moved. The drawer is open or collapsed per session, one height for the app.
+- **Needs you is the server's alert** (`AlertKind::Asks`), so the card in the window, the banner and the island come for free; the app adds the yellow tab icon and the card in the chat ([TerminalNeedsYou](../src/components/chat/TerminalNeedsYou.tsx)).
+- **Hide secrets covers what is drawn** ([terminalSecrets.ts](../src/lib/terminalSecrets.ts)), visible rows only; the agent's reads are masked on the server.
+- **Counts** (`track_terminal`, [analytics.md](analytics.md)): the reader's opens, reconnects and Keep running from the app; the agent's opens, commands, waits and every Stop from the server.
