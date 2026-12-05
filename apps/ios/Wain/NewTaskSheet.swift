@@ -192,6 +192,8 @@ struct NewTaskSheet: View {
                         // A menu item draws no badge and shrinks any image to an icon, so the mark rides the org's line.
                         Text(row.low ? "\(row.line) · 80% used" : row.line)
                     }
+                    // A menu item reads its title alone to VoiceOver.
+                    .accessibilityLabel(row.low ? "Cloud, \(row.line), 80% used" : "Cloud, \(row.line)")
                     .disabled(row.greyed)
                     if row.connect { Button("Connect GitHub") { connectGitHub() } }
                 }

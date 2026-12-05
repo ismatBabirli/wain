@@ -151,6 +151,10 @@ final class CloudBillingTests: XCTestCase {
         XCTAssertEqual(row.line, "Chatale AI")
         XCTAssertTrue(row.low)
 
+        // A tapped warning opens Settings → Cloud on its org; a chat's session opens the chat.
+        XCTAssertEqual(Push.cloudOrg("cloud:org_plorigo3:lapse1"), "org_plorigo3")
+        XCTAssertNil(Push.cloudOrg("7f1c0a52-cloud:x"))
+
         XCTAssertEqual(CloudText.billingUrl(site: "https://wainhq.com/", slug: "plorigo")?.absoluteString, "https://wainhq.com/app/plorigo/billing")
         XCTAssertEqual([CloudText.price(500), CloudText.price(1250)], ["$5", "$12.50"])
     }

@@ -120,7 +120,7 @@ function billing(s, short) {
         creditCents: 0, leftCents: 0, left: left(0, 0), warning: out };
     case "lapse7":
     case "lapse1":
-      return { ...base, ...free, ended, warning: out, deletesAt: iso(Date.now() + (s.plorigo === "lapse7" ? 6.5 : 0.5) * DAY) };
+      return { ...base, ...free, ended, warning: out, deletesAt: iso(STARTED + (s.plorigo === "lapse7" ? 6.5 : 0.5) * DAY) };
     case "deleted":
       return { ...base, ...free, ended, lapsedAt: iso(Date.now() - DAY) };
     default:
@@ -132,11 +132,16 @@ function billing(s, short) {
 // The push relay and APNs at once: an alert goes to the booted simulator `SIM` names, and to
 // pushes.jsonl for the Android driver. Until the scenario says `pushes`, it answers as a relay
 // with push off, so the server keeps every warning for later.
+let relayed = false;
+
 function relay(s, body) {
   if (!s.pushes) return [503, { error: "push_off" }];
   const alert = JSON.parse(body || "{}");
   fs.appendFileSync(DIR + "pushes.jsonl", JSON.stringify(alert) + "\n");
   if (process.env.SIM) {
+    // The 9:41 status bar dates the lock screen 1 Jan, which reads wrong beside "Tomorrow, 6 Dec".
+    if (!relayed) execFile("xcrun", ["simctl", "status_bar", process.env.SIM, "clear"], () => {});
+    relayed = true;
     const { kind, title, body: text, handle, group, ...wain } = alert;
     if (!/^[0-9a-f-]{36}$/i.test(wain.server ?? "")) wain.server = "00000000-0000-0000-0000-000000000000";
     const file = DIR + `push-${Date.now()}.json`;
@@ -148,6 +153,9 @@ function relay(s, body) {
 }
 
 let placed = false;
+// The deletion sits a fixed time from the site's start, as the real one sits 30 days after the lapse:
+// a date that moved with every read would be a new warning on every read.
+const STARTED = Date.now();
 
 function answer(req, body) {
   const s = scenario();

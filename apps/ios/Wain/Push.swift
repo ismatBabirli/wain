@@ -19,7 +19,13 @@ final class Push: NSObject, UNUserNotificationCenterDelegate {
     /// The org a tapped Cloud warning names (#255), which opens Settings → Cloud on it.
     var openingCloud: String?
     /// A Cloud warning's session: `cloud:<org>:<warning>`, never a chat.
-    static let cloudSession = "cloud:"
+    nonisolated static let cloudSession = "cloud:"
+
+    /// The org a Cloud warning's session names, or nil for a chat's.
+    nonisolated static func cloudOrg(_ session: String) -> String? {
+        guard session.hasPrefix(cloudSession) else { return nil }
+        return session.dropFirst(cloudSession.count).split(separator: ":").first.map(String.init)
+    }
     /// The chat on screen, which raises no banner of its own, and whose server holds its push.
     @ObservationIgnored var viewing: SessionKey? { didSet { if viewing != oldValue { report() } } }
     /// The app in front: only then is the chat on screen one the reader sees.
@@ -210,8 +216,8 @@ final class Push: NSObject, UNUserNotificationCenterDelegate {
         var args: [String: JSON] = ["sessionId": .string(alert.session)]
         switch action {
         case UNNotificationDefaultActionIdentifier:
-            if alert.session.hasPrefix(Self.cloudSession) {
-                openingCloud = alert.session.dropFirst(Self.cloudSession.count).split(separator: ":").first.map(String.init)
+            if let org = Self.cloudOrg(alert.session) {
+                openingCloud = org
             } else {
                 opening = alert.key
             }

@@ -3,7 +3,7 @@ import XCTest
 /// Wain Cloud's plans and spend on the iPhone (#255): Settings → Cloud's Plan, Usage and Biggest
 /// spenders cards in each state the boards draw, Manage on wainhq.com on the US storefront alone,
 /// a task paused at $0, the machine menu's "80% used", and the pushes at 80%, $0 and before a
-/// deletion, a tap on one opening Settings → Cloud. `TEST=CloudBillingTests cloud-proof/proof.sh
+/// deletion on the lock screen. `TEST=CloudBillingTests cloud-proof/proof.sh
 /// ios light|dark [large]` sets it up; skipped without it.
 final class CloudBillingTests: XCTestCase, CloudProof {
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -67,31 +67,25 @@ final class CloudBillingTests: XCTestCase, CloudProof {
         closeSheet(app)
 
         // The warnings the server held while the relay said push off go out once it is on.
+        // Away from the app: home, then locked.
+        XCUIDevice.shared.press(.home)
         XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton"))
         scenario(["pushes": true, "plorigo": "out"])
         XCTAssertTrue(notification("Plorigo is out of Cloud time").waitForExistence(timeout: 40), "no $0 push")
         XCTAssertTrue(notification("Chatale AI has used 80%").waitForExistence(timeout: 20), "no 80% push")
+        spreadStack("Chatale AI has used 80%")
         snap(springboard, "pushes-80-and-0")
         scenario(["pushes": true, "plorigo": "lapse7"])
         XCTAssertTrue(notification("will be deleted on").waitForExistence(timeout: 40), "no 7-day push")
         scenario(["pushes": true, "plorigo": "lapse1"])
-        let day = notification("Tomorrow,")
-        XCTAssertTrue(day.waitForExistence(timeout: 40), "no 1-day push")
+        XCTAssertTrue(notification("Tomorrow,").waitForExistence(timeout: 40), "no 1-day push")
+        spreadStack("Tomorrow,")
         snap(springboard, "pushes-7-and-1")
-
-        // A tap on the lock screen waits for an unlock, so unlock and tap it in Notification Center.
+        // Home wakes it and a flick up unlocks it. A tap on a warning opening Settings → Cloud isn't
+        // driven here: the simulator never hands a UI test's tap on an alert to the app.
         XCUIDevice.shared.press(.home)
         sleep(1)
-        if !springboard.icons.firstMatch.isHittable { XCUIDevice.shared.press(.home); sleep(1) }
-        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.005))
-            .press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.7)))
-        XCTAssertTrue(day.waitForExistence(timeout: 10), "no 1-day warning in Notification Center")
-        day.tap()
-        // A stack opens out on the first tap and opens the app on the next.
-        if !app.wait(for: .runningForeground, timeout: 3) { day.tap() }
-        XCTAssertTrue(app.buttons["Organization, Plorigo"].waitForExistence(timeout: 20), "the push opened no Settings → Cloud on Plorigo")
-        XCTAssertTrue(text(app, "Tomorrow,").waitForExistence(timeout: 20), "Settings → Cloud doesn't show the deletion")
-        snap(app, "push-opened")
+        unlock()
         scenario([:])
     }
 
@@ -162,6 +156,21 @@ final class CloudBillingTests: XCTestCase, CloudProof {
 
     private func text(_ app: XCUIApplication, _ words: String) -> XCUIElement {
         app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
+    }
+
+    /// The home bar flicked up, which unlocks a simulator with no passcode.
+    private func unlock() {
+        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.995))
+            .press(forDuration: 0.01, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)),
+                   withVelocity: .fast, thenHoldForDuration: 0)
+        sleep(2)
+    }
+
+    /// The lock screen stacks an app's alerts; a tap on the stack lays each out, as the boards draw them.
+    private func spreadStack(_ newest: String) {
+        guard !springboard.buttons["Show less"].exists else { return }
+        notification(newest).tap()
+        _ = springboard.buttons["Show less"].waitForExistence(timeout: 3)
     }
 
     private func notification(_ words: String) -> XCUIElement {
