@@ -175,6 +175,16 @@ class BotTest {
         assertEquals("New skill", lessonKind(Lesson("p", "skill", "added", "")))
         assertEquals("Rule", lessonKind(Lesson("p", "instructions", "changed", "")))
         assertTrue(inReviewTurn(listOf(user("u1", "Review: x", kickoff = true))))
+        assertEquals("s", (items[0] as BotItem.Learned).sessionId)
+    }
+
+    @Test
+    fun readsAutoMergeOnlyWhereTheAgentTakesIt() {
+        val bots = decodeList<Bot>(wireJson.parseToJsonElement(
+            """[{"id":"a","name":"A","path":"/a","autoMerge":true},{"id":"b","name":"B","path":"/b"}]""",
+        ))
+        assertEquals(true, bots[0].autoMerge)
+        assertNull(bots[1].autoMerge)
     }
 
     @Test

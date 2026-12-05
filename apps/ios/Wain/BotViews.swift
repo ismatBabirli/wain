@@ -165,9 +165,10 @@ func botSubtitle(machine: String, tasks: Int) -> String {
 }
 
 /// A bot with no chat yet, picked from a list showing bots alone.
-struct BotStart: Hashable {
+struct BotStart: Hashable, Identifiable {
     let server: UUID
     let bot: Bot
+    var id: String { "\(server)/\(bot.id)" }
 }
 
 /// That bot's page before its first message: its greeting, and the composer
@@ -372,7 +373,11 @@ private struct BotRowView: View {
             case .notice(_, let text, _):
                 FailureRow(text: text)
             case .card(_, let card, _):
-                MergeCardView(server: key.server, card: card, compact: late)
+                VStack(alignment: .leading, spacing: 6) {
+                    MergeCardView(server: key.server, card: card, compact: late)
+                    let pr = store.marks[ProjectKey(server: key.server, path: card.prPath)]?.values.first { $0.number == card.number }
+                    if pr?.state == "OPEN", let bot = store.bot(key) { AutoMergeHint(server: key.server, bot: bot) }
+                }
             case .issues(let id, let card, let sessionId, let started, _):
                 IssueCardView(session: SessionKey(server: key.server, id: sessionId), cardId: id, card: card, started: started)
             case .task(_, let id, let title, _):
@@ -403,13 +408,8 @@ private struct BotRowView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             case .botSent(_, let name, let botId, _):
                 line("Messaged") { botChip(id: botId, name: name) }
-            case .learned(_, let lesson, _, let undone, _):
-                HStack(spacing: 6) {
-                    Text(lessonKind(lesson)).foregroundStyle(Theme.tertiary)
-                    Text(lesson.summary).foregroundStyle(Theme.text.opacity(undone ? 0.5 : 0.8))
-                        .strikethrough(undone).lineLimit(1)
-                }
-                .font(Theme.Font.subhead)
+            case .learned(_, let lesson, let commit, let sessionId, let undone, _):
+                LearnedLine(session: SessionKey(server: key.server, id: sessionId), commit: commit, lesson: lesson, undone: undone)
             case .secret(let e):
                 SecretLine(key: key, event: e)
             }
@@ -514,7 +514,189 @@ func lessonKind(_ l: Lesson) -> String {
     }
 }
 
+/// What a turn taught the bot, one file a line: the kind in grey, then the summary. A tap opens
+/// the change beneath, and Undo lives only there, under it. The desktop's `LearnedLine`, drawn to
+/// the "Learned line" boards in Paper ("Wain — Design System" › iPhone — tabs).
+private struct LearnedLine: View {
+    @Environment(Store.self) private var store
+    let session: SessionKey
+    let commit: String
+    let lesson: Lesson
+    let undone: Bool
+    @State private var rows: [DiffRow]?
+    @State private var open = false
+    @State private var reading = false
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { Task { await toggle() } } label: {
+                HStack(spacing: 6) {
+                    Text(lessonKind(lesson)).foregroundStyle(Theme.tertiary)
+                    Text(lesson.summary).foregroundStyle(Theme.text.opacity(undone ? 0.5 : 0.8))
+                        .strikethrough(undone).lineLimit(open ? nil : 1)
+                        .multilineTextAlignment(.leading)
+                    if reading { ProgressView().controlSize(.mini) }
+                }
+                .font(Theme.Font.subhead)
+                .frame(minHeight: 44)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? "Hides the change" : "Shows the change")
+            if let error { Text(sentence(error)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive) }
+            if open, let rows {
+                LessonDiff(path: lesson.path, rows: rows)
+                if undone {
+                    Text("Undone").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                } else {
+                    Button { Task { await undo() } } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.uturn.backward").font(.system(size: 13, weight: .semibold))
+                            Text(busy ? "Undoing…" : "Undo").font(Theme.Font.footnoteStrong)
+                        }
+                        .foregroundStyle(busy ? Theme.tertiary : Theme.secondary)
+                        .padding(.trailing, Theme.Space.s)
+                        .frame(minHeight: 44)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func toggle() async {
+        if open { return withAnimation(Theme.motion) { open = false } }
+        guard !reading else { return }
+        error = nil
+        do {
+            if rows == nil {
+                reading = true
+                defer { reading = false }
+                let d: LearnedDiff = try await store.call(session.server, "bot_learned_diff", args)
+                rows = unifiedDiff(old: d.before, new: d.after)
+            }
+            withAnimation(Theme.motion) { open = true }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    /// The server logs `learned_undone` in this session, which strikes the row through.
+    private func undo() async {
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            let _: JSON = try await store.call(session.server, "bot_undo_learned", args)
+            Haptic.success()
+        } catch {
+            self.error = "Couldn't undo it. \(error.localizedDescription)"
+            Haptic.error()
+        }
+    }
+
+    private var args: [String: JSON] {
+        ["sessionId": .string(session.id), "commit": .string(commit), "path": .string(lesson.path)]
+    }
+}
+
+/// A lesson's change in a well: its path, then each changed line tinted, with no line numbers,
+/// since a rule or a memory is read as words rather than found by line.
+private struct LessonDiff: View {
+    let path: String
+    let rows: [DiffRow]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(path).foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m).padding(.bottom, 6)
+            if rows.isEmpty { Text("No line changes").foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m) }
+            ForEach(rows.indices, id: \.self) { i in
+                switch rows[i] {
+                case .line(let sign, _, let text):
+                    let tint = sign == "+" ? Theme.add : sign == "-" ? Theme.destructive : Theme.secondary
+                    Text("\(sign == "-" ? "−" : String(sign)) \(text)")
+                        .foregroundStyle(tint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, Theme.Space.m)
+                        .padding(.vertical, 2)
+                        .background(sign == " " ? Color.clear : tint.opacity(0.1))
+                case .gap(let n):
+                    Text("⋯ \(n) unchanged \(n == 1 ? "line" : "lines")").foregroundStyle(Theme.tertiary)
+                        .padding(.horizontal, Theme.Space.m).padding(.vertical, 2)
+                case .noNewline:
+                    EmptyView()
+                }
+            }
+        }
+        .font(Theme.Font.code)
+        .textSelection(.enabled)
+        .padding(.vertical, Theme.Space.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.tile, style: .continuous))
+    }
+}
+
 // MARK: Merge card
+
+/// Under an open PR's merge card in a bot's chat: the bot's Auto merge switch and what it is for,
+/// until the reader turns it on once or picks Don't show again. Read at first draw, so the card it
+/// was turned on under keeps it and later cards do not. The desktop's `AutoMergeHint`, drawn to
+/// the "Auto merge strip" boards in Paper ("Wain — Design System" › iPhone — tabs).
+struct AutoMergeHint: View {
+    @Environment(Store.self) private var store
+    let server: UUID
+    let bot: Bot
+    @State private var hidden = UserDefaults.standard.bool(forKey: Store.autoMergeHintKey)
+    /// Turned on here, so this strip stays to show it took.
+    @State private var here = false
+    @State private var failed = false
+
+    var body: some View {
+        let on = bot.autoMerge == true
+        if bot.autoMerge != nil && !hidden && (!on || here) {
+            VStack(alignment: .leading, spacing: 0) {
+                Toggle(isOn: Binding(get: { on }, set: { next in Task { await toggle(next) } })) {
+                    Text(failed ? "Couldn't change Auto merge"
+                         : on ? "Next time, 👍 finished work and your bot takes it from there"
+                         : "Let your bot merge work you've approved")
+                        .font(Theme.Font.subhead)
+                        .foregroundStyle(failed ? Theme.destructive : on ? Theme.text : Theme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .toggleStyle(SwitchStyle())
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("autoMergeHint")
+                if !here {
+                    Button {
+                        UserDefaults.standard.set(true, forKey: Store.autoMergeHintKey)
+                        withAnimation(Theme.motion) { hidden = true }
+                    } label: {
+                        Text("Don't show again").font(Theme.Font.footnoteStrong).foregroundStyle(Theme.text)
+                            .frame(minHeight: 44).contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.leading, 14)
+        }
+    }
+
+    private func toggle(_ next: Bool) async {
+        failed = false
+        if next { here = true }
+        do { try await store.setAutoMerge(server, bot, next) } catch {
+            // As the desktop's error board: switch back off, Don't show again back.
+            here = false
+            failed = true
+            Haptic.error()
+        }
+    }
+}
 
 /// The chat's merge card: the task and its PR's state, with Merge once GitHub
 /// says it can land, or Fix conflicts. One line once merged or long past.

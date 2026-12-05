@@ -35,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -151,7 +152,18 @@ fun BotGroupHeader(name: String, collapsed: Boolean, rollUp: RollUp, members: Li
  * New group… closes it and hands over to `newGroup`, whose prompt outlives the menu.
  */
 @Composable
-fun BotGroupMenu(server: String, bot: Bot, groups: List<String>, place: MenuPlace, newGroup: () -> Unit, remove: Boolean = true, close: () -> Unit) {
+fun BotGroupMenu(
+    server: String,
+    bot: Bot,
+    groups: List<String>,
+    place: MenuPlace,
+    newGroup: () -> Unit,
+    remove: Boolean = true,
+    /** The desktop sidebar's Edit… and Delete bot…, under a rule; the list's row passes them. */
+    edit: (() -> Unit)? = null,
+    delete: (() -> Unit)? = null,
+    close: () -> Unit,
+) {
     val store = LocalStore.current
     val haptics = LocalHapticFeedback.current
     var moving by remember { mutableStateOf(false) }
@@ -169,6 +181,9 @@ fun BotGroupMenu(server: String, bot: Bot, groups: List<String>, place: MenuPlac
             GroupMenuItem("Move to group", MOVE, enabled = blocked == null, more = true) { moving = true }
             if (blocked != null) Text(blocked, Modifier.padding(start = 46.dp, end = 16.dp, bottom = 8.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
             if (own != null && remove) GroupMenuItem("Remove from group", MINUS) { move(null) }
+            if (edit != null || delete != null) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Wain.hairline)
+            edit?.let { GroupMenuItem("Edit…", EDIT) { close(); it() } }
+            delete?.let { GroupMenuItem("Delete bot…", TRASH, tint = Wain.destructive) { close(); it() } }
         } else {
             GroupMenuItem("Move to group", BACK, strong = true) { moving = false }
             for (g in groups) {
@@ -249,18 +264,20 @@ private fun GroupMenuItem(
     strong: Boolean = false,
     more: Boolean = false,
     check: Boolean = false,
+    /** A destructive item's colour, on its glyph and its words. */
+    tint: Color? = null,
     onClick: () -> Unit,
 ) {
-    val tint = if (enabled) Wain.text else Wain.tertiary
+    val ink = tint ?: if (enabled) Wain.text else Wain.tertiary
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        icon?.let { d -> Glyph24(18.dp) { strokeGlyph(d, if (enabled) Wain.secondary else Wain.tertiary) } }
-        Text(label, Modifier.weight(1f), style = Wain.Font.body.copy(color = tint, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal))
+        icon?.let { d -> Glyph24(18.dp) { strokeGlyph(d, tint ?: if (enabled) Wain.secondary else Wain.tertiary) } }
+        Text(label, Modifier.weight(1f), style = Wain.Font.body.copy(color = ink, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal))
         Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) {
-            if (more) Glyph24(17.dp) { strokeGlyph(CHEVRON_RIGHT, tint) }
+            if (more) Glyph24(17.dp) { strokeGlyph(CHEVRON_RIGHT, ink) }
             if (check) Glyph24(17.dp) { strokeGlyph(CHECK, Wain.text) }
         }
     }
@@ -341,6 +358,8 @@ private const val MOVE = "M3 8h8m-3-3 3 3-3 3m5 5h8m-3-3 3 3-3 3"
 private const val MINUS = "M5 12h14"
 private const val PLUS = "M12 5v14M5 12h14"
 private const val BACK = "M19 12H5m6-6-6 6 6 6"
+private const val EDIT = "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"
+private const val TRASH = "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"
 private const val CHECK = "m5 12 4 4L19 6"
 private const val PENCIL = "M5 16v3h3l10-10-3-3L5 16zm9-9 3 3"
 

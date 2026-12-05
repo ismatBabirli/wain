@@ -14,7 +14,7 @@ import type { ServerStatus } from "@/types/events";
 
 /// The boards' switch, a size up from the app's and in the ink colour: on a
 /// card it is the row's whole control, and Default light's blue read as noise.
-const CARD_SWITCH =
+export const CARD_SWITCH =
   "[&_[data-slot=switch]]:h-[18px] [&_[data-slot=switch]]:w-8 [&_[data-slot=switch]]:p-0.5 [&_[data-slot=switch]]:data-[state=checked]:bg-foreground [&_[data-slot=switch]]:data-[state=unchecked]:bg-foreground/16 [&_[data-slot=switch-thumb]]:data-[state=checked]:translate-x-3.5";
 
 /// A heading and the card under it. `detail` sits beside the title in the
