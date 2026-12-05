@@ -8,10 +8,23 @@ import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, same,
 import { dodoFromEnv } from "./dodo.ts";
 import { githubToken, grantKey } from "./github.ts";
 import { appConfigured } from "./github-app.ts";
+import { advanceBuilds } from "./bases.ts";
 import { instaboxProvider } from "./instabox.ts";
 import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
 import { deleteMachine, listMachines, resumeMachine, startMachine, wakeFunded } from "./machines.ts";
+import {
+  addProject,
+  cancelBuild,
+  detectAgain,
+  getProject,
+  listProjects,
+  removeProject,
+  repoProjects,
+  revealEnv,
+  saveProject,
+  startBuild,
+} from "./projects.ts";
 import { spendNotices } from "./spend.ts";
 import { vaultFrom } from "./vault.ts";
 import { refundCardChecks } from "./webhook.ts";
@@ -27,7 +40,7 @@ export function cloudFromEnv(): Cloud | null {
   const vault = vaultFrom(process.env.WAIN_VAULT_KEY, process.env.WAIN_VAULT_OLD_KEYS);
   if (!apiKey || !secret || !vault || !appConfigured()) return null;
   const provider = instaboxProvider({ apiKey, apiUrl: process.env.INSTABOX_API_URL, plan: PLAN, background: after });
-  return { provider, secret, billing: ledgerBilling, vault };
+  return { provider, secret, billing: ledgerBilling, vault, later: (work) => after(work) };
 }
 
 /// Wraps a route the signed-in app calls with its own `app_session`
@@ -77,6 +90,42 @@ export const setWayRoute = userRoute<{ provider: string }>(async (req, _cloud, u
 );
 
 export const removeKeyRoute = userRoute<{ provider: string }>((req, _cloud, userId, { provider }) => removeKey(userId, provider, req.headers));
+
+type Org = { org: string };
+type Project = { org: string; id: string };
+const body = (req: Request) => req.json().catch(() => null);
+
+/// Settings → Cloud → Projects (#259): the org's projects with their states.
+export const projectsRoute = userRoute<Org>((_req, cloud, userId, { org }) => listProjects(cloud, userId, org));
+
+/// Add project: `{repo}`, one of the org's connected repos.
+export const addProjectRoute = userRoute<Org>(async (req, cloud, userId, { org }) => addProject(cloud, userId, org, await body(req), req.headers));
+
+/// One project: its setup, state, base, newest build and activity.
+export const projectRoute = userRoute<Project>((_req, cloud, userId, { org, id }) => getProject(cloud, userId, org, id));
+
+/// Saves the setup parts the body names.
+export const saveProjectRoute = userRoute<Project>(async (req, cloud, userId, { org, id }) =>
+  saveProject(cloud, userId, org, id, await body(req), req.headers),
+);
+
+export const removeProjectRoute = userRoute<Project>((_req, cloud, userId, { org, id }) => removeProject(cloud, userId, org, id));
+
+/// Detect again: `{apply?}`.
+export const detectRoute = userRoute<Project>(async (req, cloud, userId, { org, id }) =>
+  detectAgain(cloud, userId, org, id, await body(req), req.headers),
+);
+
+/// The eye: `{name}`, one value, logged.
+export const revealRoute = userRoute<Project>(async (req, cloud, userId, { org, id }) => revealEnv(cloud, userId, org, id, await body(req), req.headers));
+
+/// Build base, or Rebuild.
+export const buildRoute = userRoute<Project>((_req, cloud, userId, { org, id }) => startBuild(cloud, userId, org, id));
+
+export const cancelBuildRoute = userRoute<Project>((_req, cloud, userId, { org, id }) => cancelBuild(cloud, userId, org, id));
+
+/// `?repo=owner/name`: what the composer's no-base notice reads.
+export const repoProjectsRoute = userRoute((req, _cloud, userId) => repoProjects(userId, new URL(req.url).searchParams.get("repo")));
 
 /// A machine asks for its starter's keys, which it holds in memory alone.
 export const agentKeysRoute = machineRoute(cloudFromEnv, async (cloud, row) =>
@@ -134,8 +183,10 @@ export const sweepRoute = cronRoute(async (cloud) => {
 });
 
 /// Every minute: machines cut off mid-turn for no credit woken once their
-/// org can pay, and spend warnings sent.
+/// org can pay, spend warnings sent, and every base build moved on, so one
+/// nobody watches still ends, times out or stops at $0.
 export const wakeRoute = cronRoute(async (cloud, req) => {
   await wakeFunded(cloud, requestOrigin(req));
   await spendNotices();
+  await advanceBuilds(cloud);
 });

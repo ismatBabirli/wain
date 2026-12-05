@@ -1,10 +1,11 @@
 import { pool } from "../db.ts";
-import { DEFAULT_MACHINE, machineById, type MachineId } from "../plans.ts";
+import { DEFAULT_MACHINE, type MachineId } from "../plans.ts";
 import { signInFor } from "./accounts.ts";
 import { type Cloud, machineSecret, type PausedFor, ROW_C, type Row, serveToken, sweep } from "./cloud.ts";
 import { installationFor } from "./github-app.ts";
 import { bind, grantKey, isSlug } from "./github.ts";
-import { admit, cancelRun, closeRun, isSize, machineSpend, specOf, spentOut } from "./meter.ts";
+import { admit, cancelRun, checkOffered, closeRun, isSize, machineSpend, specOf, spentOut, unavailable } from "./meter.ts";
+import { baseFor, noteProject } from "./projects.ts";
 import { type File, type Machine, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
@@ -117,16 +118,7 @@ async function filesFor(cloud: Cloud, row: { id: string; slug: string }, actor: 
       }),
     },
   ];
-  return { files, tag: github?.nonce };
-}
-
-const unavailable = (size: MachineId) => new Refused(409, "size_unavailable", `${machineById(size)!.name} machines aren't available on Wain Cloud yet.`);
-
-/// A size the provider can't make here is the reader's to change, not a failure.
-async function checkOffered(cloud: Cloud, size: MachineId) {
-  const offered = await cloud.provider.sizes();
-  const spec = specOf(size);
-  if (offered && !offered.some((o) => o.vcpus === spec.vcpus && o.memMiB === spec.memMiB)) throw unavailable(size);
+  return { files, tag: github?.nonce, repo: github?.repo };
 }
 
 function sizeRefused(size: MachineId) {
@@ -143,6 +135,8 @@ function sizeRefused(size: MachineId) {
 /// row comes before the provider machine and goes after it: it is the only
 /// record of one. The answer's `signIn` says whether `agent` signs in with the
 /// user's key or on the machine (#257), null for an agent no key serves.
+/// A repo whose project has a base starts from it (#259), and a repo with no
+/// project yet gets one.
 export async function startMachine(cloud: Cloud, userId: string, origin: string, body: unknown) {
   const b = (body ?? {}) as Record<string, unknown>;
   if (!isSlug(b.repo)) throw new Refused(400, "invalid_repo", "That isn't a GitHub repo.");
@@ -151,22 +145,33 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   const title = typeof b.task === "string" ? b.task.slice(0, 200) : null;
   const slug = b.repo;
   const orgId = await orgFor(userId, slug, b.org);
-  await checkOffered(cloud, size);
+  await checkOffered(cloud.provider, size);
   const signIn = await signInFor(userId, b.agent);
   const id = crypto.randomUUID();
-  const { files, tag } = await filesFor(cloud, { id, slug }, userId, origin);
+  const { files, tag, repo } = await filesFor(cloud, { id, slug }, userId, origin);
   await pool.query(
-    `insert into cloud_machine (id, "organizationId", "userId", slug, size, title, state, "resumeTurn", "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, 'awake', false, now(), now())`,
-    [id, orgId, userId, slug, size, title],
+    `insert into cloud_machine (id, "organizationId", "userId", slug, "repoId", size, title, state, "resumeTurn", "createdAt", "updatedAt")
+     values ($1, $2, $3, $4, $5, $6, $7, 'awake', false, now(), now())`,
+    [id, orgId, userId, slug, repo!.id, size, title],
   );
   let run: { id: string; opened: boolean } | null = null;
   let made: Awaited<ReturnType<typeof cloud.provider.create>> | null = null;
   try {
     run = await admit(cloud.billing, orgId, { machineId: id, userId, size });
-    made = await cloud.provider.create(files, tag, { spec: specOf(size) }).catch(sizeRefused(size));
+    let base = await baseFor(orgId, repo!.id);
+    const create = (image?: string) => cloud.provider.create(files, tag, { image, spec: specOf(size) }).catch(sizeRefused(size));
+    made = await (base
+      ? create(base).catch((e) => {
+          // A base the provider can't start from costs the task its head start, never the task.
+          if (e instanceof Refused || (e instanceof ProviderError && e.status === 429)) throw e;
+          console.error(`cloud ${id}: not started from ${base}, starting bare:`, e);
+          base = null;
+          return create();
+        })
+      : create());
     await pool.query(`update cloud_machine set "providerId" = $2, "updatedAt" = now() where id = $1`, [id, made.id]);
-    return { machine: { id, state: made.state, url: made.url, token: serveToken(cloud, id) }, signIn };
+    await noteProject(cloud, orgId, userId, repo!).catch((e) => console.error(`cloud ${id}: project not noted:`, e));
+    return { machine: { id, state: made.state, url: made.url, token: serveToken(cloud, id), fromBase: base !== null }, signIn };
   } catch (e) {
     if (made) {
       const m = made;

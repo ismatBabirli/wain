@@ -28,7 +28,9 @@ const SILENT = 15 * 60;
 /// How long after a wake a provider's "paused" is taken for lag, not a stop.
 const WAKING = 120;
 
-export type Cloud = { provider: Provider; secret: string; billing: Billing; vault: Vault };
+/// `later` runs work after the answer has gone (Next's `after`); without it,
+/// as in tests, the work is awaited in line.
+export type Cloud = { provider: Provider; secret: string; billing: Billing; vault: Vault; later?: (work: () => Promise<void>) => void };
 
 /// Derived, never stored: each machine's serve token and heartbeat secret
 /// come from `WAIN_CLOUD_SECRET` and the row's id, so one machine's token
@@ -65,6 +67,8 @@ export type Row = {
   organizationId: string;
   userId: string | null;
   slug: string;
+  /// The repo's GitHub id, null on a machine made before ids were kept.
+  repoId: string | null;
   size: string;
   state: "awake" | "paused" | "saved" | "deleted";
   providerId: string | null;
@@ -74,7 +78,7 @@ export type Row = {
   resumeTurn: boolean;
 };
 
-export const ROW = `id, "organizationId", "userId", slug, size, state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn"`;
+export const ROW = `id, "organizationId", "userId", slug, "repoId", size, state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn"`;
 /// `ROW` with every column on `c.`, for a join.
 export const ROW_C = ROW.split(", ")
   .map((c) => `c.${c}`)
