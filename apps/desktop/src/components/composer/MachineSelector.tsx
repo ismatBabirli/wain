@@ -81,7 +81,10 @@ export default function MachineSelector({
       variant="ghost"
       size="sm"
       disabled={only && !cloud}
-      className="max-w-48 gap-1.5 px-1.5 text-ui text-muted-foreground disabled:opacity-100"
+      className={cn(
+        "max-w-48 gap-1.5 px-1.5 text-ui text-muted-foreground disabled:opacity-100",
+        pick && "bg-(--fill-soft,var(--muted)) px-2",
+      )}
     >
       {pick ? (
         <PickedCloud pick={pick} />
@@ -218,8 +221,7 @@ function Lines({ title, detail, badge, muted }: { title: string; detail: ReactNo
 /// The size menu: each size with its rate, the default marked, sizes above
 /// the plan greyed with the plan they need. Picking one picks Cloud.
 function Sizes({ state, org, repo, pick }: { state: CloudState; org: CloudOrgState; repo: string; pick: CloudPick | null }) {
-  const standard = startingSize(state, org);
-  const picked = pick?.org.id === org.id ? pick.size : null;
+  const ticked = pick?.org.id === org.id ? pick.size : startingSize(state, org);
   return state.sizes.map((size) => {
     const needs = org.blocked[size.id];
     return (
@@ -233,14 +235,14 @@ function Sizes({ state, org, repo, pick }: { state: CloudState; org: CloudOrgSta
           <span className={cn("font-medium tabular-nums", needs ? "text-muted-foreground" : "text-foreground")}>
             {sizeLabel(size.id)}
           </span>
-          {size.id === standard && (
+          {size.id === state.defaultSize && (
             <span className="rounded-[4px] px-[5px] text-xs leading-[14px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--border)]">
               Default
             </span>
           )}
         </span>
         <span className="text-xs text-muted-foreground tabular-nums">{needs ?? `${money(size.perHourCents)}/h`}</span>
-        {picked === size.id ? <Tick /> : <span className="size-3.5 shrink-0" />}
+        {ticked === size.id ? <Tick /> : <span className="size-3.5 shrink-0" />}
       </DropdownMenuItem>
     );
   });

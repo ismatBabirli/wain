@@ -18,6 +18,7 @@
 //
 // `?orgs=` seeds who can pay: `one` (the default), `two`, `free`, `noplan`,
 // `trial`, `out`, `cap`, `nogithub`. `&signedOut` draws no Cloud at all.
+// `&pace=5` stretches each faked wait five times, to catch a start's steps.
 
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
@@ -33,8 +34,9 @@ import type { CloudInfo, CloudMachine, Project, ServerInfo } from "@/types/event
 const query = new URLSearchParams(location.search);
 const token = query.get("serveToken") ?? "";
 
+const PACE = Number(query.get("pace") ?? 1) || 1;
 /// How long a faked resume takes, standing in for boat's minutes.
-const WAKE_MS = 3000;
+const WAKE_MS = 3000 * PACE;
 
 const local = connect(
   `ws://127.0.0.1:${query.get("local") ?? "7320"}`,
@@ -200,7 +202,7 @@ async function place(a: Record<string, unknown>) {
   const step = (which: string, state: string, message: string | null = null) =>
     void emit("cloud_task_step", { sessionId: a.sessionId ?? null, repo, step: which, state, message });
   step("machine", "running");
-  await sleep(1500);
+  await sleep(1500 * PACE);
   if (failNext) {
     const line = FAILURES[failNext];
     failNext = null;
@@ -238,6 +240,7 @@ async function place(a: Record<string, unknown>) {
   await waitUp(spare);
   step("machine", "done");
   step("clone", "running");
+  await sleep(1000 * PACE);
   try {
     const projects = (await spare.conn.call("clone_github_repo", { slug: repo })) as Project[];
     step("clone", "done");
@@ -337,8 +340,11 @@ mockIPC(
         if (a.server === "local") return onLocal(String(a.cmd), (a.args ?? {}) as Record<string, unknown>);
         const m = byId(a.server);
         if (!m) throw `no server named ${a.server}`;
-        if (a.cmd === "machine_idle" && m.diskFull) {
-          return { idle: false, disk: { usedBytes: 199_400_000_000, totalBytes: 200_000_000_000 } };
+        // Every machine here is this computer, so its own disk says nothing
+        // about a Cloud machine's: the panel's switch decides.
+        if (a.cmd === "machine_idle") {
+          const used = m.diskFull ? 199_400_000_000 : 61_000_000_000;
+          return { idle: false, disk: { usedBytes: used, totalBytes: 200_000_000_000 } };
         }
         return m.conn.call(String(a.cmd), a.args);
       }

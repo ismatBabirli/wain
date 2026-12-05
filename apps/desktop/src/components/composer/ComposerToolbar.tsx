@@ -1,4 +1,4 @@
-import { Info, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import BranchSelector from "@/components/composer/BranchSelector";
@@ -222,7 +222,9 @@ export default function ComposerToolbar({
                   checkout holds means nothing there: it states the real base. */}
               {cloud ? (
                 branches?.defaultBase && (
-                  <span className="truncate px-1.5 text-ui text-muted-foreground">{branches.defaultBase}</span>
+                  <span className="truncate px-1.5 text-ui text-muted-foreground">
+                    {branches.defaultBase.slice(branches.defaultBase.indexOf("/") + 1)}
+                  </span>
                 )
               ) : useWorktree ? (
                 <WorktreeBranchSelector
@@ -284,9 +286,11 @@ export default function ComposerToolbar({
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       {row}
-      <p className="flex min-w-0 items-center gap-1.5 px-2.5 text-xs text-muted-foreground">
-        <Info className="size-3 shrink-0" strokeWidth={2.4} />
-        <span className="truncate">{behind}</span>
+      <p className="flex min-w-0 items-start gap-1.5 px-2.5 text-xs text-muted-foreground">
+        <svg viewBox="0 0 24 24" className="mt-px size-[13px] shrink-0" aria-hidden>
+          <path fillRule="evenodd" d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm-1 4.8h2v2h-2Zm0 3.7h2v6.5h-2Z" fill="currentColor" />
+        </svg>
+        <span className="min-w-0">{behind}</span>
       </p>
     </div>
   );

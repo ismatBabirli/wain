@@ -1075,7 +1075,12 @@ const handleSendMsg = async (
       selectionRequestRef.current = sessionId;
       setSelectedSessionId(sessionId);
       // Idle until the agent starts: nothing runs yet that Stop could stop.
-      upsertSession({ ...shellFor(sessionId, cwd, cwd, null, stanceFor(harness, permissionMode)), status: "idle" });
+      const shell = { ...shellFor(sessionId, cwd, cwd, null, stanceFor(harness, permissionMode)), status: "idle" as const };
+      upsertSession(shell);
+      // The machine's server writes the real row only once the agent starts,
+      // minutes away, so the task holds a row of its own until then.
+      const { events: _events, olderBefore: _older, lite: _lite, ...row } = shell;
+      setSessionIndexItems((prev) => [...prev.filter((i) => i.sessionId !== shell.sessionId), row]);
     }
     const id = sessionId;
     const already = retrying?.placed ?? null;
