@@ -154,8 +154,6 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     // In the store's scope: a clone can outlast the sheet, which may be swiped away meanwhile.
     fun start() {
         if (task.onCloud) {
-            // The second pass, after who pays was asked, is the same press.
-            if (notice != null && !thenStart) Analytics.feature("cloud_base_notice_start")
             if (task.asksPayer) {
                 thenStart = true
                 page = TaskPage.Payer
@@ -183,7 +181,11 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         // A page takes Back for itself, to step out to the picks.
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = page == TaskPage.Main),
     ) {
-        val back = { page = when (page) { TaskPage.Models -> TaskPage.Agent; TaskPage.Clone, TaskPage.Attach -> TaskPage.Project; else -> TaskPage.Main } }
+        val back = {
+            // Leaving who pays without a pick must not start the task on a later pick.
+            if (page == TaskPage.Payer) thenStart = false
+            page = when (page) { TaskPage.Models -> TaskPage.Agent; TaskPage.Clone, TaskPage.Attach -> TaskPage.Project; else -> TaskPage.Main }
+        }
         val pickCloud = {
             task.pickCloud()
             // Two orgs hold the repo: who pays is asked as its own step.
@@ -191,7 +193,12 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         }
         BackHandler(page != TaskPage.Main) { back() }
         when (page) {
-            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud, ::start, dismiss,
+            TaskPage.Main -> Picks(task, branches, branchError, { branches = it }, { branchError = it }, { page = it }, pickCloud,
+                {
+                    // Counted on the press: start() runs again once who pays is picked.
+                    if (notice != null && task.onCloud) Analytics.feature("cloud_base_notice_start")
+                    start()
+                }, dismiss,
                 notice = notice.takeIf { task.onCloud },
                 setUp = {
                     Analytics.feature("cloud_base_notice_setup")
