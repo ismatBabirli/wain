@@ -5,6 +5,7 @@ import ReactDOM from "react-dom/client";
 import SettingsPage from "@/components/SettingsPage";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { projectsMock } from "@/demo/cloudProjects";
+import type { BoatAccount, BoatState } from "@/lib/cloudBoat";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
 import { refreshBots } from "@/lib/bots";
@@ -27,8 +28,48 @@ import "../App.css";
 /// Bots on Cloud (#258): `?bots=1` adds two bots' Cloud machines, on Servers
 /// and Cloud's Bots card; `?bots=deletes` and `?bots=deleted` are the card a
 /// week before its machine's deletion and after it.
+/// Your own Boat (#260): `?boat=none|connected|tasks|key_refused|sign_in_ended|unreachable`,
+/// none by default; `tasks` has two tasks with machines there, for Remove's
+/// dialog. A key not starting `boat_` is refused, for the key dialog's error.
 
 const params = new URLSearchParams(location.search);
+
+const boatAccount = (over: Partial<BoatAccount>): BoatAccount => ({
+  way: "key",
+  account: { id: "acct_demo", name: "plorigo-boat" },
+  broken: null,
+  unreachable: false,
+  checkedAt: new Date().toISOString(),
+  connectedAt: new Date().toISOString(),
+  sizes: ["2cpu-4gb", "4cpu-8gb", "8cpu-16gb"],
+  tasks: [],
+  ...over,
+});
+let boatState: BoatState = {
+  signIn: true,
+  available: true,
+  boat: (() => {
+    switch (params.get("boat")) {
+      case "connected":
+        return boatAccount({});
+      case "tasks":
+        return boatAccount({
+          tasks: [
+            { id: "m1", repo: "plorigo/wain", title: "Onboarding copy pass", state: "awake" },
+            { id: "m2", repo: "plorigo/wain", title: "Stripe webhook retries", state: "paused" },
+          ],
+        });
+      case "key_refused":
+        return boatAccount({ broken: { reason: "key_refused", message: "Boat refused the key. It may have been revoked." }, sizes: null });
+      case "sign_in_ended":
+        return boatAccount({ way: "sign_in", broken: { reason: "sign_in_ended", message: "Your Boat sign-in ended." }, sizes: null });
+      case "unreachable":
+        return boatAccount({ unreachable: true, sizes: null });
+      default:
+        return null;
+    }
+  })(),
+};
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
   ? (params.get("tab") as SettingsTab)
   : "servers";
@@ -81,6 +122,8 @@ const botServer = (id: string, name: string, phase: string, size: string, second
     cloudMachine: {
       id: `m-${id}`,
       repo: "",
+      host: "cloud",
+      unreachable: null,
       size,
       state: phase === "awake" ? "running" : "stopped",
       phase,
@@ -418,6 +461,18 @@ mockIPC(async (cmd, args) => {
         createOrgUrl: `${SITE}/app/new`,
         linkGithubUrl: `${SITE}/app/link-github`,
       };
+    case "cloud_info":
+      return { on: cloud !== "signedout", error: null };
+    case "cloud_boat":
+    case "cloud_boat_test":
+      return boatState;
+    case "cloud_boat_key":
+      if (!/^boat_/.test(String(call.args.key ?? ""))) throw "Boat refused the key. Check it and try again.";
+      return (boatState = { ...boatState, boat: boatAccount({}) });
+    case "cloud_boat_connect":
+      return { url: `${SITE}/api/cloud/boat/start` };
+    case "cloud_boat_remove":
+      return (boatState = { ...boatState, boat: null });
     case "cloud_github":
       return CLOUD_CARDS[String(call.args.org)];
     case "cloud_info":

@@ -119,6 +119,8 @@ function cloudServer(id: string, name: string, phase: string, size: string, line
     cloudMachine: {
       id: `m-${id}`,
       repo: "",
+      host: "cloud",
+      unreachable: null,
       size,
       state: phase === "awake" ? "running" : "stopped",
       phase,

@@ -59,6 +59,7 @@ const MACHINE = info("cloud-1", "Fix the login redirect loop", {
     state: "stopped",
     phase: "paused",
     pausedFor: "no_credit",
+    host: "cloud",
     seconds: 3600,
     cents: 10,
     perHourCents: null,
@@ -67,6 +68,7 @@ const MACHINE = info("cloud-1", "Fix the login redirect loop", {
     deletedAt: null,
     deletedFor: null,
     bot: null,
+    unreachable: null,
   },
 });
 

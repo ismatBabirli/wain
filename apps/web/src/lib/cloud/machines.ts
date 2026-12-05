@@ -56,7 +56,8 @@ export type BotView = { name: string | null; avatar: Avatar; line: BotLine | nul
 /// way; `phase` and `pausedFor` are what the task's header says. `seconds`
 /// and `cents` are its time awake and cost so far, over every run, and
 /// `perHourCents` the open run's rate, so the menu can count on between
-/// listings; all three are null on the user's Boat, which Wain doesn't bill.
+/// listings. On the user's Boat, which Wain doesn't bill, `cents` and
+/// `perHourCents` are null and `seconds` is this stretch awake, else null.
 /// `deletesAt` is set once the org is inside its last 7 days with no plan or
 /// credit (#255); a task or bot deleted for that is listed, `deleted`, until
 /// the task is settled or the bot deleted, so it can say why. `unreachable`
@@ -98,7 +99,7 @@ const swept = new Map<string, number>();
 /// SQL: whether the user in `param` still belongs to the org row `c` bills.
 const memberOf = (param: string) => `exists (select 1 from member m where m."organizationId" = c."organizationId" and m."userId" = ${param})`;
 
-type Listed = Row & { avatar: Avatar; updatedAt: Date; deletedFor: string | null };
+type Listed = Row & { avatar: Avatar; updatedAt: Date; deletedFor: string | null; awakeSince: Date | null };
 
 /// The user's machines in orgs they still belong to, each with its serve
 /// token, and their lapsed bots until they delete them.
@@ -108,7 +109,7 @@ export async function listMachines(cloud: Cloud, userId: string): Promise<{ mach
     await sweep(cloud, userId).catch((e) => console.error(`cloud sweep for ${userId}:`, e));
   }
   const { rows } = await pool.query<Listed>(
-    `select ${ROW_C}, c.avatar, c."updatedAt", c."deletedFor" from cloud_machine c
+    `select ${ROW_C}, c.avatar, c."updatedAt", c."deletedFor", c."awakeSince" from cloud_machine c
       where c."userId" = $1 and (c.state <> 'deleted' or c."deletedFor" = 'lapsed') and ${memberOf("$1")} order by c."createdAt"`,
     [userId],
   );
@@ -143,7 +144,8 @@ export async function listMachines(cloud: Cloud, userId: string): Promise<{ mach
         pausedFor: r.state === "paused" ? r.pausedFor : null,
         url: m?.url ?? null,
         token: serveToken(cloud, r.id),
-        seconds: onBoat ? null : Math.round(seconds),
+        // On a Boat, this stretch awake alone: Boat bills it, so no runs.
+        seconds: onBoat ? (r.state === "awake" && r.awakeSince ? Math.round((now - r.awakeSince.getTime()) / 1000) : null) : Math.round(seconds),
         cents: onBoat ? null : Math.round(cents * 100) / 100,
         perHourCents: onBoat ? null : perHourCents,
         org: { id: r.organizationId, name: org?.name ?? "" },
@@ -410,8 +412,8 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   const avatar = b.avatar as { shape?: unknown; hue?: unknown } | null | undefined;
   const face = bot && typeof avatar?.shape === "string" && typeof avatar.hue === "number" ? { shape: avatar.shape.slice(0, 32), hue: avatar.hue } : null;
   await pool.query(
-    `insert into cloud_machine (id, "organizationId", "userId", kind, slug, "repoId", size, title, avatar, "botId", host, "boatAccountId", state, "resumeTurn", "diskFull", "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, 'awake', false, false, now(), now())`,
+    `insert into cloud_machine (id, "organizationId", "userId", kind, slug, "repoId", size, title, avatar, "botId", host, "boatAccountId", state, "resumeTurn", "diskFull", "awakeSince", "createdAt", "updatedAt")
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, 'awake', false, false, case when $11 = 'boat' then now() end, now(), now())`,
     [id, orgId, userId, kind, slug, repo?.id ?? null, size, title, face === null ? null : JSON.stringify(face), bot ? null : (by?.id ?? null), host, boat?.accountId ?? null],
   );
   let run: { id: string; opened: boolean } | null = null;
@@ -529,7 +531,7 @@ async function resumeBoat(cloud: Cloud, row: Row) {
   const from = row.state === "awake" ? null : row.state;
   if (from) {
     const { rowCount } = await pool.query(
-      `update cloud_machine set state = 'awake', "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "updatedAt" = now()
+      `update cloud_machine set state = 'awake', "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "awakeSince" = now(), "updatedAt" = now()
         where id = $1 and state = $2`,
       [id, from],
     );
@@ -862,7 +864,7 @@ export type BotRow = {
 export async function orgBots(cloud: Cloud, userId: string, orgId: string, now = new Date()) {
   const { manage } = await roleIn(userId, orgId);
   const { rows } = await pool.query<Listed>(
-    `select ${ROW_C}, c.avatar, c."updatedAt", c."deletedFor" from cloud_machine c
+    `select ${ROW_C}, c.avatar, c."updatedAt", c."deletedFor", c."awakeSince" from cloud_machine c
       where c."organizationId" = $1 and c.kind = 'bot'
         and (c.state <> 'deleted' or c."deletedFor" = 'lapsed')
       order by c."createdAt"`,

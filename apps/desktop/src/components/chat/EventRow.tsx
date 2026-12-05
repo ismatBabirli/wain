@@ -11,6 +11,7 @@ import FileEdits from "@/components/chat/FileEdits";
 import IssueCard from "@/components/chat/IssueCard";
 import MergeCard from "@/components/chat/MergeCard";
 import NotifySetLine from "@/components/chat/NotifySetLine";
+import TerminalCommandRow from "@/components/chat/TerminalCommandRow";
 import { PartyChip, type Party } from "@/components/chat/PartyChip";
 import { useSecretParties } from "@/hooks/useSecretParties";
 import { compactTokens, resetTime } from "@/lib/format";
@@ -272,6 +273,21 @@ export default function EventRow({
 
     // Rendered by the `tool_call_started` row it completes, via `resultByCallId`.
     case "tool_call_completed":
+      return null;
+
+    case "terminal_command":
+      return (
+        <TerminalCommandRow
+          sessionId={event.sessionId}
+          terminalId={payload.terminalId}
+          terminalName={payload.terminal}
+          command={payload.command}
+          ended={resultByCallId.get(payload.commandId)}
+        />
+      );
+
+    // Joined into its `terminal_command` row by `buildTranscript`.
+    case "terminal_command_ended":
       return null;
 
     // Drawn by the `tool_call_started` row it belongs to, via `editsByCallId`

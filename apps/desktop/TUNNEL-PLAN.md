@@ -223,3 +223,33 @@ Measured: Remote access through the relay, first start 25s (the certificate),
 a client admitted and an event delivered, off and on again the same address.
 `wain-serve` restarted came back on the same address in 1s. A share link
 reached a Host-echoing server as `localhost:<port>` 0.5s after attach.
+
+## Stage 9: a relay of our own (#312)
+
+**opentunnel drops phones for reasons outside Wain**, so Remote access can go
+through [apps/relay](../relay/README.md) instead, a blind relay on the same
+model: TLS ends in `wain-serve` ([relay.rs](src-tauri/src/relay.rs)), the relay
+routes raw bytes by SNI and never holds a token or a key. A server uses it
+where `WAIN_RELAY`, or a URL as the first line of `<home>/relay-url`, names
+one, read on each start of Remote access; opentunnel otherwise, until the
+release that switches everyone over. No automatic fallback either way: the two
+are different addresses, and a paired phone knows one. Share links stay on
+opentunnel.
+
+- **The address is one name on 443**, `wss://<id>.relay.wainhq.com`, the id a
+  hash of the server's own key. The relay runs on Coolify behind Traefik,
+  which passes 443 through with a PROXY v2 header, and orders each server's
+  certificate over ACME TLS-ALPN-01 answered on 443 itself, so it needs no
+  port 80 and no DNS token. Switching a server over is a new address, so the
+  phone pairs again.
+- **The bridge is ours to tune**: pings every 10s, dead after 30s silent,
+  backoff 250ms to 8s, a ping that must answer within 5s after a network
+  change (netwatch), and a relay restart that tells every server to reconnect
+  at once while refusing them itself.
+- **A visitor arriving mid-reconnect is held** up to 10s, so a phone's retry
+  lands as the bridge returns rather than reading as Can't reach.
+
+Measured locally through Traefik 3.7 with Coolify's flags and Pebble as the CA:
+the relay's own certificate and a server's each issued in 0.5s, a client
+admitted through the relay and answered, a relay restart drained and the
+server back on the same address in under a second.

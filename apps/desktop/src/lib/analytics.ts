@@ -28,6 +28,18 @@ export function trackSidePanel(use: SidePanelUse) {
   void invoke("track_side_panel", { event }).catch(() => {});
 }
 
+/// What the app alone sees of a terminal (#270); the server counts what the
+/// agent does. Closed tags and a bool, never what was typed or shown.
+export type TerminalUse =
+  | { action: "opened"; place: "tab" | "drawer"; remote: boolean }
+  | { action: "reconnected" }
+  | { action: "kept" };
+
+/// Reports a [`TerminalUse`]. Swallows failures like [`trackFeature`].
+export function trackTerminal(event: TerminalUse) {
+  void invoke("track_terminal", { event }).catch(() => {});
+}
+
 /// Reports a render error by **where** it broke, never by what it said.
 ///
 /// Two closed things leave: React's error code, read off the minified message

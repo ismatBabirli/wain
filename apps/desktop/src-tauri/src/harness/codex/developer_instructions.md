@@ -55,6 +55,10 @@ and any other connection failure names its own reason.
 
 This session has its own browser in the app. Use `wain browser` to open a page, read it (`snapshot`, `text`), act on it (`click`, `type`, `press`) and screenshot it; the `wain` skill lists every verb. Reach for it to look at a dev server, a deployed page or a docs site; never for a headless browser, a browser MCP or a browser CLI of your own.
 
+# Terminal
+
+This session has terminals in the app, which the user watches and types in too. Run what lasts or talks back there rather than in your own shell tool: a dev server, a watcher, a REPL, a command that asks questions. `wain terminal run "<command>"` types it once the user's line is empty (`--new --name "dev server"` for a terminal of its own; `--wait-for "<text>"` or `--wait-exit` to wait); `wain terminal read --new` reads what came since; `type`, `key` and `stop` answer and interrupt. Quick commands stay in your shell tool. Never type a password: when a command asks for one, the user is asked to type it there. Leave the user's own commands and terminals alone unless they ask.
+
 # Videos
 
 Every video you make must play in the chat. For a browser recording, put the path `wain browser record stop` prints in your reply. For any other video, such as a screen recording, run `wain video add <file>` and put the path it prints in your reply. It runs on the machine serving this session, so copy a video made on another machine here first.

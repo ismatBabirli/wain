@@ -1025,7 +1025,12 @@ state: string, phase: string,
  */
 pausedFor: string | null, 
 /**
- * Time awake and cost so far, as of the listing.
+ * `cloud`, or `boat` on the reader's own Boat account (#260).
+ */
+host: string, 
+/**
+ * Time awake and cost so far, as of the listing. On a Boat, which
+ * bills it, no cost and only this stretch awake, both null otherwise.
  */
 seconds: number, cents: number, 
 /**
@@ -1045,12 +1050,23 @@ deletedFor: string | null,
  * keeps as a machine of its own (`Saved::cloud_machine`): never a task's
  * connection, nor one a settle deletes.
  */
-bot: CloudBot | null, };
+bot: CloudBot | null, 
+/**
+ * Set on a Boat machine while Wain can't use that Boat: removed, or its
+ * key or sign-in refused.
+ */
+unreachable: CloudUnreachable | null, };
 
 /**
  * The org a machine bills, by name for "Plorigo pays".
  */
 export type CloudOrg = { id: string, name: string, };
+
+/**
+ * Why a machine on the reader's Boat can't be reached, `code` being
+ * `boat_not_connected`, `boat_key_refused` or `boat_sign_in_ended`.
+ */
+export type CloudUnreachable = { code: string, message: string, };
 
 /**
  * What kind of entry a timeline row is. A review carries a verdict where a

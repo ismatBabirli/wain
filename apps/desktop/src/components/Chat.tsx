@@ -16,6 +16,7 @@ import { cloudBotLine } from "@/lib/cloudBots";
 import { useServers } from "@/lib/servers";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
+import TerminalNeedsYou from "@/components/chat/TerminalNeedsYou";
 import LoginRequest from "@/components/chat/LoginRequest";
 import { SecretCard } from "@/components/chat/SecretRequest";
 import { ReactionsContext, type Reactions } from "@/components/chat/Reactions";
@@ -1035,6 +1036,8 @@ export default function Chat({
                 />
               ),
             )}
+
+            <TerminalNeedsYou sessionId={session.sessionId} />
 
             {!bot && queued}
 
