@@ -516,7 +516,10 @@ struct CloudProjectsGroup: View {
 
     private func load() async {
         do {
-            rows = try await store.call(server, "cloud_projects", ["org": .string(org.id)], as: CloudProjectRows.self).projects
+            let answer = try await store.call(server, "cloud_projects", ["org": .string(org.id)], as: CloudProjectRows.self).projects
+            // Another organization picked meanwhile: this answer is the old one's.
+            if Task.isCancelled { return }
+            rows = answer
             shownOrg = org.id
             error = nil
         } catch let e {
