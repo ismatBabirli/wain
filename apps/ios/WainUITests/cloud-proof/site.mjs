@@ -68,6 +68,110 @@ function machine(s, id) {
 
 let placed = false;
 
+// Cloud projects (#259), as apps/web/src/lib/cloud/projects.ts answers them. Kept in memory so a
+// save, reveal or build lands; `projects` in the scenario picks the build states and who can edit.
+const ENV = ["DATABASE_URL", "STRIPE_SECRET_KEY", "NEXT_PUBLIC_SITE_URL"];
+const VALUES = { DATABASE_URL: "postgres://127.0.0.1/proof", STRIPE_SECRET_KEY: "proof-only-not-a-key", NEXT_PUBLIC_SITE_URL: "http://127.0.0.1:3000" };
+const step = (kind, name, app, state, ms, log = []) => ({ kind, name, app, state, ms, log });
+const builtAt = "2026-12-03T12:00:00.000Z";
+function setup(repo, apps) {
+  return {
+    branch: "main", env: ENV.map((name) => ({ name })),
+    runtime: [{ tool: "node", version: "22" }, { tool: "pnpm", version: "10" }, { tool: "rust", version: "stable" }],
+    install: "pnpm install --frozen-lockfile\ncargo fetch", apps, detected: ["runtime", "install", "apps"],
+    setupAt: "2026-12-02T09:00:00.000Z", activity: [], repo,
+  };
+}
+const PROJECTS = {
+  p_wain: { id: "p_wain", org: "o1", ...setup("plorigo/wain", [
+    { name: "desktop", path: "apps/desktop", build: "pnpm --filter desktop build", test: "pnpm --filter desktop test", enabled: true },
+    { name: "web", path: "apps/web", build: "pnpm --filter web build", test: "pnpm --filter web test -- --run", enabled: true },
+    { name: "docs", path: "apps/docs", build: "pnpm --filter docs build", test: "", enabled: false },
+  ]), state: "ready" },
+  p_site: { id: "p_site", org: "o1", ...setup("plorigo/wainhq-site", [
+    { name: "web", path: ".", build: "pnpm build", test: "pnpm test -- --run", enabled: true },
+  ]), state: "building" },
+  p_chat: { id: "p_chat", org: "o2", ...setup("chatale-ai/chatale-app", [
+    { name: "api", path: "apps/api", build: "pnpm --filter api build", test: "pnpm --filter api test", enabled: true },
+  ]), state: "failed" },
+};
+// `noBase` in the scenario takes plorigo/wain's base away, for New task's notice.
+const stateOf = (p, s) => (s.noBase && p.id === "p_wain" ? "not_built" : p.state);
+function build(p) {
+  const started = new Date(Date.now() - 190_000).toISOString();
+  if (p.state === "building") return { id: "b_site", status: "building", saving: false, at: 2, reason: null, commit: null, startedBy: null,
+    startedAt: started, endedAt: null, seconds: null, steps: [
+      step("start", "Start the machine", null, "done", 12_000), step("install", "Install", null, "done", 100_000),
+      step("build", "Build web", "web", "running", null, ["> wainhq-site@0.1.0 build", "> next build", "Creating an optimized production build …",
+        "✓ Compiled successfully in 21.4s", "Collecting page data …", "Generating static pages (12/31)"]),
+      step("test", "Test web", "web", "waiting", null), step("save", "Save the base", null, "waiting", null)] };
+  if (p.state === "failed") return { id: "b_chat", status: "failed", saving: false, at: 3, reason: null, commit: "abc1234", startedBy: null,
+    startedAt: "2026-12-03T10:00:00.000Z", endedAt: "2026-12-03T10:04:00.000Z", seconds: 240, steps: [
+      step("start", "Start the machine", null, "done", 11_000), step("install", "Install", null, "done", 112_000),
+      step("build", "Build api", "api", "done", 80_000),
+      step("test", "Test api", "api", "failed", 37_000, ["> chatale-api@1.4.0 test", "> vitest run", "✓ src/billing.test.ts (12 tests)",
+        "× src/paywall.test.ts (6 tests | 1 failed)", "× paywall › unlocks after purchase", "AssertionError: expected 'locked' to be 'unlocked'",
+        "Test Files 1 failed | 8 passed (9)"]),
+      step("save", "Save the base", null, "waiting", null)] };
+  return null;
+}
+function view(p, s) {
+  const state = stateOf(p, s);
+  const b = build({ ...p, state });
+  const based = state === "ready" || state === "out_of_date";
+  return { id: p.id, organizationId: ID[p.org], repo: p.repo, branch: p.branch, env: p.env, runtime: p.runtime, install: p.install,
+    apps: p.apps, detected: p.detected, canEdit: !(s.readOnly ?? false), setupAt: p.setupAt, state,
+    base: based ? { buildId: "b0", builtAt, commit: "abc1234", seconds: 372 } : null, build: b, activity: p.activity };
+}
+function row(p) {
+  const b = build(p);
+  const at = b?.at ?? null;
+  return { id: p.id, repo: p.repo, state: p.state, builtAt: p.state === "ready" ? builtAt : null, seconds: p.state === "ready" ? 372 : null,
+    step: at === null ? null : { at, of: b.steps.length, name: b.steps[at].name } };
+}
+function projectRoute(req, s, org, rest, body) {
+  const mine = Object.values(PROJECTS).filter((p) => ID[p.org] === org);
+  if (rest === "" && req.method === "GET") return [200, { projects: mine.map((p) => row({ ...p, state: stateOf(p, s) })) }];
+  if (rest === "" && req.method === "POST") {
+    const repo = JSON.parse(body || "{}").repo;
+    const id = "p_" + repo.split("/")[1].replace(/\W/g, "");
+    PROJECTS[id] ??= { id, org: SHORT[org], ...setup(repo, [{ name: "web", path: ".", build: "pnpm build", test: "pnpm test", enabled: true }]), state: "not_built" };
+    return [200, { project: view(PROJECTS[id], s) }];
+  }
+  const m = rest.match(/^\/(\w+)(\/\w+)?$/);
+  const p = m && PROJECTS[m[1]];
+  if (!p || ID[p.org] !== org) return [404, { error: "not_found" }];
+  const tail = m[2] ?? "";
+  const edit = !(s.readOnly ?? false);
+  if (tail === "" && req.method === "GET") return [200, { project: view(p, s) }];
+  if (!edit) return [403, { error: "Only someone who can push to the repo can change its setup." }];
+  if (tail === "" && req.method === "PATCH") {
+    const changes = JSON.parse(body || "{}");
+    if (changes.env) { p.env = changes.env.map(({ name }) => ({ name })); for (const e of changes.env) if (e.value !== undefined) VALUES[e.name] = e.value; }
+    for (const part of ["runtime", "install", "apps"]) if (changes[part] !== undefined) p[part] = changes[part];
+    p.detected = p.detected.filter((d) => changes[d] === undefined);
+    if (p.state === "ready") p.state = "out_of_date";
+    if (changes.env) p.activity.unshift({ who: { id: "u1", name: "Ismat Babirli" }, action: "set", names: changes.env.filter((e) => e.value !== undefined).map((e) => e.name), at: new Date().toISOString() });
+    return [200, { project: view(p, s) }];
+  }
+  if (tail === "" && req.method === "DELETE") { delete PROJECTS[p.id]; return [200, {}]; }
+  if (tail === "/reveal") {
+    const name = JSON.parse(body || "{}").name;
+    p.activity.unshift({ who: { id: "u1", name: "Ismat Babirli" }, action: "reveal", names: [name], at: new Date().toISOString() });
+    return [200, { name, value: VALUES[name] ?? "" }];
+  }
+  if (tail === "/detect") {
+    const apply = JSON.parse(body || "{}").apply;
+    const change = { part: "runtime", from: p.runtime, to: p.runtime.map((r) => (r.tool === "node" ? { ...r, version: "24" } : r)) };
+    const changes = p.detected.includes("runtime") ? [change] : [];
+    if (apply) { if (changes.length) p.runtime = change.to; return [200, { changes: [], kept: [], branch: p.branch, project: view(p, s) }]; }
+    return [200, { changes, kept: ["env"], branch: p.branch, project: view(p, s) }];
+  }
+  if (tail === "/build" && req.method === "POST") { p.state = "building"; return [200, { project: view(p, s) }]; }
+  if (tail === "/build" && req.method === "DELETE") { p.state = "stopped"; return [200, { project: view(p, s) }]; }
+  return [404, {}];
+}
+
 function answer(req, body) {
   const s = scenario();
   const url = new URL(req.url, "http://x");
@@ -87,6 +191,18 @@ function answer(req, body) {
   }
   m = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/github\/(\d+)\/repos$/);
   if (m) return [200, { selection: "all", repos: (REPOS[m[2]] ?? []).map((fullName, i) => ({ id: i + 1, fullName, private: true })) }];
+  m = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/projects(.*)$/);
+  if (m) return projectRoute(req, s, m[1], m[2], body);
+  if (path === "/api/app/cloud/projects") {
+    const repo = (url.searchParams.get("repo") ?? "").toLowerCase();
+    const held = repoState(s, repo)?.orgIds ?? [];
+    return [200, { repo, orgs: held.map((id) => {
+      const p = Object.values(PROJECTS).find((x) => ID[x.org] === id && x.repo === repo);
+      const state = p && stateOf(p, s);
+      return { id, name: { [ID.o1]: "Plorigo", [ID.o2]: "Chatale AI", [ID.o3]: "Side Projects" }[id],
+        project: p ? { id: p.id, state, hasBase: state === "ready" || state === "out_of_date" } : null };
+    }) }];
+  }
   if (path.match(/^\/api\/app\/cloud\/orgs\/\w+\/github\/connect$/)) return [200, { url: "https://github.com/apps/wain-cloud/installations/new?state=proof" }];
   if (path === "/api/app/cloud/machines" && req.method === "GET") {
     const ids = ["c1", "c2", ...(placed ? ["c3"] : [])];
