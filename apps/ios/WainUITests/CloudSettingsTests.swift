@@ -85,10 +85,16 @@ final class CloudSettingsTests: XCTestCase {
         XCTAssertTrue(text(app, "Cloud belongs to an organization.").waitForExistence(timeout: 30), "still in an org")
         sleep(1)
         snap(app, "no-org")
+
+        // Closed to the account: back in Settings, the Cloud row goes.
+        phase(control, "closed")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["Cloud"].firstMatch.waitForNonExistence(timeout: 30), "the Cloud row stayed")
+        sleep(1)
+        snap(app, "settings-closed")
         phase(control, "base")
 
         guard let task = env["WAIN_TASK"] else { return }
-        app.navigationBars.buttons.firstMatch.tap()
         app.navigationBars.buttons.firstMatch.tap()
         app.tab("Tasks")
         let row = app.staticTexts[task].firstMatch

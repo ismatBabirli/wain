@@ -104,6 +104,12 @@ class CloudSettingsTest {
             reopen(control, "noorg")
             wait("Cloud belongs to an organization.", 30_000)
             snap("no-org")
+
+            // Closed to the account: back in Settings, the Cloud row goes.
+            phase(control, "closed")
+            rule.onNode(hasContentDescription("Back")).performClick()
+            rule.waitUntil(30_000) { rule.onAllNodes(hasText("Cloud")).fetchSemanticsNodes().isEmpty() }
+            snap("settings-closed")
             phase(control, "base")
 
             args.getString("wainTask")?.let { id ->
