@@ -1,3 +1,5 @@
+import { SendsOnce } from "@/components/chat/CloudStart";
+import { useWaitsOnCloud } from "@/lib/cloud";
 import { Image } from "lucide-react";
 import type { CSSProperties } from "react";
 
@@ -130,9 +132,11 @@ export default function UserMessage({
   const pictured = images.length > missing.length;
   // Dimmed the way a queued prompt is: the same message a moment early.
   const uploading = useSendProgress(eventId ?? "");
+  // A Cloud task's first prompt, held until its agent is up.
+  const waitsOn = useWaitsOnCloud(eventId);
 
   return (
-    <div className={cn("flex flex-col items-end gap-1.5", uploading !== null && "opacity-55")}>
+    <div className={cn("flex flex-col items-end gap-1.5", (uploading !== null || waitsOn) && "opacity-55")}>
       {/* Topmost, above even the attachments: who is talking is read before
           anything they sent. The mark is generated from the session's id rather
           than fetched — a session is not an account and has no picture — so it
@@ -420,6 +424,7 @@ export default function UserMessage({
         </span>
       ))}
 
+      {waitsOn && <SendsOnce harness={waitsOn} />}
       {uploading !== null && (
         <span className="pr-1 text-ui text-muted-foreground tabular-nums">
           Uploading {Math.floor(uploading * 100)}%

@@ -40,7 +40,7 @@ export async function renameServer(serverId: string, name: string): Promise<stri
     serverId,
     orgId,
   ]);
-  revalidatePath("/app/[slug]/servers", "page");
+  revalidatePath("/app/[slug]/(org)/servers", "page");
   return null;
 }
 
@@ -53,6 +53,6 @@ export async function unlinkServer(serverId: string): Promise<string | null> {
     return (e as Error).message;
   }
   await pool.query(`delete from server where id = $1 and "organizationId" = $2`, [serverId, orgId]);
-  revalidatePath("/app/[slug]/servers", "page");
+  revalidatePath("/app/[slug]/(org)/servers", "page");
   return null;
 }

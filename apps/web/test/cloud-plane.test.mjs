@@ -56,6 +56,13 @@ describe("cloud plane", { skip }, () => {
       encoding: "utf8",
     });
     assert.equal(migrate.status, 0, migrate.stdout + migrate.stderr);
+    // `pnpm db:migrate`'s second half: a fresh database's declared defaults.
+    const defaults = spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "scripts/column-defaults.mts"], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, DATABASE_URL: DB, BETTER_AUTH_SECRET: "cloud-plane-secret-cloud-plane-secret" },
+      encoding: "utf8",
+    });
+    assert.equal(defaults.status, 0, defaults.stdout + defaults.stderr);
     const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     gh = await fakeGitHub({ appId: APP_ID, publicKey: publicKey.export({ type: "spki", format: "pem" }) });
     gh.installations.set(INSTALL, { account: { id: OWNER_ID, login: OWNER, type: "Organization" }, selection: "all" });

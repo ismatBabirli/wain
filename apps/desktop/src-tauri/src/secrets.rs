@@ -46,8 +46,9 @@ static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The open cards as logged, for `live_state`. Loaded by [`start`].
 static OPEN: Mutex<Vec<AgentEvent>> = Mutex::new(Vec::new());
 
-/// Every value saved here this run or found on disk at start, for [`mask`].
-static MASKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Every value saved here this run or found on disk at start, for [`mask`],
+/// with the name it was saved under where one is known, for [`mask_named`].
+static MASKS: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
 
 /// Relayed asks this server has delivered, as (machine id, the task's request
 /// id), so a collect read before the delivery cannot card one again. Pruned
@@ -111,14 +112,47 @@ async fn write_private(path: PathBuf, value: String) -> Result<()> {
 }
 
 /// Has [`mask`] blank `value` wherever it shows up, for the rest of this run.
+#[cfg(test)]
 pub(crate) fn remember(value: &str) {
+    remember_named(None, value);
+}
+
+/// [`remember`], naming the secret, so an agent's terminal read says which one
+/// it hid.
+pub(crate) fn remember_as(name: &str, value: &str) {
+    remember_named(Some(name), value);
+}
+
+fn remember_named(name: Option<&str>, value: &str) {
     if value.len() < MASK_MIN {
         return;
     }
     let mut masks = MASKS.lock().unwrap();
-    if !masks.iter().any(|m| m == value) {
-        masks.push(value.to_string());
+    match masks.iter_mut().find(|(m, _)| m == value) {
+        Some((_, known)) => {
+            if known.is_none() {
+                *known = name.map(String::from);
+            }
+        }
+        None => masks.push((value.to_string(), name.map(String::from))),
     }
+}
+
+/// `text` with every known secret value replaced by `[secret NAME]`, or
+/// `[secret]` where no name is known: what an agent reads from a terminal
+/// (#270), where the name tells it what was there without what it was.
+/// `None` where nothing matched.
+pub fn mask_named(text: &str) -> Option<String> {
+    let masks = MASKS.lock().unwrap();
+    let mut out: Option<String> = None;
+    for (value, name) in masks.iter() {
+        let current = out.as_deref().unwrap_or(text);
+        if current.contains(value.as_str()) {
+            let label = name.as_deref().map_or("[secret]".to_string(), |n| format!("[secret {n}]"));
+            out = Some(current.replace(value.as_str(), &label));
+        }
+    }
+    out
 }
 
 /// `text` with every known secret value blanked. Best effort: a value split
@@ -127,7 +161,7 @@ pub(crate) fn remember(value: &str) {
 pub fn mask_text(text: &str) -> Option<String> {
     let masks = MASKS.lock().unwrap();
     let mut out: Option<String> = None;
-    for value in masks.iter() {
+    for (value, _) in masks.iter() {
         // The JSON-escaped form too, since a log line holds the value that way.
         let escaped = serde_json::to_string(value).ok().map(|s| s[1..s.len() - 1].to_string());
         for needle in std::iter::once(value.as_str()).chain(escaped.as_deref()) {
@@ -175,7 +209,13 @@ pub async fn start() {
         let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { continue };
         while let Ok(Some(entry)) = entries.next_entry().await {
             if let Ok(value) = tokio::fs::read_to_string(entry.path()).await {
-                remember(&value);
+                let file = entry.file_name().to_string_lossy().into_owned();
+                // A one-time file is `NAME-<32 hex>`.
+                let name = match sub {
+                    "once" => file.rsplit_once('-').map_or(file.clone(), |(name, _)| name.to_string()),
+                    _ => file,
+                };
+                remember_as(&name, &value);
             }
         }
     }
@@ -732,7 +772,7 @@ async fn write_handed(handed: &mut [Handed]) -> Result<Vec<PathBuf>> {
     for h in handed {
         let (Some(path), Some(value)) = (&h.path, h.value.take()) else { continue };
         write_private(path.clone(), value.clone()).await?;
-        remember(&value);
+        remember_as(&h.name, &value);
         if !h.kept {
             once.push(path.clone());
         }
@@ -896,7 +936,7 @@ pub async fn save_secret(name: String, value: String, sink: Sink) -> Result<(), 
     check_name(&name)?;
     let value = tidy_value(&value)?;
     write_private(dir(Some("saved")).await?.join(&name), value.clone()).await?;
-    remember(&value);
+    remember_as(&name, &value);
     sink.emit(SECRETS_CHANGED, ()).ok();
     Ok(())
 }
@@ -1334,7 +1374,7 @@ async fn answer_relayed(chat: &str, cards: Vec<Answered>, sink: &Sink) -> Result
         }
         let kept = match (&value, outcome) {
             (Some(v), SecretOutcome::Saved) => {
-                remember(v);
+                remember_as(&name, v);
                 let keep = reply.keep || reply.always;
                 if keep {
                     write_private(dir(Some("saved")).await?.join(&name), v.clone()).await?;
@@ -1486,6 +1526,15 @@ mod tests {
         let json = serde_json::to_string(raw).unwrap();
         assert!(!mask_text(&json).unwrap().contains("s3cr3t"));
         assert_eq!(mask_text("a short word"), None);
+    }
+
+    #[test]
+    fn named_masking_says_which_secret() {
+        remember_as("GH_TOKEN", "gho-terminal-value-1");
+        remember("unnamed-terminal-value");
+        let raw = "x gho-terminal-value-1 y unnamed-terminal-value";
+        assert_eq!(mask_named(raw).as_deref(), Some("x [secret GH_TOKEN] y [secret]"));
+        assert_eq!(mask_named("nothing here"), None);
     }
 
     #[test]

@@ -64,9 +64,11 @@ sealed interface Route {
     data class Pull(val target: PullTarget) : Route
     data object Issues : Route
     data class Issue(val server: String, val id: String, val identifier: String) : Route
+    /** A Cloud task from Start until it lands on its machine, by its session id. */
+    data class CloudStart(val id: String) : Route
 
     /** A chat or a page of one: drawn beside the tabs on a tablet rather than over them. */
-    val inPane: Boolean get() = this is Session || this is Changes || this is BotStart || this is Pull || this is Issue
+    val inPane: Boolean get() = this is Session || this is Changes || this is BotStart || this is Pull || this is Issue || this is CloudStart
 
     /** A route as strings, for the saved state a rotation restores the stack from. */
     fun save(): kotlin.collections.List<String> = when (this) {
@@ -84,6 +86,7 @@ sealed interface Route {
         is Pull -> with(target) { listOf("pull", server, key, repo, number.toString(), url, branch) }
         Issues -> listOf("issues")
         is Issue -> listOf("issue", server, id, identifier)
+        is CloudStart -> listOf("cloud-start", id)
     }
 
     companion object {
@@ -101,6 +104,7 @@ sealed interface Route {
             "pull" -> Pull(PullTarget(s[1], s[2], s[3], s[4].toInt(), s[5], s[6]))
             "issues" -> Issues
             "issue" -> Issue(s[1], s[2], s[3])
+            "cloud-start" -> CloudStart(s[1])
             else -> null
         }
 
@@ -193,6 +197,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     val nav = TabNav(
         openSession = { push(Route.Session(it)) },
         startBot = { server, bot -> push(Route.BotStart(server, bot)) },
+        openCloudStart = { push(Route.CloudStart(it)) },
         openSettings = { push(it?.let(Route::ServerSettings) ?: Route.Settings) },
         addServer = { push(Route.Add(scan = it)) },
         openPulls = { push(Route.Pulls) },
@@ -232,6 +237,10 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
             is Route.Pull -> PullDetailScreen(route.target, ::pop) { push(Route.Session(it)) }
             Route.Issues -> IssuesScreen(::pop) { server, issue -> push(Route.Issue(server, issue.id, issue.identifier)) }
             is Route.Issue -> IssueDetailScreen(route.server, route.id, route.identifier, ::pop) { push(Route.Session(it)) }
+            is Route.CloudStart -> CloudStartScreen(route.id, ::pop) { key ->
+                stack.removeAt(stack.lastIndex)
+                push(Route.Session(key))
+            }
         } }
     }
 

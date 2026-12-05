@@ -29,7 +29,8 @@ export function Cards({ children }: { children: ReactNode }) {
   return <div className="flex flex-col gap-[2px] sm:flex-row">{children}</div>;
 }
 
-const CARD = "flex h-[140px] min-w-0 flex-1 basis-0 flex-col justify-between p-6 text-left sm:h-[220px]";
+const CARD_BOX = "flex h-[140px] min-w-0 flex-1 basis-0 flex-col justify-between p-6 text-left";
+const CARD = `${CARD_BOX} sm:h-[220px]`;
 const GRAY = `${CARD} bg-[#1C1C1C] light:bg-[#F4F4F5]`;
 const ACTIVE =
   "cursor-pointer outline-none transition-colors hover:bg-[#242424] focus-visible:bg-[#242424] disabled:cursor-default disabled:hover:bg-[#1C1C1C] light:hover:bg-[#EBEBED] light:focus-visible:bg-[#EBEBED] light:disabled:hover:bg-[#F4F4F5]";
@@ -107,7 +108,8 @@ export function LastUsed() {
 }
 
 /// The blue card that carries the step forward: a submit button inside a
-/// form, or a link with `href`.
+/// form, or a link with `href`. `disabled` holds a submit shut; `tall` is the
+/// 300px card a step with more to read beside it takes.
 export function BlueCard({
   label,
   detail,
@@ -115,6 +117,8 @@ export function BlueCard({
   href,
   busy = false,
   corner = false,
+  disabled = false,
+  tall = false,
 }: {
   label: ReactNode;
   detail?: ReactNode;
@@ -122,8 +126,10 @@ export function BlueCard({
   href?: string;
   busy?: boolean;
   corner?: boolean;
+  disabled?: boolean;
+  tall?: boolean;
 }) {
-  const cls = `${CARD} cursor-pointer bg-[#1612F8] text-white outline-none transition-opacity hover:opacity-90 focus-visible:ring-1 focus-visible:ring-white/60 focus-visible:ring-inset disabled:cursor-default disabled:opacity-70`;
+  const cls = `${CARD_BOX} ${tall ? "sm:h-[300px]" : "sm:h-[220px]"} cursor-pointer bg-[#1612F8] text-white outline-none transition-opacity hover:opacity-90 focus-visible:ring-1 focus-visible:ring-white/60 focus-visible:ring-inset disabled:cursor-default disabled:opacity-70`;
   const inner = (
     <>
       <span className="flex items-start justify-between">
@@ -143,7 +149,7 @@ export function BlueCard({
       </a>
     );
   return (
-    <button type="submit" disabled={busy} className={cls}>
+    <button type="submit" disabled={busy || disabled} className={cls}>
       {inner}
     </button>
   );

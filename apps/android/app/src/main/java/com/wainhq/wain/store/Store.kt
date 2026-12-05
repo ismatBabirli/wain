@@ -79,6 +79,8 @@ data class Server(
     val on: Boolean = true,
     /** A machine reached through a paired server that shares its list (#847). Never saved. */
     @Transient val via: Via? = null,
+    /** The Wain Cloud machine this relayed server is, by its `cloud_machines` id (#256). Never saved. */
+    @Transient val cloud: String? = null,
 )
 
 /** A relayed server's way in: the paired server it goes through, whose token it uses, and its id there. */
@@ -87,7 +89,7 @@ data class Via(val parent: String, val machine: String) {
 }
 
 /** A relayed machine's id, the same on every launch so its transcripts survive a reconnect. */
-private fun relayedId(parent: String, machine: String): String {
+internal fun relayedId(parent: String, machine: String): String {
     val d = MessageDigest.getInstance("SHA-256").digest("$parent/$machine".toByteArray())
     val msb = d.take(8).fold(0L) { a, b -> (a shl 8) or (b.toLong() and 0xff) }
     val lsb = d.drop(8).take(8).fold(0L) { a, b -> (a shl 8) or (b.toLong() and 0xff) }
@@ -182,6 +184,8 @@ class Store(private val context: Context) {
 
     /** Bot chats' previews, stall cards and pending agent picks: StoreBots.kt. */
     val botState = BotState()
+    /** Wain Cloud: the account's server, its state, task machines and starts under way (#256): StoreCloud.kt. */
+    val cloud = CloudModel()
     /** Server sessions' own browsers, watched and driven (#168): StoreBrowser.kt. */
     val browserState = BrowserState()
 
@@ -234,7 +238,7 @@ class Store(private val context: Context) {
     /** A server is about to be removed, while its token can still be read. */
     var onRemoving: (Server) -> Unit = {}
 
-    private val connections = mutableMapOf<String, Connection>()
+    internal val connections = mutableMapOf<String, Connection>()
     private val statuses = mutableMapOf<SessionKey, StatusEvent>()
     private val marksAt = mutableMapOf<ProjectKey, Long>()
     private val marking = mutableSetOf<ProjectKey>()
@@ -535,10 +539,10 @@ class Store(private val context: Context) {
                 continue
             }
             if (servers.any { it.id == id }) {
-                servers = servers.map { if (it.id == id) it.copy(name = m.name) else it }
+                servers = servers.map { if (it.id == id) it.copy(name = m.name, cloud = m.cloud) else it }
                 continue
             }
-            val s = Server(id, m.name, p.url, via = Via(parent, m.id))
+            val s = Server(id, m.name, p.url, via = Via(parent, m.id), cloud = m.cloud)
             // Listed under the server it goes through.
             val after = servers.indexOfLast { it.id == parent || it.via?.parent == parent }
             servers = servers.toMutableList().apply { add(after + 1, s) }
@@ -559,7 +563,7 @@ class Store(private val context: Context) {
         if (wasUp && serverState[twin] == ConnState.Connected) onConnected.forEach { it(twin) }
     }
 
-    private suspend fun loadShared(server: String) {
+    internal suspend fun loadShared(server: String) {
         if (servers.firstOrNull { it.id == server }?.via != null) return
         // A server from before sharing answers `unknown command`, and shares nothing.
         val sharing = runCatching { decodeOrNull<Sharing>(call(server, "share_machines")) }.getOrNull()
@@ -965,6 +969,7 @@ class Store(private val context: Context) {
     ): Boolean {
         val c = connections[key.server] ?: return false.also { lastError = "Not connected" }
         return try {
+            wakeIfCloud(key.server)
             var item = decodeOrNull<SessionItem>(c.call("get_session_by_id", jsonOf("sessionId" to key.id, "turns" to 0)).ok)
                 ?: throw WainError("Session not found")
             setItem(key, merged(key, item))
@@ -1182,6 +1187,7 @@ class Store(private val context: Context) {
                 cloneProgress[server] = cloneProgress[server].orEmpty() + (p.slug to p.line)
             }
             "machines_shared" -> decodeOrNull<Sharing>(payload)?.let { share(server, it.machines) }
+            "cloud_task_step" -> decodeOrNull<com.wainhq.wain.model.CloudStepEvent>(payload)?.let { cloud.heard(it) }
             "session_created", "session_changed" -> decodeOrNull<SessionItem>(payload)?.let { item ->
                 SessionKey(server, item.sessionId).let { announced[it] = (announced[it] ?: 0) + 1 }
                 dropStalePick(SessionKey(server, item.sessionId), item)

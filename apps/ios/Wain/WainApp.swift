@@ -122,7 +122,7 @@ struct RootView: View {
                 case .add(let link, let scan): AddServerView(link: link, scanFirst: scan)
                 case .machines: MachinesSheet()
                 case .usage: UsageSheet()
-                case .newTask: NewTaskSheet { nav.open(.session($0)) }
+                case .newTask: NewTaskSheet { nav.open($0) }
                 // Each swaps the sheet for another rather than stacking one on it.
                 case .newBot: TemplateSheet(scratch: { nav.sheet = .newBotForm }, machines: { nav.sheet = .machines }) { server, bot in
                     nav.tab = .bots

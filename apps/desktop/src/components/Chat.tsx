@@ -8,6 +8,8 @@ import { IssueCardChatContext } from "@/components/chat/IssueCard";
 import { MergeCardChatContext } from "@/components/chat/MergeCard";
 import ApiRetryIndicator from "@/components/chat/ApiRetryIndicator";
 import PermissionRequest from "@/components/chat/PermissionRequest";
+import CloudStartCard, { ErrorDot } from "@/components/chat/CloudStart";
+import { useCloudDisk, useCloudStart } from "@/lib/cloud";
 import QueuedMessages from "@/components/chat/QueuedMessages";
 import QuestionRequest from "@/components/chat/QuestionRequest";
 import LoginRequest from "@/components/chat/LoginRequest";
@@ -38,11 +40,13 @@ import { isProvisional, rowId } from "@/lib/provisional";
 import { dropOlder, loadOlder } from "@/lib/olderPages";
 import { readerReactions } from "@/lib/reactions";
 import { issueStarts, startsKey } from "@/lib/issueCard";
-import { invoke } from "@/lib/transport";
+import { invoke, serverOfPath } from "@/lib/transport";
 import type { Bot, SessionSnapshot } from "@/types/events";
 
 type ChatProps = {
   session: SessionSnapshot | null;
+  /// Starts a Cloud task's machine again after its start failed.
+  onRetryCloud?: (sessionId: string) => void;
   onOpenSubagent: (id: string) => void;
   /// Opens the session that relayed a prompt into this one, for the avatar a
   /// `wain send` message draws. Selecting the session is all it does — the same
@@ -235,6 +239,7 @@ function selectInlineCode(e: React.MouseEvent) {
 
 export default function Chat({
   session,
+  onRetryCloud,
   onOpenSubagent,
   onOpenSession,
   onOpenSubagentPanel,
@@ -484,17 +489,27 @@ export default function Chat({
   // time this component did, whatever had changed. Both hosts are the last
   // turn or nothing, which is what lets one element serve.
   const previewShown = !!streamingTurn;
-  const orbShown = !!waitingTurn;
+  // A Cloud task's start stands where the orb would: nothing is thinking yet.
+  const cloudStart = useCloudStart(sessionId);
+  const diskFull = useCloudDisk(session ? serverOfPath(session.cwd) : null, active);
+  const orbShown = !!waitingTurn && !cloudStart;
   const orbTokens = working?.tokens ?? 0;
   const liveFooter = useMemo(
     () =>
-      sessionId && (previewShown || orbShown) ? (
+      sessionId && (previewShown || orbShown || cloudStart) ? (
         <>
           {previewShown && <StreamingPreview sessionId={sessionId} />}
           {orbShown && <WorkingIndicator tokens={orbTokens} />}
+          {cloudStart && (
+            <CloudStartCard
+              start={cloudStart}
+              harness={cloudStart.harness}
+              onRetry={() => onRetryCloud?.(cloudStart.sessionId)}
+            />
+          )}
         </>
       ) : undefined,
-    [sessionId, previewShown, orbShown, orbTokens],
+    [sessionId, previewShown, orbShown, orbTokens, cloudStart, onRetryCloud],
   );
 
   const sent = useMemo(() => session?.events.filter(isProvisional).length ?? 0, [session?.events]);
@@ -939,6 +954,13 @@ export default function Chat({
                 />
               </div>
             ))}
+
+            {diskFull && (
+              <div className="flex items-center gap-2 py-0.5">
+                <ErrorDot className="size-4" />
+                <p className="min-w-0 text-tool text-foreground">{diskFull}</p>
+              </div>
+            )}
 
             {cards.map((ask) =>
               ask.type === "secret_requested" ? (

@@ -28,6 +28,7 @@ The Wain desktop app, on Mac, Linux and Windows, and its background server send 
 - That a session started: which agent, model, effort and permission mode, and whether it runs in a worktree, on another server, or for a bot or a routine.
 - Which features get used, by name: dictation, forking, merging a pull request, opening the browser, and the like.
 - That a bot or a routine was created.
+- That a [Cloud task](/using-wain/cloud) started, by machine size and by where it was started (the desktop app, the command line, an iPhone, an iPad or an Android phone); that one failed to start, by why (such as no plan, or the clone failing); and how long a paused machine took to wake. Never the repository, the organization, or anything the task did.
 - That Wain notified you, by kind (a question, a message, ready to merge, a failure) and by where it showed (a banner, Wain Island, a card in the window, a phone alert); how many events it kept quiet each hour, counted by why; and that a bot changed a chat's notifications, by the setting it chose. Never what the notification said or which chat it was about.
 - The app's version, your operating system and your processor type.
 
@@ -122,6 +123,23 @@ Change your name and username in your account settings on wainhq.com. To delete 
 
 You can ask us for a copy of what your account holds, to correct it, or to delete it, by writing to [support@wainhq.com](mailto:support@wainhq.com). We answer within 30 days. If you live in the EU or the UK, you can also complain to your data protection authority.
 
+### Wain Cloud billing
+
+When an org buys Wain Cloud on its Billing page, wainhq.com keeps:
+
+| What | Why |
+|---|---|
+| The org's plan, its month, its credit, and what its Cloud machines spent, by machine size | To show the balance and stop at $0. |
+| Each payment: when, what it bought, and the amount | For the Billing page's receipts, and to take back what a refund or dispute reverses. |
+| Who started each checkout, and which version of the [Cloud terms](/reference/cloud-terms) they accepted, and when | So the record shows who accepted the terms. |
+| Which billing warnings went out, and when | So each goes out once. |
+
+Payments are taken by [Dodo Payments](https://dodopayments.com), the merchant of record. Your card number goes to Dodo, never to us; the Billing page shows the card's network, last four digits and expiry, read from Dodo. Dodo keeps the org's billing name, email address and country, sends the receipts, and charges tax.
+
+Billing warnings are emailed to the people who manage the org, and to members whose Cloud machines paused or are about to be deleted.
+
+wainhq.com also counts, anonymously and with no org, person or amount attached: checkouts started and purchases, by kind, plan and credit pack size; plan changes, by plan; billing warnings sent, by kind (80%, credit taking over, $0, 7 days and 1 day before deletion); orgs that bought a plan or credit after a deletion warning; and deletions after 30 days, by how many tasks.
+
 ## Wain for iPhone, iPad and Android
 
 The phone apps have no account. They connect to the machines you pair, directly or through Remote access, to wainhq.com for alerts, to Wain's GitHub repository to see whether a paired machine runs an older Wain than the newest one, and to PostHog for the [usage data and crash reports](#on-iphone-ipad-and-android) you can turn off in **Settings → Privacy**.
@@ -160,6 +178,7 @@ Dictation runs on your own machines. Your voice never leaves them: a recording g
 - **netcup**, in Austria, hosts wainhq.com, these docs and the database that holds Wain accounts, on a server we run.
 - **Contabo**, in Germany, hosts the mail server for wainhq.com addresses, on a server we run. Mail you send to support@wainhq.com is kept there.
 - **PostHog**, in the US, receives the usage data and crash reports described above, and the website's counts.
+- **Dodo Payments** takes Wain Cloud payments as the merchant of record: cards, receipts, tax and the customer portal.
 - **GitHub** and **Google** sign you in, when you choose them. GitHub also hosts Wain's source code and releases, and, through the Wain GitHub App, gives Wain Cloud machines access to the repos an org connects.
 - **Apple** and **Google** deliver [phone alerts](#phone-alerts), through Apple Push Notification service and Firebase Cloud Messaging.
 - **Google's ML Kit** reads the pairing QR code in the Android app, and sends Google its own diagnostics.

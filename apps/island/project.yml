@@ -26,6 +26,7 @@ targets:
       - path: ../ios/Wain/BotAvatar.swift
       - path: ../ios/Wain/Connection.swift
       - path: ../ios/Wain/Store.swift
+      - path: ../ios/Wain/CloudTask.swift
       - path: ../ios/Wain/ServerBrowser.swift
       - path: ../ios/Wain/Transcript.swift
       - path: ../ios/Wain/BotTranscript.swift
@@ -68,6 +69,7 @@ targets:
       - path: ../ios/Wain/BotAvatar.swift
       - path: ../ios/Wain/Connection.swift
       - path: ../ios/Wain/Store.swift
+      - path: ../ios/Wain/CloudTask.swift
       - path: ../ios/Wain/ServerBrowser.swift
       - path: ../ios/Wain/Transcript.swift
       - path: ../ios/Wain/BotTranscript.swift

@@ -670,6 +670,30 @@ pub enum AgentEventPayload {
         by_user: bool,
     },
 
+    /// The agent ran a command in one of the session's terminals with
+    /// `wain terminal run` (#270). Drawn as a row that opens the terminal; its
+    /// end lands as [`TerminalCommandEnded`](Self::TerminalCommandEnded) with
+    /// the same `command_id`.
+    TerminalCommand {
+        command_id: String,
+        terminal_id: String,
+        /// The terminal's name when it ran: the row outlives a rename.
+        terminal: String,
+        command: String,
+    },
+    TerminalCommandEnded {
+        command_id: String,
+        terminal_id: String,
+        /// Where the shell said: a shell without integration reports none.
+        exit_code: Option<i32>,
+        /// Stopped from Wain or with Ctrl-C.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        stopped_by: Option<String>,
+    },
+
     /// The agent moved the checkout's git state or a pull request mid-turn —
     /// Claude Code's `vcs_state_changed` and `code_change_published`. Tells the
     /// handoff row, and with `pull_request` the PR tab and sidebar marks, to

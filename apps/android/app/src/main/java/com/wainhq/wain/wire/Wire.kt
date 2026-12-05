@@ -174,7 +174,12 @@ data class Project(
 @Serializable
 data class Sharing(val on: Boolean = false, val machines: List<Machine> = emptyList()) {
     @Serializable
-    data class Machine(val id: String, val name: String)
+    data class Machine(
+        val id: String,
+        val name: String,
+        /** Set where the machine is a Wain Cloud task's own, by its `cloud_machines` id (#256). */
+        val cloud: String? = null,
+    )
 }
 
 @Serializable

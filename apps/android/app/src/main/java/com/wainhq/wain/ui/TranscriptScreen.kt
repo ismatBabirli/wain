@@ -48,10 +48,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.cardAsks
+import com.wainhq.wain.store.cloudMachine
+import com.wainhq.wain.store.loadCloudMachines
 import com.wainhq.wain.model.TurnPrompt
 import com.wainhq.wain.model.buildTurns
 import com.wainhq.wain.model.plural
@@ -236,7 +240,16 @@ private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit)
         IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
         Column(Modifier.weight(1f)) {
             BellTitle(item?.title?.ifEmpty { "Untitled" } ?: "", store.chatSetting(key.server, key.id, store.bot(key)?.id), Wain.Font.headline)
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            val machine = store.cloudMachine(key.server)
+            // A Cloud task names its machine's state, never an offline mark; the line opens the machine.
+            if (machine != null) {
+                var sheet by remember { mutableStateOf(false) }
+                val parent = store.servers.firstOrNull { it.id == key.server }?.via?.parent
+                LaunchedEffect(machine) { store.loadCloudMachines(parent) }
+                CloudLine(CloudText.state(store.cloud.machines[machine], store.cloud.waking[machine]),
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { sheet = true }.testTag("cloudMachine"))
+                if (sheet) CloudMachineSheet(machine, parent) { sheet = false }
+            } else Row(verticalAlignment = Alignment.CenterVertically) {
                 if (item != null) {
                     Icon(Icons.Filled.Folder, null, Modifier.size(11.dp), tint = Wain.tertiary)
                     Text(" ${item.project}", style = Wain.Font.footnote.copy(color = Wain.tertiary), maxLines = 1)

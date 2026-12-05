@@ -21,11 +21,12 @@ mod secret;
 mod login;
 mod transcription;
 mod setup;
+mod terminal;
 mod upload;
 use draft::DraftCommand;
 use wain_proto::{
     encode_line, AddVideo, AttachSession, BrowserAction, MergeCard, IssueCard, BrowserRequest, CreateSession, Envelope, Get, Is, IssueInput,
-    LinkIssues, ListSessions, Locator, OnMachine, RenameSession, Request, Response, SendMessage, SessionRef,
+    CloudPick, LinkIssues, ListSessions, Locator, OnMachine, RenameSession, Request, Response, SendMessage, SessionRef,
     React, SessionSummary, SetAside, SetModel, SetNeed, SettleSession, ShareAction, ShareRequest,
 };
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -90,6 +91,12 @@ enum Command {
     Notify(notify::NotifyCommand),
     /// Drive this session's browser: open pages, read them, click and type.
     Browser(BrowserCommand),
+    /// Use this session's terminals, which the user sees too: read them, run
+    /// commands, type, wait, stop.
+    // Hidden until the app draws terminals (#270), so no agent opens one the
+    // user cannot see.
+    #[command(arg_required_else_help = true, hide = true)]
+    Terminal(terminal::TerminalArgs),
     /// Put a video where this session's chat plays it.
     #[command(subcommand, arg_required_else_help = true)]
     Video(VideoCommand),
@@ -345,6 +352,16 @@ struct New {
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
 
+    /// With --machine cloud: the machine's size, 2cpu-4gb, 4cpu-8gb or
+    /// 8cpu-16gb. Defaults to the size last picked, then 4cpu-8gb.
+    #[arg(long, value_name = "SIZE")]
+    size: Option<String>,
+
+    /// With --machine cloud: the organization that pays, by name, where two
+    /// of yours hold the repo. Defaults to the one picked last for it.
+    #[arg(long, value_name = "NAME")]
+    org: Option<String>,
+
     /// Keep the session out of the sidebar. It shows only in the calling
     /// session's crew, where the user can still open it or show it in the
     /// sidebar. Needs a calling session.
@@ -599,6 +616,7 @@ fn run() -> Result<(), String> {
         Command::Notify(command) => notify::run(command),
         Command::Transcription(command) => transcription::run(command),
         Command::Browser(args) => browser(args),
+        Command::Terminal(args) => terminal::run(args),
         Command::Video(VideoCommand::Add(args)) => add_media(args.file, args.name, args.session, false),
         Command::Image(ImageCommand::Add(args)) => add_media(args.file, args.name, args.session, true),
         Command::Share(args) => share(args),
@@ -638,6 +656,10 @@ fn machine_refusal(command: &Command) -> Option<String> {
         // A server reached over SSH is where models are managed from afar.
         | Command::Transcription(_) => None,
         Command::Bot(command) => bot::machine_refusal(command),
+        // A session's terminals are on its own machine, which the call reaches
+        // on its own; and Claude Code's allow rule for `--machine` must not
+        // reach `terminal run`, which asks.
+        Command::Terminal(_) => Some("wain terminal acts on the calling session's own machine: drop --machine".into()),
         // These act on this machine, or on nothing a server answers.
         _ => Some("--machine takes session, draft, issue, browser, share, bot and transcription commands".into()),
     }
@@ -706,6 +728,10 @@ fn session(command: SessionCommand) -> Result<(), String> {
 }
 
 fn new(args: New) -> Result<(), String> {
+    let cloud = (args.size.is_some() || args.org.is_some()).then(|| CloudPick { size: args.size, org: args.org });
+    if cloud.is_some() && MACHINE.get().map(String::as_str) != Some("cloud") {
+        return Err("--size and --org take --machine cloud".into());
+    }
     let request = Request::CreateSession(CreateSession {
         prompt: args.prompt,
         project_path: resolve_project(args.project),
@@ -726,7 +752,7 @@ fn new(args: New) -> Result<(), String> {
         permission_mode: args.permission_mode,
     });
 
-    match send(request)? {
+    match send_with(request, cloud)? {
         Response::Created { session, base_ref, warning } => {
             // The id alone on stdout, so `$(wain session new …)` captures something
             // usable; everything a human wants goes to stderr beside it.
@@ -1501,9 +1527,14 @@ fn on_machine(session: &SessionSummary) -> String {
 /// One request, one response, connection closed. With `--machine` the request
 /// rides inside `on_machine`, and this machine's server carries it there.
 fn send(request: Request) -> Result<Response, String> {
+    send_with(request, None)
+}
+
+/// [`send`], with a `--machine cloud` task's size and payer.
+fn send_with(request: Request, cloud: Option<CloudPick>) -> Result<Response, String> {
     let endpoint = wain_proto::endpoint().ok_or("could not work out where Wain is listening")?;
     let request = match MACHINE.get() {
-        Some(machine) => Request::OnMachine(OnMachine { machine: machine.clone(), request: Box::new(request) }),
+        Some(machine) => Request::OnMachine(OnMachine { machine: machine.clone(), request: Box::new(request), cloud }),
         None => request,
     };
     send_to(&endpoint, request)
@@ -2144,6 +2175,7 @@ mod tests {
             &["wain", "--machine", "vps", "bot", "send", "--ask", "Ops", "hi"],
             &["wain", "--machine", "vps", "bot", "rename", "Ops", "Release"],
             &["wain", "--machine", "vps", "bot", "new", "Ops", "--group", "Wain"],
+            &["wain", "--machine", "vps", "bot", "new", "Designer", "--size", "2cpu-4gb", "--org", "Plorigo"],
             &["wain", "--machine", "vps", "bot", "group", "Ops", "Wain"],
             &["wain", "--machine", "vps", "bot", "group", "Ops", "--none"],
             &["wain", "--machine", "vps", "bot", "rm", "Ops"],
