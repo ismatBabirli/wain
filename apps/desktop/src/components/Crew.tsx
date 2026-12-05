@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import PermissionRequest from "@/components/chat/PermissionRequest";
 import QuestionRequest from "@/components/chat/QuestionRequest";
 import LoginRequest from "@/components/chat/LoginRequest";
+import { TaskSignInCard } from "@/components/chat/CloudStart";
 import { SecretCard } from "@/components/chat/SecretRequest";
 import type { PaneChat } from "@/components/SplitView";
 import type { PaneState } from "@/hooks/useSessions";
@@ -175,6 +176,8 @@ function PendingCard({
           app={ask.app}
           task={ask.task}
         />
+      ) : ask.type === "agent_sign_in_requested" ? (
+        <TaskSignInCard chatId={sessionId} requestId={ask.requestId} harness={ask.harness} task={ask.task} />
       ) : ask.type === "questions_asked" ? (
         // `autoFocus` off: this card arrives in a column the reader was not
         // looking at, and taking the caret would put their next keystroke in

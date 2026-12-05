@@ -3,7 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { LogIn } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
-import { SignedInLine } from "@/components/chat/CloudStart";
+import { SignedInLine, SignInGlyph } from "@/components/chat/CloudStart";
 import CloudBotLineRow from "@/components/chat/CloudBotLine";
 import Reasoning from "@/components/chat/Reasoning";
 import ToolCall from "@/components/chat/ToolCall";
@@ -21,10 +21,12 @@ import { cloudLineKind } from "@/lib/cloudBots";
 import { lostParts } from "@/lib/cloudGithub";
 import { restartLine } from "@/lib/restartCut";
 import { cloudServer, serverName } from "@/lib/servers";
-import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer } from "@/lib/transcript";
+import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer, drawsSignInAnswer } from "@/lib/transcript";
 import { invoke, LOCAL, serverOfSession } from "@/lib/transport";
 import { cn } from "@/lib/utils";
-import type { AgentEvent, Bot, FileEdit, SecretTask, ToolResult } from "@/types/events";
+import { SIGN_IN_NAME } from "@/lib/cloudAccounts";
+import { AGENT_LABELS } from "@/lib/model";
+import type { AgentEvent, Bot, FileEdit, Harness, SecretTask, ToolResult } from "@/types/events";
 
 /// A quiet single line for the events that are context rather than content.
 function Notice({
@@ -199,6 +201,23 @@ function SecretKey() {
   return <KeyIcon className="mr-1 size-3.5 shrink-0" aria-hidden />;
 }
 
+/// How a bot's Cloud sign-in card closed, in its chat: started, or declined.
+export function TaskSignInLine({ harness, outcome, task }: { harness: Harness; outcome: string; task: SecretTask }) {
+  const parties = useSecretParties();
+  const name = SIGN_IN_NAME[harness] ?? AGENT_LABELS[harness];
+  const chip = <SecretChip party={{ id: task.sessionId, title: task.title, machine: task.machine }} open={parties.open} />;
+  return (
+    <div className="flex max-w-full items-center gap-0.5 self-start text-ui text-muted-foreground">
+      <SignInGlyph className="mr-1 size-3.5" />
+      <span className="shrink-0">
+        {outcome === "declined" ? `Didn't sign in to ${name} for` : outcome === "failed" ? "Couldn't start" : `Signed in to ${name} ·`}
+      </span>
+      {chip}
+      {outcome === "started" && <span className="shrink-0">started</span>}
+    </div>
+  );
+}
+
 function SecretChip({ party, open }: { party: Party; open: (party: Party, alone: boolean) => void }) {
   return <PartyChip parties={[party]} onClick={(e) => open(party, isModClick(e))} />;
 }
@@ -361,6 +380,15 @@ export default function EventRow({
     case "browser_login_answered":
       return drawsLoginAnswer(payload.outcome) ? (
         <LoginAnswer sessionId={event.sessionId} site={payload.site} outcome={payload.outcome} task={payload.task} />
+      ) : null;
+
+    // The card itself is drawn under the transcript, as a login card is.
+    case "agent_sign_in_requested":
+      return null;
+
+    case "agent_sign_in_answered":
+      return drawsSignInAnswer(payload.outcome) ? (
+        <TaskSignInLine harness={payload.harness} outcome={payload.outcome} task={payload.task} />
       ) : null;
 
     case "notice": {

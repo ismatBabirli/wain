@@ -4433,6 +4433,14 @@ function App() {
       setViewTabs((prev) => ({ ...prev, [id]: "chat" }));
       void handleSelectSessionIndexItem(id);
     },
+    showTerminal: (id, terminalId) => {
+      const flip = () => {
+        setTerminalLit((prev) => ({ ...prev, [id]: terminalId }));
+        setViewTabs((prev) => ({ ...prev, [id]: "terminal" }));
+      };
+      if (id === selectedSessionId) return flip();
+      void (selectedBot ? openTask(id) : handleSelectSessionIndexItem(id)).then(flip);
+    },
   };
 
   const paneChat: PaneChat = {

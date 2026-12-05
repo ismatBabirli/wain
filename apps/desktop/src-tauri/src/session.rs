@@ -1711,6 +1711,10 @@ impl SessionManager {
         let issues = &expanded.mentioned;
         let linked_issues = &expanded.linked;
 
+        // No child has ever run for it, so a send would resume nothing.
+        if !is_new_session && crate::cloud_held::holds(session_id) {
+            bail!("This task hasn't started: it waits for the user to sign its agent in on its Cloud machine, or add an API key.");
+        }
         if is_new_session {
             // Refused before anything is written, and that ordering is the
             // whole of it. The index entry lands before spawn on purpose, so a
@@ -2931,6 +2935,9 @@ impl SessionManager {
             AgentEventPayload::SecretRequested { bot: false, group: Some(group), .. } if !crate::secrets::first_of_group(group) => None,
             AgentEventPayload::SecretRequested { bot: false, reason, .. } => Some(("Needs a secret", reason.clone())),
             AgentEventPayload::BrowserLoginRequested { bot: false, what, .. } => Some(("Needs a login", what.clone())),
+            AgentEventPayload::AgentSignInRequested { harness, task, .. } => {
+                Some(("Needs a sign-in", format!("Sign in to {} for {}", crate::cloud_agents::sign_in_name(*harness), task.title)))
+            }
             _ => None,
         };
         if let Some((label, body)) = ask {
@@ -2990,6 +2997,7 @@ impl SessionManager {
     pub async fn settle(&self, session_id: &str) -> Result<()> {
         crate::secrets::forget(session_id).await;
         crate::browser_ask::forget(session_id).await;
+        crate::cloud_held::forget(session_id).await;
         // Before the worktree goes: a shell in it would hold the folder.
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::end_session(session_id).await;

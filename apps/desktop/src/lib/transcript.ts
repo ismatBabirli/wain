@@ -110,17 +110,21 @@ export type LoginRequestedPayload = Extract<
   { type: "browser_login_requested" }
 >;
 
+export type SignInRequestedPayload = Extract<AgentEvent["payload"], { type: "agent_sign_in_requested" }>;
+
 /// Something the agent is blocked on until the user answers. The first two
 /// arrive on the same channel, share a `requestId` space, and are retired by
 /// the same `permission_decided`, so splitting them would mean two pending
 /// sets that have to stay ordered against each other. A secret card is
 /// logged and retired by its own `secret_answered`, so it outlives its turn,
-/// and a login card by its `browser_login_answered` the same way.
+/// and a login card by its `browser_login_answered` the same way, as is a
+/// bot's Cloud sign-in card by its `agent_sign_in_answered`.
 export type PendingAsk =
   | PermissionRequestPayload
   | QuestionsAskedPayload
   | SecretRequestedPayload
-  | LoginRequestedPayload;
+  | LoginRequestedPayload
+  | SignInRequestedPayload;
 
 export function isToolGroup(item: WorkItem): item is ToolGroup {
   return "kind" in item && item.kind === "tool_group";
@@ -381,6 +385,7 @@ const RENDERS = new Set([
   "notice",
   "secret_answered",
   "browser_login_answered",
+  "agent_sign_in_answered",
   "restart_cut",
   "notify_set",
   "cloud_github_lost",
@@ -398,11 +403,17 @@ export function drawsLoginAnswer(outcome: string): boolean {
   return outcome === "done" || outcome === "declined";
 }
 
+/// A Cloud sign-in card for a task settled meanwhile closes silently.
+export function drawsSignInAnswer(outcome: string): boolean {
+  return outcome === "started" || outcome === "declined" || outcome === "failed";
+}
+
 /// A secret's line: a closed card, or a task's ask its bot's chat on another
 /// machine answers. Never folded behind tool calls.
 function drawsSecretLine(payload: AgentEvent["payload"]): boolean {
   if (payload.type === "secret_answered") return drawsSecretAnswer(payload.outcome);
   if (payload.type === "browser_login_answered") return drawsLoginAnswer(payload.outcome);
+  if (payload.type === "agent_sign_in_answered") return drawsSignInAnswer(payload.outcome);
   return (payload.type === "secret_requested" || payload.type === "browser_login_requested") && !!payload.bot;
 }
 
@@ -423,7 +434,8 @@ export function rendersRow(item: WorkItem): boolean {
     payload.type === "secret_answered" ||
     payload.type === "secret_requested" ||
     payload.type === "browser_login_answered" ||
-    payload.type === "browser_login_requested"
+    payload.type === "browser_login_requested" ||
+    payload.type === "agent_sign_in_answered"
   )
     return drawsSecretLine(payload);
   return RENDERS.has(payload.type);
@@ -953,10 +965,12 @@ function build(
     if (
       event.payload.type === "permission_decided" ||
       event.payload.type === "secret_answered" ||
-      event.payload.type === "browser_login_answered"
+      event.payload.type === "browser_login_answered" ||
+      event.payload.type === "agent_sign_in_answered"
     ) {
       asks.delete(event.payload.requestId);
     }
+    if (event.payload.type === "agent_sign_in_requested") asks.set(event.payload.requestId, event.payload);
     // A task's ask of its bot on another machine is that chat's card, not this one's.
     if ((event.payload.type === "secret_requested" || event.payload.type === "browser_login_requested") && !event.payload.bot)
       asks.set(event.payload.requestId, event.payload);
