@@ -235,6 +235,9 @@ pub struct TerminalInfo {
     pub end: u64,
     /// Whether the shell reports its commands (zsh, bash, fish, PowerShell).
     pub integrated: bool,
+    /// An agent's own sign-in on a Wain Cloud machine (#257): the reader's
+    /// alone, kept on no disk and out of the agent's reach.
+    pub private: bool,
 }
 
 /// What survives this process, beside the output log.
@@ -266,6 +269,9 @@ struct Meta {
     last_command: Option<String>,
     cols: u16,
     rows: u16,
+    /// Never written, so a private terminal leaves nothing to load back.
+    #[serde(skip)]
+    private: bool,
 }
 
 /// Where the reader's line begins, as the shell's `133;B` left the screen.
@@ -455,6 +461,7 @@ impl Inner {
             driver: self.driver.clone(),
             end: self.end,
             integrated: self.integrated,
+            private: self.meta.private,
         }
     }
 
@@ -812,7 +819,25 @@ fn whole_end(bytes: &[u8]) -> usize {
 }
 
 impl Term {
-    fn info(&self) -> TerminalInfo {
+    /// Waits on a private sign-in's output (#257): `check` is handed the raw
+    /// output so far and how the program ended, if it has, and the wait ends
+    /// on its first answer.
+    pub async fn watch<T>(&self, mut check: impl FnMut(&[u8], Option<&Ended>) -> Option<T>) -> T {
+        loop {
+            let next = self.changed.notified();
+            tokio::pin!(next);
+            next.as_mut().enable();
+            {
+                let inner = lock(&self.inner);
+                if let Some(answer) = check(&inner.ring, inner.meta.ended.as_ref()) {
+                    return answer;
+                }
+            }
+            next.await;
+        }
+    }
+
+    pub fn info(&self) -> TerminalInfo {
         lock(&self.inner).info(&self.id)
     }
 
@@ -873,6 +898,9 @@ impl Term {
     /// Writes the meta off the async threads, reading it under `disk` so the
     /// newest always lands last and nothing lands once the terminal is removed.
     fn save(self: &Arc<Self>) {
+        if lock(&self.inner).meta.private {
+            return;
+        }
         let term = self.clone();
         tokio::task::spawn_blocking(move || {
             let removed = lock(&term.disk);
@@ -956,6 +984,11 @@ fn of_session(session_id: &str) -> Vec<Arc<Term>> {
     terms
 }
 
+/// A session's terminals the agent may see: all but a private sign-in.
+fn shared(session_id: &str) -> Vec<Arc<Term>> {
+    of_session(session_id).into_iter().filter(|t| !lock(&t.inner).meta.private).collect()
+}
+
 /// Every terminal here, for `live_state`.
 pub fn infos() -> Vec<TerminalInfo> {
     let mut all: Vec<TerminalInfo> = lock(&TERMS).values().map(|t| t.info()).collect();
@@ -1025,7 +1058,7 @@ impl Term {
         let mut screen = vt100::Parser::new(rows, cols, 1000);
         screen.process(&ring);
         let end = start + ring.len() as u64;
-        let log = log_path(&meta.id).and_then(|p| open_log(&p));
+        let log = if meta.private { None } else { log_path(&meta.id).and_then(|p| open_log(&p)) };
         let log_len = log.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
         Term {
             id: meta.id.clone(),
@@ -1082,8 +1115,6 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
     if by == Who::Agent {
         crate::analytics::track("feature_used", json!({ "feature": "terminal_open", "by": "agent" }));
     }
-    let taken: Vec<u32> = mine.iter().map(|t| lock(&t.inner).meta.number).collect();
-    let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
     let cwd = [&item.cwd, &item.project_path]
         .into_iter()
         .find(|p| !p.is_empty() && std::path::Path::new(p).is_dir())
@@ -1092,8 +1123,27 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
         .context("this session's folder is gone")?;
     let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
     let (cols, rows) = (cols.clamp(10, 500), rows.clamp(2, 300));
-    let id = uuid::Uuid::now_v7().to_string();
     let spawned = pty::spawn(&cwd, cols, rows, session_id).await?;
+    Ok(launch(session_id, by, name, cwd, (cols, rows), spawned, false))
+}
+
+/// Runs one program on a pty of its own, as the reader's private terminal in
+/// `session_id`'s tab row: an agent's own sign-in on a Wain Cloud machine
+/// (#257). Its output stays in memory, never on disk, the agent's `wain
+/// terminal` never sees it, and a restart forgets it. The session need not be
+/// on this machine yet, since a Cloud task's first prompt waits on the
+/// sign-in; the id only says whose tab it draws in.
+pub async fn open_private(session_id: &str, cwd: &str, program: portable_pty::CommandBuilder) -> Result<Arc<Term>> {
+    let (cols, rows) = DEFAULT_SIZE;
+    let spawned = pty::spawn_program(program, cwd, cols, rows).await?;
+    Ok(launch(session_id, Who::User, None, cwd.to_string(), (cols, rows), spawned, true))
+}
+
+/// Registers a spawned pty as a terminal and starts its loops.
+fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, rows): (u16, u16), spawned: pty::Spawned, private: bool) -> Arc<Term> {
+    let taken: Vec<u32> = of_session(session_id).iter().map(|t| lock(&t.inner).meta.number).collect();
+    let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+    let id = uuid::Uuid::now_v7().to_string();
     let meta = Meta {
         id: id.clone(),
         session_id: session_id.to_string(),
@@ -1111,6 +1161,7 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
         last_command: None,
         cols,
         rows,
+        private,
     };
     let pty::Spawned { master, reader, writer, child, pid } = spawned;
     let (input, inputs) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -1131,7 +1182,7 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
         finish(&waiter, EndReason::Exit, code);
     });
     term.changed();
-    Ok(term)
+    term
 }
 
 async fn pump(term: Arc<Term>, mut chunks: tokio::sync::mpsc::Receiver<Vec<u8>>) {
@@ -1255,7 +1306,7 @@ async fn stop(term: &Arc<Term>, by: Stopper, typed: bool) -> Result<String> {
 /// Stopping the agent's turn stops the command it is waiting on in that turn,
 /// never one it left running on purpose (#270, decision 3).
 pub fn turn_stopped(session_id: &str) {
-    for term in of_session(session_id) {
+    for term in shared(session_id) {
         let waited = {
             let inner = lock(&term.inner);
             inner.waits > 0 && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
@@ -1733,7 +1784,7 @@ fn answer(output: impl Into<String>, data: Value) -> Response {
 /// Finds the terminal a verb names: a number, a name, an id or its start, or
 /// with none the one the agent used last, or the session's only one.
 fn find(session_id: &str, which: Option<&str>) -> Result<Arc<Term>> {
-    let terms = of_session(session_id);
+    let terms = shared(session_id);
     if let Some(which) = which.map(str::trim).filter(|w| !w.is_empty()) {
         let w = which.trim_start_matches('#');
         let lower = w.to_lowercase();
@@ -2050,7 +2101,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
     let session = session_id.as_str();
     match request.action {
         TerminalAction::List => {
-            let infos: Vec<TerminalInfo> = of_session(session).iter().map(|t| t.info()).collect();
+            let infos: Vec<TerminalInfo> = shared(session).iter().map(|t| t.info()).collect();
             let text = if infos.is_empty() {
                 "No terminals. Open one with `wain terminal new`.".to_string()
             } else {
@@ -2096,7 +2147,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                 (false, Some(t)) => find(session, Some(&t))?,
                 (false, None) => match find(session, None) {
                     Ok(t) => t,
-                    Err(_) if of_session(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
+                    Err(_) if shared(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
                         open(session, Who::Agent, name, None).await?
                     }
                     Err(e) => return Err(e),

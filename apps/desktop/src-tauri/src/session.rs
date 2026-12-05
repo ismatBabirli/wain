@@ -4542,6 +4542,7 @@ async fn deliver_prompt(
         app.emit("agent_event", &event)?;
         append_session_event(session_id, event).await?;
     }
+    let counter = seq;
     let seq = seq.fetch_add(1, Relaxed);
     let wain = crate::bots::take_wain_prompt(session_id, prompt);
     crate::bots::learn::note_prompt(session_id, prompt, from.as_ref(), wain);
@@ -4589,6 +4590,15 @@ async fn deliver_prompt(
     app.emit("agent_event", &agent_event)?;
 
     append_session_event(session_id, agent_event).await?;
+
+    // The reader signed the agent in on this Wain Cloud machine for this very
+    // prompt (#257), which waited on it.
+    if crate::cloud_agents::take_signed_in(session_id) {
+        let payload = AgentEventPayload::AgentSignedIn { harness };
+        let event = AgentEvent::mint(session_id.to_string(), harness, counter.fetch_add(1, Relaxed), None, None, payload);
+        app.emit("agent_event", &event)?;
+        append_session_event(session_id, event).await?;
+    }
 
     // Logged, not sent: the caller holds the text and opens the turn itself.
     if !send {

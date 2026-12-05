@@ -384,6 +384,7 @@ const RENDERS = new Set([
   "restart_cut",
   "notify_set",
   "cloud_github_lost",
+  "agent_signed_in",
   "terminal_command",
 ]);
 
@@ -748,6 +749,7 @@ function groupTurns(events: AgentEvent[], subagentIds: Set<string>): Turn[] {
       event.payload.type === "issue_card" ||
       event.payload.type === "restart_cut" ||
       event.payload.type === "cloud_github_lost" ||
+      event.payload.type === "agent_signed_in" ||
       drawsSecretLine(event.payload)
     ) {
       current.cards.push(event);

@@ -17,6 +17,18 @@ The task opens at once and shows its start in three steps: "Making the machine",
 
 If a step fails, the task says why in one line and offers **Retry**. Your message is kept, and Retry tries again.
 
+## Sign in to the agent
+
+A Cloud machine starts signed in to nothing. If you have added an API key in [Settings → Cloud → Your accounts](/settings/cloud#your-accounts), the agent uses it. If not, the task asks you to sign in once its machine is ready: **Sign in to Claude**, or **Sign in to Codex**, under your first message, which reads "Sends once you sign in to Claude".
+
+- **Sign in with Claude** opens the agent's own sign-in in the task's **Terminal** tab, and its page in your browser. Sign in there, and paste the code it gives you into the terminal. For Codex, **Sign in with ChatGPT** shows a link and a code in the terminal to enter at OpenAI; you may need to turn on device code sign-in in ChatGPT's settings first.
+- **Use an API key** adds a key instead, and sends your message once it is saved.
+- **×** leaves it: the task reads "Not signed in to Claude" and your message still waits.
+
+Once you're signed in, your message is sent and the chat says "Signed in to Claude · kept on this machine". The sign-in stays on that machine and goes when the machine is deleted. Wain never sees or keeps it, so a new task's machine asks again. To sign out, click the machine's line in the task's header and pick **Sign out of Claude on this machine**.
+
+While Cloud is picked and you have no key in use, the line under the message box says "You'll sign in to Claude on this machine."
+
 ## While it runs
 
 The task's header names its machine and the machine's state: **Starting**, **Awake**, **Paused**, **Saved**, **Waking**, **Restoring**, **Paused: out of Cloud time**, or **Deleted**. A start that failed reads **Couldn't start**.

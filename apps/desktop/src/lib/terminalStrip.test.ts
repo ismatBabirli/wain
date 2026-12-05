@@ -27,6 +27,7 @@ const base: Term = {
   driver: null,
   end: 0,
   integrated: true,
+  private: false,
   server: "local",
 };
 

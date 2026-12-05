@@ -224,6 +224,44 @@ pub async fn repo_projects(repo: String) -> Result<Value, String> {
     call(&held, reqwest::Method::GET, &format!("/api/app/cloud/projects?repo={repo}"), None, TIMEOUT).await.map_err(|(_, e)| e)
 }
 
+/// The path of one provider's account, for the providers Wain Cloud takes
+/// keys for, so nothing else a client sends reaches the site's path.
+fn account_path(provider: &str) -> Result<String, String> {
+    match provider {
+        "anthropic" | "openai" => Ok(format!("/api/app/cloud/accounts/{provider}")),
+        _ => Err("Wain Cloud takes no API key for that.".into()),
+    }
+}
+
+async fn account_call(method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
+    let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
+    call(&held, method, path, body.as_ref(), TIMEOUT).await.map_err(|(_, e)| e)
+}
+
+/// `cloud_accounts`: Settings → Cloud → Your accounts (#257), `{accounts:
+/// [{provider, name, agent, agentName, key: {last4, addedAt} | null, way}]}`.
+/// The user's own, the same in every org.
+pub async fn accounts() -> Result<Value, String> {
+    account_call(reqwest::Method::GET, "/api/app/cloud/accounts", None).await
+}
+
+/// `cloud_account_save {provider, key}`: Add or Replace an API key, sealed
+/// by the site, which makes it the way Cloud tasks sign in. Passed through,
+/// never kept or logged here.
+pub async fn save_account(provider: String, key: String) -> Result<Value, String> {
+    account_call(reqwest::Method::PUT, &account_path(&provider)?, Some(json!({ "key": key }))).await
+}
+
+/// `cloud_account_way {provider, way}`: "key" or "machine".
+pub async fn account_way(provider: String, way: String) -> Result<Value, String> {
+    account_call(reqwest::Method::PATCH, &account_path(&provider)?, Some(json!({ "way": way }))).await
+}
+
+/// `cloud_account_remove {provider}`: Remove the key.
+pub async fn remove_account(provider: String) -> Result<Value, String> {
+    account_call(reqwest::Method::DELETE, &account_path(&provider)?, None).await
+}
+
 /// One call to the reader's own Boat routes (#260), which are the reader's
 /// alone and name no org.
 async fn boat_call(method: reqwest::Method, rest: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
@@ -297,6 +335,15 @@ mod tests {
         assert_eq!(project_path("3f2c-9a_b").unwrap(), "/3f2c-9a_b");
         assert_eq!(save_project("acme".into(), "p1".into(), json!("install")).await.unwrap_err(), "Nothing to save.");
         assert_eq!(boat_remove(Some("all&x=1".into())).await.unwrap_err(), "Say whether to delete those machines or keep them.");
+    }
+
+    #[tokio::test]
+    async fn only_a_known_provider_reaches_the_accounts_path() {
+        assert_eq!(account_path("anthropic").unwrap(), "/api/app/cloud/accounts/anthropic");
+        assert_eq!(account_path("openai").unwrap(), "/api/app/cloud/accounts/openai");
+        for bad in ["", "xai", "../orgs", "anthropic/x", "openai?x=1"] {
+            assert_eq!(remove_account(bad.into()).await.unwrap_err(), "Wain Cloud takes no API key for that.", "{bad}");
+        }
     }
 
     #[test]

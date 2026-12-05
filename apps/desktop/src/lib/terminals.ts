@@ -125,6 +125,13 @@ export async function openTerminal(sessionId: string, size?: { cols: number; row
   return terms.get(info.id)!;
 }
 
+/// Takes in a terminal a server opened for the reader by another road, a
+/// Wain Cloud sign-in's (#257), ahead of the `terminal_changed` that follows.
+export function adoptTerminal(info: TerminalInfo, server: ServerId) {
+  put(info, server);
+  publish();
+}
+
 /// This window's id, which tells the server one driver from another.
 export const CLIENT = crypto.randomUUID();
 
