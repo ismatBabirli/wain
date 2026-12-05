@@ -145,8 +145,9 @@ private sealed interface Page {
  * to Settings itself, as on iOS.
  */
 @Composable
-fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {}, notifications: () -> Unit = {}, add: () -> Unit) {
-    val pages = remember { mutableStateListOf<Page>(Page.Root).apply { if (focus != null) add(Page.Server(focus)) } }
+fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {}, notifications: () -> Unit = {}, openCloud: Boolean = false, add: () -> Unit) {
+    // Opened on Cloud, back leaves Settings at once: there is no Settings page under it to return to.
+    val pages = remember { mutableStateListOf<Page>(if (openCloud) Page.Cloud else Page.Root).apply { if (focus != null) add(Page.Server(focus)) } }
     fun pop() = if (pages.size > 1) { pages.removeAt(pages.lastIndex); Unit } else back()
     BackHandler(onBack = ::pop)
     LaunchedEffect(Unit) { Releases.refresh() }

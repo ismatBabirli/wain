@@ -36,6 +36,9 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
     var driver: Driver?
     /// Bytes written so far: where the next output starts.
     var end = 0
+    /// A Cloud agent's own sign-in (#257): kept off disk and out of the agent's reach, and
+    /// nothing of it goes into the chat.
+    var isPrivate = false
 
     struct Ended: Decodable, Equatable {
         /// `exit` or `restart`.
@@ -64,6 +67,7 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, sessionId, number, name, customName, openedBy, cwd, createdAt, ended, command, lastCommand, lastExit,
              ports, waiting, needsYou, agent, stopPending, cols, rows, driver, end
+        case isPrivate = "private"
     }
 
     /// Lenient past the id: a field a newer server moves costs that field, never the terminal.
@@ -90,6 +94,7 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
         rows = (try? c.decode(Int.self, forKey: .rows)) ?? 32
         driver = try? c.decodeIfPresent(Driver.self, forKey: .driver)
         end = (try? c.decode(Int.self, forKey: .end)) ?? 0
+        isPrivate = (try? c.decode(Bool.self, forKey: .isPrivate)) ?? false
     }
 
     var isEnded: Bool { ended != nil }
@@ -411,6 +416,9 @@ final class TerminalHub {
     }
 
     func info(_ server: UUID, _ id: String) -> TerminalInfo? { infos[server]?[id] }
+
+    /// A terminal a command answered with, before its first `terminal_changed` lands.
+    func adopt(_ server: UUID, _ t: TerminalInfo) { infos[server, default: [:]][t.id] = t }
 
     /// This phone, as the server tells devices apart: one id, kept.
     static var client: String {

@@ -479,6 +479,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
             is BotItem.CloudLost -> CloudLostLine(item.lost)
             is BotItem.Routine -> RoutinePrompt(item.name, item.prompt)
             is BotItem.Line -> CloudBotLineRow(item.text, item.kind)
+            is BotItem.SignedIn -> SignedInLine(item.harness)
             is BotItem.Sent -> {}
         }
     }

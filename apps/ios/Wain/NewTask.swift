@@ -71,6 +71,10 @@ final class NewTask {
     var cloudRepo: String? = UserDefaults.standard.string(forKey: "new.cloudRepo") {
         didSet { UserDefaults.standard.set(cloudRepo, forKey: "new.cloudRepo") }
     }
+    /// Your Boat picked rather than Wain Cloud (#260); read only while `cloud` is.
+    var boat = UserDefaults.standard.bool(forKey: "new.boat") {
+        didSet { UserDefaults.standard.set(boat, forKey: "new.boat") }
+    }
     /// The size picked here; nil runs the one picked last anywhere, else the default.
     var cloudSize: String?
     /// Who pays, where two orgs hold the repo. The server remembers it once a start uses it.
@@ -91,24 +95,43 @@ final class NewTask {
     /// account Cloud isn't open to, or in no org, keeps no Cloud pick from before.
     var onCloud: Bool {
         guard cloud, bot == nil, let id = store.cloud.server else { return false }
-        return store.serverState[id] == .connected && cloudRow != nil
+        // Your Boat stands while its connection does, whatever the repo: going by the repo's
+        // answer would move `cloudAsk`, which asks again, which could bring it back.
+        let boatHeld = store.cloud.boat?.boat != nil && store.cloud.boat?.available == true
+        return store.serverState[id] == .connected && cloudRow != nil && (!boat || boatHeld)
     }
+    /// The task goes to a machine on the reader's own Boat (#260), which Boat bills.
+    var onBoat: Bool { onCloud && boat }
+    var boatRow: BoatRow? { CloudText.boatRow(store.cloud.boat, store.cloud.state) }
     /// The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo.
     var cloudAsk: String? { onCloud ? cloudRepo : held.first { $0.path == cwd }.flatMap { CloudText.slug(remote: $0.remote) } }
     var cloudRow: CloudRow? { CloudText.row(store.cloud.state, pick: cloudOrg) }
     var size: String? {
         let s = store.cloud.state
+        if onBoat {
+            let sizes = boatRow?.sizes ?? []
+            return cloudSize.flatMap { sizes.contains($0) ? $0 : nil } ?? CloudText.boatSize(s, sizes)
+        }
         return cloudSize ?? s?.lastSize ?? s?.defaultSize
     }
-    var payer: CloudOrg? { store.cloud.state.flatMap { CloudText.payer($0, pick: cloudOrg) } }
+    /// Who pays on Cloud; on a Boat, which bills nobody, the org whose GitHub access clones the repo.
+    var payer: CloudOrg? { onBoat ? boatRow?.org : store.cloud.state.flatMap { CloudText.payer($0, pick: cloudOrg) } }
     /// Two orgs hold the repo and neither is picked or remembered.
-    var asksPayer: Bool { store.cloud.state.map { CloudText.asksPayer($0, pick: cloudOrg) } ?? false }
+    var asksPayer: Bool { !onBoat && store.cloud.state.map { CloudText.asksPayer($0, pick: cloudOrg) } ?? false }
 
     /// Picks Cloud, carrying the local project's repo over where it has one on GitHub.
-    func pickCloud() {
+    func pickCloud() { pickCloud(boat: false) }
+
+    /// Picks Your Boat (#260) the same way.
+    func pickBoat() { pickCloud(boat: true) }
+
+    private func pickCloud(boat toBoat: Bool) {
         if let slug = cloudAsk, !cloud { cloudRepo = slug }
+        // Sizes differ between the two: a Boat may not offer what was picked on Cloud.
+        if boat != toBoat { cloudSize = nil }
         bot = nil
         cloud = true
+        boat = toBoat
         failure = nil
     }
 
@@ -241,7 +264,10 @@ final class NewTask {
 
     var ready: Bool {
         let models = models[modelsKey] != nil || modelsFailed.contains(modelsKey)
-        if onCloud { return !sending && hasText && cloudRepo != nil && size != nil && cloudRow?.greyed == false && models }
+        if onCloud {
+            let row = onBoat ? boatRow?.greyed : cloudRow?.greyed
+            return !sending && hasText && cloudRepo != nil && size != nil && row == false && models
+        }
         // An unread availability lets Start stand: `send_msg` refuses a missing agent itself, in words.
         return !sending && hasText && (checkout != nil || cloning != nil) && (agent?.available == true || server.map(agentsFailed.contains) == true)
             && models
@@ -352,7 +378,7 @@ final class NewTask {
     private func startCloud(on server: UUID) async -> Route? {
         guard let repo = cloudRepo, let size else { return nil }
         let start = CloudStart(id: UUID().uuidString.lowercased(), server: server, repo: repo, org: payer?.id, size: size,
-                               prompt: text, harness: harness, picks: [
+                               host: onBoat ? "boat" : nil, prompt: text, harness: harness, picks: [
                                    "harness": .string(harness),
                                    "model": .string(modelId),
                                    "effort": JSON(effort),

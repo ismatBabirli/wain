@@ -4,7 +4,8 @@
   acct  :47301  "MacBook Pro", signed in to the stand-in site, relays the Cloud machines
   m1    :47303  Cloud machine c1: "Fix the login redirect loop"
   m2    :47304  Cloud machine c2: "Fix the flaky worktree test"
-  m3    :47305  spare Cloud machine c3, handed out by a start
+  m3    :47305  spare Cloud machine c3, handed out by a start; with SIGN_IN set, a Cloud machine
+                whose claude is signed out (fake-agent/claude) and whose clone is already made
   b1    :47306  bot Designer's own Cloud machine b1 (#258), its chat holding routine runs and Cloud's lines
   b3    :47308  spare bot machine b3, handed out by New bot on Cloud
 """
@@ -118,6 +119,15 @@ for name, title, ask, answer, ago in (
 h = home("m3")
 os.makedirs(f"{h}/user/wain")
 write(f"{h}/sessions/index.json", [])
+if os.environ.get("SIGN_IN"):
+    # The agent sign-in run (#257): m3 is a Cloud machine to itself, its clone already made, and its
+    # remote local so nothing reaches GitHub. `github` names the repo; `origin` is what a fetch reads.
+    write(f"{h}/cloud.json", {"url": f"{SITE}/api/cloud", "secret": "proof-machine-secret"})
+    bare, clone = f"{ROOT}/bare/wain.git", f"{h}/user/wain/wain"
+    os.system(f"git init -q --bare -b main {bare} && git init -q -b main {clone} && "
+              f"git -C {clone} -c user.name=proof -c user.email=proof@example.invalid commit -q --allow-empty -m start && "
+              f"git -C {clone} remote add origin {bare} && git -C {clone} push -q origin main && "
+              f"git -C {clone} remote add github https://github.com/plorigo/wain.git")
 
 # Designer on its own Cloud machine: three mornings of its routine, as the "three lines" board.
 h = home("b1")

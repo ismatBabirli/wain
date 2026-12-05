@@ -172,7 +172,8 @@ async fn place_once(sink: &Sink, p: Place) -> Result<Placed, String> {
     };
     let picks = cloud::picks().await;
     let size = p.size.clone().or(if counted { picks.size } else { picks.boat_size });
-    let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent, "host": p.host });
+    // `device` is the client's, so the site counts a Boat start from a phone as that phone.
+    let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent, "host": p.host, "device": device });
     let machine = match cloud::start(body).await {
         Ok(machine) => machine,
         Err(r) => return Err(failed(sink, &p, "machine", reason(&r), r.message.clone())),

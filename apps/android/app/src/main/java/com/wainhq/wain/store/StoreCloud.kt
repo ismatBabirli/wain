@@ -5,7 +5,15 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.wainhq.wain.model.AgentSignIn
+import com.wainhq.wain.model.BoatState
+import com.wainhq.wain.model.CloudAccount
+import com.wainhq.wain.model.CloudAccountAnswer
+import com.wainhq.wain.model.CloudAccounts
 import com.wainhq.wain.model.CloudMachine
+import com.wainhq.wain.model.CloudText
+import com.wainhq.wain.model.SignInEnded
+import com.wainhq.wain.model.SignInStarted
 import com.wainhq.wain.model.CloudOrgRepos
 import com.wainhq.wain.model.CloudState
 import com.wainhq.wain.model.CloudStepEvent
@@ -45,9 +53,13 @@ class CloudStart(
     val prompt: String,
     val harness: String,
     val picks: Array<Pair<String, Any?>>,
+    /** `boat` for a task on the reader's own Boat (#260), null on Wain Cloud. */
+    val host: String? = null,
 ) {
     enum class Step(val wire: String) { Machine("machine"), Clone("clone"), Agent("agent") }
     enum class StepState { Waiting, Running, Done, Failed }
+    /** The agent's own sign-in on the machine (#257): the card, a login under way, or × pressed. */
+    enum class SignIn { Needed, SigningIn, Declined }
 
     val title: String = prompt.lineSequence().firstOrNull()?.trim().orEmpty()
     private val steps = mutableStateMapOf<Step, StepState>()
@@ -56,6 +68,9 @@ class CloudStart(
     var failure by mutableStateOf<String?>(null)
     var placed by mutableStateOf<PlacedCloudTask?>(null)
     var landed by mutableStateOf<SessionKey?>(null)
+    /** Set while the message waits on the agent's sign-in; null once it needs none. */
+    var signIn by mutableStateOf<SignIn?>(null)
+    var signInError by mutableStateOf<String?>(null)
 
     fun state(step: Step): StepState = steps[step] ?: StepState.Waiting
 
@@ -118,11 +133,34 @@ class CloudModel {
     /** "Waking" or "Restoring" while a wake is out, by machine id. */
     val waking = mutableStateMapOf<String, String>()
     val starts = mutableStateMapOf<String, CloudStart>()
+    /** Your accounts (#257), the reader's own, read through the account's server. */
+    var accounts by mutableStateOf<List<CloudAccount>?>(null)
+        private set
+
+    internal fun accountsRead(list: List<CloudAccount>) { accounts = list }
+
+    internal fun put(answer: CloudAccountAnswer) {
+        val a = answer.account
+        accounts = (accounts ?: listOf(a)).map { if (it.provider == a.provider) a else it }
+    }
+    /** The reader's own Boat (#260), as the account's server last told it. */
+    var boat by mutableStateOf<BoatState?>(null)
+        private set
+    private var boatRead = 0L
 
     internal fun found(id: String?, read: CloudState?) {
         server = id
         state = read
+        if (id == null) { boat = null; accounts = null }
     }
+
+    /** An answer the server gave: a read, a key saved, a test, a remove. */
+    fun heardBoat(next: BoatState?) {
+        boat = next
+        boatRead = System.currentTimeMillis()
+    }
+
+    internal fun boatStale(): Boolean = System.currentTimeMillis() - boatRead > 30_000
 
     internal fun listed(read: List<CloudMachine>) {
         machines.clear()
@@ -161,9 +199,23 @@ suspend fun Store.refreshCloud(repo: String?) {
     val order = (listOfNotNull(cloud.server) + direct.map { it.id }).distinct()
     for (id in order) {
         val read = runCatching { decodeOrNull<CloudState>(call(id, "cloud_state", jsonOf("repo" to repo), 30_000)) }.getOrNull()
-        if (read?.signedIn == true) return cloud.found(id, read)
+        if (read?.signedIn == true) {
+            cloud.found(id, read)
+            return loadBoat()
+        }
     }
     cloud.found(null, null)
+}
+
+/**
+ * The reader's own Boat (#260), from `on` or the account's server, at most every 30 seconds unless
+ * `fresh`, since a revoked key moves nothing here. A refusal (an older server, Cloud not open to the
+ * account) reads as no Boat, so nothing Boat is drawn.
+ */
+suspend fun Store.loadBoat(on: String? = null, fresh: Boolean = false) {
+    val id = on ?: cloud.server ?: return
+    if (!fresh && !cloud.boatStale()) return
+    cloud.heardBoat(runCatching { decodeOrNull<BoatState>(call(id, "cloud_boat", timeoutMs = 30_000)) }.getOrNull())
 }
 
 /** Every org's repos, through each connected owner on its GitHub card. A failed org lists none. */
@@ -300,7 +352,7 @@ suspend fun Store.runCloudStart(start: CloudStart) {
         try {
             val reply = call(start.server, "place_cloud_task", jsonOf(
                 "repo" to start.repo, "org" to start.org, "size" to start.size, "task" to start.title,
-                "agent" to start.harness, "sessionId" to start.id, "device" to "android",
+                "agent" to start.harness, "sessionId" to start.id, "device" to "android", "host" to start.host,
             ), 900_000)
             start.placed = decodeOrNull<PlacedCloudTask>(reply) ?: throw WainError("Cloud didn't say where the task went.")
             start.move(CloudStart.Step.Machine, CloudStart.StepState.Done)
@@ -321,7 +373,14 @@ suspend fun Store.runCloudStart(start: CloudStart) {
         // A reply lost on the way: the session is there already, so the words went.
         val made = runCatching { decodeOrNull<SessionItem>(c.call("get_session_by_id", jsonOf("sessionId" to start.id, "turns" to 0)).ok) }.getOrNull()
         if (made != null) created(target, made)
-        else {
+        else if (signInOf(target, start.harness)?.needed == true) {
+            // The agent's own sign-in waits on the reader (#257): the message stays held under the card,
+            // rather than the machine refusing the send.
+            start.move(CloudStart.Step.Agent, CloudStart.StepState.Done)
+            if (start.signIn != CloudStart.SignIn.Declined) start.signIn = CloudStart.SignIn.Needed
+            start.signInError = null
+            return
+        } else {
             val reply: JsonElement = c.call("send_msg", jsonOf(
                 "sessionId" to start.id, "prompt" to start.prompt, "attachmentPaths" to emptyList<String>(),
                 *start.picks, "cwd" to placed.path, "branch" to null, "useWorktree" to true, "worktreeName" to null,
@@ -330,12 +389,104 @@ suspend fun Store.runCloudStart(start: CloudStart) {
             decodeOrNull<SessionItem>(reply["snapshot"])?.let { created(target, it) }
         }
         start.move(CloudStart.Step.Agent, CloudStart.StepState.Done)
+        start.signIn = null
         start.landed = SessionKey(target, start.id)
         scope.launch { loadCloudMachines(start.server) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         failed(start, e)
+    }
+}
+
+// Your accounts (#257): through the server holding the Wain sign-in, sealed by the site; nothing of a key is kept here.
+
+suspend fun Store.loadCloudAccounts(server: String) {
+    cloud.accountsRead(decodeOrNull<CloudAccounts>(call(server, "cloud_accounts", timeoutMs = 30_000))?.accounts.orEmpty())
+}
+
+/** Adds or replaces a key, which the site makes the way Cloud tasks sign in. */
+suspend fun Store.saveCloudKey(server: String, provider: String, key: String) {
+    decodeOrNull<CloudAccountAnswer>(call(server, "cloud_account_save", jsonOf("provider" to provider, "key" to key), 30_000))?.let(cloud::put)
+}
+
+suspend fun Store.setCloudWay(server: String, provider: String, way: String) {
+    decodeOrNull<CloudAccountAnswer>(call(server, "cloud_account_way", jsonOf("provider" to provider, "way" to way), 30_000))?.let(cloud::put)
+}
+
+suspend fun Store.removeCloudKey(server: String, provider: String) {
+    decodeOrNull<CloudAccountAnswer>(call(server, "cloud_account_remove", jsonOf("provider" to provider), 30_000))?.let(cloud::put)
+}
+
+// Agent sign-in (#257)
+
+/** The server a placed start's machine is, reached through the relay. */
+fun cloudTarget(start: CloudStart): String? = start.placed?.let { relayedId(start.server, it.machine) }
+
+/** How `harness` signs in on `machine` now, or null where that can't be read: then nothing is asked, and the machine refuses the send itself if it must. */
+private suspend fun Store.signInOf(machine: String, harness: String): AgentSignIn? {
+    if (CloudText.signInName(harness) == null) return null
+    return runCatching { decodeList<AgentSignIn>(call(machine, "cloud_agent_sign_ins", timeoutMs = 30_000)) }.getOrNull()?.firstOrNull { it.harness == harness }
+}
+
+/**
+ * Sign in with Claude (or ChatGPT): starts the agent's own login on the machine in a private terminal,
+ * which opens full screen, and answers Claude's page for the browser. An agent signed in already sends
+ * the message. How it ends arrives as `agent_sign_in`.
+ */
+suspend fun Store.startCloudSignIn(start: CloudStart): String? {
+    val machine = cloudTarget(start) ?: return null
+    start.signIn = CloudStart.SignIn.SigningIn
+    start.signInError = null
+    return try {
+        val got = decodeOrNull<SignInStarted>(call(machine, "cloud_agent_sign_in", jsonOf("harness" to start.harness, "sessionId" to start.id), 60_000))
+        val terminal = got?.terminal
+        if (terminal == null) {
+            runCloudStart(start)
+            return null
+        }
+        terminals.put(machine, terminal)
+        terminals.shown = SessionKey(machine, start.id) to terminal.id
+        got?.url
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        start.signIn = CloudStart.SignIn.Needed
+        start.signInError = e.message ?: "The server didn't answer."
+        null
+    }
+}
+
+/** The card's ×: no sign-in now. The message keeps waiting; the machine ends a login under way and counts the decline. */
+fun Store.declineCloudSignIn(start: CloudStart) {
+    start.signIn = CloudStart.SignIn.Declined
+    start.signInError = null
+    val machine = cloudTarget(start) ?: return
+    if (terminals.shown?.first == SessionKey(machine, start.id)) terminals.shown = null
+    scope.launch { runCatching { call(machine, "cloud_agent_sign_in_cancel", jsonOf("harness" to start.harness)) } }
+}
+
+/** `agent_sign_in` from a machine: signed in sends the held message, anything else puts the card back. */
+internal fun Store.signInEnded(e: SignInEnded) {
+    val start = cloud.starts[e.sessionId]?.takeIf { it.harness == e.harness } ?: return
+    // The server leaves a failed login's terminal up to read why; every other end closes it.
+    signInEnded(start, e.state == "signed_in", keepTerminal = e.state == "failed")
+}
+
+private fun Store.signInEnded(start: CloudStart, signedIn: Boolean, keepTerminal: Boolean = false) {
+    if (start.signIn != CloudStart.SignIn.SigningIn) return
+    if (!keepTerminal) cloudTarget(start)?.let { if (terminals.shown?.first == SessionKey(it, start.id)) terminals.shown = null }
+    if (signedIn) scope.launch { runCloudStart(start) } else start.signIn = CloudStart.SignIn.Needed
+}
+
+/** A connect to `machine`: `agent_sign_in` is never logged, so each start there still signing in asks again. */
+internal suspend fun Store.recheckSignIns(machine: String) {
+    for (start in cloud.starts.values.toList()) {
+        if (start.signIn != CloudStart.SignIn.SigningIn || cloudTarget(start) != machine) continue
+        val now = signInOf(machine, start.harness) ?: continue
+        if (start.signIn != CloudStart.SignIn.SigningIn) continue
+        // Can't tell a failed login from a gone one here; a terminal the server ended closes itself.
+        if (now.way != null) signInEnded(start, true) else if (!now.signingIn) signInEnded(start, false, keepTerminal = true)
     }
 }
 

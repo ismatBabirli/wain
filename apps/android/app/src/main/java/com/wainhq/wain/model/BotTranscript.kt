@@ -67,6 +67,8 @@ sealed interface BotItem {
     data class Routine(override val id: String, val name: String, val prompt: String, override val ts: String?) : BotItem
     /** A `notice`: on a bot on Cloud, one of its machine's lines, `kind` from [CloudBots.lineKind]; plain where null. */
     data class Line(override val id: String, val text: String, val kind: String?, override val ts: String?) : BotItem
+    /** A bot's Cloud task signed its agent in on the machine (#257), one line. */
+    data class SignedIn(override val id: String, val harness: String, override val ts: String?) : BotItem
 }
 
 /** A routine run's report: the routine's name (its run session's title) and when the report came. */
@@ -162,6 +164,7 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
             is Payload.RestartCutLine -> if (p.cut.line() != null) items += BotItem.Restart(e.id, p.cut, e.ts)
             is Payload.NotifySetLine -> items += BotItem.Notify(e.id, p.set, e.ts)
             is Payload.CloudGitHubLostLine -> items += BotItem.CloudLost(e.id, p.lost, e.ts)
+            is Payload.AgentSignedIn -> items += BotItem.SignedIn(e.id, p.harness, e.ts)
             is Payload.Learned -> for (f in p.files) {
                 items += BotItem.Learned("${e.id}:${f.path}", e.sessionId, f, p.commit, "${p.commit}\u0000${f.path}" in undone, e.ts)
             }

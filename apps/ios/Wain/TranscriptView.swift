@@ -304,7 +304,9 @@ struct TranscriptView: View {
             if let machine = store.cloudMachine(of: key.server) {
                 // A Cloud task names its machine's state, never an offline mark; the line opens the machine.
                 Button { showingMachine = true } label: {
-                    CloudLine(word: CloudText.state(store.cloud.machines[machine], local: store.cloud.waking[machine]))
+                    let m = store.cloud.machines[machine]
+                    CloudLine(word: CloudText.state(m, local: store.cloud.waking[machine]), failed: m?.unreachable != nil && m?.phase != "deleted",
+                              boat: m?.host == "boat")
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("cloudMachine")

@@ -122,6 +122,97 @@ final class CloudTasksTests: XCTestCase {
         scenario([:])
     }
 
+    /// Agent sign-in (#257): Settings → Cloud's Your accounts and its paste sheet, then a start on
+    /// a machine whose claude is signed out: the card, its login in the task's own terminal, and
+    /// the task once signed in. At the largest text, the card alone.
+    /// `SIGN_IN=1 cloud-proof/proof.sh ios light|dark [large]` sets it up.
+    func testAgentSignIn() throws {
+        guard let go = env["SIGN_IN_GO"] else { throw XCTSkip("set TEST_RUNNER_SIGN_IN_GO") }
+        let app = try paired()
+        let large = env["TEXT"] == "large"
+        if !large {
+            scenario(["accounts": ["anthropic": ["last4": "4f2a", "way": "key"]]])
+            let machines = app.buttons["machines"].firstMatch
+            XCTAssertTrue(machines.waitForExistence(timeout: 20), "no machines button")
+            machines.tap()
+            XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 5), "no Settings in the machines sheet")
+            app.buttons["Settings"].tap()
+            let cloud = app.buttons["Cloud"].firstMatch
+            XCTAssertTrue(cloud.waitForExistence(timeout: 20), "Settings has no Cloud row")
+            cloud.tap()
+            let more = app.buttons["Claude (Anthropic) options"]
+            XCTAssertTrue(more.waitForExistence(timeout: 30), "no key on the Claude row")
+            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Cloud tasks use'")).firstMatch.exists, "no Cloud tasks use row")
+            // The section's heading just under the bar, its Boat rows and footer in view.
+            let heading = app.staticTexts["Your accounts"].firstMatch
+            heading.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.17)),
+                       withVelocity: .slow, thenHoldForDuration: 0.5)
+            snap(app, "your-accounts")
+
+            removeKey(app, more)
+            let add = app.buttons["Add an Anthropic API key"]
+            XCTAssertTrue(add.waitForExistence(timeout: 20), "no Add row once the key went")
+            add.tap()
+            let field = app.secureTextFields["cloudKey"]
+            XCTAssertTrue(field.waitForExistence(timeout: 10), "no paste sheet")
+            XCTAssertFalse(app.buttons["Save"].isEnabled, "Save before a key")
+            snap(app, "add-key")
+            field.tap()
+            field.typeText("sk-ant-proof-000000000000000000009b1c")
+            app.buttons["Save"].tap()
+            XCTAssertTrue(text(app, "API key ····9b1c · in your Vault").waitForExistence(timeout: 20), "the saved key isn't on its row")
+            // Signed out again, so the start below asks.
+            removeKey(app, app.buttons["Claude (Anthropic) options"])
+            XCTAssertTrue(add.waitForExistence(timeout: 20), "the key stayed")
+            app.navigationBars.buttons.firstMatch.tap()
+            app.swipeDown(velocity: .fast)
+        }
+
+        openNewTask(app)
+        type(app, "The login page sends you back to itself after sign-in. Fix it and open a PR.")
+        app.buttons["row.Machine"].tap()
+        let cloud = menuItem(app, "Cloud")
+        XCTAssertTrue(cloud.waitForExistence(timeout: 20), "no Cloud row in the machine menu")
+        cloud.tap()
+        app.buttons["row.Project"].tap()
+        let wain = app.buttons["cloudRepo.plorigo/wain"]
+        XCTAssertTrue(wain.waitForExistence(timeout: 30), "no repos by organization")
+        wain.tap()
+        XCTAssertTrue(app.buttons["startTask"].waitForExistence(timeout: 5), "not back on New task")
+        app.buttons["startTask"].tap()
+
+        XCTAssertTrue(app.staticTexts["Sign in to Claude"].waitForExistence(timeout: 120), "the start never asked to sign in")
+        XCTAssertTrue(text(app, "Sends once you sign in to Claude").exists, "the held message doesn't say what it waits on")
+        snap(app, large ? "largest-text" : "sign-in-card")
+        if large { return }
+
+        app.buttons["cloudSignIn"].tap()
+        XCTAssertTrue(app.staticTexts["Signing in to Claude"].waitForExistence(timeout: 90), "the login's terminal never opened")
+        XCTAssertFalse(app.buttons["Add to chat"].exists, "a sign-in's terminal offers Add to chat")
+        sleep(2)
+        snap(app, "signing-in")
+        // Stands in for the code typed back: the machine's claude takes it as signed in.
+        FileManager.default.createFile(atPath: go, contents: Data())
+        let signed = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Signed in to Claude'")).firstMatch
+        XCTAssertTrue(signed.waitForExistence(timeout: 90), "the task never said it signed in")
+        snap(app, "signed-in")
+    }
+
+    private func removeKey(_ app: XCUIApplication, _ more: XCUIElement) {
+        more.tap()
+        let remove = app.buttons["Remove"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5), "no Remove in the row's menu")
+        remove.tap()
+        let confirm = app.buttons.matching(NSPredicate(format: "label == 'Remove'")).firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "no remove confirm")
+        confirm.tap()
+    }
+
+    private func text(_ app: XCUIApplication, _ label: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
     /// The largest-text board: New task on Cloud with a repo picked and the prompt typed.
     private func largestText(_ app: XCUIApplication) {
         openNewTask(app)

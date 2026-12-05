@@ -19,6 +19,8 @@ export type LiveState = {
   secrets?: AgentEvent[];
   /// Open login cards, the same way. Absent from a server that predates them.
   logins?: AgentEvent[];
+  /// Open Cloud sign-in cards in bot chats (#257), likewise.
+  signIns?: AgentEvent[];
 };
 
 /// The logged events a client missed: everything in `fetched` (a log tail, in

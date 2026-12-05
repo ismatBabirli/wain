@@ -974,6 +974,9 @@ enum Payload: Decodable {
     case restartCut(RestartCut)
     /// A Cloud machine's GitHub access stopped (#254), logged once per reason.
     case cloudGitHubLost(CloudGitHubLost)
+    /// A Cloud task's agent was signed in on its machine for its first prompt (#257): the
+    /// harness alone, never anything of the sign-in.
+    case agentSignedIn(harness: String)
     /// A bot set or cleared a chat's own notification setting (#224), logged where the reader asked.
     case notifySet(NotifySet)
     /// The agent ran a command in one of the session's terminals (#270), and how it ended.
@@ -1078,6 +1081,8 @@ enum Payload: Decodable {
                 self = .restartCut(try RestartCut(from: decoder))
             case "cloud_github_lost":
                 self = .cloudGitHubLost(try CloudGitHubLost(from: decoder))
+            case "agent_signed_in":
+                self = .agentSignedIn(harness: try c.decode(String.self, forKey: "harness"))
             case "notify_set":
                 self = .notifySet(try NotifySet(from: decoder))
             case "terminal_command":

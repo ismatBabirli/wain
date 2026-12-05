@@ -1131,6 +1131,8 @@ class Store(private val context: Context) {
             "agent_event" -> AgentEvent.decode(payload)?.let { apply(SessionKey(server, it.sessionId), it) }
             "live_state" -> {
                 val live = payload ?: return
+                // `agent_sign_in` is never logged, so one sent while this socket was down is gone.
+                if (cloud.starts.isNotEmpty()) scope.launch { recheckSignIns(server) }
                 // Replaces what is held: a card answered while the socket was down goes.
                 asks.keys.filter { it.server == server }.forEach { asks.remove(it) }
                 tasks.keys.filter { it.server == server }.forEach { tasks.remove(it) }
@@ -1192,6 +1194,7 @@ class Store(private val context: Context) {
             }
             "machines_shared" -> decodeOrNull<Sharing>(payload)?.let { share(server, it.machines) }
             "cloud_task_step" -> decodeOrNull<com.wainhq.wain.model.CloudStepEvent>(payload)?.let { cloud.heard(it) }
+            "agent_sign_in" -> decodeOrNull<com.wainhq.wain.model.SignInEnded>(payload)?.let { signInEnded(it) }
             "session_created", "session_changed" -> decodeOrNull<SessionItem>(payload)?.let { item ->
                 SessionKey(server, item.sessionId).let { announced[it] = (announced[it] ?: 0) + 1 }
                 dropStalePick(SessionKey(server, item.sessionId), item)

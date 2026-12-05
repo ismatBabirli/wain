@@ -634,6 +634,24 @@ pub enum AgentEventPayload {
         task: Option<SecretTask>,
     },
 
+    /// A bot's task on a new Wain Cloud machine waits for the user to sign its
+    /// agent in there (#257): that machine held the task's start, and the
+    /// bot's server draws this card in the bot's chat. Retired by an
+    /// [`AgentSignInAnswered`](Self::AgentSignInAnswered) with the same
+    /// `request_id`. Logged, as a login card is.
+    AgentSignInRequested {
+        request_id: String,
+        harness: Harness,
+        task: SecretTask,
+    },
+    /// How an [`AgentSignInRequested`](Self::AgentSignInRequested) card closed.
+    AgentSignInAnswered {
+        request_id: String,
+        harness: Harness,
+        outcome: SignInOutcome,
+        task: SecretTask,
+    },
+
     /// What a bot's turn changed in its instructions, skills or memory, read
     /// off the commit Wain made of its folder. Drawn as "Learned" rows with
     /// View diff and Undo, so a lesson the bot gave itself is never silent.
@@ -855,6 +873,22 @@ pub enum LoginOutcome {
     Withdrawn,
     /// A newer ask in the same chat, or the ask gone on the task's machine.
     Replaced,
+    #[serde(other)]
+    Other,
+}
+
+/// How a Cloud sign-in card closed. `gone` draws no line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum SignInOutcome {
+    /// The agent could sign in, by the user's sign-in or a key, and the task started.
+    Started,
+    Declined,
+    /// The task was settled or deleted while it waited.
+    Gone,
+    /// The agent could sign in, but the task's start failed.
+    Failed,
     #[serde(other)]
     Other,
 }

@@ -286,6 +286,9 @@ struct TerminalScreen: View {
     }
 
     private var info: TerminalInfo? { store.terminals.info(key.server, id) }
+    /// The Cloud task whose agent signs in here, where this is that private terminal (#257).
+    private var signIn: CloudStart? { info?.isPrivate == true ? store.cloud.starts[key.id] : nil }
+    private var place: String { signIn.map { "\($0.title) · Cloud" } ?? store.terminalPlace(key) }
     private var agentName: String { store.agentName(key) }
     private var link: LinkState {
         switch store.serverState[key.server] {
@@ -304,7 +307,7 @@ struct TerminalScreen: View {
             if link != .up { linkBanner }
             TerminalHost(model: host, key: key, id: id, live: link == .up && info?.isEnded == false,
                          driving: info.map(drivesHere) ?? true, size: info.map { ($0.cols, $0.rows) },
-                         openLink: openLink, paste: paste, addToChat: addToChat)
+                         openLink: openLink, paste: paste, addToChat: info?.isPrivate == true ? nil : addToChat)
                 .id(id)
                 .accessibilityIdentifier("terminal")
                 .opacity(link == .up ? 1 : 0.45)
@@ -369,7 +372,7 @@ struct TerminalScreen: View {
             if landscape {
                 HStack(spacing: 8) {
                     titleLine
-                    Text(store.terminalPlace(key)).font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1)
+                    Text(place).font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity)
                 keyboardButton
@@ -377,10 +380,10 @@ struct TerminalScreen: View {
                 VStack(spacing: 0) {
                     titleLine
                     HStack(spacing: 4) {
-                        if store.connection(key.server)?.welcome?.isApp != true {
+                        if signIn == nil, store.connection(key.server)?.welcome?.isApp != true {
                             ServerGlyph().fill(Theme.secondary, style: FillStyle(eoFill: true)).frame(width: 11, height: 11)
                         }
-                        Text(store.terminalPlace(key)).lineLimit(1).truncationMode(.head)
+                        Text(place).lineLimit(1).truncationMode(.head)
                     }
                     .font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 }
@@ -403,7 +406,8 @@ struct TerminalScreen: View {
         HStack(spacing: 6) {
             Image(systemName: "apple.terminal.fill").font(.system(size: 13))
                 .foregroundStyle(info?.needsYou == true ? Theme.accent : Theme.secondary)
-            Text(info?.title ?? "Terminal").font(Theme.Font.headline).foregroundStyle(Theme.text).lineLimit(1)
+            Text(signIn.map { CloudText.program($0.harness) } ?? info?.title ?? "Terminal")
+                .font(Theme.Font.headline).foregroundStyle(Theme.text).lineLimit(1)
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
@@ -455,7 +459,10 @@ struct TerminalScreen: View {
 
     /// Under the terminal with the keyboard down (boards 17, 20, 21, 23, 24).
     @ViewBuilder private var bottomBar: some View {
-        if let t = info {
+        if let signIn {
+            // A failed login's terminal stays to be read, with nothing left to paste into.
+            if signIn.signIn == .signingIn { signInBar(signIn) }
+        } else if let t = info {
             let s = t.status(agentName: agentName)
             VStack(alignment: .leading, spacing: 8) {
                 if t.needsYou {
@@ -497,6 +504,50 @@ struct TerminalScreen: View {
             .background(Theme.page)
             .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 0.5) }
         }
+    }
+
+    /// A Cloud agent's sign-in (#257, "Cloud 4 · Agent sign-in" board 4): what waits, the
+    /// keyboard, and Paste for the code the provider's page gives.
+    private func signInBar(_ start: CloudStart) -> some View {
+        let label = HStack(spacing: 10) {
+            SignInMark(size: 16, weight: 2.2).foregroundStyle(Theme.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(link == .offline ? "Can't reach \(store.name(of: key.server))" : "Signing in to \(CloudText.signInName(start.harness) ?? agentName)")
+                    .font(Theme.Font.subhead.font.weight(.semibold)).foregroundStyle(Theme.text)
+                Text("Finish in your browser").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+        }
+        let buttons = HStack(spacing: 10) {
+            if !landscape { keyboardButton }
+            Button { paste(UIPasteboard.general.string ?? "") } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "clipboard").font(.system(size: 15, weight: .semibold))
+                    Text("Paste")
+                }
+                .font(Theme.Font.pill)
+                .foregroundStyle(Theme.page)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .background(Theme.text, in: .rect(cornerRadius: Theme.Radius.md, style: .continuous))
+                .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .disabled(link != .up)
+        }
+        return Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .trailing, spacing: 8) { label; buttons }
+            } else {
+                HStack(spacing: 10) { label; buttons }
+            }
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .background(Theme.page)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 0.5) }
     }
 
     @ViewBuilder private func statusIcon(_ s: TerminalStatus, _ t: TerminalInfo) -> some View {

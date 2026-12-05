@@ -271,8 +271,9 @@ private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit,
                 var sheet by remember { mutableStateOf(false) }
                 val parent = store.servers.firstOrNull { it.id == key.server }?.via?.parent
                 LaunchedEffect(machine) { store.loadCloudMachines(parent) }
-                CloudLine(CloudText.state(store.cloud.machines[machine], store.cloud.waking[machine]),
-                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { sheet = true }.testTag("cloudMachine"))
+                val m = store.cloud.machines[machine]
+                CloudLine(CloudText.state(m, store.cloud.waking[machine]), failed = m?.unreachable != null && m.phase != "deleted",
+                    boat = m?.host == "boat", modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { sheet = true }.testTag("cloudMachine"))
                 if (sheet) CloudMachineSheet(machine, parent) { sheet = false }
             } else Row(verticalAlignment = Alignment.CenterVertically) {
                 if (item != null) {

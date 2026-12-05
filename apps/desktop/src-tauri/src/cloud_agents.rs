@@ -82,6 +82,11 @@ static AGENTS: [Agent; 2] = [
     },
 ];
 
+/// The name an agent's sign-in card uses: "Claude", "Codex".
+pub fn sign_in_name(harness: Harness) -> &'static str {
+    AGENTS.iter().find(|a| a.harness == harness).map_or(harness.label(), |a| a.name)
+}
+
 fn agent_of(harness: Harness) -> Result<&'static Agent, String> {
     AGENTS
         .iter()
@@ -235,9 +240,15 @@ fn hold(env: HashMap<String, String>, project: HashMap<String, String>) {
     *PROJECT.write().unwrap_or_else(|e| e.into_inner()) = project;
 }
 
-/// Keeps the keys current for the life of the server. Started on a Wain Cloud
+/// The server's sink, for starting held tasks (`cloud_held`) from a read
+/// that has none. Set by [`keep_keys`].
+static SINK: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
+
+/// Keeps the keys current for the life of the server, and starts the tasks
+/// held here once a key lets their agent sign in. Started on a Wain Cloud
 /// machine alone.
-pub async fn keep_keys() {
+pub async fn keep_keys(sink: Sink) {
+    let _ = SINK.set(sink.clone());
     let mut every = tokio::time::interval(REFRESH_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Said once per change. The error names the URL and a status, never a key.
@@ -252,6 +263,7 @@ pub async fn keep_keys() {
             eprintln!("[cloud] agent keys: {said}");
             last = said;
         }
+        crate::cloud_held::release(&sink).await;
     }
 }
 
@@ -291,6 +303,10 @@ async fn sign_in_of(agent: &Agent, signing_in: bool) -> AgentSignIn {
 pub async fn sign_ins() -> Result<Vec<AgentSignIn>, String> {
     machine().await.ok_or(NOT_CLOUD)?;
     let _ = refresh().await;
+    // A key added from a bot's card is read here first (`check_cloud_sign_in`).
+    if let Some(sink) = SINK.get().cloned() {
+        tokio::spawn(async move { crate::cloud_held::release(&sink).await });
+    }
     let running: Vec<Harness> = RUNNING.lock().await.iter().map(|r| r.harness).collect();
     Ok(futures_util::future::join_all(AGENTS.iter().map(|agent| sign_in_of(agent, running.contains(&agent.harness)))).await)
 }
@@ -444,6 +460,7 @@ async fn watch(agent: &'static Agent, term: Arc<crate::terminal::Term>, session_
     let _ = sink.emit("agent_sign_in", json!({ "harness": agent.harness, "state": state, "sessionId": session_id }));
     if state == "signed_in" {
         report(agent, "signed_in").await;
+        crate::cloud_held::release(&sink).await;
     }
 }
 
