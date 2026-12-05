@@ -4,6 +4,7 @@ import ReactDOM from "react-dom/client";
 
 import SettingsPage from "@/components/SettingsPage";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { projectsMock } from "@/demo/cloudProjects";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { useIntegrations } from "@/hooks/useIntegrations";
 import { ALL_SETTINGS_TABS, type SettingsTab } from "@/lib/settingsTabs";
@@ -17,7 +18,8 @@ import "../App.css";
 /// Cloud (#254): `?cloud=notlinked|notconnected|member|none` picks the GitHub
 /// card's state, `?org=chatale` opens Chatale AI; `signedout` and `closed` list
 /// no Cloud tab, so `?tab=cloud` lands on Servers. `?cloudWait=2000` holds the
-/// answer back, for the tab while the site hasn't answered.
+/// answer back, for the tab while the site hasn't answered. Projects (#259):
+/// `?project=` and the rest are in `cloudProjects.ts`.
 
 const params = new URLSearchParams(location.search);
 const tab = (ALL_SETTINGS_TABS as readonly string[]).includes(params.get("tab") ?? "")
@@ -98,7 +100,16 @@ const CLOUD_CARDS: Record<string, unknown> = {
   side: { account: { id: 42, login: "ismatBabirli" }, canManage: true, owners: [] },
 };
 const CLOUD_REPOS: Record<number, unknown> = {
-  500: { selection: "all", repos: [{ id: 1, fullName: "plorigo/wain", private: false }, { id: 2, fullName: "plorigo/infra", private: true }] },
+  500: {
+    selection: "all",
+    repos: [
+      { id: 1, fullName: "plorigo/wain", private: false },
+      { id: 2, fullName: "plorigo/infra", private: true },
+      { id: 5, fullName: "plorigo/wainhq-site", private: true },
+      { id: 6, fullName: "plorigo/brand", private: true },
+      { id: 7, fullName: "plorigo/notes", private: true },
+    ],
+  },
   600: {
     selection: "selected",
     repos: [
@@ -239,6 +250,17 @@ mockIPC(async (cmd, args) => {
       return { url: "https://github.com/apps/wain-cloud/installations/new?state=demo" };
     case "cloud_github_disconnect":
       return { removed: true };
+    case "cloud_projects":
+    case "cloud_project":
+    case "cloud_project_add":
+    case "cloud_project_save":
+    case "cloud_project_remove":
+    case "cloud_project_detect":
+    case "cloud_project_reveal":
+    case "cloud_project_build":
+    case "cloud_project_cancel":
+    case "cloud_repo_projects":
+      return projectsMock(call.cmd, call.args);
     case "notify_state":
       return { toggles: { asks: true, messages: true, ready: true, failures: false, at: null }, chats: [] };
     default:

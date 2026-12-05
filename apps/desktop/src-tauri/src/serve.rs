@@ -2599,6 +2599,17 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_github_connect(org: String) => crate::cloud_settings::connect(org).await;
         cloud_github_disconnect(org: String, owner: i64) => crate::cloud_settings::disconnect(org, owner).await;
         cloud_github_repos(org: String, owner: i64) => crate::cloud_settings::repos(org, owner).await;
+        // Its Cloud projects (#259): the setup, the base and its builds.
+        cloud_projects(org: String) => crate::cloud_settings::projects(org).await;
+        cloud_project_add(org: String, repo: String) => crate::cloud_settings::add_project(org, repo).await;
+        cloud_project(org: String, id: String) => crate::cloud_settings::project(org, id).await;
+        cloud_project_save(org: String, id: String, changes: Value) => crate::cloud_settings::save_project(org, id, changes).await;
+        cloud_project_remove(org: String, id: String) => crate::cloud_settings::remove_project(org, id).await;
+        cloud_project_detect(org: String, id: String, apply: Option<Value>) => crate::cloud_settings::detect_project(org, id, apply).await;
+        cloud_project_reveal(org: String, id: String, name: String) => crate::cloud_settings::reveal_env(org, id, name).await;
+        cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
+        cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
+        cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
         read_doc(path: String) => crate::docs::read_doc(path).await;
         save_doc(path: String, text: String, expect: Option<String>) => crate::docs::save_doc(path, text, expect).await;
         watch_docs(scope: String, paths: Vec<String>) => {
