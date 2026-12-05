@@ -416,9 +416,10 @@ export function ProjectPage({
     if (reading.current) return;
     reading.current = true;
     const at = edits.current;
+    const during = queued.current;
     invoke<{ project: CloudProject }>("cloud_project", { org: org.id, id }, LOCAL)
       .then(({ project }) => {
-        if (queued.current || edits.current !== at) return;
+        if (during || queued.current || edits.current !== at) return;
         setProject(project);
         setError(null);
       })
@@ -514,7 +515,8 @@ export function ProjectPage({
         site={site}
         canEdit={canEdit}
         busy={busy}
-        onBuild={() => void act("cloud_project_build")}
+        // A blur's save goes first, or the base is built from the setup before it.
+        onBuild={() => void saving.current.then(() => act("cloud_project_build", {}, () => queued.current > 0))}
         onCancel={() => void act("cloud_project_cancel")}
       />
       <EnvSection project={project} org={org} canEdit={canEdit} onSave={save} onRevealed={load} />
