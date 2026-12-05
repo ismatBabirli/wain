@@ -117,7 +117,6 @@ fn news<'a>(shown: &std::sync::Mutex<Option<String>>, lost: Option<&'a Lost>) ->
 /// Logs `lost` into every live session here. A Cloud machine is one task's,
 /// forks and the task's own children aside, and each of them lost it too.
 async fn show(lost: &Lost, app: &crate::sink::Sink) {
-    crate::analytics::track("cloud_github_lost", serde_json::json!({ "reason": lost.reason }));
     let Ok(items) = crate::store::read_index().await else { return };
     for item in items.iter().filter(|i| !i.archived) {
         let payload = crate::events::AgentEventPayload::CloudGithubLost {

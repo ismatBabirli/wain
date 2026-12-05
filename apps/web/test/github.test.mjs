@@ -71,6 +71,16 @@ describe("grants and keys, with no database", () => {
     assert.equal(readGrant("", key), null);
   });
 
+  test("a machine's lost access counts once per reason until a token comes back", () => {
+    const { lostOnce } = github;
+    assert.equal(lostOnce("m1", "unlinked"), true);
+    assert.equal(lostOnce("m1", "unlinked"), false, "git asking again");
+    assert.equal(lostOnce("m2", "unlinked"), true, "another machine");
+    assert.equal(lostOnce("m1", "no_push"), true, "a new reason");
+    assert.equal(lostOnce("m1", null), false);
+    assert.equal(lostOnce("m1", "no_push"), true, "lost again after a token");
+  });
+
   test("a slug is owner/name and nothing else", () => {
     for (const ok of ["acme/app", "a-b/c.d_e", "Acme/App-2"]) assert.ok(github.isSlug(ok), ok);
     for (const bad of ["acme", "acme/app/x", "../etc", "acme/..", "acme/.", "ac me/app", 7, null]) {
