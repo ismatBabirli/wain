@@ -103,6 +103,16 @@ final class SecretTests: XCTestCase {
         XCTAssertEqual(secretGroup(Array(open.suffix(1)), asks[3]).map(\.requestId), ["c"])
     }
 
+    /// A list keeps one card per group, under the group's slot, as its first ask leaves.
+    func testOneCardEachKeepsItsSlot() throws {
+        let open = try events([("1", ask("a", "A")), ("2", ask("b", "B")), ("3", ask("x", "X", group: nil)), ("4", ask("c", "C"))])
+        let slots = oneCardEach(open).map(\.slot)
+        XCTAssertEqual(slots.count, 2)
+        XCTAssertEqual(oneCardEach(open).map(\.id), ["1", "3"])
+        XCTAssertEqual(oneCardEach(Array(open.dropFirst())).map(\.slot), [slots[0], "3"])
+        XCTAssertEqual(oneCardEach(Array(open.dropFirst())).map(\.id), ["2", "3"])
+    }
+
     /// The answers go out one per ask: declined as its id alone, saved with the pick,
     /// pasted trimmed and kept wherever Auto is on; the card's × declines every row.
     func testAnswersPayload() throws {

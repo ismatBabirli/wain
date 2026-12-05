@@ -599,6 +599,17 @@ struct AgentEvent: Decodable, Identifiable {
     /// Set on a subagent's own events, which the chat does not draw.
     let subagent: JSON?
     let payload: Payload
+
+    /// A card's place in a list: names asked together share their group's, so the card keeps
+    /// what its rows hold when its first one is answered elsewhere.
+    var slot: String { if case .secretRequested(let r) = payload, let g = r.group { g } else { id } }
+}
+
+/// A session's cards with names asked together listed once, at the group's first open ask, so a
+/// list keyed on `slot` keeps one card, and what its rows hold, as rows are answered elsewhere.
+func oneCardEach(_ cards: [AgentEvent]) -> [AgentEvent] {
+    var seen = Set<String>()
+    return cards.filter { seen.insert($0.slot).inserted }
 }
 
 struct PermissionOption: Decodable, Hashable {

@@ -48,9 +48,11 @@ class SecretsTest {
         assertEquals(emptyList<String>(), secretCard(asks, asks[2].secret).map { it.requestId })
         assertEquals(listOf("2"), secretCard(asks, asks[1].secret).map { it.requestId })
         assertEquals(listOf("e1", "e2"), cardAsks(asks).map { it.id })
-        // The first answered elsewhere, the next one leads; one left alone is an ordinary card.
+        assertEquals(listOf("g", "e2"), cardAsks(asks).map { it.slot })
+        // The first answered elsewhere, the next one leads, in the same slot.
         val later = asks.drop(1)
         assertEquals(listOf("3", "4"), secretCard(later, later[1].secret).map { it.requestId })
+        assertEquals(listOf("e2", "g"), cardAsks(later).map { it.slot })
         assertEquals(listOf("4"), secretCard(listOf(asks[3]), asks[3].secret).map { it.requestId })
     }
 

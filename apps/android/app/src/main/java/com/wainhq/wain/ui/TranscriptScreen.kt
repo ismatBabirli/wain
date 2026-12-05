@@ -136,7 +136,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                         verticalArrangement = Arrangement.spacedBy(28.dp, Alignment.Bottom),
                     ) {
                         // Built bottom up: the list is reversed, so it rests on its newest row.
-                        cardAsks(asks).forEach { ask -> item("ask-${ask.id}") { MaxWidth { AskCard(key, ask) } } }
+                        cardAsks(asks).forEach { ask -> item("ask-${ask.slot}") { MaxWidth { AskCard(key, ask) } } }
                         item("status") {
                             MaxWidth {
                                 when {

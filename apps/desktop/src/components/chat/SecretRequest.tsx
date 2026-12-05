@@ -348,7 +348,8 @@ export function SecretCard({
   asks: SecretRequestedPayload[];
   autoFocus?: boolean;
 }) {
-  if (asks.length > 1) return <SecretGroupRequest sessionId={sessionId} asks={asks} autoFocus={autoFocus} />;
+  // A group stays a group card down to its last open row, or that row's paste is lost.
+  if (asks.length > 1 || asks[0].group) return <SecretGroupRequest sessionId={sessionId} asks={asks} autoFocus={autoFocus} />;
   const [ask] = asks;
   return (
     <SecretRequest

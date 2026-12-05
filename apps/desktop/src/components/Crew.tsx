@@ -158,9 +158,9 @@ function PendingCard({
   }
 
   return (
-    // Keyed by request: the next ask from this session takes this one's place,
-    // and without a key it inherits the answered card's state, Sharing… and all.
-    <div key={ask.requestId} ref={cardRef} className="px-3 pb-3">
+    // Keyed by request, or by group for names asked together: the next ask from this session
+    // takes this one's place, and without a key it inherits the answered card's state, Sharing… and all.
+    <div key={(ask.type === "secret_requested" && ask.group) || ask.requestId} ref={cardRef} className="px-3 pb-3">
       {ask.type === "secret_requested" ? (
         // `autoFocus` off for the reason the question card's is below.
         <SecretCard sessionId={sessionId} asks={secretCard(pending, ask)} autoFocus={false} />

@@ -964,9 +964,10 @@ export default function Chat({
 
             {cards.map((ask) =>
               ask.type === "secret_requested" ? (
-                // Names asked together are one card, drawn where the first stands.
+                // Names asked together are one card, drawn where the first open one stands, and
+                // keyed by its group so a row answered elsewhere keeps what the others hold.
                 secretCard(cards, ask).length > 0 && (
-                  <SecretCard key={ask.requestId} sessionId={session.sessionId} asks={secretCard(cards, ask)} autoFocus={active} />
+                  <SecretCard key={ask.group ?? ask.requestId} sessionId={session.sessionId} asks={secretCard(cards, ask)} autoFocus={active} />
                 )
               ) : ask.type === "browser_login_requested" ? (
                 <LoginRequest

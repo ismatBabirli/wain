@@ -481,6 +481,9 @@ data class AgentEvent(
     val subagent: JsonElement?,
     val payload: Payload,
 ) {
+    /** A card's place in a list: names asked together share their group's, so the card keeps what its rows hold when its first one is answered elsewhere. */
+    val slot: String get() = (payload as? Payload.SecretRequested)?.request?.group ?: id
+
     companion object {
         fun decode(e: JsonElement?): AgentEvent? {
             val o = e.obj ?: return null

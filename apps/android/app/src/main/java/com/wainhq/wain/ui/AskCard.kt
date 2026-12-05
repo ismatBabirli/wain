@@ -55,16 +55,17 @@ private fun itemFill(picked: Boolean) = Wain.text.copy(alpha = if (picked) 0.2f 
 @Composable
 fun AskCard(key: SessionKey, event: AgentEvent, modifier: Modifier = Modifier, asker: SecretParty? = null) {
     val store = LocalStore.current
-    // Keyed by the event, so a card's picks never carry over to the next one.
-    key(event.id) {
+    // Keyed by the event, so a card's picks never carry over to the next one; by the group for
+    // names asked together, so a row answered elsewhere leaves the rest as they were.
+    key(event.slot) {
         val secret = event.payload as? Payload.SecretRequested
         val login = event.payload as? Payload.LoginRequested
         if (secret != null) {
             val party = asker ?: secret.request.task?.let { store.secretTaskParty(key.server, it) }
-            // A group's later names draw inside its first one's card; one left open is an ordinary card.
+            // A group's later names draw inside its first one's card, a group card down to its last row.
             val asks = secretCard(store.asks[key].orEmpty(), secret.request)
             when {
-                asks.size > 1 -> SecretGroupCard(key, asks, party, modifier)
+                asks.size > 1 || (secret.request.group != null && asks.isNotEmpty()) -> SecretGroupCard(key, asks, party, modifier)
                 asks.size == 1 -> SecretCard(key, asks.single(), party, modifier)
             }
         } else if (login != null) {
