@@ -285,14 +285,22 @@ describe("your boat", { skip }, () => {
     assert.equal((await row(id)).state, "deleted");
   });
 
-  test("a GitHub grant mints only while its machine on the user's Boat runs", async () => {
+  test("a GitHub grant mints only while its task's machine on the user's Boat runs", async () => {
     const { id, p } = await running();
-    const json = JSON.parse(boat.sandboxes.get(p).files.get(".wain/cloud.json"));
+    const machine = boat.sandboxes.get(p);
+    const json = JSON.parse(machine.files.get(".wain/cloud.json"));
     const grant = github.readGrant(json.github.grant, github.grantKey(SECRET));
-    assert.equal(await plane.machineAlive(cloud, grant.n, USER), true);
-    assert.equal(await plane.machineAlive(cloud, grant.n, OTHER_USER), false, "only the grant's user's Boat is asked");
+    assert.equal(await plane.machineAlive(cloud, grant), true);
+    assert.equal(await plane.machineAlive(cloud, { ...grant, u: OTHER_USER }), false, "only the grant's user's Boat is asked");
+    assert.equal(await plane.machineAlive(cloud, { ...grant, s: `${OWNER}/other` }), false, "only for the task's own repo");
     await beat(p, id, { busy: false, idle: { idle: true, idleSeconds: 700 } });
-    assert.equal(await plane.machineAlive(cloud, grant.n, USER), false, "a stopped machine's grant buys nothing");
+    assert.equal(await plane.machineAlive(cloud, grant), false, "a stopped machine's grant buys nothing");
+    // The user can label any sandbox on their own Boat like a task's machine.
+    await plane.deleteMachine(cloud, USER, id);
+    boat.sandboxes.set("bx_22222222", { ...machine, id: "bx_22222222", state: "running" });
+    const { provider } = await account.boatConnection(cloud, USER);
+    assert.equal((await provider.tagged(grant.n))?.state, "running", "the labelled sandbox answers the tag");
+    assert.equal(await plane.machineAlive(cloud, grant), false, "a settled task's grant stays dead");
   });
 
   test("30 days with no plan and no credit never touch tasks on the user's Boat", async () => {

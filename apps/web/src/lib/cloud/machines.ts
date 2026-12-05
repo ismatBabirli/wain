@@ -4,7 +4,7 @@ import { signInFor } from "./accounts.ts";
 import { boatConnection, boatRefusal, CANT_REACH } from "./boat-account.ts";
 import { type Cloud, type Host, machineSecret, type PausedFor, providerFor, ROW_C, type Row, reachable, serveToken, sweep } from "./cloud.ts";
 import { installationFor } from "./github-app.ts";
-import { bind, grantKey, isSlug } from "./github.ts";
+import { bind, type Grant, grantKey, isSlug } from "./github.ts";
 import { admit, cancelRun, closeRun, isSize, machineSpend, specOf, spentOut } from "./meter.ts";
 import { type File, type Machine, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
@@ -234,17 +234,26 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   }
 }
 
-/// Whether the machine tagged `nonce` is starting or running, for a GitHub
-/// grant's mint (#254): asked of Wain's provider, then of `userId`'s own Boat.
-/// A Boat that can't be reached holds nothing alive.
-export async function machineAlive(cloud: Cloud, nonce: string, userId: string) {
-  const live = (m: Machine | null | undefined) => m?.state === "starting" || m?.state === "running";
-  if (live(await cloud.provider.tagged(nonce))) return true;
-  const boat = await boatConnection(cloud, userId).catch((e) => {
+/// Whether a GitHub grant's machine is starting or running, for its mint
+/// (#254). Wain's provider is asked by the grant's tag alone. A Boat is the
+/// user's own, where they can label any sandbox, so there the tagged sandbox
+/// must also be the machine of a live task of theirs, on the Boat it was made
+/// on, for the grant's repo. A Boat that can't be reached holds nothing alive.
+export async function machineAlive(cloud: Cloud, grant: Grant) {
+  const live = (m: Machine | null | undefined): m is Machine => m?.state === "starting" || m?.state === "running";
+  if (live(await cloud.provider.tagged(grant.n))) return true;
+  const boat = await boatConnection(cloud, grant.u).catch((e) => {
     if (e instanceof Refused) return null;
     throw e;
   });
-  return live(await boat?.provider.tagged(nonce));
+  const m = await boat?.provider.tagged(grant.n);
+  if (!boat || !live(m)) return false;
+  const { rowCount } = await pool.query(
+    `select 1 from cloud_machine
+      where "userId" = $1 and host = 'boat' and state <> 'deleted' and "providerId" = $2 and "boatAccountId" = $3 and lower(slug) = lower($4)`,
+    [grant.u, m.id, boat.accountId, grant.s],
+  );
+  return rowCount === 1;
 }
 
 /// A machine its starter may wake: theirs, in an org they still belong to.

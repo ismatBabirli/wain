@@ -114,16 +114,15 @@ export async function bind(userId: string, slug: string, key: string) {
 
 const lost = (reason: Refusal, repo: string, why: string) => new RepoRefused(reason, repo, `Lost access to ${repo}: ${why}`);
 
-/// Whether the machine tagged `nonce` is starting or running, asked with the
-/// grant's user, whose own Boat may hold it.
-export type Alive = (nonce: string, userId: string) => Promise<boolean>;
+/// Whether the grant's machine is starting or running.
+export type Alive = (grant: Grant) => Promise<boolean>;
 
 /// An hour-long token for the grant's one repo. Checked afresh each time, so
 /// a deleted machine, an unlinked GitHub account, lost push access or an app
 /// taken off the repo all stop the next mint.
 export async function mint(grant: Grant, alive: Alive) {
   const owner = grant.s.split("/")[0];
-  if (!(await alive(grant.n, grant.u))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
+  if (!(await alive(grant))) throw lost("machine_gone", grant.s, "this machine is no longer part of Wain Cloud.");
   if (!(await linkedGitHub(grant.u)).includes(grant.g)) {
     throw lost("unlinked", grant.s, "your GitHub account is no longer linked.");
   }

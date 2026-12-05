@@ -145,7 +145,7 @@ export const signInReportRoute = machineRoute(cloudFromEnv, async (_cloud, _row,
 export async function githubTokenRoute(req: Request) {
   const cloud = cloudFromEnv();
   if (!cloud) return new Response(null, { status: 404 });
-  const alive: Alive = (nonce, userId) => machineAlive(cloud, nonce, userId);
+  const alive: Alive = (grant) => machineAlive(cloud, grant);
   return answer(cloud.provider.name, () => githubToken(req, { key: grantKey(cloud.secret), alive }));
 }
 
