@@ -78,6 +78,23 @@ describe("grants and keys, with no database", () => {
     }
   });
 
+  test("the setup page's cookie reads back only in its own shapes", async () => {
+    const { encodeOutcome, readOutcome, reposLine } = await import("../src/lib/cloud/github-setup.ts");
+    const good = { org: "Plorigo", owner: { login: "plorigo", type: "Organization", repos: 3 }, message: null };
+    assert.deepEqual(readOutcome(encodeOutcome(good)), good);
+    for (const owner of [
+      { login: "<script>", type: "User", repos: null },
+      { login: "x", type: "Enterprise", repos: null },
+      { login: "x", type: "User", repos: -1 },
+    ]) {
+      assert.equal(readOutcome(encodeOutcome({ ...good, owner })), null, JSON.stringify(owner));
+    }
+    assert.equal(readOutcome(encodeOutcome({ ...good, message: "x".repeat(401) })), null);
+    assert.equal(readOutcome("not base64 json"), null);
+    assert.equal(readOutcome(undefined), null);
+    assert.deepEqual(["all", 1, 3].map(reposLine), ["All repositories", "1 repository", "3 repositories"]);
+  });
+
   test("a PEM flattened by an env store still signs", async () => {
     const { readPem } = await import("../src/lib/cloud/github-app.ts");
     assert.equal(readPem(PEM.replace(/\n/g, "\\n")), PEM);
@@ -136,6 +153,7 @@ describe("with the GitHub App", { skip }, () => {
   let gh;
   let db;
   let github;
+  let setup;
   const tokens = {};
 
   const hash = (s) => createHash("sha256").update(s).digest("hex");
@@ -172,7 +190,9 @@ describe("with the GitHub App", { skip }, () => {
     );
     assert.equal(back.status, 303);
     const to = new URL(back.headers.get("location"));
-    return { state, path: to.pathname, query: Object.fromEntries(to.searchParams) };
+    const cookie = back.headers.get("set-cookie");
+    const value = cookie?.match(/^wain_github_setup=([^;]+);/)?.[1];
+    return { state, path: to.pathname, query: Object.fromEntries(to.searchParams), cookie, outcome: setup.readOutcome(value) };
   }
 
   before(async () => {
@@ -255,6 +275,7 @@ describe("with the GitHub App", { skip }, () => {
     // `bind` runs in the machine plane's process; here it runs in this one.
     Object.assign(process.env, env, appEnv);
     github = await import("../src/lib/cloud/github.ts");
+    setup = await import("../src/lib/cloud/github-setup.ts");
   });
 
   after(async () => {
@@ -291,8 +312,14 @@ describe("with the GitHub App", { skip }, () => {
 
   test("an admin of a GitHub org connects it, once per state", async () => {
     const done = await connect(ORGS.acme, INSTALL.acme);
-    assert.equal(done.path, `/app/${ORGS.acme}`);
+    assert.equal(done.path, "/cloud/github");
     assert.deepEqual(done.query, { github: "connected" }, "no owner in a URL PostHog records");
+    assert.deepEqual(done.outcome, {
+      org: ORGS.acme,
+      owner: { login: "acme", type: "Organization", repos: "all" },
+      message: null,
+    });
+    assert.match(done.cookie, /; Path=\/cloud\/github; Max-Age=600; HttpOnly; SameSite=Lax/);
     const row = await one(`select * from org_github_account where "organizationId" = $1`, [ORGS.acme]);
     assert.equal(Number(row.githubAccountId), ACME);
     assert.equal(row.login, "acme");
@@ -317,9 +344,14 @@ describe("with the GitHub App", { skip }, () => {
   test("nobody but an admin or the account itself is let in", async () => {
     const notAdmin = await connect(ORGS.acme, INSTALL.other);
     assert.deepEqual(notAdmin.query, { github: "refused", reason: "not_admin" });
+    assert.deepEqual(notAdmin.outcome, {
+      org: ORGS.acme,
+      owner: { login: "other-co", type: "Organization", repos: null },
+      message: "Only an admin of other-co on GitHub can connect it. Ask one of them to connect it from Wain.",
+    });
     const notMe = await connect(ORGS.mona, INSTALL.octo, "mona");
     assert.deepEqual(notMe.query, { github: "refused", reason: "not_account" });
-    assert.equal(notMe.path, `/app/${ORGS.mona}`);
+    assert.equal(notMe.outcome.message, "Only octo can connect it. Ask them to connect it from Wain.");
     // GitHub hands the browser the id, so a made-up one proves nothing.
     const spoofed = await connect(ORGS.acme, 987654);
     assert.deepEqual(spoofed.query, { github: "refused", reason: "not_installed" });
@@ -334,15 +366,16 @@ describe("with the GitHub App", { skip }, () => {
   test("a personal account is connected by its own user", async () => {
     const done = await connect(ORGS.acme, INSTALL.octo);
     assert.deepEqual(done.query, { github: "connected" });
+    assert.deepEqual(done.outcome.owner, { login: "octo", type: "User", repos: 2 }, "a chosen list is counted");
     const held = await db.query(`select login from org_github_account where "organizationId" = $1 order by login`, [ORGS.acme]);
     assert.deepEqual(held.rows.map((r) => r.login), ["acme", "octo"]);
   });
 
-  test("GitHub failing on the way back still lands on the org's page, with a code", async () => {
+  test("GitHub failing on the way back still lands on the setup page, with a code", async () => {
     gh.outage = /^\/app\/installations\/\d+$/;
     try {
       const down = await connect(ORGS.mona, INSTALL.octo, "mona");
-      assert.equal(down.path, `/app/${ORGS.mona}`);
+      assert.equal(down.path, "/cloud/github");
       assert.deepEqual(down.query, { github: "refused", reason: "github_unavailable" });
     } finally {
       gh.outage = null;

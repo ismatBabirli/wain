@@ -65,11 +65,70 @@ fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Wain Cloud refusing this machine a token, as its 409 says it: what the
+/// task's line shows. Its `Display` is the line itself, so git and `gh` pass
+/// the same words on.
+#[derive(Debug, Clone, PartialEq)]
+struct Lost {
+    repo: String,
+    reason: String,
+    message: String,
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Lost {}
+
+/// The reason last put in the task's transcript, so a refusal that every git
+/// call meets again is one line, not one per call. Cleared by a token.
+static SHOWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// This machine's GitHub token and its expiry in unix seconds, minted by the
-/// control plane where the one held has under ten minutes left.
-pub async fn github_token() -> Result<(String, u64)> {
+/// control plane where the one held has under ten minutes left. A lost access
+/// also lands in the task's transcript, once per reason.
+pub async fn github_token(app: &crate::sink::Sink) -> Result<(String, u64)> {
     let home = crate::store::get_home_app_dir().await?;
-    token_in(&home, &HELD, now_unix()).await
+    let answer = token_in(&home, &HELD, now_unix()).await;
+    let lost = answer.as_ref().err().and_then(|e| e.downcast_ref::<Lost>());
+    if answer.is_ok() || lost.is_some() {
+        if let Some(lost) = news(&SHOWN, lost) {
+            show(lost, app).await;
+        }
+    }
+    answer
+}
+
+/// Whether `lost` is a line the transcript doesn't already end on. A token
+/// (`None`) forgets the last one, so access lost again later shows again.
+fn news<'a>(shown: &std::sync::Mutex<Option<String>>, lost: Option<&'a Lost>) -> Option<&'a Lost> {
+    let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
+    let reason = lost.map(|l| l.reason.clone());
+    if *shown == reason {
+        return None;
+    }
+    *shown = reason;
+    lost
+}
+
+/// Logs `lost` into every live session here. A Cloud machine is one task's,
+/// forks and the task's own children aside, and each of them lost it too.
+async fn show(lost: &Lost, app: &crate::sink::Sink) {
+    crate::analytics::track("cloud_github_lost", serde_json::json!({ "reason": lost.reason }));
+    let Ok(items) = crate::store::read_index().await else { return };
+    for item in items.iter().filter(|i| !i.archived) {
+        let payload = crate::events::AgentEventPayload::CloudGithubLost {
+            repo: lost.repo.clone(),
+            reason: lost.reason.clone(),
+            message: lost.message.clone(),
+        };
+        if let Err(e) = crate::session::manager().log_event(&item.session_id, item.harness, payload, app).await {
+            eprintln!("[cloud] {}: {e:#}", item.session_id);
+        }
+    }
 }
 
 /// [`github_token`] against a given home and cache. The lock is held across
@@ -99,6 +158,12 @@ async fn token_in(home: &Path, held: &tokio::sync::Mutex<Option<Held>>, now: u64
     if !status.is_success() {
         // A lost access is worded for the user, "Lost access to …"; passed on
         // whole so the agent sees why git stopped.
+        let text = |key: &str| body[key].as_str().map(str::to_string);
+        if let (Some("github"), Some(repo), Some(reason), Some(message)) =
+            (body["error"].as_str(), text("repo"), text("reason"), text("message"))
+        {
+            return Err(Lost { repo, reason, message }.into());
+        }
         match body["message"].as_str() {
             Some(message) => bail!("{message}"),
             None => bail!("Wain Cloud refused a GitHub token ({status})"),
@@ -312,12 +377,27 @@ mod tests {
         .await;
         cloud_file(&home, port, true);
         let held = tokio::sync::Mutex::const_new(None);
-        let err = token_in(&home, &held, 0).await.unwrap_err().to_string();
-        assert_eq!(err, "Lost access to acme/app: you can't push to it any more.");
-        let err = token_in(&home, &held, 0).await.unwrap_err().to_string();
-        assert!(err.contains("502"), "{err}");
+        let err = token_in(&home, &held, 0).await.unwrap_err();
+        assert_eq!(err.to_string(), "Lost access to acme/app: you can't push to it any more.");
+        let lost = err.downcast_ref::<Lost>().expect("a lost access, typed");
+        assert_eq!((lost.repo.as_str(), lost.reason.as_str()), ("acme/app", "no_push"));
+        let err = token_in(&home, &held, 0).await.unwrap_err();
+        assert!(err.to_string().contains("502"), "{err}");
+        assert!(err.downcast_ref::<Lost>().is_none(), "an outage is no lost access");
         assert!(held.lock().await.is_none());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_lost_access_shows_once_until_a_token_comes_back() {
+        let shown = std::sync::Mutex::new(None);
+        let lost = |reason: &str| Lost { repo: "acme/app".into(), reason: reason.into(), message: format!("Lost access: {reason}") };
+        let (no_push, unlinked) = (lost("no_push"), lost("unlinked"));
+        assert_eq!(news(&shown, Some(&no_push)), Some(&no_push));
+        assert_eq!(news(&shown, Some(&no_push)), None, "every git call meets it again");
+        assert_eq!(news(&shown, Some(&unlinked)), Some(&unlinked), "a new reason is a new line");
+        assert_eq!(news(&shown, None), None);
+        assert_eq!(news(&shown, Some(&unlinked)), Some(&unlinked), "lost again after a token");
     }
 
     #[tokio::test]
