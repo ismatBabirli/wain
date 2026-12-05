@@ -1,0 +1,5 @@
+#!/bin/sh
+# gh on the spare Cloud machine: a clone that never finishes, so a start sits on
+# "Cloning plorigo/wain". Nothing else is asked of gh there.
+if [ "$1" = "repo" ] && [ "$2" = "clone" ]; then sleep 900; fi
+exit 1
