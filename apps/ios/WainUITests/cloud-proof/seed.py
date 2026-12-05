@@ -78,6 +78,8 @@ write(f"{h}/servers.json", [
     {"id": "cm2", "name": "cloud-c2", "url": "ws://127.0.0.1:47304", "cloud": "c2"},
 ])
 write(f"{h}/credentials.json", {"server:cm1": TOKENS["m1"], "server:cm2": TOKENS["m2"]})
+# One phone asking for alerts, so Cloud's warnings (#255) go to the stand-in relay.
+write(f"{h}/push.json", [{"handle": "proof-handle", "tag": "proof-phone", "off": [], "device": "proof-phone"}])
 write(f"{h}/projects.json", [{"path": f"{h}/user/{p}", "name": p, "lastSelected": stamp(now)} for p in ("wain", "site", "infra")])
 for p in ("wain", "site", "infra"):
     os.system(f"git -C {h}/user/{p} init -q && git -C {h}/user/{p} remote add origin https://github.com/plorigo/{p}.git")

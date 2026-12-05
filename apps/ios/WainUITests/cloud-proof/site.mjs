@@ -1,9 +1,11 @@
 // Stand-in for the bits of wainhq.com a signed-in wain-serve calls for Wain Cloud (#256 phone
-// proof). Seeded orgs, repos and machines; no provider, no billing, no real account.
+// proof), plans and spend (#255) and the push relay. Seeded orgs, repos, machines and plan
+// summaries; no provider, no billing, no real account, and no alert leaves this Mac.
 // The scenario is read from $WAIN_PROOF/scenario.json on every request, so a proof run switches state
 // by rewriting that file. Listens on 127.0.0.1 only.
 import http from "node:http";
 import fs from "node:fs";
+import { execFile } from "node:child_process";
 
 const PORT = 47310;
 const DIR = (process.env.WAIN_PROOF ?? "/tmp/wain-cloud-proof") + "/";
@@ -32,7 +34,9 @@ function orgs(s) {
     { id: "o3", slug: "side-projects", name: "Side Projects", plan: { id: "free", name: "Free" }, trial: { open: false, on: false },
       leftCents: 0, blocked: { "8cpu-16gb": "Plus and up" } },
   ];
-  return base.map((o) => ({ ...o, id: ID[o.id], awake: 1, awakeCap: 10, largest: "8cpu-16gb", manage: true,
+  // Chatale AI sits at its 80% warning, as the machine menu's board draws it.
+  const low = s.low ?? ["o2"];
+  return base.map((o) => ({ ...o, id: ID[o.id], awake: 1, awakeCap: 10, largest: "8cpu-16gb", manage: true, low: low.includes(o.id),
     refused: (s.refused ?? {})[o.id] ?? (o.id === "o3" ? { code: "no_plan", message: "No plan on Side Projects" } : null) }));
 }
 
@@ -56,7 +60,7 @@ function machine(s, id) {
   }[id];
   const awake = phase === "awake";
   return {
-    id, ...m, org, phase, state: awake ? "running" : "stopped", pausedFor: phase === "paused" ? "idle" : null,
+    id, ...m, org, phase, state: awake ? "running" : "stopped", pausedFor: phase === "paused" ? (s.pausedFor ?? {})[id] ?? "idle" : null,
     perHourCents: awake ? m.perHourCents : null,
     deletesAt: phase === "saved" ? "2027-01-31T12:00:00.000Z" : null,
     deletedAt: phase === "deleted" ? "2027-01-31T12:00:00.000Z" : null,
@@ -64,6 +68,83 @@ function machine(s, id) {
     url: awake ? `ws://127.0.0.1:${PORTS[id]}` : null,
     token: awake ? TOKENS[id] : null,
   };
+}
+
+// Plans and spend (#255): each org's summary as the boards draw it, and Plorigo moved through
+// `s.plorigo`: "out" at $0, "lapse7" and "lapse1" before its deletion, "deleted" after.
+const DAY = 86_400_000;
+const iso = (t) => new Date(t).toISOString();
+function month() {
+  const now = new Date();
+  return [Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1), Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)];
+}
+
+function usage() {
+  const [from, to] = month();
+  const days = Array(Math.round((to - from) / DAY)).fill(0);
+  const today = Math.floor((Date.now() - from) / DAY);
+  [320, 490, 230].forEach((c, i) => { if (today - 3 + i >= 0) days[today - 3 + i] = c; });
+  days[today] = 340;
+  const spender = (key, title, by, hours, cents, kind = "task", size = "4cpu-8gb") => ({ key, kind, title, by, size, seconds: hours * 3600, cents });
+  return {
+    from: iso(from), to: iso(to), days, totalCents: 1380,
+    sizes: [{ size: "4cpu-8gb", seconds: 96 * 3600, cents: 960 }, { size: "8cpu-16gb", seconds: 21 * 3600, cents: 420 }],
+    spenders: [
+      spender("c1", "Fix the login redirect loop", "Wain ADE: Senior Engineer", 14, 280),
+      spender("c4", "Redo the settings cards", "Ismat", 22, 220),
+      spender("c5", "Write the Cloud docs", "Wain ADE: Manager", 9, 90),
+      spender("c2", "Fix the flaky worktree test", "Ismat", 6, 60),
+      spender("b1", "plorigo/wain base", "Ismat", 1, 10, "base"),
+    ],
+  };
+}
+
+function billing(s, short) {
+  const [from, to] = month();
+  const org = { id: ID[short], name: { o1: "Plorigo", o2: "Chatale AI", o3: "Side Projects" }[short] };
+  const left = (c, hours) => `$${(c / 100).toFixed(2)} left · about ${hours} hours at 4 vCPU`;
+  const base = { organization: org, status: "active", period: { start: iso(from), end: iso(to) }, renewsAt: null, endsAt: null, nextPlan: null,
+    trial: { open: false, on: false, cents: 500 }, awakeCap: 10, warning: null, deletesAt: null, lapsedAt: null, ended: null, usage: null,
+    manage: !(s.member ?? []).includes(short) };
+  const free = { plan: { id: "free", name: "Free", priceCents: 0 }, includedCents: 0, includedUsedCents: 0, creditCents: 0, leftCents: 0, left: left(0, 0) };
+  if (short === "o2") {
+    return { ...base, ...free, creditCents: 90, leftCents: 90, left: left(90, 9), trial: { open: false, on: true, cents: 500 },
+      warning: { kind: "low", text: "Chatale AI has used 80% of its Cloud time this month: $0.90 left, about 9 hours at 4 vCPU." } };
+  }
+  if (short === "o3") return { ...base, ...free, trial: { open: true, on: false, cents: 500 } };
+  const out = { kind: "out", text: "Plorigo is out of Cloud time. Its Cloud machines are paused." };
+  const ended = { plan: "Plus", at: iso(from) };
+  switch (s.plorigo) {
+    case "out":
+      return { ...base, plan: { id: "plus", name: "Plus", priceCents: 2000 }, renewsAt: iso(to), includedCents: 2000, includedUsedCents: 2000,
+        creditCents: 0, leftCents: 0, left: left(0, 0), warning: out };
+    case "lapse7":
+    case "lapse1":
+      return { ...base, ...free, ended, warning: out, deletesAt: iso(Date.now() + (s.plorigo === "lapse7" ? 6.5 : 0.5) * DAY) };
+    case "deleted":
+      return { ...base, ...free, ended, lapsedAt: iso(Date.now() - DAY) };
+    default:
+      return { ...base, plan: { id: "plus", name: "Plus", priceCents: 2000 }, renewsAt: iso(to), includedCents: 2000, includedUsedCents: 1380,
+        creditCents: 2500, leftCents: 3120, left: left(3120, 312), usage: usage() };
+  }
+}
+
+// The push relay and APNs at once: an alert goes to the booted simulator `SIM` names, and to
+// pushes.jsonl for the Android driver. Until the scenario says `pushes`, it answers as a relay
+// with push off, so the server keeps every warning for later.
+function relay(s, body) {
+  if (!s.pushes) return [503, { error: "push_off" }];
+  const alert = JSON.parse(body || "{}");
+  fs.appendFileSync(DIR + "pushes.jsonl", JSON.stringify(alert) + "\n");
+  if (process.env.SIM) {
+    const { kind, title, body: text, handle, group, ...wain } = alert;
+    if (!/^[0-9a-f-]{36}$/i.test(wain.server ?? "")) wain.server = "00000000-0000-0000-0000-000000000000";
+    const file = DIR + `push-${Date.now()}.json`;
+    fs.writeFileSync(file, JSON.stringify({ aps: { alert: { title, body: text }, sound: "default", "thread-id": wain.session, category: `wain.${kind}` },
+      wain: { kind, ...wain } }));
+    execFile("xcrun", ["simctl", "push", process.env.SIM, "com.plorigo.wain.ios", file], (e) => e && console.error("simctl push:", e.message));
+  }
+  return [200, { ok: true, phone: "proof-phone" }];
 }
 
 let placed = false;
@@ -74,12 +155,16 @@ function answer(req, body) {
   const path = url.pathname;
   const auth = req.headers.authorization;
   if (path.startsWith("/api/app/") && auth !== "Bearer proof-app-session") return [401, { error: "invalid_token" }];
+  if (path === "/api/push/send") return relay(s, body);
+  if (path === "/api/push/phone") return [200, { phone: "proof-phone" }];
   if (path === "/api/app/me") return [200, { id: "u1", name: "Ismat", username: "ismat", githubLogin: "ismat", image: null, providers: ["github"] }];
   if (s.closed && path.startsWith("/api/app/cloud")) return [404, {}];
   if (path === "/api/app/cloud/state") {
     return [200, { sizes: SIZES, defaultSize: "4cpu-8gb", orgs: orgs(s), repo: repoState(s, url.searchParams.get("repo")), site: "http://127.0.0.1:47310" }];
   }
   if (path === "/api/app/cloud/orgs") return [200, { orgs: orgs(s).map(({ id, name, slug, manage }) => ({ id, name, slug, manage })) }];
+  let b = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/billing$/);
+  if (b) return SHORT[b[1]] ? [200, billing(s, SHORT[b[1]])] : [404, { error: "not_found" }];
   let m = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/github$/);
   if (m) {
     return [200, { account: { login: "ismat" }, canManage: true,

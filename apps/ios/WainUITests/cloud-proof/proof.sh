@@ -1,9 +1,12 @@
 #!/bin/sh
-# The Wain Cloud phone proof (#256): one pass of the iPhone UI test or the Android driver
-# against scratch wain-serves and a stand-in for the site's Cloud routes. No Cloud provider,
-# no billing, no account, nothing of ~/.wain or wainhq.com.
+# The Wain Cloud phone proof (#256, #255): one pass of the iPhone UI test or the Android driver
+# against scratch wain-serves and a stand-in for the site's Cloud routes and push relay. No
+# Cloud provider, no billing, no account, nothing of ~/.wain or wainhq.com.
 #
 #   WAIN_SERVE=<wain-serve> SIM=<simulator id> apps/ios/WainUITests/cloud-proof/proof.sh ios light|dark [large]
+#
+# TEST=CloudBillingTests runs the plans and spend pass instead of the Cloud tasks one; the
+# Android driver takes `billing` the same way (proof.sh android light billing).
 #   WAIN_SERVE=<wain-serve> ANDROID_HOME=<sdk> apps/ios/WainUITests/cloud-proof/proof.sh android light|dark [large]
 #
 # WAIN_SERVE is `cargo build --no-default-features --features serve --bin wain-serve` from
@@ -19,11 +22,14 @@ mkdir -p "$R/logs" "$R/shots/ios"
 python3 "$HERE/seed.py" > /dev/null && echo '{}' > "$R/scenario.json" || exit 1
 
 PIDS=""
-node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
+rm -f "$R"/pushes.jsonl "$R"/push-*.json
+SIM=${SIM:-} node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
 for spec in acct:47301 m1:47303 m2:47304 m3:47305; do
   n=${spec%%:*}; p=${spec##*:}
   path=$PATH; [ "$n" = m3 ] && path=$HERE/slow-gh:$PATH
+  # The account's server relays pushes through the stand-in, and reads Cloud's warnings every 5s.
   env HOME="$R/homes/$n/user" WAIN_HOME="$R/homes/$n" WAIN_NO_ANALYTICS=1 PATH="$path" \
+    WAIN_ACCOUNT_URL=http://127.0.0.1:47310 WAIN_CLOUD_ALERTS_EVERY=5 \
     "$WAIN_SERVE" --port "$p" > "$R/logs/$n.log" 2>&1 &
   PIDS="$PIDS $!"
 done
@@ -38,7 +44,7 @@ case $1 in
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
-      -only-testing:WainUITests/CloudTasksTests > "$R/logs/ios-$2${3:-}.log" 2>&1
+      -only-testing:WainUITests/${TEST:-CloudTasksTests} > "$R/logs/ios-$2${3:-}.log" 2>&1
     grep -E "error:|Test Case .*(passed|failed)" "$R/logs/ios-$2${3:-}.log" ;;
   android)
     python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
