@@ -38,11 +38,12 @@ class OfflineMachineTest {
     @Test fun aDownMachineIsListedGreyed() {
         val store = ApplicationProvider.getApplicationContext<WainApplication>().store
         val worker = args.getString("wainUrl")
+        val before = store.servers.map { it.id }.toSet()
         main.runOnMainSync {
             store.addServer("Build box", "ws://127.0.0.1:9", "never-used")
             worker?.let { store.addServer("Worker", it, args.getString("wainToken")!!) }
         }
-        val added = store.servers.filter { it.name == "Build box" || it.name == "Worker" }
+        val added = store.servers.filter { it.id !in before }
         try {
             worker?.let { url -> rule.waitUntil(30_000) { store.servers.any { it.url == url && store.serverState[it.id] == ConnState.Connected } } }
             Wain.dark = args.getString("wainSuffix")?.startsWith("dark") == true
