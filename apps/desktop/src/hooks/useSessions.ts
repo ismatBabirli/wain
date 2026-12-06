@@ -1,4 +1,4 @@
-import { codexApprovalOptions } from "@/lib/codexApproval";
+import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, isBotPath, keepBots, refreshBots, useBots } from "@/lib/bots";
@@ -641,6 +641,25 @@ const setPermissionMode = (mode: ApprovalPolicy) => {
   if (!selectedSessionId && harness !== "codex") setPrefs({ permissionMode: mode });
 };
 
+const codexFolder = harness === "codex"
+  ? sessionIndexItems.find((item) => item.sessionId === selectedSessionId)?.cwd ?? projectPath
+  : null;
+const [codexOptions, setCodexOptions] = useState<{ cwd: string; value: ApprovalOptions }>();
+const codexProbe = useRef(0);
+const codexOptionsAtSend = useRef(codexOptions);
+const probeCodex = useCallback(() => {
+  const request = ++codexProbe.current;
+  if (!codexFolder) return;
+  void codexApprovalOptions(codexFolder).then((value) => {
+    if (request !== codexProbe.current) return;
+    const options = { cwd: codexFolder, value };
+    codexOptionsAtSend.current = options;
+    setCodexOptions(options);
+  });
+}, [codexFolder]);
+useEffect(probeCodex, [probeCodex]);
+const hostApproval = codexOptions?.cwd === codexFolder ? codexOptions.value : null;
+
 const setCodexReview = async (choice: boolean | null) => {
   if (!selectedSessionId || !sessionIndexItems.some((item) => item.sessionId === selectedSessionId)) {
     if (choice !== null) {
@@ -650,7 +669,7 @@ const setCodexReview = async (choice: boolean | null) => {
     return;
   }
   try {
-    await invoke("set_codex_approval", { sessionId: selectedSessionId, choice });
+    if (choice !== false || !hostApproval?.legacyHost) await setCodexApproval(selectedSessionId, choice);
     if (choice !== null && selectedSessionIdRef.current === selectedSessionId) {
       setPermissionModeState("auto");
       rememberPick({ permissionMode: "auto" });
@@ -1292,11 +1311,8 @@ const handleSendMsg = async (
         },
       );
     }
-    if (isNewSession && harness === "codex" && stance === "auto" && newCodexReview) {
-      const options = await codexApprovalOptions(cwd);
-      if (!options.effective) throw new Error(options.reason ?? "This host has no confirmed workspace permission mode.");
-    }
-    const outcome = await invoke<SendOutcome>("send_msg", {
+    const approval = codexOptionsAtSend.current;
+    const outcome = await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,
       attachmentPaths: sentPaths,
@@ -1327,7 +1343,7 @@ const handleSendMsg = async (
       isNewSession,
       device: DEVICE,
       sentAt: localNow(),
-    });
+    }, approval?.cwd === cwd ? approval.value : null);
     endStart(sessionId);
     startingRows.delete(sessionId);
     if (heldAtSend) {
@@ -4419,6 +4435,6 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

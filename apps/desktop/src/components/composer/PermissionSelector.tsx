@@ -1,4 +1,4 @@
-import { REVIEW_DESCRIPTION, type ApprovalOptions } from "@/lib/codexApproval";
+import { allowsCodexMode, REVIEW_DESCRIPTION, type ApprovalOptions } from "@/lib/codexApproval";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -123,9 +123,7 @@ export default function PermissionSelector({
               key={mode.id}
               value={mode.id}
               onSelect={review && mode.id === "auto" ? () => review.onChange(false) : undefined}
-              disabled={!!review?.options && !!review.options.effective
-                && ((mode.id === "auto" && !review.options.autoAllowed)
-                  || (mode.id === "manual" && !review.options.manualAllowed))}
+              disabled={!allowsCodexMode(review?.options ?? null, mode.id)}
               className={cn(
                 "text-ui",
                 // It turns off every permission check; the picker should say so

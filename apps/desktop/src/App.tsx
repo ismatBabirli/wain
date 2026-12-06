@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
 
-import { codexApprovalOptions, type ApprovalOptions } from "@/lib/codexApproval";
+import { allowsCodexMode } from "@/lib/codexApproval";
 import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { invoke, listen, LOCAL, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
@@ -377,6 +377,8 @@ function App() {
     fastNote,
     permissionMode,
     newCodexReview,
+    hostApproval,
+    probeCodex,
     setCodexReview,
     projects,
     projectPath,
@@ -705,14 +707,6 @@ function App() {
   const agentLabel = useAgentAvailability(activeServer)?.find((a) => a.harness === harness)?.label ?? harness;
   const codexItem = sessionIndexItems.find((item) => item.sessionId === selectedSessionId);
   const codexApproval = harness === "codex" ? codexItem?.codexApproval : undefined;
-  const codexCwd = harness === "codex" ? codexItem?.cwd ?? projectPath : null;
-  const [codexOptions, setCodexOptions] = useState<{ cwd: string; value: ApprovalOptions }>();
-  const probeCodex = useCallback(() => {
-    if (!codexCwd) return;
-    void codexApprovalOptions(codexCwd).then((value) => setCodexOptions({ cwd: codexCwd, value }));
-  }, [codexCwd]);
-  useEffect(probeCodex, [probeCodex]);
-  const hostApproval = codexOptions?.cwd === codexCwd ? codexOptions?.value ?? null : null;
   const showAutomaticReview = permissionMode === "auto" && (
     codexItem ? !!codexApproval?.reviewing : newCodexReview && !!hostApproval?.reviewing
   );
@@ -5276,7 +5270,7 @@ function App() {
           <div className="mx-auto w-full max-w-3xl px-4 pb-2">
             <div className="flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-ui">
               <span className="flex-1" role="status">This session switched from Auto to Approve for me.</span>
-              <Button size="sm" variant="outline" disabled={busy || hostApproval?.autoAllowed === false}
+              <Button size="sm" variant="outline" disabled={busy || !allowsCodexMode(hostApproval, "auto")}
                 onClick={() => void setCodexReview(false)}>Switch to Auto</Button>
               <Button size="sm" variant="ghost" aria-label="Close permission notice"
                 onClick={() => void setCodexReview(null)}>Close</Button>
