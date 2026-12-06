@@ -44,7 +44,7 @@ describe("cloud plane", { skip }, () => {
   // GitHub's ids: the repo owner's account and its app install, the repo, and
   // the two users' own accounts, one who can push and one who can't.
   const [OWNER_ID, INSTALL, REPO_ID, OCTO, MONA] = [9_100_001, 9_100_002, 9_100_003, 9_100_004, 9_100_005];
-  let db, gh, plane, meter, cloudMod, github, fakeProvider, ProviderError, fake, cloud;
+  let db, gh, plane, state, meter, cloudMod, github, fakeProvider, ProviderError, fake, cloud;
   const standings = new Map();
   const billing = { standing: async (org) => standings.get(org) ?? null };
 
@@ -75,6 +75,7 @@ describe("cloud plane", { skip }, () => {
       GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }),
     });
     plane = await import("../src/lib/cloud/machines.ts");
+    state = await import("../src/lib/cloud/state.ts");
     meter = await import("../src/lib/cloud/meter.ts");
     cloudMod = await import("../src/lib/cloud/cloud.ts");
     ({ fakeProvider } = await import("../src/lib/cloud/fake.ts"));
@@ -235,6 +236,64 @@ describe("cloud plane", { skip }, () => {
     } finally {
       gh.installations.get(INSTALL).account.login = OWNER;
       gh.repos.get(REPO_ID).name = REPO;
+    }
+  });
+
+  test("a repo moved off a connected owner asks for its new owner, and starts by its old name once that one is held (#339)", async () => {
+    const home = `NewHome-${tag}`;
+    const [HOME_ID, HOME_INSTALL, MOVED_ID] = [9_100_011, 9_100_012, 9_100_013];
+    // The checkout's remote still names the old owner, and the app sends it in lower case.
+    const old = `${OWNER}/platform`.toLowerCase();
+    gh.repos.set(MOVED_ID, { name: `${home}/platform`, installation: HOME_INSTALL });
+    gh.moved.set(old, MOVED_ID);
+    gh.users.get(OCTO).push.add(MOVED_ID);
+    const repoState = async () => (await state.cloudState(cloud, USER, old)).repo;
+    try {
+      const moved = "platform moved to another GitHub owner that Wain Cloud can't reach yet. Connect that owner's GitHub to use Cloud.";
+      assert.deepEqual((await repoState()).refused, { code: "no_org", message: moved });
+      await assert.rejects(start({ repo: old }), { code: "no_org", message: moved });
+
+      gh.installations.set(HOME_INSTALL, { account: { id: HOME_ID, login: home, type: "Organization" }, selection: "all" });
+      const connect = `Connect ${home}'s GitHub to use Cloud.`;
+      assert.deepEqual((await repoState()).refused, { code: "no_org", message: connect });
+      await assert.rejects(start({ repo: old }), { code: "no_org", message: connect });
+
+      await db.query(`insert into org_github_account (id, "organizationId", "githubAccountId", login, "verifiedAt", "createdAt") values ($1, $2, ${HOME_ID}, $3, now(), now())`, [
+        `${ORG}-home`,
+        ORG,
+        home,
+      ]);
+      const held = await repoState();
+      assert.deepEqual([held.orgIds, held.owner, held.refused], [[ORG], home, null]);
+      const { machine } = await start({ repo: old });
+      assert.equal((await row(machine.id)).organizationId, ORG);
+    } finally {
+      await db.query(`delete from org_github_account where id = $1`, [`${ORG}-home`]);
+      gh.installations.delete(HOME_INSTALL);
+      gh.moved.delete(old);
+      gh.repos.delete(MOVED_ID);
+      gh.users.get(OCTO).push.delete(MOVED_ID);
+    }
+  });
+
+  test("a repo a connected owner's install doesn't reach names what's missing, never connecting that owner again (#339)", async () => {
+    const LEFT_ID = 9_100_021;
+    const refused = async (repo) => (await state.cloudState(cloud, USER, repo)).repo.refused;
+    // The install takes every repo, so a name it doesn't know isn't there.
+    assert.deepEqual(await refused(`${OWNER}/gone`.toLowerCase()), { code: "no_org", message: `${OWNER} has no repository called gone on GitHub.` });
+    gh.installations.get(INSTALL).selection = "selected";
+    gh.repos.set(LEFT_ID, { name: `${OWNER}/left`, installation: INSTALL, unpicked: true });
+    gh.users.get(OCTO).push.add(LEFT_ID);
+    try {
+      const leftOut = (name) => `The Wain GitHub App on ${OWNER} doesn't include ${name}. Add it to the app's repositories on GitHub.`;
+      assert.deepEqual(await refused(`${OWNER}/gone`), { code: "no_org", message: leftOut("gone") });
+      // Where GitHub still answers the owner's install for a repo it leaves out, the start says the same.
+      await assert.rejects(start({ repo: `${OWNER}/left` }), { reason: "not_installed", message: leftOut("left") });
+      assert.equal(await count("cloud_machine"), 0);
+    } finally {
+      gh.installations.get(INSTALL).selection = "all";
+      gh.repos.delete(LEFT_ID);
+      gh.users.get(OCTO).push.delete(LEFT_ID);
     }
   });
 

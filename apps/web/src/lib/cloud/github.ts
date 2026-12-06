@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 import { capture } from "../capture";
-import { appConfigured, canPush, GitHubError, installationFor, mintToken, repoInfo, revoke } from "./github-app";
+import { appConfigured, canPush, GitHubError, installationFor, mintToken, ownerInstallation, repoInfo, revoke } from "./github-app";
 
 /// Repo access for Wain Cloud machines (#254). At create a machine is bound
 /// to one user and one repo, and gets a signed grant naming both; afterwards
@@ -82,6 +82,26 @@ export async function linkedGitHub(userId: string): Promise<number[]> {
   return rows.map((r) => Number(r.accountId)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
+/// The picker's ask where no org of the user's holds a repo's owner.
+export const connectLine = (owner: string) => `Connect ${owner}'s GitHub to use Cloud.`;
+
+/// An owner's install that leaves the repo out of its chosen ones.
+export const leftOutLine = (owner: string, name: string) =>
+  `The Wain GitHub App on ${owner} doesn't include ${name}. Add it to the app's repositories on GitHub.`;
+
+/// What's missing where no install of the app reaches `slug` (#339). Never
+/// "connect" an owner whose install is already there, which changes nothing:
+/// the repo moved away from it, or its install leaves the repo out.
+export async function unreachedLine(slug: string, moved: boolean): Promise<string> {
+  const [owner, name] = slug.split("/");
+  if (moved) return `${name} moved to another GitHub owner that Wain Cloud can't reach yet. Connect that owner's GitHub to use Cloud.`;
+  const there = await ownerInstallation(owner);
+  if (!there) return connectLine(owner);
+  return there.selection === "selected"
+    ? leftOutLine(there.account.login, name)
+    : `${there.account.login} has no repository called ${name} on GitHub.`;
+}
+
 /// The repo as GitHub names it today, by its id, which outlives a rename.
 export type RepoRef = { id: number; fullName: string; defaultBranch: string };
 
@@ -93,14 +113,16 @@ export async function repoAccess(userId: string, slug: string) {
   if (!appConfigured()) throw new Error("repoAccess called with no GitHub App configured");
   const [githubId] = await linkedGitHub(userId);
   if (!githubId) throw new RepoRefused("unlinked", slug, "Link GitHub to your Wain account to run tasks on Cloud.");
-  const notInstalled = new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
   const found = await installationFor(slug);
-  if (!found) throw notInstalled;
+  if (!found) throw new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
   const installation = found.id;
+  const name = slug.split("/")[1];
   // Metadata alone: this token only reads the repo's id and who may push.
   // Refused where the app is on the account but this repo isn't picked.
-  const look = await mintToken(installation, { name: slug.split("/")[1] }, { metadata: "read" }).catch((e) => {
-    throw e instanceof GitHubError && (e.status === 404 || e.status === 422) ? notInstalled : e;
+  const look = await mintToken(installation, { name }, { metadata: "read" }).catch((e) => {
+    throw e instanceof GitHubError && (e.status === 404 || e.status === 422)
+      ? new RepoRefused("not_installed", slug, leftOutLine(found.account.login, name))
+      : e;
   });
   try {
     const repo = await repoInfo(look.token, slug);
@@ -175,9 +197,10 @@ export async function mintForRepo(bot: BotMachine, slug: string) {
   if (bot.state !== "awake" || !bot.userId) throw lost("machine_gone", slug, "this machine is no longer part of Wain Cloud.");
   const [githubId] = await linkedGitHub(bot.userId);
   if (!githubId) throw new RepoRefused("unlinked", slug, "Link GitHub to your Wain account to work in repos on Cloud.");
-  const owner = slug.split("/")[0];
   const installation = await installationFor(slug);
   if (!installation) throw new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
+  // As GitHub names the owner today: a moved repo's `owner/` is its old one.
+  const owner = installation.account.login;
   const { pool } = await import("../db");
   const { rows } = await pool.query<{ name: string; held: boolean; member: boolean }>(
     `select o.name,
@@ -201,7 +224,7 @@ export async function mintForRepo(bot: BotMachine, slug: string) {
   } catch (e) {
     // 404 or 422: the repo isn't among the app's picks. 403: suspended.
     if (e instanceof GitHubError && [404, 422].includes(e.status)) {
-      throw new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
+      throw new RepoRefused("not_installed", slug, leftOutLine(owner, slug.split("/")[1]));
     }
     if (e instanceof GitHubError && e.status === 403) throw lost("app_removed", slug, `the Wain GitHub App was removed from ${owner}.`);
     throw e;

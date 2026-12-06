@@ -3,7 +3,7 @@ import { DEFAULT_MACHINE, MACHINES, PLANS, TRIAL_AWAKE } from "../plans.ts";
 import type { Cloud } from "./cloud.ts";
 import { isSlug } from "./github.ts";
 import { balance, trialOpen } from "./ledger.ts";
-import { botSize, noOrgLine, orgsHolding } from "./machines.ts";
+import { botSize, repoHolders } from "./machines.ts";
 import { botsAllowed } from "./meter.ts";
 import { blocked, greyed } from "./picker.ts";
 import { Refused } from "./refused.ts";
@@ -52,16 +52,19 @@ export async function cloudState(cloud: Cloud, userId: string, repo: string | nu
       };
     }),
   );
-  const holding = repo ? await orgsHolding(userId, repo) : [];
+  const held = repo ? await repoHolders(userId, repo) : null;
   return {
     sizes: MACHINES.map(({ id, name, vcpu, memoryGb, perHourCents }) => ({ id, name, vcpu, memoryGb, perHourCents })),
     defaultSize: DEFAULT_MACHINE,
     orgs,
-    repo: repo && {
-      slug: repo,
-      owner: repo.split("/")[0],
-      orgIds: holding.map((o) => o.id),
-      refused: holding.length ? null : { code: "no_org", message: noOrgLine(repo) },
-    },
+    repo: repo &&
+      held && {
+        slug: repo,
+        owner: held.owner ?? repo.split("/")[0],
+        orgIds: held.orgs.map((o) => o.id),
+        // `no_org` whatever is missing: each client's Connect GitHub opens
+        // GitHub's install page, which is where every one of them is fixed.
+        refused: held.missing && { code: "no_org", message: held.missing },
+      },
   };
 }

@@ -535,7 +535,7 @@ describe("with the GitHub App", { skip }, () => {
       return [e.reason, e.message];
     };
     assert.deepEqual(await refused(USERS.ismat, "acme/readonly"), ["no_push", "octo can't push to acme/readonly."]);
-    assert.deepEqual(await refused(USERS.ismat, "octo/unpicked"), ["not_installed", "The Wain GitHub App isn't installed on octo/unpicked."]);
+    assert.deepEqual(await refused(USERS.ismat, "octo/unpicked"), ["not_installed", "The Wain GitHub App on octo doesn't include unpicked. Add it to the app's repositories on GitHub."]);
     assert.deepEqual(await refused(USERS.ismat, "nowhere/repo"), ["not_installed", "The Wain GitHub App isn't installed on nowhere/repo."]);
     assert.deepEqual(await refused(USERS.nolink, "acme/app"), ["unlinked", "Link GitHub to your Wain account to run tasks on Cloud."]);
   });

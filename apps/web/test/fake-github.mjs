@@ -14,6 +14,8 @@ import { createServer } from "node:http";
 ///   list, `files` path → text on its default branch (`main` unless `branch`
 ///   says), `empty` a repo with no commits yet
 /// - `users`: id → {login, push: Set of repo ids, admin: Set of org logins}
+/// - `moved`: an old `owner/name`, lower case → the repo id it moved to, which
+///   GitHub answers with a 301 to the repo by id, as for a transfer or rename
 
 const APP_PERMISSIONS = {
   contents: "write",
@@ -33,6 +35,7 @@ export async function fakeGitHub({ appId, publicKey }) {
   const installations = new Map();
   const repos = new Map();
   const users = new Map();
+  const moved = new Map();
   const tokens = new Map();
   const calls = [];
 
@@ -84,6 +87,11 @@ export async function fakeGitHub({ appId, publicKey }) {
     const badJwt = () => fail(res, 401, "A JSON web token could not be decoded");
 
     let m;
+    if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)(\/.*)?$/)) && moved.has(m[1].toLowerCase())) {
+      const to = `${fake.url}/repositories/${moved.get(m[1].toLowerCase())}${m[2] ?? ""}${url.search}`;
+      res.writeHead(301, { Location: to, "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ message: "Moved Permanently", url: to }));
+    }
     if (path === "/app" && req.method === "GET") {
       if (!jwt()) return badJwt();
       return ok(res, 200, { id: Number(appId), slug: "wain-test", html_url: APP_PAGE });
@@ -93,6 +101,12 @@ export async function fakeGitHub({ appId, publicKey }) {
       const found = byName(m[1]);
       if (!found || !installations.has(found[1].installation)) return fail(res, 404, "Not Found");
       return ok(res, 200, installView(found[1].installation));
+    }
+    if ((m = path.match(/^\/repositories\/(\d+)\/installation$/)) && req.method === "GET") {
+      if (!jwt()) return badJwt();
+      const repo = repos.get(Number(m[1]));
+      if (!repo || !installations.has(repo.installation)) return fail(res, 404, "Not Found");
+      return ok(res, 200, installView(repo.installation));
     }
     if ((m = path.match(/^\/(orgs|users)\/([^/]+)\/installation$/)) && req.method === "GET") {
       if (!jwt()) return badJwt();
@@ -216,6 +230,7 @@ export async function fakeGitHub({ appId, publicKey }) {
     installations,
     repos,
     users,
+    moved,
     tokens,
     calls,
     // Keep-alive sockets from the app would hold a plain close open.
