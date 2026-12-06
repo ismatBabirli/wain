@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod models;
 pub mod parser;
 pub mod permissions;
+pub(crate) mod prewarm;
 
 use crate::events::{AgentEventPayload, ApprovalPolicy};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions};
@@ -266,6 +267,53 @@ fn model_arg(model: Option<&Model>, is_new_session: bool) -> Option<&str> {
     model.filter(|_| is_new_session).map(|m| m.arg.as_str())
 }
 
+struct AcpProcess {
+    child: Child,
+    client: RpcClient,
+    stdout: tokio::io::Lines<BufReader<ChildStdout>>,
+    stderr: tokio::process::ChildStderr,
+}
+
+impl AcpProcess {
+    fn spawn(
+        bin: &std::path::Path,
+        cwd: &str,
+        session_id: &str,
+        model: Option<&str>,
+        compacts: bool,
+    ) -> Result<Self> {
+        let mut command = crate::binpath::command(bin);
+        if let Some(endpoint) = crate::orchestration::child_endpoint() {
+            command.env("WAIN_ENDPOINT", endpoint);
+        }
+        if compacts {
+            command.env("FX_AUTO_COMPACT_PERCENT", COMPACT_PERCENT);
+        }
+        command.arg("acp");
+        if let Some(arg) = model {
+            command.args(["--model", arg]);
+        }
+        let mut child = command
+            .current_dir(cwd)
+            .env("WAIN_SESSION_ID", session_id)
+            .env("PATH", crate::harness::agent_path(bin))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("couldn't start fx")?;
+        let stdin = child.stdin.take().context("failed to take stdin")?;
+        let stdout = child.stdout.take().context("failed to take stdout")?;
+        let stderr = child.stderr.take().context("failed to take stderr")?;
+        Ok(Self {
+            child,
+            client: RpcClient::new(stdin),
+            stdout: BufReader::new(stdout).lines(),
+            stderr,
+        })
+    }
+}
+
 /// Spawns a session's `fx acp`, handshakes it and opens or resumes its session.
 ///
 /// Takes an optional [`Model`] like pi: fx is multi-provider and its own
@@ -296,37 +344,18 @@ pub async fn init(
     }
 
     let bin = crate::binpath::fx().await;
-    let mut command = crate::binpath::command(&bin);
-
-    if let Some(endpoint) = crate::orchestration::child_endpoint() {
-        command.env("WAIN_ENDPOINT", endpoint);
-    }
-
     let compacts = take_compact_spawn(session_id) && !is_new_session;
-    if compacts {
-        command.env("FX_AUTO_COMPACT_PERCENT", COMPACT_PERCENT);
-    }
-
-    command.arg("acp");
-    if let Some(arg) = model_arg(model, is_new_session) {
-        command.args(["--model", arg]);
-    }
-
-    let mut child = command
-        .current_dir(cwd)
-        .env("WAIN_SESSION_ID", session_id)
-        .env("PATH", crate::harness::agent_path(&bin))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("couldn't start fx")?;
-
-    let stdin = child.stdin.take().context("failed to take stdin")?;
-    let stdout = child.stdout.take().context("failed to take stdout")?;
-    let stderr = child.stderr.take().context("failed to take stderr")?;
-
-    let client = RpcClient::new(stdin);
+    let model_arg = model_arg(model, is_new_session);
+    let warm = if is_new_session && cwd == session_cwd {
+        prewarm::take(session_id, cwd, &bin, model_arg).await
+    } else {
+        None
+    };
+    let (process, hello) = match warm {
+        Some((process, hello)) => (process, Some(hello)),
+        None => (AcpProcess::spawn(&bin, cwd, session_id, model_arg, compacts)?, None),
+    };
+    let AcpProcess { mut child, client, stdout, stderr } = process;
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let pending: PendingPermissions = Default::default();
 
@@ -360,7 +389,7 @@ pub async fn init(
         }
     });
 
-    let (fx_id, answer) = match open_session(&client, session_id, session_cwd, is_new_session).await
+    let (fx_id, answer) = match open_session(&client, session_id, session_cwd, is_new_session, hello).await
     {
         Ok(opened) => opened,
         Err(error) => {
@@ -649,16 +678,8 @@ fn announce_ladder(model_arg: &str, reading: Option<models::LadderReading>, app:
     }
 }
 
-/// `initialize`, then `session/new` or `session/resume`. Answers fx's own id
-/// and the reply it opened with — both carry `configOptions`, captured, which
-/// is the only statement of what the active model takes, and `modes`.
-async fn open_session(
-    client: &RpcClient,
-    session_id: &str,
-    session_cwd: &str,
-    is_new_session: bool,
-) -> Result<(String, Value)> {
-    let hello = client
+async fn initialize(client: &RpcClient) -> Result<Value> {
+    client
         .request(
             "initialize",
             json!({
@@ -670,7 +691,23 @@ async fn open_session(
                 "clientInfo": {"name": "wain", "title": "Wain", "version": env!("CARGO_PKG_VERSION")},
             }),
         )
-        .await?;
+        .await
+}
+
+/// `initialize`, then `session/new` or `session/resume`. Answers fx's own id
+/// and the reply it opened with — both carry `configOptions`, captured, which
+/// is the only statement of what the active model takes, and `modes`.
+async fn open_session(
+    client: &RpcClient,
+    session_id: &str,
+    session_cwd: &str,
+    is_new_session: bool,
+    hello: Option<Value>,
+) -> Result<(String, Value)> {
+    let hello = match hello {
+        Some(hello) => hello,
+        None => initialize(client).await?,
+    };
 
     // Read once and sent on both paths. `fx acp` reads no MCP config of its
     // own, so this list is the only thing standing between a session and the
@@ -1089,14 +1126,13 @@ struct ReaderHandles {
 
 #[allow(clippy::too_many_arguments)]
 async fn read_stdout(
-    stdout: ChildStdout,
+    mut lines: tokio::io::Lines<BufReader<ChildStdout>>,
     handles: ReaderHandles,
     ready: tokio::sync::oneshot::Receiver<FxSession>,
     status: Arc<Mutex<StatusTracker>>,
     queued: QueuedMessages,
     seq: Arc<AtomicU64>,
 ) -> Result<()> {
-    let mut lines = BufReader::new(stdout).lines();
     let mut mapper = mapper::Mapper::new(handles.session_id.clone(), seq.clone());
 
     // Held until the session exists. Lines before it are routed — the

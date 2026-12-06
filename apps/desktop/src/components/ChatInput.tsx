@@ -68,6 +68,7 @@ import {
   slashQuery,
 } from "@/lib/slash";
 import { cn } from "@/lib/utils";
+import { composerPrewarm, type PrewarmLease, type PrewarmSelection } from "@/lib/prewarm";
 import type {
   Attachment,
   Bot,
@@ -82,7 +83,8 @@ type ChatInputProps = {
   /// backend re-reads each one, so a pinned screenshot is never uploaded twice —
   /// but a prompt that ends up *queued* is drawn from these, rather than having
   /// its paths described a second time.
-  onSend: (message: string, attachments: Attachment[]) => void;
+  onSend: (message: string, attachments: Attachment[], lease?: PrewarmLease) => void;
+  prewarm?: PrewarmSelection;
   /// What the `/` picker offers. Empty until the backend's probe lands, and
   /// empty forever where the harness publishes none — fx, and Codex with no
   /// skills installed. A command typed by hand still works either way, since
@@ -252,6 +254,7 @@ const NO_BOTS_NOTE = "No other bots";
 
 export default function ChatInput({
   onSend,
+  prewarm,
   commands = [],
   commandsLoading = false,
   cwd = null,
@@ -347,6 +350,24 @@ export default function ChatInput({
 
   const [recent, recordCommand] = useRecentCommands();
 
+  const { cwd: warmCwd, server: warmServer, model: warmModel, key: warmKey } = prewarm ?? {};
+  const spare = useMemo(
+    () => warmCwd && warmServer !== undefined && warmModel !== undefined
+      ? composerPrewarm(warmCwd, warmServer, warmModel)
+      : undefined,
+    [warmCwd, warmServer, warmModel, warmKey],
+  );
+  useLayoutEffect(() => () => spare?.cancel(), [spare]);
+  useEffect(() => {
+    if (!spare) return;
+    if (!dictating) {
+      if (!messageRef.current.trim()) spare.cancel();
+      return;
+    }
+    spare.activity();
+    const refresh = setInterval(spare.activity, 15_000);
+    return () => clearInterval(refresh);
+  }, [dictating, spare]);
   const attachKey = attachmentKey(sessionId, cwd);
   const attachments = useAttachments(attachKey);
   const server = serverOfPath(cwd ?? "");
@@ -837,7 +858,7 @@ export default function ChatInput({
     const command = parseSlashCommand(trimmed);
     if (command) recordCommand(command.name);
 
-    onSend(trimmed, attachments);
+    onSend(trimmed, attachments, spare?.submit());
     setMessage("");
     // The box is empty, so the caret has nowhere else to be — and left where it
     // was it would name a position past the end of whatever is typed next.
@@ -1111,6 +1132,8 @@ export default function ChatInput({
                     setMessage(next);
                     setCaret(at);
                     noteTyping(sessionId);
+                    if (next.trim()) spare?.activity();
+                    else if (!dictating) spare?.cancel();
                   }}
                   onCaretChange={setCaret}
                   onPasteFiles={() => pasteAttachments(attachKey)}

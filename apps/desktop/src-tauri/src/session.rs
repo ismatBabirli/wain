@@ -1839,7 +1839,7 @@ impl SessionManager {
             // cover, and the shortest window is the one least able to go wrong.
             let branch = match branch {
                 Some(b) => Some(b.to_string()),
-                None => git::list_branches(cwd).await?.current,
+                None => git::head_branch(cwd).await,
             };
 
             // A base ref is the one case Wain makes the tree itself. The harness

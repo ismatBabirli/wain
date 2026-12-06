@@ -122,20 +122,7 @@ pub async fn check_table(app: &Sink) {
 async fn all() -> Vec<Model> {
     let key = active_provider().await.unwrap_or_default();
 
-    // A real probe already cached for this provider wins over the static table
-    // below — that is how [`refresh`] lets a changed subscription catalog reach
-    // the picker despite the tables. Fresh only; a stale entry falls through.
-    if let Some(fresh) = CACHE.peek(&key) {
-        return with_learned_ladders(fresh);
-    }
-
-    // The subscription providers serve a handful of models each, fixed and
-    // known, so the first read answers from a table with no probe — `fx models`
-    // costs ~2s of fx startup whatever it returns. gateway's list is discovered
-    // (247 and unbounded), so it alone is probed. The manual Refresh calls
-    // [`refresh`], which probes fx even for a table-backed provider and caches
-    // the answer above.
-    if let Some(models) = known_models(&key) {
+    if let Some(models) = models_without_probe(&key) {
         return with_learned_ladders(models);
     }
 
@@ -202,6 +189,19 @@ fn known_models(provider: &str) -> Option<Vec<Model>> {
         ids.iter().map(|id| id.to_string()).collect(),
         provider,
     ))
+}
+
+fn models_without_probe(provider: &str) -> Option<Vec<Model>> {
+    CACHE.peek(provider).or_else(|| known_models(provider))
+}
+
+/// Resolves a speculative launch without probing or updating the model catalog.
+pub(super) async fn cached_model_arg(id: &ModelId) -> Option<String> {
+    let provider = active_provider().await.unwrap_or_default();
+    models_without_probe(&provider)?
+        .into_iter()
+        .find(|model| &model.id == id)
+        .map(|model| model.arg)
 }
 
 /// The model with this id, from whatever fx last reported. `None` for the

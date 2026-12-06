@@ -287,8 +287,8 @@ let nextTicket = 0;
 /// argument names, else to the session's, else local.
 ///
 /// `signal` rejects the call with [`CANCELLED`] at once and tells the server
-/// to stop, so the rest of the answer never crosses the wire. Only reads stop
-/// there (`CANCELLABLE` in serve.rs); any other call still runs to its end.
+/// to stop, so the rest of the answer never crosses the wire. Only commands in
+/// the server’s `CANCELLABLE` list stop there.
 export async function invoke<T>(cmd: string, args?: Rec, server?: ServerId, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) throw CANCELLED;
   const unwrapped = unwrapArgs(args ?? {});
