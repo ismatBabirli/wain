@@ -242,9 +242,9 @@ describe("cloud plane", { skip }, () => {
   test("a repo moved off a connected owner asks for its new owner, and starts by its old name once that one is held (#339)", async () => {
     const home = `NewHome-${tag}`;
     const [HOME_ID, HOME_INSTALL, MOVED_ID] = [9_100_011, 9_100_012, 9_100_013];
-    // The checkout's remote still names the old owner, and the app sends it in lower case.
+    // Moved and renamed. The checkout's remote still gives the old name, which the app sends in lower case.
     const old = `${OWNER}/platform`.toLowerCase();
-    gh.repos.set(MOVED_ID, { name: `${home}/platform`, installation: HOME_INSTALL });
+    gh.repos.set(MOVED_ID, { name: `${home}/platform-one`, installation: HOME_INSTALL });
     gh.moved.set(old, MOVED_ID);
     gh.users.get(OCTO).push.add(MOVED_ID);
     const repoState = async () => (await state.cloudState(cloud, USER, old)).repo;

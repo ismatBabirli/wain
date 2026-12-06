@@ -523,7 +523,8 @@ describe("with the GitHub App", { skip }, () => {
       n: "?",
     });
     const lookup = gh.calls.filter((c) => c.path.endsWith("/access_tokens")).at(-1);
-    assert.deepEqual(lookup.body, { repositories: ["app"], permissions: { metadata: "read" } });
+    // Over the whole install, never scoped by name, which a rename would miss.
+    assert.deepEqual(lookup.body, { permissions: { metadata: "read" } });
     assert.ok([...gh.tokens.values()].every((t) => t.revoked));
     machine = await box.provider.create([], bound.nonce);
     await box.settle();

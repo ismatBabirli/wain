@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 import { capture } from "../capture";
-import { appConfigured, canPush, GitHubError, installationFor, mintToken, ownerInstallation, repoInfo, revoke } from "./github-app";
+import { appConfigured, canPush, GitHubError, type Installation, installationFor, mintToken, ownerInstallation, repoInfo, revoke } from "./github-app";
 
 /// Repo access for Wain Cloud machines (#254). At create a machine is bound
 /// to one user and one repo, and gets a signed grant naming both; afterwards
@@ -102,6 +102,17 @@ export async function unreachedLine(slug: string, moved: boolean): Promise<strin
     : `${there.account.login} has no repository called ${name} on GitHub.`;
 }
 
+/// `slug` as the install `found` reaches it, read with `token`, a metadata
+/// token over the whole install. Never one scoped by name: a renamed repo
+/// answers to its old name only through GitHub's redirect, which a token's
+/// list of names doesn't follow. Refused as left out where it isn't reached.
+const reached = (found: Installation, slug: string, token: string) =>
+  repoInfo(token, slug).catch((e) => {
+    throw e instanceof GitHubError && e.status === 404
+      ? new RepoRefused("not_installed", slug, leftOutLine(found.account.login, slug.split("/")[1]))
+      : e;
+  });
+
 /// The repo as GitHub names it today, by its id, which outlives a rename.
 export type RepoRef = { id: number; fullName: string; defaultBranch: string };
 
@@ -116,16 +127,10 @@ export async function repoAccess(userId: string, slug: string) {
   const found = await installationFor(slug);
   if (!found) throw new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
   const installation = found.id;
-  const name = slug.split("/")[1];
   // Metadata alone: this token only reads the repo's id and who may push.
-  // Refused where the app is on the account but this repo isn't picked.
-  const look = await mintToken(installation, { name }, { metadata: "read" }).catch((e) => {
-    throw e instanceof GitHubError && (e.status === 404 || e.status === 422)
-      ? new RepoRefused("not_installed", slug, leftOutLine(found.account.login, name))
-      : e;
-  });
+  const look = await mintToken(installation, null, { metadata: "read" });
   try {
-    const repo = await repoInfo(look.token, slug);
+    const repo = await reached(found, slug, look.token);
     const { login, push } = await canPush(look.token, repo.full_name, githubId);
     if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
     const ref: RepoRef = { id: repo.id, fullName: repo.full_name, defaultBranch: repo.default_branch };
@@ -218,19 +223,23 @@ export async function mintForRepo(bot: BotMachine, slug: string) {
       `${owner} isn't one of ${org.name}'s GitHub accounts on Wain Cloud, so this bot can't reach ${slug}. An owner or admin of ${org.name} can connect it in Settings → Cloud.`,
     );
   }
-  let minted;
-  try {
-    minted = await mintToken(installation.id, { name: slug.split("/")[1] });
-  } catch (e) {
-    // 404 or 422: the repo isn't among the app's picks. 403: suspended.
+  // 403: suspended. 404 or 422 on the mint: the repo left the app's picks since it was read.
+  const refusing = (e: unknown) => {
+    if (e instanceof GitHubError && e.status === 403) return lost("app_removed", slug, `the Wain GitHub App was removed from ${owner}.`);
     if (e instanceof GitHubError && [404, 422].includes(e.status)) {
-      throw new RepoRefused("not_installed", slug, leftOutLine(owner, slug.split("/")[1]));
+      return new RepoRefused("not_installed", slug, leftOutLine(owner, slug.split("/")[1]));
     }
-    if (e instanceof GitHubError && e.status === 403) throw lost("app_removed", slug, `the Wain GitHub App was removed from ${owner}.`);
-    throw e;
-  }
+    return e;
+  };
+  // Found by a metadata token first, then minted by id, which a rename can't move.
+  const look = await mintToken(installation.id, null, { metadata: "read" }).catch((e) => {
+    throw refusing(e);
+  });
+  const repo = await reached(installation, slug, look.token).finally(() => revoke(look.token));
+  const minted = await mintToken(installation.id, { id: repo.id }).catch((e) => {
+    throw refusing(e);
+  });
   try {
-    const repo = await repoInfo(minted.token, slug);
     const { login, push } = await canPush(minted.token, repo.full_name, githubId);
     if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
     return { token: minted.token, expiresAt: Math.floor(Date.parse(minted.expiresAt) / 1000), repo: repo.full_name };
