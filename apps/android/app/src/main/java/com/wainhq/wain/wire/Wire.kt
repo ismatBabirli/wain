@@ -77,6 +77,52 @@ data class Need(val text: String, val at: String)
 @Serializable
 data class Cut(val at: String = "")
 
+@Serializable
+data class CodexApproval(
+    val review: Boolean? = null,
+    val effective: String? = null,
+    val reviewing: Boolean = false,
+    val reason: String? = null,
+    val notice: Boolean = false,
+)
+
+@Serializable
+data class CodexApprovalOptions(
+    val effective: String? = null,
+    val reviewing: Boolean = false,
+    val reason: String? = null,
+    val autoAllowed: Boolean = false,
+    val manualAllowed: Boolean = false,
+    val legacyHost: Boolean = false,
+) {
+    fun allows(mode: String): Boolean = when (mode) {
+        "approveForMe" -> reviewing
+        "auto" -> effective != null && autoAllowed
+        "manual" -> effective != null && manualAllowed
+        else -> true
+    }
+
+    fun reviewForStart(mode: String, requested: Boolean?): Boolean? {
+        val permitted = if (requested == true) effective != null else allows(mode)
+        if (!permitted) throw WainError(reason ?: "This host has no confirmed workspace permission mode.")
+        return if (legacyHost) null else requested
+    }
+
+    companion object {
+        fun unavailable(message: String): CodexApprovalOptions {
+            val legacy = message == "unknown command codex_approval_options"
+            return CodexApprovalOptions(
+                effective = if (legacy) "auto" else null,
+                reason = if (legacy) "Update Wain on this host to check whether Codex can review approvals." else message,
+                autoAllowed = legacy, manualAllowed = legacy, legacyHost = legacy,
+            )
+        }
+
+        fun keepsLegacyAuto(choice: Boolean?, message: String?): Boolean =
+            choice == false && message == "unknown command set_codex_approval"
+    }
+}
+
 /** One index entry. Fields the phone does not read are left undecoded, so a newer server adding some costs nothing. */
 @Serializable
 data class SessionItem(
@@ -88,6 +134,7 @@ data class SessionItem(
     val model: String = "",
     val effort: String? = null,
     val permissionMode: String = "auto",
+    val codexApproval: CodexApproval? = null,
     val fast: Boolean? = null,
     val status: String = "idle",
     val modified: String = "",

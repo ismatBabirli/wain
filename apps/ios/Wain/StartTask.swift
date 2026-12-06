@@ -373,12 +373,13 @@ struct StartTaskSheet: View {
                     "prNumber": JSON(row.mark.number), "bot": JSON(bot?.id),
                 ], timeout: .seconds(120))
             case .issue(let issue, _, let body):
-                let outcome: SendOutcome = try await store.call(at.server, "send_msg", [
+                let outcome = try await store.sendNewTask(at.server, [
                     "sessionId": .string(id),
                     "prompt": .string(issuePrompt(issue, body: body, note: text)),
                     "attachmentPaths": [],
                     "harness": .string(harness), "model": .string(modelId), "effort": JSON(effort),
                     "permissionMode": .string(Picks.stanceFor(harness, "auto")),
+                    "codexAutoReview": harness == "codex" ? .bool(true) : .null,
                     "fast": .bool(fast && Picks.offersFast(harness, models.first { $0.id == modelId })),
                     "cwd": .string(cwd), "branch": nil, "useWorktree": .bool(worktree), "worktreeName": nil, "baseRef": nil,
                     "isNewSession": true, "issueIds": [.string(issue.identifier)],

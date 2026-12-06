@@ -108,17 +108,14 @@ async function pushAccess(userId: string, p: ProjectRow) {
   return access;
 }
 
-/// Whether `userId` may change the setup, which the page draws its edit
-/// controls on. Asked of GitHub at most once a minute per reader and project,
-/// since the page reads the project every 2s while it watches a build; every
-/// change is checked again by `pushAccess` itself. GitHub out of reach reads
-/// as no, uncached, so the page stays readable.
+/// Cache edit controls so empty progress reads and read-only views stay cheap.
+/// Returning build output needs a fresh grant. GitHub out of reach reads as no.
 const EDIT_TTL = 60_000;
 const editable = new Map<string, { at: number; can: boolean }>();
-async function canEdit(userId: string, p: ProjectRow): Promise<boolean> {
+async function canEdit(userId: string, p: ProjectRow, returningOutput: boolean): Promise<boolean> {
   const key = `${userId}:${p.id}`;
   const hit = editable.get(key);
-  if (hit && Date.now() - hit.at < EDIT_TTL) return hit.can;
+  if (hit && Date.now() - hit.at < EDIT_TTL && (!returningOutput || !hit.can)) return hit.can;
   let can: boolean;
   try {
     await pushAccess(userId, p);
@@ -391,15 +388,15 @@ const baseView = (b: BuildRow) => ({ buildId: b.id, builtAt: b.endedAt, commit: 
 
 /// A build as the page draws it: its steps with their logs, which one it is
 /// on or failed at (`at`, from 0), and why it ended where no step says so.
-function buildView(b: BuildRow & { startedByName: string | null }) {
+function buildView(b: BuildRow & { startedByName: string | null }, mayReadOutput: boolean) {
   const at = b.steps.findIndex((s) => s.state === "running" || s.state === "failed" || s.state === "stopped");
   return {
     id: b.id,
     status: b.status,
     saving: b.phase === "saving",
-    steps: b.steps,
+    steps: mayReadOutput ? b.steps : b.steps.map((step) => ({ ...step, log: [] })),
     at: at === -1 ? null : at,
-    reason: b.reason,
+    reason: mayReadOutput ? b.reason : null,
     commit: b.commit,
     startedBy: b.startedBy ? { id: b.startedBy, name: b.startedByName } : null,
     startedAt: b.startedAt,
@@ -466,10 +463,12 @@ async function activityOf(projectId: string): Promise<Activity[]> {
   return rows.map((r) => ({ who: r.userId ? { id: r.userId, name: r.name ?? "" } : null, action: r.action, names: r.names, at: r.createdAt }));
 }
 
-async function view(p: ProjectRow, mayEdit: boolean) {
+async function view(p: ProjectRow, userId: string) {
   const builds = await buildsOf([p.id]);
   const latest = builds.latest.get(p.id);
   const base = builds.base.get(p.id);
+  const hasOutput = latest !== undefined && (latest.reason !== null || latest.steps.some((step) => step.log.length > 0));
+  const mayEdit = await canEdit(userId, p, hasOutput);
   return {
     id: p.id,
     organizationId: p.organizationId,
@@ -488,7 +487,7 @@ async function view(p: ProjectRow, mayEdit: boolean) {
     state: stateOf(p.setupAt, latest, base),
     // The base Cloud tasks start from, whatever the newest build did.
     base: base ? baseView(base) : null,
-    build: latest ? buildView(latest) : null,
+    build: latest ? buildView(latest, mayEdit) : null,
     activity: await activityOf(p.id),
   };
 }
@@ -502,7 +501,7 @@ export async function getProject(cloud: Cloud, userId: string, orgId: string, pr
     await moveOn(cloud, rows.map((r) => r.id));
     p = await projectOf(userId, orgId, projectId);
   }
-  return { project: await view(p, await canEdit(userId, p)) };
+  return { project: await view(p, userId) };
 }
 
 // ── adding and removing ──────────────────────────────────────────────────────
@@ -572,20 +571,42 @@ export async function noteProject(cloud: Cloud, orgId: string, userId: string, r
 /// under way. The snapshots go first: the rows are their only record, so a
 /// provider failing leaves the project to be removed again.
 export async function dropProject(cloud: Cloud, projectId: string) {
-  const { rows: building } = await pool.query<{ id: string }>(`select id from cloud_base_build where "projectId" = $1 and status = 'building'`, [
-    projectId,
-  ]);
-  for (const b of building) await endBuild(cloud, b.id, "cancelled", null);
-  const { rows } = await pool.query<{ snapshot: string }>(`select snapshot from cloud_base_build where "projectId" = $1 and snapshot is not null`, [projectId]);
-  for (const r of rows) await cloud.provider.deleteSnapshot(r.snapshot);
-  await pool.query(`delete from cloud_project where id = $1`, [projectId]);
+  await dropProjectLocked(cloud, projectId, true);
 }
 
-/// Remove project: the setup and base go. Cloud tasks of the repo still
-/// start, from a bare machine.
+const projectBuildLock = (id: string) => `wain-base-project:${id}`;
+const RUNNING_BUILD = `select id from cloud_base_build where "projectId" = $1 and status = 'building'`;
+
+/// Keep starts blocked through provider cleanup while committing each cancellation
+/// before its resources go. If removal fails, a retry sees the build already ended.
+async function dropProjectLocked(cloud: Cloud, projectId: string, mayCancel: boolean) {
+  const client = await pool.connect();
+  const key = projectBuildLock(projectId);
+  try {
+    await client.query("select pg_advisory_lock(hashtext($1))", [key]);
+    const { rows: active } = await client.query<{ id: string }>(RUNNING_BUILD, [projectId]);
+    if (active.length && !mayCancel) return false;
+    for (const build of active) await endBuild(cloud, build.id, "cancelled", null, undefined, client);
+    const { rows } = await client.query<{ snapshot: string }>(
+      `select snapshot from cloud_base_build where "projectId" = $1 and snapshot is not null`,
+      [projectId],
+    );
+    for (const { snapshot } of rows) await cloud.provider.deleteSnapshot(snapshot);
+    await client.query(`delete from cloud_project where id = $1`, [projectId]);
+    return true;
+  } finally {
+    const unlocked = await client.query("select pg_advisory_unlock(hashtext($1))", [key]).catch(() => null);
+    client.release(!unlocked);
+  }
+}
+
+/// Remove the project's setup and base. An active build requires push access.
 export async function removeProject(cloud: Cloud, userId: string, orgId: string, projectId: string) {
   const p = await projectOf(userId, orgId, projectId);
-  await dropProject(cloud, p.id);
+  if (!(await dropProjectLocked(cloud, p.id, false))) {
+    await pushAccess(userId, p);
+    await dropProject(cloud, p.id);
+  }
   return {};
 }
 
@@ -714,8 +735,10 @@ export async function startBuild(cloud: Cloud, userId: string, orgId: string, pr
   try {
     await client.query("begin");
     // One build at a time per project, whatever presses Build at once.
-    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`wain-base-project:${p.id}`]);
-    const running = await client.query(`select 1 from cloud_base_build where "projectId" = $1 and status = 'building'`, [p.id]);
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [projectBuildLock(p.id)]);
+    const present = await client.query(`select 1 from cloud_project where id = $1`, [p.id]);
+    if (!present.rowCount) throw notFound();
+    const running = await client.query(RUNNING_BUILD, [p.id]);
     if (running.rowCount) throw runningRefusal();
     await client.query(
       `insert into cloud_base_build (id, "projectId", status, phase, steps, setup, "startedBy", "startedAt", "progressAt")
@@ -726,7 +749,7 @@ export async function startBuild(cloud: Cloud, userId: string, orgId: string, pr
     await client.query("commit");
   } catch (e) {
     await client.query("rollback").catch(() => {});
-    await cancelRun(run.id);
+    await cancelRun(run.id, client);
     throw e;
   } finally {
     client.release();
@@ -739,7 +762,8 @@ export async function startBuild(cloud: Cloud, userId: string, orgId: string, pr
 /// it had before.
 export async function cancelBuild(cloud: Cloud, userId: string, orgId: string, projectId: string) {
   const p = await projectOf(userId, orgId, projectId);
-  const { rows } = await pool.query<{ id: string }>(`select id from cloud_base_build where "projectId" = $1 and status = 'building'`, [p.id]);
+  await pushAccess(userId, p);
+  const { rows } = await pool.query<{ id: string }>(RUNNING_BUILD, [p.id]);
   for (const b of rows) await endBuild(cloud, b.id, "cancelled", null);
   return getProject(cloud, userId, orgId, projectId);
 }

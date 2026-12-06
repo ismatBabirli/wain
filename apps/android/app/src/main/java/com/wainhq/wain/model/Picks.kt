@@ -86,6 +86,11 @@ object Picks {
     val effortLabels = mapOf("low" to "Low", "medium" to "Medium", "high" to "High", "xhigh" to "Extra High", "max" to "Max", "ultra" to "Ultra")
     val stances = listOf("bypassPermissions" to "Bypass permissions", "manual" to "Ask every time", "plan" to "Plan", "auto" to "Auto")
 
+    val codexStances = stances.filter { it.first != "plan" } + ("approveForMe" to "Approve for me")
+    const val reviewDescription = "Codex reviews eligible requests. The workspace sandbox stays on."
+
+    fun stanceLabel(mode: String) = (codexStances + stances).firstOrNull { it.first == mode }?.second ?: "Auto"
+
     /** `HONOURED`: absent means every stance applies. */
     private val honoured = mapOf(
         "codex" to listOf("bypassPermissions", "manual", "auto"),
@@ -101,6 +106,7 @@ object Picks {
 
     /** `stanceFor`: what the session will actually run, which is what the index records. */
     fun stanceFor(harness: String, mode: String): String {
+        if (mode == "approveForMe") return "auto"
         if (honours(harness, mode)) return mode
         return when (harness) {
             "fx", "codex" -> if (mode == "plan") "manual" else "auto"

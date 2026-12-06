@@ -1,3 +1,6 @@
+import { Button } from "@/components/ui/button";
+
+import { allowsCodexMode } from "@/lib/codexApproval";
 import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { invoke, listen, LOCAL, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
@@ -373,6 +376,10 @@ function App() {
     setFast,
     fastNote,
     permissionMode,
+    newCodexReview,
+    hostApproval,
+    probeCodex,
+    setCodexReview,
     projects,
     projectPath,
     branches,
@@ -698,6 +705,14 @@ function App() {
   // check landing mid-update may already have cleared.
   const agentUpdates = useAgentUpdates();
   const agentLabel = useAgentAvailability(activeServer)?.find((a) => a.harness === harness)?.label ?? harness;
+  const codexItem = sessionIndexItems.find((item) => item.sessionId === selectedSessionId);
+  const codexApproval = harness === "codex" ? codexItem?.codexApproval : undefined;
+  const showAutomaticReview = permissionMode === "auto" && (
+    codexItem ? !!codexApproval?.reviewing : newCodexReview && !!hostApproval?.reviewing
+  );
+  const confirmedPermission = permissionMode === "auto"
+    ? codexApproval?.effective ?? (!codexItem && newCodexReview ? hostApproval?.effective : null) ?? permissionMode
+    : permissionMode;
   const sendHeld =
     agentUpdates.running === harness &&
     activeServer === LOCAL &&
@@ -3635,6 +3650,7 @@ function App() {
       worktreeName: null,
       baseRef: null,
       isNewSession: true,
+      codexAutoReview: rest.harness === "codex" && rest.permissionMode === "auto" ? true : null,
       issueIds: [issue.identifier],
       device: DEVICE,
       sentAt: localNow(),
@@ -5250,6 +5266,17 @@ function App() {
         // reader's hands expect it, the drawer takes the bottom of the sheet.
         pageOpen || (shownSession && viewTab !== "chat") ? null : (
         <>
+        {codexApproval?.notice && cloudBanner?.tone !== "gone" && (
+          <div className="mx-auto w-full max-w-3xl px-4 pb-2">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-ui">
+              <span className="flex-1" role="status">This session switched from Auto to Approve for me.</span>
+              <Button size="sm" variant="outline" disabled={busy || !allowsCodexMode(hostApproval, "auto")}
+                onClick={() => void setCodexReview(false)}>Switch to Auto</Button>
+              <Button size="sm" variant="ghost" aria-label="Close permission notice"
+                onClick={() => void setCodexReview(null)}>Close</Button>
+            </div>
+          </div>
+        )}
         {cloudBanner?.tone === "gone" ? (
           <div className="px-4 pb-4">
             <div className="mx-auto max-w-3xl">
@@ -5437,7 +5464,13 @@ function App() {
               onReloadModels={reloadModels}
               onSeedProvider={seedFxModels}
               loadingModels={loadingModels}
-              permissionMode={permissionMode}
+              permissionMode={confirmedPermission}
+              codexReview={harness === "codex" ? {
+                selected: showAutomaticReview,
+                options: hostApproval,
+                onChange: (choice) => void setCodexReview(choice),
+                onOpen: probeCodex,
+              } : undefined}
               onPermissionModeChange={setPermissionMode}
               projects={spaceProjects}
               projectPath={projectPath}

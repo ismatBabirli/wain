@@ -668,8 +668,14 @@ private fun AgentPage(task: NewTask, back: () -> Unit, more: () -> Unit) {
             Text("Fast mode", Modifier.weight(1f), style = Wain.Font.body.copy(lineHeight = 24.sp))
             PickSwitch(task.fast) { task.pickFast(it) }
         }
-        if (Picks.offersStances(task.harness)) {
-            MenuLine("Permissions", task.stanceLabel, Picks.stances.filter { Picks.honours(task.harness, it.first) },
+        if (task.harness == "codex") {
+            LaunchedEffect(task.server, task.cwd) { task.checkCodexPermissions() }
+            Heading("Permissions")
+            Column(Modifier.padding(horizontal = 24.dp)) {
+                CodexPermissionRows(task.selectedStance, task.codexOptions, task::pickStance)
+            }
+        } else if (Picks.offersStances(task.harness)) {
+            MenuLine("Permissions", Picks.stanceLabel(task.selectedStance), Picks.stances.filter { Picks.honours(task.harness, it.first) },
                 Picks.stanceFor(task.harness, task.stance), task::pickStance)
         }
     }

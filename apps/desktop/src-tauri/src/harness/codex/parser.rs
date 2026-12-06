@@ -444,6 +444,8 @@ pub struct PlanStep {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
+    #[serde(default)]
+    pub kind: Option<String>,
     /// The item being held. It is the same id the mapper used as the tool
     /// call's, so the card renders against the row already on screen.
     pub item_id: String,

@@ -97,6 +97,9 @@ pub struct SessionIndexItem {
     /// default rather than failing the whole index.
     #[serde(default)]
     pub permission_mode: ApprovalPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_approval: Option<CodexApproval>,
     /// Whether the session runs at its harness's faster tier.
     ///
     /// **A bool and not an enum, deliberately.** Every harness with a fast mode
@@ -782,6 +785,7 @@ impl SessionIndexItem {
             // Never set in memory; `encode_effort` mints it on the way to disk.
             effort_above: None,
             permission_mode,
+            codex_approval: (harness == Harness::Codex).then(CodexApproval::default),
             fast,
             status: SessionStatus::default(),
             issues: Vec::new(),
@@ -860,6 +864,10 @@ impl SessionIndexItem {
             // Never set in memory; `encode_effort` mints it on the way to disk.
             effort_above: None,
             permission_mode: self.permission_mode,
+            codex_approval: self.codex_approval.clone().map(|mut approval| {
+                approval.notice = false;
+                approval
+            }),
             // Inherited like the rest of how the agent runs. fx is the one that
             // cannot honour it — its fast mode is stamped on the fx session at
             // creation — but a fork there makes a *new* fx session, so the
@@ -1134,6 +1142,36 @@ pub async fn append_session_index_item(session: SessionIndexItem) -> Result<()> 
     sessions.push(session);
 
     write_session_index(sessions).await
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct CodexApproval {
+    pub review: Option<bool>,
+    pub effective: Option<ApprovalPolicy>,
+    pub reviewing: bool,
+    pub reason: Option<String>,
+    pub notice: bool,
+}
+
+/// Updates Codex's choice and effective settings as one index write.
+pub async fn edit_codex_approval(
+    session_id: &str,
+    change: impl FnOnce(&mut CodexApproval, &mut ApprovalPolicy),
+) -> Result<Option<SessionIndexItem>> {
+    Ok(edit_item(session_id, |item| {
+        if item.harness != Harness::Codex {
+            return (None, false);
+        }
+        let original = item.codex_approval.clone();
+        let original_mode = item.permission_mode;
+        let mut approval = original.clone().unwrap_or_default();
+        change(&mut approval, &mut item.permission_mode);
+        let changed = original.as_ref() != Some(&approval) || original_mode != item.permission_mode;
+        item.codex_approval = Some(approval);
+        (changed.then(|| item.clone()), changed)
+    }).await?.flatten())
 }
 
 /// Records the settable per-session fields, writing only when one changed —

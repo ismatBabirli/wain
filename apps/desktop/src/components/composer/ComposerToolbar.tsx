@@ -1,3 +1,4 @@
+import type { ComponentProps } from "react";
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -59,6 +60,7 @@ type ComposerToolbarProps = {
   loadingModels: boolean;
 
   permissionMode: ApprovalPolicy;
+  codexReview?: ComponentProps<typeof PermissionSelector>["review"];
   onPermissionModeChange: (mode: ApprovalPolicy) => void;
 
   projects: Project[];
@@ -132,6 +134,7 @@ export default function ComposerToolbar({
   onSeedProvider,
   loadingModels,
   permissionMode,
+  codexReview,
   onPermissionModeChange,
   projects,
   projectPath,
@@ -282,6 +285,7 @@ export default function ComposerToolbar({
         <PermissionSelector
           harness={harness}
           value={permissionMode}
+          review={codexReview}
           onChange={onPermissionModeChange}
           locked={lockedMidTurn(harness, "stance", busy)}
         />

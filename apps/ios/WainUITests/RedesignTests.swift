@@ -12,6 +12,72 @@ import XCTest
 final class RedesignTests: XCTestCase {
     private var env: [String: String] { ProcessInfo.processInfo.environment }
 
+    func testCodexPermissionsAtLargeText() throws {
+        let app = try pair(launchArguments: [
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ])
+        let review = openCodexPermissions(app)
+        XCTAssertTrue(review.isSelected)
+        let auto = app.buttons["Auto"]
+        XCTAssertTrue(auto.isHittable)
+        auto.tap()
+        XCTAssertTrue(auto.isSelected)
+        XCTAssertFalse(review.isSelected)
+        snap(app, "codex-permissions-large-text")
+    }
+
+    func testCodexPermissionsOnUnavailableHost() throws {
+        guard let url = env["WAIN_CODEX_UNAVAILABLE_URL"],
+              let token = env["WAIN_CODEX_UNAVAILABLE_TOKEN"] else {
+            throw XCTSkip("requires a host with Codex automatic review disabled")
+        }
+        let app = try pair(url: url, token: token)
+        let review = openCodexPermissions(app)
+        XCTAssertFalse(review.isEnabled)
+        XCTAssertTrue(app.staticTexts["Codex automatic review is disabled in this host's configuration."].exists)
+        XCTAssertTrue(app.buttons["Auto"].isSelected)
+        snap(app, "codex-permissions-unavailable")
+    }
+
+    func testStartCodexTaskOnLegacyHost() throws {
+        guard let url = env["WAIN_CODEX_LEGACY_URL"], let token = env["WAIN_CODEX_LEGACY_TOKEN"] else {
+            throw XCTSkip("requires a paired host without the Codex approval commands")
+        }
+        let app = try pair(url: url, token: token)
+        let review = openCodexPermissions(app)
+        let update = app.staticTexts["Update Wain on this host to check whether Codex can review approvals."]
+        XCTAssertTrue(update.waitForExistence(timeout: 10))
+        XCTAssertFalse(review.isEnabled)
+        XCTAssertTrue(app.buttons["Auto"].isEnabled)
+        XCTAssertTrue(app.buttons["Auto"].isSelected)
+        app.back()
+        let prompt = app.composer
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        prompt.tap()
+        prompt.typeText("QA legacy iPhone start. Reply OK without tools.")
+        app.buttons["startTask"].tap()
+        XCTAssertTrue(app.buttons["startTask"].waitForNonExistence(timeout: 45))
+        snap(app, "codex-legacy-task-started")
+    }
+
+    private func openCodexPermissions(_ app: XCUIApplication) -> XCUIElement {
+        let compose = app.buttons["newTask"]
+        XCTAssertTrue(compose.waitForExistence(timeout: 20))
+        compose.tap()
+        app.openProject()
+        let project = app.buttons[env["WAIN_CODEX_PROJECT"] ?? "wain-344-ws"]
+        XCTAssertTrue(project.waitForExistence(timeout: 10))
+        project.tap()
+        app.openAgent()
+        let codex = app.buttons["Codex"]
+        XCTAssertTrue(codex.waitForExistence(timeout: 10))
+        codex.tap()
+        let review = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Approve for me")).firstMatch
+        for _ in 0..<5 where !review.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(review.isHittable)
+        return review
+    }
+
     func testScreens() throws {
         let app = try pair()
         sleep(3)
@@ -498,12 +564,12 @@ final class RedesignTests: XCTestCase {
     }
 
     /// A fresh launch with no saved server, paired through the link a QR carries.
-    func pair(url: String? = nil, token: String? = nil, offline: Bool = false) throws -> XCUIApplication {
+    func pair(url: String? = nil, token: String? = nil, offline: Bool = false, launchArguments: [String] = []) throws -> XCUIApplication {
         guard let url = url ?? env["WAIN_URL"], let token = token ?? env["WAIN_TOKEN"] else {
             throw XCTSkip("set TEST_RUNNER_WAIN_URL and TEST_RUNNER_WAIN_TOKEN")
         }
         let app = XCUIApplication()
-        app.launchArguments = ["-servers", ""] + (offline ? ["-offline"] : [])
+        app.launchArguments = ["-servers", ""] + (offline ? ["-offline"] : []) + launchArguments
         app.launch()
         connect(app, url: url, token: token)
         return app

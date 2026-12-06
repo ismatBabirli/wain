@@ -30,6 +30,8 @@ use tokio::{
     sync::Mutex,
 };
 
+mod approval;
+pub use approval::ApprovalOptions;
 pub mod commands;
 pub mod mapper;
 pub mod models;
@@ -62,6 +64,7 @@ pub(super) const DEVELOPER_INSTRUCTIONS: &str = concat!(include_str!("developer_
 #[derive(Clone, Debug)]
 pub struct Thread {
     pub client: RpcClient,
+    pub requested_review: bool,
     /// Minted by the server, not chosen by us — the one id in this app that
     /// arrives rather than being handed out.
     pub id: String,
@@ -101,6 +104,7 @@ pub struct TurnSettings {
     pub model: String,
     pub effort: Option<&'static str>,
     pub approval_policy: &'static str,
+    approvals_reviewer: Option<&'static str>,
     pub sandbox: &'static str,
     /// Which speed the turns run at: `priority` is Codex's own id for the tier
     /// it calls "Fast", `default` is ordinary.
@@ -177,6 +181,7 @@ impl TurnSettings {
             model: model.arg.clone(),
             effort: effort.map(Effort::as_arg),
             approval_policy,
+            approvals_reviewer: None,
             sandbox,
             service_tier: tier(fast),
             opened_sandbox: sandbox,
@@ -222,7 +227,7 @@ impl TurnSettings {
     /// `ThreadStartParams` has no such field, and one sent anyway is accepted
     /// and dropped, so it rides every `turn/start` instead.
     fn thread_params(&self) -> Value {
-        json!({
+        let mut params = json!({
             "model": self.model,
             "approvalPolicy": self.approval_policy,
             "sandbox": self.sandbox,
@@ -233,8 +238,23 @@ impl TurnSettings {
             // set, not with what was asked for.
             "serviceTier": self.service_tier,
             "developerInstructions": self.developer_instructions,
-        })
+        });
+        if let Some(reviewer) = self.approvals_reviewer {
+            params["approvalsReviewer"] = json!(reviewer);
+        }
+        params
     }
+}
+
+/// Checks automatic review before a permission picker opens on this host.
+pub async fn approval_options(cwd: &str) -> Result<ApprovalOptions> {
+    approval_options_for(cwd, true).await
+}
+
+pub(crate) async fn approval_options_for(cwd: &str, review: bool) -> Result<ApprovalOptions> {
+    probe::with_client(Some(cwd), "about automatic review", |client, version| async move {
+        approval::options(&client, cwd, None, review, &version).await
+    }).await
 }
 
 pub async fn init(
@@ -253,6 +273,10 @@ pub async fn init(
     // and the kill-wrapped `open_thread` below has to be infallible, or a `?`
     // returns leaving a child nothing can reach. An unreadable log is a
     // refusal that owes the caller no process.
+    let item = store::get_session_index_item(session_id).await?;
+    let choice = item.as_ref().and_then(|item| item.codex_approval.as_ref());
+    let requested_review = choice.and_then(|approval| approval.review).unwrap_or(true);
+    let legacy_auto = item.is_some() && choice.and_then(|approval| approval.review).is_none();
     let mut settings = TurnSettings::new(model, effort, permission_mode, fast);
     settings.developer_instructions =
         crate::bots::system_prompt(DEVELOPER_INSTRUCTIONS, session_id, session_cwd, crate::session::Harness::Codex).await;
@@ -323,17 +347,48 @@ pub async fn init(
         }
     });
 
-    let (thread_id, opened) = match open_thread(
-        &client,
-        key.as_deref(),
-        session_id,
-        &settings,
-        session_cwd,
-        is_new_session,
-        fork_from,
-    )
-    .await
-    {
+    let opened = async {
+        let version = handshake(&client, key.as_deref()).await?;
+        let options = if permission_mode == ApprovalPolicy::Auto {
+            let options = approval::options(
+                &client, session_cwd, Some(&settings.model), requested_review, &version,
+            ).await?;
+            let Some(effective) = options.effective else {
+                anyhow::bail!("{} No permitted workspace permission setting was confirmed.",
+                    options.reason.as_deref().unwrap_or("Codex permissions are unavailable."));
+            };
+            settings.approval_policy = approval_for(effective).0;
+            settings.approvals_reviewer = Some(if options.reviewing { "auto_review" } else { "user" });
+            Some(options)
+        } else {
+            settings.approvals_reviewer = Some("user");
+            None
+        };
+        let (thread, answer) = open_thread(
+            &client, session_id, &settings, session_cwd, is_new_session, fork_from,
+        ).await?;
+        if let Some(options) = &options {
+            let mode = options.effective.expect("checked before opening the thread");
+            let reviewer = settings.approvals_reviewer.expect("set before opening the thread");
+            if !approval::confirmed(&answer, mode, reviewer) {
+                anyhow::bail!("Codex did not confirm the permitted approval setting for this thread.");
+            }
+        }
+        let changed = store::edit_codex_approval(session_id, |approval, _| {
+            approval.effective = options.as_ref().and_then(|value| value.effective).or(Some(permission_mode));
+            approval.reviewing = options.as_ref().is_some_and(|value| value.reviewing);
+            approval.reason = options.and_then(|value| value.reason);
+            if requested_review && approval.reviewing {
+                approval.review = Some(true);
+                approval.notice |= legacy_auto;
+            }
+        }).await?;
+        if let Some(item) = changed {
+            app.emit(crate::orchestration::SESSION_CHANGED, &item).ok();
+        }
+        Ok((thread, answer))
+    }.await;
+    let (thread_id, opened) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             // Everything above is post-spawn, so the child is running and about
@@ -351,6 +406,7 @@ pub async fn init(
     let thread = Thread {
         client,
         id: thread_id,
+        requested_review,
         settings: Arc::new(std::sync::Mutex::new(settings)),
         turn_id: Arc::new(Mutex::new(None)),
     };
@@ -385,15 +441,12 @@ pub async fn init(
 /// spawn, so its caller has a child to kill on the way out.
 async fn open_thread(
     client: &RpcClient,
-    key: Option<&str>,
     session_id: &str,
     settings: &TurnSettings,
     session_cwd: &str,
     is_new_session: bool,
     fork_from: Option<&str>,
 ) -> Result<(String, Value)> {
-    handshake(client, key).await?;
-
     // A fork's first send: the index entry exists, so this is not a new
     // session, and the thread it holds is the parent's, recorded at the fork
     // so the parent can be deleted meanwhile.
@@ -429,16 +482,20 @@ async fn open_thread(
 /// `initialize`, then the `initialized` notification. Every other method on the
 /// connection is rejected with "Not initialized" until both have been sent.
 /// `key`, from [`cloud_key`], signs this app-server in with it.
-async fn handshake(client: &RpcClient, key: Option<&str>) -> Result<()> {
+async fn handshake(client: &RpcClient, key: Option<&str>) -> Result<String> {
     let params = json!({
         "clientInfo": {
             "name": CLIENT_NAME,
             "title": "Wain",
             "version": env!("CARGO_PKG_VERSION"),
-        }
+        },
+        "capabilities": {"experimentalApi": true, "requiredHumanApproval": true}
     });
 
-    client.request("initialize", params).await?;
+    let answer = client.request("initialize", params).await?;
+    let agent = answer["userAgent"].as_str().unwrap_or_default();
+    let version = agent.split_whitespace().next()
+        .and_then(|head| head.rsplit_once('/')).map(|(_, version)| version).unwrap_or("on this host");
 
     client.notify("initialized", json!({}))?;
 
@@ -448,7 +505,7 @@ async fn handshake(client: &RpcClient, key: Option<&str>) -> Result<()> {
             .await
             .context("Codex refused your OpenAI API key")?;
     }
-    Ok(())
+    Ok(version.to_owned())
 }
 
 /// The user's OpenAI key on a Wain Cloud machine (#257), where they sign Codex
@@ -1894,6 +1951,7 @@ mod tests {
         let thread = Thread {
             client: client.clone(),
             id: thread_id,
+            requested_review: false,
             settings: Arc::new(std::sync::Mutex::new(settings)),
             turn_id: Arc::new(Mutex::new(Some(
                 "00000000-0000-0000-0000-000000000000".to_string(),
