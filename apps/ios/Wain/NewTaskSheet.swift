@@ -42,7 +42,7 @@ struct NewTaskSheet: View {
                     // Machine before Project: the Project page lists what the picked machine holds.
                     PickCard {
                         runBy
-                        if !task.connected.isEmpty || task.cloudRow != nil {
+                        if !task.connected.isEmpty || !task.offline.isEmpty || task.cloudRow != nil {
                             PickDivider()
                             machine
                         }
@@ -270,8 +270,17 @@ struct NewTaskSheet: View {
             Picker("Machine", selection: pick) {
                 ForEach(task.connected) { Text($0.name).tag($0.id.uuidString) }
             }
+            // Down machines keep their place, in the Servers list's words, but can't be picked (#340).
+            ForEach(task.offline) { s in
+                Button {} label: {
+                    Text(s.name)
+                    Text(store.stateLabel(s.id))
+                }
+                .disabled(true)
+                .accessibilityLabel("\(s.name), \(store.stateLabel(s.id))")
+            }
         } label: {
-            ValueRow("Machine", value: task.onBoat ? "Your Boat" : task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "",
+            ValueRow("Machine", value: task.onBoat ? "Your Boat" : task.onCloud ? "Cloud" : task.server.map(store.name(of:)) ?? "None connected",
                      note: task.onBoat ? boat?.line : task.onCloud ? row?.line : nil, menu: true)
         }
         .accessibilityIdentifier("row.Machine")

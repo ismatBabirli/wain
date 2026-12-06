@@ -103,6 +103,8 @@ class NewTask(private val store: Store, context: Context) {
 
     /** Machines to start on; a Cloud task's own machine is never one. */
     val connected get() = store.live.filter { store.serverState[it.id] == ConnState.Connected && it.cloud == null }
+    /** Paired machines that are down: the menu greys them rather than dropping them (#340). */
+    val offline get() = store.live.filter { store.serverState[it.id] != ConnState.Connected && it.cloud == null }
 
     /** Wain Cloud picked as the machine (#256): the task gets a machine of its own. */
     var cloud by mutableStateOf(prefs.getBoolean("cloud", false))
