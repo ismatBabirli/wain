@@ -18,7 +18,8 @@ import "../App.css";
 /// access starts one the way a first start does and opens Pair a phone over
 /// it. The log under the page is every link the page asked to open.
 
-const ADDRESS = "wss://demo-mac.relay.wainhq.com";
+// A relay address as the server reports one: a 16-character id under the relay.
+const ADDRESS = "https://k3j9q2m8x7v4b6n1.relay.wainhq.com";
 const startsOn = new URLSearchParams(location.search).get("remote") !== "off";
 let remote = { on: startsOn, address: startsOn ? ADDRESS : null, error: null };
 let switches = 0;
@@ -37,7 +38,9 @@ function setRemote(on: boolean) {
 const listeners = new Set<(line: string) => void>();
 const log = (line: string) => listeners.forEach((l) => l(line));
 
-/// A made-up pairing code: the shape of one, holding nothing.
+/// A made-up pairing code: the shape of one, holding nothing. Sized and framed
+/// as the server's own (`qrcode`'s SVG at 176px or more, with a quiet zone),
+/// since the image's own size is part of how the dialog lays it out.
 function fakePairingQr(): string {
   const n = 25;
   let seed = 7;
@@ -54,8 +57,10 @@ function fakePairingQr(): string {
     return seed % 3 === 0;
   };
   let d = "";
-  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (dark(x, y)) d += `M${x} ${y}h1v1h-1z`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges"><path d="${d}" fill="#000"/></svg>`;
+  const m = 6;
+  const w = (n + 8) * m;
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (dark(x, y)) d += `M${(x + 4) * m} ${(y + 4) * m}h${m}v${m}h-${m}z`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="${w}" height="${w}" viewBox="0 0 ${w} ${w}" shape-rendering="crispEdges"><rect x="0" y="0" width="${w}" height="${w}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
 }
 
 mockIPC(async (cmd, args) => {
