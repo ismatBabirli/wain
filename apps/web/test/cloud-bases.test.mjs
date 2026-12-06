@@ -531,6 +531,17 @@ esac
     assert.equal(restricted.build.at, full.build.at);
     assert.equal(restricted.build.reason, null);
     assert.deepEqual(restricted.build.steps, full.build.steps.map((step) => ({ ...step, log: [] })));
+    const ownerPush = gh.users.get(OCTO).push;
+    ownerPush.delete(REPO_ID);
+    try {
+      const { project: revoked } = await projects.getProject(cloud, USER, ORG, projectId);
+      assert.equal(revoked.canEdit, false);
+      assert.equal(revoked.state, "failed");
+      assert.equal(revoked.build.reason, null);
+      assert.deepEqual(revoked.build.steps, restricted.build.steps);
+    } finally {
+      ownerPush.add(REPO_ID);
+    }
     assert.deepEqual(b.steps.map((s) => s.state), ["done", "done", "done", "failed", "waiting", "waiting", "waiting"]);
     assert.deepEqual(b.steps[3].log, ["boom", "Exited with code 3."]);
     const { project: p } = await projects.getProject(cloud, USER, ORG, projectId);
@@ -729,5 +740,54 @@ esac
     for (const { snapshot } of snapshots) assert.ok(!fake.images.has(snapshot));
     assert.equal((await db.query(`select count(*) from cloud_project_activity where "projectId" = $1`, [projectId])).rows[0].count, "0");
     assert.equal(await projects.baseFor(ORG, REPO_ID), null);
+  });
+
+  test("removing an active project blocks a replacement build through provider cleanup", { timeout: 10_000 }, async () => {
+    const { project } = await projects.addProject(cloud, USER, ORG, { repo: REPO });
+    const { project: running } = await projects.startBuild(cloud, USER, ORG, project.id);
+    const build = await buildRow(running.build.id);
+    assert.ok(build.providerId);
+    const deleting = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const provider = {
+      ...fake.provider,
+      async delete(machine) {
+        deleting.resolve();
+        await release.promise;
+        await fake.provider.delete(machine);
+      },
+    };
+    const removal = projects.removeProject({ ...cloud, provider }, USER, ORG, project.id);
+    let replacement;
+    try {
+      await Promise.race([deleting.promise, removal.then(() => assert.fail("removal skipped the machine delete"))]);
+      assert.equal((await buildRow(build.id)).status, "cancelled");
+      replacement = projects.startBuild(cloud, USER, ORG, project.id).then(
+        () => ({ started: true }),
+        (error) => ({ error }),
+      );
+      const waitForStart = async () => {
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          const { rows } = await db.query(
+            `select 1 from pg_locks where locktype = 'advisory' and not granted
+              and objid::bigint = (hashtext($1)::bigint & 4294967295)`,
+            [`wain-base-project:${project.id}`],
+          );
+          if (rows.length) return;
+          await sleep(20);
+        }
+        assert.fail("replacement did not wait for the removal lock");
+      };
+      await Promise.race([waitForStart(), replacement.then(() => assert.fail("replacement finished during removal"))]);
+    } finally {
+      release.resolve();
+      await removal;
+      if (replacement) assert.equal((await replacement).error?.code, "not_found");
+    }
+    assert.equal(await projectRow(project.id), undefined);
+    assert.equal(fake.held(build.providerId), undefined);
+    assert.ok((await runOf(build.id))[0].endedAt);
+    assert.equal((await db.query(`select count(*) from machine_run where "organizationId" = $1 and "endedAt" is null`, [ORG])).rows[0].count, "0");
   });
 });

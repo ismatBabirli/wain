@@ -364,8 +364,15 @@ const seconds = (b: { startedAt: Date }) => Math.max(0, Math.round((Date.now() -
 /// Ends a build that did not pass: the step under way is marked, its machine
 /// deleted, its run closed and any snapshot it began dropped. A build already
 /// over is left as it is.
-export async function endBuild(cloud: Cloud, buildId: string, status: Exclude<BuildStatus, "building" | "ready">, reason: string | null, steps?: Step[]) {
-  const { rows } = await pool.query<{ steps: Step[]; phase: string | null; providerId: string | null; startedAt: Date }>(
+export async function endBuild(
+  cloud: Cloud,
+  buildId: string,
+  status: Exclude<BuildStatus, "building" | "ready">,
+  reason: string | null,
+  steps?: Step[],
+  db: Pick<typeof pool, "query"> = pool,
+) {
+  const { rows } = await db.query<{ steps: Step[]; phase: string | null; providerId: string | null; startedAt: Date }>(
     `select steps, phase, "providerId", "startedAt" from cloud_base_build where id = $1 and status = 'building'`,
     [buildId],
   );
@@ -376,13 +383,13 @@ export async function endBuild(cloud: Cloud, buildId: string, status: Exclude<Bu
   const running = now.findIndex((s) => s.state === "running");
   const idx = now.some((s) => s.state === "failed") ? -1 : running !== -1 ? running : now.findIndex((s) => s.state === "waiting");
   const marked = now.map((s, i) => (i === idx ? { ...s, state: (status === "failed" ? "failed" : "stopped") as StepState } : s));
-  const ended = await pool.query<{ providerId: string | null; phase: string | null }>(
+  const ended = await db.query<{ providerId: string | null; phase: string | null }>(
     `update cloud_base_build set status = $2, reason = $3, steps = $4, phase = null, "endedAt" = now()
       where id = $1 and status = 'building' returning "providerId", phase`,
     [buildId, status, reason, JSON.stringify(marked)],
   );
   if (!ended.rows[0]) return;
-  await closeBuildRun(buildId);
+  await closeBuildRun(buildId, db);
   // Read back from the update: a machine made a moment ago is named there.
   await drop(cloud, ended.rows[0].providerId);
   if (rows[0].phase === "saving") await cloud.provider.deleteSnapshot(baseName(buildId)).catch((e) => console.error(`base build ${buildId}:`, e));
