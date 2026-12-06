@@ -376,6 +376,17 @@ private fun Picks(
                     leadingIcon = { Icon(Icons.Outlined.Dns, null, Modifier.size(20.dp), tint = Wain.secondary) },
                     trailingIcon = { if (!onCloud && s.id == server) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text) },
                 )
+                // Down machines keep their place, greyed like Cloud's row, in the Servers list's words (#340).
+                for (s in task.offline) DropdownMenuItem(
+                    {
+                        Column(Modifier.padding(vertical = 8.dp)) {
+                            Text(s.name, style = Wain.Font.body.copy(color = Wain.tertiary))
+                            Text(store.stateLabel(s.id), style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                        }
+                    },
+                    {}, enabled = false,
+                    leadingIcon = { Icon(Icons.Outlined.Dns, null, Modifier.size(20.dp), tint = Wain.tertiary) },
+                )
             }
         }
         if (onCloud) Box {
