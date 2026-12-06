@@ -1,5 +1,5 @@
 import { pickable, serverConnected } from "@/lib/servers";
-import { serverOfPath, type ServerId } from "@/lib/transport";
+import { displayPath, qualify, serverOfPath, type ServerId } from "@/lib/transport";
 import type { Project } from "@/types/events";
 
 /// One project as the reader thinks of it: every checkout of one repository,
@@ -33,6 +33,33 @@ export function keyOfPath(projects: Project[], path: string): string {
 export function checkoutsOf(projects: Project[], path: string): Project[] {
   const key = keyOfPath(projects, path);
   return projects.filter((p) => projectKey(p) === key);
+}
+
+/// Where a clone lands on any machine, `~/wain/<name>`, as the attach dialog and
+/// a PR's start make it. A checkout's own path is canonical, so never this.
+const STAND_IN = "/~/wain/";
+
+/// A stand-in at `~/wain/<name>` on each of `servers` holding none of
+/// `checkouts`, so a picker offers every machine before the repo is on it.
+/// Picking one clones or attaches there first; nothing is ever sent to it.
+export function cloneStandIns(remote: string, checkouts: Project[], servers: ServerId[]): Project[] {
+  const name = remote.split("/").pop() ?? remote;
+  return servers
+    .filter((server) => !checkouts.some((p) => serverOfPath(p.path) === server))
+    .map((server) => ({ path: qualify(`${STAND_IN}${name}`, server), name, space: null, remote, lastSelected: "" }));
+}
+
+/// Whether `path` is one of [`cloneStandIns`] rather than a checkout on disk.
+export const isStandIn = (path: string): boolean => displayPath(path).startsWith(STAND_IN);
+
+/// The machines a new task in `path`'s project can run on: its checkouts, then a
+/// stand-in on every other machine in `servers`, offline ones included so they
+/// read as offline rather than missing (#340). A project with no shared remote
+/// is its one checkout, since no other machine can hold it.
+export function taskMachines(projects: Project[], path: string, servers: ServerId[]): Project[] {
+  const checkouts = checkoutsOf(projects, path);
+  const remote = checkouts[0]?.remote;
+  return remote ? [...checkouts, ...cloneStandIns(remote, checkouts, servers)] : checkouts;
 }
 
 /// The one path a project's runs and filter entry go under, so sessions from

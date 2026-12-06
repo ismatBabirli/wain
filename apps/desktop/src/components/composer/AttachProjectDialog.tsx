@@ -47,6 +47,7 @@ export default function AttachProjectDialog({
   open,
   onClose,
   initialServer,
+  initialRepo = null,
   projects,
   onAttached,
 }: {
@@ -55,6 +56,9 @@ export default function AttachProjectDialog({
   /// The server the picker is showing, which is where the reader most likely
   /// means to attach.
   initialServer: ServerId;
+  /// `owner/name` to open picked and searched for on `initialServer`: the
+  /// machine picker's way to put a project on a machine that lacks it.
+  initialRepo?: string | null;
   projects: Project[];
   /// Every route ends in the list `add_project` answers for `server`.
   onAttached: (server: ServerId, list: Project[]) => void;
@@ -84,7 +88,7 @@ export default function AttachProjectDialog({
     if (!open) return;
     if (!cloning)
       setServer(initialServer === LOCAL || remotes.some((s) => s.id === initialServer) ? initialServer : LOCAL);
-    setQuery("");
+    setQuery(initialRepo ?? "");
     setPath("");
     setTyping(false);
     setFailure(null);
@@ -123,7 +127,7 @@ export default function AttachProjectDialog({
 
   useEffect(() => {
     if (!open) return;
-    setPicked(null);
+    setPicked(server === initialServer ? initialRepo : null);
     read();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, server]);
@@ -155,7 +159,7 @@ export default function AttachProjectDialog({
   const where = server === LOCAL ? `this ${MACHINE}` : serverName(server);
   // A pick the search has since hidden is not one the reader can see they
   // are attaching.
-  const repo = shown.find((r) => r.slug === picked);
+  const repo = shown.find((r) => sameRepo(r.slug, picked));
   const ready = typing ? !!path.trim() : !!repo;
 
   const submit = async (e?: FormEvent) => {
@@ -267,7 +271,7 @@ export default function AttachProjectDialog({
                       key={r.slug}
                       repo={r}
                       mark={r.path ? (attached.has(r.path) ? "Attached" : "Cloned") : null}
-                      selected={!typing && picked === r.slug}
+                      selected={!typing && sameRepo(r.slug, picked)}
                       cloning={cloning === r.slug}
                       progress={progress}
                       // Already a project here: nothing for Attach to do.
@@ -319,6 +323,9 @@ export default function AttachProjectDialog({
     </Dialog>
   );
 }
+
+/// A remote's slug is lowercased (`repo_key`) where `gh` keeps GitHub's case.
+const sameRepo = (slug: string, picked: string | null) => slug.toLowerCase() === picked?.toLowerCase();
 
 function RepoRow({
   repo,

@@ -40,7 +40,7 @@ import {
 } from "@/lib/cloud";
 import { askCloudSettings, boatRow, boatStartingSize, loadBoat, useBoat } from "@/lib/cloudBoat";
 import { basename } from "@/lib/format";
-import { checkoutsOf, nextCheckout, soleServer } from "@/lib/projectGroups";
+import { checkoutsOf, isStandIn, nextCheckout, soleServer } from "@/lib/projectGroups";
 import { localServer, pickable, remoteServers, serverConnected, serverName, useServers } from "@/lib/servers";
 import { displayPath, LOCAL, serverOfPath } from "@/lib/transport";
 import { cn } from "@/lib/utils";
@@ -48,8 +48,9 @@ import type { Project, ServerKind } from "@/types/events";
 
 /// Where a new task runs: Wain Cloud first where the repo's organization can
 /// pay for it (#256), the reader's own Boat beside it once connected (#260),
-/// then the picked project's checkouts. A project only on
-/// This Mac with no Cloud row draws nothing, since no name is what says local.
+/// then the picked project's checkouts, with the caller's stand-in on each
+/// machine lacking one (#340). A project only on This Mac with no Cloud row
+/// draws nothing, since no name is what says local.
 export default function MachineSelector({
   projects,
   value,
@@ -121,8 +122,9 @@ export default function MachineSelector({
           </TooltipContent>
         ) : (
           // Same test as the chord's own gate in `App`, so the hint never names
-          // a key that is unbound — every other machine offline included.
-          nextCheckout(checkouts, current.path) && (
+          // a key that is unbound — every other machine offline included. The
+          // chord steps real checkouts alone.
+          nextCheckout(checkouts.filter((p) => !isStandIn(p.path)), current.path) && (
             <TooltipContent side="top" className="max-w-none whitespace-nowrap">
               Next server
               <ShortcutKeys ids={["server.next"]} />
@@ -215,7 +217,8 @@ export default function MachineSelector({
           return (
             <DropdownMenuItem
               key={checkout.path}
-              title={displayPath(checkout.path)}
+              // A stand-in's path is where a clone would go, not a folder there.
+              title={isStandIn(checkout.path) ? undefined : displayPath(checkout.path)}
               disabled={!reachable}
               className={ROW}
               onSelect={() => {
