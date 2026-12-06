@@ -1,5 +1,6 @@
-import { Orb as ThinkingOrb } from "@yogesharc/thinking-orbs";
-import type { ComponentProps } from "react";
+import type { Orb as ThinkingOrb } from "@yogesharc/thinking-orbs";
+import { mountOrb, type OrbOptions } from "@yogesharc/thinking-orbs/vanilla";
+import { type ComponentProps, useEffect, useEffectEvent, useRef } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -19,11 +20,56 @@ import { cn } from "@/lib/utils";
 /// `shrink-0` because the library sizes the svg by `width` alone, and every site
 /// puts it in a flex row beside text that truncates — a long command squeezed
 /// it to a sliver.
-export default function Orb({ className, ...props }: ComponentProps<typeof ThinkingOrb>) {
+export default function Orb({
+  state, variant, size = 20, speed, paused = false, label,
+  shape, render, density, dotSize, tilt, direction, className,
+}: ComponentProps<typeof ThinkingOrb>) {
+  const ref = useRef<SVGSVGElement>(null);
+  const playback = useRef<{ orb: ReturnType<typeof mountOrb>; visible: boolean } | null>(null);
+  const syncPlayback = useEffectEvent(() => {
+    const current = playback.current;
+    if (!current) return;
+    if (current.visible && !paused) current.orb.play();
+    else current.orb.pause();
+  });
+
+  useEffect(() => {
+    const svg = ref.current;
+    if (!svg) return;
+    const options = { state, variant, size, speed, label, shape, render, density, dotSize, tilt, direction } as OrbOptions;
+    const orb = mountOrb(svg, options);
+    // The renderer skips offscreen draws but keeps requesting frames.
+    orb.pause();
+    const current = { orb, visible: false };
+    playback.current = current;
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.at(-1);
+      if (!entry || playback.current !== current) return;
+      current.visible = entry.isIntersecting;
+      syncPlayback();
+    });
+    observer.observe(svg);
+    return () => {
+      playback.current = null;
+      observer.disconnect();
+      orb.destroy();
+    };
+  }, [state, variant, size, speed, label, shape, render, density, dotSize, tilt, direction]);
+
+  useEffect(() => {
+    syncPlayback();
+  }, [paused]);
+
+  const accessibility = label ? { role: "img", "aria-label": label } : { "aria-hidden": true };
   return (
-    <ThinkingOrb
+    <svg
+      ref={ref}
+      width={size}
+      height={size}
+      viewBox={`0 0 ${size} ${size}`}
+      fill="currentColor"
       className={cn("shrink-0 text-foreground will-change-transform", className)}
-      {...props}
+      {...accessibility}
     />
   );
 }
