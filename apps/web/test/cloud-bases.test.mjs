@@ -488,7 +488,22 @@ esac
     await assert.rejects(projects.startBuild(cloud, MEMBER, ORG, projectId), refusal("no_push"), "only someone who can push builds");
     await assert.rejects(projects.startBuild(cloud, USER, ORG, projectId), refusal("build_running"));
     assert.equal((await db.query(`select count(*) from machine_run where "buildId" is not null and "endedAt" is null and "organizationId" = $1`, [ORG])).rows[0].count, "1");
-    const after = (await projects.cancelBuild(cloud, MEMBER, ORG, projectId)).project;
+    await assert.rejects(projects.cancelBuild(cloud, OUTSIDER, ORG, projectId), refusal("not_found"));
+    await assert.rejects(projects.cancelBuild(cloud, MEMBER, ORG, projectId), refusal("no_push"));
+    await assert.rejects(projects.removeProject(cloud, MEMBER, ORG, projectId), refusal("no_push"));
+    const ownerPush = gh.users.get(OCTO).push;
+    ownerPush.delete(REPO_ID);
+    try {
+      await assert.rejects(projects.cancelBuild(cloud, USER, ORG, projectId), refusal("no_push"), "a cached edit grant and the org owner role cannot authorize a cancel");
+    } finally {
+      ownerPush.add(REPO_ID);
+    }
+    assert.equal((await buildRow(id)).status, "building");
+    assert.ok(fake.held(on.providerId));
+    assert.equal((await runOf(id))[0].endedAt, null);
+    const memberPush = gh.users.get(MONA).push;
+    memberPush.add(REPO_ID);
+    const { project: after } = await projects.cancelBuild(cloud, MEMBER, ORG, projectId).finally(() => memberPush.delete(REPO_ID));
     const b = await buildRow(id);
     assert.equal(b.status, "cancelled");
     assert.equal(b.steps[3].state, "stopped");
@@ -505,6 +520,17 @@ esac
     const { project } = await projects.startBuild(cloud, USER, ORG, projectId);
     const b = await until(project.build.id, (b) => b.status !== "building");
     assert.equal(b.status, "failed");
+    await db.query("update cloud_base_build set reason = $2 where id = $1", [b.id, "private provider detail"]);
+    const { project: full } = await projects.getProject(cloud, USER, ORG, projectId);
+    const { project: restricted } = await projects.getProject(cloud, MEMBER, ORG, projectId);
+    assert.ok(full.build.steps.some((step) => step.log.some((line) => line.includes("boom"))));
+    assert.equal(full.build.reason, "private provider detail");
+    assert.equal(restricted.canEdit, false);
+    assert.equal(restricted.state, "failed");
+    assert.equal(restricted.build.id, full.build.id);
+    assert.equal(restricted.build.at, full.build.at);
+    assert.equal(restricted.build.reason, null);
+    assert.deepEqual(restricted.build.steps, full.build.steps.map((step) => ({ ...step, log: [] })));
     assert.deepEqual(b.steps.map((s) => s.state), ["done", "done", "done", "failed", "waiting", "waiting", "waiting"]);
     assert.deepEqual(b.steps[3].log, ["boom", "Exited with code 3."]);
     const { project: p } = await projects.getProject(cloud, USER, ORG, projectId);

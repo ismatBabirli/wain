@@ -108,8 +108,8 @@ async function pushAccess(userId: string, p: ProjectRow) {
   return access;
 }
 
-/// Whether `userId` may change the setup, which the page draws its edit
-/// controls on. Asked of GitHub at most once a minute per reader and project,
+/// Whether `userId` may change the setup and see build output.
+/// Asked of GitHub at most once a minute per reader and project,
 /// since the page reads the project every 2s while it watches a build; every
 /// change is checked again by `pushAccess` itself. GitHub out of reach reads
 /// as no, uncached, so the page stays readable.
@@ -391,15 +391,15 @@ const baseView = (b: BuildRow) => ({ buildId: b.id, builtAt: b.endedAt, commit: 
 
 /// A build as the page draws it: its steps with their logs, which one it is
 /// on or failed at (`at`, from 0), and why it ended where no step says so.
-function buildView(b: BuildRow & { startedByName: string | null }) {
+function buildView(b: BuildRow & { startedByName: string | null }, mayReadOutput: boolean) {
   const at = b.steps.findIndex((s) => s.state === "running" || s.state === "failed" || s.state === "stopped");
   return {
     id: b.id,
     status: b.status,
     saving: b.phase === "saving",
-    steps: b.steps,
+    steps: mayReadOutput ? b.steps : b.steps.map((step) => ({ ...step, log: [] })),
     at: at === -1 ? null : at,
-    reason: b.reason,
+    reason: mayReadOutput ? b.reason : null,
     commit: b.commit,
     startedBy: b.startedBy ? { id: b.startedBy, name: b.startedByName } : null,
     startedAt: b.startedAt,
@@ -488,7 +488,7 @@ async function view(p: ProjectRow, mayEdit: boolean) {
     state: stateOf(p.setupAt, latest, base),
     // The base Cloud tasks start from, whatever the newest build did.
     base: base ? baseView(base) : null,
-    build: latest ? buildView(latest) : null,
+    build: latest ? buildView(latest, mayEdit) : null,
     activity: await activityOf(p.id),
   };
 }
@@ -576,15 +576,41 @@ export async function dropProject(cloud: Cloud, projectId: string) {
     projectId,
   ]);
   for (const b of building) await endBuild(cloud, b.id, "cancelled", null);
-  const { rows } = await pool.query<{ snapshot: string }>(`select snapshot from cloud_base_build where "projectId" = $1 and snapshot is not null`, [projectId]);
-  for (const r of rows) await cloud.provider.deleteSnapshot(r.snapshot);
-  await pool.query(`delete from cloud_project where id = $1`, [projectId]);
+  await deleteProject(cloud, projectId, pool);
 }
+
+async function deleteProject(cloud: Cloud, projectId: string, db: { query: typeof pool.query }) {
+  const { rows } = await db.query<{ snapshot: string }>(`select snapshot from cloud_base_build where "projectId" = $1 and snapshot is not null`, [projectId]);
+  for (const r of rows) await cloud.provider.deleteSnapshot(r.snapshot);
+  await db.query(`delete from cloud_project where id = $1`, [projectId]);
+}
+
+const projectBuildLock = (id: string) => `wain-base-project:${id}`;
+const RUNNING_BUILD = `select id from cloud_base_build where "projectId" = $1 and status = 'building'`;
 
 /// Remove project: the setup and base go. Cloud tasks of the repo still
 /// start, from a bare machine.
 export async function removeProject(cloud: Cloud, userId: string, orgId: string, projectId: string) {
   const p = await projectOf(userId, orgId, projectId);
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    // Keep a build from starting between the check and removing an idle project.
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [projectBuildLock(p.id)]);
+    const active = await client.query(RUNNING_BUILD, [p.id]);
+    if (!active.rowCount) {
+      await deleteProject(cloud, p.id, client);
+      await client.query("commit");
+      return {};
+    }
+    await client.query("commit");
+  } catch (e) {
+    await client.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+  await pushAccess(userId, p);
   await dropProject(cloud, p.id);
   return {};
 }
@@ -714,7 +740,7 @@ export async function startBuild(cloud: Cloud, userId: string, orgId: string, pr
   try {
     await client.query("begin");
     // One build at a time per project, whatever presses Build at once.
-    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [`wain-base-project:${p.id}`]);
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [projectBuildLock(p.id)]);
     const running = await client.query(`select 1 from cloud_base_build where "projectId" = $1 and status = 'building'`, [p.id]);
     if (running.rowCount) throw runningRefusal();
     await client.query(
@@ -739,7 +765,8 @@ export async function startBuild(cloud: Cloud, userId: string, orgId: string, pr
 /// it had before.
 export async function cancelBuild(cloud: Cloud, userId: string, orgId: string, projectId: string) {
   const p = await projectOf(userId, orgId, projectId);
-  const { rows } = await pool.query<{ id: string }>(`select id from cloud_base_build where "projectId" = $1 and status = 'building'`, [p.id]);
+  await pushAccess(userId, p);
+  const { rows } = await pool.query<{ id: string }>(RUNNING_BUILD, [p.id]);
   for (const b of rows) await endBuild(cloud, b.id, "cancelled", null);
   return getProject(cloud, userId, orgId, projectId);
 }
