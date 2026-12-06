@@ -75,6 +75,7 @@ import {
 } from "@/components/ui/tooltip";
 import { draftTitle, type Draft } from "@/hooks/useDrafts";
 import { useHoverPrefetch } from "@/hooks/useHoverPrefetch";
+import { useAriaKeys } from "@/hooks/useShortcuts";
 import { burstConfetti } from "@/lib/confetti";
 import type { ManualCheck } from "@/hooks/useUpdater";
 import { useDragReorder } from "@/hooks/useDragReorder";
@@ -1102,7 +1103,8 @@ export const SIDEBAR_RAIL = 56;
 
 /// Names a control in the icon rail, where its label is gone; held shut in the
 /// full sidebar. One shape either way, so folding the rail mid-click never
-/// remounts the button the press landed on.
+/// remounts the button the press landed on. `keys` also go on the control as
+/// `aria-keyshortcuts`, so a screen reader hears them apart from its name.
 function RailTip({
   on,
   label,
@@ -1114,9 +1116,10 @@ function RailTip({
   keys?: ShortcutId[];
   children: React.ReactElement;
 }) {
+  const shortcuts = useAriaKeys(keys);
   return (
     <Tooltip open={on ? undefined : false}>
-      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipTrigger asChild aria-keyshortcuts={shortcuts}>{children}</TooltipTrigger>
       <TooltipContent side="right">
         {label}
         {keys && <ShortcutKeys ids={keys} />}
@@ -1521,7 +1524,8 @@ export default function Sidebar({
             size="sm"
             onClick={onOpenIssues}
             data-active={issuesOpen || undefined}
-            aria-label={iconOnly ? "Issues" : undefined}
+            // Always, as New task's (#273).
+            aria-label="Issues"
             className={cn(
               STRIP,
               "data-[active]:bg-sidebar-accent data-[active]:text-sidebar-accent-foreground",
@@ -1546,7 +1550,8 @@ export default function Sidebar({
             size="sm"
             onClick={onOpenPulls}
             data-active={pullsOpen || undefined}
-            aria-label={iconOnly ? "Pull requests" : undefined}
+            // Always, as New task's (#273).
+            aria-label="Pull requests"
             className={cn(
               STRIP,
               "data-[active]:bg-sidebar-accent data-[active]:text-sidebar-accent-foreground",
@@ -2630,8 +2635,9 @@ function BotRow({
                 )
               )}
               {/* Laid over the time, never in its place: the keycap is wider and
-                  taller than the time, and swapping them moved the whole row. */}
-              {digit && <Kbd className="absolute top-1/2 right-0 -translate-y-1/2">{digit}</Kbd>}
+                  taller than the time, and swapping them moved the whole row.
+                  Hidden from the name the row reads off its content (#273). */}
+              {digit && <Kbd aria-hidden className="absolute top-1/2 right-0 -translate-y-1/2">{digit}</Kbd>}
             </span>
             {/* A messenger's typing dots stand in for the last message while it works. */}
             {status === "in_progress" && !asking ? (
@@ -3400,6 +3406,9 @@ export function RowMenu({
                     }}
                     className="text-ui"
                     onSelect={() => onFork(fork.worktree)}
+                    // Its digit is a shortcut, not part of its name (#273).
+                    aria-label={fork.label}
+                    aria-keyshortcuts={String(i + 1)}
                   >
                     {fork.label}
                     <Kbd className="ml-auto">{i + 1}</Kbd>
@@ -4067,8 +4076,9 @@ function SessionRow({
               )}
             </span>
             {/* Over the slot rather than in it, so the slot keeps its width and
-                the title beside it doesn't re-truncate while the modifier is held. */}
-            {digit && <Kbd className="absolute top-1/2 right-0 -translate-y-1/2">{digit}</Kbd>}
+                the title beside it doesn't re-truncate while the modifier is held.
+                Hidden from the name the row reads off its content (#273). */}
+            {digit && <Kbd aria-hidden className="absolute top-1/2 right-0 -translate-y-1/2">{digit}</Kbd>}
           </span>
 
           {/* `pointer-events-none` keeps the invisible buttons unclickable. */}

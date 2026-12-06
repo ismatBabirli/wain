@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import { channel } from "@/lib/channel";
 import { readLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import {
+  ariaKeys,
   type Chord,
   defaultChord,
   mayShareChord,
@@ -164,6 +165,13 @@ export function useChord(id: ShortcutId): Chord | null {
 /// Every override, for the settings tab.
 export function useShortcutOverrides() {
   return useSyncExternalStore(changed.subscribe, store, store);
+}
+
+/// The `aria-keyshortcuts` for these ids, following the reader's rebindings;
+/// `undefined` where none is bound.
+export function useAriaKeys(ids: ShortcutId[] = []): string | undefined {
+  useShortcutOverrides();
+  return ids.map(chordFor).filter((c) => c !== null).map(ariaKeys).join(" ") || undefined;
 }
 
 /// Whether keycaps show as hints in tooltips, menu items and the sidebar.
