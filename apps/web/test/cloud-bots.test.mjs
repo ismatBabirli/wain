@@ -487,11 +487,19 @@ describe("cloud bots", { skip }, () => {
     const minted = await github.mintForRepo(r, REPO);
     assert.equal(minted.repo, REPO);
     assert.ok(minted.token && minted.expiresAt > Date.now() / 1000);
-    await assert.rejects(github.mintForRepo(r, `${STRANGER}/app`), (e) => {
+    // A repo renamed on GitHub still answers to its old name (#339).
+    gh.moved.set(`${OWNER}/old-app`.toLowerCase(), REPO_ID);
+    try {
+      assert.equal((await github.mintForRepo(r, `${OWNER}/old-app`.toLowerCase())).repo, REPO);
+    } finally {
+      gh.moved.delete(`${OWNER}/old-app`.toLowerCase());
+    }
+    // Asked in lower case, as a checkout's remote gives it: the line names the owner as GitHub does.
+    await assert.rejects(github.mintForRepo(r, `${STRANGER}/app`.toLowerCase()), (e) => {
       assert.equal(e.reason, "not_held");
       assert.equal(
         e.message,
-        `${STRANGER} isn't one of Plorigo's GitHub accounts on Wain Cloud, so this bot can't reach ${STRANGER}/app. An owner or admin of Plorigo can connect it in Settings → Cloud.`,
+        `${STRANGER} isn't one of Plorigo's GitHub accounts on Wain Cloud, so this bot can't reach ${STRANGER.toLowerCase()}/app. An owner or admin of Plorigo can connect it in Settings → Cloud.`,
       );
       return true;
     });

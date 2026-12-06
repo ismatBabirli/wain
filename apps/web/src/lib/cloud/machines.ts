@@ -20,8 +20,8 @@ import {
   sweep,
   WAKE_LEAD,
 } from "./cloud.ts";
-import { installationFor } from "./github-app.ts";
-import { authorFor, bind, type Grant, grantKey, isSlug } from "./github.ts";
+import { repoInstallation } from "./github-app.ts";
+import { authorFor, bind, connectLine, type Grant, grantKey, isSlug, unreachedLine } from "./github.ts";
 import { githubAccount } from "./github-owners.ts";
 import { admit, BOTS_NEED_PLAN, botsAllowed, cancelRun, checkOffered, closeRun, isSize, machineSpend, moveRun, sizeNotInPlan, specOf, unavailable } from "./meter.ts";
 import { baseFor, noteProject } from "./projects.ts";
@@ -222,38 +222,42 @@ async function boatListing(cloud: Cloud, userId: string) {
   }
 }
 
-/// The user's orgs holding `slug`'s GitHub owner (#254), by name. The owner
-/// is matched by the app installation's account id, since a renamed owner's
-/// stored login is stale until someone opens its GitHub card.
-export async function orgsHolding(userId: string, slug: string): Promise<{ id: string; name: string }[]> {
-  const account = (await installationFor(slug))?.account.id;
-  if (account === undefined) return [];
+/// The user's orgs holding `slug`'s GitHub owner (#254), by name, and where
+/// none does, the line saying what's missing, picker and start alike. The
+/// owner is the app installation's account, matched by id since a renamed
+/// owner's stored login is stale until someone opens its GitHub card, and
+/// named as GitHub names it today: a moved repo still answers to its old
+/// `owner/`, which may well be connected already (#339).
+export async function repoHolders(
+  userId: string,
+  slug: string,
+): Promise<{ orgs: { id: string; name: string }[]; owner: string | null; missing: string | null }> {
+  const { installation, moved } = await repoInstallation(slug);
+  if (!installation) return { orgs: [], owner: null, missing: await unreachedLine(slug, moved) };
   const { rows } = await pool.query<{ id: string; name: string }>(
     `select distinct o.id, o.name from member m join organization o on o.id = m."organizationId"
       where m."userId" = $1 and exists (
         select 1 from org_github_account g where g."organizationId" = o.id and g."githubAccountId" = $2)
       order by o.name`,
-    [userId, account],
+    [userId, installation.account.id],
   );
-  return rows;
+  const owner = installation.account.login;
+  return { orgs: rows, owner, missing: rows.length ? null : connectLine(owner) };
 }
-
-/// The line a repo no org of the user's holds is refused with, picker and start alike.
-export const noOrgLine = (slug: string) => `Connect ${slug.split("/")[0]}'s GitHub to use Cloud.`;
 
 /// The org that pays for `slug` for `userId`: one of their orgs holding the
 /// repo's GitHub owner. Two ask which, unless `org` names one of them.
 /// `only`, a bot's org when its machine starts a task, is the one org that
 /// may pay.
 async function orgFor(userId: string, slug: string, org: unknown, only?: string): Promise<string> {
-  const rows = await orgsHolding(userId, slug);
+  const { orgs: rows, owner, missing } = await repoHolders(userId, slug);
   if (only) {
     if (rows.some((r) => r.id === only)) return only;
-    throw new Refused(403, "no_org", `${slug.split("/")[0]} isn't one of this organization's GitHub accounts on Wain Cloud.`);
+    throw new Refused(403, "no_org", owner ? `${owner} isn't one of this organization's GitHub accounts on Wain Cloud.` : missing!);
   }
   if (typeof org === "string" && rows.some((r) => r.id === org)) return org;
   if (rows.length === 1) return rows[0].id;
-  if (!rows.length) throw new Refused(403, "no_org", noOrgLine(slug));
+  if (!rows.length) throw new Refused(403, "no_org", missing!);
   throw new Refused(409, "choose_org", "Which organization pays?", { orgs: rows });
 }
 
