@@ -74,9 +74,12 @@ export function useDragReorder<T>(
     // delta, so one measured against an unconfirmed order lands wrong if that
     // write fails.
     if (e.button !== 0 || !list.current || pending.current) return;
+    // React bubbles portal events through the row, but the menu owns that pointer.
+    const target = e.target;
+    if (!(target instanceof Element) || !e.currentTarget.contains(target)) return;
     // The item's own controls and fields answer their own presses. An item
     // that is itself a button is the thing being dragged.
-    const control = (e.target as Element).closest("button:not([data-grip]), input, textarea");
+    const control = target.closest("button:not([data-grip]), input, textarea");
     if (control && control !== e.currentTarget) return;
     // Keeps the press from starting a text selection across the items.
     e.preventDefault();
