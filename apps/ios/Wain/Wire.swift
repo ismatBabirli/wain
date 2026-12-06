@@ -188,6 +188,51 @@ struct Welcome: Decodable {
     var macApp: Bool { isApp && release == nil && dev != true }
 }
 
+struct CodexApproval: Codable, Hashable {
+    let review: Bool?
+    let effective: String?
+    let reviewing: Bool
+    let reason: String?
+    let notice: Bool
+}
+
+struct CodexApprovalOptions: Decodable {
+    let effective: String?
+    let reviewing: Bool
+    let reason: String?
+    let autoAllowed: Bool
+    let manualAllowed: Bool
+    let legacyHost: Bool?
+
+    static func unavailable(_ message: String) -> Self {
+        let legacy = message == "unknown command codex_approval_options"
+        return Self(effective: legacy ? "auto" : nil, reviewing: false,
+                    reason: legacy ? "Update Wain on this host to check whether Codex can review approvals." : message,
+                    autoAllowed: legacy, manualAllowed: legacy, legacyHost: legacy)
+    }
+
+    static func keepsLegacyAuto(_ choice: Bool?, error message: String) -> Bool {
+        choice == false && message == "unknown command set_codex_approval"
+    }
+
+    func allows(_ mode: String) -> Bool {
+        switch mode {
+        case "approveForMe": reviewing
+        case "auto": effective != nil && autoAllowed
+        case "manual": effective != nil && manualAllowed
+        default: true
+        }
+    }
+
+    func reviewForStart(mode: String, requested: JSON?) throws -> JSON? {
+        let permitted = requested == .bool(true) ? effective != nil : allows(mode)
+        guard permitted else {
+            throw WainError(reason ?? "This host has no confirmed workspace permission mode.")
+        }
+        return legacyHost == true ? nil : requested
+    }
+}
+
 /// One index entry. Fields the phone does not read are left undecoded, so a
 /// newer server adding some costs nothing.
 struct SessionItem: Codable, Hashable {
@@ -200,6 +245,7 @@ struct SessionItem: Codable, Hashable {
     let model: String
     let effort: String?
     let permissionMode: String
+    var codexApproval: CodexApproval? = nil
     let fast: Bool?
     var status: String
     var modified: String

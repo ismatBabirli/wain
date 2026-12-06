@@ -1,3 +1,4 @@
+import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, isBotPath, keepBots, refreshBots, useBots } from "@/lib/bots";
@@ -387,7 +388,8 @@ export function useSessions() {
       rememberedModel(prefs.modelByHarness, prefs.harness),
     );
     const [effortByModel, setEffortByModel] = useState<EffortByModel>(() => prefs.effortByModel);
-    const [permissionMode, setPermissionModeState] = useState<ApprovalPolicy>(() => prefs.permissionMode);
+    const [newCodexReview, setNewCodexReview] = useState(true);
+    const [permissionMode, setPermissionModeState] = useState<ApprovalPolicy>(() => prefs.harness === "codex" ? "auto" : prefs.permissionMode);
     // The pick as *asked for*, not as it will be honoured. Kept whole so a trip
     // through a model or agent with no faster tier comes back to it, exactly
     // the way `effortByModel` keeps a level for a model not on screen; `fastFor`
@@ -623,7 +625,12 @@ const setHarness = (next: Harness) => {
   // Inside a session the pick is that session's until the next send carries
   // it out, moving it to that agent.
   if (selectedSessionId) rememberPick({ harness: next, model });
-  else setPrefs({ harness: next });
+  else {
+    if (next === "codex" || harness === "codex") {
+      setPermissionModeState(next === "codex" ? "auto" : prefs.permissionMode);
+    }
+    setPrefs({ harness: next });
+  }
 };
 
 // Wrapped rather than exported raw: the hotkey in App.tsx goes through here too.
@@ -631,7 +638,45 @@ const setHarness = (next: Harness) => {
 const setPermissionMode = (mode: ApprovalPolicy) => {
   setPermissionModeState(mode);
   rememberPick({ permissionMode: mode });
-  if (!selectedSessionId) setPrefs({ permissionMode: mode });
+  if (!selectedSessionId && harness !== "codex") setPrefs({ permissionMode: mode });
+};
+
+const codexFolder = harness === "codex"
+  ? sessionIndexItems.find((item) => item.sessionId === selectedSessionId)?.cwd ?? projectPath
+  : null;
+const [codexOptions, setCodexOptions] = useState<{ cwd: string; value: ApprovalOptions }>();
+const codexProbe = useRef(0);
+const codexOptionsAtSend = useRef(codexOptions);
+const probeCodex = useCallback(() => {
+  const request = ++codexProbe.current;
+  if (!codexFolder) return;
+  void codexApprovalOptions(codexFolder).then((value) => {
+    if (request !== codexProbe.current) return;
+    const options = { cwd: codexFolder, value };
+    codexOptionsAtSend.current = options;
+    setCodexOptions(options);
+  });
+}, [codexFolder]);
+useEffect(probeCodex, [probeCodex]);
+const hostApproval = codexOptions?.cwd === codexFolder ? codexOptions.value : null;
+
+const setCodexReview = async (choice: boolean | null) => {
+  if (!selectedSessionId || !sessionIndexItems.some((item) => item.sessionId === selectedSessionId)) {
+    if (choice !== null) {
+      setNewCodexReview(choice);
+      setPermissionModeState("auto");
+    }
+    return;
+  }
+  try {
+    if (choice !== false || !hostApproval?.legacyHost) await setCodexApproval(selectedSessionId, choice);
+    if (choice !== null && selectedSessionIdRef.current === selectedSessionId) {
+      setPermissionModeState("auto");
+      rememberPick({ permissionMode: "auto" });
+    }
+  } catch (error) {
+    setError(String(error));
+  }
 };
 
 // Sticky, unlike before. Someone who works in worktrees works in worktrees; the
@@ -1266,9 +1311,8 @@ const handleSendMsg = async (
         },
       );
     }
-    // Nothing awaited between here and the dispatch, so a send queued behind
-    // this one cannot overtake it.
-    const outcome = await invoke<SendOutcome>("send_msg", {
+    const approval = codexOptionsAtSend.current;
+    const outcome = await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,
       attachmentPaths: sentPaths,
@@ -1281,6 +1325,7 @@ const handleSendMsg = async (
       // `wain new` inheriting it, so a stance nothing enforces is worse there
       // than on screen, where the control is at least hidden.
       permissionMode: stance,
+      codexAutoReview: isNewSession && harness === "codex" && stance === "auto" ? newCodexReview : null,
       // Already narrowed to this agent and model, for the same reason the
       // stance above is: the index is read back by a later build and by
       // `wain new` inheriting it, so a `true` nothing can honour is worse on
@@ -1298,7 +1343,7 @@ const handleSendMsg = async (
       isNewSession,
       device: DEVICE,
       sentAt: localNow(),
-    });
+    }, approval?.cwd === cwd ? approval.value : null);
     endStart(sessionId);
     startingRows.delete(sessionId);
     if (heldAtSend) {
@@ -1628,7 +1673,8 @@ const handleNewSession = () => {
       : usableModel(ownList, remembered, prefs.harness),
   );
   setEffortByModel(prefs.effortByModel);
-  setPermissionModeState(prefs.permissionMode);
+  setPermissionModeState(prefs.harness === "codex" ? "auto" : prefs.permissionMode);
+  setNewCodexReview(true);
   setFastState(prefs.fast);
   setUseWorktreeState(prefs.useWorktree);
   setBranch(branches?.current ?? null);
@@ -4389,6 +4435,6 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

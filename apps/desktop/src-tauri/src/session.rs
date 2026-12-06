@@ -1590,6 +1590,46 @@ impl SessionManager {
         }
     }
 
+    /// Persists a Codex picker choice between turns, including a return to Auto.
+    pub async fn set_codex_approval(
+        &self, session_id: &str, choice: Option<bool>, app: &Sink,
+    ) -> Result<()> {
+        let slot = self.slot(session_id).await;
+        let guard = slot.lock().await;
+        if let Some(session) = guard.as_ref() {
+            if choice.is_some() && session.status.lock().await.turn_in_flight() {
+                bail!("Permission can't be changed mid-turn.");
+            }
+        }
+        let item = get_session_index_item(session_id).await?.context("Session not found")?;
+        if item.harness != Harness::Codex {
+            bail!("Automatic approval review is only available for Codex.");
+        }
+        let selected = if let Some(review) = choice {
+            let options = crate::harness::codex::approval_options_for(&item.cwd, review).await?;
+            let available = if review { options.reviewing } else { options.auto_allowed };
+            if !available || options.effective != Some(ApprovalPolicy::Auto) {
+                bail!("{}", options.reason.as_deref().unwrap_or("The host couldn't confirm that Codex permission setting."));
+            }
+            Some((review, options))
+        } else {
+            None
+        };
+        if let Some(item) = crate::store::edit_codex_approval(session_id, |approval, mode| {
+            if let Some((review, options)) = selected {
+                approval.review = Some(review);
+                approval.effective = options.effective;
+                approval.reviewing = options.reviewing;
+                approval.reason = options.reason;
+                *mode = ApprovalPolicy::Auto;
+            }
+            approval.notice = false;
+        }).await? {
+            app.emit(crate::orchestration::SESSION_CHANGED, &item).ok();
+        }
+        Ok(())
+    }
+
     /// Routes a prompt to a session: spawns a new child, reuses a live one, or
     /// respawns via `--resume` when the id is known but its process is gone.
     pub async fn send_msg(
@@ -1650,6 +1690,7 @@ impl SessionManager {
         // holds while it drops the schedule, so whichever goes first wins and
         // a prompt of theirs is never followed by a stale `continue`.
         claim_continue: Option<&str>,
+        codex_auto_review: Option<bool>,
         app: &Sink,
     ) -> Result<SendOutcome> {
         let _counted = Sending::enter().await;
@@ -1853,6 +1894,9 @@ impl SessionManager {
                 fast,
                 parent_session_id,
             );
+            if let Some(approval) = &mut item.codex_approval {
+                approval.review = Some(codex_auto_review.unwrap_or(true));
+            }
             // A tree on an existing branch is on that branch, not
             // `worktree-<name>`, even detached, and the record is what every
             // reader of a session's branch goes by.
@@ -1995,6 +2039,7 @@ impl SessionManager {
             // back rather than returning empty — otherwise the frontend's first
             // render drops the user's own message.
             let events = list_session_events(session_id).await?;
+            let item = get_session_index_item(session_id).await?.unwrap_or(item);
             *self.slot(session_id).await.lock().await = Some(session);
 
             // Returned so the frontend learns the resolved worktree name and
@@ -2016,6 +2061,13 @@ impl SessionManager {
         // session's Stop and send carry on.
         let slot = self.slot(session_id).await;
         let mut slot_guard = slot.lock().await;
+
+        let codex_review = if harness == Harness::Codex {
+            get_session_index_item(session_id).await?.and_then(|item| item.codex_approval)
+                .and_then(|approval| approval.review).unwrap_or(true)
+        } else {
+            false
+        };
 
         // A child that exited on its own still sits in the slot, and writing to
         // it fails. Dropped here, so this send resumes it like any idle session.
@@ -2128,7 +2180,11 @@ impl SessionManager {
         let settings_changed = slot_guard.as_ref().is_some_and(|s| {
             let caps = s.harness.caps();
 
-            (s.effort != effort && !caps.applies_effort_in_place)
+            (matches!(&s.stdin, Transport::Rpc(thread) if
+                s.permission_mode != permission_mode
+                || (permission_mode == ApprovalPolicy::Auto
+                    && (thread.requested_review != codex_review || s.model != model))))
+                || (s.effort != effort && !caps.applies_effort_in_place)
                 || (s.model != model && !caps.applies_model_in_place)
                 || (s.permission_mode != permission_mode
                     && !stance_in_place(s.harness, s.launch_stance, permission_mode))
@@ -2229,6 +2285,10 @@ impl SessionManager {
             // whatever it is — under this lock, so no ordering can lose it.
             if s.harness == Harness::ClaudeCode && indexed.as_ref().is_some_and(|i| i.model != s.model) {
                 s.model = ModelId::default();
+            }
+
+            if !turn_in_flight && settings_changed && busy && matches!(s.stdin, Transport::Rpc(_)) {
+                bail!("The new Codex permission setting takes effect once background work finishes.");
             }
 
             // Before the send, so the index reflects intent even if writing to

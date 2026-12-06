@@ -101,10 +101,12 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
                 val models = store.models(server, harness)
                 val model = Picks.defaultModel[harness].orEmpty().let { want -> models.firstOrNull { it.id == want } ?: models.firstOrNull() }
                 val id = UUID.randomUUID().toString()
-                val reply = store.call(server, "send_msg", jsonOf(
+                val reply = store.sendNewTask(server, jsonOf(
                     "sessionId" to id, "prompt" to words, "attachmentPaths" to emptyList<String>(),
                     "harness" to harness, "model" to (model?.id ?: ""), "effort" to model?.let { m: Model -> Picks.usableEffort(m, null) },
-                    "permissionMode" to Picks.stanceFor(harness, "auto"), "fast" to false, "cwd" to bot.path,
+                    "permissionMode" to Picks.stanceFor(harness, "auto"),
+                    "codexAutoReview" to if (harness == "codex") true else null,
+                    "fast" to false, "cwd" to bot.path,
                     "branch" to null, "useWorktree" to false, "worktreeName" to null, "baseRef" to null, "isNewSession" to true,
                     *sentFrom(),
                 ))

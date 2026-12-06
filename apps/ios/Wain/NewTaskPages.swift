@@ -312,9 +312,16 @@ struct AgentPage: View {
                 }
                 if stance {
                     if effort || fast { PickDivider() }
-                    PickMenu("Permissions", value: task.stanceLabel) {
-                        Picker("Permissions", selection: Binding(get: { Picks.stanceFor(task.harness, task.stance) }, set: { task.stance = $0 })) {
-                            ForEach(Picks.stances.filter { Picks.honours(task.harness, $0.0) }, id: \.0) { Text($0.1).tag($0.0) }
+                    if task.harness == "codex" {
+                        CodexPermissionRows(mode: task.selectedStance, options: task.codexOptions, select: task.pickPermission)
+                            .task(id: "\(String(describing: task.server))|\(task.checkout ?? "")") {
+                                await task.checkCodexPermissions()
+                            }
+                    } else {
+                        PickMenu("Permissions", value: task.stanceLabel) {
+                            Picker("Permissions", selection: Binding(get: { task.selectedStance }, set: task.pickPermission)) {
+                                ForEach(Picks.stances.filter { Picks.honours(task.harness, $0.0) }, id: \.0) { Text($0.1).tag($0.0) }
+                            }
                         }
                     }
                 }

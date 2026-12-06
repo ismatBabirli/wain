@@ -38,7 +38,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonElement
 
 /**
  * A Cloud task on its way: placed by the account's server, then its first message sent to the
@@ -388,11 +387,11 @@ suspend fun Store.runCloudStart(start: CloudStart) {
             start.signInError = null
             return
         } else {
-            val reply: JsonElement = c.call("send_msg", jsonOf(
+            val reply = sendNewTask(target, jsonOf(
                 "sessionId" to start.id, "prompt" to start.prompt, "attachmentPaths" to emptyList<String>(),
                 *start.picks, "cwd" to placed.path, "branch" to null, "useWorktree" to true, "worktreeName" to null,
                 "baseRef" to null, "isNewSession" to true, *sentFrom(),
-            ), 180_000).ok
+            ), 180_000)
             decodeOrNull<SessionItem>(reply["snapshot"])?.let { created(target, it) }
         }
         start.move(CloudStart.Step.Agent, CloudStart.StepState.Done)

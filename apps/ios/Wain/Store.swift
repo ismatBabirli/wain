@@ -1474,6 +1474,35 @@ final class Store {
         }
     }
 
+    func codexApprovalOptions(_ server: UUID, cwd: String) async -> CodexApprovalOptions {
+        do {
+            return try await call(server, "codex_approval_options", ["cwd": .string(cwd)])
+        } catch {
+            return .unavailable(error.localizedDescription)
+        }
+    }
+
+    func setCodexApproval(_ key: SessionKey, choice: Bool?) async throws {
+        do {
+            let _: JSON = try await call(key.server, "set_codex_approval", [
+                "sessionId": .string(key.id), "choice": choice.map(JSON.bool) ?? .null,
+            ])
+        } catch where CodexApprovalOptions.keepsLegacyAuto(choice, error: error.localizedDescription) {
+            // The next reply carries Auto in the base permissionMode field.
+        }
+    }
+
+    /// Checks the actual destination's policy before starting a new task.
+    func sendNewTask(_ server: UUID, _ args: [String: JSON], timeout: Duration = .seconds(60)) async throws -> SendOutcome {
+        var args = args
+        if args["harness"] == .string("codex"), let cwd = args["cwd"]?.string,
+           let mode = args["permissionMode"]?.string, mode == "auto" || mode == "manual" {
+            let options = await codexApprovalOptions(server, cwd: cwd)
+            args["codexAutoReview"] = try options.reviewForStart(mode: mode, requested: args["codexAutoReview"])
+        }
+        return try await call(server, "send_msg", args, timeout: timeout)
+    }
+
     /// Sends a prompt carrying the session's own recorded settings back, so
     /// `send_msg` finds nothing changed and respawns nothing. They are read
     /// fresh first: another client moving the model broadcasts nothing, and a
@@ -2003,7 +2032,7 @@ extension Store {
                 start.signInError = nil
                 return
             } else {
-                let outcome: SendOutcome = try await c.call("send_msg", start.picks.merging([
+                let outcome = try await sendNewTask(target, start.picks.merging([
                     "sessionId": .string(start.id),
                     "prompt": .string(start.prompt),
                     "attachmentPaths": [],

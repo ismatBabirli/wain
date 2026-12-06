@@ -92,6 +92,13 @@ enum Picks {
     static let effortLabels = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max", "ultra": "Ultra"]
     static let stances = [("bypassPermissions", "Bypass permissions"), ("manual", "Ask every time"), ("plan", "Plan"), ("auto", "Auto")]
 
+    static let codexStances = stances.filter { $0.0 != "plan" } + [("approveForMe", "Approve for me")]
+    static let reviewDescription = "Codex reviews eligible requests. The workspace sandbox stays on."
+
+    static func stanceLabel(_ mode: String) -> String {
+        codexStances.first { $0.0 == mode }?.1 ?? stances.first { $0.0 == mode }?.1 ?? "Auto"
+    }
+
     /// `HONOURED`: absent means every stance applies.
     private static let honoured: [String: [String]] = [
         "codex": ["bypassPermissions", "manual", "auto"],
@@ -111,6 +118,7 @@ enum Picks {
 
     /// `stanceFor`: what the session will actually run, which is what the index records.
     static func stanceFor(_ harness: String, _ mode: String) -> String {
+        if mode == "approveForMe" { return "auto" }
         if honours(harness, mode) { return mode }
         switch harness {
         case "fx", "codex": return mode == "plan" ? "manual" : "auto"
