@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { IS_MAC } from "./platform";
 import {
+  ariaKeys,
   chordFromKey,
   FOLD,
   formatChords,
@@ -13,6 +14,7 @@ import {
 } from "./shortcuts";
 
 const META = IS_MAC ? "⌘" : "Ctrl";
+const ACCEL = IS_MAC ? "Meta" : "Control";
 
 const press = (over: Partial<Parameters<typeof chordFromKey>[0]>) =>
   chordFromKey({
@@ -120,5 +122,26 @@ describe("formatChords", () => {
   it("draws a bracket chord by its physical key", () => {
     expect(formatChords([{ key: "{", meta: true, shift: true, alt: false, code: "BracketLeft" }]))
       .toEqual([[META, "Shift", "["]]);
+  });
+});
+
+describe("ariaKeys", () => {
+  it("names the accelerator the way the platform's screen reader does", () => {
+    expect(ariaKeys({ key: "i", meta: true, shift: false, alt: false })).toBe(`${ACCEL}+I`);
+    expect(ariaKeys({ key: "i", meta: true, shift: true, alt: false })).toBe(
+      IS_MAC ? "Shift+Meta+I" : "Control+Shift+I",
+    );
+  });
+
+  it("spells keys by their UI Events names", () => {
+    expect(ariaKeys({ key: "ArrowUp", meta: false, shift: false, alt: true })).toBe("Alt+ArrowUp");
+    expect(ariaKeys({ key: " ", meta: true, shift: false, alt: false })).toBe(`${ACCEL}+Space`);
+    expect(ariaKeys({ key: "{", meta: true, shift: true, alt: false, code: "BracketLeft" })).toBe(
+      IS_MAC ? "Shift+Meta+[" : "Control+Shift+[",
+    );
+  });
+
+  it("keeps Control apart from the accelerator", () => {
+    expect(ariaKeys({ key: "`", meta: false, shift: false, alt: false, ctrl: true })).toBe("Control+`");
   });
 });

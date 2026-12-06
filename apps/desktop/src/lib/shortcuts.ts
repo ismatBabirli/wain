@@ -313,6 +313,22 @@ export function formatChord(chord: Chord): string[] {
   return [...modifierLabels(chord), keyLabel(chord)];
 }
 
+/// The chord as `aria-keyshortcuts` spells it: UI Events key names, so a screen
+/// reader announces a control's shortcut apart from its name.
+export function ariaKeys(chord: Chord): string {
+  const mods = [
+    (chord.ctrl || (chord.meta && !IS_MAC)) && "Control",
+    chord.alt && "Alt",
+    chord.shift && "Shift",
+    chord.meta && IS_MAC && "Meta",
+  ].filter((m) => m !== false);
+  // A space would split the attribute's list, so the spec names that key.
+  const key = chord.code && CODE_LABELS[chord.code]
+    ? CODE_LABELS[chord.code]
+    : chord.key === " " ? "Space" : chord.key.length === 1 ? chord.key.toUpperCase() : chord.key;
+  return [...mods, key].join("+");
+}
+
 /// One row of caps for several chords: where they share modifiers the keys
 /// fold into one cap (`⌘ Shift ↑↓`), and where they don't each is drawn whole.
 /// Folded keys are joined by `FOLD`, which `ShortcutKeys` splits back apart so
