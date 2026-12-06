@@ -93,12 +93,33 @@ data class CodexApprovalOptions(
     val reason: String? = null,
     val autoAllowed: Boolean = false,
     val manualAllowed: Boolean = false,
+    val legacyHost: Boolean = false,
 ) {
     fun allows(mode: String): Boolean = when (mode) {
         "approveForMe" -> reviewing
-        "auto" -> effective == null || autoAllowed
-        "manual" -> effective == null || manualAllowed
+        "auto" -> effective != null && autoAllowed
+        "manual" -> effective != null && manualAllowed
         else -> true
+    }
+
+    fun reviewForStart(mode: String, requested: Boolean?): Boolean? {
+        val permitted = if (requested == true) effective != null else allows(mode)
+        if (!permitted) throw WainError(reason ?: "This host has no confirmed workspace permission mode.")
+        return if (legacyHost) null else requested
+    }
+
+    companion object {
+        fun unavailable(message: String): CodexApprovalOptions {
+            val legacy = message == "unknown command codex_approval_options"
+            return CodexApprovalOptions(
+                effective = if (legacy) "auto" else null,
+                reason = if (legacy) "Update Wain on this host to check whether Codex can review approvals." else message,
+                autoAllowed = legacy, manualAllowed = legacy, legacyHost = legacy,
+            )
+        }
+
+        fun keepsLegacyAuto(choice: Boolean?, message: String?): Boolean =
+            choice == false && message == "unknown command set_codex_approval"
     }
 }
 

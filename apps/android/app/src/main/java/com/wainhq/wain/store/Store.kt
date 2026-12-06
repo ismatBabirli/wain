@@ -25,6 +25,8 @@ import com.wainhq.wain.net.Network
 import com.wainhq.wain.net.connectionFailure
 import com.wainhq.wain.net.socketUrl
 import com.wainhq.wain.wire.CodexApprovalOptions
+import com.wainhq.wain.wire.bool
+import com.wainhq.wain.wire.str
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.UsageReading
 import com.wainhq.wain.wire.BackgroundTask
@@ -504,14 +506,29 @@ class Store(private val context: Context) {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            val reason = error.message.orEmpty()
-            CodexApprovalOptions(reason = if (reason.contains("unknown command"))
-                "Update Wain on this host to check whether Codex can review approvals." else reason)
+            CodexApprovalOptions.unavailable(error.message ?: "The host did not report its Codex permissions.")
         }
     }
 
     suspend fun setCodexApproval(key: SessionKey, choice: Boolean?) {
-        call(key.server, "set_codex_approval", jsonOf("sessionId" to key.id, "choice" to choice))
+        try {
+            call(key.server, "set_codex_approval", jsonOf("sessionId" to key.id, "choice" to choice))
+        } catch (error: WainError) {
+            if (!CodexApprovalOptions.keepsLegacyAuto(choice, error.message)) throw error
+        }
+    }
+
+    /** Checks the actual destination's policy before starting a new task. */
+    suspend fun sendNewTask(server: String, args: JsonObject, timeoutMs: Long = 60_000): JsonElement {
+        val cwd = args["cwd"].str
+        val mode = args["permissionMode"].str
+        val confirmed = if (args["harness"].str == "codex" && cwd != null && (mode == "auto" || mode == "manual")) {
+            val options = codexApprovalOptions(server, cwd)
+            val review = options.reviewForStart(mode, args["codexAutoReview"].bool)
+            if (review == null) JsonObject(args - "codexAutoReview")
+            else JsonObject(args + ("codexAutoReview" to JsonPrimitive(review)))
+        } else args
+        return call(server, "send_msg", confirmed, timeoutMs)
     }
 
     suspend fun call(server: String, cmd: String, args: JsonObject = JsonObject(emptyMap()), timeoutMs: Long = 60_000): JsonElement {

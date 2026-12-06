@@ -254,7 +254,7 @@ private fun IssueStartBox(
                     throw e
                 }
             } else {
-                val reply = store.call(p.server, "send_msg", jsonOf(
+                val reply = store.sendNewTask(p.server, jsonOf(
                     "sessionId" to UUID.randomUUID().toString().lowercase(),
                     "prompt" to issuePrompt(issue, body, p.text),
                     "attachmentPaths" to emptyList<String>(),

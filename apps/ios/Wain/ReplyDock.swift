@@ -155,7 +155,7 @@ struct ReplyDock: View {
 
     private var switchToAuto: some View {
         Button("Switch to Auto") { updateCodexApproval(false) }
-            .disabled(busy || codexOptions?.autoAllowed == false)
+            .disabled(busy || codexOptions?.allows("auto") == false)
     }
 
     private var dismissPermissionNotice: some View {

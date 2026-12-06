@@ -373,7 +373,7 @@ struct StartTaskSheet: View {
                     "prNumber": JSON(row.mark.number), "bot": JSON(bot?.id),
                 ], timeout: .seconds(120))
             case .issue(let issue, _, let body):
-                let outcome: SendOutcome = try await store.call(at.server, "send_msg", [
+                let outcome = try await store.sendNewTask(at.server, [
                     "sessionId": .string(id),
                     "prompt": .string(issuePrompt(issue, body: body, note: text)),
                     "attachmentPaths": [],

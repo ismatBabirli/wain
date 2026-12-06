@@ -458,11 +458,7 @@ class NewTask(private val store: Store, context: Context) {
         return try {
             val cwd = c?.let { cloneOnto(server, it) } ?: picked ?: return null
             step = "start"
-            if (review == true) {
-                val options = store.codexApprovalOptions(server, cwd)
-                check(options.effective != null) { options.reason ?: "This host has no confirmed workspace permission mode." }
-            }
-            val reply = store.call(server, "send_msg", jsonOf("sessionId" to id, "cwd" to cwd, *args, *sentFrom()))
+            val reply = store.sendNewTask(server, jsonOf("sessionId" to id, "cwd" to cwd, *args, *sentFrom()))
             decodeOrNull<SessionItem>(reply["snapshot"])?.let { store.created(server, it) }
             bot = null
             worktreeBase = null

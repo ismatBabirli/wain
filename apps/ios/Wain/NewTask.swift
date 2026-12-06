@@ -279,6 +279,7 @@ final class NewTask {
     }
 
     func checkCodexPermissions() async {
+        codexOptions = nil
         guard harness == "codex", let server, let checkout else { return }
         let options = await store.codexApprovalOptions(server, cwd: checkout)
         if !Task.isCancelled, self.server == server, self.checkout == checkout { codexOptions = options }
@@ -360,13 +361,7 @@ final class NewTask {
         let id = UUID().uuidString.lowercased()
         let base = basePick
         do {
-            if harness == "codex", selectedStance == "approveForMe" {
-                let options = await store.codexApprovalOptions(server, cwd: cwd)
-                guard options.effective != nil else {
-                    throw WainError(options.reason ?? "This host has no confirmed workspace permission mode.")
-                }
-            }
-            let outcome: SendOutcome = try await store.call(server, "send_msg", [
+            let outcome = try await store.sendNewTask(server, [
                 "sessionId": .string(id),
                 "prompt": .string(sent),
                 "attachmentPaths": [],

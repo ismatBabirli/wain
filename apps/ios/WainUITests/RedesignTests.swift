@@ -39,6 +39,27 @@ final class RedesignTests: XCTestCase {
         snap(app, "codex-permissions-unavailable")
     }
 
+    func testStartCodexTaskOnLegacyHost() throws {
+        guard let url = env["WAIN_CODEX_LEGACY_URL"], let token = env["WAIN_CODEX_LEGACY_TOKEN"] else {
+            throw XCTSkip("requires a paired host without the Codex approval commands")
+        }
+        let app = try pair(url: url, token: token)
+        let review = openCodexPermissions(app)
+        let update = app.staticTexts["Update Wain on this host to check whether Codex can review approvals."]
+        XCTAssertTrue(update.waitForExistence(timeout: 10))
+        XCTAssertFalse(review.isEnabled)
+        XCTAssertTrue(app.buttons["Auto"].isEnabled)
+        XCTAssertTrue(app.buttons["Auto"].isSelected)
+        app.back()
+        let prompt = app.composer
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        prompt.tap()
+        prompt.typeText("QA legacy iPhone start. Reply OK without tools.")
+        app.buttons["startTask"].tap()
+        XCTAssertTrue(app.buttons["startTask"].waitForNonExistence(timeout: 45))
+        snap(app, "codex-legacy-task-started")
+    }
+
     private func openCodexPermissions(_ app: XCUIApplication) -> XCUIElement {
         let compose = app.buttons["newTask"]
         XCTAssertTrue(compose.waitForExistence(timeout: 20))

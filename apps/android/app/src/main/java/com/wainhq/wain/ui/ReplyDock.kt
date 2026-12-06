@@ -183,7 +183,7 @@ fun ReplyDock(key: SessionKey) {
                 .clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(12.dp)) {
                 Text("This session switched from Auto to Approve for me.", style = Wain.Font.body)
                 androidx.compose.material3.TextButton(
-                    onClick = { setReview(false) }, enabled = !item.busy && codexOptions?.autoAllowed != false,
+                    onClick = { setReview(false) }, enabled = !item.busy && codexOptions?.allows("auto") != false,
                 ) { Text("Switch to Auto") }
                 androidx.compose.material3.TextButton(onClick = { setReview(null) }) { Text("Close") }
             }
