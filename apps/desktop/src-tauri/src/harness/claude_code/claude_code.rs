@@ -61,9 +61,8 @@ const ALLOWED_TOOLS: &str = concat!(
     "Bash(wain terminal rename:*)",
 );
 
-/// The CLI's own schedulers, OpenBot's list. Kept out of a bot's chat.
-const BOT_DISALLOWED_TOOLS: &str =
-    "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger,Skill(schedule),Skill(loop)";
+/// Wain cannot show or stop Claude's native cron jobs and wake-ups.
+const LOCAL_SCHEDULERS: &str = "CronCreate,CronDelete,CronList,ScheduleWakeup";
 
 /// Takes a resolved [`Model`] rather than an id: there's no way to build one
 /// outside `models`, so an unknown model can't reach the spawn and this doesn't
@@ -140,11 +139,13 @@ pub async fn init(
         args.extend(["--mcp-config", &mcp_config]);
     }
 
-    // A bot schedules through `wain bot routine`, which the reader can see and
-    // stop; the CLI's own schedulers are invisible to them (#972).
-    if crate::bots::bot_at(session_cwd).await.is_some() {
-        args.extend(["--disallowedTools", BOT_DISALLOWED_TOOLS]);
-    }
+    // Bots schedule through `wain bot routine`, including work Claude could schedule remotely.
+    let disallowed = if bot {
+        format!("{LOCAL_SCHEDULERS},RemoteTrigger,Skill(schedule),Skill(loop)")
+    } else {
+        LOCAL_SCHEDULERS.to_string()
+    };
+    args.extend(["--disallowedTools", &disallowed]);
 
     // Three ways in, and the fork is the only one naming two ids: it resumes the
     // parent's conversation but records it under this session's own id. Verified
