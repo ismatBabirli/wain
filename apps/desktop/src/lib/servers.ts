@@ -119,7 +119,17 @@ export const wokenBySend = (id: ServerId): boolean => cloudServer(id) || cloudBo
 /// Where the reader may start something by hand. Not a Wain Cloud machine,
 /// which placement picks, nor a bot's own, nor one another server relays (#53): that leaves the
 /// list with its server's last bot task there, taking whatever was started on it.
-export const pickable = (id: ServerId): boolean => !servers.some((s) => s.id === id && (s.cloud || s.cloudBot || s.via));
+export const pickable = (id: ServerId): boolean => !servers.some((s) => s.id === id && !ownMachine(s));
+
+const ownMachine = (s: ServerInfo): boolean => !s.cloud && !s.cloudBot && !s.via;
+
+/// Every machine a new task can be sent to by hand, This Mac first: each of
+/// `list` that is [`pickable`] and turned on, connected or not, so the picker
+/// draws one that dropped as offline rather than leaving it out (#340).
+export const startServers = (list: ServerInfo[]): ServerId[] => [
+  LOCAL,
+  ...list.filter((s) => s.on && ownMachine(s)).map((s) => s.id),
+];
 
 /// Whether `id` should read as unreachable: not connected, and no cloud machine.
 export const shownOffline = (id: ServerId): boolean => !serverConnected(id) && !wokenBySend(id);

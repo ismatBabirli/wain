@@ -1,8 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { groupProjects, inheritSpaces, keyOfPath, lastUsedCheckout, nextCheckout, soleServer } from "@/lib/projectGroups";
-import { qualify } from "@/lib/transport";
-import type { Project } from "@/types/events";
+import {
+  groupProjects,
+  inheritSpaces,
+  isStandIn,
+  keyOfPath,
+  lastUsedCheckout,
+  nextCheckout,
+  soleServer,
+  taskMachines,
+} from "@/lib/projectGroups";
+import { startServers } from "@/lib/servers";
+import { LOCAL, qualify, serverOfPath } from "@/lib/transport";
+import type { Project, ServerInfo } from "@/types/events";
 
 const checkout = (path: string, over: Partial<Project> = {}): Project => ({
   path,
@@ -94,5 +104,37 @@ describe("inheritSpaces", () => {
 
   it("leaves a project nobody filed unfiled", () => {
     expect(inheritSpaces([here])[0].space).toBeNull();
+  });
+});
+
+describe("taskMachines", () => {
+  const server = (id: string, over: Partial<ServerInfo> = {}) =>
+    ({ id, name: id, on: true, status: "connected", cloud: false, cloudBot: false, via: null, ...over }) as ServerInfo;
+
+  // #340: a paired server holding no checkout of the repo was never offered.
+  it("offers every paired machine, online or not, with a stand-in where the repo is not", () => {
+    const servers = startServers([
+      server("worker"),
+      server("asleep", { status: "disconnected" }),
+      server("off", { on: false }),
+      server("cloud-1", { cloud: true }),
+      server("relayed", { via: "worker" }),
+    ]);
+    const rows = taskMachines([here], here.path, servers);
+    expect(rows.map((p) => serverOfPath(p.path))).toEqual([LOCAL, "worker", "asleep"]);
+    expect(rows[0]).toBe(here);
+    expect(rows[1]).toMatchObject({ path: qualify("/~/wain/wain", "worker"), remote: REMOTE, name: "wain" });
+    expect(rows.map((p) => isStandIn(p.path))).toEqual([false, true, true]);
+  });
+
+  it("stands in nowhere a checkout already is", () => {
+    const rows = taskMachines([here, there], there.path, [LOCAL, "box", "rack"]);
+    expect(rows.slice(0, 2)).toEqual([here, there]);
+    expect(rows.slice(2).map((p) => serverOfPath(p.path))).toEqual(["rack"]);
+  });
+
+  it("stands in for no project without a shared remote, which no other machine can hold", () => {
+    const lone = checkout("/code/scratch");
+    expect(taskMachines([lone], lone.path, [LOCAL, "worker"])).toEqual([lone]);
   });
 });

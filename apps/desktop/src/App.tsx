@@ -1,6 +1,6 @@
 import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
-import { invoke, listen, LOCAL, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
+import { invoke, listen, LOCAL, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { CircleDashed } from "lucide-react";
 import PrStateIcon from "@/components/PrStateIcon";
@@ -227,8 +227,8 @@ import { stanceFor } from "@/lib/permission";
 import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoat";
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
-import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
-import { pickable, remoteServers, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
+import { checkoutsOf, cloneStandIns, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
+import { pickable, remoteServers, serverConnected, serverName, shownOffline, startServers, useServers } from "@/lib/servers";
 import { notePrMerged, prMergedNoted } from "@/lib/signInNudge";
 import { canTagFrom } from "@/lib/sessionTag";
 import { useReachableSessions } from "@/hooks/useReachableSessions";
@@ -2096,20 +2096,18 @@ function App() {
   const prServer = (plan: PrCheckout) => (plan.kind === "clone" ? (plan.server ?? LOCAL) : serverOfPath(plan.path));
   /// The machines a plain task for `repo` (git's own spelling, `remote`) can
   /// run on: every checkout of it, or one `also` names, then a stand-in at
-  /// `~/wain/<name>` on each connected machine with none, never a Wain Cloud
-  /// one, which a start there clones first.
+  /// `~/wain/<name>` on each other machine, never a Wain Cloud one, which a
+  /// start there clones first. `initial` is offered only the stand-ins on
+  /// machines that are up, since one offline is drawn but cannot start.
   const repoMachines = (
     repo: string,
     also: (p: Project) => boolean,
     initial: (real: Project[], clones: Project[]) => string,
   ): PrMachines => {
-    const name = repo.split("/").pop() ?? repo;
     const real = projects.filter((p) => pickable(serverOfPath(p.path)) && (p.remote === repo || also(p)));
-    const servers = [LOCAL, ...allServers.map((s) => s.id).filter((id) => id !== LOCAL && serverConnected(id) && pickable(id))];
-    const clones = servers
-      .filter((server) => !real.some((p) => serverOfPath(p.path) === server))
-      .map((server): Project => ({ path: qualify(`/~/wain/${name}`, server), name, space: null, remote: repo, lastSelected: "" }));
-    return { projects: [...real, ...clones], clones: clones.map((c) => c.path), initial: initial(real, clones) };
+    const clones = cloneStandIns(repo, real, startServers(allServers));
+    const up = clones.filter((c) => serverConnected(serverOfPath(c.path)));
+    return { projects: [...real, ...clones], clones: clones.map((c) => c.path), initial: initial(real, up) };
   };
   /// The machines Start Task offers for a PR. The pick starts on the checkout
   /// the PR would use anyway.

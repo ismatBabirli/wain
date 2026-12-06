@@ -1,6 +1,7 @@
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import AttachProjectDialog from "@/components/composer/AttachProjectDialog";
 import BranchSelector from "@/components/composer/BranchSelector";
 import WorktreeBranchSelector from "@/components/composer/WorktreeBranchSelector";
 import BranchSwitchDialog from "@/components/composer/BranchSwitchDialog";
@@ -15,10 +16,11 @@ import TaskStatus from "@/components/composer/TaskStatus";
 import type { TaskCounts } from "@/components/TasksPanel";
 import WorktreeToggle from "@/components/composer/WorktreeToggle";
 import { Button } from "@/components/ui/button";
-import { invoke, serverOfPath, type ServerId } from "@/lib/transport";
-import { serverName } from "@/lib/servers";
+import { invoke, LOCAL, serverOfPath, type ServerId } from "@/lib/transport";
+import { isStandIn, taskMachines } from "@/lib/projectGroups";
+import { serverName, startServers, useServers } from "@/lib/servers";
 import ShortcutKeys from "@/components/ShortcutKeys";
-import { leftBehind, useCloudPick } from "@/lib/cloud";
+import { githubSlug, leftBehind, useCloudPick } from "@/lib/cloud";
 import { accountOf, loadCloudAccounts, SIGN_IN_NAME, useCloudAccounts } from "@/lib/cloudAccounts";
 import { lockedMidTurn } from "@/lib/liveControls";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -160,6 +162,13 @@ export default function ComposerToolbar({
   const cloud = !!useCloudPick(isNewSession && !bot ? project?.remote : null);
   const behind = useLeftBehind(cloud ? projectPath : null);
   const signInHint = useSignInHint(cloud, harness);
+  // Every machine the task could go to, a stand-in on each without the repo.
+  // Picking a stand-in puts the repo there through the attach dialog, so the
+  // composer only ever holds a checkout that exists.
+  const servers = useServers();
+  const machines = projectPath ? taskMachines(projects, projectPath, startServers(servers)) : projects;
+  const [attachOn, setAttachOn] = useState<ServerId | null>(null);
+  const pickMachine = (path: string) => (isStandIn(path) ? setAttachOn(serverOfPath(path)) : onSelectProject(path));
   const row = (
     <div className="flex min-w-0 items-center gap-0.5 px-1">
       {/* No radius override: `icon-sm` already carries the app's rounded-square,
@@ -183,7 +192,15 @@ export default function ComposerToolbar({
         </TooltipContent>
       </Tooltip>
 
-      {isNewSession && !bot && <MachineSelector projects={projects} value={projectPath} onSelect={onSelectProject} />}
+      {isNewSession && !bot && <MachineSelector projects={machines} value={projectPath} onSelect={pickMachine} />}
+      <AttachProjectDialog
+        open={attachOn !== null}
+        onClose={() => setAttachOn(null)}
+        initialServer={attachOn ?? LOCAL}
+        initialRepo={githubSlug(project?.remote)}
+        projects={projects}
+        onAttached={onAttachProject}
+      />
 
       <ModelSelector
         server={server}
