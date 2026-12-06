@@ -379,6 +379,7 @@ struct StartTaskSheet: View {
                     "attachmentPaths": [],
                     "harness": .string(harness), "model": .string(modelId), "effort": JSON(effort),
                     "permissionMode": .string(Picks.stanceFor(harness, "auto")),
+                    "codexAutoReview": harness == "codex" ? .bool(true) : .null,
                     "fast": .bool(fast && Picks.offersFast(harness, models.first { $0.id == modelId })),
                     "cwd": .string(cwd), "branch": nil, "useWorktree": .bool(worktree), "worktreeName": nil, "baseRef": nil,
                     "isNewSession": true, "issueIds": [.string(issue.identifier)],

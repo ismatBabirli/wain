@@ -383,7 +383,9 @@ async fn send_msg(
             None,
             origin,
             None,
-            codex_auto_review,
+            // A client without the reviewer field can only request its own
+            // base permission mode. In particular, its Auto means human review.
+            Some(codex_auto_review.unwrap_or(false)),
             &sink,
         )
         .await?;

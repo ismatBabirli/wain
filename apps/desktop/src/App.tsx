@@ -3656,6 +3656,7 @@ function App() {
       worktreeName: null,
       baseRef: null,
       isNewSession: true,
+      codexAutoReview: rest.harness === "codex" && rest.permissionMode === "auto" ? true : null,
       issueIds: [issue.identifier],
       device: DEVICE,
       sentAt: localNow(),
