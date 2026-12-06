@@ -9,9 +9,9 @@ import { createServer } from "node:http";
 ///
 /// State a test sets:
 /// - `installations`: id → {account: {id, login, type}, selection, suspended?, noMembers?}
-/// - `repos`: id → {name, installation, unpicked?, branch?, files?, empty?},
+/// - `repos`: id → {name, installation, unpicked?, public?, branch?, files?, empty?},
 ///   `unpicked` being on the installation's account but left out of its chosen
-///   list, `files` path → text on its default branch (`main` unless `branch`
+///   list, `public` readable by any token, as GitHub lets one, `files` path → text on its default branch (`main` unless `branch`
 ///   says), `empty` a repo with no commits yet
 /// - `users`: id → {login, push: Set of repo ids, admin: Set of org logins}
 /// - `moved`: an old `owner/name`, lower case → the repo id it moved to, which
@@ -161,9 +161,11 @@ export async function fakeGitHub({ appId, publicKey }) {
       const user = users.get(Number(m[1]));
       return user ? ok(res, 200, { id: Number(m[1]), login: user.login }) : fail(res, 404, "Not Found");
     }
+    // Any token reads a public repo, reached or not.
+    const readable = (id) => reachable(id) || Boolean(repos.get(id)?.public);
     if ((m = path.match(/^\/repositories\/(\d+)$/)) && req.method === "GET") {
       const id = Number(m[1]);
-      return reachable(id) ? ok(res, 200, repoView(id)) : fail(res, 404, "Not Found");
+      return readable(id) ? ok(res, 200, repoView(id)) : fail(res, 404, "Not Found");
     }
     if (path === "/installation/repositories" && req.method === "GET") {
       const all = reach(held.installation).filter(([id]) => reachable(id));
@@ -176,7 +178,7 @@ export async function fakeGitHub({ appId, publicKey }) {
     }
     if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)$/)) && req.method === "GET") {
       const found = byName(m[1]);
-      return found && reachable(found[0]) ? ok(res, 200, repoView(found[0])) : fail(res, 404, "Not Found");
+      return found && readable(found[0]) ? ok(res, 200, repoView(found[0])) : fail(res, 404, "Not Found");
     }
     if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/git\/(trees|blobs)\/([^/]+)$/)) && req.method === "GET") {
       const found = byName(m[1]);
@@ -200,6 +202,7 @@ export async function fakeGitHub({ appId, publicKey }) {
     }
     if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/collaborators\/([^/]+)\/permission$/)) && req.method === "GET") {
       const found = byName(m[1]);
+      if (found && !reachable(found[0]) && readable(found[0])) return fail(res, 403, "Resource not accessible by integration");
       if (!found || !reachable(found[0])) return fail(res, 404, "Not Found");
       const user = [...users.entries()].find(([, u]) => u.login === decodeURIComponent(m[2]));
       if (!user) return fail(res, 404, "Not Found");

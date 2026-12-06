@@ -522,9 +522,14 @@ describe("with the GitHub App", { skip }, () => {
       s: "acme/app",
       n: "?",
     });
-    const lookup = gh.calls.filter((c) => c.path.endsWith("/access_tokens")).at(-1);
-    // Over the whole install, never scoped by name, which a rename would miss.
-    assert.deepEqual(lookup.body, { permissions: { metadata: "read" } });
+    // Read over the whole install, never scoped by name, which a rename would
+    // miss; then checked with a token on the repo's id, which a public repo the
+    // install leaves out can't pass.
+    const lookups = gh.calls.filter((c) => c.path.endsWith("/access_tokens")).slice(-2);
+    assert.deepEqual(
+      lookups.map((c) => c.body),
+      [{ permissions: { metadata: "read" } }, { repository_ids: [REPO.app], permissions: { metadata: "read" } }],
+    );
     assert.ok([...gh.tokens.values()].every((t) => t.revoked));
     machine = await box.provider.create([], bound.nonce);
     await box.settle();

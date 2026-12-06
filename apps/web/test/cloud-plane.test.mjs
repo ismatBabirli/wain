@@ -282,7 +282,8 @@ describe("cloud plane", { skip }, () => {
     // The install takes every repo, so a name it doesn't know isn't there.
     assert.deepEqual(await refused(`${OWNER}/gone`.toLowerCase()), { code: "no_org", message: `${OWNER} has no repository called gone on GitHub.` });
     gh.installations.get(INSTALL).selection = "selected";
-    gh.repos.set(LEFT_ID, { name: `${OWNER}/left`, installation: INSTALL, unpicked: true });
+    // Public, which any token reads: only a token on the repo itself shows the install leaves it out.
+    gh.repos.set(LEFT_ID, { name: `${OWNER}/left`, installation: INSTALL, unpicked: true, public: true });
     gh.users.get(OCTO).push.add(LEFT_ID);
     try {
       const leftOut = (name) => `The Wain GitHub App on ${OWNER} doesn't include ${name}. Add it to the app's repositories on GitHub.`;

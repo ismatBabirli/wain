@@ -102,16 +102,24 @@ export async function unreachedLine(slug: string, moved: boolean): Promise<strin
     : `${there.account.login} has no repository called ${name} on GitHub.`;
 }
 
-/// `slug` as the install `found` reaches it, read with `token`, a metadata
-/// token over the whole install. Never one scoped by name: a renamed repo
-/// answers to its old name only through GitHub's redirect, which a token's
-/// list of names doesn't follow. Refused as left out where it isn't reached.
-const reached = (found: Installation, slug: string, token: string) =>
-  repoInfo(token, slug).catch((e) => {
-    throw e instanceof GitHubError && e.status === 404
-      ? new RepoRefused("not_installed", slug, leftOutLine(found.account.login, slug.split("/")[1]))
-      : e;
-  });
+const leftOut = (found: Installation, slug: string) =>
+  new RepoRefused("not_installed", slug, leftOutLine(found.account.login, slug.split("/")[1]));
+
+/// `slug`'s repo as GitHub names it today, read with a metadata token over
+/// the whole install `found`: one scoped by name misses a renamed repo, which
+/// answers to its old name only through GitHub's redirect. Proves nothing
+/// about the install covering it, since any token reads a public repo; a
+/// token minted on its id does that.
+async function lookUp(found: Installation, slug: string) {
+  const look = await mintToken(found.id, null, { metadata: "read" });
+  try {
+    return await repoInfo(look.token, slug);
+  } catch (e) {
+    throw e instanceof GitHubError && e.status === 404 ? leftOut(found, slug) : e;
+  } finally {
+    await revoke(look.token);
+  }
+}
 
 /// The repo as GitHub names it today, by its id, which outlives a rename.
 export type RepoRef = { id: number; fullName: string; defaultBranch: string };
@@ -127,10 +135,13 @@ export async function repoAccess(userId: string, slug: string) {
   const found = await installationFor(slug);
   if (!found) throw new RepoRefused("not_installed", slug, `The Wain GitHub App isn't installed on ${slug}.`);
   const installation = found.id;
-  // Metadata alone: this token only reads the repo's id and who may push.
-  const look = await mintToken(installation, null, { metadata: "read" });
+  const repo = await lookUp(found, slug);
+  // Metadata alone, on that repo alone: GitHub refuses it where the install
+  // leaves the repo out, and it only reads who may push.
+  const look = await mintToken(installation, { id: repo.id }, { metadata: "read" }).catch((e) => {
+    throw e instanceof GitHubError && (e.status === 404 || e.status === 422) ? leftOut(found, slug) : e;
+  });
   try {
-    const repo = await reached(found, slug, look.token);
     const { login, push } = await canPush(look.token, repo.full_name, githubId);
     if (!push) throw new RepoRefused("no_push", repo.full_name, `${login} can't push to ${repo.full_name}.`);
     const ref: RepoRef = { id: repo.id, fullName: repo.full_name, defaultBranch: repo.default_branch };
@@ -223,19 +234,16 @@ export async function mintForRepo(bot: BotMachine, slug: string) {
       `${owner} isn't one of ${org.name}'s GitHub accounts on Wain Cloud, so this bot can't reach ${slug}. An owner or admin of ${org.name} can connect it in Settings → Cloud.`,
     );
   }
-  // 403: suspended. 404 or 422 on the mint: the repo left the app's picks since it was read.
+  // 403: suspended. 404 or 422 on the mint: the install leaves the repo out.
   const refusing = (e: unknown) => {
     if (e instanceof GitHubError && e.status === 403) return lost("app_removed", slug, `the Wain GitHub App was removed from ${owner}.`);
-    if (e instanceof GitHubError && [404, 422].includes(e.status)) {
-      return new RepoRefused("not_installed", slug, leftOutLine(owner, slug.split("/")[1]));
-    }
+    if (e instanceof GitHubError && [404, 422].includes(e.status)) return leftOut(installation, slug);
     return e;
   };
-  // Found by a metadata token first, then minted by id, which a rename can't move.
-  const look = await mintToken(installation.id, null, { metadata: "read" }).catch((e) => {
+  const repo = await lookUp(installation, slug).catch((e) => {
     throw refusing(e);
   });
-  const repo = await reached(installation, slug, look.token).finally(() => revoke(look.token));
+  // By id, which a rename can't move.
   const minted = await mintToken(installation.id, { id: repo.id }).catch((e) => {
     throw refusing(e);
   });
