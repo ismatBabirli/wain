@@ -2654,7 +2654,7 @@ impl Drop for Ticket {
 }
 
 /// Drops a `server_invoke` still out: its caller is answered `cancelled` now,
-/// and the server is told to stop, which it does for reads alone (`CANCELLABLE`
+/// and the server is told to stop, which it does for eligible calls (`CANCELLABLE`
 /// in serve.rs). A hover's prefetch is the caller — a transcript the reader
 /// moved away from is not worth the rest of its transfer. An unknown ticket
 /// was answered already, or never sent, and is ignored.

@@ -533,7 +533,7 @@ function App() {
   /// send, since the composer clears its text straight after handing it over
   /// and that clear would otherwise be saved as the draft's prompt. It goes
   /// once a session exists, and comes back open if none was made.
-  const sendFromComposer = async (message: string, attachments: Attachment[]) => {
+  const sendFromComposer = async (message: string, attachments: Attachment[], warmId?: string) => {
     // A bot on Cloud still starting keeps the text for its chat. Its pictures
     // wait in the tray, since nothing is sent yet to carry them.
     if (startShownRef.current) {
@@ -558,7 +558,7 @@ function App() {
     const id = openDraftRef.current;
     if (!id || selectedSessionId) {
       const trayKey = attachmentKey(selectedSessionId, composerCwd);
-      const sending = handleSendMsg(message, attachments);
+      const sending = handleSendMsg(message, attachments, null, null, warmId);
       const nav = navGen.current;
       // The composer cleared both on handing them over, and a failed upload
       // is no reason to type the message or pick the files again.
@@ -575,7 +575,7 @@ function App() {
     // empty-draft sweep would delete a draft whose send may yet fail.
     leftDraft.current = null;
     setOpenDraftId(null);
-    const sending = handleSendMsg(message, attachments, base);
+    const sending = handleSendMsg(message, attachments, base, null, warmId);
     // Taken after the send's own bump, so only a move the reader makes while
     // it is out counts as leaving.
     const nav = navGen.current;
@@ -5258,7 +5258,22 @@ function App() {
           </div>
         ) : (
         <ChatInput
-          onSend={(message, attachments) => void sendFromComposer(message, attachments)}
+          onSend={(message, attachments, lease) =>
+            void sendFromComposer(message, attachments, lease?.id).finally(() => lease?.cancel())
+          }
+          prewarm={
+            !shownSession && !selectedSessionId && !welcomeBot && !startShown &&
+            projectPath && activeServer === serverOfPath(projectPath) &&
+            harness === "fx" && !useWorktree && !cloudTask && !missingAgent && !sleepingBoat &&
+            !allServers.some((s) => s.id === activeServer && s.status !== "connected")
+              ? {
+                  cwd: projectPath,
+                  server: activeServer,
+                  model: modelId,
+                  key: JSON.stringify([composerKey, branch, effort, fast, permissionMode]),
+                }
+              : undefined
+          }
           commands={slashCommands}
           commandsLoading={slashCommandsLoading}
           cwd={composerCwd}

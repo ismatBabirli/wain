@@ -961,6 +961,7 @@ const handleSendMsg = async (
   // A Cloud task whose start failed, sent again by its Retry: the task and
   // its prompt already exist here, and only the start runs again.
   retryOf: string | null = null,
+  warmId?: string,
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -1139,7 +1140,7 @@ const handleSendMsg = async (
   const worktree = (useWorktree || placed !== null) && !isBotPath(cwd);
   const stance = (isNewSession ? stanceFor : taskStance)(harness, permissionMode);
   if (!sessionId) {
-    sessionId = crypto.randomUUID();
+    sessionId = (harness === "fx" && !worktree && !switching ? warmId : undefined) ?? crypto.randomUUID();
     // Before the selection moves, so the composer reads this server's models
     // on the very frame it lands on the new session.
     noteSession(sessionId, serverOfPath(cwd));

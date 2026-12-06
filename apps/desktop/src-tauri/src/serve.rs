@@ -1057,11 +1057,11 @@ fn judge_hello(raw: &str, token: &str) -> Option<String> {
     None
 }
 
-/// The calls a client may cancel: reads alone, since aborting a write between
-/// two awaits could leave it half done. A cancel names a call the client has
+/// The calls a client may cancel: reads and temporary resources whose drop
+/// cleans them up. A cancel names a call the client has
 /// already answered itself, so the server sends nothing back. A server from
 /// before cancels logs the frame as unreadable and answers the call as usual.
-const CANCELLABLE: &[&str] = &["get_session_by_id", "get_session_page"];
+const CANCELLABLE: &[&str] = &["get_session_by_id", "get_session_page", "prewarm_fx"];
 
 #[derive(Deserialize)]
 struct Call {
@@ -2355,6 +2355,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         delete_transcription_model(model_id: String) => crate::transcription::delete_transcription_model(model_id).await;
         select_transcription_model(model_id: Option<String>) => crate::transcription::select_transcription_model(model_id).await;
         // Sessions.
+        prewarm_fx(id: String, cwd: String, model: ModelId) => {
+            crate::harness::fx::prewarm::hold(id, cwd, model).await;
+            ok(())
+        };
         send_msg(
             session_id: String, prompt: String, attachment_paths: Vec<String>,
             harness: Harness, model: ModelId, effort: Option<Effort>,
