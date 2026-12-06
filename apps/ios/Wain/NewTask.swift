@@ -262,7 +262,28 @@ final class NewTask {
         return server.flatMap { agents[$0] } ?? []
     }
     private var agent: AgentAvailability? { available.first { $0.harness == harness } }
-    var stanceLabel: String { Picks.stances.first { $0.0 == Picks.stanceFor(harness, stance) }?.1 ?? "Auto" }
+    var codexStance = "approveForMe"
+    var codexOptions: CodexApprovalOptions?
+
+    var selectedStance: String { harness == "codex" ? codexStance : Picks.stanceFor(harness, stance) }
+    var stanceLabel: String {
+        if selectedStance == "approveForMe", let codexOptions, !codexOptions.reviewing {
+            return codexOptions.effective.map(Picks.stanceLabel) ?? "Permissions"
+        }
+        return Picks.stanceLabel(selectedStance)
+    }
+
+    func pickPermission(_ mode: String) {
+        if harness == "codex" { codexStance = mode }
+        else { stance = mode }
+    }
+
+    func checkCodexPermissions() async {
+        guard harness == "codex", let server, let checkout else { return }
+        let options = await store.codexApprovalOptions(server, cwd: checkout)
+        if !Task.isCancelled, self.server == server, self.checkout == checkout { codexOptions = options }
+    }
+
 
     var ready: Bool {
         let models = models[modelsKey] != nil || modelsFailed.contains(modelsKey)
@@ -339,6 +360,12 @@ final class NewTask {
         let id = UUID().uuidString.lowercased()
         let base = basePick
         do {
+            if harness == "codex", selectedStance == "approveForMe" {
+                let options = await store.codexApprovalOptions(server, cwd: cwd)
+                guard options.effective != nil else {
+                    throw WainError(options.reason ?? "This host has no confirmed workspace permission mode.")
+                }
+            }
             let outcome: SendOutcome = try await store.call(server, "send_msg", [
                 "sessionId": .string(id),
                 "prompt": .string(sent),
@@ -347,7 +374,8 @@ final class NewTask {
                 "model": .string(modelId),
                 "effort": JSON(effort),
                 // A bot's first message starts its chat on Auto, as New bot does: the dock's stance is a task's.
-                "permissionMode": .string(Picks.stanceFor(harness, bot == nil ? stance : "auto")),
+                "permissionMode": .string(Picks.stanceFor(harness, bot == nil ? selectedStance : "auto")),
+                "codexAutoReview": harness == "codex" && bot == nil ? .bool(selectedStance == "approveForMe") : .null,
                 "fast": .bool(fast && Picks.offersFast(harness, model)),
                 "cwd": .string(cwd),
                 "branch": nil,
@@ -384,7 +412,8 @@ final class NewTask {
                                    "harness": .string(harness),
                                    "model": .string(modelId),
                                    "effort": JSON(effort),
-                                   "permissionMode": .string(Picks.stanceFor(harness, stance)),
+                                   "permissionMode": .string(Picks.stanceFor(harness, selectedStance)),
+                                   "codexAutoReview": harness == "codex" ? .bool(selectedStance == "approveForMe") : .null,
                                    "fast": .bool(fast && Picks.offersFast(harness, model)),
                                ])
         store.cloud.begin(start)
@@ -437,7 +466,7 @@ final class NewTask {
             "harness": .string(harness),
             "model": .string(modelId),
             "effort": JSON(effort),
-            "permissionMode": .string(Picks.stanceFor(harness, stance)),
+            "permissionMode": .string(Picks.stanceFor(harness, selectedStance)),
             "fast": .bool(fast && Picks.offersFast(harness, model)),
             "useWorktree": .bool(worktree),
             "base": JSON(worktree ? worktreeBase : nil),

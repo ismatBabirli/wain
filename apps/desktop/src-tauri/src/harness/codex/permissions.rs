@@ -67,8 +67,17 @@ pub fn pending_for(
 /// wire value is carried rather than reconstructed.
 fn build_options(request: &ApprovalRequest) -> Vec<ResolvedOption> {
     let mut options: Vec<ResolvedOption> = Vec::new();
+    let human = request.kind.as_deref() == Some("humanCommand");
+    let decisions = if human && request.available_decisions.is_empty() {
+        vec![Value::from("accept"), Value::from("decline"), Value::from("cancel")]
+    } else {
+        request.available_decisions.clone()
+    };
 
-    for decision in &request.available_decisions {
+    for decision in &decisions {
+        if human && !matches!(decision.as_str(), Some("accept" | "decline" | "cancel")) {
+            continue;
+        }
         let Some((label, kind, behavior)) = describe(decision, request) else {
             continue;
         };
@@ -194,6 +203,16 @@ mod tests {
             available_decisions: decisions.as_array().unwrap().clone(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn human_checkpoint_never_offers_standing_approval() {
+        let mut request = request_offering(json!(["accept", "acceptForSession", "decline"]));
+        request.kind = Some("humanCommand".into());
+        let (pending, options) = pending_for(&request, ApprovalKind::COMMAND, 7);
+        assert_eq!(options.len(), 2);
+        assert_eq!(pending.options[&options[0].id].decision, Some(json!("accept")));
+        assert_eq!(pending.options[&options[1].id].decision, Some(json!("decline")));
     }
 
     /// The real capture, which is the case worth pinning: this request offered

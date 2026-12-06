@@ -1474,6 +1474,24 @@ final class Store {
         }
     }
 
+    func codexApprovalOptions(_ server: UUID, cwd: String) async -> CodexApprovalOptions {
+        do {
+            return try await call(server, "codex_approval_options", ["cwd": .string(cwd)])
+        } catch {
+            let message = error.localizedDescription
+            return CodexApprovalOptions(effective: nil, reviewing: false,
+                reason: message.contains("unknown command")
+                    ? "Update Wain on this host to check whether Codex can review approvals." : message,
+                autoAllowed: false, manualAllowed: false)
+        }
+    }
+
+    func setCodexApproval(_ key: SessionKey, choice: Bool?) async throws {
+        let _: JSON = try await call(key.server, "set_codex_approval", [
+            "sessionId": .string(key.id), "choice": choice.map(JSON.bool) ?? .null,
+        ])
+    }
+
     /// Sends a prompt carrying the session's own recorded settings back, so
     /// `send_msg` finds nothing changed and respawns nothing. They are read
     /// fresh first: another client moving the model broadcasts nothing, and a
@@ -2003,6 +2021,12 @@ extension Store {
                 start.signInError = nil
                 return
             } else {
+                if case .bool(true)? = start.picks["codexAutoReview"] {
+                    let options = await codexApprovalOptions(target, cwd: placed.path)
+                    guard options.effective != nil else {
+                        throw WainError(options.reason ?? "This host has no confirmed workspace permission mode.")
+                    }
+                }
                 let outcome: SendOutcome = try await c.call("send_msg", start.picks.merging([
                     "sessionId": .string(start.id),
                     "prompt": .string(start.prompt),

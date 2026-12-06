@@ -111,6 +111,20 @@ Commands run concurrently, as Tauri's async commands do, so a send that spawns
 a child holds no permission reply behind it. A client that falls 4096 events
 behind is dropped rather than silently skipped; reconnecting re-reads.
 
+### Codex approval settings
+
+Version 1 stays compatible. The session index adds optional `codexApproval`
+metadata beside the existing `permissionMode` field. An older client can read
+and send the base mode. The host retains the persisted reviewer choice on
+follow-up sends. A current client checks `codex_approval_options` on the host
+before requesting automatic review. If the host lacks that command, the client
+asks for a host update and does not send a request whose reviewer field the
+host would discard.
+
+The host resolves automatic review through its installed Codex app-server.
+It checks the allowed workspace and approval policies and confirms the
+reviewer and sandbox returned for the actual thread before sending a turn.
+
 ### Usage readings
 
 **Each server keeps one usage reading per agent, the newest any of its sessions

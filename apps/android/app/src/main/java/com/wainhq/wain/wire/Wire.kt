@@ -77,6 +77,31 @@ data class Need(val text: String, val at: String)
 @Serializable
 data class Cut(val at: String = "")
 
+@Serializable
+data class CodexApproval(
+    val review: Boolean? = null,
+    val effective: String? = null,
+    val reviewing: Boolean = false,
+    val reason: String? = null,
+    val notice: Boolean = false,
+)
+
+@Serializable
+data class CodexApprovalOptions(
+    val effective: String? = null,
+    val reviewing: Boolean = false,
+    val reason: String? = null,
+    val autoAllowed: Boolean = false,
+    val manualAllowed: Boolean = false,
+) {
+    fun allows(mode: String): Boolean = when (mode) {
+        "approveForMe" -> reviewing
+        "auto" -> effective == null || autoAllowed
+        "manual" -> effective == null || manualAllowed
+        else -> true
+    }
+}
+
 /** One index entry. Fields the phone does not read are left undecoded, so a newer server adding some costs nothing. */
 @Serializable
 data class SessionItem(
@@ -88,6 +113,7 @@ data class SessionItem(
     val model: String = "",
     val effort: String? = null,
     val permissionMode: String = "auto",
+    val codexApproval: CodexApproval? = null,
     val fast: Boolean? = null,
     val status: String = "idle",
     val modified: String = "",

@@ -1077,6 +1077,8 @@ export type CloudOrg = { id: string, name: string, };
  */
 export type CloudUnreachable = { code: string, message: string, };
 
+export type CodexApproval = { review: boolean | null, effective: ApprovalPolicy | null, reviewing: boolean, reason: string | null, notice: boolean, };
+
 /**
  * What kind of entry a timeline row is. A review carries a verdict where a
  * plain comment carries none, and that verdict is most of what the row says.
@@ -2724,7 +2726,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, 
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -2927,7 +2929,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, 
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
 /**
  * Whether the session runs at its harness's faster tier.
  *

@@ -24,6 +24,7 @@ import com.wainhq.wain.net.Connection
 import com.wainhq.wain.net.Network
 import com.wainhq.wain.net.connectionFailure
 import com.wainhq.wain.net.socketUrl
+import com.wainhq.wain.wire.CodexApprovalOptions
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.UsageReading
 import com.wainhq.wain.wire.BackgroundTask
@@ -496,6 +497,23 @@ class Store(private val context: Context) {
     }
 
     /** A command on one server, for a screen reading what the store does not hold. */
+    suspend fun codexApprovalOptions(server: String, cwd: String): CodexApprovalOptions {
+        return try {
+            decodeOrNull<CodexApprovalOptions>(call(server, "codex_approval_options", jsonOf("cwd" to cwd)))
+                ?: CodexApprovalOptions(reason = "The host did not report its Codex permissions.")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val reason = error.message.orEmpty()
+            CodexApprovalOptions(reason = if (reason.contains("unknown command"))
+                "Update Wain on this host to check whether Codex can review approvals." else reason)
+        }
+    }
+
+    suspend fun setCodexApproval(key: SessionKey, choice: Boolean?) {
+        call(key.server, "set_codex_approval", jsonOf("sessionId" to key.id, "choice" to choice))
+    }
+
     suspend fun call(server: String, cmd: String, args: JsonObject = JsonObject(emptyMap()), timeoutMs: Long = 60_000): JsonElement {
         val c = connections[server] ?: throw WainError("Not connected")
         return c.call(cmd, args, timeoutMs).ok

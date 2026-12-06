@@ -188,6 +188,31 @@ struct Welcome: Decodable {
     var macApp: Bool { isApp && release == nil && dev != true }
 }
 
+struct CodexApproval: Codable, Hashable {
+    let review: Bool?
+    let effective: String?
+    let reviewing: Bool
+    let reason: String?
+    let notice: Bool
+}
+
+struct CodexApprovalOptions: Decodable {
+    let effective: String?
+    let reviewing: Bool
+    let reason: String?
+    let autoAllowed: Bool
+    let manualAllowed: Bool
+
+    func allows(_ mode: String) -> Bool {
+        switch mode {
+        case "approveForMe": reviewing
+        case "auto": effective == nil || autoAllowed
+        case "manual": effective == nil || manualAllowed
+        default: true
+        }
+    }
+}
+
 /// One index entry. Fields the phone does not read are left undecoded, so a
 /// newer server adding some costs nothing.
 struct SessionItem: Codable, Hashable {
@@ -200,6 +225,7 @@ struct SessionItem: Codable, Hashable {
     let model: String
     let effort: String?
     let permissionMode: String
+    var codexApproval: CodexApproval? = nil
     let fast: Bool?
     var status: String
     var modified: String

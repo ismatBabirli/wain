@@ -388,6 +388,10 @@ suspend fun Store.runCloudStart(start: CloudStart) {
             start.signInError = null
             return
         } else {
+            if (start.picks.any { (key, value) -> key == "codexAutoReview" && value == true }) {
+                val options = codexApprovalOptions(target, placed.path)
+                check(options.effective != null) { options.reason ?: "This host has no confirmed workspace permission mode." }
+            }
             val reply: JsonElement = c.call("send_msg", jsonOf(
                 "sessionId" to start.id, "prompt" to start.prompt, "attachmentPaths" to emptyList<String>(),
                 *start.picks, "cwd" to placed.path, "branch" to null, "useWorktree" to true, "worktreeName" to null,

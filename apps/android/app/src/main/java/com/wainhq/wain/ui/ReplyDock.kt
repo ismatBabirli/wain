@@ -1,5 +1,7 @@
 package com.wainhq.wain.ui
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -70,6 +72,7 @@ import com.wainhq.wain.store.setAutoContinue
 import com.wainhq.wain.store.usagePercent
 import com.wainhq.wain.voice.Dictation
 import com.wainhq.wain.voice.Dictations
+import com.wainhq.wain.wire.CodexApprovalOptions
 import com.wainhq.wain.wire.parseDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -92,6 +95,7 @@ fun ReplyDock(key: SessionKey) {
     var sending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf<String?>(null) }
     var sheet by remember { mutableStateOf(false) }
+    var codexOptions by remember(key) { mutableStateOf<CodexApprovalOptions?>(null) }
     // Tagged with the agent they were read for, so a pick is never judged against the last agent's list.
     var modelsOf by remember { mutableStateOf("" to emptyList<Model>()) }
     var agents by remember { mutableStateOf(emptyList<com.wainhq.wain.model.AgentAvailability>()) }
@@ -151,10 +155,39 @@ fun ReplyDock(key: SessionKey) {
     }
 
     val bot = store.bot(key)
-    val stance = Picks.stanceFor(harness, picks.stance ?: item.permissionMode)
+    val approval = item.codexApproval.takeIf { harness == "codex" && !moving }
+    val stance = picks.stance ?: when {
+        approval?.reviewing == true -> "approveForMe"
+        else -> approval?.effective ?: item.permissionMode
+    }
+    LaunchedEffect(key, harness, sheet) {
+        if (harness == "codex" && sheet) codexOptions = store.codexApprovalOptions(key.server, item.cwd)
+    }
+    fun setReview(choice: Boolean?) {
+        scope.launch {
+            try {
+                store.setCodexApproval(key, choice)
+                if (choice != null) picks = picks.copy(stance = null)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                failed = error.message
+            }
+        }
+    }
     notice?.let { Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)) { CloudNoticeCard(it) } }
     // A deleted task's machine is gone with everything on it: nothing left to send to.
     if (notice?.deleted != true) Column(Modifier.alpha(if (away) 0.4f else 1f)) {
+        if (approval?.notice == true) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(12.dp)) {
+                Text("This session switched from Auto to Approve for me.", style = Wain.Font.body)
+                androidx.compose.material3.TextButton(
+                    onClick = { setReview(false) }, enabled = !item.busy && codexOptions?.autoAllowed != false,
+                ) { Text("Switch to Auto") }
+                androidx.compose.material3.TextButton(onClick = { setReview(null) }) { Text("Close") }
+            }
+        }
         if (moving) Row(Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AgentMark(harness, 13.dp)
             Text(
@@ -191,7 +224,7 @@ fun ReplyDock(key: SessionKey) {
                 effort?.let { Picks.effortLabels[it] ?: it },
                 store.usagePercent(key, harness),
             ) { sheet = true }
-            if (Picks.offersStances(harness)) ComposerChip(Picks.stances.firstOrNull { it.first == stance }?.second ?: "Auto") { sheet = true }
+            if (Picks.offersStances(harness)) ComposerChip(Picks.stanceLabel(stance)) { sheet = true }
         }
     }
 
@@ -199,7 +232,7 @@ fun ReplyDock(key: SessionKey) {
     val choices = agents.filter { it.available }.map { it.harness }.let { up -> if (item.harness in up) up else listOf(item.harness) + up }
     val context = LocalContext.current
     if (sheet) ThisTaskSheet(harness, item.harness, item.busy, choices, models, modelId, effort,
-        picks.stance ?: item.permissionMode, picks.fast ?: item.fast ?: false,
+        stance, picks.fast ?: item.fast ?: false, codexOptions,
         onAgent = { to ->
             // Back on its own agent is no move; another starts on the model last started a task on here.
             if (to == item.harness) store.botState.unsent.remove(key)
@@ -207,7 +240,11 @@ fun ReplyDock(key: SessionKey) {
             picks = picks.copy(model = null, effort = null)
         },
         onModel = { picks = picks.copy(model = it, effort = null) },
-        onEffort = { picks = picks.copy(effort = it) }, onStance = { picks = picks.copy(stance = it) },
+        onEffort = { picks = picks.copy(effort = it) }, onStance = { mode ->
+            if (!moving && harness == "codex" && (mode == "auto" || mode == "approveForMe")) {
+                setReview(mode == "approveForMe")
+            } else picks = picks.copy(stance = mode)
+        },
         onFast = { picks = picks.copy(fast = it) }) { sheet = false }
 }
 
@@ -263,7 +300,7 @@ private fun AutoContinue(at: String, off: Boolean, cut: Boolean, toggle: (Boolea
 @Composable
 private fun ThisTaskSheet(
     harness: String, own: String, busy: Boolean, agents: List<String>, models: List<Model>, model: String,
-    effort: String?, stance: String, fast: Boolean, onAgent: (String) -> Unit,
+    effort: String?, stance: String, fast: Boolean, codexOptions: CodexApprovalOptions?, onAgent: (String) -> Unit,
     onModel: (String) -> Unit, onEffort: (String) -> Unit, onStance: (String) -> Unit, onFast: (Boolean) -> Unit, dismiss: () -> Unit,
 ) {
     val picked = models.firstOrNull { it.id == model }
@@ -275,7 +312,7 @@ private fun ThisTaskSheet(
             ModelLibrary(models, harness) { library = false }
             return@ModalBottomSheet
         }
-        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
             Text("This task", style = Wain.Font.title)
             val locked = { c: String -> Picks.lockedMidTurn(harness, c, busy) }
             if (offersAgents) Section("Agent", false) {
@@ -310,7 +347,9 @@ private fun ThisTaskSheet(
             if (Picks.offersStances(harness)) {
                 Section("Permissions", locked("stance")) {
                     Column(Modifier.clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised)) {
-                        for ((mode, label) in Picks.stances.filter { Picks.honours(harness, it.first) }) {
+                        if (harness == "codex") {
+                            CodexPermissionRows(stance, codexOptions, onStance, locked("stance"))
+                        } else for ((mode, label) in Picks.stances.filter { Picks.honours(harness, it.first) }) {
                             Row(Modifier.fillMaxWidth().clickable { onStance(mode) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(label, Modifier.weight(1f), style = Wain.Font.body)
                                 if (mode == Picks.stanceFor(harness, stance)) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text)

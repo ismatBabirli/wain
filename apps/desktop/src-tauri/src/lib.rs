@@ -307,6 +307,7 @@ async fn send_msg(
     device: Option<session::Device>,
     // The client's clock with its offset, told to a bot alone.
     sent_at: Option<String>,
+    codex_auto_review: Option<bool>,
     sink: Sink,
 ) -> Result<SendOutcome, Fail> {
     // The tolerant `Deserialize` reads a name this build doesn't know as
@@ -382,6 +383,7 @@ async fn send_msg(
             None,
             origin,
             None,
+            codex_auto_review,
             &sink,
         )
         .await?;
@@ -473,6 +475,7 @@ async fn start_pr_session(
             true,
             parent.as_deref(),
             parent.is_some(),
+            None,
             None,
             None,
             None,

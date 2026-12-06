@@ -1,3 +1,4 @@
+import { REVIEW_DESCRIPTION, type ApprovalOptions } from "@/lib/codexApproval";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -46,12 +47,19 @@ export default function PermissionSelector({
   value,
   onChange,
   locked = false,
+  review,
 }: {
   harness: Harness;
   value: ApprovalPolicy;
   onChange: (mode: ApprovalPolicy) => void;
   /// A turn is running and this harness cannot change stance under it.
   locked?: boolean;
+  review?: {
+    selected: boolean;
+    options: ApprovalOptions | null;
+    onChange: (value: boolean) => void;
+    onOpen: () => void;
+  };
 }) {
   // Hidden rather than disabled: a dead entry in a four-item menu reads as a
   // bug, where a shorter menu reads as this harness having fewer stances.
@@ -71,10 +79,14 @@ export default function PermissionSelector({
   // Closed for good rather than hidden, or it reopens by itself when the turn
   // ends and the lock lifts.
   if (locked && open) setOpen(false);
+  const reviewerSelected = review?.selected && stance === "auto";
   const selected = MODES.find((m) => m.id === stance);
 
   return (
-    <DropdownMenu open={open} onOpenChange={(next) => setOpen(next && !locked)}>
+    <DropdownMenu open={open} onOpenChange={(next) => {
+      setOpen(next && !locked);
+      if (next && !locked) review?.onOpen();
+    }}>
       <Tooltip>
         <TooltipTrigger asChild>
           <DropdownMenuTrigger asChild>
@@ -87,7 +99,7 @@ export default function PermissionSelector({
               className="px-1.5 text-ui text-muted-foreground aria-disabled:opacity-50"
               aria-label="Switch permission"
             >
-              {selected?.label ?? "Permissions"}
+              {reviewerSelected ? "Approve for me" : selected?.label ?? "Permissions"}
             </Button>
           </DropdownMenuTrigger>
         </TooltipTrigger>
@@ -101,13 +113,19 @@ export default function PermissionSelector({
 
       <DropdownMenuContent align="start" className="min-w-44">
         <DropdownMenuRadioGroup
-          value={stance}
-          onValueChange={(v) => onChange(v as ApprovalPolicy)}
+          value={reviewerSelected ? "approveForMe" : stance}
+          onValueChange={(v) => {
+            if (!review || (v !== "approveForMe" && v !== "auto")) onChange(v as ApprovalPolicy);
+          }}
         >
           {modes.map((mode) => (
             <DropdownMenuRadioItem
               key={mode.id}
               value={mode.id}
+              onSelect={review && mode.id === "auto" ? () => review.onChange(false) : undefined}
+              disabled={!!review?.options && !!review.options.effective
+                && ((mode.id === "auto" && !review.options.autoAllowed)
+                  || (mode.id === "manual" && !review.options.manualAllowed))}
               className={cn(
                 "text-ui",
                 // It turns off every permission check; the picker should say so
@@ -118,6 +136,21 @@ export default function PermissionSelector({
               {mode.label}
             </DropdownMenuRadioItem>
           ))}
+          {review && (
+            <DropdownMenuRadioItem
+              value="approveForMe"
+              onSelect={() => review.onChange(true)}
+              disabled={!review.options?.reviewing}
+              className="text-ui"
+            >
+              <div className="max-w-64 whitespace-normal">
+                <div>Approve for me</div>
+                <div className="text-muted-foreground">
+                  {review.options?.reason ?? (review.options ? REVIEW_DESCRIPTION : "Checking this host’s Codex permissions…")}
+                </div>
+              </div>
+            </DropdownMenuRadioItem>
+          )}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>

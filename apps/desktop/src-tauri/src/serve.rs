@@ -2354,6 +2354,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cancel_transcription_download(model_id: String) => crate::transcription::cancel_transcription_download(model_id).await;
         delete_transcription_model(model_id: String) => crate::transcription::delete_transcription_model(model_id).await;
         select_transcription_model(model_id: Option<String>) => crate::transcription::select_transcription_model(model_id).await;
+        codex_approval_options(cwd: String) => crate::harness::codex::approval_options(&cwd).await.map_err(|error| format!("{error:#}"));
+        set_codex_approval(session_id: String, choice: Option<bool>) =>
+            crate::session::manager().set_codex_approval(&session_id, choice, &sink).await.map_err(|error| format!("{error:#}"));
         // Sessions.
         send_msg(
             session_id: String, prompt: String, attachment_paths: Vec<String>,
@@ -2362,10 +2365,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             branch: Option<String>, use_worktree: bool, worktree_name: Option<String>,
             base_ref: Option<String>, is_new_session: bool, issue_ids: Option<Vec<String>>,
             device: Option<crate::session::Device>, sent_at: Option<String>,
+            codex_auto_review: Option<bool>,
         ) => crate::send_msg(
             &session_id, &prompt, attachment_paths, harness, model, effort,
             permission_mode, fast, &cwd, branch.as_deref(), use_worktree,
-            worktree_name.as_deref(), base_ref.as_deref(), is_new_session, issue_ids, device, sent_at, sink,
+            worktree_name.as_deref(), base_ref.as_deref(), is_new_session, issue_ids, device, sent_at, codex_auto_review, sink,
         ).await;
         start_pr_session(
             session_id: String, prompt: String, harness: Harness, model: ModelId,

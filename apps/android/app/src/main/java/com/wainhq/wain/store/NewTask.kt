@@ -17,6 +17,7 @@ import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.ui.sentence
+import com.wainhq.wain.wire.CodexApprovalOptions
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.Project
 import com.wainhq.wain.wire.SessionItem
@@ -233,7 +234,22 @@ class NewTask(private val store: Store, context: Context) {
             Picks.agentLabels.entries.sortedBy { it.value }.map { AgentAvailability(it.key, true, it.value) }
         } else server?.let { agents[it] }.orEmpty()
     private val agent get() = available.firstOrNull { it.harness == harness }
-    val stanceLabel: String get() = Picks.stances.firstOrNull { it.first == Picks.stanceFor(harness, stance) }?.second ?: "Auto"
+    var codexStance by mutableStateOf("approveForMe")
+        private set
+    var codexOptions by mutableStateOf<CodexApprovalOptions?>(null)
+        private set
+
+    val selectedStance: String get() = if (harness == "codex") codexStance else Picks.stanceFor(harness, stance)
+
+    suspend fun checkCodexPermissions() {
+        codexOptions = null
+        if (harness != "codex") return
+        val host = server ?: return
+        val folder = cwd ?: return
+        val options = store.codexApprovalOptions(host, folder)
+        if (server == host && cwd == folder) codexOptions = options
+    }
+
 
     val ready: Boolean
         get() {
@@ -361,7 +377,13 @@ class NewTask(private val store: Store, context: Context) {
     }
 
     fun pickHarness(h: String) { harness = h; prefs.edit().putString("harness", h).apply() }
-    fun pickStance(s: String) { stance = s; prefs.edit().putString("stance", s).apply() }
+    fun pickStance(mode: String) {
+        if (harness == "codex") codexStance = mode
+        else {
+            stance = mode
+            prefs.edit().putString("stance", mode).apply()
+        }
+    }
     fun pickFast(on: Boolean) { fast = on; prefs.edit().putBoolean("fast", on).apply() }
     fun pickWorktree(on: Boolean) { worktree = on; prefs.edit().putBoolean("worktree", on).apply() }
 
@@ -413,13 +435,15 @@ class NewTask(private val store: Store, context: Context) {
         val aimed = bot != null
         val sent = text
         val opened = draftId
+        val review = if (harness == "codex" && !aimed) selectedStance == "approveForMe" else null
         val args = arrayOf(
             "prompt" to sent,
             "attachmentPaths" to emptyList<String>(),
             "harness" to harness,
             "model" to modelId,
             "effort" to effort,
-            "permissionMode" to Picks.stanceFor(harness, stance),
+            "permissionMode" to Picks.stanceFor(harness, if (aimed) stance else selectedStance),
+            "codexAutoReview" to review,
             "fast" to (fast && Picks.offersFast(harness, model)),
             "branch" to null,
             "useWorktree" to (worktree && !aimed),
@@ -434,6 +458,10 @@ class NewTask(private val store: Store, context: Context) {
         return try {
             val cwd = c?.let { cloneOnto(server, it) } ?: picked ?: return null
             step = "start"
+            if (review == true) {
+                val options = store.codexApprovalOptions(server, cwd)
+                check(options.effective != null) { options.reason ?: "This host has no confirmed workspace permission mode." }
+            }
             val reply = store.call(server, "send_msg", jsonOf("sessionId" to id, "cwd" to cwd, *args, *sentFrom()))
             decodeOrNull<SessionItem>(reply["snapshot"])?.let { store.created(server, it) }
             bot = null
@@ -482,7 +510,8 @@ class NewTask(private val store: Store, context: Context) {
                 "harness" to harness,
                 "model" to modelId,
                 "effort" to effort,
-                "permissionMode" to Picks.stanceFor(harness, stance),
+                "permissionMode" to Picks.stanceFor(harness, selectedStance),
+                "codexAutoReview" to if (harness == "codex") (selectedStance == "approveForMe") else null,
                 "fast" to (fast && Picks.offersFast(harness, model)),
             ),
             host = if (onBoat) "boat" else null,

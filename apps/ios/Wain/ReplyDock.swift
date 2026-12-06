@@ -15,6 +15,7 @@ struct ReplyDock: View {
     @State private var model: String?
     @State private var effort: String?
     @State private var stance: String?
+    @State private var codexOptions: CodexApprovalOptions?
     @State private var fast: Bool?
     @State private var picking = false
     @State private var sending = false
@@ -42,6 +43,40 @@ struct ReplyDock: View {
     private var current: Model? { models.first { $0.id == modelId } }
     private var effortNow: String? { effort ?? (moving ? nil : item?.effort) }
     private var stanceNow: String { stance ?? item?.permissionMode ?? "" }
+    private var permissionLabel: String {
+        if harness == "codex", stance == nil, let approval = item?.codexApproval {
+            if approval.reviewing { return "Approve for me" }
+            return Picks.stanceLabel(approval.effective ?? stanceNow)
+        }
+        return Picks.stanceLabel(stanceNow)
+    }
+
+    private var permissionSelection: String {
+        if harness == "codex", stance == nil, let approval = item?.codexApproval {
+            return approval.reviewing ? "approveForMe" : approval.effective ?? stanceNow
+        }
+        return stanceNow
+    }
+
+    private func chooseCodexPermission(_ mode: String) {
+        guard !moving, mode == "auto" || mode == "approveForMe" else {
+            stance = mode
+            return
+        }
+        updateCodexApproval(mode == "approveForMe")
+    }
+
+    private func updateCodexApproval(_ choice: Bool?) {
+        Task {
+            do {
+                try await store.setCodexApproval(key, choice: choice)
+                if choice != nil { stance = nil }
+            } catch {
+                failed = error.localizedDescription
+            }
+        }
+    }
+
     private var fastNow: Bool { fast ?? item?.fast ?? false }
     /// Where `/` and `@` look: the agent the next reply goes to, in the session's own folder.
     private var assist: AssistScope? {
@@ -52,6 +87,20 @@ struct ReplyDock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if harness == "codex", item?.codexApproval?.notice == true {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("This session switched from Auto to Approve for me.")
+                        .font(.footnote)
+                        .accessibilityAddTraits(.isHeader)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { switchToAuto; dismissPermissionNotice }
+                        VStack(alignment: .leading) { switchToAuto; dismissPermissionNotice }
+                    }
+                }
+                .padding(Theme.Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+            }
             if let notice { CloudNotice(line: notice.line, deleted: notice.deleted) }
             // A deleted task's machine is gone with everything on it: nothing left to send to.
             if notice?.deleted != true { dock }
@@ -104,6 +153,16 @@ struct ReplyDock: View {
         }
     }
 
+    private var switchToAuto: some View {
+        Button("Switch to Auto") { updateCodexApproval(false) }
+            .disabled(busy || codexOptions?.autoAllowed == false)
+    }
+
+    private var dismissPermissionNotice: some View {
+        Button("Close") { updateCodexApproval(nil) }
+            .accessibilityLabel("Close permission notice")
+    }
+
     /// The model with its effort, and the stance: each opens This task. The model's chip
     /// carries this machine's five-hour reading for the agent as a ring, once there is one.
     /// The composer and the picks under it, with what the next send will do.
@@ -154,10 +213,11 @@ struct ReplyDock: View {
             .accessibilityValue(current?.label ?? item?.model ?? "")
             if Picks.offersStances(harness) {
                 PickChipButton(action: { picking = true }) {
-                    Text(Picks.stances.first { $0.0 == Picks.stanceFor(harness, stanceNow) }?.1 ?? "Auto")
+                    Text(permissionLabel)
                         .font(Theme.Font.footnoteStrong).foregroundStyle(Theme.text)
                 }
                 .accessibilityLabel("Permissions")
+                .accessibilityValue(permissionLabel)
             }
         }
         .padding(.leading, Theme.Space.xs)
@@ -171,7 +231,7 @@ struct ReplyDock: View {
         let offersFast = Picks.offersFast(harness, current)
         let offersStance = Picks.offersStances(harness)
         let effortLabel = current.flatMap { Picks.usableEffort($0, effortNow) }.map { Picks.effortLabels[$0] ?? $0 } ?? ""
-        let stanceLabel = Picks.stances.first { $0.0 == Picks.stanceFor(harness, stanceNow) }?.1 ?? ""
+        let stanceLabel = permissionLabel
         let choices = agentChoices
         return PickSheet(title: "This task") {
             // Another agent takes the session over at the next send, with the conversation.
@@ -219,6 +279,8 @@ struct ReplyDock: View {
                             if !efforts.isEmpty || offersFast { PickDivider() }
                             if locked("stance") {
                                 PickRow("Permissions") { MenuValue(stanceLabel, locked: true) }
+                            } else if harness == "codex" {
+                                CodexPermissionRows(mode: permissionSelection, options: codexOptions, select: chooseCodexPermission)
                             } else {
                                 PickMenu("Permissions", value: stanceLabel) {
                                     Picker("Permissions", selection: Binding(get: { Picks.stanceFor(harness, stanceNow) }, set: { stance = $0 })) {
@@ -233,6 +295,11 @@ struct ReplyDock: View {
         }
         .task {
             if let read: [AgentAvailability] = try? await store.call(key.server, "agent_availability") { agents = read }
+        }
+        .task(id: harness) {
+            guard harness == "codex", let item else { return }
+            let options = await store.codexApprovalOptions(key.server, cwd: item.cwd)
+            if !Task.isCancelled { codexOptions = options }
         }
         .presentationDetents([.height(444), .large])
         .presentationDragIndicator(.visible)
