@@ -5432,6 +5432,8 @@ function App() {
                 key={JSON.stringify([composerKey, projectPath, cloudPick.repo, cloudPick.org.id])}
                 repo={cloudPick.repo}
                 org={cloudPick.org.id}
+                composerKey={composerKey}
+                trayKey={attachmentKey(composerKey, composerCwd)}
                 onStart={sendComposer}
                 onOpenSettings={() => {
                   setSettingsTab("cloud");

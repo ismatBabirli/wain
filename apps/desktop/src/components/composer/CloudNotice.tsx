@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import Spinner from "@/components/ui/spinner";
 import { BoatIcon } from "@/components/WainIcons";
+import { useAttachments } from "@/hooks/useAttachments";
+import { useDraft } from "@/hooks/useDraft";
 import { trackFeature } from "@/lib/analytics";
 import { setCloudPick, type CloudPick } from "@/lib/cloud";
 import { baseNotice, baseNoticeSkipped, requestCloudProject, skipBaseNotice, type RepoProjects } from "@/lib/cloudProjects";
@@ -127,12 +129,16 @@ export function BoatUnreachable({ onConnect }: { onConnect: () => void }) {
 export function CloudBaseNotice({
   repo,
   org,
+  composerKey,
+  trayKey,
   onStart,
   onOpenSettings,
 }: {
   repo: string;
   /// The org the Cloud pick bills, which alone is asked about.
   org: string;
+  composerKey: string | null;
+  trayKey: string | null;
   onStart: () => "empty" | void;
   onOpenSettings: () => void;
 }) {
@@ -250,11 +256,7 @@ export function CloudBaseNotice({
             Reading the repo…
           </p>
         )}
-        {feedback === "empty" && (
-          <p role="status" className="text-ui leading-4 text-muted-foreground">
-            Enter a prompt or attach a file to start.
-          </p>
-        )}
+        {feedback === "empty" && <CloudStartHint composerKey={composerKey} trayKey={trayKey} />}
         {typeof feedback === "object" && feedback && (
           <p role="alert" className="break-words text-ui leading-4 text-destructive">
             Couldn't set up the project. {feedback.error}
@@ -262,5 +264,18 @@ export function CloudBaseNotice({
         )}
       </div>
     </div>
+  );
+}
+
+/// Subscribe only while the hint is requested, keeping keystrokes out of App.
+function CloudStartHint({ composerKey, trayKey }: { composerKey: string | null; trayKey: string | null }) {
+  const [draft] = useDraft(composerKey);
+  const attachments = useAttachments(trayKey);
+  if (draft.trim() || attachments.length) return null;
+
+  return (
+    <p role="status" className="text-ui leading-4 text-muted-foreground">
+      Enter a prompt or attach a file to start.
+    </p>
   );
 }
