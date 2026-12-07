@@ -268,6 +268,7 @@ import {
   setTerminalReporter,
   showTerminal,
   terminalQuote,
+  useDrawer,
   usePlaces,
 } from "@/lib/terminalUi";
 import { changeRange, lastToolResult, writingTurns } from "@/lib/changes";
@@ -3256,23 +3257,51 @@ function App() {
   // screen, tab or drawer, else open the last one or a new one where its place
   // setting says. ⌃` stays the focus-aware one, which leaves a terminal from
   // inside it but never closes one the reader is elsewhere from.
+  const hiddenTerminal = useRef<Record<string, string | null>>({});
+  const drawer = useDrawer(selectedSessionId ?? "");
+  // `open` outlives what is drawn: the drawer shows only on the chat tab and
+  // only with a drawer terminal in it, so closing on `open` alone can hide
+  // nothing and leave ⌘J dead.
+  const drawerOnScreen =
+    !!selectedSessionId &&
+    drawer.open &&
+    viewTab === "chat" &&
+    terminalsOf(selectedSessionId).some((t) => !t.kept && placeOf(t.id) === "drawer");
   useHotkey("terminal.panel", () => {
     if (!selectedSessionId) return;
     if (viewTab === "terminal") {
+      hiddenTerminal.current[selectedSessionId] = terminalLit[selectedSessionId] ?? null;
       setViewTab("chat");
       focusComposer();
       return;
     }
-    if (drawerOf(selectedSessionId).open) {
+    if (drawerOnScreen) {
+      hiddenTerminal.current[selectedSessionId] = drawer.lit;
       setDrawer(selectedSessionId, { open: false });
       focusComposer();
       return;
     }
+    // What this toggle itself hid comes first, then where each surface was
+    // last lit, then the newest: with A in the tab and B in the drawer,
+    // hiding B and pressing again must come back to B, not to A.
+    const back = hiddenTerminal.current[selectedSessionId];
+    delete hiddenTerminal.current[selectedSessionId];
     const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
-    const last = open[open.length - 1];
+    const last =
+      open.find((t) => t.id === back) ??
+      open.find((t) => t.id === terminalLit[selectedSessionId]) ??
+      open.find((t) => t.id === drawer.lit) ??
+      open[open.length - 1];
     if (last) showTerminal(selectedSessionId, last.id);
     else void newTerminal(selectedSessionId);
   }, { enabled: !!selectedSessionId && !pageOpen });
+  // Any other way of showing a terminal (a tab click, ⌃`, a chat row) makes
+  // ⌘J's memory stale, so it is dropped the moment one is on screen again.
+  useEffect(() => {
+    if (selectedSessionId && (viewTab === "terminal" || drawerOnScreen)) {
+      delete hiddenTerminal.current[selectedSessionId];
+    }
+  }, [selectedSessionId, viewTab, drawerOnScreen]);
   useHotkey("terminal.new", () => selectedSessionId && void newTerminal(selectedSessionId), {
     enabled: !!selectedSessionId && !pageOpen,
   });
