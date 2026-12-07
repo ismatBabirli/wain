@@ -54,6 +54,7 @@ import com.wainhq.wain.model.mixed
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
 import com.wainhq.wain.wire.AgentEvent
+import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.get
 import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.wire.long
@@ -111,7 +112,7 @@ class BotAttachmentsModel(private val store: Store, val server: String, private 
                 while (matching(items, filter).size < count && key.id !in done) {
                     val (events, older) = page(key, cursors[key.id] ?: END)
                     val seen = items.map { it.id }.toSet()
-                    items = items + read(events).filter { it.id !in seen }
+                    items = items + read(key, events).filter { it.id !in seen }
                     if (older != null) cursors[key.id] = older else done = done + key.id
                 }
                 if (matching(items, filter).size >= count) break
@@ -133,7 +134,7 @@ class BotAttachmentsModel(private val store: Store, val server: String, private 
         if (loading) return
         val (events, _) = try { page(key, END) } catch (e: CancellationException) { throw e } catch (e: Exception) { return }
         val seen = items.map { it.id }.toSet()
-        val fresh = read(events).filter { it.id !in seen }
+        val fresh = read(key, events).filter { it.id !in seen }
         items = fresh + items
         count += fresh.size
     }
@@ -150,9 +151,29 @@ class BotAttachmentsModel(private val store: Store, val server: String, private 
         return AgentEvent.list(reply["events"]) to reply["olderBefore"].long
     }
 
-    /** The page's media, the held chat's events naming the files a call read. */
-    private fun read(events: List<AgentEvent>): List<Attachment> =
-        attachments(events, named = chat.flatMap { store.transcripts[it]?.events.orEmpty() })
+    /** The page's media, the held chat's events naming the files a call read, and the calls behind its pictures. */
+    private suspend fun read(key: SessionKey, events: List<AgentEvent>): List<Attachment> =
+        attachments(events, named = chat.flatMap { store.transcripts[it]?.events.orEmpty() } + calls(key, events))
+
+    /**
+     * The calls that handed back a picture: a bot chat is read without its tool calls
+     * (`bot: true`), and a call's input is what names the file it read. None is no name.
+     */
+    private suspend fun calls(key: SessionKey, events: List<AgentEvent>): List<AgentEvent> {
+        val ids = events.mapNotNull { e ->
+            val p = e.payload as? Payload.ToolCompleted ?: return@mapNotNull null
+            p.callId.takeIf { p.result.images.isNotEmpty() }
+        }
+        if (ids.isEmpty()) return emptyList()
+        val reply = try {
+            store.call(key.server, "get_session_calls", jsonOf("sessionId" to key.id, "callIds" to ids))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        return AgentEvent.list(reply["events"])
+    }
 }
 
 /** The attachments of a bot's chat ([chat] newest session first), read again on each new event and on a reconnect. */
