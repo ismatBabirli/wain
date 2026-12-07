@@ -3268,8 +3268,14 @@ function App() {
       focusComposer();
       return;
     }
+    // The one on screen before it was hidden, not the newest: with two
+    // terminals open, hiding 1 and pressing again must come back to 1.
     const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
-    const last = open[open.length - 1];
+    const drawer = drawerOf(selectedSessionId);
+    const last =
+      open.find((t) => t.id === terminalLit[selectedSessionId]) ??
+      open.find((t) => t.id === drawer.lit) ??
+      open[open.length - 1];
     if (last) showTerminal(selectedSessionId, last.id);
     else void newTerminal(selectedSessionId);
   }, { enabled: !!selectedSessionId && !pageOpen });
