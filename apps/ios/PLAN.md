@@ -23,7 +23,7 @@ phone reads and drives it over the same WebSocket the desktop uses
   one to edit its name and instructions (`RoutineDetails`, `update_routine`). The
   tab bar hides inside a chat (`setTabBarHidden`, driven from the root: the
   adaptable tab view read SwiftUI's per-view setting from tabs not on screen).
-- **Bot spaces** (#359): the Bots bar switches between All Spaces and named spaces. Long press a bot to move it and choose No space to show it everywhere. The creation sheets offer the same choices. `BotSpacesTests` uses two isolated hosts and their relay.
+- **Bot spaces** (#359): the Bots bar switches between All Spaces and named spaces. Long press a bot to move it and choose No space to show it only in All Spaces. The creation sheets offer the same choices. `BotSpacesTests` uses two isolated hosts and their relay.
 
 - **Bot templates** (#202, the desktop's #192): the Bots bar's + opens New
   bot's sheet (`TemplateSheet.swift`): the machine, the three templates, and

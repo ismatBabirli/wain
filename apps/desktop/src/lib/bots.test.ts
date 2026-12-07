@@ -163,7 +163,8 @@ describe("bot scopes", () => {
   it("ignores legacy groups and matches only the exact space name", () => {
     const legacy = { ...bot, group: "Work", name: "Work: QA" };
     const assigned = { ...bot, space: "Work" };
-    expect(botInSpace(legacy, "Personal")).toBe(true);
+    expect(botInSpace(legacy, "Work")).toBe(false);
+    expect(botInSpace(legacy, null)).toBe(true);
     expect(botInSpace(assigned, "Work")).toBe(true);
     expect(botInSpace(assigned, "work")).toBe(false);
     expect(botInSpace(assigned, null)).toBe(true);

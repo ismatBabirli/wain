@@ -7,6 +7,8 @@ final class BotSpacesTests: XCTestCase {
     func testScopedRosterAndPairedBotMove() throws {
         let app = try paired()
         scope(app, "All Spaces")
+        let toggle = app.buttons["toggleBots"]
+        if toggle.label == "Expand Bots" { toggle.tap() }
         let legacy = app.buttons["bot.Legacy: QA"]
         let peer = app.buttons["bot.Paired Engineer"]
         let research = app.buttons["bot.Research"]
@@ -18,30 +20,50 @@ final class BotSpacesTests: XCTestCase {
         XCTAssertTrue(legacy.exists)
         XCTAssertTrue(research.exists)
         XCTAssertLessThan(legacy.frame.minY, peer.frame.minY)
+        snap(app, "iphone-all-spaces")
 
         scope(app, "Work")
-        XCTAssertTrue(legacy.exists)
+        XCTAssertFalse(legacy.exists)
         XCTAssertTrue(peer.exists)
         XCTAssertFalse(research.exists)
-        peer.press(forDuration: 1)
-        app.buttons["Move to space"].tap()
-        XCTAssertTrue(app.buttons["Studio"].waitForExistence(timeout: 5))
-        snap(app, "iphone-move-to-space")
-        app.buttons["Studio"].tap()
-        XCTAssertTrue(peer.waitForNonExistence(timeout: 10))
+        snap(app, "iphone-work")
+        toggle.tap()
+        XCTAssertTrue(app.buttons["bot.icon.Paired Engineer"].exists)
+        XCTAssertFalse(app.buttons["bot.icon.Legacy: QA"].exists)
+        XCTAssertFalse(app.buttons["bot.icon.Research"].exists)
+        snap(app, "iphone-work-collapsed")
         scope(app, "Studio")
-        XCTAssertTrue(peer.waitForExistence(timeout: 5))
-        XCTAssertTrue(research.exists)
-        XCTAssertTrue(legacy.exists)
-        snap(app, "iphone-studio")
-
+        XCTAssertTrue(app.buttons["bot.icon.Research"].exists)
+        XCTAssertFalse(app.buttons["bot.icon.Paired Engineer"].exists)
+        XCTAssertFalse(app.buttons["bot.icon.Legacy: QA"].exists)
+        scope(app, "Work")
+        toggle.tap()
         peer.press(forDuration: 1)
         app.buttons["Move to space"].tap()
         app.buttons["No space"].tap()
-        scope(app, "Work")
+        XCTAssertTrue(peer.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["No bots in this space"].exists)
+        toggle.tap()
+        XCTAssertFalse(app.buttons["bot.icon.Paired Engineer"].exists)
+        XCTAssertTrue(app.staticTexts["No bots in this space"].exists)
+        snap(app, "iphone-cleared-collapsed")
+        scope(app, "All Spaces")
+        for name in ["Legacy: QA", "Paired Engineer", "Research"] {
+            XCTAssertTrue(app.buttons["bot.icon.\(name)"].exists)
+        }
+        snap(app, "iphone-all-spaces-collapsed")
+        toggle.tap()
         XCTAssertTrue(peer.waitForExistence(timeout: 10))
+        peer.press(forDuration: 1)
+        app.buttons["Move to space"].tap()
+        app.buttons["Studio"].tap()
+        scope(app, "Studio")
+        XCTAssertTrue(peer.waitForExistence(timeout: 10))
+        XCTAssertTrue(research.exists)
+        XCTAssertFalse(legacy.exists)
 
-        app.buttons["New bot"].tap()
+        scope(app, "Work")
+        app.navigationBars.buttons["plus"].tap()
         let picker = app.buttons["newBotSpace"]
         XCTAssertTrue(picker.waitForExistence(timeout: 10))
         picker.tap()
@@ -56,7 +78,6 @@ final class BotSpacesTests: XCTestCase {
         XCTAssertFalse(app.buttons["bot.Designer"].exists)
         scope(app, "Studio")
         XCTAssertTrue(app.buttons["bot.Designer"].waitForExistence(timeout: 10))
-
     }
 
     func testCollapsedRosterFitsAndOpensTheSameBot() throws {
@@ -68,7 +89,7 @@ final class BotSpacesTests: XCTestCase {
         let toggle = app.buttons["toggleBots"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
         if toggle.label == "Expand Bots" { toggle.tap() }
-        XCTAssertTrue(app.buttons["bot.Legacy: QA"].exists)
+        XCTAssertFalse(app.buttons["bot.Legacy: QA"].exists)
         toggle.tap()
         XCTAssertEqual(toggle.label, "Expand Bots")
 
@@ -79,17 +100,20 @@ final class BotSpacesTests: XCTestCase {
         XCTAssertEqual(icons.firstMatch.label, "Paired Engineer")
         XCTAssertEqual(peer.value as? String, "1 new reply")
         XCTAssertFalse(app.buttons["bot.icon.Research"].exists)
+        XCTAssertFalse(app.buttons["bot.icon.Legacy: QA"].exists)
         snap(app, "iphone-collapsed-\(capacity)")
 
         scope(app, "Studio")
         XCTAssertEqual(toggle.label, "Expand Bots")
-        if capacity > 2 { XCTAssertTrue(app.buttons["bot.icon.Research"].exists) }
+        XCTAssertTrue(app.buttons["bot.icon.Research"].exists)
+        XCTAssertFalse(peer.exists)
         XCTAssertFalse(app.buttons["bot.icon.Fixture Bot 1"].exists)
+        scope(app, "Work")
         peer.tap()
         XCTAssertTrue(app.staticTexts["Fixture conversation stays here."].waitForExistence(timeout: 10))
         app.navigationBars.buttons.firstMatch.tap()
         toggle.tap()
-        XCTAssertTrue(app.buttons["bot.Research"].exists)
+        XCTAssertTrue(app.buttons["bot.Paired Engineer"].exists)
     }
 
     private func scope(_ app: XCUIApplication, _ name: String) {

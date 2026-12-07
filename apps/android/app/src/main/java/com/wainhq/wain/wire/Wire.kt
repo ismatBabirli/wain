@@ -189,8 +189,8 @@ data class Bot(
     /** Whether it may merge PRs itself (`set_bot_auto_merge`, #295); absent where its agent takes no such permission, or the server is older. */
     val autoMerge: Boolean? = null,
 ) {
-    /** Unassigned bots appear in every space. */
-    fun isInSpace(scope: String?): Boolean = scope == null || space == null || space == scope
+    /** All Spaces includes unassigned bots. A selected space needs an exact match. */
+    fun isInSpace(scope: String?): Boolean = scope == null || space == scope
 }
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */
