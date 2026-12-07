@@ -101,6 +101,7 @@ export const SHORTCUTS = [
   // Ctrl on every platform, so the shell keeps nothing it would miss: no
   // shell binds Ctrl+`. Pressed inside a terminal it leaves for the chat.
   { id: "terminal.toggle", label: "Show or leave terminals", group: "Panels and views", chord: k("`", { meta: false, ctrl: true, code: "Backquote" }) },
+  { id: "terminal.panel", label: "Toggle terminal panel", group: "Panels and views", chord: k("j") },
   { id: "terminal.new", label: "New terminal", group: "Panels and views", chord: k("~", { meta: false, ctrl: true, shift: true, code: "Backquote" }) },
   { id: "issues.open", label: "Open issues", group: "Panels and views", chord: k("i") },
   { id: "pulls.open", label: "Open pull requests", group: "Panels and views", chord: k("p") },
@@ -157,6 +158,7 @@ export const PREVIOUS_DEFAULTS: Partial<Record<ShortcutId, Chord | null>> = {
   "server.next": null,
   "mention.kind": null,
   "terminal.toggle": null,
+  "terminal.panel": null,
   "terminal.new": null,
   // Was ⌘⇧I; ⌘P was free in the app and the menu bar.
   "pulls.open": k("i", { shift: true }),

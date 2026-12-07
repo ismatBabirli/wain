@@ -97,10 +97,13 @@ function PiIcon({ className }: { className?: string }) {
 
 /// Claude's own rust. The one saturated colour allowed on these marks, and it
 /// is a brand constant rather than a theme token — no palette should be able to
-/// move it, and no other surface should be able to reach for it. OpenAI's mark
-/// has no counterpart: it is monochrome by design, so `brand` leaves it on
-/// `currentColor` and the row still reads as one set.
+/// move it, and no other surface should be able to reach for it.
 const CLAUDE_RUST = "text-[#d97757]";
+
+/// A monochrome mark's brand colour is its ink: black on a light surface,
+/// white on a dark one, which is how each vendor draws its own logo in the
+/// other mode. Left on the muted chrome colour they nearly vanished on dark.
+const BRAND_INK = "text-foreground";
 
 /// The mark for a harness, so a caller with a `Harness` in hand never has to
 /// branch on it. One place to add the next agent's.
@@ -118,22 +121,21 @@ export default function AgentIcon({
   className?: string;
   brand?: boolean;
 }) {
+  const ink = brand && BRAND_INK;
   switch (harness) {
     case "codex":
-      return <OpenAiIcon className={className} />;
-    // Monochrome by design, like OpenAI's, so `brand` leaves it on
-    // `currentColor` and the row still reads as one set.
+      return <OpenAiIcon className={cn(ink, className)} />;
     case "pi":
-      return <PiIcon className={className} />;
+      return <PiIcon className={cn(ink, className)} />;
     case "fx":
-      return <FxIcon className={className} />;
+      return <FxIcon className={cn(ink, className)} />;
     case "grok":
       // The same mark fx's `grok` provider draws, and deliberately one
       // component rather than two: it names xAI's model either way, and a
       // second copy is a second thing to redraw when the logo moves.
-      return <GrokIcon className={className} />;
+      return <GrokIcon className={cn(ink, className)} />;
     case "opencode":
-      return <OpenCodeIcon className={className} />;
+      return <OpenCodeIcon className={cn(ink, className)} />;
     default:
       return <ClaudeIcon className={cn(brand && CLAUDE_RUST, className)} />;
   }
@@ -202,10 +204,10 @@ export function ProviderIcon({
 }) {
   switch (provider) {
     case "codex":
-      return <OpenAiIcon className={className} />;
+      return <OpenAiIcon className={cn(BRAND_INK, className)} />;
     case "grok":
-      return <GrokIcon className={className} />;
+      return <GrokIcon className={cn(BRAND_INK, className)} />;
     default:
-      return <VercelIcon className={className} />;
+      return <VercelIcon className={cn(BRAND_INK, className)} />;
   }
 }
