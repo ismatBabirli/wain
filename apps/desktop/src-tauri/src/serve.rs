@@ -186,6 +186,7 @@ pub async fn run(port: u16) -> Result<()> {
     }
     let sink = Sink::new(|event, payload| HUB.publish(event, &payload));
     let home = start_core(sink.clone()).await?;
+    crate::cleanup::spawn_auto(sink.clone());
     // `wain server stop` with no systemd signals this pid alone, and no cgroup
     // takes the agents down beside it, so the server ends its own tree.
     #[cfg(target_os = "linux")]
@@ -235,6 +236,7 @@ pub async fn run(port: u16) -> Result<()> {
 pub async fn run_mac() -> Result<()> {
     let sink = Sink::new(|event, payload| HUB.publish(event, &payload));
     let home = start_core(sink.clone()).await?;
+    crate::cleanup::spawn_auto(sink.clone());
     // launchd appends stdout and stderr here for the life of the login, so
     // past 10MB it starts over. The fd launchd opened is `O_APPEND`, so the
     // next line lands at the start of the emptied file.
@@ -2503,6 +2505,19 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         bot_stalls() => ok(live_stalls());
         worktree_disposition(session_id: String) =>crate::worktree_disposition(&session_id).await;
         remove_session_worktree(session_id: String) => crate::remove_session_worktree(&session_id).await;
+        // Settings → Storage (#374). Every machine scans and cleans its own
+        // files, which is why these ride the wire rather than the app.
+        cleanup_settings() => ok(crate::cleanup::cleanup_settings().await);
+        set_cleanup_settings(auto: bool, retention_days: u32) => crate::cleanup::set_cleanup_settings(auto, retention_days).await;
+        scan_cleanup() => ok(crate::cleanup::scan_cleanup().await);
+        clean_cleanup(ids: Vec<String>) => ok(crate::cleanup::clean_cleanup(ids).await);
+        // Storage cleanup runs here, on the machine that owns the files,
+        // whoever asked: the desktop or a phone on a connected server.
+        cleanup_settings() => ok(crate::cleanup::cleanup_settings().await);
+        set_cleanup_settings(auto: bool, retention_days: u32) =>
+            crate::cleanup::set_cleanup_settings(auto, retention_days).await;
+        scan_cleanup() => ok(crate::cleanup::scan_cleanup().await);
+        clean_cleanup(ids: Vec<String>) => ok(crate::cleanup::clean_cleanup(ids).await);
         detach_session(session_id: String) => crate::detach_session(&session_id, sink).await;
         // `null` for a task on another machine, which announces its own row.
         attach_session(session_id: String, bot: String) => crate::orchestration::attach_to_bot(&session_id, &bot, &sink).await.map(|a| match a { crate::orchestration::Attached::Here(item) => Some(item), crate::orchestration::Attached::There(_) => None }).map_err(crate::Fail::from);

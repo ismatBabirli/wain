@@ -89,6 +89,7 @@ import WindowControls from "@/components/layout/WindowControls";
 import SettingsHeaderAction, { type SettingsHeading, SettingsHeaderSlot, SettingsHeadingSlot } from "@/components/settings/headerAction";
 import CloudSettings from "@/components/settings/CloudSettings";
 import ServersSettings from "@/components/settings/ServersSettings";
+import StorageSettings from "@/components/settings/StorageSettings";
 import SecretsSettings from "@/components/settings/SecretsSettings";
 import HandoffSettings from "@/components/settings/HandoffSettings";
 import SettingRow from "@/components/settings/SettingRow";
@@ -271,6 +272,7 @@ export default function SettingsPage({
           />
         ),
         servers: <ServersSettings />,
+        storage: <StorageSettings />,
         cloud: cloud.orgs && <CloudSettings orgs={cloud.orgs} onRefresh={cloud.refresh} />,
         accounts: <AccountsSettings cwd={cwd} />,
         secrets: <SecretsSettings />,
@@ -1474,6 +1476,7 @@ const TAB_LOOKS: Record<SettingsTab, { label: string; Icon: typeof PaletteIcon }
   appearance: { label: "Appearance", Icon: AppearanceIcon },
   spaces: { label: "Spaces", Icon: SpacesIcon },
   servers: { label: "Servers", Icon: ServersIcon },
+  storage: { label: "Storage", Icon: DownloadIcon },
   cloud: { label: "Cloud", Icon: CloudIcon },
   accounts: { label: "Agents", Icon: AgentsIcon },
   secrets: { label: "Vault", Icon: VaultIcon },

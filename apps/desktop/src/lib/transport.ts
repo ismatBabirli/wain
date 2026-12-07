@@ -128,6 +128,13 @@ const QUALIFIED = new Set([
   "detach_session",
   "attach_session",
   "remove_session_worktree",
+  // Cleanup rows carry a project and a path, both spellings of the machine
+  // that ran the scan.
+  "scan_cleanup",
+  "clean_cleanup",
+  // Cleanup rows carry a project and a path, both on the machine that ran it.
+  "scan_cleanup",
+  "clean_cleanup",
   "set_session_flags",
   "get_session_by_id",
   "fork_session",
