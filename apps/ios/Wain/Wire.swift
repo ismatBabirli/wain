@@ -305,8 +305,8 @@ struct Bot: Codable, Hashable {
     var order: Int? = nil
     var space: String? = nil
 
-    /// Unassigned bots appear in every space.
-    func isInSpace(_ scope: String) -> Bool { scope.isEmpty || space == nil || space == scope }
+    /// All Spaces includes unassigned bots. A selected space needs an exact match.
+    func isInSpace(_ scope: String) -> Bool { scope.isEmpty || space == scope }
     /// When it was made, which picks the machine New bot's templates go to; absent from a server before it said.
     var created: String? = nil
     /// The template it was made from (#192), as `wain bot new --template` names it.

@@ -69,9 +69,11 @@ describe("bot spaces across hosts", () => {
     await setBotSpace(at("box", "r1")!, "Jango");
     expect(writes()).toEqual([["box", "set_bot_space", { id: "r1", space: "Jango" }]]);
     expect(drawn().map((b) => b.id)).toEqual(["u", "l1", "r1", "r2"]);
-    expect(drawn().filter((b) => botInSpace(b, "Wain")).map((b) => b.id)).toEqual(["u", "l1"]);
+    expect(drawn().filter((b) => botInSpace(b, "Wain")).map((b) => b.id)).toEqual(["l1"]);
+    expect(drawn().filter((b) => botInSpace(b, "Jango")).map((b) => b.id)).toEqual(["r1", "r2"]);
     await setBotSpace(at("box", "r1")!, null);
-    expect(drawn().filter((b) => botInSpace(b, "Wain")).map((b) => b.id)).toEqual(["u", "l1", "r1"]);
+    expect(drawn().filter((b) => botInSpace(b, "Jango")).map((b) => b.id)).toEqual(["r2"]);
+    expect(drawn().filter((b) => botInSpace(b, null)).map((b) => b.id)).toEqual(["u", "l1", "r1", "r2"]);
   });
 
   it("propagates an older peer's refusal and keeps the last read assignment", async () => {
@@ -82,11 +84,11 @@ describe("bot spaces across hosts", () => {
 
   it("reorders across servers and keeps the hidden bot's position", async () => {
     const visible = drawn().filter((b) => botInSpace(b, "Wain"));
-    expect(await moveBot(visible, visible[2], 0)).toBe(true);
-    expect(drawn().map((b) => b.id)).toEqual(["r1", "u", "l1", "r2"]);
+    expect(await moveBot(visible, visible[1], 0)).toBe(true);
+    expect(drawn().map((b) => b.id)).toEqual(["u", "r1", "l1", "r2"]);
     expect(writes()).toEqual([
-      ["local", "set_bot_order", { places: { u: 1, l1: 2 } }],
-      ["box", "set_bot_order", { places: { r1: 0 } }],
+      ["local", "set_bot_order", { places: { l1: 2 } }],
+      ["box", "set_bot_order", { places: { r1: 1 } }],
     ]);
   });
 });

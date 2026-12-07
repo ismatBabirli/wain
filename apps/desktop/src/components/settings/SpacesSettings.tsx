@@ -292,7 +292,7 @@ export default function SpacesSettings({
       </SettingsSection>
 
       <Notes>
-        <Note>A space shows its projects, its bots and bots with No space. Removing a space clears those assignments.</Note>
+        <Note>A space shows its assigned projects and bots. Removing a space clears those assignments.</Note>
         <Note>Drag to reorder. The switcher, composer and sidebar follow this order.</Note>
       </Notes>
     </>

@@ -44,9 +44,9 @@ export function inOrder(list: readonly Bot[]): Bot[] {
   return [...list].sort((a, b) => at(a) - at(b));
 }
 
-/// A bot without an assignment appears in every scope.
+/// All Spaces includes unassigned bots. A selected space needs an exact match.
 export function botInSpace(bot: Bot, space: string | null): boolean {
-  return space === null || !bot.space || bot.space === space;
+  return space === null || bot.space === space;
 }
 
 export const botSpacesOn = (server: ServerId): boolean =>
