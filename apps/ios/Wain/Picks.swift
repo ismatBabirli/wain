@@ -14,6 +14,30 @@ struct Project: Codable, Hashable {
     var space: String? = nil
 }
 
+/// `browse_folders`'s answer: where the picker stands, the parent it may go up
+/// to, and the folders inside.
+struct FolderListing: Decodable, Hashable {
+    struct Folder: Decodable, Hashable, Identifiable {
+        let name: String
+        let path: String
+        var id: String { path }
+    }
+
+    let path: String
+    let parent: String?
+    let folders: [Folder]
+
+    private enum CodingKeys: String, CodingKey { case path, parent, folders }
+
+    /// A server that sends no folders is an empty one, never a failed read.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        parent = try c.decodeIfPresent(String.self, forKey: .parent)
+        folders = try c.decodeIfPresent([Folder].self, forKey: .folders) ?? []
+    }
+}
+
 struct AgentAvailability: Decodable, Hashable {
     let harness: String
     let available: Bool

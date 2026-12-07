@@ -36,6 +36,37 @@ final class NewSessionTests: XCTestCase {
         snap(app, "3-reply")
     }
 
+    /// The folder picker's whole loop against the same scratch server: open,
+    /// browse down, go up, and attach, with a snapshot at each step.
+    func testBrowseFoldersToAttach() throws {
+        guard let project = ProcessInfo.processInfo.environment["WAIN_PROJECT"] else {
+            throw XCTSkip("set TEST_RUNNER_WAIN_PROJECT")
+        }
+        let app = try openNewTask()
+        app.openProject()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Attach a folder")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15), "no Attach a folder row")
+        row.tap()
+        XCTAssertTrue(app.staticTexts["folderPath"].waitForExistence(timeout: 15), "no folder picker")
+        snap(app, "1-folders")
+
+        app.browse(to: project)
+        snap(app, "2-target")
+
+        if app.buttons["upFolder"].exists {
+            let here = app.staticTexts["folderPath"].label
+            app.buttons["upFolder"].tap()
+            app.waitForPath(awayFrom: here)
+            snap(app, "3-up")
+            app.browse(to: project)
+        }
+
+        app.buttons["attachFolder"].tap()
+        let name = (project as NSString).lastPathComponent
+        XCTAssertTrue(app.buttons["row.Project"].staticTexts[name].waitForExistence(timeout: 15), "project never attached")
+        snap(app, "4-attached")
+    }
+
     /// Clones a repo from the server's GitHub account into `~/wain` — the real
     /// home, not `WAIN_HOME` — so it only runs when handed a small one to clone:
     ///   TEST_RUNNER_WAIN_CLONE=owner/repo
@@ -126,17 +157,51 @@ extension XCUIApplication {
         XCTAssertTrue(buttons["startTask"].waitForExistence(timeout: 5), "not back on New task")
     }
 
-    /// From the Project page: types the folder in, and lands back on New task with it picked.
+    /// From the Project page: opens the folder picker, browses to `path`, and
+    /// attaches it, landing back on New task with it picked.
     func attach(path: String) {
         let row = buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Attach a folder")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 15), "no Attach a folder row")
         row.tap()
-        let field = alerts.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.typeText(path)
-        alerts.buttons["Attach"].tap()
+        browse(to: path)
+        let attach = buttons["attachFolder"]
+        XCTAssertTrue(attach.waitForExistence(timeout: 15), "no Attach this folder")
+        attach.tap()
         let name = (path as NSString).lastPathComponent
         XCTAssertTrue(buttons["row.Project"].staticTexts[name].waitForExistence(timeout: 15), "project never attached")
+    }
+
+    /// Walks the open folder picker from where it stands to `path`: up to a
+    /// shared parent, then down through the folders. Pure taps, as a reader does
+    /// it, so the server's home and permissions are the ones really exercised.
+    func browse(to path: String) {
+        let shown = staticTexts["folderPath"]
+        XCTAssertTrue(shown.waitForExistence(timeout: 15), "no folder picker")
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+
+        for _ in 0..<40 {
+            let here = shown.label
+            if target == here || target.hasPrefix(here.hasSuffix("/") ? here : here + "/") { break }
+            let up = buttons["upFolder"]
+            guard up.exists else { break }
+            up.tap()
+            waitForPath(awayFrom: here)
+        }
+
+        let here = shown.label
+        for part in target.dropFirst(min(here.count, target.count)).split(separator: "/") {
+            let folder = buttons["folder.\(part)"]
+            XCTAssertTrue(folder.waitForExistence(timeout: 10), "no \(part) in \(here)")
+            folder.tap()
+            waitForPath(awayFrom: here)
+        }
+    }
+
+    /// A folder read is a round trip, so the path on screen can lag the tap.
+    func waitForPath(awayFrom old: String) {
+        let shown = staticTexts["folderPath"]
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", old), object: shown)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed, "path stayed at \(old)")
     }
 
     /// A fresh install lists Haiku under More models only, so it is switched on there first.

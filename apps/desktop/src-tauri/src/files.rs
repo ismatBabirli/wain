@@ -27,7 +27,7 @@ use fff_search::{
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -304,6 +304,97 @@ pub async fn list_dir(cwd: String, dir: String) -> Result<Vec<DirEntry>, String>
     sort_entries(&mut entries);
     mark_ignored(&cwd, &mut entries).await;
     Ok(entries)
+}
+
+/// One folder in the phones' attach-a-folder picker. `path` is absolute, the
+/// form the picker sends back to `add_project` and to the next browse.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: String,
+}
+
+/// What `browse_folders` answers: where the picker stands, the parent it may go
+/// up to, and the folders inside.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct FolderListing {
+    pub path: String,
+    /// `None` at a filesystem root, and where the parent cannot be read, so an
+    /// Up row never leads the reader into a refusal.
+    pub parent: Option<String>,
+    pub folders: Vec<FolderEntry>,
+}
+
+/// The folders inside `path`, or the user's home when it is empty, for the
+/// phones' attach-a-folder picker.
+///
+/// Only directories are listed, under `list_dir`'s hidden-name rule. A folder
+/// that cannot be read answers the operating system's own reason with its
+/// path, which is what the picker draws: this machine's permissions are the
+/// reader's, and there is nothing here for Wain to widen.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn browse_folders(path: Option<String>) -> Result<FolderListing, String> {
+    let start = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => std::env::home_dir().ok_or("could not resolve home directory")?,
+    };
+
+    let target = crate::platform::canonicalize(&start)
+        .await
+        .map_err(|e| format!("Can't open {}: {e}", start.display()))?;
+
+    let mut reader = tokio::fs::read_dir(&target)
+        .await
+        .map_err(|e| format!("Can't open {}: {e}", target.display()))?;
+
+    let mut folders = Vec::new();
+    while let Some(entry) = reader
+        .next_entry()
+        .await
+        .map_err(|e| format!("Can't read {}: {e}", target.display()))?
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if HIDDEN.contains(&name.as_str()) {
+            continue;
+        }
+        // Read off the link's target, as `list_dir` does: a symlinked folder
+        // opens like any other, and a broken link is not a folder at all.
+        let is_dir = tokio::fs::metadata(entry.path())
+            .await
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        folders.push(FolderEntry {
+            name,
+            path: entry.path().to_string_lossy().into_owned(),
+        });
+    }
+
+    folders.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let parent = match target.parent() {
+        Some(p) if tokio::fs::read_dir(p).await.is_ok() => {
+            Some(p.to_string_lossy().into_owned())
+        }
+        _ => None,
+    };
+
+    Ok(FolderListing {
+        path: target.to_string_lossy().into_owned(),
+        parent,
+        folders,
+    })
 }
 
 /// Directories first, then case-insensitive by name, with the raw name as the
@@ -665,6 +756,67 @@ mod tests {
         assert_eq!(names, ["node_modules", "keep.txt"]);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The picker's listing: folders alone, sorted, with the parent it may go
+    /// up to; no path starts in the user's home, which is where it opens.
+    #[tokio::test]
+    async fn browses_folders_from_home_or_a_named_path() {
+        let dir = scratch();
+        std::fs::create_dir(dir.join("src")).unwrap();
+        std::fs::create_dir(dir.join("Assets")).unwrap();
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("note.txt"), "x").unwrap();
+
+        let listing = browse_folders(Some(dir.to_str().unwrap().into()))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listing.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Assets", "src"]);
+        let real = dunce::canonicalize(&dir).unwrap();
+        assert_eq!(Path::new(&listing.path), real.as_path());
+        assert_eq!(listing.parent.as_deref(), real.parent().and_then(|p| p.to_str()));
+
+        let home = browse_folders(None).await.unwrap();
+        let real_home = dunce::canonicalize(std::env::home_dir().unwrap()).unwrap();
+        assert_eq!(Path::new(&home.path), real_home.as_path());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_folder_lists_no_folders() {
+        let dir = scratch();
+        let listing = browse_folders(Some(dir.to_str().unwrap().into()))
+            .await
+            .unwrap();
+        assert!(listing.folders.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file is a folder the reader cannot open, so it answers the reason
+    /// rather than a listing with everything filtered out of it.
+    #[tokio::test]
+    async fn a_file_is_not_a_folder() {
+        let dir = scratch();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let err = browse_folders(Some(file.to_str().unwrap().into()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Can't open"), "{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Up stops at a filesystem root, where there is no parent to offer.
+    #[tokio::test]
+    async fn the_root_has_no_parent() {
+        let listing = browse_folders(Some(std::path::MAIN_SEPARATOR.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(listing.parent, None);
     }
 
     /// The flag is read from git itself, so this asserts against a real

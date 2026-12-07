@@ -830,7 +830,7 @@ group?: string | null,
 /**
  * Exact space name, shared with project tags. Legacy groups never seed it.
  */
-space?: string | null,
+space?: string | null, 
 /**
  * The template it was made from (#192), as `wain bot new --template`
  * names it. Its files were copied in once; this only says where from.
@@ -1300,6 +1300,23 @@ export type Fix = { "kind": "copy", command: string, } | { "kind": "trust_host",
  * when, in unix ms. What the Tasks row's "Fixing merge conflicts · 3m" reads.
  */
 export type FixAsk = { sessionId: string, pr: number, status: string, at: number, };
+
+/**
+ * One folder in the phones' attach-a-folder picker. `path` is absolute, the
+ * form the picker sends back to `add_project` and to the next browse.
+ */
+export type FolderEntry = { name: string, path: string, };
+
+/**
+ * What `browse_folders` answers: where the picker stands, the parent it may go
+ * up to, and the folders inside.
+ */
+export type FolderListing = { path: string, 
+/**
+ * `None` at a filesystem root, and where the parent cannot be read, so an
+ * Up row never leads the reader into a refusal.
+ */
+parent: string | null, folders: Array<FolderEntry>, };
 
 /**
  * A repository the signed-in `gh` user can reach.
@@ -2653,7 +2670,7 @@ liveBrowser: boolean,
 /**
  * The server stores bot space assignments. False until the first welcome.
  */
-botSpaces: boolean,
+botSpaces: boolean, 
 /**
  * The server makes a bot from a template (#192). False until it first
  * connects, and from one older.
@@ -2727,7 +2744,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -2930,7 +2947,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
 /**
  * Whether the session runs at its harness's faster tier.
  *

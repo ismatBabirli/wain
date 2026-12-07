@@ -44,7 +44,11 @@ reads and drives it over the same WebSocket the desktop and iOS use
   swap the sheet to a page with a back arrow. Project lists the machine's
   projects, then other connected machines' repos it lacks (`cloneOffers`, by
   `remote`); one picked reads "Clone and start", which runs
-  `clone_github_repo` on the machine first.
+  `clone_github_repo` on the machine first. Attach a folder browses that
+  machine's home (`browse_folders`), a path, Up one level and the folders under
+  it, and Attach this folder attaches the one on screen. Attach a folder browses that
+  machine's home (`browse_folders`), a path, Up one level and the folders under
+  it, and Attach this folder attaches the one on screen.
 - **New bot** is an extended FAB on Bots (#202), always labelled, opening the
   template sheet (`TemplateSheet.kt`): the machine, the three templates, and
   Start from scratch, which swaps it for `BotSheet`. Add makes the bot with

@@ -2576,6 +2576,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         warm_file_index(cwd: String) => files::warm_file_index(cwd).await;
         search_files(cwd: String, query: String, limit: usize) => files::search_files(cwd, query, limit).await;
         list_dir(cwd: String, dir: String) => files::list_dir(cwd, dir).await;
+        browse_folders(path: Option<String>) => files::browse_folders(path).await;
         read_file(path: String) => read_file(&path).await;
         // Servers listening on *this* machine, which is the one a forwarded
         // port reaches.
