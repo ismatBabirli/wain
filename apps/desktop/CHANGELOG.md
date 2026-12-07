@@ -27,6 +27,54 @@ reads:
   to a line or two. A release with no highlights for an app gets the small
   card there instead, when it carries `notify`.
 
+## 0.40.0 · 2026-12-07 · notify
+
+### New
+
+- **A terminal on the task's machine.** Open a terminal from a task on
+  desktop, iPhone or Android and use the same shell your agent can see.
+  On phones, send terminal output back to the chat.
+- **Watch and drive a remote browser.** Open the browser your agent is
+  using from the desktop or your phone, including when the task runs on
+  another machine. Sign in yourself when your agent asks.
+- **Start a bot from a template.** Choose a Designer, Senior Software
+  Engineer or Product Manager when you create a bot.
+- **Approve a bot's work with 👍.** A bot can merge the work you approve,
+  when auto merge is enabled.
+- **Choose how to connect remotely.** Remote access lets you choose the
+  Wain relay or Tailscale. The relay carries the connection between
+  paired machines.
+
+### Improved
+
+- **Find bots by Space.** Bots can belong to a Space. The Bots row follows
+  your selected Space, and unassigned bots appear in All Spaces.
+- **See who is working in the collapsed Bots row.** Waiting bots appear
+  first, then bots working in their chat or a task. Hover or focus an
+  avatar on desktop to see the name, or open Show names on your phone.
+  The working outline stays still with reduced motion.
+- **Find what needs you.** The server can limit alerts to tasks and bots
+  that need your attention. Phones follow the server's notification rules.
+- **Find your paired machines.** The picker lists every paired server and
+  keeps offline servers visible. Desktop Settings groups servers by
+  organization.
+- Open changed files in a Changes tab. Choose whether the side panel
+  opens for a new task.
+- Issue, pull request and ticket references in chats open as links.
+- Give an agent several secrets from one private card. On phones, cancel
+  a queued prompt and use the slash and mention pickers.
+- New Codex tasks start on Approve for me. New desktop tasks start Fx
+  warming up earlier.
+
+### Fixed
+
+- Sessions interrupted by a server restart can resume. Queued prompts and
+  pending CLI answers survive the restart.
+- Switching sessions preserves each transcript's scroll position, and
+  long transcripts open without reading the whole log.
+- The Mac restarts after the old app has exited when applying an update.
+- OpenCode request cards disappear when the agent withdraws the request.
+
 ## 0.39.0 · 2026-12-01 · notify
 
 ### New
