@@ -161,6 +161,8 @@ data class SessionItem(
     val continueOff: Boolean? = null,
     /** A server restart cut the turn off, and `continueAt` is its resume rather than a usage limit's. */
     val cut: Cut? = null,
+    /** Pull requests the reader put away from this session's view (#376); the branch still carries them. */
+    val dismissedPrs: List<DismissedPr> = emptyList(),
 ) {
     val busy: Boolean get() = status == "in_progress"
     val project: String get() = projectPath.trimEnd('/').substringAfterLast('/')
@@ -169,6 +171,10 @@ data class SessionItem(
 /** An issue on a session's index entry, the server's `IssueRef`. */
 @Serializable
 data class IssueLink(val tracker: String = "", val id: String = "", val identifier: String = "", val title: String = "", val url: String = "")
+
+/** A pull request put away from a session's view, the server's `DismissedPr`: matched by URL. */
+@Serializable
+data class DismissedPr(val url: String = "", val number: Int = 0, val title: String = "")
 
 /** A bot, as `list_bots` answers it. Its chat is any session whose `cwd` is `path`. */
 @Serializable

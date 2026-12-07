@@ -5,6 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Check,
   ChevronDown,
+  EyeOff,
   Minus,
   ChevronRight,
   CircleDashed,
@@ -47,6 +48,7 @@ import { commentKey } from "@/lib/prInbox";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type {
+  DismissedPr,
   MergeMethod,
   PrCheck,
   PrComment,
@@ -71,6 +73,12 @@ type PrPanelProps = PrData & {
   /// The PR's own words, labels and reviewers, on the pull requests page
   /// alone — see [PrBody].
   detail?: PrDetailRead;
+  /// Pull requests put away from this session (#376), newest last. The page
+  /// has none: a dismissal belongs to a session, not to a repo.
+  dismissed?: DismissedPr[];
+  /// Puts one away, or brings one back. Both write the session's index entry.
+  onDismiss?: (pr: PullRequest) => void;
+  onRestore?: (url: string) => void;
 };
 
 export const TONE_TEXT: Record<Tone, string> = {
@@ -120,26 +128,47 @@ export default function PrPanel({
   acting,
   act,
   refresh,
+  dismissed = [],
+  onDismiss,
+  onRestore,
 }: PrPanelProps) {
   if (!branch) {
-    return <Empty>This session is not on a branch, so it has no pull request.</Empty>;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <Empty>This session is not on a branch, so it has no pull request.</Empty>
+        <DismissedList dismissed={dismissed} onRestore={onRestore} />
+      </div>
+    );
   }
 
   // An error only takes the pane when there is nothing to take it from. A
   // refresh that failed against rows already on screen is reported under the
   // header instead, where it can't hide what it failed to update.
   if (!prs.length && (error?.kind === "no_cli" || error?.kind === "not_authenticated")) {
-    return <MissingCli kind={error.kind} cwd={cwd} loading={loading} refresh={refresh} />;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <MissingCli kind={error.kind} cwd={cwd} loading={loading} refresh={refresh} />
+        <DismissedList dismissed={dismissed} onRestore={onRestore} />
+      </div>
+    );
   }
   if (!prs.length && error) {
-    return <Empty tone="error">{UNAVAILABLE[error.kind] || errorText(error)}</Empty>;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <Empty tone="error">{UNAVAILABLE[error.kind] || errorText(error)}</Empty>
+        <DismissedList dismissed={dismissed} onRestore={onRestore} />
+      </div>
+    );
   }
   if (!prs.length && loading) return <Empty>Looking for a pull request…</Empty>;
   if (!prs.length) {
     return (
-      <Empty>
-        No pull request for <code className="text-foreground">{branch}</code>.
-      </Empty>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <Empty>
+          No pull request for <code className="text-foreground">{branch}</code>.
+        </Empty>
+        <DismissedList dismissed={dismissed} onRestore={onRestore} />
+      </div>
     );
   }
 
@@ -170,8 +199,11 @@ export default function PrPanel({
             acting={acting}
             act={act}
             detail={detail}
+            onDismiss={onDismiss}
           />
         ))}
+
+        <DismissedList dismissed={dismissed} onRestore={onRestore} />
       </div>
     </>
   );
@@ -309,6 +341,7 @@ function PrRow({
   acting,
   act,
   detail,
+  onDismiss,
 }: {
   pr: PullRequest;
   defaultOpen: boolean;
@@ -320,6 +353,9 @@ function PrRow({
   acting: PrActing | null;
   act: (number: number, action: PrAction) => Promise<void>;
   detail?: PrDetailRead;
+  /// Absent on the pull requests page, where a dismissal has no session to
+  /// belong to.
+  onDismiss?: (pr: PullRequest) => void;
 }) {
   const [collapsed, setCollapsed] = useState(!defaultOpen);
   const open = !collapsible || !collapsed;
@@ -389,6 +425,23 @@ function PrRow({
         >
           <ExternalLink className="size-3" />
         </Button>
+        {/* On settled rows too, which is the point: a merged PR is the one
+            most often finished with while the session stays useful. */}
+        {onDismiss && (
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="-mr-1 shrink-0 text-muted-foreground/60 hover:text-muted-foreground"
+            aria-label="Dismiss from session"
+            title="Dismiss from session"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDismiss(pr);
+            }}
+          >
+            <EyeOff className="size-3" />
+          </Button>
+        )}
       </div>
 
       {open && (
@@ -1136,6 +1189,43 @@ function Nested({ comment }: { comment: PrComment }) {
       {body && <Markdown className="text-ui">{body}</Markdown>}
       <Nest comments={comment.replies} />
     </div>
+  );
+}
+
+/// The pull requests this session put away, at the list's end (#376).
+///
+/// A dismissal is not a deletion: the branch still carries the PR and the
+/// panel still finds it, so the only thing needed here is the way back. Each
+/// row restores by URL, the identity the dismissal was written under.
+function DismissedList({
+  dismissed,
+  onRestore,
+}: {
+  dismissed: readonly DismissedPr[];
+  onRestore?: (url: string) => void;
+}) {
+  if (!dismissed.length) return null;
+
+  return (
+    <section className="border-t border-border">
+      <h3 className="flex items-baseline gap-2 px-3 pt-2 pb-1 text-ui text-sidebar-foreground">
+        Dismissed
+        <span className="text-muted-foreground">{dismissed.length}</span>
+      </h3>
+      {dismissed.map((pr) => (
+        <div key={pr.url} className="flex items-center gap-2 px-3 py-1.5 text-ui">
+          <span className="shrink-0 text-muted-foreground">#{pr.number}</span>
+          <span className="min-w-0 flex-1 truncate text-muted-foreground" title={pr.title || pr.url}>
+            {pr.title || pr.url}
+          </span>
+          {onRestore && (
+            <Button variant="ghost" size="sm" className="h-6 shrink-0" onClick={() => onRestore(pr.url)}>
+              Show again
+            </Button>
+          )}
+        </div>
+      ))}
+    </section>
   );
 }
 

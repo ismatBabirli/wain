@@ -273,6 +273,9 @@ struct SessionItem: Codable, Hashable {
     let continueOff: Bool?
     /// A server restart cut the turn off, and `continueAt` is its resume rather than a usage limit's.
     let cut: Cut?
+    /// Pull requests the reader put away from this session's view (#376).
+    /// The branch still carries them; only what the session shows is filtered.
+    var dismissedPrs: [DismissedPr]? = nil
 
     var busy: Bool { status == "in_progress" }
     var project: String { (projectPath as NSString).lastPathComponent }

@@ -38,6 +38,16 @@ struct PullRequest: Decodable, Identifiable {
     }
 }
 
+/// A pull request put away from a session's view (#376), the server's
+/// `DismissedPr`: matched by URL, named here by number and title.
+struct DismissedPr: Codable, Hashable, Identifiable {
+    let url: String
+    let number: Int
+    var title: String = ""
+
+    var id: String { url }
+}
+
 /// `pr_detail`'s answer, `github.rs`'s `PrDetail`: what a PR's own page shows
 /// past `PullRequest`. Its own read, once per page, since adding it to the
 /// polled one costs GitHub a point more each time.

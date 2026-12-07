@@ -10,6 +10,9 @@ final class PrModel {
     let key: SessionKey?
     var cwd: String?
     var prs: [PullRequest] = []
+    /// Pull requests put away from this session's view (#376). The branch still
+    /// carries them, so they are filtered out here and offered back below.
+    var dismissed: [DismissedPr] = []
     var unavailable: PrUnavailable?
     var branch: String?
     var acting = false
@@ -28,9 +31,9 @@ final class PrModel {
         self.branch = branch
     }
 
-    /// The button stays for the two states the reader can fix; every other
-    /// error with no rows hides it, as the desktop's tab does.
-    var visible: Bool { !prs.isEmpty || unavailable?.keepsButton == true }
+    /// The button stays for the two states the reader can fix, and while
+    /// anything is dismissed: that sheet is the only place to attach one again.
+    var visible: Bool { !prs.isEmpty || !dismissed.isEmpty || unavailable?.keepsButton == true }
 
     func load(_ store: Store) async {
         generation += 1
@@ -47,10 +50,14 @@ final class PrModel {
                 if gen == generation { (prs, unavailable) = ([], nil) }
                 return
             }
-            let prs: [PullRequest] = try await store.call(server, "prs_for_branch",
+            let read: [PullRequest] = try await store.call(server, "prs_for_branch",
                                                           ["cwd": .string(cwd), "branch": .string(branch)])
             guard gen == generation else { return }
-            (self.prs, unavailable) = (prs, nil)
+            // Detection is unchanged and still finds a dismissed PR; only what
+            // this session shows drops it.
+            dismissed = key.flatMap { store.items[$0]?.dismissedPrs } ?? []
+            let hidden = Set(dismissed.map(\.url))
+            (prs, unavailable) = (read.filter { !hidden.contains($0.url) }, nil)
         } catch {
             // Rows already on screen stay under the sentence, which says what failed to update.
             guard gen == generation else { return }
@@ -71,6 +78,35 @@ final class PrModel {
         if let path = key.flatMap({ store.items[$0]?.projectPath }) ?? self.cwd { await store.refreshMarks(server, path) }
         acting = false
     }
+
+    /// Puts one PR away from this session's view, or brings it back. The
+    /// server writes the index entry, so it survives a restart; nothing on
+    /// GitHub moves. The answer is the whole list, applied to the row too.
+    func dismiss(_ store: Store, _ pr: PullRequest) async {
+        await write(store, "dismiss_pr",
+                    ["url": .string(pr.url), "number": JSON(pr.number), "title": .string(pr.title)])
+    }
+
+    func restore(_ store: Store, _ url: String) async {
+        await write(store, "restore_pr", ["url": .string(url)])
+    }
+
+    private func write(_ store: Store, _ cmd: String, _ args: [String: JSON]) async {
+        guard let key else { return }
+        acting = true
+        actionError = nil
+        do {
+            let list: [DismissedPr] = try await store.call(server, cmd,
+                                                          args.merging(["sessionId": .string(key.id)]) { $1 })
+            dismissed = list
+            store.setDismissedPrs(key, list)
+        } catch {
+            actionError = error.localizedDescription
+        }
+        await load(store)
+        acting = false
+    }
+
 }
 
 extension PrUnavailable {
@@ -175,6 +211,22 @@ struct PrSheet: View {
                         Text(sentence(e)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
                     }
                     ForEach(model.prs) { PrSection(pr: $0, model: model) }
+                    if !model.dismissed.isEmpty {
+                        VStack(alignment: .leading, spacing: Theme.Space.s) {
+                            Text("Dismissed").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                            ForEach(model.dismissed) { d in
+                                HStack(spacing: Theme.Space.s) {
+                                    Text("#\(String(d.number))").foregroundStyle(Theme.secondary)
+                                    Text(d.title.isEmpty ? d.url : d.title)
+                                        .lineLimit(1).foregroundStyle(Theme.secondary)
+                                    Spacer(minLength: 0)
+                                    Button("Show again") { Task { await model.restore(store, d.url) } }
+                                        .foregroundStyle(Theme.accent)
+                                }
+                                .font(Theme.Font.footnote)
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
@@ -233,6 +285,14 @@ struct PrSection: View {
                         }
                     }
                     action
+                    if model.key != nil {
+                        Button { Task { await model.dismiss(store, pr) } } label: {
+                            Label("Dismiss from session", systemImage: "eye.slash")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(SecondaryButtonStyle(fill: Theme.tile, capsule: true))
+                        .accessibilityHint("Hides this pull request here. The branch and GitHub keep it, and Show again brings it back.")
+                    }
                 }
                 .prGroup()
             }

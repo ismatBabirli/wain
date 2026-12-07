@@ -5,7 +5,7 @@ import PrPanel from "@/components/PrPanel";
 import RightPanel, { TabBody, tabOrder } from "@/components/RightPanel";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { ExternalApp, PrUnavailable } from "@/types/events";
+import type { DismissedPr, ExternalApp, PrUnavailable } from "@/types/events";
 import "../App.css";
 
 /// The terminals this machine is pretending to have.
@@ -59,6 +59,8 @@ const CASES: {
   prs: never[];
   error: PrUnavailable | null;
   loading: boolean;
+  /// The PRs this session put away, drawn under the empty state with their way back.
+  dismissed?: DismissedPr[];
 }[] = [
   {
     id: "no_cli",
@@ -91,6 +93,21 @@ const CASES: {
     prs: [],
     error: null,
     loading: false,
+  },
+  {
+    id: "dismissed",
+    title: "Dismissed",
+    note: "A PR put away keeps the tab, so the way back is here and not gone. Show again is the only way back.",
+    prs: [],
+    error: null,
+    loading: false,
+    dismissed: [
+      {
+        url: "https://github.com/you/wain/pull/376",
+        number: 376,
+        title: "Let users dismiss an attached pull request from a session",
+      },
+    ],
   },
 ];
 
@@ -141,6 +158,8 @@ function Demo() {
               acting={null}
               act={async () => {}}
               refresh={() => {}}
+              dismissed={picked.dismissed ?? []}
+              onRestore={() => {}}
             />
           </TabBody>
         </RightPanel>

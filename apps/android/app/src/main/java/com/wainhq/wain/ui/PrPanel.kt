@@ -84,6 +84,7 @@ import com.wainhq.wain.model.readiness
 import com.wainhq.wain.model.sessionBranch
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
+import com.wainhq.wain.wire.DismissedPr
 import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.wire.bool
 import com.wainhq.wain.wire.decodeList
@@ -108,6 +109,8 @@ abstract class PrSource(val server: String) {
     var unavailable by mutableStateOf<PrUnavailable?>(null)
     var acting by mutableStateOf(false)
     var actionError by mutableStateOf<String?>(null)
+    /** PRs put away from this session's view (#376); the branch still carries them. */
+    var dismissed by mutableStateOf(listOf<DismissedPr>())
 
     abstract suspend fun load(store: Store)
 
@@ -148,8 +151,8 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
     var branch by mutableStateOf<String?>(null)
     private var generation = 0
 
-    /** The button stays for the two states the reader can fix; every other error with no rows hides it, as the desktop's tab does. */
-    val visible: Boolean get() = prs.isNotEmpty() || unavailable?.keepsButton == true
+    /** The button stays for the two states the reader can fix, and while something is dismissed, since the sheet is the only way back. */
+    val visible: Boolean get() = prs.isNotEmpty() || dismissed.isNotEmpty() || unavailable?.keepsButton == true
 
     override fun cwd(store: Store) = store.items[key]?.cwd
 
@@ -167,16 +170,46 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
                 if (gen == generation) { this.branch = null; prs = emptyList(); unavailable = null }
                 return
             }
-            val prs = decodeList<PullRequest>(store.call(key.server, "prs_for_branch", jsonOf("cwd" to item.cwd, "branch" to branch)))
+            val read = decodeList<PullRequest>(store.call(key.server, "prs_for_branch", jsonOf("cwd" to item.cwd, "branch" to branch)))
             if (gen != generation) return
+            dismissed = item.dismissedPrs
+            val hidden = dismissed.map { it.url }.toSet()
             this.branch = branch
-            this.prs = prs
+            this.prs = read.filter { it.url !in hidden }
             unavailable = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // Rows already on screen stay under the sentence, which says what failed to update.
             if (gen == generation) unavailable = PrUnavailable.from(e)
+        }
+    }
+
+    /** Puts one PR away from this session's view, or brings it back: the server writes the index entry, and GitHub is untouched. */
+    fun dismiss(store: Store, pr: PullRequest) =
+        write(store, "dismiss_pr", mapOf("url" to pr.url, "number" to pr.number, "title" to pr.title))
+
+    fun restore(store: Store, url: String) = write(store, "restore_pr", mapOf("url" to url))
+
+    /** The answer is the whole list, so the row is updated from it rather than guessed at. */
+    private fun write(store: Store, cmd: String, args: Map<String, Any?>) {
+        acting = true
+        actionError = null
+        store.scope.launch {
+            try {
+                val list = decodeList<DismissedPr>(
+                    store.call(key.server, cmd, JsonObject(jsonOf("sessionId" to key.id) + jsonOf(*args.toList().toTypedArray()))),
+                )
+                dismissed = list
+                store.setDismissedPrs(key, list)
+            } catch (e: CancellationException) {
+                acting = false
+                throw e
+            } catch (e: Exception) {
+                actionError = e.message ?: "Failed"
+            }
+            load(store)
+            acting = false
         }
     }
 }
@@ -239,6 +272,27 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
                         }
                     }
                     for (pr in model.prs) item("pr-${pr.number}") { PrSection(pr, model) }
+                    if (model.dismissed.isNotEmpty()) item("dismissed") {
+                        Column(verticalArrangement = Arrangement.spacedBy(Wain.Space.s)) {
+                            Text("Dismissed", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                            for (d in model.dismissed) Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Wain.Space.s),
+                            ) {
+                                Text("#${d.number}", style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
+                                Text(
+                                    if (d.title.isEmpty()) d.url else d.title,
+                                    Modifier.weight(1f),
+                                    style = Wain.Font.footnote.copy(color = Wain.secondary),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextButton({ model.restore(store, d.url) }) {
+                                    Text("Show again", style = Wain.Font.pill.copy(color = Wain.mark))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -247,7 +301,7 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
 
 /** One pull request: what it is, whether it can land and the one action that moves it, then its checks and what people said. */
 @Composable
-private fun PrSection(pr: PullRequest, model: PrSource) {
+private fun PrSection(pr: PullRequest, model: PrModel) {
     val uri = LocalUriHandler.current
     Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -265,6 +319,8 @@ private fun PrSection(pr: PullRequest, model: PrSource) {
                 }
             }
             PrReadiness(pr, model)
+            // On merged PRs too: the session often stays useful after the work lands.
+            Pill("Dismiss from session", Wain.tile, Wain.text) { model.dismiss(LocalStore.current, pr) }
         }
         PrChecks(pr)
         PrComments(pr)

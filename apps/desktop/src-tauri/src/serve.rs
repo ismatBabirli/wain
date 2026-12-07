@@ -2713,6 +2713,16 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         fetch_issue_asset(url: String) => issues::fetch_issue_asset(url).await;
         list_issue_filters(tracker: IssueTracker, repo: Option<String>) => issues::list_issue_filters(tracker, repo).await;
         unlink_issue(session_id: String, key: String) => issues::unlink_issue(session_id, key).await;
+        // A PR put away from one session (#376): the branch and GitHub keep it,
+        // and the clients filter what they show until it is put back.
+        dismiss_pr(session_id: String, url: String, number: u64, title: Option<String>) =>
+            crate::store::dismiss_session_pr(&session_id, &url, number, title)
+                .await
+                .map_err(|e| e.to_string());
+        restore_pr(session_id: String, url: String) =>
+            crate::store::restore_session_pr(&session_id, &url)
+                .await
+                .map_err(|e| e.to_string());
     }
 }
 

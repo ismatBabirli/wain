@@ -1215,6 +1215,12 @@ final class Store {
 
     // MARK: Row menu — the desktop sidebar's `RowMenu`, through the same commands
 
+    /// A dismissal write's answer, kept on the row: a reopened sheet reads the
+    /// same list without a re-list, and the next index read agrees with it.
+    func setDismissedPrs(_ key: SessionKey, _ prs: [DismissedPr]) {
+        items[key]?.dismissedPrs = prs
+    }
+
     /// Writes a row's flags. The answer replaces the row here; `session_changed` carries it to other clients.
     func setFlags(_ key: SessionKey, _ flags: [String: JSON]) async {
         do {

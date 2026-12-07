@@ -430,6 +430,8 @@ function App() {
     setSessionFlags,
     forkSession,
     unlinkIssue,
+    dismissPr,
+    restorePr,
     detachSession,
     attachSession,
     deleteSession,
@@ -1920,6 +1922,9 @@ function App() {
     selectedSession?.cwd ?? "",
     prBranch,
     panelShown && (panelTab === "pr" || panelTab === null),
+    // What this session put away (#376): detection still finds these, and the
+    // hook filters them out of both what it shows and what it polls.
+    selectedSession?.dismissedPrs ?? [],
     // No opening the pane when a PR appears: an agent posts a merge card in
     // the chat for that (`wain session merge-card`), and the pane opens by hand.
     // A merge or a reopen changes what the sidebar's mark should say, and that
@@ -2020,6 +2025,8 @@ function App() {
     pickedRow?.key ?? "",
     pickedRow?.mark.headRefName ?? null,
     pullsOpen && !!pickedRow,
+    // The pull requests page reads a repo, not a session: nothing there is dismissed.
+    [],
     () => {
       prMarks.refreshAfterWrite();
       if (pullsSearch) void prSearch.refresh();
@@ -2288,7 +2295,12 @@ function App() {
   // the panel by the one git reports — and the window closes either way.
   const markHere = prMarks.prFor(selectedSession?.projectPath ?? "", prBranch);
   const hasPrTab =
-    prTabVisible(pullRequests.prs, pullRequests.error) || (pullRequests.loading && !!markHere);
+    prTabVisible(pullRequests.prs, pullRequests.error) ||
+    (pullRequests.loading && !!markHere) ||
+    // A dismissed PR keeps its tab: that is the only place the reader can
+    // attach it again, and the tab vanishing on the last dismissal would put
+    // the way back out of reach.
+    (selectedSession?.dismissedPrs?.length ?? 0) > 0;
 
   // Where the pane lands with nothing picked. An open pull request wins over
   // anything the last turn did: changes describe one turn and are superseded by
@@ -5247,6 +5259,15 @@ function App() {
                 branch={prBranch}
                 cwd={shownSession.cwd}
                 {...pullRequests}
+                dismissed={selectedSession?.dismissedPrs ?? []}
+                onDismiss={(pr) => {
+                  const id = selectedSession?.sessionId;
+                  if (id) void dismissPr(id, pr);
+                }}
+                onRestore={(url) => {
+                  const id = selectedSession?.sessionId;
+                  if (id) void restorePr(id, url);
+                }}
                 // Pinned at the press: with no pick the default follows an
                 // *open* PR, so a merge would flip the pane to Changes under
                 // the reader waiting to see it land.
