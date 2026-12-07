@@ -166,7 +166,9 @@ export default function BotTranscript({
         ) : (
           <OrbLine
             state="working"
-            label={sessionId && streaming ? <StreamingActivity sessionId={sessionId} /> : (doing ?? "Working")}
+            label={sessionId && streaming === "tool" ? (
+              <StreamingActivity sessionId={sessionId} />
+            ) : streaming ? "Thinking" : (doing ?? "Working")}
           />
         ))}
     </>
@@ -454,9 +456,7 @@ function currentTool(events: readonly AgentEvent[]): string | null {
   return null;
 }
 
-/// The open streaming block as the orb line's label: the tool being composed,
-/// said as its preview row says it, or "Thinking". Its own component, since it
-/// is the one that re-renders as the block grows.
+/// Only tool arguments can change the orb line's label as the block grows.
 function StreamingActivity({ sessionId }: { sessionId: string }) {
   const block = useStreamingBlock(sessionId);
   if (block?.type !== "tool_use" || !block.name) return "Thinking";

@@ -57,7 +57,9 @@ describe("streamingCodePlugin", () => {
     vi.advanceTimersByTime(200);
 
     // `b` may have been a partial line, so only `a` is final.
-    expect(colours(ask(streaming, "a\nbc\nd"))).toEqual(["red", "inherit", "inherit"]);
+    const grown = ask(streaming, "a\nbc\nd\n");
+    expect(colours(grown)).toEqual(["red", "inherit", "inherit", "inherit"]);
+    expect(grown?.tokens.map((line) => line[0].content)).toEqual(["a", "bc", "d", ""]);
   });
 
   it("still answers a fence whose text a later fence starts with", () => {
@@ -68,12 +70,15 @@ describe("streamingCodePlugin", () => {
     const second: Result[] = [];
 
     ask(streaming, "npm i", (r) => first.push(r));
+    ask(streaming, "npm i\nnpm run");
     ask(streaming, "npm i\nnpm run dev", (r) => second.push(r));
+    ask(streaming, "npm i\nnpm run dev\nnpm test");
     vi.advanceTimersByTime(200);
 
-    expect(calls).toEqual(["npm i\nnpm run dev"]);
+    expect(calls).toEqual(["npm i\nnpm run dev\nnpm test"]);
     expect(first[0].tokens.map((line) => line[0].content)).toEqual(["npm i"]);
     expect(colours(first[0])).toEqual(["red"]);
+    expect(second[0].tokens.map((line) => line[0].content)).toEqual(["npm i", "npm run dev"]);
     expect(colours(second[0])).toEqual(["red", "red"]);
   });
 });

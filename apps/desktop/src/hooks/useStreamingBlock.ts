@@ -1,101 +1,156 @@
-import { useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 
 import { hasText } from "@/lib/botTranscript";
-import { channel } from "@/lib/channel";
 
 export type StreamingBlock = {
-    index: number,
-    type: "text" | "thinking" | "tool_use" | null
-    /// Accumulated deltas. Prose for a text or thinking block; for a `tool_use`
-    /// one it is the raw `input_json_delta` stream, which is a prefix of a JSON
-    /// object rather than anything renderable — see [streamingCall](../lib/streaming.ts).
-    text: string,
-    /// Both set only on a `tool_use` block, from the `block_start` that opens it.
-    /// The name is what the preview row renders before any argument has arrived;
-    /// `callId` is the tool_use id, which the committed `tool_call_started`
-    /// repeats as its `callId` and is matched on to retire this preview.
-    name: string | null,
-    callId: string | null,
+  index: number;
+  type: "text" | "thinking" | "tool_use" | null;
+  /// Prose or the raw prefix of the tool's JSON arguments.
+  text: string;
+  /// The tool name opens its preview. The call id matches the committed event.
+  name: string | null;
+  callId: string | null;
+};
+
+type Kind = "text" | "thinking" | "tool" | null;
+type Entry = {
+  type: StreamingBlock["type"];
+  text: string;
+  kind: Kind;
+  shown: StreamingBlock;
+  shownKind: Kind;
+};
+type Listener = () => void;
+type Listeners = Record<"block" | "kind", Set<Listener>>;
+
+// Hidden transcripts keep their rows and scroll state but stop following live deltas.
+export const StreamingVisibilityContext = createContext(true);
+
+const live = new Map<string, Entry>();
+const observers = new Map<string, Listeners>();
+const pending = new Set<string>();
+let frame: number | null = null;
+
+function currentBlock(entry: Entry): StreamingBlock {
+  const { type, text, shown } = entry;
+  return text === shown.text && type === shown.type ? shown : { ...shown, type, text };
 }
 
-/// sessionId → the one in-flight block (the CLI streams start→deltas→stop
-/// serially).
-///
-/// A module store rather than state in `useSessions`, and that is the whole of
-/// #305: held there, every delta re-rendered `App` and everything under it —
-/// sidebar, crew, composer, every mounted transcript — at the rate the model
-/// types. Here only the preview row reads the text, and `Chat` reads nothing
-/// but which kind of block is open, which changes a few times a turn.
-///
-/// Two copies: `live` takes every delta, `shown` is what readers see. Growth is
-/// published once per animation frame, since a delta nobody could have seen
-/// painted is a render spent for nothing; opening and retiring a block are
-/// published at once, because those change what the transcript draws around it.
-let live: Record<string, StreamingBlock> = {};
-let shown = live;
-let frame = 0;
-const changed = channel<void>();
-
-function publish() {
-  if (frame) cancelAnimationFrame(frame);
-  frame = 0;
-  shown = live;
-  changed.emit();
-}
-
-/// A block opened. Replaces whatever the session had, as `block_start` does.
-export function startStreamingBlock(sessionId: string, block: StreamingBlock) {
-  live = { ...live, [sessionId]: block };
-  publish();
-}
-
-/// Appends a delta to the session's open block, if it is the one the delta is
-/// for. Painted on the next frame.
-export function appendStreamingText(sessionId: string, index: number, text: string) {
-  const cur = live[sessionId];
-  if (!cur || cur.index !== index) return;
-  // Deltas append; the type stays what block_start declared. Stamping "text"
-  // here is what used to make streamed thinking render as assistant prose
-  // until it committed.
-  live = { ...live, [sessionId]: { ...cur, type: cur.type ?? "text", text: cur.text + text } };
-  if (!frame) frame = requestAnimationFrame(publish);
-}
-
-/// The session's open block, read at call time rather than subscribed to.
-export function peekStreamingBlock(sessionId: string): StreamingBlock | null {
-  return live[sessionId] ?? null;
-}
-
-/// Drops the session's preview.
-export function retireStreamingBlock(sessionId: string) {
-  if (!live[sessionId]) return;
-  const { [sessionId]: _, ...rest } = live;
-  live = rest;
-  publish();
-}
-
-/// The session's preview block, re-rendering at most once a frame while it
-/// grows. For the row that draws it and nothing else.
-export function useStreamingBlock(sessionId: string | null): StreamingBlock | null {
-  return useSyncExternalStore(changed.subscribe, () =>
-    sessionId ? (shown[sessionId] ?? null) : null,
+function needsFrame(sessionId: string): boolean {
+  const entry = live.get(sessionId);
+  const listeners = observers.get(sessionId);
+  return !!entry && !!listeners && (
+    listeners.block.size > 0 || (listeners.kind.size > 0 && entry.kind !== entry.shownKind)
   );
 }
 
-/// Which kind of preview the session is drawing, or null when none is — the
-/// question the transcript around the preview asks. A string, so a delta that
-/// only grows the text leaves it equal and re-renders nothing.
-///
-/// A text or thinking block counts only once it holds something, as the drawn
-/// preview does: an empty one draws nothing and leaves the working indicator up.
-export function useStreamingKind(
-  sessionId: string | null,
-): "text" | "thinking" | "tool" | null {
-  return useSyncExternalStore(changed.subscribe, () => {
-    const block = sessionId ? shown[sessionId] : undefined;
-    if (!block) return null;
-    if (block.type === "tool_use") return block.name ? "tool" : null;
-    if (!hasText(block.text)) return null;
-    return block.type === "thinking" ? "thinking" : "text";
+function forgetFrame(sessionId: string) {
+  pending.delete(sessionId);
+  if (!pending.size && frame !== null) {
+    cancelAnimationFrame(frame);
+    frame = null;
+  }
+}
+
+function publish(sessionId: string, blockChanged = false) {
+  const entry = live.get(sessionId);
+  const listeners = observers.get(sessionId);
+  if (!listeners) return;
+
+  const kindChanged = blockChanged || entry?.kind !== entry?.shownKind;
+  if (entry) {
+    entry.shownKind = entry.kind;
+    if (listeners.block.size) entry.shown = currentBlock(entry);
+  }
+  if (kindChanged) for (const listener of listeners.kind) listener();
+  for (const listener of listeners.block) listener();
+}
+
+function paint() {
+  frame = null;
+  for (const id of pending) {
+    pending.delete(id);
+    publish(id);
+  }
+}
+
+function subscribe(sessionId: string | null, key: keyof Listeners, listener: Listener) {
+  if (!sessionId) return () => {};
+  let listeners = observers.get(sessionId);
+  if (!listeners) observers.set(sessionId, listeners = { block: new Set(), kind: new Set() });
+  const set = listeners[key];
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (!listeners.block.size && !listeners.kind.size) observers.delete(sessionId);
+    if (!needsFrame(sessionId)) forgetFrame(sessionId);
+  };
+}
+
+/// A block opened or replaced. Opening a named tool can show its preview immediately.
+export function startStreamingBlock(sessionId: string, block: StreamingBlock) {
+  const kind = block.type === "tool_use"
+    ? (block.name ? "tool" : null)
+    : hasText(block.text) ? (block.type === "thinking" ? "thinking" : "text") : null;
+  live.set(sessionId, { type: block.type, text: block.text, kind, shown: block, shownKind: null });
+  forgetFrame(sessionId);
+  publish(sessionId, true);
+}
+
+/// Accumulates deltas without copying the session map or publishing unobserved growth.
+export function appendStreamingText(sessionId: string, index: number, text: string) {
+  const entry = live.get(sessionId);
+  if (!entry || entry.shown.index !== index || (!text && entry.type !== null)) return;
+  entry.text += text;
+  entry.type ??= "text";
+  // Testing the assembled string on every delta forces JSC to flatten it.
+  if (!entry.kind && entry.type !== "tool_use" && hasText(text))
+    entry.kind = entry.type === "thinking" ? "thinking" : "text";
+  if (pending.has(sessionId) || !needsFrame(sessionId)) return;
+  pending.add(sessionId);
+  frame ??= requestAnimationFrame(paint);
+}
+
+/// The latest block, including any deltas waiting for the next frame.
+export function peekStreamingBlock(sessionId: string): StreamingBlock | null {
+  const entry = live.get(sessionId);
+  return entry ? currentBlock(entry) : null;
+}
+
+/// Retires the preview synchronously so its replacement can commit in the same render.
+export function retireStreamingBlock(sessionId: string) {
+  if (!live.delete(sessionId)) return;
+  forgetFrame(sessionId);
+  publish(sessionId, true);
+}
+
+/// The preview reads at most one new snapshot per frame while it grows.
+export function useStreamingBlock(sessionId: string): StreamingBlock | null {
+  const visible = useContext(StreamingVisibilityContext);
+  const listen = useCallback(
+    (listener: Listener) => subscribe(visible ? sessionId : null, "block", listener),
+    [sessionId, visible],
+  );
+  return useSyncExternalStore(listen, () => {
+    const entry = live.get(sessionId);
+    if (!entry) return null;
+    // A view opening after unobserved growth needs the latest text immediately.
+    if (visible && !pending.has(sessionId)) entry.shown = currentBlock(entry);
+    return entry.shown;
+  });
+}
+
+/// Kind readers only wake when a preview appears, changes type or retires.
+export function useStreamingKind(sessionId: string | null): Kind {
+  const visible = useContext(StreamingVisibilityContext);
+  const listen = useCallback(
+    (listener: Listener) => subscribe(visible ? sessionId : null, "kind", listener),
+    [sessionId, visible],
+  );
+  return useSyncExternalStore(listen, () => {
+    const entry = sessionId ? live.get(sessionId) : undefined;
+    if (!entry) return null;
+    if (visible && sessionId && !pending.has(sessionId)) entry.shownKind = entry.kind;
+    return entry.shownKind;
   });
 }
