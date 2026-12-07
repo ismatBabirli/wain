@@ -2414,15 +2414,15 @@ function BotRow({
         >
           {compact && <span ref={tint} aria-hidden className="pointer-events-none absolute inset-0 rounded-md bg-sidebar-accent/60 opacity-0 motion-reduce:hidden" />}
           <span className="relative shrink-0">
+            {stripRunning && <BotWorkingHalo />}
             <span
-              className="relative block size-8"
+              className="block size-8"
               style={
                 mask
                   ? { maskImage: mask, WebkitMaskImage: mask, maskRepeat: "no-repeat", WebkitMaskRepeat: "no-repeat" }
                   : undefined
               }
             >
-              {stripRunning && <BotWorkingHalo />}
               <BotAvatar seed={bot.id} avatar={bot.avatar} follow={hovered && !compact} className="block size-8 scale-[1.18]" />
             </span>
             {badge === "asking" && (
