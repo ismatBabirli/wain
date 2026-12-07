@@ -6,8 +6,8 @@ import ThinkingOrbs
 /// the server could read the parent back.
 ///
 /// Its attach is `add_project`, the same call the typed path made, so a folder
-/// already attached is selected rather than duplicated. A failed attach rechecks
-/// the exact path first: the call may have landed with its answer lost.
+/// already attached is selected rather than duplicated. Typing a path stays as a
+/// fallback for an older server, and for a drive or share the tree cannot reach.
 struct FolderPicker: View {
     @Environment(Store.self) private var store
     let server: UUID
@@ -26,8 +26,16 @@ struct FolderPicker: View {
     /// The last failure was the attach itself, so Try again sends it again
     /// rather than re-reading the folder.
     @State private var failedAttach = false
+    /// An attach whose answer was lost with the socket: checked, never assumed,
+    /// once the machine is back.
+    @State private var pendingAttach: String?
     @State private var loading = false
     @State private var attaching = false
+    /// The newest read, so a slow child's answer cannot replace the folder the
+    /// reader has since moved to.
+    @State private var readId = 0
+    @State private var typing = false
+    @State private var typed = ""
 
     private var offline: Bool { store.serverState[server] != .connected }
 
@@ -81,11 +89,22 @@ struct FolderPicker: View {
                 .padding(.vertical, Theme.Space.s)
                 .accessibilityIdentifier("attachFolder")
         }
+        .alert("Folder on \(machine)", isPresented: $typing) {
+            TextField("~/code/project", text: $typed)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Cancel", role: .cancel) {}
+            Button("Attach") { Task { await sendAttach(typed) } }
+                .disabled(typed.isEmpty)
+        }
+        .onChange(of: offline) { _, now in
+            if !now, let pending = pendingAttach { Task { await checkPending(pending) } }
+        }
         .task { await read(nil) }
     }
 
     private var canAttach: Bool {
-        listing != nil && failure == nil && !loading && !attaching && !offline
+        listing != nil && failure == nil && !loading && !attaching && !offline && pendingAttach == nil
     }
 
     private var location: some View {
@@ -116,27 +135,50 @@ struct FolderPicker: View {
                     }
                     .accessibilityIdentifier("upFolder")
                 }
+
+                PickDivider()
+                Button { typed = ""; typing = true } label: {
+                    HStack(spacing: Theme.Space.m) {
+                        Image(systemName: "text.cursor")
+                            .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.secondary)
+                        Text("Enter a path").font(Theme.Font.body).foregroundStyle(Theme.text)
+                        Spacer(minLength: Theme.Space.s)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.tertiary)
+                    }
+                    .rowFrame()
+                }
+                .disabled(attaching)
+                .accessibilityIdentifier("enterPath")
             }
         }
     }
 
     /// What a refused folder leaves: the attempted path above, then the ways out.
-    private func recovery(_ failure: String) -> some View {
+    private func recovery(_ problem: String) -> some View {
         PickSection("Folders") {
             PickCard {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text(offline ? "\(machine) isn’t connected." : sentence(failure))
+                    Text(offline ? "\(machine) isn’t connected." : sentence(problem))
                         .font(Theme.Font.body).foregroundStyle(Theme.destructive)
                     if !offline {
-                        Text("Nothing was attached. Try again, or go up to a folder that opens.")
+                        Text(pendingAttach == nil
+                             ? "Nothing was attached. Try again, or go up to a folder that opens."
+                             : "The attach didn’t answer. It is checked when \(machine) reconnects.")
                             .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
                     }
                 }
                 .padding(.horizontal, Theme.Space.l).padding(.vertical, Theme.Space.m)
 
                 PickDivider()
-                Button { Task { await read(asked) } } label: {
-                    recoverRow("Try again", icon: "arrow.clockwise")
+                Button {
+                    Task {
+                        if let pending = pendingAttach { await checkPending(pending) }
+                        else if failedAttach { failure = nil; await attach() }
+                        else { await read(asked) }
+                    }
+                } label: {
+                    recoverRow(pendingAttach == nil ? "Try again" : "Check again", icon: "arrow.clockwise")
                 }
                 .disabled(loading || attaching)
                 .accessibilityIdentifier("retryFolder")
@@ -233,38 +275,65 @@ struct FolderPicker: View {
 
     private func read(_ path: String?) async {
         guard !attaching else { return }
+        readId += 1
+        let mine = readId
         loading = true
-        defer { loading = false }
         failure = nil
         asked = path
         do {
             var args: [String: JSON] = [:]
             if let path { args["path"] = .string(path) }
             let read: FolderListing = try await store.call(server, "browse_folders", args)
+            guard mine == readId else { return }
             listing = read
             asked = read.path
             if home == nil { home = read.path }
+            loading = false
         } catch {
+            guard mine == readId else { return }
+            loading = false
             failure = readable(error)
         }
     }
 
     private func attach() async {
         guard let target = listing?.path, canAttach else { return }
+        await sendAttach(target)
+    }
+
+    private func sendAttach(_ target: String) async {
+        guard !attaching, !target.isEmpty else { return }
         attaching = true
-        defer { attaching = false }
         failure = nil
+        failedAttach = false
+        defer { attaching = false }
         do {
             let list: [Project] = try await store.call(server, "add_project", ["path": .string(target)])
             attached(list, target)
         } catch {
-            // The attach may have landed with its answer lost: the server's own
-            // list is the only way to know, and the exact path is what to look for.
-            if let list: [Project] = try? await store.call(server, "list_projects"),
-               list.contains(where: { $0.path == target }) {
-                attached(list, target)
-                return
+            // The attach may have landed with its answer lost. The server's own
+            // list is the only way to know; if even that cannot answer, the
+            // target is kept and checked once the machine reconnects.
+            if let list: [Project] = try? await store.call(server, "list_projects") {
+                if list.contains(where: { $0.path == target }) { attached(list, target) }
+                else { failedAttach = true; failure = readable(error) }
+            } else {
+                pendingAttach = target
+                failure = readable(error)
             }
+        }
+    }
+
+    /// After a reconnect: the exact path decides whether the lost attach landed,
+    /// and only a checked miss sends it again.
+    private func checkPending(_ target: String) async {
+        guard !attaching else { return }
+        do {
+            let list: [Project] = try await store.call(server, "list_projects")
+            pendingAttach = nil
+            if list.contains(where: { $0.path == target }) { attached(list, target) }
+            else { await sendAttach(target) }
+        } catch {
             failure = readable(error)
         }
     }
@@ -274,7 +343,7 @@ struct FolderPicker: View {
     private func readable(_ error: Error) -> String {
         if let wain = error as? WainError {
             if wain.message == "Not connected" { return "\(machine) isn’t connected." }
-            if wain.message.hasPrefix("unknown command") { return "Update Wain on \(machine) to browse folders." }
+            if wain.message.hasPrefix("unknown command") { return "Update Wain on \(machine) to browse folders. You can still enter a path." }
         }
         return error.localizedDescription
     }

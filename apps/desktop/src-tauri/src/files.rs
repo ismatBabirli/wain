@@ -338,7 +338,9 @@ pub struct FolderListing {
 /// reader's, and there is nothing here for Wain to widen.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn browse_folders(path: Option<String>) -> Result<FolderListing, String> {
-    let start = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    // No trimming: `repo` and `repo ` are two folders on POSIX, and the picker
+    // sends a listed row's path back byte for byte.
+    let start = match path.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => PathBuf::from(p),
         None => std::env::home_dir().ok_or("could not resolve home directory")?,
     };
@@ -780,6 +782,30 @@ mod tests {
         let home = browse_folders(None).await.unwrap();
         let real_home = dunce::canonicalize(std::env::home_dir().unwrap()).unwrap();
         assert_eq!(Path::new(&home.path), real_home.as_path());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder name may end in a space, which is a different folder from the
+    /// same name without one: the row's path comes back and opens exactly it.
+    #[tokio::test]
+    async fn a_trailing_space_in_a_folder_name_is_kept() {
+        let dir = scratch();
+        std::fs::create_dir(dir.join("repo")).unwrap();
+        std::fs::create_dir(dir.join("repo ")).unwrap();
+
+        let listing = browse_folders(Some(dir.to_str().unwrap().into()))
+            .await
+            .unwrap();
+        let row = listing
+            .folders
+            .iter()
+            .find(|f| f.name == "repo ")
+            .expect("the spaced folder");
+        let inside = browse_folders(Some(row.path.clone())).await.unwrap();
+
+        let real = dunce::canonicalize(dir.join("repo ")).unwrap();
+        assert_eq!(Path::new(&inside.path), real.as_path());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
