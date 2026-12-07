@@ -48,6 +48,8 @@ function Composer({ width, onLog }: { width: number; onLog: (line: string) => vo
       <CloudBaseNotice
         repo={REPO}
         org="plorigo"
+        composerKey={null}
+        trayKey={null}
         onStart={() => onLog("Start anyway: the composer's text is sent")}
         onOpenSettings={() => onLog(`Set up: Settings → Cloud opens on ${JSON.stringify(takeCloudProject())}`)}
       />

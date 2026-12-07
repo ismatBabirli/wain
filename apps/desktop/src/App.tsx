@@ -606,12 +606,12 @@ function App() {
   /// Sends what the composer holds, as Enter would: the no-base notice's
   /// Start anyway. Hands over before clearing, as the composer's own submit
   /// does, so an open draft is closed before the clear could autosave over it.
-  const sendComposer = () => {
+  const sendComposer = (): "empty" | void => {
     if (sendHeld) return;
     const trayKey = attachmentKey(composerKey, composerCwd);
     const text = readDraft(composerKey).trim();
     const attachments = readAttachments(trayKey);
-    if (!text && !attachments.length) return;
+    if (!text && !attachments.length) return "empty";
     void sendFromComposer(text, attachments);
     writeDraft(composerKey, "");
     clearAttachments(trayKey);
@@ -5426,10 +5426,14 @@ function App() {
               <BoatUnreachable onConnect={askCloudSettings} />
             ) : cloudTask && cloudPick?.host === "boat" ? (
               <BoatBaseNotice pick={cloudPick} onStart={sendComposer} />
-            ) : cloudTask && cloudPick ? (
+            ) : !settingsOpen && cloudTask && cloudPick ? (
+              // Recheck the project after Settings, where it may have been removed.
               <CloudBaseNotice
+                key={JSON.stringify([composerKey, projectPath, cloudPick.repo, cloudPick.org.id])}
                 repo={cloudPick.repo}
                 org={cloudPick.org.id}
+                composerKey={composerKey}
+                trayKey={attachmentKey(composerKey, composerCwd)}
                 onStart={sendComposer}
                 onOpenSettings={() => {
                   setSettingsTab("cloud");
