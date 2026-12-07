@@ -1195,18 +1195,19 @@ mod tests {
     /// cure, or the agent reports the user's running app as closed.
     #[test]
     fn the_developer_instructions_name_the_cure_for_a_sandboxed_wain() {
-        // Prose, so match on the words rather than on where a line wraps, and on
-        // whole clauses rather than a word out of one.
-        let prose = DEVELOPER_INSTRUCTIONS
+        let model = crate::models::find_model(&crate::models::ModelId::new("gpt-6.1-sol")).unwrap();
+        let params = TurnSettings::new(&model, None, ApprovalPolicy::Auto, false).thread_params();
+        let prose = params["developerInstructions"]
+            .as_str()
+            .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
 
-        assert!(prose.contains("permission denied reaching Wain"));
-        assert!(prose.contains("Retry that one command with escalated permissions"));
-        // The two answers have to stay apart, since telling them apart is the
-        // whole of what this paragraph teaches.
-        assert!(prose.contains(r#"only "Wain isn't running" says that"#));
+        assert!(prose.contains(
+            "If a sandboxed `wain` command reports `permission denied reaching Wain`, retry that command with escalated permissions."
+        ));
+        assert!(prose.contains("Only `Wain isn't running` means the app is down."));
     }
 
     /// Told to report back to its parent, an agent with no definition of the
