@@ -1,3 +1,4 @@
+import { onUnhandledEscape } from "@/lib/escape";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 
 function slotAt(target: EventTarget | null) {
@@ -32,15 +33,11 @@ export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivEleme
 
   useEffect(() => {
     if (!name) return;
-    const dismiss = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      event.preventDefault();
-      event.stopPropagation();
+    return onUnhandledEscape(() => {
       setFocus(null);
       setHover(null);
-    };
-    window.addEventListener("keydown", dismiss, true);
-    return () => window.removeEventListener("keydown", dismiss, true);
+      return true;
+    }, "transient");
   }, [name]);
 
   return (

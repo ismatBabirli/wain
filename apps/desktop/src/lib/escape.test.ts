@@ -37,6 +37,24 @@ describe("runUnhandledEscape", () => {
     off();
   });
 
+  it("dismisses a transient surface after app controls and before the sidebar fallback", () => {
+    const calls: string[] = [];
+    const offFallback = onUnhandledEscape(() => { calls.push("fallback"); return true; });
+    const offTransient = onUnhandledEscape(() => { calls.push("transient"); return true; }, "transient");
+    try {
+      expect(runUnhandledEscape(key({ defaultPrevented: true }))).toBe(false);
+      expect(calls).toEqual([]);
+      expect(runUnhandledEscape(key())).toBe(true);
+      expect(calls).toEqual(["transient"]);
+      offTransient();
+      expect(runUnhandledEscape(key())).toBe(true);
+      expect(calls).toEqual(["transient", "fallback"]);
+    } finally {
+      offTransient();
+      offFallback();
+    }
+  });
+
   it("keeps a newer fallback when an older one's cleanup runs late", () => {
     const offOld = onUnhandledEscape(() => false);
     const offNew = onUnhandledEscape(() => true);
