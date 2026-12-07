@@ -1,6 +1,25 @@
 package com.wainhq.wain.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,6 +42,7 @@ import com.wainhq.wain.store.botChat
 import com.wainhq.wain.store.botSpaceNames
 import com.wainhq.wain.store.botSpacesBlocked
 import com.wainhq.wain.store.moveBot
+import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.shownBots
 import com.wainhq.wain.wire.Bot
 
@@ -41,7 +61,17 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
     deleting?.let { (server, bot) -> DeleteBotConfirm(server, bot) { deleting = null } }
     Column(Modifier.fillMaxSize()) {
         // New bot is the floating button TabsScreen draws over this list (#202).
-        TabBar("Bots", sheets, machineButton)
+        TabBar("Bots", sheets, machineButton) {
+            IconButton(
+                onClick = store::toggleBotsCollapsed,
+                modifier = Modifier.semantics { stateDescription = if (store.botsCollapsed) "Collapsed" else "Expanded" },
+            ) {
+                Icon(
+                    if (store.botsCollapsed) Icons.Filled.KeyboardArrowRight else Icons.Filled.KeyboardArrowDown,
+                    if (store.botsCollapsed) "Expand Bots" else "Collapse Bots",
+                )
+            }
+        }
         if (spaces.isNotEmpty()) BotSpacePicker(spaces, space, "All Spaces", store::showBotSpace)
         if (bots.isEmpty()) {
             val where = store.shown.singleOrNull()?.name?.let { "$it has none yet." } ?: "None of your machines has one yet."
@@ -51,6 +81,10 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
             EmptyScreen({ BotArt() }, title, message) {
                 if (connected) LightButton("New bot", leading = { Glyph24(18.dp) { plusGlyph(Wain.onPrimary) } }, onClick = sheets.newBot)
             }
+            return
+        }
+        if (store.botsCollapsed) {
+            BotIconStrip(bots) { server, bot -> store.openBot(nav, server, bot) }
             return
         }
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp)) {
@@ -68,6 +102,35 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
                         edit = { editing = server to bot }, delete = { deleting = server to bot },
                     ) { menuFor = null }
                 }
+            }
+        }
+    }
+}
+
+/** Fits whole touch targets inside the roster's current width. */
+@Composable
+private fun BotIconStrip(bots: List<Pair<String, Bot>>, open: (String, Bot) -> Unit) {
+    val store = LocalStore.current
+    val density = LocalDensity.current
+    val slot = 48.dp * density.fontScale.coerceAtLeast(1f)
+    val gap = Wain.Space.s
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        val capacity = with(density) {
+            val gapPx = gap.roundToPx()
+            (constraints.maxWidth + gapPx) / (slot.roundToPx() + gapPx)
+        }
+        val ranked = bots.map { (server, bot) ->
+            Triple(server, bot, botAttention(server, bot, store.botChat(server, bot).lastOrNull()))
+        }.sortedBy { it.third.priority }
+        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+            for ((server, bot, attention) in ranked.take(capacity)) {
+                Box(
+                    Modifier.size(slot).clip(RoundedCornerShape(Wain.Radius.md))
+                        .clickable(role = Role.Button) { open(server, bot) }
+                        .semantics { contentDescription = bot.name }
+                        .alpha(if (store.offline(server)) 0.5f else 1f),
+                    contentAlignment = Alignment.Center,
+                ) { BotAttentionFace(bot, attention) }
             }
         }
     }

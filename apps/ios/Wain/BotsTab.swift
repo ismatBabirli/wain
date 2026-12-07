@@ -4,6 +4,9 @@ import SwiftUI
 struct BotsView: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage("bots.collapsed") private var collapsed = false
+    @ScaledMetric(relativeTo: .caption) private var iconSlot = 48.0
     @AppStorage("bots.activeSpace") private var storedSpace = ""
     @State private var editing: BotStart?
     /// The bot whose Delete is waiting on its confirm.
@@ -15,7 +18,11 @@ struct BotsView: View {
         let space = spaces.contains(storedSpace) ? storedSpace : ""
         let bots = store.allBots.filter { shown.contains($0.server) && $0.bot.isInSpace(space) }
         List {
-            ForEach(bots, id: \.bot.id) { row($0) }
+            if collapsed && !bots.isEmpty {
+                iconStrip(bots)
+            } else {
+                ForEach(bots, id: \.bot.id) { row($0) }
+            }
         }
         .listStyle(.plain)
         .listSectionSpacing(0)
@@ -60,6 +67,14 @@ struct BotsView: View {
                 + (store.cloudBot(of: b.server) != nil ? " Its Cloud machine and everything on it go too." : ""))
         }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { collapsed.toggle() } label: {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                }
+                .accessibilityLabel(collapsed ? "Expand Bots" : "Collapse Bots")
+                .accessibilityValue(collapsed ? "Collapsed" : "Expanded")
+                .accessibilityIdentifier("toggleBots")
+            }
             if !spaces.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -68,9 +83,14 @@ struct BotsView: View {
                             ForEach(spaces, id: \.self) { Text($0).tag($0) }
                         }
                     } label: {
-                        Text(space.isEmpty ? "All Spaces" : space)
-                            .lineLimit(1)
+                        if typeSize.isAccessibilitySize {
+                            Image(systemName: "square.stack")
+                        } else {
+                            Text(space.isEmpty ? "All Spaces" : space)
+                                .lineLimit(1)
+                        }
                     }
+                    .accessibilityLabel(space.isEmpty ? "All Spaces" : space)
                     .accessibilityIdentifier("botSpace")
                 }
             }
@@ -80,6 +100,37 @@ struct BotsView: View {
                     .accessibilityLabel("New bot")
             }
         }
+    }
+
+    /// The row measures the list's content width after its insets.
+    private func iconStrip(_ bots: [(server: UUID, bot: Bot)]) -> some View {
+        let slot = max(48, iconSlot)
+        let gap = Theme.Space.s
+        let ranked = bots.enumerated().map { index, row in
+            let attention = BotAttention(store, server: row.server, bot: row.bot, chat: store.botChat(row.server, row.bot).last)
+            return (index: index, row: row, attention: attention)
+        }.sorted { ($0.attention.priority, $0.index) < ($1.attention.priority, $1.index) }
+        return GeometryReader { geometry in
+            let count = max(0, Int((geometry.size.width + gap) / (slot + gap)))
+            HStack(spacing: gap) {
+                ForEach(Array(ranked.prefix(count)), id: \.row.bot.id) { entry in
+                    Button { nav.openBot(entry.row.server, entry.row.bot, in: store) } label: {
+                        BotFace(bot: entry.row.bot, size: 44)
+                            .overlay(alignment: .bottomTrailing) { entry.attention.badge }
+                            .frame(width: slot, height: slot)
+                            .contentShape(.rect)
+                            .opacity(store.offline(entry.row.server) ? 0.45 : 1)
+                    }
+                    .buttonStyle(RowButtonStyle())
+                    .accessibilityLabel(entry.row.bot.name)
+                    .accessibilityValue(entry.attention.accessibilityStatus)
+                    .accessibilityIdentifier("bot.icon.\(entry.row.bot.name)")
+                }
+            }
+        }
+        .frame(height: slot)
+        .padding(.horizontal, 14)
+        .sessionRow(selected: false)
     }
 
     /// A bot keeps its full name in every space.

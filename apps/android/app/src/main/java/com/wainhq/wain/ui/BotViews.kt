@@ -132,8 +132,6 @@ fun BotListRow(
     server: String,
     bot: Bot,
     chat: SessionKey?,
-    /** The name drawn: inside a group, without the group's own. */
-    label: String = bot.name,
     /** Held while its menu is open, as the Move a bot board fills it. */
     pressed: Boolean = false,
     onLongClick: (() -> Unit)? = null,
@@ -143,9 +141,9 @@ fun BotListRow(
     val haptics = LocalHapticFeedback.current
     val store = LocalStore.current
     val item = chat?.let { store.items[it] }
-    // A task's card is drawn in this chat, so the bot waits on the reader too.
-    val asking = (chat?.let { store.isAsking(it) } ?: false) || store.hiddenAsks(store.botTasks(store.botChat(server, bot))).isNotEmpty()
-    val isUnread = item?.status == "completed"
+    val attention = botAttention(server, bot, chat)
+    val asking = attention.asking
+    val isUnread = attention.unread
     val preview = chat?.let { store.botState.previews[it] }
     // Faded while its machine is out of reach: the row is the last thing it said. A Cloud machine
     // asleep is normal, and wakes on a send.
@@ -163,14 +161,11 @@ fun BotListRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Box {
-            BotFace(bot, 44.dp)
-            Box(Modifier.align(Alignment.BottomEnd)) { Badge(asking, isUnread, preview?.replies ?: 0) }
-        }
+        BotAttentionFace(bot, attention)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 BellTitle(
-                    label, store.chatSetting(server, chat?.id, bot.id), Wain.Font.body.copy(fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal),
+                    bot.name, store.chatSetting(server, chat?.id, bot.id), Wain.Font.body.copy(fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Normal),
                     Modifier.weight(1f),
                 ) {
                     // A bot on its own Cloud machine (#258).
@@ -193,6 +188,30 @@ fun BotListRow(
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+    }
+}
+
+internal data class BotAttention(val asking: Boolean, val unread: Boolean, val replies: Int) {
+    val priority: Int get() = if (asking) 0 else if (unread) 1 else 2
+}
+
+/** A request from a bot's task is shown in its chat too. */
+@Composable
+internal fun botAttention(server: String, bot: Bot, chat: SessionKey?): BotAttention {
+    val store = LocalStore.current
+    return BotAttention(
+        chat?.let { store.isAsking(it) } == true || store.hiddenAsks(store.botTasks(store.botChat(server, bot))).isNotEmpty(),
+        chat?.let { store.items[it]?.status } == "completed",
+        chat?.let { store.botState.previews[it]?.replies } ?: 0,
+    )
+}
+
+/** The existing count and face, shared by the row and the collapse preview. */
+@Composable
+internal fun BotAttentionFace(bot: Bot, attention: BotAttention) {
+    Box {
+        BotFace(bot, 44.dp)
+        Box(Modifier.align(Alignment.BottomEnd)) { Badge(attention.asking, attention.unread, attention.replies) }
     }
 }
 

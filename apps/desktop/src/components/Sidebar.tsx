@@ -1,3 +1,4 @@
+import { useLocalStorage } from "@/hooks/useLocalStorage";
 import { Cog6ToothIcon, FolderIcon, SignalSlashIcon, Square3Stack3DIcon } from "@heroicons/react/16/solid";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -5,6 +6,8 @@ import {
   ArchiveRestore,
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Circle,
   CircleDashed,
   Ellipsis,
@@ -2127,7 +2130,7 @@ type BotListProps = {
   iconOnly: boolean;
 };
 
-/// A bot row's signals, which its group's roll-up also reads.
+/// The signals shared by the full roster and its preview.
 function botState(
   { session }: BotEntry,
   { statusBySession, unreadWorking, askingSessions }: Pick<BotListProps, "statusBySession" | "unreadWorking" | "askingSessions">,
@@ -2149,6 +2152,26 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
   onMoveToSpace?: (bot: Bot, space: string | null) => void;
 }) {
   const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, starts, openStartKey, onOpenStart, iconOnly } = props;
+  const [folded, setFolded] = useLocalStorage("wain.botsCollapsed", false);
+  const compact = folded && !iconOnly;
+  const strip = useRef<HTMLDivElement>(null);
+  const [slots, setSlots] = useState(0);
+  useLayoutEffect(() => {
+    const el = strip.current;
+    if (!el) return;
+    const measure = () => setSlots(Math.floor((el.getBoundingClientRect().width + 4) / 48));
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(el);
+    return () => resize.disconnect();
+  }, [compact]);
+  const shown = compact ? [...bots].sort((a, b) => {
+    const priority = (entry: BotEntry) => {
+      const { asking, unread } = botState(entry, props);
+      return asking ? 0 : unread ? 1 : 2;
+    };
+    return priority(a) - priority(b);
+  }).slice(0, slots) : bots;
   const rows = useDragReorder(
     bots,
     ({ bot }) => bot.path,
@@ -2160,7 +2183,21 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
   );
   return (
     <div ref={rows.list} data-rail-keep className="mt-4 flex flex-col gap-px px-2">
-      {starts.map((start) => (
+      {!iconOnly && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="min-w-0 justify-start"
+          aria-label={compact ? "Expand Bots" : "Collapse Bots"}
+          aria-expanded={!compact}
+          onClick={() => setFolded(!folded)}
+        >
+          {compact ? <ChevronRight /> : <ChevronDown />}
+          <span className="truncate">Bots</span>
+        </Button>
+      )}
+      {!compact && starts.map((start) => (
         <StartingBotRow
           key={start.key}
           start={start}
@@ -2169,28 +2206,36 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
           onOpen={() => onOpenStart?.(start.key)}
         />
       ))}
-      {bots.map((entry, at) => {
-        const { bot, session, preview } = entry;
-        return <BotRow
-          key={bot.path}
-          bot={bot}
-          preview={preview}
-          sessionId={session?.sessionId}
-          modified={session?.modified}
-          {...botState(entry, props)}
-          active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
-          onOpen={() => onOpenBot?.(bot)}
-          onDelete={() => onDeleteBot?.(bot)}
-          onEdit={() => onEditBot?.(bot)}
-          spaces={spaces}
-          onMoveToSpace={(space) => onMoveToSpace?.(bot, space)}
-          iconOnly={iconOnly}
-          onDragStart={(e) => rows.start(e, at)}
-          transform={rows.offset(at)}
-          held={rows.drag?.from === at}
-          gliding={!!rows.drag && rows.drag.from !== at}
-        />;
-      })}
+      <div ref={strip} data-bot-preview={compact || undefined} className={compact ? "flex min-w-0 gap-[4px] px-0" : "contents"}>
+        {shown.map((entry, at) => {
+          const { bot, session, preview } = entry;
+          const row = <BotRow
+            key={bot.path}
+            bot={bot}
+            preview={preview}
+            sessionId={session?.sessionId}
+            modified={session?.modified}
+            {...botState(entry, props)}
+            active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
+            onOpen={() => onOpenBot?.(bot)}
+            onDelete={() => onDeleteBot?.(bot)}
+            onEdit={() => onEditBot?.(bot)}
+            spaces={spaces}
+            onMoveToSpace={(space) => onMoveToSpace?.(bot, space)}
+            iconOnly={iconOnly || compact}
+            onDragStart={compact ? undefined : (e) => rows.start(e, at)}
+            transform={compact ? undefined : rows.offset(at)}
+            held={rows.drag?.from === at}
+            gliding={!!rows.drag && rows.drag.from !== at}
+          />;
+          return compact ? <div key={bot.path} className="w-[44px] shrink-0">{row}</div> : row;
+        })}
+        {compact && starts.slice(0, Math.max(0, slots - shown.length)).map((start) => (
+          <div key={start.key} className="w-[44px] shrink-0">
+            <StartingBotRow start={start} active={start.key === openStartKey} iconOnly onOpen={() => onOpenStart?.(start.key)} />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -2311,7 +2356,7 @@ function BotRow({
           }}
           data-bot-slot
           style={transform ? { transform } : undefined}
-          aria-label={iconOnly ? bot.name : undefined}
+          aria-label={iconOnly ? [bot.name, asking ? "Waiting for you" : unread ? `${preview?.replies || 1} unread` : null].filter(Boolean).join(", ") : undefined}
           className={cn(
             "group relative flex w-full cursor-pointer touch-none items-center gap-2 rounded-md text-left",
             // One height both ways, so a snap never moves the rows under it.

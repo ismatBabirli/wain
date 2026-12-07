@@ -215,6 +215,15 @@ class Store(private val context: Context) {
     var machine by mutableStateOf(prefs.getString("machine", null))
         private set
 
+    var botsCollapsed by mutableStateOf(prefs.getBoolean("botsCollapsed", false))
+        private set
+
+    /** The Bots tab keeps one local preference across all spaces. */
+    fun toggleBotsCollapsed() {
+        botsCollapsed = !botsCollapsed
+        prefs.edit().putBoolean("botsCollapsed", botsCollapsed).apply()
+    }
+
     var botSpace by mutableStateOf(prefs.getString("botSpace", null))
         private set
 

@@ -2,13 +2,18 @@
 
 Run the primary on port 47591 and the peer on 47592, each with its own
 WAIN_HOME. Pair the phone with the primary. Neither host needs an agent.
+Pass --preview to add a roster that exercises the collapsed strip.
 """
 
+import argparse
 import json
-import sys
 from pathlib import Path
 
-ROOT = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("root", type=Path)
+parser.add_argument("--preview", action="store_true")
+args = parser.parse_args()
+ROOT = args.root.resolve()
 AT = "2026-12-07T05:00:00Z"
 PRIMARY_TOKEN = "3591" * 16
 PEER_TOKEN = "3592" * 16
@@ -40,14 +45,14 @@ def make_home(name, token):
     return home
 
 
-def seed_peer_chat(home, bot):
+def seed_peer_chat(home, bot, *, unread=False):
     chat = "7192e1fb-8864-48f2-8001-c8831874d359"
     task = "b238f435-c798-4a69-894d-2edcb0d9a359"
     path = bot["path"]
     item = dict(
         sessionId=chat, harness="claude_code", cwd=path, projectPath=path,
         branch="main", title=bot["name"], titleLocked=True, model="haiku",
-        permissionMode="manual", status="idle", created=AT, modified=AT,
+        permissionMode="manual", status="completed" if unread else "idle", created=AT, modified=AT,
         archived=False, pinned=False, hidden=False, aside=False,
         continueOff=False, fast=False, worktreeRemoved=False, issues=[],
     )
@@ -65,11 +70,15 @@ def seed_peer_chat(home, bot):
 primary = make_home("primary", PRIMARY_TOKEN)
 peer = make_home("peer", PEER_TOKEN)
 legacy = make_bot(primary, "Legacy: QA", 0, group="QA")
-paired = make_bot(peer, "Paired Engineer", 1, group="Ops")
+paired = make_bot(peer, "Paired Engineer", 20 if args.preview else 1, group="Ops")
 research = make_bot(primary, "Research", 2, space="Studio")
-save(primary / "bots.json", [legacy, research])
+extras = [
+    make_bot(primary, f"Fixture Bot {n}", n + 2, space="Work")
+    for n in range(1, 8)
+] if args.preview else []
+save(primary / "bots.json", [legacy, research, *extras])
 save(peer / "bots.json", [paired])
-seed_peer_chat(peer, paired)
+seed_peer_chat(peer, paired, unread=args.preview)
 save(primary / "spaces.json", ["Work", "Studio"])
 save(primary / "servers.json", [
     dict(id="peer", name="Fixture Peer", url="ws://127.0.0.1:47592"),
