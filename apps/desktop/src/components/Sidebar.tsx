@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import Orb from "@/components/Orb";
 import BotAvatar from "@/components/BotAvatar";
-import { BotWorkingRing, CollapsedBotStrip, fadeBotRoster } from "@/components/CollapsedBotStrip";
+import { BotWorkingHalo, CollapsedBotStrip, fadeBotRoster } from "@/components/CollapsedBotStrip";
 import ChatNotifyMark from "@/components/ChatNotifyMark";
 import { MoveToSpace } from "@/components/BotSpacePicker";
 import { TypingDots } from "@/components/chat/BotTranscript";
@@ -2160,6 +2160,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
   const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, starts, openStartKey, onOpenStart, iconOnly } = props;
   const [folded, setFolded] = useLocalStorage("wain.botsCollapsed", false);
   const compact = folded && !iconOnly;
+  const disclosure = useRef<HTMLButtonElement>(null);
   const strip = useRef<HTMLDivElement>(null);
   const roster = useRef<HTMLDivElement>(null);
   const outgoing = useRef<HTMLDivElement>(null);
@@ -2220,6 +2221,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
     <div ref={rows.list} data-rail-keep className="mt-4 flex flex-col gap-px px-2">
       {!iconOnly && (
         <Button
+          ref={disclosure}
           type="button"
           variant="ghost"
           size="sm"
@@ -2240,7 +2242,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
       <div className="relative">
         <div ref={roster} className="flex flex-col gap-px">
           {compact ? (
-            <CollapsedBotStrip strip={strip}>
+            <CollapsedBotStrip strip={strip} disclosure={disclosure}>
               {botRows}
               {starts.slice(0, Math.max(0, slots - shown.length)).map((start) => (
                 <div key={start.key} data-bot-name={start.name} className="w-[44px] shrink-0">
@@ -2412,9 +2414,9 @@ function BotRow({
             held && "z-10 cursor-grabbing bg-popover shadow-(--shadow-button) backdrop-blur-xl hover:bg-popover",
           )}
         >
-          {stripRunning && <BotWorkingRing />}
           {compact && <span ref={tint} aria-hidden className="pointer-events-none absolute inset-0 rounded-md bg-sidebar-accent/60 opacity-0 motion-reduce:hidden" />}
           <span className="relative shrink-0">
+            {stripRunning && <BotWorkingHalo />}
             <span
               className="block size-8"
               style={
