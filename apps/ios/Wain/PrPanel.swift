@@ -13,6 +13,8 @@ final class PrModel {
     /// Pull requests put away from this session's view (#376). The branch still
     /// carries them, so they are filtered out here and offered back below.
     var dismissed: [DismissedPr] = []
+    /// The last dismissal, while its Undo is on screen (#376).
+    var notice: DismissedPr?
     var unavailable: PrUnavailable?
     var branch: String?
     var acting = false
@@ -83,28 +85,33 @@ final class PrModel {
     /// server writes the index entry, so it survives a restart; nothing on
     /// GitHub moves. The answer is the whole list, applied to the row too.
     func dismiss(_ store: Store, _ pr: PullRequest) async {
-        await write(store, "dismiss_pr",
-                    ["url": .string(pr.url), "number": JSON(pr.number), "title": .string(pr.title)])
+        let landed = await write(store, "dismiss_pr",
+                                 ["url": .string(pr.url), "number": JSON(pr.number), "title": .string(pr.title)])
+        if landed { notice = DismissedPr(url: pr.url, number: pr.number, title: pr.title) }
     }
 
     func restore(_ store: Store, _ url: String) async {
-        await write(store, "restore_pr", ["url": .string(url)])
+        if await write(store, "restore_pr", ["url": .string(url)]), notice?.url == url { notice = nil }
     }
 
-    private func write(_ store: Store, _ cmd: String, _ args: [String: JSON]) async {
-        guard let key else { return }
+    @discardableResult
+    private func write(_ store: Store, _ cmd: String, _ args: [String: JSON]) async -> Bool {
+        guard let key else { return false }
         acting = true
         actionError = nil
+        var landed = true
         do {
             let list: [DismissedPr] = try await store.call(server, cmd,
                                                           args.merging(["sessionId": .string(key.id)]) { $1 })
             dismissed = list
             store.setDismissedPrs(key, list)
         } catch {
+            landed = false
             actionError = error.localizedDescription
         }
         await load(store)
         acting = false
+        return landed
     }
 
 }
@@ -185,7 +192,25 @@ struct PrSheet: View {
                 .background(Theme.card)
                 .navigationTitle("Pull request")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("Done") { dismiss() }.fontWeight(.semibold) }
+                .toolbar {
+                    if !model.dismissed.isEmpty {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Menu {
+                                ForEach(model.dismissed) { d in
+                                    Button("#\(String(d.number)) \(d.title.isEmpty ? d.url : d.title)") {
+                                        Task { await model.restore(store, d.url) }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "plus")
+                            }
+                            .accessibilityLabel("Attach pull request")
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }.fontWeight(.semibold)
+                    }
+                }
         }
         .presentationBackground(Theme.card)
         // The desktop's poll: quicker while GitHub is still working something out.
@@ -202,38 +227,72 @@ struct PrSheet: View {
         if model.prs.isEmpty, let u = model.unavailable, u.keepsButton {
             MissingCli(kind: u.kind, model: model)
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    if let u = model.unavailable {
-                        Text(.init(u.sentence)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
-                    }
-                    if let e = model.actionError {
-                        Text(sentence(e)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
-                    }
-                    ForEach(model.prs) { PrSection(pr: $0, model: model) }
-                    if !model.dismissed.isEmpty {
-                        VStack(alignment: .leading, spacing: Theme.Space.s) {
-                            Text("Dismissed").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
-                            ForEach(model.dismissed) { d in
-                                HStack(spacing: Theme.Space.s) {
-                                    Text("#\(String(d.number))").foregroundStyle(Theme.secondary)
-                                    Text(d.title.isEmpty ? d.url : d.title)
-                                        .lineLimit(1).foregroundStyle(Theme.secondary)
-                                    Spacer(minLength: 0)
-                                    Button("Show again") { Task { await model.restore(store, d.url) } }
-                                        .foregroundStyle(Theme.accent)
-                                }
-                                .font(Theme.Font.footnote)
+            VStack(spacing: 0) {
+                if model.prs.isEmpty && !model.dismissed.isEmpty {
+                    noAttachments
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 28) {
+                            if let u = model.unavailable {
+                                Text(.init(u.sentence)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
                             }
+                            if let e = model.actionError {
+                                Text(sentence(e)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
+                            }
+                            ForEach(model.prs) { PrSection(pr: $0, model: model) }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 14)
+                        .padding(.bottom, Theme.Space.xl)
+                    }
+                    .refreshable { await model.load(store) }
+                }
+                if let n = model.notice {
+                    HStack(spacing: Theme.Space.s) {
+                        Image(systemName: "eye.slash").foregroundStyle(Theme.tertiary)
+                        Text("#\(String(n.number)) dismissed").foregroundStyle(Theme.secondary).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Button("Undo") { Task { await model.restore(store, n.url) } }
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .font(Theme.Font.footnote)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, Theme.Space.s)
+                    .background(Theme.raised)
+                }
+            }
+        }
+    }
+
+    /// The neutral entry after the last PR is dismissed: the panel stays, and says
+    /// how to follow one again (#376).
+    private var noAttachments: some View {
+        VStack(spacing: Theme.Space.s) {
+            Image(systemName: "arrow.triangle.pull")
+                .font(Theme.Font.title.font)
+                .foregroundStyle(Theme.tertiary)
+            Text("No pull requests attached").font(Theme.Font.subhead).foregroundStyle(Theme.text)
+            Text("Attach a pull request to follow it in this session.")
+                .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                .multilineTextAlignment(.center)
+            if !model.dismissed.isEmpty {
+                Menu {
+                    ForEach(model.dismissed) { d in
+                        Button("#\(String(d.number)) \(d.title.isEmpty ? d.url : d.title)") {
+                            Task { await model.restore(store, d.url) }
                         }
                     }
+                } label: {
+                    Label("Attach pull request", systemImage: "plus")
+                        .font(Theme.Font.subhead)
+                        .padding(.horizontal, 16).padding(.vertical, Theme.Space.m)
+                        .background(Theme.tile, in: Capsule())
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-                .padding(.bottom, Theme.Space.xl)
+                .padding(.top, 6)
             }
-            .refreshable { await model.load(store) }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 20)
     }
 }
 
@@ -251,13 +310,29 @@ struct PrSection: View {
         VStack(alignment: .leading, spacing: 28) {
             VStack(alignment: .leading, spacing: 14) {
                 if header { VStack(alignment: .leading, spacing: 6) {
-                    Link(destination: URL(string: pr.url) ?? URL(string: "https://github.com")!) {
-                        HStack(alignment: .top, spacing: 10) {
-                            PrGlyph(mark: pr.mark, size: 20).padding(.top, 3)
-                            Text(pr.title)
-                                .font(Theme.Font.title)
-                                .foregroundStyle(Theme.text)
-                                .multilineTextAlignment(.leading)
+                    HStack(alignment: .top, spacing: 10) {
+                        Link(destination: URL(string: pr.url) ?? URL(string: "https://github.com")!) {
+                            HStack(alignment: .top, spacing: 10) {
+                                PrGlyph(mark: pr.mark, size: 20).padding(.top, 3)
+                                Text(pr.title)
+                                    .font(Theme.Font.title)
+                                    .foregroundStyle(Theme.text)
+                                    .multilineTextAlignment(.leading)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if model.key != nil {
+                            Menu {
+                                Button { Task { await model.dismiss(store, pr) } } label: {
+                                    Label("Dismiss from session", systemImage: "eye.slash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(Theme.Font.subhead.font)
+                                    .foregroundStyle(Theme.secondary)
+                                    .frame(width: 28, height: 28)
+                            }
+                            .accessibilityLabel("Actions for PR #\(String(pr.number))")
                         }
                     }
                     HStack(spacing: 6) {
@@ -285,14 +360,6 @@ struct PrSection: View {
                         }
                     }
                     action
-                    if model.key != nil {
-                        Button { Task { await model.dismiss(store, pr) } } label: {
-                            Label("Dismiss from session", systemImage: "eye.slash")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(SecondaryButtonStyle(fill: Theme.tile, capsule: true))
-                        .accessibilityHint("Hides this pull request here. The branch and GitHub keep it, and Show again brings it back.")
-                    }
                 }
                 .prGroup()
             }

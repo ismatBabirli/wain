@@ -6,6 +6,7 @@ import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { invoke, listen, LOCAL, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { CircleDashed } from "lucide-react";
+import AttachPrMenu from "@/components/AttachPrMenu";
 import PrStateIcon from "@/components/PrStateIcon";
 
 
@@ -5172,6 +5173,22 @@ function App() {
             counts={selectedBot ? { tasks: crew.filter((r) => !r.item.aside).length } : undefined}
             refresh={panelRefresh}
             cwd={shownSession.cwd}
+            // The way back to a dismissed PR while another is still attached
+            // (#376). With none attached the empty entry carries the button,
+            // and the tab row would be offering a second one.
+            actions={
+              activeTab === "pr" &&
+              pullRequests.prs.length > 0 &&
+              (selectedSession?.dismissedPrs?.length ?? 0) > 0 ? (
+                <AttachPrMenu
+                  dismissed={selectedSession?.dismissedPrs ?? []}
+                  onRestore={(url) => {
+                    const id = selectedSession?.sessionId;
+                    if (id) void restorePr(id, url);
+                  }}
+                />
+              ) : undefined
+            }
           >
             <TabBody active={activeTab === "changes"}>
               <MountOnce when={panelShown && activeTab === "changes"}>

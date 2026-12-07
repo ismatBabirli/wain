@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -111,6 +113,8 @@ abstract class PrSource(val server: String) {
     var actionError by mutableStateOf<String?>(null)
     /** PRs put away from this session's view (#376); the branch still carries them. */
     var dismissed by mutableStateOf(listOf<DismissedPr>())
+    /** The last dismissal, while its Undo is on screen (#376). */
+    var notice by mutableStateOf<DismissedPr?>(null)
 
     abstract suspend fun load(store: Store)
 
@@ -186,10 +190,15 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
     }
 
     /** Puts one PR away from this session's view, or brings it back: the server writes the index entry, and GitHub is untouched. */
-    fun dismiss(store: Store, pr: PullRequest) =
+    fun dismiss(store: Store, pr: PullRequest) {
+        notice = DismissedPr(pr.url, pr.number, pr.title)
         write(store, "dismiss_pr", mapOf("url" to pr.url, "number" to pr.number, "title" to pr.title))
+    }
 
-    fun restore(store: Store, url: String) = write(store, "restore_pr", mapOf("url" to url))
+    fun restore(store: Store, url: String) {
+        if (notice?.url == url) notice = null
+        write(store, "restore_pr", mapOf("url" to url))
+    }
 
     /** The answer is the whole list, so the row is updated from it rather than guessed at. */
     private fun write(store: Store, cmd: String, args: Map<String, Any?>) {
@@ -253,6 +262,24 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.92f)) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Pull request", Modifier.weight(1f), style = Wain.Font.headline)
+                var attaching by remember { mutableStateOf(false) }
+                if (model.dismissed.isNotEmpty()) Box {
+                    IconButton({ attaching = true }, Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.Add, "Attach pull request", Modifier.size(20.dp), tint = Wain.secondary)
+                    }
+                    DropdownMenu(attaching, { attaching = false }, containerColor = Wain.raised) {
+                        for (d in model.dismissed) DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "#${d.number} ${if (d.title.isEmpty()) d.url else d.title}",
+                                    style = Wain.Font.body, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            onClick = { attaching = false; model.restore(store, d.url) },
+                            colors = MenuDefaults.itemColors(textColor = Wain.text),
+                        )
+                    }
+                }
                 TextButton(dismiss) { Text("Done", style = Wain.Font.pill) }
             }
             val u = model.unavailable
@@ -271,26 +298,32 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
                             model.actionError?.let { Text(sentence(it), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
                         }
                     }
+                    if (model.prs.isEmpty() && model.dismissed.isNotEmpty()) item("no-attachments") {
+                        Column(
+                            Modifier.fillMaxWidth().padding(top = 32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(Wain.Space.s),
+                        ) {
+                            PrOutline(Wain.tertiary, 32.dp)
+                            Text("No pull requests attached", style = Wain.Font.subhead)
+                            Text(
+                                "Attach a pull request to follow it in this session.",
+                                style = Wain.Font.footnote.copy(color = Wain.secondary),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
                     for (pr in model.prs) item("pr-${pr.number}") { PrSection(pr, model) }
-                    if (model.dismissed.isNotEmpty()) item("dismissed") {
-                        Column(verticalArrangement = Arrangement.spacedBy(Wain.Space.s)) {
-                            Text("Dismissed", style = Wain.Font.footnote.copy(color = Wain.tertiary))
-                            for (d in model.dismissed) Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(Wain.Space.s),
-                            ) {
-                                Text("#${d.number}", style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
-                                Text(
-                                    if (d.title.isEmpty()) d.url else d.title,
-                                    Modifier.weight(1f),
-                                    style = Wain.Font.footnote.copy(color = Wain.secondary),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                TextButton({ model.restore(store, d.url) }) {
-                                    Text("Show again", style = Wain.Font.pill.copy(color = Wain.mark))
-                                }
-                            }
+                }
+                model.notice?.let { n ->
+                    Row(
+                        Modifier.fillMaxWidth().background(Wain.raised).padding(horizontal = 20.dp, vertical = Wain.Space.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Wain.Space.s),
+                    ) {
+                        Text("#${n.number} dismissed", Modifier.weight(1f), style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
+                        TextButton({ model.restore(store, n.url) }) {
+                            Text("Undo", style = Wain.Font.pill.copy(color = Wain.mark))
                         }
                     }
                 }
@@ -306,9 +339,24 @@ private fun PrSection(pr: PullRequest, model: PrModel) {
     Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(Modifier.clickable { runCatching { uri.openUri(pr.url) } }, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(Modifier.padding(top = 3.dp)) { PrGlyph(pr.mark, 20.dp) }
-                    Text(pr.title, style = Wain.Font.title)
+                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.weight(1f).clickable { runCatching { uri.openUri(pr.url) } }, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(Modifier.padding(top = 3.dp)) { PrGlyph(pr.mark, 20.dp) }
+                        Text(pr.title, style = Wain.Font.title)
+                    }
+                    var menu by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton({ menu = true }, Modifier.size(28.dp)) {
+                            Icon(Icons.Filled.MoreVert, "Actions for PR #${pr.number}", Modifier.size(18.dp), tint = Wain.secondary)
+                        }
+                        DropdownMenu(menu, { menu = false }, containerColor = Wain.raised) {
+                            DropdownMenuItem(
+                                text = { Text("Dismiss from session", style = Wain.Font.body) },
+                                onClick = { menu = false; model.dismiss(LocalStore.current, pr) },
+                                colors = MenuDefaults.itemColors(textColor = Wain.text),
+                            )
+                        }
+                    }
                 }
                 Row(Modifier.padding(start = 30.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     val foot = Wain.Font.footnote
@@ -319,8 +367,6 @@ private fun PrSection(pr: PullRequest, model: PrModel) {
                 }
             }
             PrReadiness(pr, model)
-            // On merged PRs too: the session often stays useful after the work lands.
-            Pill("Dismiss from session", Wain.tile, Wain.text) { model.dismiss(LocalStore.current, pr) }
         }
         PrChecks(pr)
         PrComments(pr)
