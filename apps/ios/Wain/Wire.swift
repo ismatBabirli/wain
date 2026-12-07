@@ -672,6 +672,9 @@ struct Queued: Decodable, Hashable {
 struct AgentEvent: Decodable, Identifiable {
     let id: String
     let sessionId: String
+    /// Position in the session's log. Absent from an older server, and only
+    /// ever written back as a read mark, so 0 stands in.
+    let seq: Int
     let ts: String?
     /// `claude_code`, `fx`…; absent from an older server.
     let harness: String?
@@ -692,6 +695,7 @@ extension AgentEvent {
         let c = try decoder.container(keyedBy: Key.self)
         id = try c.decode(String.self, forKey: "id")
         sessionId = try c.decode(String.self, forKey: "sessionId")
+        seq = try c.decodeIfPresent(Int.self, forKey: "seq") ?? 0
         ts = try c.decodeIfPresent(String.self, forKey: "ts")
         harness = try c.decodeIfPresent(String.self, forKey: "harness")
         subagent = try c.decodeIfPresent(JSON.self, forKey: "subagent")
@@ -1261,3 +1265,14 @@ extension BotAvatar {
     /// since the alert extension compiles BotAvatar.swift without the wire.
     var json: JSON { .object(["shape": .string(shape), "hue": .number(hue)]) }
 }
+
+/// Where one conversation was last read, as `read_mark` answers it: the newest event
+/// the reader saw, by session, seq and time. Kept on the server so every client agrees.
+struct ReadMark: Codable, Equatable {
+    let sessionId: String
+    let seq: Int
+    let ts: String
+}
+
+/// Where a conversation was last read, as `read_mark` answers it: the newest event
+

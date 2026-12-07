@@ -830,7 +830,7 @@ group?: string | null,
 /**
  * Exact space name, shared with project tags. Legacy groups never seed it.
  */
-space?: string | null,
+space?: string | null, 
 /**
  * The template it was made from (#192), as `wain bot new --template`
  * names it. Its files were copied in once; this only says where from.
@@ -2437,6 +2437,14 @@ issues: Array<IssueRef>,
 hidden?: boolean, };
 
 /**
+ * A place in one conversation: the session an event belongs to, and its seq.
+ *
+ * `ts` is the event's time, carried for a client meeting a mark from a session
+ * it no longer draws: seq only orders events inside one session.
+ */
+export type ReadMark = { sessionId: string, seq: number, ts: string, };
+
+/**
  * What the This Mac row draws. No token: it is asked for on Copy, and never
  * stored in the webview.
  */
@@ -2653,7 +2661,7 @@ liveBrowser: boolean,
 /**
  * The server stores bot space assignments. False until the first welcome.
  */
-botSpaces: boolean,
+botSpaces: boolean, 
 /**
  * The server makes a bot from a template (#192). False until it first
  * connects, and from one older.
@@ -2727,7 +2735,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -2930,7 +2938,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
 /**
  * Whether the session runs at its harness's faster tier.
  *

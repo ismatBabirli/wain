@@ -156,7 +156,6 @@ function Demo() {
             <MergeCardChatContext value={mergeChat}>
               <IssueCardChatContext value={{ starts, closed: false }}>
                 <BotTranscript
-                  unread={false}
                   segments={[{ sessionId: SESSION, harness: "claude_code", created: EVENTS[0].ts, events }]}
                   busy={false}
                   onOpenSession={() => {}}

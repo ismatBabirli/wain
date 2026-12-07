@@ -3,6 +3,7 @@ import { ArrowDown } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
 import BotTranscript, { type BotTask, TimeLabel } from "@/components/chat/BotTranscript";
+import { NewDivider } from "@/components/chat/NewDivider";
 import BackgroundTasksIndicator from "@/components/chat/BackgroundTasksIndicator";
 import { IssueCardChatContext } from "@/components/chat/IssueCard";
 import { MergeCardChatContext } from "@/components/chat/MergeCard";
@@ -34,6 +35,7 @@ import {
 } from "@/components/ui/tooltip";
 import { ChatSessionContext } from "@/hooks/useChatSession";
 import { useHotkey } from "@/hooks/useHotkey";
+import { useReadMark } from "@/hooks/useReadMark";
 import type { ApiRetryState, QueuedPrompt, Working } from "@/hooks/useSessions";
 import { useStreamingBlock, useStreamingKind } from "@/hooks/useStreamingBlock";
 import { RANK_OWN } from "@/lib/cardKeys";
@@ -41,6 +43,7 @@ import { planAsked, setPlan } from "@/lib/plan";
 import { toolArgument } from "@/lib/tools";
 import { buildTranscript, secretCard, type PendingAsk } from "@/lib/transcript";
 import { drawnSegments, earlierTurns, lastTurns } from "@/lib/botTranscript";
+import { botNewest, firstUnreadTurn, sessionNewest, type Place } from "@/lib/readMark";
 import { readerMessagesAfter } from "@/lib/mergeCard";
 import { isProvisional, rowId } from "@/lib/provisional";
 import { dropOlder, loadOlder } from "@/lib/olderPages";
@@ -105,6 +108,9 @@ type ChatProps = {
   /// A bot's chat: messages and the tasks it started, tool calls only as the
   /// live line while it works. See [BotTranscript].
   bot?: boolean;
+  /// The bot whose chat this is, when it is one: its conversation outlives the
+  /// sessions it switched agent through, so the read position is kept on it.
+  botId?: string;
   /// A bot chat's earlier sessions, oldest first, from before it switched
   /// agent. Drawn above this one as one conversation.
   earlier?: SessionSnapshot[];
@@ -114,8 +120,6 @@ type ChatProps = {
   taskOf?: (sessionId: string) => BotTask | undefined;
   /// Opens another bot's chat, from a message between it and this one.
   onOpenBot?: (bot: Bot) => void;
-  /// The session had unread replies, for a bot chat's NEW divider.
-  unread?: boolean;
   /// Drawn under a bot chat's conversation: its stalled tasks.
   botFooter?: ReactNode;
   /// A task picked from that card, scrolled to. See [BotTranscript]'s `focus`.
@@ -262,11 +266,11 @@ export default function Chat({
   onSendNow,
   active = true,
   bot = false,
+  botId,
   earlier = NO_EARLIER,
   earlierLoading = false,
   taskOf,
   onOpenBot,
-  unread = false,
   botFooter,
   botFocus,
   onBotFocusMissed,
@@ -603,6 +607,54 @@ export default function Chat({
     return turns.slice(Math.max(0, turns.findIndex((turn) => turn.key === first)));
   }, [turns, drawFrom, session?.events]);
 
+  // Where the conversation was last read. Frozen for the visit: reading it
+  // moves the stored mark on, and the divider must not vanish under the
+  // reader because of that.
+  const read = useReadMark(session?.sessionId ?? null, bot ? botId : undefined);
+  const readKey = `${session?.sessionId ?? ""}\0${bot ? (botId ?? "") : ""}`;
+  const visit = useRef({ key: "", upTo: null as Place | null, seen: false });
+  if (visit.current.key !== readKey) visit.current = { key: readKey, upTo: null, seen: false };
+  const newest = useMemo(
+    () => (bot ? botNewest(segments) : sessionNewest(session?.events ?? [])),
+    [bot, segments, session?.events],
+  );
+  // The tail when this visit began, which is as far as a read may claim. A
+  // message arriving while the reader catches up stays unread.
+  if (!visit.current.upTo) visit.current.upTo = newest;
+
+  const unreadTurn = useMemo(
+    () => (bot ? null : firstUnreadTurn(shownTurns, read.mark ?? null, session?.sessionId ?? "")),
+    [bot, shownTurns, read.mark, session?.sessionId],
+  );
+
+  /// Moves the mark only once the divider has crossed the viewport: until then
+  /// the reader has not seen where unread begins, and opening at the bottom of
+  /// a long unread block is not reading it.
+  const noteRead = () => {
+    if (!active || !session || read.mark === undefined) return;
+    const el = scrollRef.current;
+    const content = contentRef.current;
+    if (!el || !content || el.clientHeight === 0 || document.visibilityState === "hidden") return;
+    const divider = content.querySelector<HTMLElement>("[data-new-divider]");
+    if (!divider) {
+      visit.current.seen = true;
+    } else if (!visit.current.seen) {
+      const row = divider.getBoundingClientRect();
+      const view = el.getBoundingClientRect();
+      if (row.bottom > view.top && row.top < view.bottom) visit.current.seen = true;
+    }
+    const upTo = visit.current.upTo;
+    if (!visit.current.seen || !upTo) return;
+    read.see(upTo);
+    if (newest && el.scrollHeight - el.scrollTop - el.clientHeight < AT_BOTTOM_PX) read.see(newest);
+  };
+  const noteReadRef = useRef(noteRead);
+  noteReadRef.current = noteRead;
+  useEffect(() => {
+    noteReadRef.current();
+  }, [read.mark, session?.events.length, segments.length, active]);
+
+
   // A chat can grow for as long as it is used, and drawing all of it was the
   // whole cost of opening a long one: it opens on its tail and reads a page
   // further back whenever the reader comes within a screen of the top. The
@@ -796,6 +848,7 @@ export default function Chat({
       followRef.current = false;
     }
     setAtBottom(atEnd);
+    noteReadRef.current();
     // Turns landing must not move the top out from under a reader who left the
     // bottom, so it holds where it is until they come back.
     if (atEnd) holdWindow(null);
@@ -935,9 +988,8 @@ export default function Chat({
               <>
                 <BotTranscript
                   key={session.sessionId}
-                  unread={unread}
+                  mark={read.mark}
                   segments={segments}
-                  more={more}
                   busy={busy}
                   preview={previewShown ? <StreamingPreview sessionId={session.sessionId} /> : undefined}
                   taskOf={taskOf}
@@ -955,8 +1007,13 @@ export default function Chat({
               </>
             ) : shownTurns.map((turn, i) => (
               // The wrapper is what `snapToPixel` measures. It carries no styles
-              // of its own — it stands in for the block as the flex item.
-              <div key={turn.key} ref={i === shownTurns.length - 1 ? lastTurnRef : undefined}>
+              // of its own beyond the gap a divider needs.
+              <div
+                key={turn.key}
+                ref={i === shownTurns.length - 1 ? lastTurnRef : undefined}
+                className={turn.key === unreadTurn ? "flex flex-col gap-4" : undefined}
+              >
+                {turn.key === unreadTurn && <NewDivider />}
                 <TurnBlock
                   turn={turn}
                   subagentById={subagentById}

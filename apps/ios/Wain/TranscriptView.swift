@@ -27,12 +27,14 @@ struct TranscriptView: View {
     @State private var heldTop: CGFloat?
     /// Pages being read for "Load earlier", counted since a tap can overlap a Retry.
     @State private var loads = 0
-    /// A bot chat opened unread, its read done.
-    @State private var openedUnread = false
-    /// The last item it held once read, bounding the NEW divider.
-    @State private var unreadUpTo: String?
-    /// The reply unread ones begin at; settled once, so reading the chat never moves it.
+    /// The saved read position: nil before it is asked, `.some(nil)` on a first visit.
+    @State private var mark: ReadMark?? = nil
+    /// Where the unread rows begin in a bot chat; settled once per visit.
     @State private var newFrom: String?? = nil
+    /// The first turn holding unread rows, in a task's transcript.
+    @State private var unreadTurn: String?
+    /// The reader has scrolled away from the end this visit, so coming back is reading.
+    @State private var scrolled = false
 
     private var item: SessionItem? { store.items[key] }
     private var busy: Bool { item?.busy ?? false }
@@ -69,7 +71,10 @@ struct TranscriptView: View {
                         .frame(minHeight: 420)
                     }
                     if bot != nil { BotChatRows(key: key, items: chat, newFrom: newFrom ?? nil) }
-                    ForEach(turns) { TurnView(key: key, turn: $0).heldRow($0.id) }
+                    ForEach(turns) { turn in
+                        if turn.id == unreadTurn { NewDivider() }
+                        TurnView(key: key, turn: turn).heldRow(turn.id)
+                    }
                     // Cancel on the newest alone: `cancel_queued` takes back the newest, as the desktop's Esc does.
                     let queued = store.queued[key] ?? []
                     ForEach(queued, id: \.id) { q in
@@ -227,6 +232,9 @@ struct TranscriptView: View {
             if store.items[key]?.status == "completed", phase == .active, Push.shared.viewing == key { Task { await store.open(key) } }
         }
         .onChange(of: chatMark) { settleUnread() }
+        .onChange(of: following) { _, now in
+            if now { advanceRead() } else { scrolled = true }
+        }
         .changesButton(key, shown: bot == nil)
         .prPanel(key)
         .sheet(isPresented: $showingTasks) {
@@ -362,29 +370,34 @@ struct TranscriptView: View {
 
     private func chat(_ bot: Bot?) -> [BotItem] { bot == nil ? [] : chatItems(segments(bot)) }
 
-    /// Marks the session read, noting first whether a bot chat opened unread.
+    /// Marks the session read, then sets where unread rows begin from the
+    /// position the reader left last time.
     private func open() async {
-        let unread = store.bot(key) != nil && store.items[key]?.status == "completed"
         await store.open(key)
-        openedUnread = unread
+        if mark == nil { mark = .some(await store.readMark(key, bot: store.bot(key)?.id)) }
         settleUnread()
     }
 
-    /// Sets where unread replies begin, once enough of the chat is loaded to say (`unreadStart`).
+    /// Settles the divider once per visit from the saved mark. It is never
+    /// recomputed: reading the chat must not take the divider away.
     private func settleUnread() {
-        guard openedUnread, newFrom == nil else { return }
+        guard newFrom == nil, unreadTurn == nil, case .some(.some(let saved)) = mark else { return }
         let bot = store.bot(key)
-        let items = chat(bot)
-        if unreadUpTo == nil {
-            // Taken once the server's read lands, never off the cache alone: replies it
-            // brings count as unread, and later ones don't.
-            guard store.serverRead.contains(key), let last = items.last?.id else { return }
-            unreadUpTo = last
+        if bot != nil {
+            if let at = firstUnread(chat(bot), after: saved.ts) { newFrom = .some(at) }
+        } else {
+            let events = store.transcripts[key]?.events ?? []
+            unreadTurn = firstUnreadTurn(events, buildTurns(events, busy: busy), after: saved.ts)
         }
-        guard let upTo = unreadUpTo else { return }
-        let segments = segments(bot)
-        let complete = store.transcripts[segments[0]]?.olderBefore == nil && hidden(bot, segments) == nil
-        if let at = unreadStart(items, upTo: upTo, complete: complete) { newFrom = at }
+    }
+
+    /// Moves the saved mark to the end once the reader has scrolled away and
+    /// come back: opening alone never clears the divider.
+    private func advanceRead() {
+        guard scrolled, following, phase == .active else { return }
+        let bot = store.bot(key)
+        guard let tail = segments(bot).last.flatMap({ store.transcripts[$0]?.events.last }) else { return }
+        store.saveReadMark(key, bot: bot?.id, sessionId: tail.sessionId, seq: tail.seq, ts: tail.ts ?? "")
     }
 
     /// A bot chat's sessions on screen, oldest first: this one, and the earlier ones an agent

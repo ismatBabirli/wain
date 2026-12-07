@@ -90,6 +90,7 @@ pub mod bots;
 pub mod drafts;
 pub mod projects;
 pub mod push;
+pub mod reads;
 pub mod remote_reports;
 pub mod remote_asks;
 pub mod secrets;

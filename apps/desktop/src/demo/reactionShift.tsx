@@ -198,7 +198,6 @@ function Demo() {
             data-bot-chat
           >
             <BotTranscript
-              unread={false}
               segments={[{ sessionId: SESSION, harness: "claude_code", created: MESSAGES[0].ts, events }]}
               busy={false}
               onOpenSession={() => {}}

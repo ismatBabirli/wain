@@ -212,7 +212,6 @@ function Demo() {
         <div ref={scroller} className="h-[560px] max-w-3xl overflow-y-auto rounded-xl border border-border">
           <div className="flex flex-col gap-4 px-6 py-6" data-bot-chat>
             <BotTranscript
-              unread={false}
               segments={[{ sessionId: BOT, harness: "claude_code", created: EVENTS[0].ts, events: EVENTS }]}
               busy={false}
               taskOf={(id) => {
