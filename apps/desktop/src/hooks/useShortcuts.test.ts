@@ -80,7 +80,7 @@ describe("yieldMovedDefaults", () => {
   const chord = (key: string, alt = false) => ({ key, meta: true, shift: false, alt });
 
   it("leaves a store with nothing in the way untouched", () => {
-    const store = { search: chord("j") };
+    const store = { search: chord("k") };
     expect(yieldMovedDefaults(store)).toBe(store);
   });
 

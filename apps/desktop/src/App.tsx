@@ -3252,6 +3252,27 @@ function App() {
     if (last) showTerminal(selectedSessionId, last.id);
     else void newTerminal(selectedSessionId);
   }, { enabled: !!selectedSessionId && !pageOpen });
+  // ⌘J is the panel's own toggle, whatever holds focus: close the terminal on
+  // screen, tab or drawer, else open the last one or a new one where its place
+  // setting says. ⌃` stays the focus-aware one, which leaves a terminal from
+  // inside it but never closes one the reader is elsewhere from.
+  useHotkey("terminal.panel", () => {
+    if (!selectedSessionId) return;
+    if (viewTab === "terminal") {
+      setViewTab("chat");
+      focusComposer();
+      return;
+    }
+    if (drawerOf(selectedSessionId).open) {
+      setDrawer(selectedSessionId, { open: false });
+      focusComposer();
+      return;
+    }
+    const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
+    const last = open[open.length - 1];
+    if (last) showTerminal(selectedSessionId, last.id);
+    else void newTerminal(selectedSessionId);
+  }, { enabled: !!selectedSessionId && !pageOpen });
   useHotkey("terminal.new", () => selectedSessionId && void newTerminal(selectedSessionId), {
     enabled: !!selectedSessionId && !pageOpen,
   });
