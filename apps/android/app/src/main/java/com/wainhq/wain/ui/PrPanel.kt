@@ -211,6 +211,11 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
                 )
                 dismissed = list
                 store.setDismissedPrs(key, list)
+                // The row goes at once, even if the read below fails: the write
+                // landed, and keeping it would leave it polling under a notice
+                // saying it was dismissed.
+                val hidden = list.map { it.url }.toSet()
+                prs = prs.filter { it.url !in hidden }
             } catch (e: CancellationException) {
                 acting = false
                 throw e
@@ -255,6 +260,9 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
     LaunchedEffect(model) {
         while (true) {
             model.load(store)
+            // Nothing visible is open: the sheet's own open and pull-to-refresh
+            // are the reads left, not a poll for a PR the reader put away.
+            if (model.prs.none { it.state == "OPEN" }) break
             delay(if (model.prs.any { it.settling }) 15_000 else 60_000)
         }
     }
@@ -336,6 +344,8 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
 @Composable
 private fun PrSection(pr: PullRequest, model: PrModel) {
     val uri = LocalUriHandler.current
+    // Read in composition: the menu's onClick runs outside it and cannot.
+    val store = LocalStore.current
     Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -352,7 +362,7 @@ private fun PrSection(pr: PullRequest, model: PrModel) {
                         DropdownMenu(menu, { menu = false }, containerColor = Wain.raised) {
                             DropdownMenuItem(
                                 text = { Text("Dismiss from session", style = Wain.Font.body) },
-                                onClick = { menu = false; model.dismiss(LocalStore.current, pr) },
+                                onClick = { menu = false; model.dismiss(store, pr) },
                                 colors = MenuDefaults.itemColors(textColor = Wain.text),
                             )
                         }

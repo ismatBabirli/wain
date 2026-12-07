@@ -105,6 +105,11 @@ final class PrModel {
                                                           args.merging(["sessionId": .string(key.id)]) { $1 })
             dismissed = list
             store.setDismissedPrs(key, list)
+            // The row goes at once, even if the read below fails: the write
+            // landed, and keeping it would leave it on screen under a notice
+            // saying it was dismissed.
+            let hidden = Set(list.map(\.url))
+            prs.removeAll { hidden.contains($0.url) }
         } catch {
             landed = false
             actionError = error.localizedDescription
@@ -217,6 +222,9 @@ struct PrSheet: View {
         .task {
             while !Task.isCancelled {
                 await model.load(store)
+                // Nothing visible is open: the sheet's own open and pull-to-refresh
+                // are the reads left, not a poll for a PR the reader put away.
+                guard model.prs.contains(where: { $0.state == "OPEN" }) else { break }
                 try? await Task.sleep(for: .seconds(model.prs.contains(where: \.settling) ? 15 : 60))
             }
         }

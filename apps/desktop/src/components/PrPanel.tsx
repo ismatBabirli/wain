@@ -76,6 +76,10 @@ type PrPanelProps = PrData & {
   /// The PR's own words, labels and reviewers, on the pull requests page
   /// alone — see [PrBody].
   detail?: PrDetailRead;
+  /// The session this panel is drawn for. Scopes the Undo notice: the panel is
+  /// kept across a session switch, so an unscoped one would offer session A's
+  /// Undo while `onRestore` already answered for B.
+  sessionId?: string | null;
   /// Pull requests put away from this session (#376), newest last. The page
   /// has none: a dismissal belongs to a session, not to a repo.
   dismissed?: DismissedPr[];
@@ -134,25 +138,27 @@ export default function PrPanel({
   dismissed = [],
   onDismiss,
   onRestore,
+  sessionId = null,
 }: PrPanelProps) {
   // The last dismissal, for Undo (#376). Session-scoped like the dismissal
   // itself, and gone on the next open: the durable way back is Attach.
-  const [notice, setNotice] = useState<DismissedPr | null>(null);
+  const [notice, setNotice] = useState<{ pr: DismissedPr; sessionId: string | null } | null>(null);
+  const shownNotice = notice && notice.sessionId === sessionId ? notice.pr : null;
 
   const dismiss = (pr: PullRequest) => {
     onDismiss?.(pr);
-    setNotice({ url: pr.url, number: pr.number, title: pr.title });
+    setNotice({ pr: { url: pr.url, number: pr.number, title: pr.title }, sessionId });
   };
 
   const undo = () => {
-    if (notice) onRestore?.(notice.url);
+    if (shownNotice) onRestore?.(shownNotice.url);
     setNotice(null);
   };
 
-  const noticeBar = notice && (
+  const noticeBar = shownNotice && (
     <div className="flex items-center gap-2 border-t border-border px-3 py-2 text-ui">
       <EyeOff className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-      <span className="min-w-0 flex-1 truncate text-muted-foreground">#{notice.number} dismissed</span>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground">#{shownNotice.number} dismissed</span>
       <Button variant="ghost" size="sm" className="h-6 shrink-0" onClick={undo}>
         Undo
       </Button>
@@ -233,7 +239,7 @@ export default function PrPanel({
           acting={acting}
           act={act}
           detail={detail}
-          onDismiss={dismiss}
+          onDismiss={onDismiss ? dismiss : undefined}
         />
       ))}
     </>,

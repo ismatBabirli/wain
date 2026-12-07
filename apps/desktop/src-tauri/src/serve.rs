@@ -2276,6 +2276,27 @@ async fn retag_space(from: &str, to: Option<String>, sink: Sink) -> Result<Vec<c
     Ok(projects)
 }
 
+/// Dismisses or restores one PR and tells every client.
+///
+/// The session entry is shared state, so a write from the phone must reach the
+/// desktop's open tab too: its snapshot filters the PR list, and a refresh with
+/// the old list would keep the dismissed row and its poll alive.
+async fn set_pr_dismissed(
+    session_id: String,
+    url: String,
+    number: Option<u64>,
+    title: Option<String>,
+    sink: Sink,
+) -> Result<Vec<crate::store::DismissedPr>, String> {
+    let list = match number {
+        Some(number) => crate::store::dismiss_session_pr(&session_id, &url, number, title).await,
+        None => crate::store::restore_session_pr(&session_id, &url).await,
+    }
+    .map_err(|e| e.to_string())?;
+    crate::orchestration::announce_change(std::slice::from_ref(&session_id), &sink).await;
+    Ok(list)
+}
+
 /// Every core command the desktop exposes, minus the ones that act on the
 /// server's own desktop: opening apps and terminals, and the pasteboard.
 /// Mac-only modules are not compiled here.
@@ -2716,13 +2737,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // A PR put away from one session (#376): the branch and GitHub keep it,
         // and the clients filter what they show until it is put back.
         dismiss_pr(session_id: String, url: String, number: u64, title: Option<String>) =>
-            crate::store::dismiss_session_pr(&session_id, &url, number, title)
-                .await
-                .map_err(|e| e.to_string());
+            set_pr_dismissed(session_id, url, Some(number), title, sink).await;
         restore_pr(session_id: String, url: String) =>
-            crate::store::restore_session_pr(&session_id, &url)
-                .await
-                .map_err(|e| e.to_string());
+            set_pr_dismissed(session_id, url, None, None, sink).await;
     }
 }
 

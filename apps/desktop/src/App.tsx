@@ -5277,6 +5277,7 @@ function App() {
                 cwd={shownSession.cwd}
                 {...pullRequests}
                 dismissed={selectedSession?.dismissedPrs ?? []}
+                sessionId={selectedSessionId}
                 onDismiss={(pr) => {
                   const id = selectedSession?.sessionId;
                   if (id) void dismissPr(id, pr);

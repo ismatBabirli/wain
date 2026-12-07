@@ -659,11 +659,6 @@ class Store(private val context: Context) {
         putItems(if (item == null) items - key else items + (key to item))
     }
 
-    /** A dismissal write's answer, kept on the row so a reopened sheet reads it before the next index read. */
-    fun setDismissedPrs(key: SessionKey, prs: List<DismissedPr>) {
-        items[key]?.let { setItem(key, it.copy(dismissedPrs = prs)) }
-    }
-
     /** A dismissal write's answer, kept on the row so a reopened sheet reads the same list before the next index read. */
     fun setDismissedPrs(key: SessionKey, prs: List<DismissedPr>) {
         items[key]?.let { setItem(key, it.copy(dismissedPrs = prs)) }
