@@ -98,19 +98,28 @@ struct BotAttention {
     let asking: Bool
     let unread: Bool
     let replies: Int
+    let working: Bool
 
-    init(_ store: Store, server: UUID, bot: Bot, chat: SessionKey?) {
-        asking = (chat.map(store.isAsking) ?? false) || !store.hiddenAsks(store.botTasks(store.botChat(server, bot))).isEmpty
+    init(_ store: Store, server: UUID, bot: Bot, chat: SessionKey?, includeWork: Bool = false) {
+        let chats = store.botChat(server, bot)
+        let tasks = store.botTasks(chats)
+        if includeWork {
+            let sessions = chats + tasks
+            asking = sessions.contains(where: store.isAsking)
+            working = sessions.contains { store.items[$0]?.busy == true && !store.isAsking($0) }
+        } else {
+            asking = (chat.map(store.isAsking) ?? false) || !store.hiddenAsks(tasks).isEmpty
+            working = false
+        }
         unread = chat.flatMap { store.items[$0]?.status } == "completed"
         replies = chat.flatMap { store.previews[$0]?.replies } ?? 0
     }
 
-    var priority: Int { asking ? 0 : unread ? 1 : 2 }
+    var stripPriority: Int { asking ? 0 : working ? 1 : 2 }
 
     var accessibilityStatus: String {
-        if asking { return "Waiting on you" }
-        if unread { return replies == 1 ? "1 new reply" : "\(replies) new replies" }
-        return ""
+        let badge = asking ? "Waiting on you" : unread ? (replies == 1 ? "1 new reply" : "\(replies) new replies") : nil
+        return [badge, working ? "Working" : nil].compactMap { $0 }.joined(separator: ", ")
     }
 
     /// Ringed in the page's colour, the desktop's cut-out hole.

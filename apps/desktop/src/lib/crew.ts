@@ -95,6 +95,30 @@ export function treeParent(
   return p && live.has(p) ? p : item.adoptedBy ?? p;
 }
 
+/// Active bot chats and their descendants, including tasks running on another machine.
+export function collapsedBotActivity(
+  items: readonly SessionIndexItem[],
+  bots: readonly Bot[],
+  state: Live,
+) {
+  const live = new Map(items.filter((item) => !item.archived).map((item) => [item.sessionId, item]));
+  const running = new Set<string>();
+  const waiting = new Set<string>();
+  for (const item of live.values()) {
+    const asking = state.askingSessions.has(item.sessionId);
+    if (!asking && (state.statusBySession[item.sessionId] ?? item.status) !== "in_progress") continue;
+    const seen = new Set<string>();
+    let current: SessionIndexItem | undefined = item;
+    while (current && !current.routineRun && !seen.has(current.sessionId)) {
+      seen.add(current.sessionId);
+      const bot = botAt(bots, current.cwd);
+      if (bot) (asking ? waiting : running).add(bot.path);
+      current = live.get(treeParent(current, live) ?? "");
+    }
+  }
+  return { running, waiting };
+}
+
 /// What a row says about one session.
 ///
 /// Live status wins over the index's, which is what carries a `completed`

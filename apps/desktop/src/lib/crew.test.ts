@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { crewRows, crewSeen, hiddenChildren, inSidebar, leftToParent, withHiddenAsks } from "@/lib/crew";
+import { collapsedBotActivity, crewRows, crewSeen, hiddenChildren, inSidebar, leftToParent, withHiddenAsks } from "@/lib/crew";
 import type { BackgroundTask, SessionIndexItem, SessionStatus } from "@/types/events";
 
 const item = (
@@ -39,6 +39,27 @@ const item = (
 const quiet = { statusBySession: {} as Record<string, SessionStatus>, askingSessions: new Set<string>() };
 
 const ids = (rows: { item: SessionIndexItem }[]) => rows.map((r) => r.item.sessionId);
+
+describe("collapsedBotActivity", () => {
+  it("tracks waiting and child-only work across the bot’s chats and restores idle status", () => {
+    const bots = [
+      { id: "busy", name: "Busy", path: "/work/chat", created: "" },
+      { id: "waiting", name: "Waiting", path: "/work/other-chat", created: "" },
+    ];
+    const items = [
+      item("chat", null),
+      item("child", "chat"),
+      item("grandchild", "child"),
+      item("other-chat", null),
+      item("ask", "other-chat", { status: "in_progress" }),
+    ];
+    const askingSessions = new Set(["ask"]);
+    expect(collapsedBotActivity(items, bots, {
+      statusBySession: { grandchild: "in_progress" }, askingSessions,
+    })).toEqual({ running: new Set(["/work/chat"]), waiting: new Set(["/work/other-chat"]) });
+    expect(collapsedBotActivity(items, bots, { statusBySession: {}, askingSessions }).running.size).toBe(0);
+  });
+});
 
 describe("crewRows", () => {
   it("lists what the selected session started, and nothing else", () => {
