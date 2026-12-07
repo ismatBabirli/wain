@@ -172,7 +172,7 @@ class BotAttachmentsModel(private val store: Store, val server: String, private 
         } catch (e: Exception) {
             return emptyList()
         }
-        return AgentEvent.list(reply["events"])
+        return AgentEvent.list(reply)
     }
 }
 
