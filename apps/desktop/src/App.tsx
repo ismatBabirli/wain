@@ -283,7 +283,10 @@ import type { PeopleFilter } from "@/lib/prInbox";
 import { holdSettle } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
-import { botAt, botBrowser, botChat, botEntries, botOf, botSession, drawnBots, greetingOf, inBotTree, listenForBots, readPreviews, refreshBots, serverOfBot, useBots } from "@/lib/bots";
+import {
+  botAt, botBrowser, botChat, botEntries, botInSpace, botOf, botSession, declareBotSpaces, greetingOf,
+  inBotTree, listenForBots, readPreviews, refreshBots, serverOfBot, setBotSpace, useBots, useBotSpaceNames,
+} from "@/lib/bots";
 import NewBotChoices from "@/components/NewBotChoices";
 import NewBotDialog from "@/components/NewBotDialog";
 import AgentIcon from "@/components/AgentIcon";
@@ -329,6 +332,7 @@ import {
   spaceNames,
   SPACE_KEY,
   SPACE_LIST_KEY,
+  SPACE_MIGRATED_KEY,
 } from "@/lib/space";
 import { worktreeNoticeDetail } from "@/lib/worktree";
 import { useEnabledAgents } from "@/hooks/useEnabledAgents";
@@ -774,21 +778,27 @@ function App() {
   // Stored under the key `announce` reads, since notifications answer to the
   // same scope and there is only one right answer to which space is up.
   const [storedSpace, setStoredSpace] = useLocalStorage<string | null>(SPACE_KEY, null);
-  // Spaces the reader has made but not yet filled. Membership is the tag on the
-  // project, so this list only has to carry the ones no project names yet —
-  // `spaceNames` reads the two as one set.
-  const [declaredSpaces, setDeclaredSpaces] = useLocalStorage<string[]>(
-    SPACE_LIST_KEY,
-    [],
-  );
-  const spaces = useMemo(
-    () => spaceNames(projects, declaredSpaces),
-    [projects, declaredSpaces],
-  );
-  // Derived rather than corrected in place: a space that was removed takes its
-  // stored name with it, and rewriting that from a render would be a write
-  // nobody asked for.
-  const space = activeSpace(projects, storedSpace, declaredSpaces);
+  const bots = useBots();
+  const botSpaces = useBotSpaceNames();
+  const [spaceOrder, setSpaceOrder] = useLocalStorage<string[]>(SPACE_LIST_KEY, []);
+  const [spacesMigrated, setSpacesMigrated] = useLocalStorage(SPACE_MIGRATED_KEY, false);
+  useEffect(() => {
+    if (spacesMigrated) return;
+    if (!spaceOrder.length) {
+      setSpacesMigrated(true);
+      return;
+    }
+    void declareBotSpaces(spaceOrder).then(() => setSpacesMigrated(true), () => {});
+  }, [spacesMigrated, spaceOrder, setSpacesMigrated]);
+  const spaces = useMemo(() => {
+    const names = spaceNames(projects, [
+      ...botSpaces,
+      ...(!spacesMigrated ? spaceOrder : []),
+    ]);
+    const ordered = spaceOrder.filter((name) => names.includes(name));
+    return [...ordered, ...names.filter((name) => !ordered.includes(name))];
+  }, [projects, botSpaces, spacesMigrated, spaceOrder]);
+  const space = activeSpace(projects, storedSpace, spaces);
   const spaceProjects = useMemo(() => inSpace(projects, space), [projects, space]);
   const sameProject = (a: string, b: string) => a === b || keyOfPath(projects, a) === keyOfPath(projects, b);
   /// Points the composer at a project, on the machine it last ran on.
@@ -844,7 +854,6 @@ function App() {
   const [pickTabs, setPickTabs] = useState<PickTabs>({});
   const [pickLit, setPickLit] = useState<Record<string, string>>({});
   const pickSeen = useRef(new Map<string, SessionIndexItem>());
-  const bots = useBots();
   /// A bot's current chat session: its newest, since an agent switch starts one.
   const chatOfBot = useCallback(
     (id: string) => {
@@ -1549,6 +1558,7 @@ function App() {
     () => botEntries(bots, archivedShown ? [] : sessionIndexItems, botPreviews),
     [archivedShown, bots, sessionIndexItems, botPreviews],
   );
+  const scopedBots = useMemo(() => botList.filter(({ bot }) => botInSpace(bot, space)), [botList, space]);
   const [newBotOpen, setNewBotOpen] = useState(false);
   // New bot's two ways in: the template gallery, or the dialog above.
   const [botChoicesOpen, setBotChoicesOpen] = useState(false);
@@ -1556,10 +1566,6 @@ function App() {
   /// A bot on its own Cloud machine, whose delete deletes the machine too.
   const onCloudMachine = (bot: Bot) => remoteServers().some((s) => s.id === serverOfBot(bot) && s.cloudBot);
   const [botToEdit, setBotToEdit] = useState<Bot | null>(null);
-  // Folded on this device alone (#183): bot groups by `groupKey`, and the task
-  // list under its header.
-  const [collapsedBotGroups, setCollapsedBotGroups] = useLocalStorage<string[]>("wain.collapsedBotGroups", []);
-  const [tasksCollapsed, setTasksCollapsed] = useLocalStorage("wain.tasksCollapsed", false);
   // A bot clicked while the settled list was up, opened once the active side lands.
   const [botWaiting, setBotWaiting] = useState<Bot | null>(null);
   // A template's picks from its start's toolbar, by bot path, for its first
@@ -2863,16 +2869,11 @@ function App() {
       ),
     [searchedSessions, projects, archivedShown, statusBySession, sidebarAsking, prMarks.prFor, spaceGroups],
   );
-  // What ⌘⇧↑/↓ and the jump digits walk: the bots' chats first, as the sidebar
-  // draws them above every project and in its groups, then the sidebar's own
-  // order. What a fold hides is skipped, as `Sidebar` decides it.
-  const onRail = sidebarDrawn === SIDEBAR_RAIL;
+  // Sidebar shortcuts walk the same scoped bot rows and tasks.
   const ordered = useMemo(() => {
-    const grouped = botList.some((b) => b.bot.group?.trim());
-    const tasks = grouped && tasksCollapsed && !searchOpen && !onRail ? [] : sidebarOrder;
-    const chats = drawnBots(botList, (b) => b.bot, collapsedBotGroups).flatMap((b) => (b.session ? [b.session] : []));
-    return [...chats, ...tasks];
-  }, [botList, sidebarOrder, collapsedBotGroups, tasksCollapsed, searchOpen, onRail]);
+    const chats = scopedBots.flatMap(({ session }) => session ? [session] : []);
+    return [...chats, ...sidebarOrder];
+  }, [scopedBots, sidebarOrder]);
 
   // Wraps downward only. Falling off the bottom returns to the newest session,
   // which is where a walk through the whole list wants to end up; the top holds
@@ -3486,52 +3487,28 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /// Declares a space, and reports it only where one is actually made.
-  ///
-  /// The check is duplicated outside the updater rather than read from inside
-  /// it, and that is the point: React may call an updater twice, so a report in
-  /// there would count one space as two. Judged against `spaces`, the union —
-  /// re-declaring a name some project already carries as a tag is not a new
-  /// space to the reader, whatever the declared half of the list says.
-  const createSpace = (name: string) => {
-    setDeclaredSpaces((prev) => (prev.includes(name) ? prev : [...prev, name]));
-    if (!spaces.includes(name)) trackFeature("space_created");
+  const createSpace = async (name: string) => {
+    try {
+      await declareBotSpaces([name]);
+      setSpaceOrder((prev) => prev.includes(name) ? prev : [...prev, name]);
+      if (!spaces.includes(name)) trackFeature("space_created");
+    } catch (error) {
+      setError(String(error));
+    }
   };
 
-  /// Steps a space one place in the order the switcher walks.
-  ///
-  /// The **whole** list goes down, not the declared half of it: order is the
-  /// declared list, and a space carried only by a project's tag has no place in
-  /// it yet — so a name is declared here on the way past, which is the only way
-  /// it can have somewhere to be moved to. Membership is untouched either way,
-  /// since the tag on the project is what records that.
-  const moveSpaceBy = (name: string, delta: number) =>
-    setDeclaredSpaces(moveSpace(spaces, name, delta));
+  const moveSpaceBy = (name: string, delta: number) => setSpaceOrder(moveSpace(spaces, name, delta));
 
-  /// Renames a space wherever it is written down: every project carrying the
-  /// tag, the declared list, and the reader's own pick.
-  ///
-  /// The tags move first and in **one** call, and the local record follows only
-  /// once that lands. A loop of writes with the record updated up front left
-  /// half-renamed tags beside a list claiming the rename was done, which is a
-  /// disagreement nothing on screen could explain.
   const renameSpace = async (from: string, to: string) => {
     if (!(await retagSpace(from, to))) return;
-    setDeclaredSpaces((prev) => [...new Set(prev.map((s) => (s === from ? to : s)))]);
-    // Groups are filed by the space's name, so they follow it — left tagged
-    // with the old one they would vanish, and come back under a later space
-    // that happened to take the name.
+    setSpaceOrder((prev) => [...new Set(prev.map((s) => (s === from ? to : s)))]);
     setGroups((prev) => prev.map((g) => (g.space === from ? { ...g, space: to } : g)));
     if (storedSpace === from) setStoredSpace(to);
   };
 
-  /// Removes a space and files its projects under none. The projects and their
-  /// sessions are untouched — a space is a way of looking at them, so losing one
-  /// costs the view and never the work.
   const removeSpace = async (name: string) => {
     if (!(await retagSpace(name, null))) return;
-    setDeclaredSpaces((prev) => prev.filter((s) => s !== name));
-    // Its groups go where its projects go: under none, which is every project.
+    setSpaceOrder((prev) => prev.filter((s) => s !== name));
     setGroups((prev) => prev.map((g) => (g.space === name ? { ...g, space: null } : g)));
     if (storedSpace === name) changeSpace(null);
   };
@@ -4645,7 +4622,8 @@ function App() {
       sidebar={
         <Sidebar
           items={searchedSessions}
-          bots={botList}
+          bots={scopedBots}
+          onMoveBotToSpace={(bot, to) => void setBotSpace(bot, to).catch((error) => setError(String(error)))}
           newBotId={pageOpen ? undefined : newBot?.id}
           onOpenBot={openBot}
           botStarts={botStarts}
@@ -4657,10 +4635,6 @@ function App() {
             })
           }
           onNewBot={() => setBotChoicesOpen(true)}
-          collapsedBotGroups={collapsedBotGroups}
-          onCollapsedBotGroupsChange={setCollapsedBotGroups}
-          tasksCollapsed={tasksCollapsed}
-          onTasksCollapsedChange={setTasksCollapsed}
           // Left where it is: Edit changes only the name and face, never the
           // picker the composer shares with New bot.
           onEditBot={(bot) => {
@@ -5842,6 +5816,8 @@ function App() {
     {serverUpdateDialog}
     <NewBotChoices
       open={botChoicesOpen}
+      spaces={spaces}
+      initialSpace={space}
       onOpenChange={setBotChoicesOpen}
       // The new-task composer first: the dialog shares its picker, which on
       // an open chat would change that chat's model instead.
@@ -5857,6 +5833,8 @@ function App() {
     />
     <NewBotDialog
       open={newBotOpen}
+      spaces={spaces}
+      initialSpace={space}
       // Kept through the close, so the title does not flip to New bot as it fades.
       editing={botToEdit}
       // Its chat's stance, not the composer's, which may be on another session.

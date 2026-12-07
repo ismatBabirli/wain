@@ -1854,6 +1854,7 @@ async fn connection(
         "liveBrowser": 1,
         // Its bots take a group (`set_bot_group`, #183).
         "botGroups": 1,
+        "botSpaces": 1,
         // A bot can be made from a template (`create_template_bot`, #192).
         "botTemplates": 1,
         // Alerts are decided here (#224): turns that only carried messages
@@ -2267,6 +2268,14 @@ async fn dispatch_mac(cmd: &str, args: Value) -> Answer {
     }
 }
 
+/// Applies the same space edit to bots and projects on this host.
+async fn retag_space(from: &str, to: Option<String>, sink: Sink) -> Result<Vec<crate::projects::Project>, crate::Fail> {
+    crate::bots::retag_bot_space(from, to.clone(), &sink).await?;
+    let projects = crate::projects::retag_space(from, to).await?;
+    sink.emit(crate::bots::BOT_SPACES_CHANGED, ()).ok();
+    Ok(projects)
+}
+
 /// Every core command the desktop exposes, minus the ones that act on the
 /// server's own desktop: opening apps and terminals, and the pasteboard.
 /// Mac-only modules are not compiled here.
@@ -2536,7 +2545,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         set_last_selected_project(path: String) => crate::projects::set_last_selected_project(&path).await;
         set_project_space(path: String, space: Option<String>) => crate::projects::set_project_space(&path, space).await;
         move_project(path: String, delta: isize) => crate::projects::move_project(&path, delta).await;
-        retag_space(from: String, to: Option<String>) => crate::projects::retag_space(&from, to).await;
+        retag_space(from: String, to: Option<String>) => Box::pin(retag_space(&from, to, sink)).await;
         analytics_identity() => ok(crate::analytics::analytics_identity().await);
         track_feature(feature: String, target: Option<crate::BrowserTarget>, via: Option<crate::TakeoverVia>) => ok(crate::track_feature(feature, target, via));
         track_issue_link(kind: crate::IssueLinkKind, bare: bool, destination: crate::IssueLinkDestination) =>
@@ -2592,8 +2601,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         set_chat_notify(chat: String, mode: Option<crate::notify::ChatMode>, until: Option<String>) =>
             crate::notify::set_chat_notify(chat, mode, until, None, sink).await;
         list_bots() => crate::bots::list_bots().await;
-        create_bot(name: String, avatar: Option<crate::bots::BotAvatar>, group: Option<String>) => crate::bots::create_bot(name, avatar, group).await;
-        create_template_bot(template: String, device: Option<crate::session::Device>) => crate::bots::create_template_bot(template, device).await;
+        list_bot_spaces() => crate::bots::list_bot_spaces().await;
+        declare_bot_spaces(names: Vec<String>) => crate::bots::declare_bot_spaces(names, sink).await;
+        set_bot_space(id: String, space: Option<String>) => crate::bots::set_bot_space(id, space, sink).await;
+        create_bot(name: String, avatar: Option<crate::bots::BotAvatar>, group: Option<String>, space: Option<String>) => Box::pin(crate::bots::create_bot(name, avatar, group, space, sink)).await;
+        create_template_bot(template: String, device: Option<crate::session::Device>, space: Option<String>) => Box::pin(crate::bots::create_template_bot(template, device, space, sink)).await;
         bot_previews(session_ids: Vec<String>) => crate::bots::bot_previews(session_ids).await;
         bot_task_reply(session_id: String, task_id: String) => crate::bots::bot_task_reply(session_id, task_id).await;
         nudge_bot(session_id: String, problem: Option<String>, ready: Option<u32>, judged: Option<String>) => crate::orchestration::nudge_bot(session_id, problem, ready, judged, sink).await;

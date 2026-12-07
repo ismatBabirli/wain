@@ -15,12 +15,10 @@ let bots: Bot[] = [];
 vi.mock("@/lib/bots", async (load) => ({ ...(await load<typeof import("@/lib/bots")>()), useBots: () => bots }));
 
 const { default: NewBotChoices, TemplateGallery } = await import("./NewBotChoices");
-const { BotGroupHeader } = await import("./BotGroups");
-const { TooltipProvider } = await import("./ui/tooltip");
 
 const choices = () =>
   renderToStaticMarkup(
-    <NewBotChoices open onOpenChange={() => {}} onScratch={() => {}} onAdded={() => {}} harness="claude_code" onCloudAdd={() => {}} />,
+    <NewBotChoices open spaces={["Work"]} initialSpace={null} onOpenChange={() => {}} onScratch={() => {}} onAdded={() => {}} harness="claude_code" onCloudAdd={() => {}} />,
   );
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
@@ -41,23 +39,7 @@ describe("New bot", () => {
     expect(html).toMatch(/<button[^>]* disabled=""[^>]*>.*?Browse templates/);
   });
 
-  it("is the only sidebar control that makes a bot: a group's header has no plus", () => {
-    const html = renderToStaticMarkup(
-      <TooltipProvider>
-        <BotGroupHeader
-          name="Wain"
-          groups={["Wain"]}
-          collapsed={false}
-          rollUp={{ asking: false, unread: false, working: false }}
-          onToggle={() => {}}
-          onRename={() => {}}
-          onUngroup={() => {}}
-        />
-      </TooltipProvider>,
-    );
-    expect(html.match(/<button/g)).toHaveLength(1);
-    expect(html).not.toContain("New bot");
-  });
+
 });
 
 describe("the template gallery", () => {

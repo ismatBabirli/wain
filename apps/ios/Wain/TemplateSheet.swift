@@ -46,6 +46,7 @@ struct TemplateSheet: View {
     let machines: () -> Void
     let added: (UUID, Bot) -> Void
 
+    @State private var space = ""
     @State private var picked: UUID?
     /// The template whose Add is out, which holds every other control.
     @State private var adding: String?
@@ -70,6 +71,9 @@ struct TemplateSheet: View {
             VStack(spacing: Theme.Space.xs) {
                 header
                 machine.padding(.horizontal, Theme.Space.l)
+                BotSpacePicker(selection: $space, allowed: cloud != nil || target.map(store.botSpacesOn) == true)
+                    .disabled(adding != nil)
+                    .padding(.horizontal, Theme.Space.l)
                 VStack(spacing: 0) {
                     ForEach(botTemplates) { t in
                         row(t)
@@ -305,7 +309,7 @@ struct TemplateSheet: View {
         error = nil
         defer { adding = nil; step = nil }
         do {
-            let made = try await store.startCloudBot(name: t.name, avatar: t.avatar, pick: pick, template: t.id) { step = $0 }
+            let made = try await store.startCloudBot(name: t.name, avatar: t.avatar, pick: pick, template: t.id, space: space) { step = $0 }
             let bot = store.bots[made.server]?.first { $0.id == made.bot.id } ?? made.bot
             Analytics.botCreated(template: t.id)
             Haptic.success()
@@ -320,10 +324,12 @@ struct TemplateSheet: View {
     /// `create_template_bot`, and where it fails, a bot from this template with no chat that
     /// appeared during the call: one a lost reply made, opened rather than made twice.
     private func make(_ t: BotTemplate, on at: UUID) async throws -> Bot {
+        let placement = try store.botSpaceArgs(at, space)
         // Read fresh, not from the cache: a bot missing there would read as new.
         let before = Set(try await store.call(at, "list_bots", as: [Bot].self).map(\.id))
         do {
-            return try await store.call(at, "create_template_bot", ["template": .string(t.id), "device": .string(sendingDevice)])
+            let args: [String: JSON] = ["template": .string(t.id), "device": .string(sendingDevice)]
+            return try await store.call(at, "create_template_bot", args.merging(placement) { _, new in new })
         } catch {
             await store.loadBots(at)
             let orphan = (store.bots[at] ?? []).first {

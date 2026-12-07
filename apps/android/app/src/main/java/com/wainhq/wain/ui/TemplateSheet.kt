@@ -64,6 +64,8 @@ import com.wainhq.wain.store.CloudBotStep
 import com.wainhq.wain.store.botCloud
 import com.wainhq.wain.store.cloudBotStepLine
 import com.wainhq.wain.store.refreshCloud
+import com.wainhq.wain.store.botSpaceNames
+import com.wainhq.wain.store.botSpacesBlocked
 import com.wainhq.wain.store.startCloudBot
 import com.wainhq.wain.store.Analytics
 import com.wainhq.wain.store.Store
@@ -130,6 +132,7 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
     // The template whose Add is out, which holds every other control.
     var adding by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    var space by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     val target = connected.firstOrNull { it.id == picked }?.id ?: templateMachine(store.allBots, connected.map { it.id })
     val blocked = if (cloudPick != null) null else store.templatesBlocked(target)
@@ -144,7 +147,7 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
         scope.launch {
             try {
                 cloudPick?.let { (org, sz) ->
-                    val made = store.startCloudBot(t.name, t.avatar, org.id, sz, template = t.id) { step = it }
+                    val made = store.startCloudBot(t.name, t.avatar, org.id, sz, template = t.id, space = space) { step = it }
                     val bot = store.bots[made.server]?.firstOrNull { it.id == made.bot.id } ?: made.bot
                     if (store.connection(made.server)?.welcome?.isApp != true) Analytics.botCreated(t.id)
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -152,7 +155,7 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
                     return@launch
                 }
                 at ?: return@launch
-                val made = make(store, at, t)
+                val made = make(store, at, t, space)
                 store.loadBots(at)
                 // The listed copy: only `list_bots` words the greeting the chat opens on.
                 val bot = store.bots[at]?.firstOrNull { it.id == made.id } ?: made
@@ -186,6 +189,10 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
                 cloud = cloudState, onCloud = onCloud && cloudState != null, org = cloudOrg, size = size,
                 pickCloud = { onCloud = true }, pickOrg = { cloudOrgId = it.id; cloudSize = null }, pickSize = { cloudSize = it },
             )
+            if (adding == null && store.botSpaceNames.isNotEmpty()) {
+                val choices = if (cloudPick != null || target?.let { store.botSpacesBlocked(it) } == null) store.botSpaceNames else emptyList()
+                BotSpacePicker(choices, space, "No space") { space = it }
+            }
             step?.let { s -> adding?.let { id -> botTemplates.firstOrNull { it.id == id } }?.let { t ->
                 Text(cloudBotStepLine(s, t.name, null), Modifier.padding(horizontal = 20.dp),
                     style = Wain.Font.footnote.copy(color = Wain.secondary))
@@ -335,11 +342,12 @@ private fun TemplateRow(t: BotTemplate, large: Boolean, adding: String?, ready: 
  * `create_template_bot`, and where it fails, a bot from this template with no chat that appeared
  * during the call: one a lost reply made, opened rather than made twice.
  */
-private suspend fun make(store: Store, at: String, t: BotTemplate): Bot {
+private suspend fun make(store: Store, at: String, t: BotTemplate, space: String?): Bot {
+    if (space != null) store.botSpacesBlocked(at)?.let { throw WainError(it) }
     // Read fresh, not from the cache: a bot missing there would read as new.
     val before = decodeList<Bot>(store.call(at, "list_bots")).map { it.id }.toSet()
     return try {
-        decodeOrNull<Bot>(store.call(at, "create_template_bot", jsonOf("template" to t.id, "device" to "android")))
+        decodeOrNull<Bot>(store.call(at, "create_template_bot", jsonOf("template" to t.id, "device" to "android", "space" to space)))
             ?: throw WainError("The bot wasn't made.")
     } catch (e: Exception) {
         decodeList<Bot>(runCatching { store.call(at, "list_bots") }.getOrNull()).firstOrNull {

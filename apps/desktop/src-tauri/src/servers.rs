@@ -130,9 +130,8 @@ pub struct ServerInfo {
     /// The server streams its sessions' browsers and lets the reader drive
     /// them (#168). False until it first connects, and from one older.
     pub live_browser: bool,
-    /// The server files its bots under groups (#183). False until it first
-    /// connects, and from one older, whose bots read ungrouped.
-    pub bot_groups: bool,
+    /// The server stores bot space assignments. False until the first welcome.
+    pub bot_spaces: bool,
     /// The server makes a bot from a template (#192). False until it first
     /// connects, and from one older.
     pub bot_templates: bool,
@@ -397,7 +396,7 @@ fn info(conn: &Conn) -> ServerInfo {
         cloud_listed_at: conn.cloud_view.as_ref().map(|(_, at)| *at),
         via: conn.via.as_ref().map(|v| v.parent.clone()),
         live_browser: conn.met.as_ref().is_some_and(|w| w.live_browser.is_some()),
-        bot_groups: conn.met.as_ref().is_some_and(|w| w.bot_groups.is_some()),
+        bot_spaces: conn.met.as_ref().is_some_and(|w| w.bot_spaces.is_some()),
         bot_templates: conn.met.as_ref().is_some_and(|w| w.bot_templates.is_some()),
         alerts: conn.met.as_ref().is_some_and(|w| w.alerts.is_some()),
         kind: kind_of(&conn.saved, conn.met.as_ref()),

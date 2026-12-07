@@ -111,7 +111,7 @@ function cloudServer(id: string, name: string, phase: string, size: string, line
     cloud: false,
     via: null,
     liveBrowser: false,
-    botGroups: true,
+    botSpaces: true,
     botTemplates: true,
     alerts: true,
     kind: "linux",

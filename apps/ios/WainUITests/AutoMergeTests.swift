@@ -108,8 +108,6 @@ final class AutoMergeTests: XCTestCase {
         let deny = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Don’t Allow"]
         if deny.waitForExistence(timeout: 3) { deny.tap() }
         app.tab("Bots")
-        let group = app.buttons["botGroup.Wain ADE"]
-        if group.waitForExistence(timeout: 20), (group.value as? String)?.hasPrefix("collapsed") == true { group.tap() }
         return app
     }
 

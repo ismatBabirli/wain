@@ -169,8 +169,8 @@ struct Welcome: Decodable {
     let app: Bool?
     /// Its sessions' browsers can be watched and driven (#168); absent from a server to update.
     let liveBrowser: Int?
-    /// Its bots take a group (`set_bot_group`, #183); absent from a server to update.
-    let botGroups: Int?
+    /// Its bots can be assigned to a space, absent on older servers.
+    let botSpaces: Int?
     /// `get_integrations` names the Linear workspace and an issue link may open on the issue screen (#191).
     let issueLinks: Int?
     /// It makes a bot from a template (`create_template_bot`, #192); absent from a server to update.
@@ -303,8 +303,10 @@ struct Bot: Codable, Hashable {
     var greeting: [String]? = nil
     /// Its place in the list, set by dragging it in the desktop sidebar; absent while unplaced.
     var order: Int? = nil
-    /// The group it is filed under (#183), matched in any case; absent where ungrouped or from a server before groups.
-    var group: String? = nil
+    var space: String? = nil
+
+    /// Unassigned bots appear in every space.
+    func isInSpace(_ scope: String) -> Bool { scope.isEmpty || space == nil || space == scope }
     /// When it was made, which picks the machine New bot's templates go to; absent from a server before it said.
     var created: String? = nil
     /// The template it was made from (#192), as `wain bot new --template` names it.

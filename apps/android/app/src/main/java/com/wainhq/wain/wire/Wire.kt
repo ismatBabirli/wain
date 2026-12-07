@@ -49,8 +49,8 @@ data class Welcome(
     val app: Boolean? = null,
     /** Its sessions' browsers can be watched and driven (#168); absent from a server to update. */
     val liveBrowser: Int? = null,
-    /** Its bots take a group (`set_bot_group`, #183); absent from a server too old to store one. */
-    val botGroups: Int? = null,
+    /** Its bots can be assigned to a space, absent on older servers. */
+    val botSpaces: Int? = null,
     /** `get_integrations` names the Linear workspace and an issue link may open here (#191); absent, links open in the browser. */
     val issueLinks: Int? = null,
     /** It makes a bot from a template (`create_template_bot`, #192); absent from a server to update. */
@@ -181,15 +181,17 @@ data class Bot(
     val greeting: List<String>? = null,
     /** Its place in the bot list, set by dragging on the desktop. None on a new bot or an older server. */
     val order: Long? = null,
-    /** The group it is filed under (#183): trimmed, absent where ungrouped or on an older server. */
-    val group: String? = null,
+    val space: String? = null,
     /** When it was made, RFC 3339; New bot's sheet picks the machine of the newest (#202). */
     val created: String? = null,
     /** The template it was made from (#192), absent for a blank bot. */
     val template: String? = null,
     /** Whether it may merge PRs itself (`set_bot_auto_merge`, #295); absent where its agent takes no such permission, or the server is older. */
     val autoMerge: Boolean? = null,
-)
+) {
+    /** Unassigned bots appear in every space. */
+    fun isInSpace(scope: String?): Boolean = scope == null || space == null || space == scope
+}
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */
 @Serializable

@@ -59,11 +59,12 @@ pub struct Bot {
     /// sorts after every placed bot, in the order it was listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i64>,
-    /// The group the sidebar files it under (#183), trimmed and never empty.
-    /// A group is only the name its bots share, matched in any case, so no
-    /// list of groups exists to drift from them. `None` is ungrouped.
+    /// Legacy group retained for older clients and CLI requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Exact space name, shared with project tags. Legacy groups never seed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
     /// The template it was made from (#192), as `wain bot new --template`
     /// names it. Its files were copied in once; this only says where from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,7 +356,7 @@ async fn ensure_wain_bot() -> Result<()> {
         // The nub in blue (#1076). What is stored as the welcome only marks
         // the bot as one: `greeting` rebuilds the words on every read.
         let avatar = BotAvatar { shape: "nub".into(), hue: 250.0 };
-        make_bot(WAIN_BOT.into(), Some(avatar), Some(welcome_text(WAIN_BOT, None)), None, None).await?;
+        make_bot(WAIN_BOT.into(), Some(avatar), Some(welcome_text(WAIN_BOT, None)), None, None, None).await?;
     }
     tokio::fs::create_dir_all(bots_dir().await?).await?;
     write_atomic(&marker, "").await?;
@@ -1375,23 +1376,18 @@ fn head_and_newest_within(entries: &[String], head: usize, cap: usize) -> (Vec<S
 /// Makes the folder, both files and the list entry. Both files start empty: the
 /// bot is told its job in its first message and writes it down itself.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn create_bot(name: String, avatar: Option<BotAvatar>, group: Option<String>) -> Result<Bot, Fail> {
-    add_bot(Some(name), avatar, group, None).await
+pub async fn create_bot(name: String, avatar: Option<BotAvatar>, group: Option<String>, space: Option<String>, sink: Sink) -> Result<Bot, Fail> {
+    let bot = add_bot_with_space(Some(name), avatar, group, space, None).await?;
+    sink.emit(BOTS_CHANGED, ()).ok();
+    Ok(bot)
 }
 
-/// Add in the template gallery (#192): the bot made at once from `template`,
-/// named after it and numbered on a clash, with its card's face and no group.
-/// No session starts here: its chat opens on the template's first message, and
-/// the reader's first send starts the agent, as Wain Bot's welcome does. So an
-/// agent that cannot start fails that send, and the retry is another send to
-/// the same bot, never a second bot.
-/// `device` is the phone whose sheet made it, for the count alone.
-#[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn create_template_bot(template: String, device: Option<crate::session::Device>) -> Result<Bot, Fail> {
+/// Makes a template bot whose first user send starts the chat.
+pub async fn create_template_bot(template: String, device: Option<crate::session::Device>, space: Option<String>, sink: Sink) -> Result<Bot, Fail> {
     let found = templates::find(&template)?;
     let avatar = BotAvatar { shape: found.shape.into(), hue: found.hue };
-    let bot = add_bot(None, Some(avatar), None, Some((found, true))).await?;
-    // A remote reader's app counts it instead, as it does `start_bot`.
+    let bot = add_bot_with_space(None, Some(avatar), None, space, Some((found, true))).await?;
+    sink.emit(BOTS_CHANGED, ()).ok();
     if !crate::analytics::client_counts() {
         crate::analytics::bot_created(None, "app", Some(found.id), false, device);
     }
@@ -1410,6 +1406,16 @@ pub async fn add_bot(
     group: Option<String>,
     template: Option<FromTemplate>,
 ) -> Result<Bot, Fail> {
+    add_bot_with_space(name, avatar, group, None, template).await
+}
+
+async fn add_bot_with_space(
+    name: Option<String>,
+    avatar: Option<BotAvatar>,
+    group: Option<String>,
+    space: Option<String>,
+    template: Option<FromTemplate>,
+) -> Result<Bot, Fail> {
     // Wain Bot first, so a new bot taking its name is refused here rather
     // than Wain Bot being made beside it on the next read.
     if let Err(e) = ensure_wain_bot().await {
@@ -1426,7 +1432,7 @@ pub async fn add_bot(
         (None, None) => return Err(anyhow::anyhow!("a bot needs a name").into()),
     };
     let group = spelled(&bots, group.as_deref(), &[]);
-    make_bot(name, avatar, None, group, template).await
+    make_bot(name, avatar, None, group, normalized_space(space), template).await
 }
 
 /// `base`, or the first of "`base` 2", "`base` 3"… no bot here has.
@@ -1563,6 +1569,87 @@ pub async fn set_bot_order(places: std::collections::HashMap<String, i64>, sink:
     sink.emit(BOTS_CHANGED, ()).ok();
     Ok(())
 }
+
+/// A declaration keeps an empty space selectable on clients paired to this server.
+async fn spaces_path() -> Result<PathBuf> {
+    Ok(get_home_app_dir().await?.join("spaces.json"))
+}
+
+/// Reads explicitly declared spaces. Project and bot tags also contribute names.
+pub async fn list_bot_spaces() -> Result<Vec<String>, Fail> {
+    Ok(read_json(&spaces_path().await?).await?)
+}
+
+/// Adds declared names without replacing declarations made on another client.
+pub async fn declare_bot_spaces(names: Vec<String>, sink: Sink) -> Result<(), Fail> {
+    let _guard = BOTS_LOCK.lock().await;
+    let mut spaces = list_bot_spaces().await?;
+    let before = spaces.len();
+    for name in names.into_iter().filter_map(|name| normalized_space(Some(name))) {
+        if !spaces.contains(&name) {
+            spaces.push(name);
+        }
+    }
+    if spaces.len() != before {
+        save_spaces(&spaces).await?;
+        sink.emit(BOT_SPACES_CHANGED, ()).ok();
+    }
+    Ok(())
+}
+
+async fn save_spaces(spaces: &[String]) -> Result<()> {
+    write_atomic(&spaces_path().await?, &serde_json::to_string_pretty(spaces)?).await
+}
+
+fn normalized_space(space: Option<String>) -> Option<String> {
+    space.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+/// Changes only the assignment on the owning server. A move never touches the chat.
+pub async fn set_bot_space(id: String, space: Option<String>, sink: Sink) -> Result<(), Fail> {
+    let _guard = BOTS_LOCK.lock().await;
+    let mut bots = read_list().await?;
+    let bot = bots.iter_mut().find(|bot| bot.id == id).context("no such bot")?;
+    let space = normalized_space(space);
+    if bot.space != space {
+        bot.space = space;
+        save_list(&bots).await?;
+        sink.emit(BOTS_CHANGED, ()).ok();
+    }
+    Ok(())
+}
+
+/// Retags bots and declarations alongside a workspace rename or removal.
+pub async fn retag_bot_space(from: &str, to: Option<String>, sink: &Sink) -> Result<(), Fail> {
+    let _guard = BOTS_LOCK.lock().await;
+    let to = normalized_space(to);
+    let mut bots = read_list().await?;
+    if retag_assignments(&mut bots, from, to.as_deref()) {
+        save_list(&bots).await?;
+        sink.emit(BOTS_CHANGED, ()).ok();
+    }
+    let mut spaces = list_bot_spaces().await?;
+    if let Some(index) = spaces.iter().position(|name| name == from) {
+        spaces.remove(index);
+        if let Some(name) = to.filter(|name| !spaces.contains(name)) {
+            spaces.insert(index, name);
+        }
+        save_spaces(&spaces).await?;
+    }
+    Ok(())
+}
+
+fn retag_assignments(bots: &mut [Bot], from: &str, to: Option<&str>) -> bool {
+    let mut changed = false;
+    for bot in bots.iter_mut().filter(|bot| bot.space.as_deref() == Some(from)) {
+        changed |= bot.space.as_deref() != to;
+        bot.space = to.map(str::to_owned);
+    }
+    changed
+}
+
+/// Refreshes declarations and project tags after a space edit.
+pub const BOT_SPACES_CHANGED: &str = "bot_spaces_changed";
 
 /// Files each bot `ids` names under `group`, or takes it out of its group
 /// where `group` is absent or blank: Move to group, and a group's rename,
@@ -1842,6 +1929,7 @@ async fn make_bot(
     avatar: Option<BotAvatar>,
     welcome: Option<String>,
     group: Option<String>,
+    space: Option<String>,
     template: Option<FromTemplate>,
 ) -> Result<Bot, Fail> {
     let name = name.trim().to_string();
@@ -1870,6 +1958,7 @@ async fn make_bot(
         greeting: Vec::new(),
         order: None,
         group,
+        space,
         template: template.map(|(t, _)| t.id.to_string()),
         opening: template.filter(|(_, opens)| *opens).map(|(t, _)| t.opening.to_string()),
         // Inside a serve call from a counting app, the app reports the create.
@@ -2784,8 +2873,24 @@ fn escape(text: &str, tag: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_groups_do_not_assign_space_and_retag_preserves_bot_identity() {
+        let mut bots: Vec<Bot> = serde_json::from_value(serde_json::json!([
+            { "id": "a", "name": "Work: QA", "created": "", "path": "/a", "order": 4, "group": "Work" },
+            { "id": "b", "name": "Engineer", "created": "", "path": "/b", "order": 2, "space": "Work" },
+            { "id": "c", "name": "Design", "created": "", "path": "/c", "space": "work" },
+        ])).unwrap();
+        assert!(bots[0].space.is_none());
+        assert!(retag_assignments(&mut bots, "Work", Some("Projects")));
+        assert!(retag_assignments(&mut bots, "Projects", None));
+        assert!(!retag_assignments(&mut bots, "Projects", None));
+        assert_eq!(bots[2].space.as_deref(), Some("work"));
+        assert_eq!((&bots[1].id[..], &bots[1].name[..], &bots[1].path[..], bots[1].order), ("b", "Engineer", "/b", Some(2)));
+        assert_eq!(bots[0].group.as_deref(), Some("Work"));
+    }
+
     fn bot() -> Bot {
-        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None, template: None, opening: None, counted_here: false, auto_merge: None }
+        Bot { id: "b".into(), name: "Ops".into(), path: "/h/bots/b".into(), created: String::new(), avatar: None, welcome: None, greeting: Vec::new(), order: None, group: None, space: None, template: None, opening: None, counted_here: false, auto_merge: None }
     }
 
     /// The real file passes over a log in memory, at chunk sizes that cut

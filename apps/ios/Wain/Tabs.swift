@@ -26,7 +26,6 @@ final class Nav {
     var paths: [AppTab: [Route]] = [:]
     var sheet: RootSheet?
     /// New group… or Rename group…, drawn over every tab by the root.
-    var groupPrompt: GroupPrompt?
     /// A composer to focus once it is on screen: Routines' "Ask Wain" opens a bot's field ready to type.
     var focus: SessionKey?
     /// Shows tasks and bots from one machine alone; nil shows every one. Kept on this phone.
