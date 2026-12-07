@@ -185,7 +185,6 @@ export function CloudBaseNotice({
     try {
       const { project } = await request;
       if (setup.current !== request) return;
-      setDue({ repo, org, project: project.id });
       setFeedback(null);
       openProject(project.id);
     } catch (error) {

@@ -5426,7 +5426,8 @@ function App() {
               <BoatUnreachable onConnect={askCloudSettings} />
             ) : cloudTask && cloudPick?.host === "boat" ? (
               <BoatBaseNotice pick={cloudPick} onStart={sendComposer} />
-            ) : cloudTask && cloudPick ? (
+            ) : !settingsOpen && cloudTask && cloudPick ? (
+              // Recheck the project after Settings, where it may have been removed.
               <CloudBaseNotice
                 key={JSON.stringify([composerKey, projectPath, cloudPick.repo, cloudPick.org.id])}
                 repo={cloudPick.repo}
