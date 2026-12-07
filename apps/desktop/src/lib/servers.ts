@@ -108,13 +108,31 @@ export function serverConnected(id: ServerId): boolean {
 /// added, so it never reads as stopped or offline: a send wakes it.
 export const cloudServer = (id: ServerId): boolean => servers.some((s) => s.id === id && s.cloud);
 
+/// A bot's own Wain Cloud machine (#258), "Designer on Cloud": named as
+/// itself, but like a task's machine never offline while paused, since a
+/// send wakes it.
+export const cloudBotServer = (id: ServerId): boolean => servers.some((s) => s.id === id && s.cloudBot);
+
+/// A Wain Cloud machine of either kind, which a send wakes.
+export const wokenBySend = (id: ServerId): boolean => cloudServer(id) || cloudBotServer(id);
+
 /// Where the reader may start something by hand. Not a Wain Cloud machine,
-/// which placement picks, nor one another server relays (#53): that leaves the
+/// which placement picks, nor a bot's own, nor one another server relays (#53): that leaves the
 /// list with its server's last bot task there, taking whatever was started on it.
-export const pickable = (id: ServerId): boolean => !servers.some((s) => s.id === id && (s.cloud || s.via));
+export const pickable = (id: ServerId): boolean => !servers.some((s) => s.id === id && !ownMachine(s));
+
+const ownMachine = (s: ServerInfo): boolean => !s.cloud && !s.cloudBot && !s.via;
+
+/// Every machine a new task can be sent to by hand, This Mac first: each of
+/// `list` that is [`pickable`] and turned on, connected or not, so the picker
+/// draws one that dropped as offline rather than leaving it out (#340).
+export const startServers = (list: ServerInfo[]): ServerId[] => [
+  LOCAL,
+  ...list.filter((s) => s.on && ownMachine(s)).map((s) => s.id),
+];
 
 /// Whether `id` should read as unreachable: not connected, and no cloud machine.
-export const shownOffline = (id: ServerId): boolean => !serverConnected(id) && !cloudServer(id);
+export const shownOffline = (id: ServerId): boolean => !serverConnected(id) && !wokenBySend(id);
 
 /// A remote's connection state; `undefined` for This Mac and a server no
 /// longer listed.
@@ -144,7 +162,7 @@ export function offlineReason(server: ServerInfo): string | null {
 /// `null` for one that is, and for This Mac, whose calls wait out a restart.
 export function offlineLine(id: ServerId): string | null {
   const server = servers.find((s) => s.id === id);
-  if (!server || server.status === "connected" || server.cloud) return null;
+  if (!server || server.status === "connected" || server.cloud || server.cloudBot) return null;
   const reason = offlineReason(server);
   return reason ? `${offlineSubject(server)} · ${reason}` : offlineSubject(server);
 }

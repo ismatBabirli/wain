@@ -72,9 +72,12 @@ final class Store {
     private(set) var transcripts: [SessionKey: Transcript] = [:]
     private(set) var asks: [SessionKey: [AgentEvent]] = [:] { didSet { asksChanged() } }
     private(set) var queued: [SessionKey: [Queued]] = [:]
+    /// Sessions whose newest queued prompt is being taken back.
+    @ObservationIgnored private var cancelling: Set<SessionKey> = []
     /// Counts the phone's own sends per session: a send brings its chat back to the bottom.
     private(set) var sends: [SessionKey: Int] = [:]
     private(set) var boatAlerts: [BoatAlert] = [] { didSet { boatChanged() } }
+    private var declaredBotSpaces: [UUID: [String]] = [:]
     private(set) var projects: [UUID: [Project]] = [:] { didSet { keepList() } }
     /// Each repo's PR marks by branch, as `pr_marks` last answered.
     private(set) var marks: [ProjectKey: [String: PrMark]] = [:]
@@ -122,6 +125,8 @@ final class Store {
     let cloud = CloudModel()
     /// Server sessions' own browsers, watched and driven (#168).
     let browsers = ServerBrowsers()
+    /// Sessions' terminals, and the ones on screen here (#271).
+    let terminals = TerminalHub()
     /// Each server's bots: any server can hold them (#887).
     private(set) var bots: [UUID: [Bot]] = [:] { didSet { keepList() } }
     /// Servers whose index was read since this launch: before that, an empty list
@@ -197,6 +202,7 @@ final class Store {
         }
         for s in servers where s.on { start(s) }
         watchNetwork()
+        terminals.bind(self)
     }
 
     /// One server, read through `read` at every connect rather than the
@@ -206,6 +212,7 @@ final class Store {
         home = s.id
         start(s, read: read, client: "island")
         watchNetwork()
+        terminals.bind(self)
     }
 
     /// The network coming back retries every server at once, rather than each
@@ -747,6 +754,7 @@ final class Store {
         for key in Set(transcripts.keys).union(transcriptErrors.keys).union(opened) where key.server == server { await reload(key) }
         // After the transcripts: a mark costs a `gh` call per repo, missed messages must not wait on it.
         await loadProjects(server)
+        await loadBotSpaces(server)
         await loadMarks(server, force: false)
     }
 
@@ -759,37 +767,39 @@ final class Store {
         await loadPreviews(server)
     }
 
-    /// Whether `server` stores bot groups: one from before #183 answers `set_bot_group` with `unknown command`.
-    func groupsOn(_ server: UUID) -> Bool { connections[server]?.welcome?.botGroups != nil }
+    /// Peers predating bot spaces accept old creates and have no assignment command.
+    func botSpacesOn(_ server: UUID) -> Bool { connections[server]?.welcome?.botSpaces != nil }
 
-    /// Files `list` under `group`, or takes them out of theirs where it is nil: Move to group,
-    /// Remove from group, Ungroup, and a rename, which names every bot in the group. Drawn at
-    /// once; each server is sent its own bots, and one that refuses is read again, which puts
-    /// its bots back (the desktop's `setBotGroup`). Answers whether every server took it.
-    @discardableResult
-    func setBotGroup(_ list: [(server: UUID, bot: Bot)], _ group: String?) async -> Bool {
-        let trimmed = group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let name = trimmed.isEmpty ? nil : trimmed
-        let moved = Dictionary(grouping: list, by: \.server).mapValues { Set($0.map(\.bot.id)) }
-        for (server, ids) in moved {
-            bots[server] = bots[server]?.map { b in
-                guard ids.contains(b.id) else { return b }
-                var b = b
-                b.group = name
-                return b
-            }
+    /// Resolves names from declarations, projects and bot assignments on reachable servers.
+    var botSpaceNames: [String] {
+        let declared = live.flatMap { declaredBotSpaces[$0.id] ?? [] }
+        let tagged = live.flatMap { projects[$0.id] ?? [] }.compactMap(\.space)
+        return Set(declared + tagged + allBots.compactMap(\.bot.space)).sorted()
+    }
+
+    private func loadBotSpaces(_ server: UUID) async {
+        guard botSpacesOn(server) else { return }
+        if let names: [String] = try? await connections[server]?.call("list_bot_spaces") {
+            declaredBotSpaces[server] = names
         }
-        var took = true
-        for (server, ids) in moved {
-            do {
-                let _: JSON = try await call(server, "set_bot_group", ["ids": .array(ids.sorted().map(JSON.string)),
-                                                                      "group": name.map(JSON.string) ?? .null])
-            } catch {
-                took = false
-                await loadBots(server)
-            }
+    }
+
+    /// Changes the assignment on the bot's own connection.
+    func moveBot(_ server: UUID, _ bot: Bot, to space: String?) async {
+        guard bot.space != space else { return }
+        do {
+            let _: JSON = try await call(server, "set_bot_space", ["id": .string(bot.id), "space": space.map(JSON.string) ?? .null])
+            await loadBots(server)
+        } catch {
+            lastError = error.localizedDescription
         }
-        return took
+    }
+
+    /// Refuses an assigned create on an older host before it makes an unassigned bot.
+    func botSpaceArgs(_ server: UUID, _ space: String) throws -> [String: JSON] {
+        guard !space.isEmpty else { return [:] }
+        guard botSpacesOn(server) else { throw WainError("Update \(name(of: server)) to assign its bots to spaces.") }
+        return ["space": .string(space)]
     }
 
     /// Set once the strip under merge cards should stop asking: turned on once, or dismissed.
@@ -886,8 +896,9 @@ final class Store {
         tasks.compactMap { k in items[k]?.hidden == true ? cards(k).first.map { (k, $0) } : nil }
     }
 
-    /// Every card a session is stopped on: permission and question cards, then secret ones.
-    func cards(_ key: SessionKey) -> [AgentEvent] { (asks[key] ?? []) + (secretAsks[key] ?? []) }
+    /// Every card a session is stopped on: permission and question cards, then secret ones,
+    /// names asked together once.
+    func cards(_ key: SessionKey) -> [AgentEvent] { oneCardEach((asks[key] ?? []) + (secretAsks[key] ?? [])) }
 
     /// Whether the session's agent waits on a login card of its own (#168).
     func asksLogin(_ key: SessionKey) -> Bool {
@@ -1467,6 +1478,35 @@ final class Store {
         }
     }
 
+    func codexApprovalOptions(_ server: UUID, cwd: String) async -> CodexApprovalOptions {
+        do {
+            return try await call(server, "codex_approval_options", ["cwd": .string(cwd)])
+        } catch {
+            return .unavailable(error.localizedDescription)
+        }
+    }
+
+    func setCodexApproval(_ key: SessionKey, choice: Bool?) async throws {
+        do {
+            let _: JSON = try await call(key.server, "set_codex_approval", [
+                "sessionId": .string(key.id), "choice": choice.map(JSON.bool) ?? .null,
+            ])
+        } catch where CodexApprovalOptions.keepsLegacyAuto(choice, error: error.localizedDescription) {
+            // The next reply carries Auto in the base permissionMode field.
+        }
+    }
+
+    /// Checks the actual destination's policy before starting a new task.
+    func sendNewTask(_ server: UUID, _ args: [String: JSON], timeout: Duration = .seconds(60)) async throws -> SendOutcome {
+        var args = args
+        if args["harness"] == .string("codex"), let cwd = args["cwd"]?.string,
+           let mode = args["permissionMode"]?.string, mode == "auto" || mode == "manual" {
+            let options = await codexApprovalOptions(server, cwd: cwd)
+            args["codexAutoReview"] = try options.reviewForStart(mode: mode, requested: args["codexAutoReview"])
+        }
+        return try await call(server, "send_msg", args, timeout: timeout)
+    }
+
     /// Sends a prompt carrying the session's own recorded settings back, so
     /// `send_msg` finds nothing changed and respawns nothing. They are read
     /// fresh first: another client moving the model broadcasts nothing, and a
@@ -1584,6 +1624,32 @@ final class Store {
         }
     }
 
+    /// Takes back the newest queued prompt and puts its words back in the composer, after whatever is typed there.
+    func cancelQueued(_ key: SessionKey) async {
+        // One at a time: a second tap before the answer would take back the next prompt too.
+        guard cancelling.insert(key).inserted else { return }
+        defer { cancelling.remove(key) }
+        do {
+            let cancelled = try await call(key.server, "cancel_queued", ["sessionId": .string(key.id)], as: Queued?.self)
+            // Nothing to take back: the flush won, or the queue died with its child. The bubble is drawn for nothing.
+            guard let cancelled else { queued[key] = nil; return }
+            queued[key]?.removeAll { $0.id == cancelled.id }
+            let before = drafts[key] ?? ""
+            drafts[key] = before.isEmpty ? cancelled.text : before + "\n" + cancelled.text
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// The auto-continue after a usage limit, off or back on. `session_changed` redraws the line.
+    func setAutoContinue(_ key: SessionKey, on: Bool) async {
+        do {
+            _ = try await call(key.server, "set_auto_continue", ["sessionId": .string(key.id), "on": .bool(on)], as: JSON.self)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     func respond(_ key: SessionKey, requestId: String, optionId: String) async {
         do {
             _ = try await connections[key.server]?.call("respond_permission", [
@@ -1636,6 +1702,7 @@ final class Store {
 
     private func handle(_ server: UUID, _ name: String, _ data: Data) {
         browsers.handle(server, name, data, connection: connections[server])
+        terminals.handle(server, name, data, connection: connections[server])
         let decoder = JSONDecoder()
         switch name {
         case "agent_event":
@@ -1643,6 +1710,8 @@ final class Store {
             apply(SessionKey(server: server, id: e.sessionId), e)
         case "live_state":
             guard let live = try? decoder.decode(EventFrame<LiveState>.self, from: data).payload else { return }
+            // `agent_sign_in` is never logged, so one sent while this socket was down is gone.
+            Task { await recheckSignIns(server) }
             // Replaces what is held: a card answered while the socket was down goes.
             for key in asks.keys where key.server == server { asks[key] = nil }
             for key in tasks.keys where key.server == server { tasks[key] = nil }
@@ -1717,6 +1786,11 @@ final class Store {
             cloneProgress[server, default: [:]][p.slug] = p.line
         case "host_changed":
             linksMayHaveMoved()
+        case "bot_spaces_changed":
+            Task {
+                await loadBotSpaces(server)
+                await loadProjects(server)
+            }
         case "bots_changed":
             Task { await loadBots(server) }
         case "drafts_changed":
@@ -1733,6 +1807,10 @@ final class Store {
         case "cloud_task_step":
             guard let step = try? decoder.decode(EventFrame<CloudStepEvent>.self, from: data).payload else { return }
             cloud.heard(step)
+        case "agent_sign_in":
+            guard let ended = try? decoder.decode(EventFrame<SignInEnded>.self, from: data).payload,
+                  let start = cloud.starts[ended.sessionId], start.harness == ended.harness else { return }
+            signInEnded(start, signedIn: ended.state == "signed_in", keepTerminal: ended.state == "failed")
         case "session_created", "session_changed":
             guard let item = try? decoder.decode(EventFrame<SessionItem>.self, from: data).payload,
                   !deleted.contains(SessionKey(server: server, id: item.sessionId)) else { return }
@@ -1935,7 +2013,7 @@ extension Store {
                 let placed: PlacedCloudTask = try await call(start.server, "place_cloud_task", [
                     "repo": .string(start.repo), "org": JSON(start.org), "size": .string(start.size),
                     "task": .string(start.title), "agent": .string(start.harness), "sessionId": .string(start.id),
-                    "device": .string(sendingDevice),
+                    "device": .string(sendingDevice), "host": JSON(start.host),
                 ], timeout: .seconds(900))
                 start.placed = placed
                 start.move(.machine, .done)
@@ -1955,8 +2033,15 @@ extension Store {
             let made: SessionItem? = (try? await c.call("get_session_by_id", ["sessionId": .string(start.id), "turns": 0])) ?? nil
             if let made {
                 created(target, made)
+            } else if await signInOf(target, start.harness)?.needed == true {
+                // The agent's own sign-in waits on the reader (#257): the message stays held
+                // under the card, rather than the machine refusing the send.
+                start.move(.agent, .done)
+                if start.signIn != .declined { start.signIn = .needed }
+                start.signInError = nil
+                return
             } else {
-                let outcome: SendOutcome = try await c.call("send_msg", start.picks.merging([
+                let outcome = try await sendNewTask(target, start.picks.merging([
                     "sessionId": .string(start.id),
                     "prompt": .string(start.prompt),
                     "attachmentPaths": [],
@@ -1972,6 +2057,8 @@ extension Store {
                 if let item = outcome.snapshot { created(target, item) }
             }
             start.move(.agent, .done)
+            start.signIn = nil
+            start.signInTerminal = nil
             start.landed = SessionKey(server: target, id: start.id)
             Task { await cloud.loadMachines(self) }
         } catch {
@@ -1979,8 +2066,159 @@ extension Store {
         }
     }
 
+    // MARK: Agent sign-in (#257)
+
+    /// How `harness` signs in on `machine` now, or nil where that can't be read: a status
+    /// that can't be read asks nothing, and the machine refuses the send itself if it must.
+    private func signInOf(_ machine: UUID, _ harness: String) async -> AgentSignIn? {
+        guard CloudText.signInName(harness) != nil,
+              let all: [AgentSignIn] = try? await call(machine, "cloud_agent_sign_ins", timeout: .seconds(30)) else { return nil }
+        return all.first { $0.harness == harness }
+    }
+
+    /// The server a placed start's machine is, reached through the relay.
+    func cloudTarget(_ start: CloudStart) -> UUID? { start.placed.map { relayedId(start.server, $0.machine) } }
+
+    /// Sign in with Claude (or ChatGPT): starts the agent's own login on the machine, in a
+    /// private terminal that opens full screen, and answers Claude's page for the browser.
+    /// An agent signed in already sends the message. How it ends arrives as `agent_sign_in`.
+    func startCloudSignIn(_ start: CloudStart) async -> URL? {
+        guard let placed = start.placed else { return nil }
+        let machine = relayedId(start.server, placed.machine)
+        start.signIn = .signingIn
+        start.signInError = nil
+        do {
+            let got: SignInStarted = try await call(machine, "cloud_agent_sign_in", [
+                "harness": .string(start.harness), "sessionId": .string(start.id),
+            ], timeout: .seconds(60))
+            guard let terminal = got.terminal else {
+                await runCloudStart(start)
+                return nil
+            }
+            terminals.adopt(machine, terminal)
+            start.signInTerminal = terminal.id
+            return got.url.flatMap(URL.init(string:))
+        } catch {
+            start.signIn = .needed
+            start.signInError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// The card's ×: no sign-in now. The message keeps waiting; the machine ends a login
+    /// under way and counts the decline.
+    func declineCloudSignIn(_ start: CloudStart) {
+        start.signIn = .declined
+        start.signInError = nil
+        start.signInTerminal = nil
+        guard let placed = start.placed else { return }
+        let machine = relayedId(start.server, placed.machine)
+        Task { let _: JSON? = try? await call(machine, "cloud_agent_sign_in_cancel", ["harness": .string(start.harness)]) }
+    }
+
+    /// A login ended: signed in sends the held message, anything else puts the card back.
+    /// `keepTerminal` for a failed login, whose terminal the server leaves up to read why.
+    private func signInEnded(_ start: CloudStart, signedIn: Bool, keepTerminal: Bool = false) {
+        guard start.signIn == .signingIn else { return }
+        if !keepTerminal { start.signInTerminal = nil }
+        if signedIn { Task { await runCloudStart(start) } } else { start.signIn = .needed }
+    }
+
+    /// A connect to `machine`: asks again for each start there still signing in.
+    private func recheckSignIns(_ machine: UUID) async {
+        for start in cloud.starts.values where start.signIn == .signingIn {
+            guard let placed = start.placed, relayedId(start.server, placed.machine) == machine,
+                  let now = await signInOf(machine, start.harness), start.signIn == .signingIn else { continue }
+            // Can't tell a failed login from a gone one here; a terminal the server ended closes itself.
+            if now.way != nil { signInEnded(start, signedIn: true) } else if !now.signingIn { signInEnded(start, signedIn: false, keepTerminal: true) }
+        }
+    }
+
     private func cloudFailed(_ start: CloudStart, _ error: Error) {
         start.move(start.current, .failed)
         start.failure = start.failure ?? error.localizedDescription
     }
+
+    /// A bot's own Cloud machine (#258), by the server its chat is on: the account server's
+    /// row for it, which `drop_cloud_bot` takes, and its `cloud_machines` id.
+    func cloudBot(of server: UUID) -> (via: Via, machine: String)? {
+        guard let via = servers.first(where: { $0.id == server })?.via,
+              let m = shared[via.parent]?.first(where: { $0.id == via.machine }), m.bot == true, let cloud = m.cloud
+        else { return nil }
+        return (via, cloud)
+    }
+
+    /// The server a bot on Cloud's chat is on, by its machine's id, for Settings' Bots section.
+    func serverOfCloudBot(_ machine: String) -> UUID? {
+        for (parent, list) in shared {
+            guard let m = list.first(where: { $0.bot == true && $0.cloud == machine }) else { continue }
+            let id = relayedId(parent, m.id)
+            if servers.contains(where: { $0.id == id }) { return id }
+        }
+        return nil
+    }
+
+    /// New bot on Cloud: its machine made and saved by the account's server, the bot made there
+    /// through the relay, then for a blank bot its chat started on `start`. A template bot's chat
+    /// starts with its first message. A failure deletes the machine, which a retry makes again.
+    func startCloudBot(name: String, avatar: BotAvatar, pick: BotCloudPick, template: String? = nil, space: String = "",
+                       start: ((Bot) -> [String: JSON])? = nil,
+                       step: (CloudBotStep) -> Void) async throws -> (server: UUID, bot: Bot, chat: SessionItem?) {
+        guard let account = cloud.server else { throw WainError("Wain Cloud isn't reachable right now.") }
+        step(.machine)
+        let made: StartedCloudBot = try await call(account, "start_cloud_bot", [
+            "name": .string(name), "avatar": avatar.json, "org": .string(pick.org.id), "size": .string(pick.size),
+            "device": .string(sendingDevice),
+        ], timeout: .seconds(900))
+        do {
+            step(.copy)
+            await loadShared(account)
+            let target = relayedId(account, made.server)
+            try await waitConnected(target, for: .seconds(120))
+            let args = template.map { ["template": JSON.string($0), "device": .string(sendingDevice)] }
+                ?? ["name": .string(name), "avatar": avatar.json]
+            let placement = try botSpaceArgs(target, space)
+            let bot: Bot = try await call(target, template == nil ? "create_bot" : "create_template_bot",
+                                          args.merging(placement) { _, new in new })
+            await loadBots(target)
+            step(.agent)
+            var chat: SessionItem?
+            if let start {
+                chat = try await call(target, "start_bot", start(bot), as: SessionItem.self)
+                if let chat { created(target, chat) }
+            }
+            Task { await cloud.loadMachines(self) }
+            return (target, bot, chat)
+        } catch {
+            let _: JSON? = try? await call(account, "drop_cloud_bot", ["server": .string(made.server)])
+            await loadShared(account)
+            throw error
+        }
+    }
+
+    /// Deletes a bot on Cloud: the bot, then its machine and the account server's row for it.
+    /// Its machine goes either way, so a machine asleep or already gone is no reason to stop.
+    func deleteCloudBot(_ server: UUID, _ bot: Bot, via: Via) async -> Bool {
+        let _: JSON? = try? await call(server, "delete_bot", ["id": .string(bot.id)], timeout: .seconds(20))
+        do {
+            let _: JSON = try await call(via.parent, "drop_cloud_bot", ["server": .string(via.machine)])
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+        bots[server] = nil
+        await loadShared(via.parent)
+        return true
+    }
+
+    /// Drops the account server's row for a bot whose Cloud machine is already deleted.
+    func removeCloudBot(_ server: UUID) async throws {
+        guard let via = servers.first(where: { $0.id == server })?.via else { return }
+        let _: JSON = try await call(via.parent, "drop_cloud_bot", ["server": .string(via.machine)])
+        bots[server] = nil
+        await loadShared(via.parent)
+    }
 }
+
+/// How far a bot on Cloud's start got, for the sheet's words.
+enum CloudBotStep { case machine, copy, agent }

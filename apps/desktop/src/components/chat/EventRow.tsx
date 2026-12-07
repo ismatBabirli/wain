@@ -3,6 +3,8 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { LogIn } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
+import { SignedInLine, SignInGlyph } from "@/components/chat/CloudStart";
+import CloudBotLineRow from "@/components/chat/CloudBotLine";
 import Reasoning from "@/components/chat/Reasoning";
 import ToolCall from "@/components/chat/ToolCall";
 import UserMessage from "@/components/chat/UserMessage";
@@ -10,17 +12,21 @@ import FileEdits from "@/components/chat/FileEdits";
 import IssueCard from "@/components/chat/IssueCard";
 import MergeCard from "@/components/chat/MergeCard";
 import NotifySetLine from "@/components/chat/NotifySetLine";
+import TerminalCommandRow from "@/components/chat/TerminalCommandRow";
 import { PartyChip, type Party } from "@/components/chat/PartyChip";
 import { useSecretParties } from "@/hooks/useSecretParties";
 import { compactTokens, resetTime } from "@/lib/format";
 import { isModClick } from "@/lib/platform";
+import { cloudLineKind } from "@/lib/cloudBots";
 import { lostParts } from "@/lib/cloudGithub";
 import { restartLine } from "@/lib/restartCut";
 import { cloudServer, serverName } from "@/lib/servers";
-import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer } from "@/lib/transcript";
+import { drawsFailure, drawsLoginAnswer, drawsSecretAnswer, drawsSignInAnswer } from "@/lib/transcript";
 import { invoke, LOCAL, serverOfSession } from "@/lib/transport";
 import { cn } from "@/lib/utils";
-import type { AgentEvent, Bot, FileEdit, SecretTask, ToolResult } from "@/types/events";
+import { SIGN_IN_NAME } from "@/lib/cloudAccounts";
+import { AGENT_LABELS } from "@/lib/model";
+import type { AgentEvent, Bot, FileEdit, Harness, SecretTask, ToolResult } from "@/types/events";
 
 /// A quiet single line for the events that are context rather than content.
 function Notice({
@@ -195,6 +201,23 @@ function SecretKey() {
   return <KeyIcon className="mr-1 size-3.5 shrink-0" aria-hidden />;
 }
 
+/// How a bot's Cloud sign-in card closed, in its chat: started, or declined.
+export function TaskSignInLine({ harness, outcome, task }: { harness: Harness; outcome: string; task: SecretTask }) {
+  const parties = useSecretParties();
+  const name = SIGN_IN_NAME[harness] ?? AGENT_LABELS[harness];
+  const chip = <SecretChip party={{ id: task.sessionId, title: task.title, machine: task.machine }} open={parties.open} />;
+  return (
+    <div className="flex max-w-full items-center gap-0.5 self-start text-ui text-muted-foreground">
+      <SignInGlyph className="mr-1 size-3.5" />
+      <span className="shrink-0">
+        {outcome === "declined" ? `Didn't sign in to ${name} for` : outcome === "failed" ? "Couldn't start" : `Signed in to ${name} ·`}
+      </span>
+      {chip}
+      {outcome === "started" && <span className="shrink-0">started</span>}
+    </div>
+  );
+}
+
 function SecretChip({ party, open }: { party: Party; open: (party: Party, alone: boolean) => void }) {
   return <PartyChip parties={[party]} onClick={(e) => open(party, isModClick(e))} />;
 }
@@ -272,6 +295,21 @@ export default function EventRow({
     case "tool_call_completed":
       return null;
 
+    case "terminal_command":
+      return (
+        <TerminalCommandRow
+          sessionId={event.sessionId}
+          terminalId={payload.terminalId}
+          terminalName={payload.terminal}
+          command={payload.command}
+          ended={resultByCallId.get(payload.commandId)}
+        />
+      );
+
+    // Joined into its `terminal_command` row by `buildTranscript`.
+    case "terminal_command_ended":
+      return null;
+
     // Drawn by the `tool_call_started` row it belongs to, via `editsByCallId`
     // — the same bargain `tool_call_completed` makes. A patch with no call to
     // hang off still draws, since losing the diff is worse than a stray row.
@@ -344,11 +382,27 @@ export default function EventRow({
         <LoginAnswer sessionId={event.sessionId} site={payload.site} outcome={payload.outcome} task={payload.task} />
       ) : null;
 
-    case "notice":
-      return <Notice wrap>{payload.text}</Notice>;
+    // The card itself is drawn under the transcript, as a login card is.
+    case "agent_sign_in_requested":
+      return null;
+
+    case "agent_sign_in_answered":
+      return drawsSignInAnswer(payload.outcome) ? (
+        <TaskSignInLine harness={payload.harness} outcome={payload.outcome} task={payload.task} />
+      ) : null;
+
+    case "notice": {
+      // A bot's Cloud machine says why it waits, skipped a routine or will
+      // be deleted (#258), each line with its mark.
+      const kind = cloudLineKind(payload.text);
+      return kind ? <CloudBotLineRow line={{ kind, text: payload.text }} /> : <Notice wrap>{payload.text}</Notice>;
+    }
 
     case "cloud_github_lost":
       return <CloudGithubLost repo={payload.repo} reason={payload.reason} message={payload.message} />;
+
+    case "agent_signed_in":
+      return <SignedInLine harness={payload.harness} />;
 
     case "notify_set":
       return (

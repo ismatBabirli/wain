@@ -6,12 +6,13 @@
 //!   spawn takes it through its environment ([`apply`]); Codex, whose
 //!   app-server reads no key from there, takes it over its own wire with its
 //!   credential store held in memory ([`codex_key`]).
-//! - **The agent's own sign-in**, run here for the user ([`sign_in`]): Wain
-//!   starts the agent's login, passes out its link and, for a device code, the
-//!   code the user types at the provider, and passes in the one line Claude
-//!   Code asks back for. The credential it ends in stays in the agent's own
-//!   store on this machine's disk and goes when the machine goes. Nothing the
-//!   login shows or is sent is logged, or kept past the login.
+//! - **The agent's own sign-in**, run here for the user ([`sign_in`]) in a
+//!   private terminal in the task's own tab row: the user reads the login,
+//!   clicks its link and types its code there, as on any machine of their
+//!   own. Wain reads its output only as far as Claude's link, which the app
+//!   opens, and nothing typed into it. The terminal keeps nothing on disk and
+//!   the agent never sees it. The credential the login ends in stays in the
+//!   agent's own store on this machine's disk and goes when the machine goes.
 //!
 //! The same answer carries the env the task's Cloud project sets (#259),
 //! which every agent spawn takes beside the keys.
@@ -22,13 +23,10 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex};
 
 /// Where the control plane leaves its address and this machine's secret.
 const CLOUD_FILE: &str = "cloud.json";
@@ -83,6 +81,11 @@ static AGENTS: [Agent; 2] = [
         hosts: &["openai.com", "chatgpt.com"],
     },
 ];
+
+/// The name an agent's sign-in card uses: "Claude", "Codex".
+pub fn sign_in_name(harness: Harness) -> &'static str {
+    AGENTS.iter().find(|a| a.harness == harness).map_or(harness.label(), |a| a.name)
+}
 
 fn agent_of(harness: Harness) -> Result<&'static Agent, String> {
     AGENTS
@@ -237,9 +240,15 @@ fn hold(env: HashMap<String, String>, project: HashMap<String, String>) {
     *PROJECT.write().unwrap_or_else(|e| e.into_inner()) = project;
 }
 
-/// Keeps the keys current for the life of the server. Started on a Wain Cloud
+/// The server's sink, for starting held tasks (`cloud_held`) from a read
+/// that has none. Set by [`keep_keys`].
+static SINK: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
+
+/// Keeps the keys current for the life of the server, and starts the tasks
+/// held here once a key lets their agent sign in. Started on a Wain Cloud
 /// machine alone.
-pub async fn keep_keys() {
+pub async fn keep_keys(sink: Sink) {
+    let _ = SINK.set(sink.clone());
     let mut every = tokio::time::interval(REFRESH_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Said once per change. The error names the URL and a status, never a key.
@@ -254,6 +263,7 @@ pub async fn keep_keys() {
             eprintln!("[cloud] agent keys: {said}");
             last = said;
         }
+        crate::cloud_held::release(&sink).await;
     }
 }
 
@@ -276,26 +286,29 @@ pub struct AgentSignIn {
     way: Option<Way>,
     /// A sign-in is under way, waiting on the user.
     signing_in: bool,
+    /// A new task would be refused for it: no key held, and signed out here.
+    needed: bool,
 }
 
 /// How `agent` signs in here now: a key held wins, then the agent's own word.
-/// `None` both where it is signed out and where it could not be asked.
-async fn way(agent: &Agent) -> Option<Way> {
-    if key(agent.env).is_some() {
-        return Some(Way::Key);
-    }
-    (crate::accounts::signed_in(agent.harness).await == Some(true)).then_some(Way::Machine)
+/// The status where it could not be asked is `None` both ways.
+async fn sign_in_of(agent: &Agent, signing_in: bool) -> AgentSignIn {
+    let held = key(agent.env).is_some();
+    let signed = if held { None } else { crate::accounts::signed_in(agent.harness).await };
+    let way = if held { Some(Way::Key) } else { (signed == Some(true)).then_some(Way::Machine) };
+    AgentSignIn { harness: agent.harness, way, signing_in, needed: signed == Some(false) }
 }
 
 /// `cloud_agent_sign_ins`: how Claude Code and Codex sign in on this machine.
 pub async fn sign_ins() -> Result<Vec<AgentSignIn>, String> {
     machine().await.ok_or(NOT_CLOUD)?;
     let _ = refresh().await;
+    // A key added from a bot's card is read here first (`check_cloud_sign_in`).
+    if let Some(sink) = SINK.get().cloned() {
+        tokio::spawn(async move { crate::cloud_held::release(&sink).await });
+    }
     let running: Vec<Harness> = RUNNING.lock().await.iter().map(|r| r.harness).collect();
-    Ok(futures_util::future::join_all(AGENTS.iter().map(|agent| async {
-        AgentSignIn { harness: agent.harness, way: way(agent).await, signing_in: running.contains(&agent.harness) }
-    }))
-    .await)
+    Ok(futures_util::future::join_all(AGENTS.iter().map(|agent| sign_in_of(agent, running.contains(&agent.harness)))).await)
 }
 
 const NOT_CLOUD: &str = "This machine isn't on Wain Cloud.";
@@ -325,33 +338,44 @@ pub async fn refusal(harness: Harness) -> Option<String> {
     ))
 }
 
-/// What the user needs to finish an agent's sign-in: the provider's page, and
-/// for a device code the code to enter there.
-#[derive(Debug, Clone, Serialize)]
+/// What a task's card needs once an agent's sign-in starts: the private
+/// terminal it runs in, which the app puts in the task's own Terminal tab,
+/// and for Claude the link its page opens at. No terminal where the agent is
+/// signed in here already, as after a drop that hid how a login ended.
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignIn {
-    url: String,
-    code: Option<String>,
+    terminal: Option<crate::terminal::TerminalInfo>,
+    url: Option<String>,
 }
 
 /// An agent's login waiting on the user, one per agent.
 struct Running {
     harness: Harness,
-    id: u64,
-    shown: SignIn,
-    /// Claude Code's prompt for the code its page shows; Codex takes none.
-    stdin: Option<ChildStdin>,
+    term: Arc<crate::terminal::Term>,
+    url: Option<String>,
     stop: oneshot::Sender<()>,
 }
 
-static RUNNING: Mutex<Vec<Running>> = Mutex::const_new(Vec::new());
-static NEXT: AtomicU64 = AtomicU64::new(1);
+impl Running {
+    fn shown(&self) -> SignIn {
+        SignIn { terminal: Some(self.term.info()), url: self.url.clone() }
+    }
+}
 
-/// `cloud_agent_sign_in {harness}`: starts the agent's own sign-in here and
-/// answers its link, and its device code where it has one. One already
-/// waiting answers the same, so a client that dropped and came back finds it
-/// as it left it. How it ends arrives as `agent_sign_in`, never logged.
-pub async fn sign_in(harness: Harness, sink: Sink) -> Result<SignIn, String> {
+static RUNNING: Mutex<Vec<Running>> = Mutex::const_new(Vec::new());
+
+/// Sessions whose agent was signed in here for them, until their first
+/// prompt logs "Signed in".
+static SIGNED_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `cloud_agent_sign_in {harness, sessionId}`: starts the agent's own login
+/// here, in a private terminal in that task's tab row, and answers it. The
+/// reader signs in there: Wain reads the login's output only up to Claude's
+/// link, which the app opens, and nothing typed into it. One already waiting
+/// answers the same, so a client that dropped and came back finds it as it
+/// left it. How it ends arrives as `agent_sign_in`, never logged.
+pub async fn sign_in(harness: Harness, session_id: String, sink: Sink) -> Result<SignIn, String> {
     let agent = agent_of(harness)?;
     machine().await.ok_or(NOT_CLOUD)?;
     let _ = refresh().await;
@@ -359,92 +383,65 @@ pub async fn sign_in(harness: Harness, sink: Sink) -> Result<SignIn, String> {
         return Err(format!("{} here signs in with your {} API key.", harness.label(), agent.provider));
     }
     if let Some(r) = RUNNING.lock().await.iter().find(|r| r.harness == harness) {
-        return Ok(r.shown.clone());
+        return Ok(r.shown());
+    }
+    if crate::accounts::signed_in(harness).await == Some(true) {
+        return Ok(SignIn { terminal: None, url: None });
     }
     let bin = crate::binpath::agent_binary(harness).await;
     if !bin.is_absolute() {
         return Err(format!("{} isn't installed on this machine.", harness.label()));
     }
-    let mut command = crate::binpath::command(&bin);
-    command
-        .args(agent.login)
-        .env("PATH", crate::harness::agent_path(&bin))
-        // There is no browser here to open: the link is the user's to open.
-        .env("BROWSER", "true")
-        .env("NO_COLOR", "1")
-        .stdin(if agent.device_code { Stdio::null() } else { Stdio::piped() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("couldn't start {}'s sign-in: {e}", harness.label()))?;
-    let (tx, mut lines) = mpsc::unbounded_channel();
-    if let Some(out) = child.stdout.take() {
-        tokio::spawn(forward(out, tx.clone()));
-    }
-    if let Some(err) = child.stderr.take() {
-        tokio::spawn(forward(err, tx));
-    }
-    let shown = match tokio::time::timeout(SIGN_IN_START, shown_in(agent, &mut lines)).await {
-        Ok(Some(shown)) => shown,
-        // The login exited, or never showed a link. What it printed stays unread.
-        _ => {
-            tokio::spawn(crate::harness::wind_down::wind_down(child, crate::harness::wind_down::EXIT_GRACE));
-            return Err(format!("{} couldn't start its sign-in. Try again in a moment.", harness.label()));
-        }
+    let mut program = portable_pty::CommandBuilder::new(&bin);
+    program.args(agent.login);
+    program.env("PATH", crate::harness::agent_path(&bin));
+    // There is no browser here: Claude's link is the reader's to open.
+    program.env("BROWSER", "true");
+    let home = std::env::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+    let term = crate::terminal::open_private(&session_id, &home, program)
+        .await
+        .map_err(|e| format!("couldn't start {}'s sign-in: {e:#}", harness.label()))?;
+    let url = if agent.device_code {
+        None
+    } else {
+        // An empty answer where it ends or shows none: the terminal says why.
+        tokio::time::timeout(SIGN_IN_START, term.watch(|bytes, ended| if ended.is_some() { Some(None) } else { link_of(bytes, agent.hosts).map(Some) }))
+            .await
+            .ok()
+            .flatten()
     };
-    // Nothing more is read: the pipes are still drained, and the lines dropped.
-    drop(lines);
     let mut running = RUNNING.lock().await;
     // Two clients asking at once: the first login to show stands.
     if let Some(r) = running.iter().find(|r| r.harness == harness) {
-        tokio::spawn(crate::harness::wind_down::wind_down(child, crate::harness::wind_down::EXIT_GRACE));
-        return Ok(r.shown.clone());
+        let _ = crate::terminal::end(&term.id).await;
+        return Ok(r.shown());
     }
     let (stop, stopped) = oneshot::channel();
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    running.push(Running { harness, id, shown: shown.clone(), stdin: child.stdin.take(), stop });
-    tokio::spawn(watch(agent, id, child, stopped, sink));
+    let r = Running { harness, term: term.clone(), url, stop };
+    let shown = r.shown();
+    running.push(r);
+    tokio::spawn(watch(agent, term, session_id, stopped, sink));
     Ok(shown)
 }
 
-/// Reads a login's output for its link and code, and nothing past them.
-/// `None` where it ends first.
-async fn shown_in(agent: &Agent, lines: &mut mpsc::UnboundedReceiver<String>) -> Option<SignIn> {
-    let mut url: Option<String> = None;
-    while let Some(line) = lines.recv().await {
-        let line = strip_ansi(&line);
-        let Some(found) = &url else {
-            url = link_in(&line, agent.hosts);
-            if !agent.device_code && url.is_some() {
-                return Some(SignIn { url: url.take()?, code: None });
-            }
-            continue;
-        };
-        if let Some(code) = device_code(&line) {
-            return Some(SignIn { url: found.clone(), code: Some(code) });
-        }
-    }
-    None
-}
-
-/// Passes a pipe's lines on until it closes, dropping each once nobody reads,
-/// so a login never blocks on a full pipe. Bytes, not UTF-8 lines, so one
-/// odd byte can't end the drain.
-async fn forward(pipe: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
-    let mut reader = BufReader::new(pipe);
-    let mut buf = Vec::new();
-    while matches!(reader.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
-        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-        buf.clear();
-    }
+/// The first link to one of `hosts` on a whole line of a login's output, so
+/// a line still arriving is never taken for a shorter link.
+fn link_of(bytes: &[u8], hosts: &[&str]) -> Option<String> {
+    let text = crate::terminal::text::plain(bytes);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    lines.pop();
+    lines.into_iter().find_map(|line| link_in(line, hosts))
 }
 
 /// Waits for a login to end, or to be called off, and says how it went: to
-/// every client as `agent_sign_in`, and to the control plane as a count.
-async fn watch(agent: &'static Agent, id: u64, mut child: Child, stopped: oneshot::Receiver<()>, sink: Sink) {
+/// every client as `agent_sign_in`, and to the control plane as a count. One
+/// that signed in or was called off takes its terminal with it, and what it
+/// showed; a failed one stays on screen, read-only, saying why.
+async fn watch(agent: &'static Agent, term: Arc<crate::terminal::Term>, session_id: String, stopped: oneshot::Receiver<()>, sink: Sink) {
     let state = tokio::select! {
-        status = child.wait() => {
+        code = term.watch(|_, ended| ended.map(|e| e.code)) => {
             // Its own word on top of its exit, where it can be asked.
-            if status.is_ok_and(|s| s.success()) && crate::accounts::signed_in(agent.harness).await != Some(false) {
+            if code == Some(0) && crate::accounts::signed_in(agent.harness).await != Some(false) {
                 "signed_in"
             } else {
                 "failed"
@@ -453,33 +450,27 @@ async fn watch(agent: &'static Agent, id: u64, mut child: Child, stopped: onesho
         _ = stopped => "cancelled",
         _ = tokio::time::sleep(SIGN_IN_LIFE) => "expired",
     };
-    if matches!(state, "cancelled" | "expired") {
-        crate::harness::wind_down::wind_down(child, crate::harness::wind_down::EXIT_GRACE).await;
+    RUNNING.lock().await.retain(|r| !Arc::ptr_eq(&r.term, &term));
+    if state != "failed" {
+        let _ = crate::terminal::end(&term.id).await;
     }
-    RUNNING.lock().await.retain(|r| r.id != id);
-    let _ = sink.emit("agent_sign_in", json!({ "harness": agent.harness, "state": state }));
+    if state == "signed_in" {
+        SIGNED_FOR.lock().unwrap_or_else(|e| e.into_inner()).push(session_id.clone());
+    }
+    let _ = sink.emit("agent_sign_in", json!({ "harness": agent.harness, "state": state, "sessionId": session_id }));
     if state == "signed_in" {
         report(agent, "signed_in").await;
+        crate::cloud_held::release(&sink).await;
     }
 }
 
-/// `cloud_agent_sign_in_code {harness, code}`: the code Claude's page showed,
-/// typed into Claude Code's own prompt. Passed through, never kept or logged.
-pub async fn sign_in_code(harness: Harness, code: String) -> Result<(), String> {
-    agent_of(harness)?;
-    let code = code.trim();
-    if code.is_empty() || code.len() > 4096 || code.chars().any(char::is_control) {
-        return Err("That isn't a sign-in code.".to_string());
-    }
-    let mut running = RUNNING.lock().await;
-    let r = running
-        .iter_mut()
-        .find(|r| r.harness == harness)
-        .ok_or_else(|| format!("No {} sign-in is waiting. Start it again.", harness.label()))?;
-    let stdin = r.stdin.as_mut().ok_or_else(|| format!("{}'s sign-in takes no code here.", harness.label()))?;
-    let line = format!("{code}\n");
-    stdin.write_all(line.as_bytes()).await.map_err(|_| "The sign-in has ended. Start it again.".to_string())?;
-    stdin.flush().await.map_err(|_| "The sign-in has ended. Start it again.".to_string())
+/// Whether the user signed in here for `session_id`'s agent, asked once by
+/// its first prompt, which logs the line saying so.
+pub fn take_signed_in(session_id: &str) -> bool {
+    let mut held = SIGNED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+    let before = held.len();
+    held.retain(|s| s != session_id);
+    held.len() != before
 }
 
 /// `cloud_agent_sign_in_cancel {harness}`: the user declined the card. Ends a
@@ -515,27 +506,6 @@ async fn report(agent: &Agent, outcome: &str) {
     }
 }
 
-/// `line` with its terminal colours taken out.
-fn strip_ansi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        if chars.next() == Some('[') {
-            // A CSI sequence ends at its first letter.
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
 /// The first https link in `line` to one of `hosts` or under it.
 fn link_in(line: &str, hosts: &[&str]) -> Option<String> {
     let start = line.find("https://")?;
@@ -543,13 +513,6 @@ fn link_in(line: &str, hosts: &[&str]) -> Option<String> {
     let url = reqwest::Url::parse(raw).ok()?;
     let host = url.host_str()?;
     (url.scheme() == "https" && hosts.iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))).then(|| url.to_string())
-}
-
-/// A device code alone on its line, as OpenAI prints one: `ABCD-12345`.
-fn device_code(line: &str) -> Option<String> {
-    let (a, b) = line.trim().split_once('-')?;
-    let part = |p: &str| (4..=8).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-    (part(a) && part(b)).then(|| line.trim().to_string())
 }
 
 #[cfg(test)]
@@ -565,7 +528,7 @@ mod tests {
             Some("https://claude.ai/oauth/authorize?code=true&state=abc"),
         );
         assert_eq!(
-            link_in(&strip_ansi("   \u{1b}[94mhttps://auth.openai.com/codex/device\u{1b}[0m"), codex).as_deref(),
+            link_of(b"   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m\r\n", codex).as_deref(),
             Some("https://auth.openai.com/codex/device"),
         );
         assert_eq!(link_in("visit https://auth.openai.com/codex/device.", codex).as_deref(), Some("https://auth.openai.com/codex/device"));
@@ -582,21 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn a_device_code_is_a_line_of_two_short_upper_parts() {
-        assert_eq!(device_code("   ABCD-12345  ").as_deref(), Some("ABCD-12345"));
-        assert_eq!(device_code(&strip_ansi("\u{1b}[94mQ7RX-M2KPA\u{1b}[0m")).as_deref(), Some("Q7RX-M2KPA"));
-        for bad in ["abcd-12345", "AB-CD", "ABCD-12345-X", "Enter this code", "2. Enter this one-time code (expires in 15 minutes)"] {
-            assert_eq!(device_code(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn colours_come_out_and_text_stays() {
-        assert_eq!(strip_ansi("Welcome to Codex [v\u{1b}[90m0.173.0\u{1b}[0m]"), "Welcome to Codex [v0.173.0]");
-        assert_eq!(strip_ansi("plain"), "plain");
-    }
-
-    #[test]
     fn only_a_key_variable_is_taken_from_the_control_plane() {
         for good in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY"] {
             assert!(key_name(good), "{good}");
@@ -606,33 +554,19 @@ mod tests {
         }
     }
 
-    /// Claude Code shows a link and waits for a code; Codex shows a link and a
-    /// code. Each is read up to what the user needs and no further.
-    #[tokio::test]
-    async fn a_login_is_read_up_to_its_link_and_code() {
-        let feed = |text: &str| {
-            let (tx, rx) = mpsc::unbounded_channel();
-            for line in text.lines() {
-                tx.send(format!("{line}\n")).unwrap();
-            }
-            rx
-        };
-        let mut claude = feed(
-            "Opening browser to sign in…\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?x=1\nPaste code here if prompted > ",
+    /// Claude Code prints its link as an OSC 8 hyperlink, as captured from
+    /// `claude auth login --claudeai` on a pty; a line still arriving is no link.
+    #[test]
+    fn a_login_gives_up_its_link_once_the_line_is_whole() {
+        let hosts = AGENTS[0].hosts;
+        let link = "https://claude.ai/oauth/authorize?z-dCBIGzRLEwwCRFdG";
+        let printed = format!(
+            "Opening browser to sign in\u{2026}\r\nIf the browser didn't open, visit:\r\n\x1b]8;;{link}\x07{link}\x1b]8;;\x07\r\nPaste code here if prompted > "
         );
-        let shown = shown_in(&AGENTS[0], &mut claude).await.unwrap();
-        assert_eq!((shown.url.as_str(), shown.code), ("https://claude.ai/oauth/authorize?x=1", None));
-        assert!(claude.recv().await.is_some(), "the prompt after the link is left unread");
-
-        let mut codex = feed(
-            "Welcome to Codex\n1. Open this link in your browser and sign in to your account\n   \u{1b}[94mhttps://auth.openai.com/codex/device\u{1b}[0m\n\n2. Enter this one-time code \u{1b}[90m(expires in 15 minutes)\u{1b}[0m\n   \u{1b}[94mQ7RX-M2KPA\u{1b}[0m\n",
-        );
-        let shown = shown_in(&AGENTS[1], &mut codex).await.unwrap();
-        assert_eq!((shown.url.as_str(), shown.code.as_deref()), ("https://auth.openai.com/codex/device", Some("Q7RX-M2KPA")));
-
-        // A login that ends before it shows a link answers nothing.
-        let mut ended = feed("Error: device code login is not enabled\n");
-        assert!(shown_in(&AGENTS[1], &mut ended).await.is_none());
+        assert_eq!(link_of(printed.as_bytes(), hosts).as_deref(), Some(link));
+        let cut = printed.find("?z-").unwrap() + 4;
+        assert_eq!(link_of(&printed.as_bytes()[..cut], hosts), None, "half a link");
+        assert_eq!(link_of(b"Error: something went wrong\r\n", hosts), None);
     }
 
     #[test]

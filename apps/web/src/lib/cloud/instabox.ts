@@ -29,6 +29,7 @@ const TAG = "wain-tag";
 const URL_KEY = "wain-url";
 /// One lease per machine, renewed by every busy heartbeat.
 const LEASE = "wain-busy";
+const CREDENTIAL_OWNER = ".wain/cloud-machine";
 const MACHINE_ID = /^m_[a-z2-7]{26}$/;
 const SNAPSHOT_ID = /^(sn|im)_/;
 
@@ -141,8 +142,7 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     return { exitCode: res.exitCode, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
   }
 
-  /// Writes one file under the home of the machine's user, whole or not at
-  /// all: the image starts wain-serve as soon as both files exist.
+  /// Publishes each file atomically so the boot helper cannot read a partial write.
   async function write(id: string, f: File) {
     const res = await exec(id, ["sh", "-c", 'p="$HOME/$1"; mkdir -p "$(dirname "$p")" && umask 077 && cat > "$p.tmp" && mv "$p.tmp" "$p"', "sh", f.path], {
       stdin: f.content,
@@ -181,6 +181,8 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
         // A base build's machine is handed no files and serves nothing.
         if (!files.length) return;
         for (const f of files) await write(op.machineId, f);
+        // The image waits for this mark before using either credential file.
+        await write(op.machineId, { path: CREDENTIAL_OWNER, content: op.machineId });
         await publish(op.machineId, meta);
       } catch (e) {
         console.error(`instabox ${op.machineId}: setup failed`, e);

@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import Spinner from "@/components/ui/spinner";
 import { useCopied } from "@/hooks/useCopied";
 import { openAppStore } from "@/lib/appStore";
+import { needLine } from "@/lib/tailscale";
 import { invoke, listen } from "@/lib/transport";
 import type { RemoteAccess } from "@/types/events";
 
@@ -85,7 +86,7 @@ export default function PairPhoneDialog({
   const off = remote && !remote.on;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="max-w-80">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-80 overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Pair a phone</DialogTitle>
           <DialogDescription>
@@ -108,9 +109,9 @@ export default function PairPhoneDialog({
           </div>
         ) : (
           // White under the code whatever the theme: a scanner reads dark on light.
-          <div className="flex aspect-square min-w-0 flex-col items-center justify-center gap-2.5 rounded-lg bg-white p-3">
+          <div className="flex aspect-square flex-col items-center justify-center gap-2.5 rounded-lg border border-hairline bg-white p-3">
             {svg ? (
-              <img alt="Pairing QR code" className="size-full" src={`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`} />
+              <img alt="Pairing QR code" className="w-full" src={`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`} />
             ) : error || (remote?.on && !address && remote.error) ? (
               <p className="px-3 text-center text-ui text-black/60">{error ?? remote?.error}</p>
             ) : (
@@ -118,7 +119,11 @@ export default function PairPhoneDialog({
                 <Spinner className="size-4 text-black/40" />
                 {remote?.on && !address && (
                   <p className="px-3 text-center text-ui text-black/60">
-                    Starting its public address. The first time takes about 30 seconds.
+                    {remote.tailscale
+                      ? remote.need
+                        ? `${needLine(remote.need)}.`
+                        : "Starting its Tailscale address."
+                      : "Starting its public address. The first time takes about 30 seconds."}
                   </p>
                 )}
               </>

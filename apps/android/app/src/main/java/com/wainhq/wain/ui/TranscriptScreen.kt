@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -46,6 +47,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -53,12 +56,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.cardAsks
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.loadCloudMachines
 import com.wainhq.wain.model.TurnPrompt
 import com.wainhq.wain.model.buildTurns
 import com.wainhq.wain.model.plural
 import com.wainhq.wain.wire.ImageRef
+import com.wainhq.wain.store.cancelQueued
 import kotlinx.coroutines.delay
 
 /** One task's transcript, live, with the reply dock at its foot. */
@@ -77,8 +82,20 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     var runs by remember { mutableStateOf<String?>(null) }
     var showingRuns by remember { mutableStateOf(false) }
     var subagent by remember { mutableStateOf<String?>(null) }
+    // The list the title bar's button opens, and what it opens: App draws the terminal (#271).
+    var listing by remember { mutableStateOf(false) }
+    val showing = store.terminals.shown?.first == key
+    val show = { id: String -> store.terminals.shown = key to id }
+    val needsYou = store.terminals.list(key).firstOrNull { it.needsYou }?.id
+    var assistTop by remember { mutableFloatStateOf(0f) }
+    // One take-back at a time: a second tap before the answer would take the next prompt back too.
+    var cancelling by remember(key) { mutableStateOf(false) }
 
     LaunchedEffect(key) { store.open(key) }
+    // A password the agent's command asks for opens its terminal once (board 24); closing it keeps it closed.
+    LaunchedEffect(needsYou) {
+        if (needsYou != null && store.bot(key) == null && !showing && !listing && store.terminals.raised.add(needsYou)) show(needsYou)
+    }
 
     val list = rememberLazyListState()
     // Pinned while within 40dp of the end; only the reader's own scroll moves it.
@@ -117,6 +134,7 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                 else -> { runs = id; showingRuns = true; true }
             }
         },
+        LocalOpenTerminal provides (if (store.bot(key) == null) show else null),
         LocalOpenImage provides { ref: ImageRef ->
             val shots = shotsOf(turns, ref) ?: listOf(com.wainhq.wain.model.Shot(ref, "Image", ref.path ?: ref.url))
             gallery = shots to shots.indexOfFirst { it.ref == ref }.coerceAtLeast(0)
@@ -124,8 +142,8 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     ) {
         Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
-            TitleBar(key, back, openChanges)
-            Box(Modifier.weight(1f)) {
+            TitleBar(key, back, openChanges) { listing = true }
+            Box(Modifier.weight(1f).onGloballyPositioned { assistTop = it.positionInWindow().y }) {
                 SelectionContainer {
                     LazyColumn(
                         Modifier.fillMaxSize(),
@@ -135,7 +153,10 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                         verticalArrangement = Arrangement.spacedBy(28.dp, Alignment.Bottom),
                     ) {
                         // Built bottom up: the list is reversed, so it rests on its newest row.
-                        asks.forEach { ask -> item("ask-${ask.id}") { MaxWidth { AskCard(key, ask) } } }
+                                                cardAsks(asks).forEach { ask -> item("ask-${ask.slot}") { MaxWidth { AskCard(key, ask) } } }
+                        store.cloudMachine(key.server)?.let { CloudText.paused(store.cloud.machines[it]) }?.let { paused ->
+                            item("cloud-paused") { MaxWidth { CloudPausedLine(paused) } }
+                        }
                         item("status") {
                             MaxWidth {
                                 when {
@@ -149,7 +170,14 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                         if (transcript != null) store.transcriptErrors[key]?.let { err ->
                             item("refresh-error") { MaxWidth { RefreshError(err) { store.retryLoad(key) } } }
                         }
-                        queued.reversed().forEach { q -> item("queued-${q.id}") { MaxWidth { UserBubble(TurnPrompt(q.text, null, emptyList()), queued = true) } } }
+                        queued.reversed().forEach { q ->
+                            val cancel = if (q != queued.last() || cancelling) null else ({
+                                cancelling = true
+                                store.cancelQueued(key) { cancelling = false }
+                                Unit
+                            })
+                            item("queued-${q.id}") { MaxWidth { UserBubble(TurnPrompt(q.text, null, emptyList()), queued = true, cancel = cancel) } }
+                        }
                         turns.reversed().forEach { t -> item(t.id) { MaxWidth { TurnView(t) } } }
                         if (!store.checking(key)) placeholder(key, transcript == null, turns.isEmpty() && !busy && queued.isEmpty())
                         if (transcript?.olderBefore != null) item("older") { MaxWidth { Older(key) } }
@@ -157,11 +185,12 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                 }
                 Box(Modifier.align(Alignment.TopCenter)) { SessionBanner(key.server) { openSettings(key.server) } }
             }
-            ReplyDock(key)
+            CompositionLocalProvider(LocalAssistTop provides assistTop) { ReplyDock(key) }
         }
         subagent?.let { SubagentChat(key, it) { subagent = null } }
         gallery?.let { (shots, at) -> ImageViewer(shots, at) { gallery = null } }
         if (showingRuns) RunsSheet(key, runs, openChat = { showingRuns = false; subagent = it }) { showingRuns = false }
+        if (listing) TerminalListSheet(key, null, pick = { listing = false; show(it) }) { listing = false }
         }
     }
 }
@@ -232,7 +261,7 @@ private fun RefreshError(err: String, retry: () -> Unit) {
 
 /** The title, then the project and the machine it runs on — never the branch. */
 @Composable
-private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit) {
+private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit, openTerminals: () -> Unit) {
     val store = LocalStore.current
     val item = store.items[key]
     Row(Modifier.fillMaxWidth().height(56.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -245,8 +274,9 @@ private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit)
                 var sheet by remember { mutableStateOf(false) }
                 val parent = store.servers.firstOrNull { it.id == key.server }?.via?.parent
                 LaunchedEffect(machine) { store.loadCloudMachines(parent) }
-                CloudLine(CloudText.state(store.cloud.machines[machine], store.cloud.waking[machine]),
-                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { sheet = true }.testTag("cloudMachine"))
+                val m = store.cloud.machines[machine]
+                CloudLine(CloudText.state(m, store.cloud.waking[machine]), failed = m?.unreachable != null && m.phase != "deleted",
+                    boat = m?.host == "boat", modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { sheet = true }.testTag("cloudMachine"))
                 if (sheet) CloudMachineSheet(machine, parent) { sheet = false }
             } else Row(verticalAlignment = Alignment.CenterVertically) {
                 if (item != null) {
@@ -265,6 +295,7 @@ private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit)
             var servers by remember { mutableStateOf(false) }
             IconButton({ servers = true }) { Icon(Icons.Outlined.Language, "Local servers", tint = Wain.text) }
             if (servers) LocalServersSheet(key) { servers = false }
+            TerminalsButton(key, openTerminals)
         }
     }
 }

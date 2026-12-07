@@ -337,6 +337,9 @@ pub fn alert_json(payload: &AgentEventPayload, said: Option<&str>) -> Option<Val
         // card is answered in the chat, which the alert opens.
         AgentEventPayload::SecretRequested { reason, .. } => Some(json!({ "kind": "done", "body": first_line(reason) })),
         AgentEventPayload::BrowserLoginRequested { what, .. } => Some(json!({ "kind": "done", "body": first_line(what) })),
+        AgentEventPayload::AgentSignInRequested { harness, .. } => {
+            Some(json!({ "kind": "done", "body": format!("Sign in to {}", crate::cloud_agents::sign_in_name(*harness)) }))
+        }
         _ => None,
     }
 }
@@ -354,8 +357,7 @@ pub fn body_of(said: &str) -> Option<String> {
 pub async fn deliver(item: &store::SessionIndexItem, mut alert: Value, own: bool) {
     let session_id = item.session_id.clone();
     let kind = alert["kind"].as_str().unwrap_or_default().to_string();
-    let wanted = |phones: Vec<Phone>| -> Vec<Phone> { phones.into_iter().filter(|p| !p.off.contains(&kind)).collect() };
-    let phones = wanted(read().await);
+    let phones: Vec<Phone> = read().await.into_iter().filter(|p| !p.off.contains(&kind)).collect();
     if phones.is_empty() {
         return;
     }
@@ -380,10 +382,42 @@ pub async fn deliver(item: &store::SessionIndexItem, mut alert: Value, own: bool
         alert["title"] = json!(from.name);
         alert["bot"] = json!(from.face);
     }
+    let group = alert["group"].as_str().unwrap_or("messages").to_string();
+    send_all(phones, &alert, &kind, &group, &short).await;
+}
+
+/// The Wain Cloud prefix a billing warning's `session` carries (#255): the
+/// relay wants one, and a phone opens `cloud:<org>:<warning>` as Settings →
+/// Cloud on that org rather than a chat. The warning is part of it because the
+/// relay lets an alert replace the last one with its session: the day-before
+/// warning must not take the week-before one off the lock screen.
+pub const CLOUD_SESSION: &str = "cloud:";
+
+/// Sends one Wain Cloud billing warning (#255) to every phone with Done
+/// alerts on, under the Messages to me switch, unless the reader is at a
+/// computer, where the desktop raises its own. Answers whether it went.
+pub async fn deliver_cloud(org: &str, warning: &str, title: &str, body: &str) -> bool {
+    let phones: Vec<Phone> = read().await.into_iter().filter(|p| !p.off.iter().any(|k| k == "done")).collect();
+    if phones.is_empty() || at_the_computer() || someone_present() {
+        return false;
+    }
+    let alert = json!({ "kind": "done", "group": "messages", "session": format!("{CLOUD_SESSION}{org}:{warning}"), "title": title, "body": body });
+    send_all(phones, &alert, "done", "cloud", "cloud").await > 0
+}
+
+/// Whether any phone asked this server for alerts.
+pub async fn has_phones() -> bool {
+    !read().await.is_empty()
+}
+
+/// Hands `alert` to the relay once per phone, then keeps what the relay said
+/// of each handle. `counted` is the kind the send is counted under.
+async fn send_all(phones: Vec<Phone>, alert: &Value, kind: &str, counted: &str, short: &str) -> usize {
     // A phone held under several handles gets this once, not once per handle.
     let phones = if phones.iter().any(|p| p.device.is_none()) {
         tidy().await;
-        wanted(read().await)
+        let kept: Vec<String> = phones.iter().map(|p| p.handle.clone()).collect();
+        read().await.into_iter().filter(|p| kept.contains(&p.handle)).collect()
     } else {
         phones
     };
@@ -396,11 +430,12 @@ pub async fn deliver(item: &store::SessionIndexItem, mut alert: Value, own: bool
     .await;
     eprintln!("[push] {kind} in {short} delivered {} time(s), {} handle(s) dropped", round.delivered, round.dropped.len());
     if round.delivered > 0 {
-        crate::analytics::alert_shown(alert["group"].as_str().unwrap_or("messages"), "push", "phone");
+        crate::analytics::alert_shown(counted, "push", "phone");
     }
     if !round.learned.is_empty() || !round.dropped.is_empty() {
         let _ = update(|phones| settle(phones, &round.learned, &round.dropped)).await;
     }
+    round.delivered
 }
 
 /// What one alert's sends taught: each handle's phone, the handles to drop,

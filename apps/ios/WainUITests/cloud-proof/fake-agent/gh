@@ -1,0 +1,3 @@
+#!/bin/sh
+# gh on the spare Cloud machine in the #257 proof: never signed in, so nothing reaches GitHub.
+exit 1

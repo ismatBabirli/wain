@@ -206,8 +206,8 @@ export async function spentOut(billing: Billing, orgId: string): Promise<boolean
 }
 
 /// Takes back a run whose machine never started, so it costs nothing.
-export async function cancelRun(runId: string) {
-  await pool.query(`delete from machine_run where id = $1`, [runId]);
+export async function cancelRun(runId: string, db: Pick<typeof pool, "query"> = pool) {
+  await db.query(`delete from machine_run where id = $1`, [runId]);
 }
 
 /// A heartbeat: the machine's open run counts on to now.
@@ -223,8 +223,8 @@ export async function seenBuild(buildId: string) {
 
 /// Ends a base build's run now, however the build ended, and never later
 /// than an open run would have counted to.
-export async function closeBuildRun(buildId: string) {
-  await pool.query(
+export async function closeBuildRun(buildId: string, db: Pick<typeof pool, "query"> = pool) {
+  await db.query(
     `update machine_run set "endedAt" = greatest("startedAt", least(now(), coalesce("lastSeenAt", "startedAt") + make_interval(secs => $2)))
       where "buildId" = $1 and "endedAt" is null`,
     [buildId, GRACE / 1000],

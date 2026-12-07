@@ -1,22 +1,27 @@
+import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
-import { botsOf, isBotPath, keepBots, refreshBots, useBots } from "@/lib/bots";
-import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers } from "@/lib/servers";
+import { botsOf, botSpaceNames, botSpacesOf, isBotPath, keepBots, refreshBots, refreshBotSpaces, useBots } from "@/lib/bots";
+import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
 import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, withKept } from "@/lib/serverCache";
 import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptPrMark, prMarksChanged } from "@/hooks/usePrMarks";
 import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import {
+  askSignIn,
   beginStart,
   cloudPickFor,
   endStart,
   askSettle,
   failStart,
   isCloud,
+  needsSignIn,
   notePlaced,
   placeCloudTask,
   setStep,
+  recheckSignIns,
+  signInEnded,
   startOf,
   unpushedWork,
 } from "@/lib/cloud";
@@ -31,6 +36,7 @@ import { useDockBadge } from "@/hooks/useDockBadge";
 import { readLocalStorage, useLocalStorage, writeLocalStorage } from "@/hooks/useLocalStorage";
 import { forgetOpenFiles } from "@/hooks/useOpenFiles";
 import { forgetClosedTabs } from "@/lib/tabOrder";
+import { useAllTerminals } from "@/lib/terminals";
 import { forgetParkedTabs } from "@/lib/browser";
 import {
   ANSWERED_BY_OPENING,
@@ -60,7 +66,7 @@ import { questionDrafts } from "@/lib/questionDrafts";
 import { appendLive, mergeMissed, missedEvents, type LiveState } from "@/lib/resync";
 import { forgetTranscript, keepTranscript, takeTranscript } from "@/lib/keptTranscripts";
 import { playNotification } from "@/lib/sound";
-import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KEY, SPACE_KEY, SPACE_LIST_KEY } from "@/lib/space";
+import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KEY, SPACE_KEY, SPACE_LIST_KEY, SPACE_MIGRATED_KEY } from "@/lib/space";
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
@@ -382,7 +388,8 @@ export function useSessions() {
       rememberedModel(prefs.modelByHarness, prefs.harness),
     );
     const [effortByModel, setEffortByModel] = useState<EffortByModel>(() => prefs.effortByModel);
-    const [permissionMode, setPermissionModeState] = useState<ApprovalPolicy>(() => prefs.permissionMode);
+    const [newCodexReview, setNewCodexReview] = useState(true);
+    const [permissionMode, setPermissionModeState] = useState<ApprovalPolicy>(() => prefs.harness === "codex" ? "auto" : prefs.permissionMode);
     // The pick as *asked for*, not as it will be honoured. Kept whole so a trip
     // through a model or agent with no faster tier comes back to it, exactly
     // the way `effortByModel` keeps a level for a model not on screen; `fastFor`
@@ -618,7 +625,12 @@ const setHarness = (next: Harness) => {
   // Inside a session the pick is that session's until the next send carries
   // it out, moving it to that agent.
   if (selectedSessionId) rememberPick({ harness: next, model });
-  else setPrefs({ harness: next });
+  else {
+    if (next === "codex" || harness === "codex") {
+      setPermissionModeState(next === "codex" ? "auto" : prefs.permissionMode);
+    }
+    setPrefs({ harness: next });
+  }
 };
 
 // Wrapped rather than exported raw: the hotkey in App.tsx goes through here too.
@@ -626,7 +638,45 @@ const setHarness = (next: Harness) => {
 const setPermissionMode = (mode: ApprovalPolicy) => {
   setPermissionModeState(mode);
   rememberPick({ permissionMode: mode });
-  if (!selectedSessionId) setPrefs({ permissionMode: mode });
+  if (!selectedSessionId && harness !== "codex") setPrefs({ permissionMode: mode });
+};
+
+const codexFolder = harness === "codex"
+  ? sessionIndexItems.find((item) => item.sessionId === selectedSessionId)?.cwd ?? projectPath
+  : null;
+const [codexOptions, setCodexOptions] = useState<{ cwd: string; value: ApprovalOptions }>();
+const codexProbe = useRef(0);
+const codexOptionsAtSend = useRef(codexOptions);
+const probeCodex = useCallback(() => {
+  const request = ++codexProbe.current;
+  if (!codexFolder) return;
+  void codexApprovalOptions(codexFolder).then((value) => {
+    if (request !== codexProbe.current) return;
+    const options = { cwd: codexFolder, value };
+    codexOptionsAtSend.current = options;
+    setCodexOptions(options);
+  });
+}, [codexFolder]);
+useEffect(probeCodex, [probeCodex]);
+const hostApproval = codexOptions?.cwd === codexFolder ? codexOptions.value : null;
+
+const setCodexReview = async (choice: boolean | null) => {
+  if (!selectedSessionId || !sessionIndexItems.some((item) => item.sessionId === selectedSessionId)) {
+    if (choice !== null) {
+      setNewCodexReview(choice);
+      setPermissionModeState("auto");
+    }
+    return;
+  }
+  try {
+    if (choice !== false || !hostApproval?.legacyHost) await setCodexApproval(selectedSessionId, choice);
+    if (choice !== null && selectedSessionIdRef.current === selectedSessionId) {
+      setPermissionModeState("auto");
+      rememberPick({ permissionMode: "auto" });
+    }
+  } catch (error) {
+    setError(String(error));
+  }
 };
 
 // Sticky, unlike before. Someone who works in worktrees works in worktrees; the
@@ -712,37 +762,42 @@ const moveProject = async (path: string, delta: number) => {
   }
 };
 
-// Moves every project in one space to another, or out of any space with `null`.
-// Answers `false` unless every server took it, which is what lets the caller
-// keep its own record of which spaces exist in step with the tags.
-//
-// A space is device-local and its tags live in each server's projects file,
-// so every server is retagged. One that holds the space and cannot be reached
-// refuses the whole move, since it would come back carrying the old name. One
-// that fails partway is named, and asking again finishes the job: a server
-// already retagged holds nothing under `from` and writes nothing.
+// Retag each owner before updating the local declaration. If a remote fails,
+// the name stays selectable and retrying can finish the remaining writes.
 const retagSpace = async (from: string, to: string | null) => {
-  const unreachable = remoteServers().find(
-    (s) => s.status !== "connected" && projects.some((p) => p.space === from && serverOfPath(p.path) === s.id),
+  const unreachable = remoteServers().find((s) =>
+    s.status !== "connected" && (
+      lastProjects.get(s.id)?.some((p) => p.space === from) ||
+      botsOf(s.id)?.some((bot) => bot.space === from) ||
+      botSpacesOf(s.id)?.includes(from)
+    ),
   );
   if (unreachable) {
-    setError(`${unreachable.name} is disconnected and holds projects in this space. Reconnect it first.`);
+    setError(`${unreachable.name} is disconnected and holds this space. Reconnect it first.`);
     return false;
   }
-  const servers = [LOCAL, ...connectedRemotes()];
-  const results = await Promise.allSettled(
-    servers.map((server) => invoke<Project[]>("retag_space", { from, to }, server)),
+  const retag = async (server: ServerId) => {
+    const list = await invoke<Project[]>("retag_space", { from, to }, server);
+    lastProjects.set(server, list);
+    setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
+    await Promise.all([refreshBotSpaces(server), refreshBots(server)]);
+  };
+  const peers = connectedRemotes();
+  const results = await Promise.allSettled(peers.map(retag));
+  const failed = results.flatMap((result, i) =>
+    result.status === "rejected" ? [`${serverName(peers[i])}: ${String(result.reason)}`] : [],
   );
-  const failed: string[] = [];
-  results.forEach((result, i) => {
-    if (result.status === "fulfilled") {
-      setProjects((prev) => mergeFrom(prev, servers[i], result.value, pathOfProject));
-    } else {
-      failed.push(`${serverName(servers[i])}: ${String(result.reason)}`);
-    }
-  });
-  if (failed.length) setError(`Could not update the space on ${failed.join("; ")}`);
-  return !failed.length;
+  if (failed.length) {
+    setError(`Could not update the space on ${failed.join(", ")}`);
+    return false;
+  }
+  try {
+    await retag(LOCAL);
+    return true;
+  } catch (error) {
+    setError(String(error));
+    return false;
+  }
 };
 
 // `null` is no project at all, which a space holding none is — and it has to be
@@ -956,6 +1011,7 @@ const handleSendMsg = async (
   // A Cloud task whose start failed, sent again by its Retry: the task and
   // its prompt already exist here, and only the start runs again.
   retryOf: string | null = null,
+  warmId?: string,
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -1029,7 +1085,7 @@ const handleSendMsg = async (
   const before = navGen.current;
   const provisional = provisionalId();
   const pick = retrying
-    ? { repo: retrying.repo, org: retrying.org, size: retrying.size }
+    ? { repo: retrying.repo, org: retrying.org, size: retrying.size, host: retrying.host }
     : isNewSession && !switching
       ? cloudPickFor(projects.find((p) => p.path === cwd)?.remote)
       : null;
@@ -1094,6 +1150,7 @@ const handleSendMsg = async (
       repo: pick.repo,
       size: pick.size,
       org: { id: pick.org.id, name: pick.org.name },
+      host: pick.host,
       harness,
       projectPath: cwd,
       eventId: retrying?.eventId ?? provisional,
@@ -1106,7 +1163,7 @@ const handleSendMsg = async (
     try {
       const where =
         already ??
-        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id }));
+        (await placeCloudTask({ repo: pick.repo, org: pick.org.id, size: pick.size, task: title, agent: harness, sessionId: id, host: pick.host }));
       setStep(id, "machine", "done");
       setStep(id, "clone", "done");
       setStep(id, "agent", "running");
@@ -1114,6 +1171,13 @@ const handleSendMsg = async (
       noteSession(id, where.machine);
       placed = cwd = where.path;
       notePlaced(id, where);
+      // The agent's own sign-in waits on the reader (#257): the prompt stays
+      // held and the card asks, rather than the machine refusing the send.
+      if (await needsSignIn(where.machine, harness)) {
+        setStep(id, "agent", "done");
+        askSignIn(id);
+        return true;
+      }
     } catch (e) {
       failStart(id, e instanceof Error ? e.message : String(e));
       return true;
@@ -1126,7 +1190,7 @@ const handleSendMsg = async (
   const worktree = (useWorktree || placed !== null) && !isBotPath(cwd);
   const stance = (isNewSession ? stanceFor : taskStance)(harness, permissionMode);
   if (!sessionId) {
-    sessionId = crypto.randomUUID();
+    sessionId = (harness === "fx" && !worktree && !switching ? warmId : undefined) ?? crypto.randomUUID();
     // Before the selection moves, so the composer reads this server's models
     // on the very frame it lands on the new session.
     noteSession(sessionId, serverOfPath(cwd));
@@ -1172,7 +1236,7 @@ const handleSendMsg = async (
   // cloud machine that is merely unreachable is asked back the same way: the
   // listing that would say it stopped can be 30s behind.
   const target = serverOfPath(cwd);
-  const asleep = boatAsleepById(target) || (isCloud(target) && !serverConnected(target));
+  const asleep = boatAsleepById(target) || (wokenBySend(target) && !serverConnected(target));
   const letGo = asleep ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
 
   if (isNewSession) {
@@ -1223,7 +1287,7 @@ const handleSendMsg = async (
         await ahead;
         if (asleep) {
           await resumeBoat(server).catch((e) => {
-            throw isCloud(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
+            throw wokenBySend(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
         }
         return remote ? Promise.all(attachments.map((a) => upload(server, a.path, a.size))) : attachmentPaths;
@@ -1253,9 +1317,8 @@ const handleSendMsg = async (
         },
       );
     }
-    // Nothing awaited between here and the dispatch, so a send queued behind
-    // this one cannot overtake it.
-    const outcome = await invoke<SendOutcome>("send_msg", {
+    const approval = codexOptionsAtSend.current;
+    const outcome = await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,
       attachmentPaths: sentPaths,
@@ -1268,6 +1331,7 @@ const handleSendMsg = async (
       // `wain new` inheriting it, so a stance nothing enforces is worse there
       // than on screen, where the control is at least hidden.
       permissionMode: stance,
+      codexAutoReview: isNewSession && harness === "codex" && stance === "auto" ? newCodexReview : null,
       // Already narrowed to this agent and model, for the same reason the
       // stance above is: the index is read back by a later build and by
       // `wain new` inheriting it, so a `true` nothing can honour is worse on
@@ -1285,7 +1349,7 @@ const handleSendMsg = async (
       isNewSession,
       device: DEVICE,
       sentAt: localNow(),
-    });
+    }, approval?.cwd === cwd ? approval.value : null);
     endStart(sessionId);
     startingRows.delete(sessionId);
     if (heldAtSend) {
@@ -1412,11 +1476,30 @@ const handleSendMsg = async (
 };
 
 /// Starts a Cloud task's machine again after its start failed, sending the
-/// prompt it kept once the agent is up.
+/// prompt it kept once the agent is up. Also how a held prompt goes once its
+/// agent is signed in.
 const retryCloudStart = (sessionId: string) => {
   const start = startOf(sessionId);
   if (start) void handleSendMsg(start.message, start.attachments, start.baseRef, sessionId);
 };
+const retryCloudRef = useRef(retryCloudStart);
+retryCloudRef.current = retryCloudStart;
+
+// A Cloud task's agent signed in on its machine (#257): the held prompt goes.
+useEffect(() => {
+  const listenerPromise = listen<{ harness: Harness; state: string; sessionId: string }>("agent_sign_in", ({ payload }) => {
+    const start = startOf(payload.sessionId);
+    if (!start || start.harness !== payload.harness) return;
+    if (payload.state === "signed_in") retryCloudRef.current(start.sessionId);
+    else signInEnded(start.sessionId);
+  });
+  // Every connect opens with `live_state`, after a drop that may have hidden the event above.
+  const connectPromise = listen("live_state", ({ server }) => void recheckSignIns(server, (id) => retryCloudRef.current(id)));
+  return () => {
+    listenerPromise.then((unlisten) => unlisten());
+    connectPromise.then((unlisten) => unlisten());
+  };
+}, []);
 
 // Takes back the newest prompt still waiting on the backend and hands its text
 // to the caller, which is the composer putting it back where it was typed.
@@ -1535,10 +1618,18 @@ const handleAnswerQuestions = async (
 /// The empty composer pointed at a bot's folder, for a bot with no chat yet.
 /// Not `handleSelectProject`: that remembers the pick, and a bot is no project.
 /// `stance` is the bot's own, set without becoming the reader's default.
-const handleNewBotSession = (path: string, stance?: ApprovalPolicy) => {
+/// A bot's first chat, aimed at its folder. `controls` are the picks a bot on
+/// Cloud's start carries, set through the raw setters as a session's are; a
+/// start itself has no folder yet.
+const handleNewBotSession = (
+  path: string | null,
+  stance?: ApprovalPolicy,
+  controls?: Pick<SessionIndexItem, "harness" | "model" | "effort" | "permissionMode" | "fast">,
+) => {
   handleNewSession();
-  setProjectPath(path);
-  if (stance) setPermissionModeState(stance);
+  if (path) setProjectPath(path);
+  if (controls) restoreSessionControls({ ...controls, sessionId: "" });
+  else if (stance) setPermissionModeState(stance);
 };
 
 const handleNewSession = () => {
@@ -1588,7 +1679,8 @@ const handleNewSession = () => {
       : usableModel(ownList, remembered, prefs.harness),
   );
   setEffortByModel(prefs.effortByModel);
-  setPermissionModeState(prefs.permissionMode);
+  setPermissionModeState(prefs.harness === "codex" ? "auto" : prefs.permissionMode);
+  setNewCodexReview(true);
   setFastState(prefs.fast);
   setUseWorktreeState(prefs.useWorktree);
   setBranch(branches?.current ?? null);
@@ -2490,6 +2582,19 @@ useEffect(() => {
 /// time it connects — its `live_state` says so — This Mac's included, since
 /// its background server can restart under the app. A server that drops keeps
 /// its last answer, which the sidebar draws dimmed.
+const readServerProjects = (server: ServerId) => {
+  invoke<Project[]>("list_projects", {}, server)
+    .then((list) => {
+      if (removed(server)) return;
+      lastProjects.set(server, list);
+      answered.add(`${server}:projects`);
+      setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
+      // A launch whose first read beat the server to it picked nothing.
+      if (server === LOCAL) setProjectPath((path) => path ?? lastSelected(list)?.path ?? null);
+    })
+    .catch(() => {});
+};
+
 const readServer = (server: ServerId) => {
   const archived = showArchivedRef.current;
   invoke<SessionIndexItem[]>("list_session_index_items", { archived }, server)
@@ -2522,17 +2627,9 @@ const readServer = (server: ServerId) => {
     .catch((e) => {
       if (server === LOCAL) setError(String(e));
     });
-  invoke<Project[]>("list_projects", {}, server)
-    .then((list) => {
-      if (removed(server)) return;
-      lastProjects.set(server, list);
-      answered.add(`${server}:projects`);
-      setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
-      // A launch whose first read beat the server to it picked nothing.
-      if (server === LOCAL) setProjectPath((path) => path ?? lastSelected(list)?.path ?? null);
-    })
-    .catch(() => {});
+  readServerProjects(server);
   void refreshBots(server);
+  void refreshBotSpaces(server);
 };
 
 // A server taken off the list or turned off takes its rows with it; one that
@@ -2875,7 +2972,19 @@ useEffect(() => {
               // Counted here because a Linux server sends no analytics of its own.
               void invoke("track_feature", { feature: "browser_login_asked" }).catch(() => {});
             }
-            if (agentEvent.payload.type === "secret_answered" || agentEvent.payload.type === "browser_login_answered") {
+            if (agentEvent.payload.type === "agent_sign_in_requested") {
+              const { requestId } = agentEvent.payload;
+              setSecretAsks((prev) => {
+                const cur = prev[agentEvent.sessionId] ?? [];
+                return cur.includes(requestId) ? prev : { ...prev, [agentEvent.sessionId]: [...cur, requestId] };
+              });
+              announceAsk(agentEvent.sessionId, "Needs a sign-in");
+            }
+            if (
+              agentEvent.payload.type === "secret_answered" ||
+              agentEvent.payload.type === "browser_login_answered" ||
+              agentEvent.payload.type === "agent_sign_in_answered"
+            ) {
               const { requestId } = agentEvent.payload;
               setSecretAsks((prev) => {
                 const cur = prev[agentEvent.sessionId];
@@ -3154,8 +3263,12 @@ const missedFromTail = async (sessionId: string, held: AgentEvent[]) => {
 /// Only the sending server's sessions are touched: another server's cards and
 /// statuses are that server's to say, and its socket never dropped.
 useEffect(() => {
+  const spaceChanges = listen("bot_spaces_changed", ({ server }) => {
+    void refreshBotSpaces(server);
+    readServerProjects(server);
+  });
   const listenerPromise = listen<LiveState>("live_state", ({ payload, server }) => {
-    const { asks, tasks, secrets = [], logins = [] } = payload;
+    const { asks, tasks, secrets = [], logins = [], signIns = [] } = payload;
     for (const e of [...asks, ...tasks]) noteSession(e.sessionId, server);
     const ours = (sessionId: string) => serverOfSession(sessionId) === server;
     const without = <T,>(map: Record<string, T>): Record<string, T> =>
@@ -3180,9 +3293,13 @@ useEffect(() => {
       }
     }
     const secretOpen: Record<string, string[]> = {};
-    for (const card of [...secrets, ...logins]) {
+    for (const card of [...secrets, ...logins, ...signIns]) {
       noteSession(card.sessionId, server);
-      if (card.payload.type === "secret_requested" || card.payload.type === "browser_login_requested")
+      if (
+        card.payload.type === "secret_requested" ||
+        card.payload.type === "browser_login_requested" ||
+        card.payload.type === "agent_sign_in_requested"
+      )
         (secretOpen[card.sessionId] ??= []).push(card.payload.requestId);
     }
     for (const id of new Set([...Object.keys(asksBySessionRef.current), ...Object.keys(secretAsksRef.current)])) {
@@ -3253,6 +3370,7 @@ useEffect(() => {
   // again. Listeners registered before this one are already in place.
   void listenerPromise.then(() => invoke("reconnect_servers", {}, LOCAL).catch(() => {}));
   return () => {
+    void spaceChanges.then((unlisten) => unlisten());
     listenerPromise.then((unlisten) => unlisten());
   };
 }, []);
@@ -3384,7 +3502,7 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   // catches up once a send brings the machine back.
   const item = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
   const server = item ? serverOfPath(item.cwd) : serverOfSession(sessionId);
-  const kept = isCloud(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
+  const kept = wokenBySend(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
   const abort = new AbortController();
   const as = readAs(server, item?.cwd);
   const above = (before: number) =>
@@ -3649,7 +3767,7 @@ const evictSessions = (force?: { sessionId: string; status?: SessionStatus }) =>
 useEffect(() => {
   for (const s of sessions) {
     const server = serverOfSession(s.sessionId);
-    if (isCloud(server) && statusBySession[s.sessionId] !== "in_progress") keepCloudTranscript(server, s);
+    if (wokenBySend(server) && statusBySession[s.sessionId] !== "in_progress") keepCloudTranscript(server, s);
   }
 }, [sessions, statusBySession]);
 const evictSessionsRef = useRef(evictSessions);
@@ -3724,7 +3842,9 @@ const canAnnounce = (sessionId: string, kind?: NoticeKind): boolean => {
   const space = activeSpace(
     projectsRef.current,
     readLocalStorage<string | null>(SPACE_KEY, null),
-    readLocalStorage<string[]>(SPACE_LIST_KEY, []),
+    readLocalStorage(SPACE_MIGRATED_KEY, false)
+      ? botSpaceNames()
+      : [...botSpaceNames(), ...readLocalStorage<string[]>(SPACE_LIST_KEY, [])],
   );
   return allowedInSpace(projectsRef.current, space, item?.projectPath ?? null);
 };
@@ -4211,11 +4331,16 @@ const busy = selectedStatus === "in_progress";
 // The sessions standing still behind a card the reader has to answer. A set
 // rather than the id lists themselves: the sidebar only asks whether a row is
 // waiting, and passing the lists would re-render every row on each request.
+const terminals = useAllTerminals();
 const allAsks = useMemo(() => {
   const merged: Record<string, string[]> = { ...asksBySession };
   for (const [id, ids] of Object.entries(secretAsks)) merged[id] = [...(merged[id] ?? []), ...ids];
+  // A password prompt in a terminal holds the agent the way a card does.
+  for (const t of terminals) {
+    if (t.needsYou && !t.ended) merged[t.sessionId] = [...(merged[t.sessionId] ?? []), `terminal:${t.id}`];
+  }
   return merged;
-}, [asksBySession, secretAsks]);
+}, [asksBySession, secretAsks, terminals]);
 const askingSessions = useMemo(
   () =>
     new Set(
@@ -4328,6 +4453,6 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

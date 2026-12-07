@@ -51,6 +51,9 @@ const LOG_CAP: u64 = 2 * RING as u64;
 const PER_SESSION: usize = 16;
 /// The reader's pause that lets the agent type: "you first".
 const PAUSE: Duration = Duration::from_millis(2500);
+/// How long the agent waits for a new shell's first prompt; one without
+/// integration never says, so this is all it waits.
+const STARTUP: Duration = Duration::from_secs(3);
 /// How long the agent's input waits on the reader before it is told to try later.
 const GATE: Duration = Duration::from_secs(60);
 /// A command quiet this long on a line that reads like a question is waiting for input.
@@ -232,6 +235,9 @@ pub struct TerminalInfo {
     pub end: u64,
     /// Whether the shell reports its commands (zsh, bash, fish, PowerShell).
     pub integrated: bool,
+    /// An agent's own sign-in on a Wain Cloud machine (#257): the reader's
+    /// alone, kept on no disk and out of the agent's reach.
+    pub private: bool,
 }
 
 /// What survives this process, beside the output log.
@@ -263,6 +269,9 @@ struct Meta {
     last_command: Option<String>,
     cols: u16,
     rows: u16,
+    /// Never written, so a private terminal leaves nothing to load back.
+    #[serde(skip)]
+    private: bool,
 }
 
 /// Where the reader's line begins, as the shell's `133;B` left the screen.
@@ -366,6 +375,9 @@ struct Inner {
     agent: Option<AgentActivity>,
     user_key_at: Option<Instant>,
     user_typed: bool,
+    /// When this process made the terminal: a shell still starting echoes
+    /// what is typed into it above its first prompt.
+    opened: Instant,
     /// The agent's read cursor: `read --new` starts here.
     agent_read: u64,
     agent_seen: Option<Instant>,
@@ -449,6 +461,7 @@ impl Inner {
             driver: self.driver.clone(),
             end: self.end,
             integrated: self.integrated,
+            private: self.meta.private,
         }
     }
 
@@ -509,13 +522,18 @@ impl Inner {
         self.user_typed
     }
 
+    /// Whether the shell has yet to draw its first prompt.
+    fn shell_starting(&self) -> bool {
+        self.prompt.is_none() && self.opened.elapsed() < STARTUP
+    }
+
     fn user_busy(&self) -> bool {
         self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE) || self.user_line_dirty()
     }
 
-    fn start_command(&mut self, text: Option<String>) -> bool {
+    fn start_command(&mut self, text: Option<String>, fx: &mut Effects) {
         if self.command.is_some() {
-            return false;
+            return;
         }
         let pending = self.pending.take();
         let by = if pending.is_some() { Who::Agent } else { Who::User };
@@ -539,7 +557,13 @@ impl Inner {
         });
         self.at_prompt = false;
         self.user_typed = false;
-        true
+        // They describe the last command to finish. One a restart cuts off
+        // never finishes, and the one before's failure would read as its own,
+        // so the clearing is saved too.
+        self.meta.last_command = None;
+        self.meta.last_exit = None;
+        fx.changed = true;
+        fx.meta = true;
     }
 
     /// Closes the running command, leaving what the caller must do outside the lock.
@@ -551,7 +575,8 @@ impl Inner {
             self.add_mark(id, MarkKind::Exited, None, Some(command.text.clone()), code);
         }
         self.meta.last_command = Some(command.text.clone());
-        self.meta.last_exit = code;
+        // A Stop's 130 is no failure: clients mark a nonzero exit as one.
+        self.meta.last_exit = if stopped.is_some() { None } else { code };
         self.waiting = None;
         let stopper = stopped.as_ref().map(|s| s.by.clone());
         if command.by == Who::Agent {
@@ -612,7 +637,14 @@ impl Inner {
             // Fed up to the mark, so one it leaves sits where the shell said.
             self.feed(&chunk[fed..at]);
             fed = at;
-            fx.changed |= !self.integrated;
+            if !self.integrated {
+                // The shell's first mark: what the probe took for a command
+                // before it was the shell starting up, and no mark will end it.
+                if self.command.as_ref().is_some_and(|c| c.by == Who::User) {
+                    self.command = None;
+                }
+                fx.changed = true;
+            }
             self.integrated = true;
             match mark {
                 ShellMark::PromptStart => {
@@ -629,7 +661,7 @@ impl Inner {
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
                 ShellMark::CommandStart => {
                     let line = self.next_line.take();
-                    fx.changed |= self.start_command(line);
+                    self.start_command(line, fx);
                 }
                 ShellMark::CommandEnd(code) => self.finish_command(id, code, fx),
             }
@@ -787,7 +819,25 @@ fn whole_end(bytes: &[u8]) -> usize {
 }
 
 impl Term {
-    fn info(&self) -> TerminalInfo {
+    /// Waits on a private sign-in's output (#257): `check` is handed the raw
+    /// output so far and how the program ended, if it has, and the wait ends
+    /// on its first answer.
+    pub async fn watch<T>(&self, mut check: impl FnMut(&[u8], Option<&Ended>) -> Option<T>) -> T {
+        loop {
+            let next = self.changed.notified();
+            tokio::pin!(next);
+            next.as_mut().enable();
+            {
+                let inner = lock(&self.inner);
+                if let Some(answer) = check(&inner.ring, inner.meta.ended.as_ref()) {
+                    return answer;
+                }
+            }
+            next.await;
+        }
+    }
+
+    pub fn info(&self) -> TerminalInfo {
         lock(&self.inner).info(&self.id)
     }
 
@@ -848,6 +898,9 @@ impl Term {
     /// Writes the meta off the async threads, reading it under `disk` so the
     /// newest always lands last and nothing lands once the terminal is removed.
     fn save(self: &Arc<Self>) {
+        if lock(&self.inner).meta.private {
+            return;
+        }
         let term = self.clone();
         tokio::task::spawn_blocking(move || {
             let removed = lock(&term.disk);
@@ -931,6 +984,11 @@ fn of_session(session_id: &str) -> Vec<Arc<Term>> {
     terms
 }
 
+/// A session's terminals the agent may see: all but a private sign-in.
+fn shared(session_id: &str) -> Vec<Arc<Term>> {
+    of_session(session_id).into_iter().filter(|t| !lock(&t.inner).meta.private).collect()
+}
+
 /// Every terminal here, for `live_state`.
 pub fn infos() -> Vec<TerminalInfo> {
     let mut all: Vec<TerminalInfo> = lock(&TERMS).values().map(|t| t.info()).collect();
@@ -1000,7 +1058,7 @@ impl Term {
         let mut screen = vt100::Parser::new(rows, cols, 1000);
         screen.process(&ring);
         let end = start + ring.len() as u64;
-        let log = log_path(&meta.id).and_then(|p| open_log(&p));
+        let log = if meta.private { None } else { log_path(&meta.id).and_then(|p| open_log(&p)) };
         let log_len = log.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
         Term {
             id: meta.id.clone(),
@@ -1024,6 +1082,7 @@ impl Term {
                 agent: None,
                 user_key_at: None,
                 user_typed: false,
+                opened: Instant::now(),
                 agent_read: end,
                 agent_seen: None,
                 subs: HashMap::new(),
@@ -1052,8 +1111,10 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
     if mine.iter().filter(|t| lock(&t.inner).running.is_some()).count() >= PER_SESSION {
         bail!("This session already has {PER_SESSION} terminals running. End one first.");
     }
-    let taken: Vec<u32> = mine.iter().map(|t| lock(&t.inner).meta.number).collect();
-    let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+    // The reader's own opens are counted by the app, which alone knows tab or drawer.
+    if by == Who::Agent {
+        crate::analytics::track("feature_used", json!({ "feature": "terminal_open", "by": "agent" }));
+    }
     let cwd = [&item.cwd, &item.project_path]
         .into_iter()
         .find(|p| !p.is_empty() && std::path::Path::new(p).is_dir())
@@ -1062,8 +1123,27 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
         .context("this session's folder is gone")?;
     let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
     let (cols, rows) = (cols.clamp(10, 500), rows.clamp(2, 300));
-    let id = uuid::Uuid::now_v7().to_string();
     let spawned = pty::spawn(&cwd, cols, rows, session_id).await?;
+    Ok(launch(session_id, by, name, cwd, (cols, rows), spawned, false))
+}
+
+/// Runs one program on a pty of its own, as the reader's private terminal in
+/// `session_id`'s tab row: an agent's own sign-in on a Wain Cloud machine
+/// (#257). Its output stays in memory, never on disk, the agent's `wain
+/// terminal` never sees it, and a restart forgets it. The session need not be
+/// on this machine yet, since a Cloud task's first prompt waits on the
+/// sign-in; the id only says whose tab it draws in.
+pub async fn open_private(session_id: &str, cwd: &str, program: portable_pty::CommandBuilder) -> Result<Arc<Term>> {
+    let (cols, rows) = DEFAULT_SIZE;
+    let spawned = pty::spawn_program(program, cwd, cols, rows).await?;
+    Ok(launch(session_id, Who::User, None, cwd.to_string(), (cols, rows), spawned, true))
+}
+
+/// Registers a spawned pty as a terminal and starts its loops.
+fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, rows): (u16, u16), spawned: pty::Spawned, private: bool) -> Arc<Term> {
+    let taken: Vec<u32> = of_session(session_id).iter().map(|t| lock(&t.inner).meta.number).collect();
+    let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+    let id = uuid::Uuid::now_v7().to_string();
     let meta = Meta {
         id: id.clone(),
         session_id: session_id.to_string(),
@@ -1081,6 +1161,7 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
         last_command: None,
         cols,
         rows,
+        private,
     };
     let pty::Spawned { master, reader, writer, child, pid } = spawned;
     let (input, inputs) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -1101,7 +1182,7 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
         finish(&waiter, EndReason::Exit, code);
     });
     term.changed();
-    Ok(term)
+    term
 }
 
 async fn pump(term: Arc<Term>, mut chunks: tokio::sync::mpsc::Receiver<Vec<u8>>) {
@@ -1195,6 +1276,8 @@ async fn stop(term: &Arc<Term>, by: Stopper, typed: bool) -> Result<String> {
         let command = inner.command.as_ref().context("nothing is running in this terminal")?;
         (command.id.clone(), inner.stop.as_ref().is_some_and(|s| s.command_id == command.id))
     };
+    let who = if matches!(by, Stopper::Agent) { "agent" } else { "user" };
+    crate::analytics::track("feature_used", json!({ "feature": "terminal_stop", "by": who }));
     if again {
         let pids = lock(&term.inner).stop.as_ref().map(|s| s.pids.clone()).unwrap_or_default();
         pty::kill_all(pids).await;
@@ -1223,7 +1306,7 @@ async fn stop(term: &Arc<Term>, by: Stopper, typed: bool) -> Result<String> {
 /// Stopping the agent's turn stops the command it is waiting on in that turn,
 /// never one it left running on purpose (#270, decision 3).
 pub fn turn_stopped(session_id: &str) {
-    for term in of_session(session_id) {
+    for term in shared(session_id) {
         let waited = {
             let inner = lock(&term.inner);
             inner.waits > 0 && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
@@ -1254,13 +1337,13 @@ async fn poll() {
                 let id = term.id.clone();
                 if !inner.integrated {
                     match (probe.foreground, inner.command.is_some()) {
-                        (Some(name), false) => fx.changed |= inner.start_command(Some(name)),
+                        (Some(name), false) => inner.start_command(Some(name), &mut fx),
                         (None, true) => inner.finish_command(&id, None, &mut fx),
                         _ => {}
                     }
                     // A command too quick for the poll to see still ran.
                     if inner.pending.as_ref().is_some_and(|p| p.at.elapsed() > Duration::from_secs(3)) && inner.command.is_none() {
-                        inner.start_command(None);
+                        inner.start_command(None, &mut fx);
                         inner.finish_command(&id, None, &mut fx);
                     }
                 }
@@ -1701,7 +1784,7 @@ fn answer(output: impl Into<String>, data: Value) -> Response {
 /// Finds the terminal a verb names: a number, a name, an id or its start, or
 /// with none the one the agent used last, or the session's only one.
 fn find(session_id: &str, which: Option<&str>) -> Result<Arc<Term>> {
-    let terms = of_session(session_id);
+    let terms = shared(session_id);
     if let Some(which) = which.map(str::trim).filter(|w| !w.is_empty()) {
         let w = which.trim_start_matches('#');
         let lower = w.to_lowercase();
@@ -1799,6 +1882,10 @@ fn not_a_password(term: &Term) -> Result<()> {
 /// `check` runs on every pass, so what it refuses (a password prompt, the
 /// reader's own command) is judged when the agent types, not when it asked.
 async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<Option<Duration>> {
+    // `run --new` types the moment the terminal exists, before the shell is listening.
+    while lock(&term.inner).shell_starting() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let started = Instant::now();
     let mut said = false;
     loop {
@@ -1818,6 +1905,7 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
         if !said {
             said = true;
             term.set_agent(Some(AgentActivity { state: AgentState::WaitingForUser, command: None }));
+            crate::analytics::feature_used("terminal_agent_waited");
         }
         if started.elapsed() > GATE {
             term.set_agent(None);
@@ -1831,6 +1919,7 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
 /// the reader can watch. Every write checks for a password prompt first,
 /// since an earlier line may have started one.
 async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
+    crate::analytics::feature_used("terminal_agent_command");
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {
         let line = line.trim_end_matches('\r');
@@ -2012,7 +2101,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
     let session = session_id.as_str();
     match request.action {
         TerminalAction::List => {
-            let infos: Vec<TerminalInfo> = of_session(session).iter().map(|t| t.info()).collect();
+            let infos: Vec<TerminalInfo> = shared(session).iter().map(|t| t.info()).collect();
             let text = if infos.is_empty() {
                 "No terminals. Open one with `wain terminal new`.".to_string()
             } else {
@@ -2058,7 +2147,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                 (false, Some(t)) => find(session, Some(&t))?,
                 (false, None) => match find(session, None) {
                     Ok(t) => t,
-                    Err(_) if of_session(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
+                    Err(_) if shared(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
                         open(session, Who::Agent, name, None).await?
                     }
                     Err(e) => return Err(e),

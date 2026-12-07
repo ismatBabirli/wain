@@ -2,7 +2,7 @@
 title: Servers
 description: Make a machine a Wain server with wain server, give it a public address, pair an iPhone, link it to an org, and manage the list of machines it reaches with wain machine.
 sidebar:
-  order: 9
+  order: 10
 ---
 
 Two command groups, for two sides of the same setup:
@@ -82,6 +82,8 @@ wain server tunnel on
 Gives the server a public address that stays the same across restarts, and waits for it, up to two minutes. In a terminal it prints the address and a line to paste into the app: Settings → Servers → Add server → Use an address and token. Anyone holding that line can use the server.
 
 `wain server tunnel off` takes the address down. The server is then reachable over SSH alone. The address is off until you turn it on.
+
+`--via tailscale` serves it on your tailnet instead, at `https://<machine>.<tailnet>.ts.net`, and `--via relay` goes back. The pick is remembered. Tailscale must be installed and signed in on the server, with HTTPS certificates on for the tailnet. See [Over Tailscale](/reference/remote-access#over-tailscale).
 
 Each connect, drop and reconnect of the address is written to the server's log, with the time. See [Logs](/reference/troubleshooting#logs-and-parse-failures).
 

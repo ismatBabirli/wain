@@ -1,6 +1,9 @@
+import { Button } from "@/components/ui/button";
+
+import { allowsCodexMode } from "@/lib/codexApproval";
 import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
-import { invoke, listen, LOCAL, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
+import { invoke, listen, LOCAL, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { CircleDashed } from "lucide-react";
 import PrStateIcon from "@/components/PrStateIcon";
@@ -117,6 +120,7 @@ import StalledTasks from "@/components/chat/StalledTasks";
 import { MergeCardHostContext, type MergeCardHost } from "@/components/chat/MergeCard";
 import { cardRepos } from "@/lib/mergeCard";
 import BotWelcome, { TemplateWelcome } from "@/components/chat/BotWelcome";
+import { BotStartChat } from "@/components/chat/CloudStart";
 import { templateOf } from "@/lib/botTemplates";
 import { takeWainBotAsk, useWainBotAsk } from "@/components/onboarding/state";
 import SplitView, { DragGhost, DropZone, type PaneChat } from "@/components/SplitView";
@@ -187,6 +191,7 @@ import {
   sameMods,
   showJumpBadges,
 } from "@/lib/digitChords";
+import { CLOUD_ALERT, useCloudBillingAlerts } from "@/hooks/useCloudBillingAlerts";
 import { dismissNotice, getNotices, pushNotice } from "@/hooks/useNotices";
 import { checkChangelog, markChangelogSeen, markPhoneAppSeen, phoneAppDue, type Announcement } from "@/lib/changelog";
 import { isSettingsTab } from "@/lib/settingsTabs";
@@ -204,15 +209,29 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
+import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
+import {
+  beginBotStart,
+  botAsks,
+  endBotStart,
+  holdBotMessage,
+  setBotStartHarness,
+  startCloudBot,
+  useBotStarts,
+  type BotAgent,
+  type CloudBotAsk,
+} from "@/lib/cloudBots";
+import { stanceFor } from "@/lib/permission";
+import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoat";
+import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
-import { checkoutsOf, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
-import { pickable, serverConnected, serverName, shownOffline, useServers } from "@/lib/servers";
+import { checkoutsOf, cloneStandIns, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
+import { pickable, remoteServers, serverConnected, serverName, shownOffline, startServers, useServers } from "@/lib/servers";
 import { notePrMerged, prMergedNoted } from "@/lib/signInNudge";
 import { canTagFrom } from "@/lib/sessionTag";
 import { useReachableSessions } from "@/hooks/useReachableSessions";
@@ -233,6 +252,24 @@ import { readIssueTracker, setIssueRepo, setIssueTracker } from "@/lib/issueTrac
 import { authFailedTurn } from "@/lib/auth";
 import { basename } from "@/lib/format";
 import { focusComposer } from "@/lib/composerFocus";
+import TerminalDrawer from "@/components/terminal/TerminalDrawer";
+import TerminalPane from "@/components/terminal/TerminalPane";
+import TerminalQuestions from "@/components/terminal/TerminalQuestions";
+import { existingScreen } from "@/lib/terminalScreen";
+import { listenForTerminals, terminal, terminalsOf, useTerminal } from "@/lib/terminals";
+import {
+  drawerOf,
+  newTerminal,
+  placeOf,
+  setDrawer,
+  setDrawerless,
+  setTerminalOpener,
+  setTerminalQuoter,
+  setTerminalReporter,
+  showTerminal,
+  terminalQuote,
+  usePlaces,
+} from "@/lib/terminalUi";
 import { changeRange, lastToolResult, writingTurns } from "@/lib/changes";
 import { closeChangesTab, showInChangesTab, type ChangesTabs } from "@/lib/changesTab";
 import { useOlderWrites } from "@/hooks/useOlderWrites";
@@ -246,7 +283,10 @@ import type { PeopleFilter } from "@/lib/prInbox";
 import { holdSettle } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
-import { botAt, botBrowser, botChat, botEntries, botOf, botSession, drawnBots, greetingOf, inBotTree, listenForBots, readPreviews, refreshBots, serverOfBot, useBots } from "@/lib/bots";
+import {
+  botAt, botBrowser, botChat, botEntries, botInSpace, botOf, botSession, declareBotSpaces, greetingOf,
+  inBotTree, listenForBots, readPreviews, refreshBots, serverOfBot, setBotSpace, useBots, useBotSpaceNames,
+} from "@/lib/bots";
 import NewBotChoices from "@/components/NewBotChoices";
 import NewBotDialog from "@/components/NewBotDialog";
 import AgentIcon from "@/components/AgentIcon";
@@ -292,6 +332,7 @@ import {
   spaceNames,
   SPACE_KEY,
   SPACE_LIST_KEY,
+  SPACE_MIGRATED_KEY,
 } from "@/lib/space";
 import { worktreeNoticeDetail } from "@/lib/worktree";
 import { useEnabledAgents } from "@/hooks/useEnabledAgents";
@@ -339,6 +380,10 @@ function App() {
     setFast,
     fastNote,
     permissionMode,
+    newCodexReview,
+    hostApproval,
+    probeCodex,
+    setCodexReview,
     projects,
     projectPath,
     branches,
@@ -405,6 +450,7 @@ function App() {
   // Listening before `useSessions` reconnects every server, whose `live_state`
   // is the only list of tabs a server already had.
   useEffect(() => startServerBrowsers(), []);
+  useEffect(() => listenForTerminals(), []);
 
   // Tasks saved to start later. One is open while the new-task composer shows
   // it: its text sits under `draftKey(id)` rather than the new-task key, and
@@ -498,7 +544,14 @@ function App() {
   /// send, since the composer clears its text straight after handing it over
   /// and that clear would otherwise be saved as the draft's prompt. It goes
   /// once a session exists, and comes back open if none was made.
-  const sendFromComposer = async (message: string, attachments: Attachment[]) => {
+  const sendFromComposer = async (message: string, attachments: Attachment[], warmId?: string) => {
+    // A bot on Cloud still starting keeps the text for its chat. Its pictures
+    // wait in the tray, since nothing is sent yet to carry them.
+    if (startShownRef.current) {
+      if (message.trim()) holdBotMessage(startShownRef.current, message);
+      if (attachments.length) restoreAttachments(attachmentKey(composerKey, composerCwd), attachments);
+      return;
+    }
     // A new task in a project other than the filtered one would land outside
     // the list it was started from, so the filter follows it. All Projects
     // already shows it and stays.
@@ -516,7 +569,7 @@ function App() {
     const id = openDraftRef.current;
     if (!id || selectedSessionId) {
       const trayKey = attachmentKey(selectedSessionId, composerCwd);
-      const sending = handleSendMsg(message, attachments);
+      const sending = handleSendMsg(message, attachments, null, null, warmId);
       const nav = navGen.current;
       // The composer cleared both on handing them over, and a failed upload
       // is no reason to type the message or pick the files again.
@@ -533,7 +586,7 @@ function App() {
     // empty-draft sweep would delete a draft whose send may yet fail.
     leftDraft.current = null;
     setOpenDraftId(null);
-    const sending = handleSendMsg(message, attachments, base);
+    const sending = handleSendMsg(message, attachments, base, null, warmId);
     // Taken after the send's own bump, so only a move the reader makes while
     // it is out counts as leaving.
     const nav = navGen.current;
@@ -617,13 +670,15 @@ function App() {
   const allServers = useServers();
   // A cloud machine is neither: it is Wain's own, and a send wakes it.
   const offlineServer = allServers.find(
-    (s) => !!selectedSessionId && s.id === activeServer && s.status !== "connected" && !s.cloud,
+    (s) => !!selectedSessionId && s.id === activeServer && s.status !== "connected" && !s.cloud && !s.cloudBot,
   );
   // Stopped or waking, which a send can do something about, unlike offline.
-  const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud);
+  const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud && !s.cloudBot);
   // A saved Cloud task counting down to deletion, or one already deleted.
   const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
-  useCloud();
+  // A task whose machine sits on a Boat Wain can't use now (#260).
+  const boatGone = !!selectedSessionId && !!machineOf(activeServer)?.unreachable;
+  useCloudBillingAlerts(useCloud().on);
   // A new task bound for Cloud runs wherever placement puts it, so an agent
   // missing from the picked checkout's machine says nothing about it.
   const cloudTask = !selectedSessionId && onCloud(projects, projectPath);
@@ -654,6 +709,14 @@ function App() {
   // check landing mid-update may already have cleared.
   const agentUpdates = useAgentUpdates();
   const agentLabel = useAgentAvailability(activeServer)?.find((a) => a.harness === harness)?.label ?? harness;
+  const codexItem = sessionIndexItems.find((item) => item.sessionId === selectedSessionId);
+  const codexApproval = harness === "codex" ? codexItem?.codexApproval : undefined;
+  const showAutomaticReview = permissionMode === "auto" && (
+    codexItem ? !!codexApproval?.reviewing : newCodexReview && !!hostApproval?.reviewing
+  );
+  const confirmedPermission = permissionMode === "auto"
+    ? codexApproval?.effective ?? (!codexItem && newCodexReview ? hostApproval?.effective : null) ?? permissionMode
+    : permissionMode;
   const sendHeld =
     agentUpdates.running === harness &&
     activeServer === LOCAL &&
@@ -715,21 +778,27 @@ function App() {
   // Stored under the key `announce` reads, since notifications answer to the
   // same scope and there is only one right answer to which space is up.
   const [storedSpace, setStoredSpace] = useLocalStorage<string | null>(SPACE_KEY, null);
-  // Spaces the reader has made but not yet filled. Membership is the tag on the
-  // project, so this list only has to carry the ones no project names yet —
-  // `spaceNames` reads the two as one set.
-  const [declaredSpaces, setDeclaredSpaces] = useLocalStorage<string[]>(
-    SPACE_LIST_KEY,
-    [],
-  );
-  const spaces = useMemo(
-    () => spaceNames(projects, declaredSpaces),
-    [projects, declaredSpaces],
-  );
-  // Derived rather than corrected in place: a space that was removed takes its
-  // stored name with it, and rewriting that from a render would be a write
-  // nobody asked for.
-  const space = activeSpace(projects, storedSpace, declaredSpaces);
+  const bots = useBots();
+  const botSpaces = useBotSpaceNames();
+  const [spaceOrder, setSpaceOrder] = useLocalStorage<string[]>(SPACE_LIST_KEY, []);
+  const [spacesMigrated, setSpacesMigrated] = useLocalStorage(SPACE_MIGRATED_KEY, false);
+  useEffect(() => {
+    if (spacesMigrated) return;
+    if (!spaceOrder.length) {
+      setSpacesMigrated(true);
+      return;
+    }
+    void declareBotSpaces(spaceOrder).then(() => setSpacesMigrated(true), () => {});
+  }, [spacesMigrated, spaceOrder, setSpacesMigrated]);
+  const spaces = useMemo(() => {
+    const names = spaceNames(projects, [
+      ...botSpaces,
+      ...(!spacesMigrated ? spaceOrder : []),
+    ]);
+    const ordered = spaceOrder.filter((name) => names.includes(name));
+    return [...ordered, ...names.filter((name) => !ordered.includes(name))];
+  }, [projects, botSpaces, spacesMigrated, spaceOrder]);
+  const space = activeSpace(projects, storedSpace, spaces);
   const spaceProjects = useMemo(() => inSpace(projects, space), [projects, space]);
   const sameProject = (a: string, b: string) => a === b || keyOfPath(projects, a) === keyOfPath(projects, b);
   /// Points the composer at a project, on the machine it last ran on.
@@ -766,6 +835,9 @@ function App() {
   const [subagentLit, setSubagentLit] = useState<Record<string, string>>({});
   // The file each session's Changes tab shows: one tab, reused (#248).
   const [changesTabs, setChangesTabs] = useState<ChangesTabs>({});
+  // The terminal each session's `terminal` view shows (#270). The tabs
+  // themselves are the server's list, so only the lit one is kept here.
+  const [terminalLit, setTerminalLit] = useState<Record<string, string>>({});
 
   // Per session and not persisted: which view you were last on is working
   // context for one session rather than a standing preference, and reopening
@@ -782,7 +854,6 @@ function App() {
   const [pickTabs, setPickTabs] = useState<PickTabs>({});
   const [pickLit, setPickLit] = useState<Record<string, string>>({});
   const pickSeen = useRef(new Map<string, SessionIndexItem>());
-  const bots = useBots();
   /// A bot's current chat session: its newest, since an agent switch starts one.
   const chatOfBot = useCallback(
     (id: string) => {
@@ -850,10 +921,16 @@ function App() {
       ? subagentTabs[selectedSessionId]?.find((t) => t.id === subagentLit[selectedSessionId])
       : undefined;
   const changesTabFile = selectedSessionId ? changesTabs[selectedSessionId] : undefined;
+  usePlaces();
+  const litTerminal = useTerminal(selectedSessionId ? terminalLit[selectedSessionId] : null);
+  // A terminal kept running behind its closed tab, moved to the drawer or
+  // gone leaves its session on Chat.
+  const litTerminalShown = !!litTerminal && !litTerminal.kept && placeOf(litTerminal.id) === "tab";
   const viewTab: ViewTab =
     (storedViewTab === "pick" && !litPick) ||
     (storedViewTab === "subagent" && !litSubagent) ||
-    (storedViewTab === "changesFile" && !changesTabFile)
+    (storedViewTab === "changesFile" && !changesTabFile) ||
+    (storedViewTab === "terminal" && !litTerminalShown)
       ? "chat"
       : storedViewTab;
 
@@ -906,6 +983,24 @@ function App() {
     setSettingsOpen(false);
     setSettingsTab("servers");
     setNamingSpace(false);
+  }, []);
+  // The picker's Fix and a Boat task's Connect again (#260), which land on
+  // the Boat row; it is read again on the way, since that is what changed.
+  useEffect(
+    () =>
+      onCloudSettingsAsked(() => {
+        void loadBoat(true);
+        setSettingsTab("cloud");
+        setSettingsOpen(true);
+      }),
+    [],
+  );
+
+  /// Settings → Cloud on one org: where a Wain Cloud alert goes.
+  const openCloudSettings = useCallback((orgId: string) => {
+    localStorage.setItem(CLOUD_ORG_KEY, orgId);
+    setSettingsTab("cloud");
+    setSettingsOpen(true);
   }, []);
   const openChangelog = useCallback(() => {
     setSettingsTab("changelog");
@@ -1463,17 +1558,19 @@ function App() {
     () => botEntries(bots, archivedShown ? [] : sessionIndexItems, botPreviews),
     [archivedShown, bots, sessionIndexItems, botPreviews],
   );
+  const scopedBots = useMemo(() => botList.filter(({ bot }) => botInSpace(bot, space)), [botList, space]);
   const [newBotOpen, setNewBotOpen] = useState(false);
   // New bot's two ways in: the template gallery, or the dialog above.
   const [botChoicesOpen, setBotChoicesOpen] = useState(false);
   const [botToDelete, setBotToDelete] = useState<Bot | null>(null);
+  /// A bot on its own Cloud machine, whose delete deletes the machine too.
+  const onCloudMachine = (bot: Bot) => remoteServers().some((s) => s.id === serverOfBot(bot) && s.cloudBot);
   const [botToEdit, setBotToEdit] = useState<Bot | null>(null);
-  // Folded on this device alone (#183): bot groups by `groupKey`, and the task
-  // list under its header.
-  const [collapsedBotGroups, setCollapsedBotGroups] = useLocalStorage<string[]>("wain.collapsedBotGroups", []);
-  const [tasksCollapsed, setTasksCollapsed] = useLocalStorage("wain.tasksCollapsed", false);
   // A bot clicked while the settled list was up, opened once the active side lands.
   const [botWaiting, setBotWaiting] = useState<Bot | null>(null);
+  // A template's picks from its start's toolbar, by bot path, for its first
+  // chat whenever that opens: the start may end with the reader elsewhere.
+  const firstPicks = useRef(new Map<string, BotAgent>());
   const openBot = (bot: Bot) => {
     if (archivedShown) {
       setShowArchived(false);
@@ -1488,10 +1585,79 @@ function App() {
     );
     goToSession(() =>
       // A template bot starts on Auto, whatever stance the reader's own default.
-      chat ? void handleSelectSessionIndexItem(chat.sessionId) : handleNewBotSession(bot.path, bot.template ? "auto" : undefined),
+      chat
+        ? void handleSelectSessionIndexItem(chat.sessionId)
+        : handleNewBotSession(bot.path, bot.template ? "auto" : undefined, firstPicks.current.get(bot.path)),
     );
   };
   const [openedUnread, setOpenedUnread] = useState<string | null>(null);
+
+  // Bots on Cloud being made (#258): each start draws its own chat until the
+  // bot's real one exists, and `openStart` is the one on screen.
+  const botStarts = useBotStarts();
+  const [openStart, setOpenStart] = useState<string | null>(null);
+  const openStartRef = useRef(openStart);
+  openStartRef.current = openStart;
+  const shownStart = openStart ? botStarts.find((s) => s.key === openStart) : undefined;
+  const startAsks = useRef(new Map<string, CloudBotAsk>());
+  // What the reader sent while a start ran, sent once that bot's chat is on
+  // screen: at once if they waited, else when they next open it.
+  // Keyed by bot path, since two starts can finish while neither is on screen.
+  const [heldSends, setHeldSends] = useState<Record<string, string>>({});
+
+  const runBotStart = async (key: string) => {
+    const ask = startAsks.current.get(key);
+    if (!ask) return;
+    const done = await startCloudBot(ask).catch(() => null);
+    if (!done) return;
+    startAsks.current.delete(key);
+    const held = endBotStart(key)?.held;
+    if (held) setHeldSends((h) => ({ ...h, [done.bot.path]: held }));
+    if (ask.first) firstPicks.current.set(done.bot.path, ask.first);
+    if (openStartRef.current !== key) return;
+    setOpenStart(null);
+    const chat = done.chat;
+    if (chat) goToSession(() => void handleSelectSessionIndexItem(chat.sessionId));
+    else openBot(done.bot);
+  };
+  /// The composer on a start: the agent its chat starts on, which its toolbar changes.
+  const showStartControls = (key: string) => {
+    const ask = startAsks.current.get(key);
+    handleNewBotSession(null, ask?.template ? "auto" : undefined, ask?.agent ?? ask?.first);
+  };
+
+  /// New bot or a template with Cloud picked: the dialog has closed, and the
+  /// start runs in the bot's own chat.
+  const startBotOnCloud = (ask: Omit<CloudBotAsk, "key">) => {
+    const key = crypto.randomUUID();
+    startAsks.current.set(key, { ...ask, key });
+    beginBotStart({ key, name: ask.name, avatar: ask.avatar, harness: ask.harness });
+    goToSession(() => {
+      showStartControls(key);
+      setOpenStart(key);
+    });
+    void runBotStart(key);
+  };
+  const retryBotStart = (key: string) => {
+    const ask = startAsks.current.get(key);
+    if (!ask) return;
+    beginBotStart({ key, name: ask.name, avatar: ask.avatar, harness: ask.harness });
+    void runBotStart(key);
+  };
+  // Settings → Cloud's Bots card opens a bot's chat, or asks to delete it.
+  const botAsked = useRef<(ask: { server: string; delete?: boolean }) => void>(() => {});
+  botAsked.current = ({ server, delete: del }) => {
+    const bot = bots.find((b) => serverOfBot(b) === server);
+    if (!bot) return;
+    if (del) setBotToDelete(bot);
+    else openBot(bot);
+  };
+  useEffect(() => botAsks.subscribe((ask) => botAsked.current(ask)), []);
+  const cancelBotStart = (key: string) => {
+    startAsks.current.delete(key);
+    endBotStart(key);
+    if (openStartRef.current === key) setOpenStart(null);
+  };
 
   // A launch opens on the first bot rather than the new-task page (#1076),
   // once the live index is in so its chat is found rather than a new one
@@ -1951,20 +2117,18 @@ function App() {
   const prServer = (plan: PrCheckout) => (plan.kind === "clone" ? (plan.server ?? LOCAL) : serverOfPath(plan.path));
   /// The machines a plain task for `repo` (git's own spelling, `remote`) can
   /// run on: every checkout of it, or one `also` names, then a stand-in at
-  /// `~/wain/<name>` on each connected machine with none, never a Wain Cloud
-  /// one, which a start there clones first.
+  /// `~/wain/<name>` on each other machine, never a Wain Cloud one, which a
+  /// start there clones first. `initial` is offered only the stand-ins on
+  /// machines that are up, since one offline is drawn but cannot start.
   const repoMachines = (
     repo: string,
     also: (p: Project) => boolean,
     initial: (real: Project[], clones: Project[]) => string,
   ): PrMachines => {
-    const name = repo.split("/").pop() ?? repo;
     const real = projects.filter((p) => pickable(serverOfPath(p.path)) && (p.remote === repo || also(p)));
-    const servers = [LOCAL, ...allServers.map((s) => s.id).filter((id) => id !== LOCAL && serverConnected(id) && pickable(id))];
-    const clones = servers
-      .filter((server) => !real.some((p) => serverOfPath(p.path) === server))
-      .map((server): Project => ({ path: qualify(`/~/wain/${name}`, server), name, space: null, remote: repo, lastSelected: "" }));
-    return { projects: [...real, ...clones], clones: clones.map((c) => c.path), initial: initial(real, clones) };
+    const clones = cloneStandIns(repo, real, startServers(allServers));
+    const up = clones.filter((c) => serverConnected(serverOfPath(c.path)));
+    return { projects: [...real, ...clones], clones: clones.map((c) => c.path), initial: initial(real, up) };
   };
   /// The machines Start Task offers for a PR. The pick starts on the checkout
   /// the PR would use anyway.
@@ -2705,16 +2869,11 @@ function App() {
       ),
     [searchedSessions, projects, archivedShown, statusBySession, sidebarAsking, prMarks.prFor, spaceGroups],
   );
-  // What ⌘⇧↑/↓ and the jump digits walk: the bots' chats first, as the sidebar
-  // draws them above every project and in its groups, then the sidebar's own
-  // order. What a fold hides is skipped, as `Sidebar` decides it.
-  const onRail = sidebarDrawn === SIDEBAR_RAIL;
+  // Sidebar shortcuts walk the same scoped bot rows and tasks.
   const ordered = useMemo(() => {
-    const grouped = botList.some((b) => b.bot.group?.trim());
-    const tasks = grouped && tasksCollapsed && !searchOpen && !onRail ? [] : sidebarOrder;
-    const chats = drawnBots(botList, (b) => b.bot, collapsedBotGroups).flatMap((b) => (b.session ? [b.session] : []));
-    return [...chats, ...tasks];
-  }, [botList, sidebarOrder, collapsedBotGroups, tasksCollapsed, searchOpen, onRail]);
+    const chats = scopedBots.flatMap(({ session }) => session ? [session] : []);
+    return [...chats, ...sidebarOrder];
+  }, [scopedBots, sidebarOrder]);
 
   // Wraps downward only. Falling off the bottom returns to the newest session,
   // which is where a walk through the whole list wants to end up; the top holds
@@ -3034,6 +3193,64 @@ function App() {
     return () => setPickHandler(null);
   }, [selectedSessionId, viewTab, setViewTab]);
 
+  // A terminal put on screen from anywhere — the + menu, a chat row, a
+  // notice, ⌃` — lands where it lives: its tab, or the session's drawer.
+  useEffect(() => {
+    setTerminalOpener((sessionId, id) => {
+      if (sessionId !== selectedSessionId) goToSession(() => void handleSelectSessionIndexItem(sessionId));
+      if (placeOf(id) === "drawer") {
+        setDrawer(sessionId, { open: true, lit: id });
+        setViewTabs((prev) => ({ ...prev, [sessionId]: "chat" }));
+      } else {
+        setTerminalLit((prev) => ({ ...prev, [sessionId]: id }));
+        setViewTabs((prev) => ({ ...prev, [sessionId]: "terminal" }));
+      }
+      // After the pane mounts, so the cursor is at the prompt.
+      requestAnimationFrame(() => requestAnimationFrame(() => existingScreen(id)?.focus()));
+    });
+    setTerminalReporter(setError);
+    setTerminalQuoter((sessionId, name, text) => {
+      const current = readDraft(sessionId);
+      writeDraft(sessionId, (current ? `${current.replace(/\s*$/, "")}\n\n` : "") + terminalQuote(name, text));
+      if (sessionId !== selectedSessionId) return;
+      if (viewTab === "terminal") setViewTab("chat");
+      focusComposer();
+    });
+    // `goToSession` and the select only move state through stable setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSessionId, viewTab]);
+
+  // The same two the drawer's slot below leaves out.
+  useEffect(() => {
+    setDrawerless((id) => {
+      const cwd = sessionIndexItems.find((i) => i.sessionId === id)?.cwd;
+      return (!!cwd && !!botAt(bots, cwd)) || !!groupOf(spaceGroups, id);
+    });
+  }, [bots, sessionIndexItems, spaceGroups]);
+
+  // ⌃`: from inside a terminal, back to the chat; from anywhere else, to
+  // the terminal last on screen, or a new one where the session has none.
+  useHotkey("terminal.toggle", () => {
+    if (!selectedSessionId) return;
+    const drawer = drawerOf(selectedSessionId);
+    if (document.activeElement?.closest(".terminal-screen")) {
+      if (viewTab === "terminal") setViewTab("chat");
+      else setDrawer(selectedSessionId, { open: false });
+      focusComposer();
+      return;
+    }
+    const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
+    const last =
+      open.find((t) => t.id === (viewTab === "terminal" ? terminalLit[selectedSessionId] : drawer.lit)) ??
+      open.find((t) => t.id === terminalLit[selectedSessionId]) ??
+      open[open.length - 1];
+    if (last) showTerminal(selectedSessionId, last.id);
+    else void newTerminal(selectedSessionId);
+  }, { enabled: !!selectedSessionId && !pageOpen });
+  useHotkey("terminal.new", () => selectedSessionId && void newTerminal(selectedSessionId), {
+    enabled: !!selectedSessionId && !pageOpen,
+  });
+
   // Every way of arriving at a session, so none of them can forget to leave the
   // issues page. The two sidebar buttons closed it and the chords beside them
   // did not, which made ⌘N and ⌘⇧↑/↓ look inert: they moved the selection under
@@ -3045,6 +3262,7 @@ function App() {
     setPage(null);
     closeSettings();
     setOpenDraftId(null);
+    setOpenStart(null);
     go();
   };
 
@@ -3248,7 +3466,11 @@ function App() {
     const up = item?.hidden ? (item.adoptedBy ?? item.parentSessionId) : null;
     const parent = up ? await indexItem(up) : null;
     if (nav !== navGen.current || gen !== filterGen.current) return;
-    await openFromNotice(parent?.sessionId ?? id);
+    const target = parent?.sessionId ?? id;
+    await openFromNotice(target);
+    // Needs you in a terminal: straight to it, cursor at the prompt.
+    const waiting = terminalsOf(target).find((t) => t.needsYou);
+    if (waiting && nav === navGen.current) showTerminal(target, waiting.id);
   };
 
   // A ref, since the listener is registered once and the handler reads state.
@@ -3257,59 +3479,36 @@ function App() {
   // The reader clicked a desktop banner. Rust has already raised the window.
   useEffect(() => {
     const unlisten = listen<string>("notification_activated", (event) => {
-      goToSession(() => void openFromNoticeRef.current(event.payload));
+      if (event.payload.startsWith(CLOUD_ALERT)) openCloudSettings(event.payload.slice(CLOUD_ALERT.length));
+      else goToSession(() => void openFromNoticeRef.current(event.payload));
     });
     return () => void unlisten.then((f) => f());
     // `goToSession` only closes pages through stable setters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /// Declares a space, and reports it only where one is actually made.
-  ///
-  /// The check is duplicated outside the updater rather than read from inside
-  /// it, and that is the point: React may call an updater twice, so a report in
-  /// there would count one space as two. Judged against `spaces`, the union —
-  /// re-declaring a name some project already carries as a tag is not a new
-  /// space to the reader, whatever the declared half of the list says.
-  const createSpace = (name: string) => {
-    setDeclaredSpaces((prev) => (prev.includes(name) ? prev : [...prev, name]));
-    if (!spaces.includes(name)) trackFeature("space_created");
+  const createSpace = async (name: string) => {
+    try {
+      await declareBotSpaces([name]);
+      setSpaceOrder((prev) => prev.includes(name) ? prev : [...prev, name]);
+      if (!spaces.includes(name)) trackFeature("space_created");
+    } catch (error) {
+      setError(String(error));
+    }
   };
 
-  /// Steps a space one place in the order the switcher walks.
-  ///
-  /// The **whole** list goes down, not the declared half of it: order is the
-  /// declared list, and a space carried only by a project's tag has no place in
-  /// it yet — so a name is declared here on the way past, which is the only way
-  /// it can have somewhere to be moved to. Membership is untouched either way,
-  /// since the tag on the project is what records that.
-  const moveSpaceBy = (name: string, delta: number) =>
-    setDeclaredSpaces(moveSpace(spaces, name, delta));
+  const moveSpaceBy = (name: string, delta: number) => setSpaceOrder(moveSpace(spaces, name, delta));
 
-  /// Renames a space wherever it is written down: every project carrying the
-  /// tag, the declared list, and the reader's own pick.
-  ///
-  /// The tags move first and in **one** call, and the local record follows only
-  /// once that lands. A loop of writes with the record updated up front left
-  /// half-renamed tags beside a list claiming the rename was done, which is a
-  /// disagreement nothing on screen could explain.
   const renameSpace = async (from: string, to: string) => {
     if (!(await retagSpace(from, to))) return;
-    setDeclaredSpaces((prev) => [...new Set(prev.map((s) => (s === from ? to : s)))]);
-    // Groups are filed by the space's name, so they follow it — left tagged
-    // with the old one they would vanish, and come back under a later space
-    // that happened to take the name.
+    setSpaceOrder((prev) => [...new Set(prev.map((s) => (s === from ? to : s)))]);
     setGroups((prev) => prev.map((g) => (g.space === from ? { ...g, space: to } : g)));
     if (storedSpace === from) setStoredSpace(to);
   };
 
-  /// Removes a space and files its projects under none. The projects and their
-  /// sessions are untouched — a space is a way of looking at them, so losing one
-  /// costs the view and never the work.
   const removeSpace = async (name: string) => {
     if (!(await retagSpace(name, null))) return;
-    setDeclaredSpaces((prev) => prev.filter((s) => s !== name));
-    // Its groups go where its projects go: under none, which is every project.
+    setSpaceOrder((prev) => prev.filter((s) => s !== name));
     setGroups((prev) => prev.map((g) => (g.space === name ? { ...g, space: null } : g)));
     if (storedSpace === name) changeSpace(null);
   };
@@ -3428,6 +3627,7 @@ function App() {
       worktreeName: null,
       baseRef: null,
       isNewSession: true,
+      codexAutoReview: rest.harness === "codex" && rest.permissionMode === "auto" ? true : null,
       issueIds: [issue.identifier],
       device: DEVICE,
       sentAt: localNow(),
@@ -3653,6 +3853,7 @@ function App() {
       viewTab === "changesFile" ||
       viewTab === "pick" ||
       viewTab === "subagent" ||
+      viewTab === "terminal" ||
       fullBrowserOpen ||
       !!strip?.lit);
   const closeTabOrPane = () => {
@@ -3902,6 +4103,10 @@ function App() {
       if (key.startsWith("page:")) return !rowPages || rowPages.some((p) => `page:${p.id}` === key);
       if (key.startsWith("task:")) return !tasksOpen || tasksOpen.some((t) => `task:${t.sessionId}` === key);
       if (key.startsWith("pick:")) return !picksOpen || picksOpen.some((t) => `pick:${t.id}` === key);
+      if (key.startsWith("terminal:")) {
+        const t = terminal(key.slice("terminal:".length));
+        return !!t && !t.kept && placeOf(t.id) === "tab";
+      }
       return true;
     });
   });
@@ -3922,6 +4127,36 @@ function App() {
   // A bot whose empty chat opens on a welcome (Wain Bot) draws as a chat
   // already under way: the welcome in the transcript, the composer below it.
   const welcomeBot = newBot && greetingOf(newBot).length > 0 ? newBot : undefined;
+  // A bot on Cloud's start draws on the empty composer alone.
+  const startShown = shownStart && !selectedSessionId && !newBot ? shownStart : undefined;
+  const startShownRef = useRef<string | null>(null);
+  startShownRef.current = startShown?.key ?? null;
+  useEffect(() => {
+    if (selectedSessionId) setOpenStart(null);
+  }, [selectedSessionId]);
+  // A start's toolbar is the composer's, and what it picks is what the bot's
+  // chat starts on: `startCloudBot` reads `ask.agent` only at its agent step.
+  useEffect(() => {
+    const key = startShown?.key;
+    const ask = key ? startAsks.current.get(key) : undefined;
+    if (!key || !ask) return;
+    const agent = { harness, model: modelId, effort, fast, permissionMode: stanceFor(harness, permissionMode) };
+    if (ask.template) ask.first = agent;
+    else ask.agent = agent;
+    ask.harness = harness;
+    setBotStartHarness(key, harness);
+  }, [startShown?.key, harness, modelId, effort, fast, permissionMode]);
+  // The message held through a start goes once that bot's chat is on screen;
+  // a turn already running queues it.
+  useEffect(() => {
+    const path = shownSession ? selectedBot?.path : newBot?.path;
+    const text = path && heldSends[path];
+    if (!text) return;
+    setHeldSends(({ [path]: _, ...rest }) => rest);
+    void handleSendMsg(text);
+    // `handleSendMsg` is rebuilt every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heldSends, shownSession, selectedBot?.path, newBot?.path]);
   // Onboarding (#1421) introduces Wain Bot and ends in its chat.
   const wainBot = bots.find((b) => b.welcome) ?? bots[0];
   const onWainBot =
@@ -4189,6 +4424,14 @@ function App() {
       setViewTabs((prev) => ({ ...prev, [id]: "chat" }));
       void handleSelectSessionIndexItem(id);
     },
+    showTerminal: (id, terminalId) => {
+      const flip = () => {
+        setTerminalLit((prev) => ({ ...prev, [id]: terminalId }));
+        setViewTabs((prev) => ({ ...prev, [id]: "terminal" }));
+      };
+      if (id === selectedSessionId) return flip();
+      void (selectedBot ? openTask(id) : handleSelectSessionIndexItem(id)).then(flip);
+    },
   };
 
   const paneChat: PaneChat = {
@@ -4292,6 +4535,15 @@ function App() {
     if (key.startsWith("file:")) {
       return <SplitFile sessionId={rowSession.sessionId} path={key.slice("file:".length)} />;
     }
+    if (key.startsWith("terminal:")) {
+      return (
+        <TerminalPane
+          id={key.slice("terminal:".length)}
+          active={!pageOpen && shown}
+          agent={AGENT_LABELS[rowSession.harness]}
+        />
+      );
+    }
     if (key.startsWith("task:")) {
       // Read here; the composer sends to the main view's session.
       return <Chat {...paneState(key.slice("task:".length))} {...paneChat} active={false} />;
@@ -4338,7 +4590,7 @@ function App() {
       lead={`${tabsLead}px`}
       // The issues page fills the column, so the centred empty-composer state
       // is wrong there even with no session selected.
-      centered={!shownSession && !pageOpen && !welcomeBot}
+      centered={!shownSession && !pageOpen && !welcomeBot && !startShown}
       panelLeft={panelSide === "left"}
       panelOpen={issuesOpen ? !!pickedIssue : pullsOpen ? !!pickedRow : !!shownSession && panelShown}
       overlay={singleDrop && <DropZone region={singleDrop.region} label={singleDrop.label} />}
@@ -4370,14 +4622,19 @@ function App() {
       sidebar={
         <Sidebar
           items={searchedSessions}
-          bots={botList}
+          bots={scopedBots}
+          onMoveBotToSpace={(bot, to) => void setBotSpace(bot, to).catch((error) => setError(String(error)))}
           newBotId={pageOpen ? undefined : newBot?.id}
           onOpenBot={openBot}
+          botStarts={botStarts}
+          openStartKey={pageOpen ? undefined : startShown?.key}
+          onOpenStart={(key) =>
+            goToSession(() => {
+              showStartControls(key);
+              setOpenStart(key);
+            })
+          }
           onNewBot={() => setBotChoicesOpen(true)}
-          collapsedBotGroups={collapsedBotGroups}
-          onCollapsedBotGroupsChange={setCollapsedBotGroups}
-          tasksCollapsed={tasksCollapsed}
-          onTasksCollapsedChange={setTasksCollapsed}
           // Left where it is: Edit changes only the name and face, never the
           // picker the composer shares with New bot.
           onEditBot={(bot) => {
@@ -4662,6 +4919,17 @@ function App() {
                       },
                     }
               }
+              terminals={
+                stripOwner
+                  ? undefined
+                  : {
+                      lit: viewTab === "terminal" ? (terminalLit[rowSession.sessionId] ?? null) : null,
+                      onPick: (id) => {
+                        setTerminalLit((prev) => ({ ...prev, [rowSession.sessionId]: id }));
+                        setViewTab("terminal");
+                      },
+                    }
+              }
               changesFile={
                 selectedSessionId
                   ? {
@@ -4698,7 +4966,7 @@ function App() {
             : shownSession && (
                 <>
                   {/* A Cloud task names its machine and its state (#256). */}
-                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} />
+                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} harness={shownSession.harness} />
                   <PanelActions
                     // In the Files view alone: the file on screen, or the
                     // session's directory where no file is open.
@@ -4968,7 +5236,22 @@ function App() {
         // `shownSession`, like the rest of the layout: gated on the snapshot,
         // the composer came up under Files or Diff for as long as a transcript
         // took to load.
-        pageOpen || (shownSession && viewTab !== "chat") ? null : cloudBanner?.tone === "gone" ? (
+        // The terminal drawer comes after it: the composer stays where the
+        // reader's hands expect it, the drawer takes the bottom of the sheet.
+        pageOpen || (shownSession && viewTab !== "chat") ? null : (
+        <>
+        {codexApproval?.notice && cloudBanner?.tone !== "gone" && (
+          <div className="mx-auto w-full max-w-3xl px-4 pb-2">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-ui">
+              <span className="flex-1" role="status">This session switched from Auto to Approve for me.</span>
+              <Button size="sm" variant="outline" disabled={busy || !allowsCodexMode(hostApproval, "auto")}
+                onClick={() => void setCodexReview(false)}>Switch to Auto</Button>
+              <Button size="sm" variant="ghost" aria-label="Close permission notice"
+                onClick={() => void setCodexReview(null)}>Close</Button>
+            </div>
+          </div>
+        )}
+        {cloudBanner?.tone === "gone" ? (
           <div className="px-4 pb-4">
             <div className="mx-auto max-w-3xl">
               <CloudBanner tone="gone" text={cloudBanner.text} />
@@ -4976,7 +5259,22 @@ function App() {
           </div>
         ) : (
         <ChatInput
-          onSend={(message, attachments) => void sendFromComposer(message, attachments)}
+          onSend={(message, attachments, lease) =>
+            void sendFromComposer(message, attachments, lease?.id).finally(() => lease?.cancel())
+          }
+          prewarm={
+            !shownSession && !selectedSessionId && !welcomeBot && !startShown &&
+            projectPath && activeServer === serverOfPath(projectPath) &&
+            harness === "fx" && !useWorktree && !cloudTask && !missingAgent && !sleepingBoat &&
+            !allServers.some((s) => s.id === activeServer && s.status !== "connected")
+              ? {
+                  cwd: projectPath,
+                  server: activeServer,
+                  model: modelId,
+                  key: JSON.stringify([composerKey, branch, effort, fast, permissionMode]),
+                }
+              : undefined
+          }
           commands={slashCommands}
           commandsLoading={slashCommandsLoading}
           cwd={composerCwd}
@@ -5008,12 +5306,13 @@ function App() {
           queuedCount={queuedMessages.length}
           busy={busy}
           sessionId={composerKey}
-          isNewTask={!shownSession && !welcomeBot}
+          isNewTask={!shownSession && !welcomeBot && !startShown}
           target={composerTarget}
           issuesConnected={issuesConnected}
           issueTrackers={integrations.connected}
           sessions={composerSessions}
-          bots={composerBots}
+          // A starting bot's own Cloud machine holds no other bot.
+          bots={startShown ? [] : composerBots}
           onSessionPickerOpen={refreshReachableSessions}
           modelTakesImages={modelTakesImages}
           error={error}
@@ -5036,7 +5335,7 @@ function App() {
           }
           // None in a bot's chat: its folder holds notes, not work to hand off.
           handoff={
-            inBotFolder ? null : (
+            inBotFolder || startShown ? null : (
               <HandoffRow
                 actions={handoffActions(workStatus, sessionHasPr, !!selectedSessionId, handoffConfig)}
                 // Straight out as a prompt, exactly as if it had been typed. A
@@ -5067,6 +5366,10 @@ function App() {
           pending={
             cloudBanner?.tone === "warn" ? (
               <CloudBanner tone="warn" text={cloudBanner.text} />
+            ) : boatGone ? (
+              <BoatUnreachable onConnect={askCloudSettings} />
+            ) : cloudTask && cloudPick?.host === "boat" ? (
+              <BoatBaseNotice pick={cloudPick} onStart={sendComposer} />
             ) : cloudTask && cloudPick ? (
               <CloudBaseNotice
                 repo={cloudPick.repo}
@@ -5102,7 +5405,7 @@ function App() {
           }
           held={sendHeld}
           draftHint={
-            openDraftId ? (
+            startShown ? null : openDraftId ? (
               <span className={cn("transition-colors duration-300", draftNudge && "text-foreground")}>
                 Changes auto-saved
               </span>
@@ -5112,7 +5415,7 @@ function App() {
             )
           }
           agentUpdate={
-            !selectedSessionId && (
+            !selectedSessionId && !startShown && (
               <AgentUpdateLine
                 harness={harness}
                 waiting={overwritesInPlace(harness) && agentTurnRunning(harness)}
@@ -5135,7 +5438,13 @@ function App() {
               onReloadModels={reloadModels}
               onSeedProvider={seedFxModels}
               loadingModels={loadingModels}
-              permissionMode={permissionMode}
+              permissionMode={confirmedPermission}
+              codexReview={harness === "codex" ? {
+                selected: showAutomaticReview,
+                options: hostApproval,
+                onChange: (choice) => void setCodexReview(choice),
+                onOpen: probeCodex,
+              } : undefined}
               onPermissionModeChange={setPermissionMode}
               projects={spaceProjects}
               projectPath={projectPath}
@@ -5159,11 +5468,20 @@ function App() {
               tasks={selectedBot ? { counts: taskCount, onOpen: () => showPanel("tasks") } : undefined}
               isNewSession={!selectedSessionId}
               agentSwitch={!!selectedBot}
-              bot={newBot}
+              bot={!!newBot || !!startShown}
               busy={busy}
             />
           }
         />
+        )}
+        {selectedSession && !selectedBot && !mainGroup && (
+          <TerminalDrawer
+            sessionId={selectedSession.sessionId}
+            agent={AGENT_LABELS[selectedSession.harness]}
+            active={!pageOpen && viewTab === "chat"}
+          />
+        )}
+        </>
         )
       }
     >
@@ -5250,7 +5568,13 @@ function App() {
       <div className="min-h-0 flex-1">
         {/* A transcript its server has not answered for yet; the reconnect
             loads it. One already loaded keeps drawing what it has. */}
-        {offlineServer && !selectedSession ? (
+        {startShown ? (
+          <BotStartChat
+            start={startShown}
+            onRetry={() => retryBotStart(startShown.key)}
+            onCancel={() => cancelBotStart(startShown.key)}
+          />
+        ) : offlineServer && !selectedSession ? (
           <TranscriptSkeleton still={offlineServer.status !== "connecting"} sessionId={selectedSessionId} />
         ) : welcomeBot && !selectedSessionId ? (
           templateOf(welcomeBot) ? (
@@ -5371,6 +5695,15 @@ function App() {
           })()}
         </TabBody>
       )}
+      {litTerminal && litTerminalShown && selectedSession && (
+        <TabBody active={!pageOpen && viewTab === "terminal"}>
+          <TerminalPane
+            id={litTerminal.id}
+            active={!pageOpen && viewTab === "terminal"}
+            agent={AGENT_LABELS[selectedSession.harness]}
+          />
+        </TabBody>
+      )}
       {litPick && selectedBotId && (
         <TabBody active={!pageOpen}>
           <MountOnce when>{pickBody(litPick, selectedBotId)}</MountOnce>
@@ -5382,8 +5715,10 @@ function App() {
     {/* Outside `AppShell` on purpose: it is fixed to the window rather than
         placed in the layout, and the shell has no slot that isn't a pane. */}
     <BoatWarnings busy={boatBusy} />
+    <TerminalQuestions />
     <NoticeStack
       onSelect={(id) => goToSession(() => void openNotice(id))}
+      onOpenCloud={openCloudSettings}
       onOpenDrafts={() => {
         // The drafts list lives in the sidebar, as the search field does.
         setCollapsed(false);
@@ -5481,6 +5816,8 @@ function App() {
     {serverUpdateDialog}
     <NewBotChoices
       open={botChoicesOpen}
+      spaces={spaces}
+      initialSpace={space}
       onOpenChange={setBotChoicesOpen}
       // The new-task composer first: the dialog shares its picker, which on
       // an open chat would change that chat's model instead.
@@ -5491,9 +5828,13 @@ function App() {
         setNewBotOpen(true);
       }}
       onAdded={openBot}
+      harness={harness}
+      onCloudAdd={startBotOnCloud}
     />
     <NewBotDialog
       open={newBotOpen}
+      spaces={spaces}
+      initialSpace={space}
       // Kept through the close, so the title does not flip to New bot as it fades.
       editing={botToEdit}
       // Its chat's stance, not the composer's, which may be on another session.
@@ -5531,6 +5872,7 @@ function App() {
         fast,
       }}
       onStarted={(chat) => goToSession(() => void handleSelectSessionIndexItem(chat.sessionId))}
+      onCloudStart={startBotOnCloud}
     />
     <AlertDialog open={!!botToDelete} onOpenChange={(open) => !open && setBotToDelete(null)}>
       <AlertDialogContent>
@@ -5538,6 +5880,7 @@ function App() {
           <AlertDialogTitle>Delete {botToDelete?.name}?</AlertDialogTitle>
           <AlertDialogDescription>
             Its instructions and memory go with it, and its chat is settled.
+            {botToDelete && onCloudMachine(botToDelete) && " Its Cloud machine and everything on it go too."}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -5551,7 +5894,14 @@ function App() {
                 // `delete_bot` settles the bot's open chat itself: with the
                 // settled list up, the open one is not held here to settle.
                 const server = serverOfBot(bot);
-                await invoke("delete_bot", { id: bot.id }, server).catch((e) => setError(String(e)));
+                if (onCloudMachine(bot)) {
+                  // Its machine goes either way, so a machine asleep or already
+                  // deleted is no reason to stop.
+                  await invoke("delete_bot", { id: bot.id }, server).catch(() => {});
+                  await invoke("drop_cloud_bot", { server }, LOCAL).catch((e) => setError(String(e)));
+                } else {
+                  await invoke("delete_bot", { id: bot.id }, server).catch((e) => setError(String(e)));
+                }
                 await refreshBots(server);
                 setBotDeleted(bot.id);
               })();

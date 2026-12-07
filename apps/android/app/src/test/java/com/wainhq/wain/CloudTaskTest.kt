@@ -1,5 +1,7 @@
 package com.wainhq.wain
 
+import com.wainhq.wain.model.BoatState
+import com.wainhq.wain.model.BoatTask
 import com.wainhq.wain.model.CloudMachine
 import com.wainhq.wain.model.CloudRow
 import com.wainhq.wain.model.CloudSize
@@ -11,6 +13,7 @@ import com.wainhq.wain.wire.Sharing
 import com.wainhq.wain.wire.wireJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -146,5 +149,88 @@ class CloudTaskTest {
         val shared = wireJson.decodeFromString<Sharing.Machine>("""{"id": "a", "name": "plorigo/wain", "cloud": "m1"}""")
         assertEquals("m1", shared.cloud)
         assertNull(wireJson.decodeFromString<Sharing.Machine>("""{"id": "b", "name": "vps"}""").cloud)
+    }
+
+    // Your Boat (#260), the same cases as iOS's CloudTaskTests.
+
+    private fun boat(account: String, available: Boolean = true) = wireJson.decodeFromString<BoatState>(
+        """{"signIn": true, "available": $available, "terms": {"version": "2026-12-04", "accepted": true}, "boat": $account}""",
+    )
+
+    private val connected = """
+    {"way": "key", "account": {"id": "usr_1", "name": "plorigo-boat"}, "broken": null, "unreachable": false,
+     "sizes": ["2cpu-4gb", "4cpu-8gb"], "tasks": []}
+    """
+
+    /** Settings' Boat row says who it is, why it broke, or that Boat didn't answer. */
+    @Test fun boatDetail() {
+        assertEquals("Not connected", CloudText.boatDetail(null))
+        assertEquals("Connected as plorigo-boat", CloudText.boatDetail(boat(connected).boat))
+        val quiet = connected.replace(""""unreachable": false""", """"unreachable": true""")
+        assertEquals("Connected as plorigo-boat · Couldn't reach Boat", CloudText.boatDetail(boat(quiet).boat))
+        val broken = connected.replace(""""broken": null""", """"broken": {"reason": "key_refused", "message": "Boat refused the key. It may have been revoked."}""")
+        assertEquals("Boat refused the key. It may have been revoked.", CloudText.boatDetail(boat(broken).boat))
+        assertEquals("1 task has its machine on your Boat.\nFix it\n\n" + CloudText.REMOVE_ONLY,
+            com.wainhq.wain.ui.CloudText.removeBoat(listOf(BoatTask("m1", "plorigo/wain", "Fix it", "paused"))))
+    }
+
+    /** Billed by Boat whatever the org's plan or credit; hidden with no Boat, Boat off on the site, or a repo no org holds; greyed with Fix only where connecting again helps. */
+    @Test fun boatRow() {
+        val s = cloud("""{"slug": "plorigo/wain", "orgIds": ["o2"], "payer": null, "refused": null}""")
+        val row = CloudText.boatRow(boat(connected), s)!!
+        assertEquals(listOf("Billed by Boat", "Chatale AI"), listOf(row.line, row.org?.name))
+        assertEquals(listOf(false, false), listOf(row.greyed, row.fix))
+        assertNull(CloudText.boatRow(boat("null"), s))
+        assertNull(CloudText.boatRow(boat(connected, available = false), s))
+        assertNull(CloudText.boatRow(boat(connected), cloud("""{"slug": "x/y", "orgIds": [], "refused": {"code": "no_org", "message": "m"}}""")))
+        assertNotNull("no repo picked yet still shows the row", CloudText.boatRow(boat(connected), cloud()))
+
+        val broken = connected.replace(""""broken": null""", """"broken": {"reason": "sign_in_ended", "message": "Your Boat sign-in ended."}""")
+        val fix = CloudText.boatRow(boat(broken), s)!!
+        assertEquals("Your Boat sign-in ended.", fix.line)
+        assertEquals(listOf(true, true), listOf(fix.greyed, fix.fix))
+        val quiet = CloudText.boatRow(boat(connected.replace(""""unreachable": false""", """"unreachable": true""")), s)!!
+        assertEquals("Couldn't reach Boat", quiet.line)
+        assertEquals(listOf(true, false), listOf(quiet.greyed, quiet.fix))
+    }
+
+    /** The terms step's title, and the line Not now leaves: changed only for someone already connected. */
+    @Test fun boatTerms() {
+        val open = """{"signIn": true, "available": true, "terms": {"version": "2026-12-04", "accepted": false,
+            "url": "https://www.wainhq.com/docs/reference/cloud-terms", "changes": "https://www.wainhq.com/docs/reference/cloud-terms#changes"}, "boat": """
+        val first = wireJson.decodeFromString<BoatState>(open + "null}")
+        assertEquals("https://www.wainhq.com/docs/reference/cloud-terms#changes", first.terms?.changes)
+        assertEquals(false, CloudText.renewsTerms(first))
+        assertEquals("Accept the Cloud terms", CloudText.termsTitle(first))
+        val renew = wireJson.decodeFromString<BoatState>(open + connected + "}")
+        assertEquals(true, CloudText.renewsTerms(renew))
+        assertEquals("The Cloud terms changed", CloudText.termsTitle(renew))
+        assertEquals(false, CloudText.renewsTerms(boat(connected)))
+        assertEquals(false, CloudText.renewsTerms(null))
+        assertNull("a site from before the links sends none", boat("null").terms?.url)
+
+        assertEquals("Not connected · Cloud terms not accepted", CloudText.boatDetail(null, declined = true))
+        assertEquals("Connected as plorigo-boat · Cloud terms not accepted", CloudText.boatDetail(renew.boat, declined = true))
+        val broken = connected.replace(""""broken": null""", """"broken": {"reason": "key_refused", "message": "Boat refused the key. It may have been revoked."}""")
+        assertEquals("Boat refused the key. It may have been revoked.", CloudText.boatDetail(boat(broken).boat, declined = true))
+    }
+
+    /** The last size picked on the Boat where Boat still offers it, else Cloud's default, else the first. */
+    @Test fun boatStartingSize() {
+        val s = state("""{"signedIn": true, "defaultSize": "4cpu-8gb", "lastBoatSize": "8cpu-16gb"}""")
+        assertEquals("8cpu-16gb", CloudText.boatSize(s, listOf("2cpu-4gb", "8cpu-16gb")))
+        assertEquals("4cpu-8gb", CloudText.boatSize(s, listOf("2cpu-4gb", "4cpu-8gb")))
+        assertEquals("2cpu-4gb", CloudText.boatSize(s, listOf("2cpu-4gb")))
+    }
+
+    /** A machine on the Boat shows no cost, and why it can't be reached once removed. */
+    @Test fun boatMachineWords() {
+        val read = 1_800_000_000_000L
+        val awake = machine(""""phase": "awake", "state": "running", "host": "boat", "seconds": 7800, "cents": null""")
+        assertEquals("Awake 2 h 11 min", CloudText.spend(awake, read, read + 60_000))
+        assertEquals("Wakes on your next message", CloudText.spend(machine(""""phase": "paused", "host": "boat""""), read, read))
+        val gone = machine(""""phase": "paused", "host": "boat", "unreachable": {"code": "boat_not_connected", "message": "Can't reach your Boat."}""")
+        assertEquals("Can't reach", CloudText.state(gone))
+        assertEquals("Can't reach your Boat.", CloudText.spend(gone, read, read))
     }
 }

@@ -42,6 +42,17 @@ enum Analytics {
         send("bot_created", props)
     }
 
+    /// A terminal opened full screen on this phone (#271).
+    @MainActor static func terminalOpened() { send("terminal_opened", ["device": sendingDevice]) }
+
+    /// Stop pressed on a terminal's command from this phone.
+    @MainActor static func terminalStopped() { send("terminal_stopped", ["device": sendingDevice]) }
+
+    /// A terminal screen closing: whether the reader typed, each extra key's presses and the reconnects. Never the text.
+    @MainActor static func terminalUsed(_ u: TerminalUsage) {
+        send("terminal_used", ["device": sendingDevice, "typed": u.typed, "keys": u.keys, "reconnects": u.reconnects])
+    }
+
     /// Both switches off: the id goes, and switching one back on makes a new one.
     static func forget() { UserDefaults.standard.removeObject(forKey: idKey) }
 

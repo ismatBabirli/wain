@@ -15,6 +15,7 @@ export const ALL_SETTINGS_TABS = [
   "notifications",
   "island",
   "composer",
+  "terminal",
   "breaks",
   "privacy",
   "changelog",

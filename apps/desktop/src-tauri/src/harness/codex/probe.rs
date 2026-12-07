@@ -32,6 +32,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// configured, so one left standing is a small tree of them. So every exit runs
 /// through `child.kill().await`, which signals *and* waits.
 pub async fn ask(cwd: Option<&str>, method: &str, params: Value) -> Result<Value> {
+    with_client(cwd, method, |client, _| async move { client.request(method, params).await }).await
+}
+
+pub(super) async fn with_client<T, F, Fut>(cwd: Option<&str>, method: &str, run: F) -> Result<T>
+where
+    F: FnOnce(RpcClient, String) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
     let bin = crate::binpath::codex().await;
     let mut command = crate::binpath::command(&bin);
     command.arg("app-server");
@@ -56,7 +64,7 @@ pub async fn ask(cwd: Option<&str>, method: &str, params: Value) -> Result<Value
     let stdin = child.stdin.take().context("failed to take stdin")?;
     let stdout = child.stdout.take().context("failed to take stdout")?;
 
-    let answer = timeout(PROBE_TIMEOUT, one_request(stdin, stdout, key.as_deref(), method, params)).await;
+    let answer = timeout(PROBE_TIMEOUT, connect(stdin, stdout, key.as_deref(), run)).await;
 
     // However the ask went. A probe that timed out is exactly the child least
     // likely to notice its stdin has gone, so it is the one that most needs it.
@@ -66,13 +74,16 @@ pub async fn ask(cwd: Option<&str>, method: &str, params: Value) -> Result<Value
 }
 
 /// The handshake and the one question, over a child's pipes.
-async fn one_request(
+async fn connect<T, F, Fut>(
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
     key: Option<&str>,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
+    run: F,
+) -> Result<T>
+where
+    F: FnOnce(RpcClient, String) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
     let client = RpcClient::new(stdin);
 
     tokio::spawn({
@@ -85,7 +96,6 @@ async fn one_request(
         }
     });
 
-    super::handshake(&client, key).await?;
-
-    client.request(method, params).await
+    let version = super::handshake(&client, key).await?;
+    run(client, version).await
 }

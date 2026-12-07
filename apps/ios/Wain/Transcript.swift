@@ -42,10 +42,12 @@ enum Item: Identifiable {
     /// screen through a collapse.
     case prompt(id: String, text: String, from: String?, images: [ImageRef])
     case failure(id: String, text: String)
+    /// A command the agent ran in one of the session's terminals: a row that opens it.
+    case terminal(id: String, run: TerminalRun)
 
     var id: String {
         switch self {
-        case .text(let id, _), .group(let id, _, _, _, _), .prompt(let id, _, _, _), .failure(let id, _): id
+        case .text(let id, _), .group(let id, _, _, _, _), .prompt(let id, _, _, _), .failure(let id, _), .terminal(let id, _): id
         case .tool(let call): call.id
         }
     }
@@ -57,6 +59,17 @@ enum Item: Identifiable {
     }
 
     var isPrompt: Bool { if case .prompt = self { true } else { false } }
+}
+
+/// `wain terminal run`'s command as the chat draws it, its end joined on `commandId`.
+struct TerminalRun: Equatable {
+    let terminalId: String
+    /// The terminal's name when it ran.
+    let terminal: String
+    let command: String
+    var ended = false
+    var exitCode: Int?
+    var stopped = false
 }
 
 /// A user prompt to the `turn_completed` that closes it.
@@ -144,7 +157,7 @@ extension Turn {
             case .group(_, _, let c, _, _): out += calls(c)
             case .prompt(_, _, _, let images): out += attached(images)
             case .text(_, let text): out += messageShots(text)
-            case .failure: break
+            case .failure, .terminal: break
             }
         }
         if finalLifted, let finalText { out += messageShots(finalText) }
@@ -227,8 +240,10 @@ func toTurnStart(_ snap: Snapshot, above: (Int) async throws -> Snapshot) async 
 func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
     let main = events.filter { $0.subagent == nil }
     var results: [String: ToolResult] = [:]
+    var terminalEnds: [String: (code: Int?, stopped: Bool)] = [:]
     for e in main {
         if case .toolCompleted(let id, let r) = e.payload { results[id] = r }
+        if case .terminalCommandEnded(let id, let code, let stopped) = e.payload { terminalEnds[id] = (code, stopped) }
     }
     // A prompt abandons every call still open before it: no result is coming.
     var abandoned: Set<String> = []
@@ -327,6 +342,13 @@ func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
             if let last = calls.last, last.name != name || alone { flushCalls() }
             calls.append(call)
             if alone { flushCalls() }
+        case .terminalCommand(let commandId, let terminalId, let terminal, let command):
+            if current == nil { begin(Turn(id: "head-\(e.id)")) }
+            flushCalls()
+            let end = terminalEnds[commandId]
+            current?.work.append(.terminal(id: e.id, run: TerminalRun(
+                terminalId: terminalId, terminal: terminal, command: command,
+                ended: end != nil, exitCode: end?.code ?? nil, stopped: end?.stopped ?? false)))
         case .error(let message):
             if current == nil { begin(Turn(id: "head-\(e.id)")) }
             flushCalls()
@@ -352,7 +374,7 @@ func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
         // Under the cut turn, never folded; or leading the resumed one, whose prompt draws nothing.
         case .restartCut(let cut) where cut.line() != nil:
             secretLine(e)
-        case .cloudGitHubLost:
+        case .cloudGitHubLost, .agentSignedIn:
             secretLine(e)
         case .notifySet:
             secretLine(e)

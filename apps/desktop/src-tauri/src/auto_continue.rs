@@ -107,7 +107,7 @@ fn arm(session_id: String, at: String, sink: Sink) {
             .send_msg(
                 &item.session_id, &prompt, &[], &[], item.harness, item.model, item.effort,
                 item.permission_mode, item.fast, &item.cwd, None, false, None, None, false,
-                None, false, None, None, None, Some(&at), &sink,
+                None, false, None, None, None, Some(&at), None, &sink,
             )
             .await;
         if let Err(e) = sent {

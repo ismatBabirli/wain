@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -27,6 +28,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,7 +55,18 @@ import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wainhq.wain.model.CloudBots
+import com.wainhq.wain.model.CloudOrg
+import com.wainhq.wain.model.CloudState
+import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.net.ConnState
+import com.wainhq.wain.store.CloudBotStep
+import com.wainhq.wain.store.botCloud
+import com.wainhq.wain.store.cloudBotStepLine
+import com.wainhq.wain.store.refreshCloud
+import com.wainhq.wain.store.botSpaceNames
+import com.wainhq.wain.store.botSpacesBlocked
+import com.wainhq.wain.store.startCloudBot
 import com.wainhq.wain.store.Analytics
 import com.wainhq.wain.store.Store
 import com.wainhq.wain.store.allBots
@@ -104,25 +117,45 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
-    val connected = store.live.filter { store.serverState[it.id] == ConnState.Connected }
+    val connected = store.live.filter { store.serverState[it.id] == ConnState.Connected && it.cloud == null }
     var picked by remember { mutableStateOf<String?>(null) }
+    // A bot on its own Cloud machine (#258), where the account's server offers one.
+    LaunchedEffect(Unit) { store.refreshCloud(null) }
+    val cloudState = store.botCloud
+    var onCloud by remember { mutableStateOf(false) }
+    var cloudOrgId by remember { mutableStateOf<String?>(null) }
+    var cloudSize by remember { mutableStateOf<String?>(null) }
+    var step by remember { mutableStateOf<CloudBotStep?>(null) }
+    val cloudOrg = cloudState?.let { st -> st.orgs.orEmpty().firstOrNull { it.id == cloudOrgId } ?: CloudBots.payer(st) }
+    val size = cloudSize ?: cloudState?.let { st -> cloudOrg?.let { CloudBots.startSize(st, it) } }
+    val cloudPick = if (onCloud && cloudState != null && cloudOrg != null && size != null && CloudBots.refusal(cloudOrg) == null) cloudOrg to size else null
     // The template whose Add is out, which holds every other control.
     var adding by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    var space by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     val target = connected.firstOrNull { it.id == picked }?.id ?: templateMachine(store.allBots, connected.map { it.id })
-    val blocked = store.templatesBlocked(target)
+    val blocked = if (cloudPick != null) null else store.templatesBlocked(target)
     // Android's two largest font sizes: Add drops under the line so neither is cut.
     val large = LocalDensity.current.fontScale >= 1.5f
 
     fun add(t: BotTemplate) {
-        val at = target ?: return
-        if (adding != null || blocked != null) return
+        val at = target
+        if (adding != null || blocked != null || (at == null && cloudPick == null)) return
         adding = t.id
         error = null
         scope.launch {
             try {
-                val made = make(store, at, t)
+                cloudPick?.let { (org, sz) ->
+                    val made = store.startCloudBot(t.name, t.avatar, org.id, sz, template = t.id, space = space) { step = it }
+                    val bot = store.bots[made.server]?.firstOrNull { it.id == made.bot.id } ?: made.bot
+                    if (store.connection(made.server)?.welcome?.isApp != true) Analytics.botCreated(t.id)
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    added(made.server, bot)
+                    return@launch
+                }
+                at ?: return@launch
+                val made = make(store, at, t, space)
                 store.loadBots(at)
                 // The listed copy: only `list_bots` words the greeting the chat opens on.
                 val bot = store.bots[at]?.firstOrNull { it.id == made.id } ?: made
@@ -134,6 +167,7 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
                 error = e.message ?: "Couldn't add the bot."
             } finally {
                 adding = null
+                step = null
             }
         }
     }
@@ -149,7 +183,20 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
                     contentAlignment = Alignment.Center,
                 ) { Glyph24(22.dp) { strokeGlyph("m6 6 12 12M18 6 6 18", Wain.secondary, 1.75f) } }
             }
-            Machine(connected.map { it.id to it.name }, target, blocked, switchable = connected.size > 1 && adding == null, menu, { menu = it }, { picked = it }, machines)
+            Machine(
+                connected.map { it.id to it.name }, target, blocked, switchable = (connected.size > 1 || cloudState != null) && adding == null,
+                menu, { menu = it }, { picked = it; onCloud = false }, machines,
+                cloud = cloudState, onCloud = onCloud && cloudState != null, org = cloudOrg, size = size,
+                pickCloud = { onCloud = true }, pickOrg = { cloudOrgId = it.id; cloudSize = null }, pickSize = { cloudSize = it },
+            )
+            if (adding == null && store.botSpaceNames.isNotEmpty()) {
+                val choices = if (cloudPick != null || target?.let { store.botSpacesBlocked(it) } == null) store.botSpaceNames else emptyList()
+                BotSpacePicker(choices, space, "No space") { space = it }
+            }
+            step?.let { s -> adding?.let { id -> botTemplates.firstOrNull { it.id == id } }?.let { t ->
+                Text(cloudBotStepLine(s, t.name, null), Modifier.padding(horizontal = 20.dp),
+                    style = Wain.Font.footnote.copy(color = Wain.secondary))
+            } }
             Column(Modifier.padding(horizontal = 16.dp)) {
                 for ((i, t) in botTemplates.withIndex()) {
                     TemplateRow(t, large, adding, ready = adding == null && blocked == null) { add(t) }
@@ -176,9 +223,16 @@ fun TemplateSheet(close: () -> Unit, scratch: () -> Unit, machines: () -> Unit, 
 private fun Machine(
     machines: List<Pair<String, String>>, target: String?, blocked: String?, switchable: Boolean,
     menu: Boolean, openMenu: (Boolean) -> Unit, pick: (String) -> Unit, openMachines: () -> Unit,
+    cloud: CloudState? = null, onCloud: Boolean = false, org: CloudOrg? = null, size: String? = null,
+    pickCloud: () -> Unit = {}, pickOrg: (CloudOrg) -> Unit = {}, pickSize: (String) -> Unit = {},
 ) {
     val store = LocalStore.current
-    val line = blocked ?: "On ${target?.let { store.name(it) }.orEmpty()}"
+    val sizes = cloud?.sizes.orEmpty()
+    val line = when {
+        onCloud -> listOfNotNull("On Cloud", org?.name, CloudText.sizeName(size, sizes)).joinToString(" · ")
+        else -> blocked ?: "On ${target?.let { store.name(it) }.orEmpty()}"
+    }
+    val payer = cloud?.let { CloudBots.payer(it) }
     // The menu spans the row it opens from.
     var width by remember { mutableStateOf(0.dp) }
     val density = LocalDensity.current
@@ -193,7 +247,7 @@ private fun Machine(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(Icons.Outlined.Dns, null, Modifier.size(20.dp), tint = Wain.secondary)
+                Icon(if (onCloud) Icons.Outlined.Cloud else Icons.Outlined.Dns, null, Modifier.size(20.dp), tint = Wain.secondary)
                 Text(line, Modifier.weight(1f), style = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium))
                 if (switchable) Glyph24(18.dp) { strokeGlyph("m7 10 5 5 5-5", Wain.text, 1.75f) }
             }
@@ -201,11 +255,29 @@ private fun Machine(
                 for ((id, name) in machines) DropdownMenuItem(
                     { Text(name, style = Wain.Font.subhead) },
                     onClick = { pick(id); openMenu(false) },
-                    trailingIcon = { if (id == target) Glyph24(18.dp) { checkGlyph(Wain.text, 2f) } },
+                    trailingIcon = { if (!onCloud && id == target) Glyph24(18.dp) { checkGlyph(Wain.text, 2f) } },
                 )
+                if (cloud != null) {
+                    HorizontalDivider(color = Wain.hairline)
+                    MenuChoice("Cloud", cloud.orgs.orEmpty().firstOrNull()?.let { CloudBots.refusal(it) }.takeIf { payer == null }, enabled = payer != null, chosen = onCloud,
+                        lead = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = if (payer != null) Wain.secondary else Wain.tertiary) }) { pickCloud() }
+                    // Its organization and size, once Cloud is picked.
+                    if (onCloud && org != null) {
+                        HorizontalDivider(color = Wain.hairline)
+                        for (o in cloud.orgs.orEmpty()) {
+                            val why = CloudBots.refusal(o)
+                            MenuChoice(o.name, why, enabled = why == null, chosen = o.id == org.id, lead = { OrgBadge(o.id, o.name, 22.dp) }) { pickOrg(o) }
+                        }
+                        HorizontalDivider(color = Wain.hairline)
+                        for (sz in sizes) {
+                            val why = org.blocked?.get(sz.id)
+                            MenuChoice(sz.name, why, enabled = why == null, chosen = sz.id == size) { pickSize(sz.id); openMenu(false) }
+                        }
+                    }
+                }
             }
         }
-        if (target == null) {
+        if (target == null && !onCloud) {
             Text(
                 "Open Machines",
                 Modifier.clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.raised).clickable(onClick = openMachines)
@@ -270,11 +342,12 @@ private fun TemplateRow(t: BotTemplate, large: Boolean, adding: String?, ready: 
  * `create_template_bot`, and where it fails, a bot from this template with no chat that appeared
  * during the call: one a lost reply made, opened rather than made twice.
  */
-private suspend fun make(store: Store, at: String, t: BotTemplate): Bot {
+private suspend fun make(store: Store, at: String, t: BotTemplate, space: String?): Bot {
+    if (space != null) store.botSpacesBlocked(at)?.let { throw WainError(it) }
     // Read fresh, not from the cache: a bot missing there would read as new.
     val before = decodeList<Bot>(store.call(at, "list_bots")).map { it.id }.toSet()
     return try {
-        decodeOrNull<Bot>(store.call(at, "create_template_bot", jsonOf("template" to t.id, "device" to "android")))
+        decodeOrNull<Bot>(store.call(at, "create_template_bot", jsonOf("template" to t.id, "device" to "android", "space" to space)))
             ?: throw WainError("The bot wasn't made.")
     } catch (e: Exception) {
         decodeList<Bot>(runCatching { store.call(at, "list_bots") }.getOrNull()).firstOrNull {

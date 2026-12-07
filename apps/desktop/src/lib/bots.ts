@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-import { remoteServers, subscribeServers } from "@/lib/servers";
+import { localServer, remoteServers, serverName, subscribeServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import type { Bot, BotPreview, SessionIndexItem } from "@/types/events";
 
@@ -13,6 +13,9 @@ const byServer = new Map<ServerId, Bot[]>();
 const answered = new Set<ServerId>();
 const listeners = new Set<() => void>();
 let watching = false;
+const spacesByServer = new Map<ServerId, string[]>();
+let spaceNames: string[] = [];
+
 
 /// The flat list again, from each shown server's last answer. A remote that is
 /// on but unreachable keeps its bots, drawn offline; one turned off or removed
@@ -22,7 +25,14 @@ function rebuild() {
     ...(byServer.get(LOCAL) ?? []),
     ...remoteServers().flatMap((s) => (s.on ? (byServer.get(s.id) ?? []) : [])),
   ]);
-  if (next.length === bots.length && next.every((b, i) => b === bots[i])) return;
+  const names = [...new Set([
+    ...(spacesByServer.get(LOCAL) ?? []),
+    ...remoteServers().flatMap((s) => s.on ? spacesByServer.get(s.id) ?? [] : []),
+    ...next.flatMap(({ space }) => space ? [space] : []),
+  ])];
+  const spacesChanged = names.length !== spaceNames.length || names.some((name, i) => name !== spaceNames[i]);
+  if (spacesChanged) spaceNames = names;
+  if (!spacesChanged && next.length === bots.length && next.every((b, i) => b === bots[i])) return;
   bots = next;
   listeners.forEach((l) => l());
 }
@@ -34,215 +44,52 @@ export function inOrder(list: readonly Bot[]): Bot[] {
   return [...list].sort((a, b) => at(a) - at(b));
 }
 
-/// A group's identity: its name trimmed and in any case, as the server matches
-/// it. `null` is ungrouped, a blank name included.
-export const groupKey = (group: string | null | undefined): string | null =>
-  group?.trim().toLowerCase() || null;
-
-/// One run of the sidebar's bots: the ungrouped ones, under no header, or a
-/// group. `name` is spelled as its first bot spells it.
-export type BotSection<T> = { key: string | null; name: string | null; items: T[] };
-
-/// The bots as the sidebar draws them (#183): the ungrouped run first, as
-/// before groups, then each group where its first bot sits. The same name on
-/// two servers is one group. A run with no bots is left out.
-export function botSections<T>(list: readonly T[], botOf: (item: T) => Bot): BotSection<T>[] {
-  const ungrouped: BotSection<T> = { key: null, name: null, items: [] };
-  const groups = new Map<string, BotSection<T>>();
-  for (const item of list) {
-    const { group } = botOf(item);
-    const key = groupKey(group);
-    if (!key) {
-      ungrouped.items.push(item);
-      continue;
-    }
-    if (!groups.has(key)) groups.set(key, { key, name: group!.trim(), items: [] });
-    groups.get(key)!.items.push(item);
-  }
-  return [...(ungrouped.items.length ? [ungrouped] : []), ...groups.values()];
+/// A bot without an assignment appears in every scope.
+export function botInSpace(bot: Bot, space: string | null): boolean {
+  return space === null || !bot.space || bot.space === space;
 }
 
-/// Why `name` cannot name a new group, or a renamed one whose key is `own`:
-/// it is blank, or another group's in any case.
-export function groupNameProblem(name: string, groups: readonly string[], own: string | null = null): string | null {
-  const key = groupKey(name);
-  if (!key) return "A group needs a name.";
-  const taken = key !== own && groups.find((g) => groupKey(g) === key);
-  return taken ? `${taken} is already a group.` : null;
+export const botSpacesOn = (server: ServerId): boolean =>
+  server === LOCAL ? localServer()?.botSpaces !== false : remoteServers().some((s) => s.id === server && s.botSpaces);
+
+/// Confirms a selected assignment survives creation on the current server.
+export async function requireBotSpaces(server: ServerId, space: string | null | undefined): Promise<void> {
+  if (!space) return;
+  if (!botSpacesOn(server)) throw new Error(`Update ${serverName(server)} to assign its bots to spaces.`);
+  // This Mac can still be running an older background server until it goes idle.
+  if (server === LOCAL) await invoke<string[]>("list_bot_spaces", {}, server);
 }
 
-/// What ⌥ digits and ⌘⇧↑/↓ step through: the bots in drawn order, less a
-/// collapsed group's.
-export function drawnBots<T>(list: readonly T[], botOf: (item: T) => Bot, collapsed: readonly string[]): T[] {
-  return botSections(list, botOf).flatMap((s) => (s.key && collapsed.includes(s.key) ? [] : s.items));
+export async function setBotSpace(bot: Bot, space: string | null): Promise<void> {
+  const server = serverOfBot(bot);
+  await invoke("set_bot_space", { id: bot.id, space }, server);
+  await refreshBots(server);
 }
 
-/// A grouped bot's name with its group's name, and a separator after it, off
-/// the front (#183's R1): in Wain, "Wain: Senior Engineer" reads "Senior
-/// Engineer" and "Wain Manager" reads "Manager". The whole name where it does
-/// not start with the group's, or nothing would be left.
-export function shortName(name: string, group: string): string {
-  const head = name.trim();
-  const lead = group.trim();
-  if (!lead || head.slice(0, lead.length).toLowerCase() !== lead.toLowerCase()) return name;
-  return /^(?:\s*[:\-·]\s*|\s+)(\S.*)$/su.exec(head.slice(lead.length))?.[1] ?? name;
+/// Reorders only the shown bots, leaving hidden ones in their original slots.
+export function placesAfterMove(list: readonly Bot[], visible: readonly Bot[], bot: Bot, to: number): Map<string, number> {
+  const shown = new Set(visible.map((b) => b.path));
+  const next = visible.filter((b) => b.path !== bot.path);
+  next.splice(to, 0, bot);
+  let at = 0;
+  return new Map(list.map((b, i) => [shown.has(b.path) ? next[at++].path : b.path, i]));
 }
 
-/// One group's names, short where that leaves no two alike: two that would
-/// read the same keep their whole names.
-export function shortNames(names: readonly string[], group: string): string[] {
-  const short = names.map((n) => shortName(n, group).toLowerCase());
-  return names.map((n, i) =>
-    short.indexOf(short[i]) === short.lastIndexOf(short[i]) ? shortName(n, group) : n,
-  );
-}
-
-/// Every bot's place once `bot` sits at `to` among `group`'s bots, its own
-/// unless named, read in drawn order. The groups are taken before the bot
-/// leaves its own, so a group whose first bot moves keeps its place. With no
-/// groups, `to` is its place in the whole list.
-export function placesAfterMove(
-  list: readonly Bot[],
-  bot: Bot,
-  to: number,
-  group: string | null | undefined = bot.group,
-): Map<string, number> {
-  const sections = botSections(list, (b) => b);
-  for (const s of sections) s.items = s.items.filter((b) => b.id !== bot.id);
-  const key = groupKey(group);
-  let into = sections.find((s) => s.key === key);
-  if (!into) {
-    // The ungrouped run, which is drawn first, had no bots before this one.
-    into = { key, name: group?.trim() || null, items: [] };
-    if (key) sections.push(into);
-    else sections.unshift(into);
-  }
-  into.items.splice(to, 0, bot);
-  return new Map(sections.flatMap((s) => s.items).map((b, i) => [b.id, i]));
-}
-
-/// Every bot's place once the group `key` names is the `to`th run drawn, its
-/// bots in the order they had. The ungrouped run is always drawn first, so a
-/// group can never be put above it.
-export function placesAfterGroupMove(list: readonly Bot[], key: string, to: number): Map<string, number> {
-  const sections = botSections(list, (b) => b);
-  const from = sections.findIndex((s) => s.key === key);
-  if (from >= 0) sections.splice(to, 0, ...sections.splice(from, 1));
-  return new Map(sections.flatMap((s) => s.items).map((b, i) => [b.id, i]));
-}
-
-/// One thing the sidebar's bot drag passes over, in drawn order: a group's
-/// header where `item` is null, else a bot. A collapsed group is its header
-/// alone, and the ungrouped run has none.
-export type BotSlot<T> = { section: BotSection<T>; item: T | null };
-
-export function botSlots<T>(sections: readonly BotSection<T>[], collapsed: readonly string[]): BotSlot<T>[] {
-  return sections.flatMap((section) => [
-    ...(section.key ? [{ section, item: null }] : []),
-    ...(section.key && collapsed.includes(section.key) ? [] : section.items.map((item) => ({ section, item }))),
-  ]);
-}
-
-/// Where a bot dragged from `from` to `to` among `slots` lands: in the group
-/// whose header is the nearest above it, at the count of bots between, or
-/// ungrouped above every header. Right under a collapsed group's header is
-/// that group's first place.
-export function dropTarget<T>(
-  slots: readonly BotSlot<T>[],
-  from: number,
-  to: number,
-): { group: string | null; place: number } {
-  const next = [...slots];
-  next.splice(to, 0, ...next.splice(from, 1));
-  let group: string | null = null;
-  let place = 0;
-  for (const slot of next.slice(0, to)) {
-    if (slot.item === null) [group, place] = [slot.section.name, 0];
-    else place++;
-  }
-  return { group, place };
-}
-
-/// Whether `server` stores groups. A remote before #183 answers
-/// `set_bot_group` with `unknown command`, and one not yet met says nothing.
-export const groupsOn = (server: ServerId): boolean =>
-  server === LOCAL || remoteServers().some((s) => s.id === server && s.botGroups);
-
-/// Files `list` under `group`, or takes them out of theirs where it is null:
-/// Move to group, Ungroup, and a rename, which names every bot in the group.
-/// Drawn at once; each server is sent its own bots, and one that refuses is
-/// read again, which puts its bots back. Answers whether every server took it.
-export async function setBotGroup(list: readonly Bot[], group: string | null): Promise<boolean> {
-  const ids = new Map<ServerId, string[]>();
-  for (const bot of list) ids.set(serverOfBot(bot), [...(ids.get(serverOfBot(bot)) ?? []), bot.id]);
-  const name = group?.trim() || undefined;
-  for (const [server, moved] of ids) {
-    byServer.set(server, (byServer.get(server) ?? []).map((b) => (moved.includes(b.id) ? { ...b, group: name } : b)));
-  }
-  rebuild();
-  const took = await Promise.all(
-    [...ids].map(([server, moved]) =>
-      invoke("set_bot_group", { ids: moved, group: name ?? null }, server).then(
-        () => true,
-        () => refreshBots(server).then(() => false),
-      ),
-    ),
-  );
-  return took.every(Boolean);
-}
-
-/// The sidebar's drag: moves `bot` to `to` among `group`'s bots, its own
-/// unless named, and tells each server whose bots moved where they sit now.
-/// The order lives on the bots' own servers, which every client already
-/// reads, so a phone shows it too (#63). Drawn at once; a server that refuses
-/// is read again, which puts its bots back.
-/// Answers whether every server took it.
-export async function moveBot(bot: Bot, to: number, group: string | null | undefined = bot.group): Promise<boolean> {
-  const name = group?.trim() || undefined;
-  const regroup = groupKey(name) !== groupKey(bot.group) ? bot : undefined;
-  return place(placesAfterMove(bots, bot, to, name ?? null), regroup && { bot: regroup, group: name });
-}
-
-/// The drag of a group's header: the group `key` names becomes the `to`th
-/// run drawn, every server told its own bots' places.
-export function moveBotGroup(key: string, to: number): Promise<boolean> {
-  return place(placesAfterGroupMove(bots, key, to));
-}
-
-/// Writes `places`, and `regroup`'s new group first on its own server, drawn
-/// at once.
-async function place(places: Map<string, number>, regroup?: { bot: Bot; group: string | undefined }): Promise<boolean> {
+export async function moveBot(visible: readonly Bot[], bot: Bot, to: number): Promise<boolean> {
+  const places = placesAfterMove(bots, visible, bot, to);
   const writes: Promise<boolean>[] = [];
   for (const [server, list] of byServer) {
-    const moved = list.filter((b) => places.has(b.id) && b.order !== places.get(b.id));
-    const filed = regroup && list.find((b) => b.id === regroup.bot.id);
-    if (moved.length === 0 && !filed) continue;
-    const at = Object.fromEntries(moved.map((b) => [b.id, places.get(b.id)!]));
-    byServer.set(
-      server,
-      list.map((b) =>
-        b === filed
-          ? { ...b, order: places.get(b.id), group: regroup!.group }
-          : moved.includes(b)
-            ? { ...b, order: places.get(b.id) }
-            : b,
-      ),
-    );
-    writes.push(
-      writing(server, async () => {
-        // The group goes first: a server refusing it holds the bot where it was.
-        if (filed) await invoke("set_bot_group", { ids: [filed.id], group: regroup!.group ?? null }, server);
-        if (moved.length) await invoke("set_bot_order", { places: at }, server);
-      }),
-    );
+    const moved = list.filter((b) => places.has(b.path) && b.order !== places.get(b.path));
+    if (!moved.length) continue;
+    const at = Object.fromEntries(moved.map((b) => [b.id, places.get(b.path)!]));
+    byServer.set(server, list.map((b) => moved.includes(b) ? { ...b, order: at[b.id] } : b));
+    writes.push(writing(server, () => invoke("set_bot_order", { places: at }, server)));
   }
   rebuild();
   return (await Promise.all(writes)).every(Boolean);
 }
 
-// Writes in flight on each server, and the reads put off behind them. A move
-// into another group is two writes, each announcing `bots_changed`, and a
-// read between them would draw the bot in its new group at its old place.
+// A read during an optimistic reorder can put rows back at their old places.
 const busy = new Map<ServerId, number>();
 const owed = new Set<ServerId>();
 
@@ -289,18 +136,40 @@ export function keepBots(server: ServerId, list: Bot[]): void {
 /// cache that outlives a restart.
 export const botsOf = (server: ServerId): Bot[] | undefined => byServer.get(server);
 
+function subscribe(listener: () => void): () => void {
+  if (!watching) {
+    watching = true;
+    subscribeServers(rebuild);
+  }
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 export function useBots(): Bot[] {
-  return useSyncExternalStore(
-    (l) => {
-      if (!watching) {
-        watching = true;
-        subscribeServers(rebuild);
-      }
-      listeners.add(l);
-      return () => listeners.delete(l);
-    },
-    () => bots,
-  );
+  return useSyncExternalStore(subscribe, () => bots);
+}
+
+/// The declarations and bot tags available to the switcher and its notifications.
+export const botSpaceNames = (): string[] => spaceNames;
+
+export function useBotSpaceNames(): string[] {
+  return useSyncExternalStore(subscribe, botSpaceNames);
+}
+
+/// Last declarations from a server, including while its connection is down.
+export const botSpacesOf = (server: ServerId): string[] | undefined => spacesByServer.get(server);
+
+export async function refreshBotSpaces(server: ServerId): Promise<void> {
+  if (server !== LOCAL && !botSpacesOn(server)) return;
+  const names = await invoke<string[]>("list_bot_spaces", {}, server).catch(() => null);
+  if (!Array.isArray(names)) return;
+  spacesByServer.set(server, names);
+  rebuild();
+}
+
+export async function declareBotSpaces(names: string[]): Promise<void> {
+  await invoke("declare_bot_spaces", { names }, LOCAL);
+  await refreshBotSpaces(LOCAL);
 }
 
 /// The server a bot runs on.

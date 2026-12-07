@@ -245,6 +245,17 @@ describe("cloud bots", { skip }, () => {
     await assert.rejects(plane.orgBots(cloud, MEMBER, ORG2), { code: "not_found" });
   });
 
+  test("the picker's state says, per org, whether it may run a bot on Cloud and the size one starts at", async () => {
+    const { cloudState } = await import("../src/lib/cloud/state.ts");
+    await plane.setBotSize(cloud, USER, ORG, { defaultSize: "8cpu-16gb" });
+    standings.set(ORG2, { plan: "free", trial: false, leftCents: 500 });
+    const orgs = (await cloudState(cloud, USER, null)).orgs.filter((o) => [ORG, ORG2].includes(o.id));
+    assert.deepEqual(
+      orgs.map((o) => [o.name, o.bots, o.botSize]),
+      [["Plorigo", true, "8cpu-16gb"], ["Side Projects", false, "4cpu-8gb"]],
+    );
+  });
+
   test("a bot's machine only pauses: a day paused and idle, it is never saved, and wakes on the same machine", async () => {
     const { id, p } = await pausedBot();
     assert.equal((await row(id)).pausedFor, "idle");
@@ -353,7 +364,7 @@ describe("cloud bots", { skip }, () => {
     fake.set(p, "stopped");
     assert.deepEqual((await listed(id)).bot.line, {
       kind: "needs_plan",
-      text: "Bots on Cloud need Plus or Pro. Designer stays paused until Plorigo is back on one.",
+      text: "Plorigo is on Free. Bots on Cloud need Plus or Pro.",
     });
     await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "bots_need_plan" });
     assert.equal((await row(id)).state, "paused", "the refused wake put it back");
@@ -476,11 +487,19 @@ describe("cloud bots", { skip }, () => {
     const minted = await github.mintForRepo(r, REPO);
     assert.equal(minted.repo, REPO);
     assert.ok(minted.token && minted.expiresAt > Date.now() / 1000);
-    await assert.rejects(github.mintForRepo(r, `${STRANGER}/app`), (e) => {
+    // A repo renamed on GitHub still answers to its old name (#339).
+    gh.moved.set(`${OWNER}/old-app`.toLowerCase(), REPO_ID);
+    try {
+      assert.equal((await github.mintForRepo(r, `${OWNER}/old-app`.toLowerCase())).repo, REPO);
+    } finally {
+      gh.moved.delete(`${OWNER}/old-app`.toLowerCase());
+    }
+    // Asked in lower case, as a checkout's remote gives it: the line names the owner as GitHub does.
+    await assert.rejects(github.mintForRepo(r, `${STRANGER}/app`.toLowerCase()), (e) => {
       assert.equal(e.reason, "not_held");
       assert.equal(
         e.message,
-        `${STRANGER} isn't one of Plorigo's GitHub accounts on Wain Cloud, so this bot can't reach ${STRANGER}/app. An owner or admin of Plorigo can connect it in Settings → Cloud.`,
+        `${STRANGER} isn't one of Plorigo's GitHub accounts on Wain Cloud, so this bot can't reach ${STRANGER.toLowerCase()}/app. An owner or admin of Plorigo can connect it in Settings → Cloud.`,
       );
       return true;
     });
@@ -553,6 +572,8 @@ describe("cloud bots", { skip }, () => {
     const first = card.bots[0];
     assert.deepEqual([first.seconds, first.cents, first.avatar], [7200, 20, { shape: "blob", hue: 1 }], "two hours this month at 10 cents; last month's day left out");
     assert.equal(card.bots[1].pausedFor, "idle");
+    const now = new Date();
+    assert.equal(card.since, new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString(), "no billing row: the month so far");
     assert.equal((await plane.orgBots(cloud, USER, ORG)).bots[0].mine, true);
     void b;
   });

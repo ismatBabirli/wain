@@ -33,7 +33,10 @@ describe("instabox", () => {
     assert.equal(made.url, null, "no url before the port is published");
     await h.settle();
     const box = h.box.machines.get(made.id);
-    assert.deepEqual(Object.fromEntries(box.files), Object.fromEntries(FILES.map((f) => [f.path, f.content])));
+    assert.deepEqual(Object.fromEntries(box.files), {
+      ...Object.fromEntries(FILES.map((f) => [f.path, f.content])),
+      ".wain/cloud-machine": made.id,
+    });
     assert.ok(callsTo("POST", `/v1/machines/${made.id}/exec`).every((c) => c.body.noHistory), "file contents stay out of exec history");
     assert.deepEqual(callsTo("POST", `/v1/machines/${made.id}/ports`).map((c) => c.body), [{ port: 7417, access: "public", name: "wain-serve" }]);
     assert.equal((await h.provider.get(made.id)).url, `wss://7417-${box.name}.instabox.test`);
@@ -114,7 +117,7 @@ describe("instabox", () => {
     const box = h.box.machines.get(big.id);
     assert.deepEqual(box.spec, { vcpus: 8, memMiB: 16384 });
     assert.equal(box.state, "running");
-    assert.equal(box.files.size, FILES.length, "files written once it runs at its size");
+    assert.equal(box.files.get(".wain/cloud-machine"), big.id, "credentials are marked once it runs at its size");
   });
 
   test("a disk grows in place", async () => {
@@ -145,11 +148,21 @@ describe("instabox", () => {
     await h.settle();
     h.setState(m.id, "off");
     assert.equal(await h.provider.snapshot(await h.provider.get(m.id), "wain-task-x"), "ready");
-    const restored = await h.provider.create(FILES, undefined, { image: "wain-task-x" });
+    const restoredFiles = [
+      { path: ".wain/serve-token", content: "restored-token" },
+      { path: ".wain/cloud.json", content: '{"url":"https://restored.example/api/cloud"}' },
+    ];
+    const restored = await h.provider.create(restoredFiles, undefined, { image: "wain-task-x" });
     const saved = [...h.box.snapshots.values()].find((s) => s.name === "wain-task-x");
     assert.equal(callsTo("POST", "/v1/machines").at(-1).body.snapshotId, saved.id);
     await h.settle();
     assert.equal(h.box.machines.get(restored.id).state, "running");
+    const setup = h.box.calls.filter((c) => c.method === "POST" && c.path.startsWith(`/v1/machines/${restored.id}/`));
+    assert.deepEqual(setup.map((c) => [c.path.split("/").at(-1), c.body.argv?.at(-1), c.body.stdin]), [
+      ...restoredFiles.map((f) => ["exec", f.path, f.content]),
+      ["exec", ".wain/cloud-machine", restored.id],
+      ["ports", undefined, undefined],
+    ]);
     await h.provider.deleteSnapshot("wain-task-x");
     assert.equal(await h.provider.snapshotState("wain-task-x"), null);
     assert.equal(callsTo("DELETE", `/v1/snapshots/${saved.id}`)[0].headers["x-confirm-delete"], saved.id);
@@ -210,6 +223,6 @@ describe("instabox on a free plan", () => {
     assert.deepEqual(creates[1].body, { templateId: "agent-browser", metadata: { wain: "cloud" }, failFast: true });
     assert.equal(h.box.machines.size, 1);
     await h.settle();
-    assert.equal(h.box.machines.get(m.id).files.size, 2);
+    assert.equal(h.box.machines.get(m.id).files.get(".wain/cloud-machine"), m.id);
   });
 });

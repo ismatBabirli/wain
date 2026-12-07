@@ -254,12 +254,13 @@ private fun IssueStartBox(
                     throw e
                 }
             } else {
-                val reply = store.call(p.server, "send_msg", jsonOf(
+                val reply = store.sendNewTask(p.server, jsonOf(
                     "sessionId" to UUID.randomUUID().toString().lowercase(),
                     "prompt" to issuePrompt(issue, body, p.text),
                     "attachmentPaths" to emptyList<String>(),
                     "harness" to p.harness, "model" to p.model, "effort" to p.effort,
                     "permissionMode" to Picks.stanceFor(p.harness, "auto"),
+                    "codexAutoReview" to if (p.harness == "codex") true else null,
                     "fast" to p.fast, "cwd" to p.cwd, "branch" to null,
                     "useWorktree" to p.worktree, "worktreeName" to null, "baseRef" to null,
                     "isNewSession" to true,

@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -54,9 +57,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.BotItem
 import com.wainhq.wain.model.SessionKey
+import com.wainhq.wain.model.cardAsks
+import com.wainhq.wain.model.leadsCard
 import com.wainhq.wain.model.Shot
+import com.wainhq.wain.model.CloudBots
 import com.wainhq.wain.model.botItems
-import com.wainhq.wain.model.groupKey
+import com.wainhq.wain.model.withCloudLine
+import com.wainhq.wain.store.cloudMachine
+import com.wainhq.wain.store.isCloudBot
+import com.wainhq.wain.store.loadCloudMachines
 import com.wainhq.wain.model.botRows
 import com.wainhq.wain.model.botShots
 import com.wainhq.wain.model.currentTool
@@ -98,6 +107,7 @@ fun BotChatScreen(
     val queued = store.queued[key].orEmpty()
     val running = store.tasks[key].orEmpty()
     var showingTasks by remember { mutableStateOf(false) }
+    var assistTop by remember { mutableFloatStateOf(0f) }
     var editing by remember { mutableStateOf(false) }
     var gallery by remember { mutableStateOf<Pair<List<Shot>, Int>?>(null) }
 
@@ -115,15 +125,19 @@ fun BotChatScreen(
     val complete = store.transcripts[segments[0]]?.olderBefore == null && hidden == null
     // An agent switch draws nothing between them: the reader just picked the agent (#1417).
     val runs = store.items.filter { (k, v) -> k.server == key.server && v.routineRun != null }.keys.map { it.id }.toSet()
-    val items = segments.flatMap { botItems(store.transcripts[it]?.events.orEmpty(), runs) }
+    // A bot on its own Cloud machine (#258): its listing names its org, and carries the one line
+    // a paused or deleted machine can't post itself, added at the foot.
+    val onCloud = store.isCloudBot(key.server)
+    val cloudId = store.cloudMachine(key.server)?.takeIf { onCloud }
+    LaunchedEffect(cloudId) { if (cloudId != null) store.loadCloudMachines(store.servers.firstOrNull { it.id == key.server }?.via?.parent) }
+    val cloudMachine = cloudId?.let { store.cloud.machines[it] }
+    val items = withCloudLine(segments.flatMap { botItems(store.transcripts[it]?.events.orEmpty(), runs) }, cloudMachine)
     val rows = botRows(items)
 
     // Where unread replies begin, settled once so reading the chat never moves it.
     var openedUnread by remember { mutableStateOf(false) }
     var upTo by remember { mutableStateOf<String?>(null) }
     var newFrom by remember { mutableStateOf<com.wainhq.wain.model.Unread?>(null) }
-    // Opened from a push or anywhere else outside the list, so back finds its group open.
-    LaunchedEffect(bot.id) { groupKey(bot.group)?.let { store.collapseGroup(it, false) } }
     LaunchedEffect(key) {
         val unread = store.items[key]?.status == "completed"
         store.open(key)
@@ -181,11 +195,10 @@ fun BotChatScreen(
                     Column(Modifier.weight(1f).clip(RoundedCornerShape(Wain.Radius.md)).clickable(onClickLabel = "Tasks") { showingTasks = true }
                         .padding(horizontal = 4.dp, vertical = 2.dp)) {
                         BellTitle(bot.name, store.chatSetting(key.server, key.id, bot.id), Wain.Font.body.copy(fontSize = 18.sp, lineHeight = 24.sp))
-                        Text("$machine · ${if (taskCount == 0) "No tasks" else plural(taskCount, "task")}",
+                        Text(if (onCloud) CloudBots.subtitle(cloudMachine) else "$machine · ${if (taskCount == 0) "No tasks" else plural(taskCount, "task")}",
                             style = Wain.Font.footnote.copy(fontSize = 12.sp, lineHeight = 16.sp, color = Wain.secondary), maxLines = 1)
                     }
-                    // The list's long press, here too (#196's A1): a bot moves to a group from its chat.
-                    BotGroupButton(key.server, bot)
+                    BotActionsButton(key.server, bot)
                     // Yellow while one of its tasks waits on the reader, as the stall card below says.
                     val waiting = taskAsks.isNotEmpty() ||
                         (store.judgedStalls(key.server, bot.id, tasks, System.currentTimeMillis()) ?: store.stalls(tasks)).isNotEmpty()
@@ -199,7 +212,7 @@ fun BotChatScreen(
                             .background(Wain.page).padding(2.dp).clip(CircleShape).background(Wain.accent))
                     }
                 }
-                Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f).onGloballyPositioned { assistTop = it.positionInWindow().y }) {
                     SelectionContainer {
                         LazyColumn(
                             Modifier.fillMaxSize(),
@@ -211,8 +224,8 @@ fun BotChatScreen(
                             // Built bottom up: the list is reversed, so it rests on its newest row.
                             item("stalls") { MaxWidth { StalledCard(key, bot.id, tasks, openTask) } }
                             // Answered by the task's own key, so the reply reaches its server, not this chat's.
-                            taskAsks.reversed().forEach { (k, e) ->
-                                item("task-ask-${e.id}") {
+                            taskAsks.filter { (k, e) -> leadsCard(store.asks[k].orEmpty(), e) }.reversed().forEach { (k, e) ->
+                                item("task-ask-${e.slot}") {
                                     MaxWidth {
                                         // A secret card names its task inside it, on its asker row.
                                         if (e.payload is Payload.SecretRequested || e.payload is Payload.LoginRequested) AskCard(k, e, asker = store.secretSessionParty(k))
@@ -223,7 +236,7 @@ fun BotChatScreen(
                                     }
                                 }
                             }
-                            asks.reversed().forEach { ask -> item("ask-${ask.id}") { MaxWidth { AskCard(key, ask) } } }
+                            cardAsks(asks).reversed().forEach { ask -> item("ask-${ask.slot}") { MaxWidth { AskCard(key, ask) } } }
                             item("status") {
                                 MaxWidth {
                                     val events = transcript?.events.orEmpty()
@@ -281,7 +294,7 @@ fun BotChatScreen(
                     }
                     Box(Modifier.align(Alignment.TopCenter)) { SessionBanner(key.server) { openSettings(key.server) } }
                 }
-                if (item != null) ReplyDock(key)
+                if (item != null) CompositionLocalProvider(LocalAssistTop provides assistTop) { ReplyDock(key) }
             }
             gallery?.let { (shots, at) -> ImageViewer(shots, at) { gallery = null } }
         }

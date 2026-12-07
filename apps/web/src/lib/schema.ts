@@ -235,6 +235,9 @@ export const wainTables = {
         // The Boat account a `boat` machine was made on, so a connection to
         // another account never reaches it.
         boatAccountId: { type: "string", required: false },
+        // Since when a `boat` machine has been awake, for its task's menu:
+        // Wain keeps no runs for a machine Boat bills.
+        awakeSince: { type: "date", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
@@ -350,6 +353,9 @@ export const wainTables = {
         outSince: { type: "date", required: false },
         // When that last happened.
         lapsedAt: { type: "date", required: false },
+        // The paid plan the org last had and when it ended, for "Plus ended 1 Jan".
+        endedPlan: { type: "string", required: false },
+        endedAt: { type: "date", required: false },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
         updatedAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
@@ -459,6 +465,25 @@ export const wainTables = {
         terms: { type: "string", required: true },
         createdAt: { type: "date", required: true, defaultValue: () => new Date() },
       },
+    },
+    // A person's acceptance of one version of the Wain Cloud terms
+    // (`lib/cloud/terms.ts`), the first one kept: at a checkout or on
+    // connecting their own Boat. Theirs, never an org's.
+    cloudTermsAcceptance: {
+      modelName: "cloud_terms_acceptance",
+      fields: {
+        userId: {
+          type: "string",
+          required: true,
+          references: { model: "user", field: "id", onDelete: "cascade" },
+        },
+        // The `CLOUD_TERMS` accepted.
+        version: { type: "string", required: true },
+        // `checkout` or `boat`.
+        via: { type: "string", required: true },
+        acceptedAt: { type: "date", required: true, defaultValue: () => new Date() },
+      },
+      indexes: [{ fields: ["userId", "version"], unique: true }],
     },
     // Each Dodo webhook applied, keyed on its `webhook-id`, which a redelivery
     // repeats: written in the transaction that applies it.

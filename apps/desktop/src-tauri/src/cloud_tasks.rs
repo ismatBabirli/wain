@@ -170,8 +170,10 @@ async fn place_once(sink: &Sink, p: Place) -> Result<Placed, String> {
             return Err(failed(sink, &p, "machine", code, line));
         }
     };
-    let size = p.size.clone().or(cloud::picks().await.size);
-    let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent, "host": p.host });
+    let picks = cloud::picks().await;
+    let size = p.size.clone().or(if counted { picks.size } else { picks.boat_size });
+    // `device` is the client's, so the site counts a Boat start from a phone as that phone.
+    let body = json!({ "repo": p.repo, "org": org, "size": size, "task": p.task, "agent": p.agent, "host": p.host, "device": device });
     let machine = match cloud::start(body).await {
         Ok(machine) => machine,
         Err(r) => return Err(failed(sink, &p, "machine", reason(&r), r.message.clone())),
@@ -200,7 +202,7 @@ async fn place_once(sink: &Sink, p: Place) -> Result<Placed, String> {
         return Err(failed(sink, &p, "clone", "clone", format!("Couldn't clone {}: the machine didn't list it afterwards.", p.repo)));
     };
     step(sink, &p, "clone", "done", None);
-    cloud::remember(&p.repo, size.as_deref(), org.as_deref()).await;
+    cloud::remember(&p.repo, size.as_deref(), org.as_deref(), !counted).await;
     if counted {
         crate::analytics::track("cloud_started", json!({ "size": size.as_deref().unwrap_or("default"), "device": device }));
     }
@@ -301,6 +303,9 @@ pub async fn wake(sandbox: String) -> Result<Value, String> {
     match crate::serve::host_call("wake_cloud_machine", json!({ "sandbox": sandbox })).await {
         Some(Ok(_)) => {}
         Some(Err(e)) => return Err(host_error(e)),
+        None if machines::load().await.iter().any(|s| s.cloud_machine.as_deref() == Some(sandbox.as_str())) => {
+            machines::wake_added(&sandbox).await?;
+        }
         None => {
             cloud::resume(&sandbox).await?;
             reach_here(&sandbox).await?;
@@ -310,17 +315,18 @@ pub async fn wake(sandbox: String) -> Result<Value, String> {
     Ok(json!({ "phase": "awake" }))
 }
 
-/// `cloud_machines {}`: the user's task machines as a header draws them, each
+/// `cloud_machines {}`: the user's Cloud machines as a header draws them, each
 /// with the id of its row on this server's list. Never an address or a token.
+/// A bot's own carries `bot` (#258), for its chat's header and lines.
 pub async fn list() -> Result<Value, String> {
     let rows = machines::load().await;
     let machines: Vec<Value> = cloud::list()
         .await?
         .into_iter()
-        .filter(|m| m.bot.is_none())
         .map(|m| {
             let mut view = serde_json::to_value(&m.view).unwrap_or_default();
-            view["server"] = json!(rows.iter().find(|s| s.cloud.as_deref() == Some(m.view.id.as_str())).map(|s| &s.id));
+            let row = rows.iter().find(|s| s.cloud.as_ref().or(s.cloud_machine.as_ref()) == Some(&m.view.id));
+            view["server"] = json!(row.map(|s| &s.id));
             view
         })
         .collect();

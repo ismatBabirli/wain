@@ -49,8 +49,8 @@ data class Welcome(
     val app: Boolean? = null,
     /** Its sessions' browsers can be watched and driven (#168); absent from a server to update. */
     val liveBrowser: Int? = null,
-    /** Its bots take a group (`set_bot_group`, #183); absent from a server too old to store one. */
-    val botGroups: Int? = null,
+    /** Its bots can be assigned to a space, absent on older servers. */
+    val botSpaces: Int? = null,
     /** `get_integrations` names the Linear workspace and an issue link may open here (#191); absent, links open in the browser. */
     val issueLinks: Int? = null,
     /** It makes a bot from a template (`create_template_bot`, #192); absent from a server to update. */
@@ -60,6 +60,8 @@ data class Welcome(
      * `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
      */
     val alerts: Int? = null,
+    /** It holds built-in terminals (`terminal_*`, #270): the session's terminal button shows (#271). */
+    val terminals: Int? = null,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)
@@ -70,6 +72,56 @@ data class Welcome(
 
 @Serializable
 data class Need(val text: String, val at: String)
+
+/** A restart's cut on an index entry; only that there was one is read. */
+@Serializable
+data class Cut(val at: String = "")
+
+@Serializable
+data class CodexApproval(
+    val review: Boolean? = null,
+    val effective: String? = null,
+    val reviewing: Boolean = false,
+    val reason: String? = null,
+    val notice: Boolean = false,
+)
+
+@Serializable
+data class CodexApprovalOptions(
+    val effective: String? = null,
+    val reviewing: Boolean = false,
+    val reason: String? = null,
+    val autoAllowed: Boolean = false,
+    val manualAllowed: Boolean = false,
+    val legacyHost: Boolean = false,
+) {
+    fun allows(mode: String): Boolean = when (mode) {
+        "approveForMe" -> reviewing
+        "auto" -> effective != null && autoAllowed
+        "manual" -> effective != null && manualAllowed
+        else -> true
+    }
+
+    fun reviewForStart(mode: String, requested: Boolean?): Boolean? {
+        val permitted = if (requested == true) effective != null else allows(mode)
+        if (!permitted) throw WainError(reason ?: "This host has no confirmed workspace permission mode.")
+        return if (legacyHost) null else requested
+    }
+
+    companion object {
+        fun unavailable(message: String): CodexApprovalOptions {
+            val legacy = message == "unknown command codex_approval_options"
+            return CodexApprovalOptions(
+                effective = if (legacy) "auto" else null,
+                reason = if (legacy) "Update Wain on this host to check whether Codex can review approvals." else message,
+                autoAllowed = legacy, manualAllowed = legacy, legacyHost = legacy,
+            )
+        }
+
+        fun keepsLegacyAuto(choice: Boolean?, message: String?): Boolean =
+            choice == false && message == "unknown command set_codex_approval"
+    }
+}
 
 /** One index entry. Fields the phone does not read are left undecoded, so a newer server adding some costs nothing. */
 @Serializable
@@ -82,6 +134,7 @@ data class SessionItem(
     val model: String = "",
     val effort: String? = null,
     val permissionMode: String = "auto",
+    val codexApproval: CodexApproval? = null,
     val fast: Boolean? = null,
     val status: String = "idle",
     val modified: String = "",
@@ -102,6 +155,12 @@ data class SessionItem(
     val forkFrom: String? = null,
     /** Issues the task was started on or tagged with. */
     val issues: List<IssueLink> = emptyList(),
+    /** When the server sends `continue` after a usage limit resets, RFC3339; cleared by any send. */
+    val continueAt: String? = null,
+    /** The reader cancelled that continue, and may turn it back on until it is due. */
+    val continueOff: Boolean? = null,
+    /** A server restart cut the turn off, and `continueAt` is its resume rather than a usage limit's. */
+    val cut: Cut? = null,
 ) {
     val busy: Boolean get() = status == "in_progress"
     val project: String get() = projectPath.trimEnd('/').substringAfterLast('/')
@@ -122,15 +181,17 @@ data class Bot(
     val greeting: List<String>? = null,
     /** Its place in the bot list, set by dragging on the desktop. None on a new bot or an older server. */
     val order: Long? = null,
-    /** The group it is filed under (#183): trimmed, absent where ungrouped or on an older server. */
-    val group: String? = null,
+    val space: String? = null,
     /** When it was made, RFC 3339; New bot's sheet picks the machine of the newest (#202). */
     val created: String? = null,
     /** The template it was made from (#192), absent for a blank bot. */
     val template: String? = null,
     /** Whether it may merge PRs itself (`set_bot_auto_merge`, #295); absent where its agent takes no such permission, or the server is older. */
     val autoMerge: Boolean? = null,
-)
+) {
+    /** Unassigned bots appear in every space. */
+    fun isInSpace(scope: String?): Boolean = scope == null || space == null || space == scope
+}
 
 /** One branch's pull request, as `pr_marks` answers it. `checksState` is `RUNNING`, `FAILING` or `CLEAR`. */
 @Serializable
@@ -172,6 +233,10 @@ data class Project(
     val space: String? = null,
 )
 
+/** The routine a bot on Cloud skipped, drawn above the notice as its prompt (#258). */
+@Serializable
+data class RoutineNote(val name: String, val prompt: String)
+
 /** What `share_machines` answers and `machines_shared` carries (#847). */
 @Serializable
 data class Sharing(val on: Boolean = false, val machines: List<Machine> = emptyList()) {
@@ -181,6 +246,8 @@ data class Sharing(val on: Boolean = false, val machines: List<Machine> = emptyL
         val name: String,
         /** Set where the machine is a Wain Cloud task's own, by its `cloud_machines` id (#256). */
         val cloud: String? = null,
+        /** A bot's own Cloud machine (#258) rather than a task's. */
+        val bot: Boolean = false,
     )
 }
 
@@ -196,6 +263,14 @@ data class DeletedEvent(val sessionId: String)
 
 @Serializable
 data class Queued(val id: String, val text: String, val attachmentPaths: List<String> = emptyList())
+
+/** A command `list_slash_commands` answers: the harness's own, the reader's and every plugin's. */
+@Serializable
+data class SlashCommand(val name: String, val description: String = "", val argumentHint: String = "", val aliases: List<String> = emptyList())
+
+/** One `search_files` match: the path from the project root, split so the row weights the name. */
+@Serializable
+data class FileMatch(val path: String, val name: String = "", val dir: String = "")
 
 @Serializable
 data class QueueChanged(val sessionId: String, val queued: List<Queued> = emptyList())
@@ -266,6 +341,8 @@ data class SecretRequest(
     val closest: String? = null,
     val bot: Boolean = false,
     val task: SecretTask? = null,
+    /** Shared by the names one `wain secret request` asked together, which draw as one card. */
+    val group: String? = null,
 )
 
 /** How a secret card closed, never the value. `replaced` and `withdrawn` draw nothing: the newer card is the row, or the agent took it back. */
@@ -346,10 +423,13 @@ private fun images(o: JsonObject): List<ImageRef> = decodeList(o["images"])
 
 sealed interface Payload {
     data class TurnCompleted(val failed: Boolean, val finalText: String?) : Payload
-    /** `queued` is a prompt typed into a running turn; `kickoff` is Wain's own prompt, drawn as nothing. */
+    /**
+     * `queued` is a prompt typed into a running turn; `kickoff` is Wain's own prompt, drawn as nothing.
+     * `routinePrompt` is set on a routine run's report (#258): the prompt the run was given.
+     */
     data class UserMessage(
         val text: String, val fromTitle: String?, val fromId: String?, val queued: Boolean,
-        val images: List<ImageRef>, val kickoff: Boolean, val fromBot: String?,
+        val images: List<ImageRef>, val kickoff: Boolean, val fromBot: String?, val routinePrompt: String? = null,
     ) : Payload
     data class AssistantText(val text: String) : Payload
     data class ToolStarted(val callId: String, val name: String, val toolType: String, val input: JsonElement, val title: String?) : Payload
@@ -366,12 +446,16 @@ sealed interface Payload {
     data class NotifySetLine(val set: NotifySet) : Payload
     /** A Cloud machine's GitHub access stopped at a renewal (#254), once per reason. */
     data class CloudGitHubLostLine(val lost: CloudGitHubLost) : Payload
+    /** A Cloud task's agent was signed in on its machine for its first prompt (#257): the harness alone, never anything of the sign-in. */
+    data class AgentSignedIn(val harness: String) : Payload
     data class BackgroundTasks(val tasks: List<BackgroundTask>) : Payload
     /** A subagent or backgrounded shell's lifecycle; which run is on the event's `subagent`. */
     data class SubagentStarted(val agentId: String, val label: String?, val description: String?) : Payload
     data class SubagentProgress(val agentId: String, val description: String?) : Payload
     data class SubagentCompleted(val agentId: String) : Payload
     data class Error(val message: String) : Payload
+    /** A sentence for the transcript; on a bot on Cloud, a line its machine posts, with the routine it skipped (#258). */
+    data class Notice(val text: String, val routine: RoutineNote? = null) : Payload
     /** `wain session merge-card`'s card in a bot's chat. */
     data class MergeCardPosted(val card: MergeCard) : Payload
     /** `wain session issue-card`'s card in a chat. */
@@ -386,6 +470,9 @@ sealed interface Payload {
     data class Reaction(val messageId: String, val emoji: String, val byUser: Boolean = false) : Payload
     /** A task moved to another agent (#1417), wherever it was picked. Draws nothing. */
     data class AgentSwitched(val from: String?, val to: String) : Payload
+    /** The agent ran a command in a shared terminal (#270): a row that opens it. */
+    data class TerminalCommand(val commandId: String, val terminalId: String, val terminal: String, val command: String) : Payload
+    data class TerminalCommandEnded(val commandId: String, val exitCode: Int?, val stopped: Boolean) : Payload
     data class Other(val type: String) : Payload
 
     /** Superseded or running counters the server never logs either. */
@@ -421,6 +508,7 @@ sealed interface Payload {
                     fromTitle = from["title"].str, fromId = from["sessionId"].str,
                     queued = o["queued"].bool ?: false, images = images(o),
                     kickoff = o["kickoff"].bool ?: false, fromBot = from["botId"].str,
+                    routinePrompt = from["prompt"].str?.takeIf { from["routine"].bool == true },
                 )
             }
             "assistant_text" -> AssistantText(o["text"].str ?: return null)
@@ -452,11 +540,17 @@ sealed interface Payload {
                 ),
             )
             "cloud_github_lost" -> CloudGitHubLostLine(decodeOrNull<CloudGitHubLost>(o) ?: return null)
+            "agent_signed_in" -> AgentSignedIn(o["harness"].str ?: return null)
+            "terminal_command" -> TerminalCommand(
+                o["commandId"].str ?: return null, o["terminalId"].str ?: return null, o["terminal"].str ?: "Terminal", o["command"].str ?: return null,
+            )
+            "terminal_command_ended" -> TerminalCommandEnded(o["commandId"].str ?: return null, o["exitCode"].int, o["stopped"].bool ?: false)
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)
             "subagent_completed" -> SubagentCompleted(o["agentId"].str ?: "")
             "error" -> Error(o["message"].str ?: return null)
+            "notice" -> Notice(o["text"].str ?: return null, decodeOrNull<RoutineNote>(o["routine"]))
             "merge_card" -> MergeCardPosted(wireJson.decodeFromJsonElement(MergeCard.serializer(), o))
             "issue_card" -> IssueCardPosted(wireJson.decodeFromJsonElement(IssueCard.serializer(), o))
             "issue_approved" -> IssueApproved(o["cardId"].str ?: return null, o["number"].int ?: return null)
@@ -479,6 +573,9 @@ data class AgentEvent(
     val subagent: JsonElement?,
     val payload: Payload,
 ) {
+    /** A card's place in a list: names asked together share their group's, so the card keeps what its rows hold when its first one is answered elsewhere. */
+    val slot: String get() = (payload as? Payload.SecretRequested)?.request?.group ?: id
+
     companion object {
         fun decode(e: JsonElement?): AgentEvent? {
             val o = e.obj ?: return null

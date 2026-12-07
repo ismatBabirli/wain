@@ -46,8 +46,10 @@ export const templateOf = (bot: Bot): BotTemplate | undefined => BOT_TEMPLATES.f
 /// Wain Bot is left out, since every Mac makes its own unasked.
 export function templateServer(bots: readonly Bot[]): ServerId {
   let last: Bot | undefined;
+  // A bot's own Cloud machine holds that bot alone (#258).
+  const ownMachine = (bot: Bot) => remoteServers().some((s) => s.id === serverOfBot(bot) && s.cloudBot);
   for (const bot of bots) {
-    if (!bot.welcome && (!last || Date.parse(bot.created) > Date.parse(last.created))) last = bot;
+    if (!bot.welcome && !ownMachine(bot) && (!last || Date.parse(bot.created) > Date.parse(last.created))) last = bot;
   }
   return last ? serverOfBot(last) : LOCAL;
 }

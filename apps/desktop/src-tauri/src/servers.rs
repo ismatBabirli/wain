@@ -116,6 +116,10 @@ pub struct ServerInfo {
     /// A Wain Cloud machine (#857): drawn as no row of its own, and read as
     /// "Cloud" wherever a machine is named.
     pub cloud: bool,
+    /// A bot's own Wain Cloud machine (#258), "<name> on Cloud": a row of its
+    /// own in Settings, but parked while paused and woken by a send, as a
+    /// task's machine is.
+    pub cloud_bot: bool,
     /// The Cloud machine as its task's header draws it (#256), as of
     /// `cloudListedAt` (ms since the epoch), from which the menu counts on.
     pub cloud_machine: Option<cloud::CloudMachine>,
@@ -126,9 +130,8 @@ pub struct ServerInfo {
     /// The server streams its sessions' browsers and lets the reader drive
     /// them (#168). False until it first connects, and from one older.
     pub live_browser: bool,
-    /// The server files its bots under groups (#183). False until it first
-    /// connects, and from one older, whose bots read ungrouped.
-    pub bot_groups: bool,
+    /// The server stores bot space assignments. False until the first welcome.
+    pub bot_spaces: bool,
     /// The server makes a bot from a template (#192). False until it first
     /// connects, and from one older.
     pub bot_templates: bool,
@@ -156,7 +159,7 @@ pub enum ServerKind {
 /// [`ServerInfo::kind`]: what the reader made it outranks what it says, since
 /// a boat sandbox and a Cloud machine are both Linux underneath.
 fn kind_of(saved: &Saved, met: Option<&Welcome>) -> ServerKind {
-    if saved.cloud.is_some() {
+    if saved.cloud.is_some() || saved.cloud_machine.is_some() {
         return ServerKind::Cloud;
     }
     if saved.boat.is_some() {
@@ -388,11 +391,12 @@ fn info(conn: &Conn) -> ServerInfo {
             note: row.note.clone(),
         }),
         cloud: conn.saved.cloud.is_some(),
+        cloud_bot: conn.saved.cloud_machine.is_some(),
         cloud_machine: conn.cloud_view.as_ref().map(|(view, _)| view.clone()),
         cloud_listed_at: conn.cloud_view.as_ref().map(|(_, at)| *at),
         via: conn.via.as_ref().map(|v| v.parent.clone()),
         live_browser: conn.met.as_ref().is_some_and(|w| w.live_browser.is_some()),
-        bot_groups: conn.met.as_ref().is_some_and(|w| w.bot_groups.is_some()),
+        bot_spaces: conn.met.as_ref().is_some_and(|w| w.bot_spaces.is_some()),
         bot_templates: conn.met.as_ref().is_some_and(|w| w.bot_templates.is_some()),
         alerts: conn.met.as_ref().is_some_and(|w| w.alerts.is_some()),
         kind: kind_of(&conn.saved, conn.met.as_ref()),
@@ -665,6 +669,7 @@ pub async fn reload() {
     }
     for id in dropped {
         forget_cache(&id).await;
+        forget_transcripts(&id).await;
     }
     announce();
 }
@@ -896,7 +901,7 @@ async fn run(id: String) {
         }
         // A stopped cloud machine has nothing to answer. The cloud sync restarts
         // this loop once the control plane says it runs again.
-        let cloud = saved.cloud.is_some();
+        let cloud = saved.cloud.is_some() || saved.cloud_machine.is_some();
         if cloud && cloud_parked(&id) {
             set(&id, ServerStatus::Disconnected, None, Some("Stopped".into()), None);
             return;
@@ -1397,7 +1402,7 @@ async fn wake(id: String, started: bool) -> Result<(), String> {
         if conn.status == ServerStatus::Connected {
             return Ok(());
         }
-        let sleeper = match (&conn.saved.boat, &conn.saved.cloud) {
+        let sleeper = match (&conn.saved.boat, conn.saved.cloud.as_ref().or(conn.saved.cloud_machine.as_ref())) {
             (_, Some(sandbox)) => Sleeper::Cloud { sandbox: sandbox.clone(), started },
             (Some(link), None) => Sleeper::Boat(link.clone()),
             (None, None) => return Err("This server is not a boat sandbox.".into()),
@@ -1678,9 +1683,10 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
     let known: HashMap<String, String> =
         conns().iter().filter_map(|c| Some((c.saved.cloud.clone()?, c.saved.id.clone()))).collect();
     let dropped = CLOUD_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (bots, listing): (Vec<_>, Vec<_>) = listing.into_iter().partition(|m| m.view.bot.is_some());
     let machines: Vec<(cloud::Listed, String)> = listing
         .into_iter()
-        .filter(|m| m.bot.is_none() && cloud::valid_id(&m.view.id) && !dropped.contains(&m.view.id))
+        .filter(|m| cloud::valid_id(&m.view.id) && !dropped.contains(&m.view.id))
         .map(|m| {
             let id = known.get(&m.view.id).cloned().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
             (m, id)
@@ -1767,6 +1773,9 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
                 }
             }
         }
+        for machine in bots {
+            saved |= apply_bot_listing(&mut list, machine, read_at);
+        }
         let saved = saved || !gone.is_empty();
         (gone, saved, relayed)
     };
@@ -1784,6 +1793,37 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
         let _ = save().await;
     }
     announce();
+}
+
+/// A bot's own machine on a listing (#258): its row is the Mac's server's,
+/// saved when the bot was made, so a listing only parks, wakes and renames
+/// it, never adds or removes one. Answers whether the row changed on disk.
+fn apply_bot_listing(list: &mut [Conn], machine: cloud::Listed, read_at: u64) -> bool {
+    let Some(conn) = list.iter_mut().find(|c| c.saved.cloud_machine.as_deref() == Some(machine.view.id.as_str())) else {
+        return false;
+    };
+    let state = machine.state();
+    let was = conn.boat.as_ref().map(|row| row.phase);
+    let phase = cloud_phase(was, &machine.view.phase, state);
+    let url = machine.url.as_deref().and_then(|u| normalize(u).ok()).filter(|u| *u != conn.saved.url);
+    let name = machine.view.bot.as_ref().and_then(|b| b.name.as_deref()).map(|n| format!("{n} on Cloud"));
+    let renamed = name.filter(|n| *n != conn.saved.name);
+    let changed = url.is_some() || renamed.is_some();
+    let moved = url.is_some();
+    if let Some(url) = url {
+        conn.saved.url = url;
+    }
+    if let Some(name) = renamed {
+        conn.saved.name = name;
+    }
+    conn.boat.get_or_insert_with(|| BoatRow::new(phase)).phase = phase;
+    conn.cloud_view = Some((machine.view, read_at));
+    let woke = was == Some(BoatPhase::Stopped) && phase == BoatPhase::Running;
+    let slept = was != Some(BoatPhase::Stopped) && phase == BoatPhase::Stopped;
+    if moved || woke || slept {
+        conn.restart();
+    }
+    changed
 }
 
 /// Lists the machines every [`CLOUD_READ`] while Wain Cloud is on.
@@ -1812,10 +1852,12 @@ pub async fn start_cloud_machine(sandbox: String) -> Result<String, String> {
     reached
 }
 
-/// Wakes the task machine `sandbox` for a client of the Mac's server
+/// Wakes the task or bot machine `sandbox` for a client of the Mac's server
 /// (`wake_cloud_machine`), through the app's own connection while it is open.
 pub async fn wake_cloud_machine(sandbox: String) -> Result<(), String> {
-    let id = conns().iter().find(|c| c.saved.cloud.as_deref() == Some(sandbox.as_str())).map(|c| c.saved.id.clone());
+    // A bot's own machine too (#258), saved by its `cloud_machine`.
+    let is = |c: &Conn| c.saved.cloud.as_deref().or(c.saved.cloud_machine.as_deref()) == Some(sandbox.as_str());
+    let id = conns().iter().find(|c| is(c)).map(|c| c.saved.id.clone());
     match id {
         Some(id) => wake(id, false).await,
         None => Err("Wain Cloud no longer has that machine.".into()),
@@ -1889,11 +1931,12 @@ async fn forget_transcripts(server: &str) {
     }
 }
 
-/// Keeps a cloud task's transcript as last seen. Refused for any other
-/// server, whose transcripts its own disk holds.
+/// Keeps a cloud task's transcript as last seen, or a bot's on its own Cloud
+/// machine (#258), so its chat opens while the machine is paused. Refused for
+/// any other server, whose transcripts its own disk holds.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn save_cloud_transcript(server: String, session_id: String, snapshot: Value) -> Result<(), String> {
-    if !conns().iter().any(|c| c.saved.id == server && c.saved.cloud.is_some()) {
+    if !conns().iter().any(|c| c.saved.id == server && (c.saved.cloud.is_some() || c.saved.cloud_machine.is_some())) {
         return Err(format!("{server} is not a Wain Cloud machine"));
     }
     let path = transcript_path(&server, &session_id).await.ok_or("no transcript file for that session")?;
@@ -2610,7 +2653,7 @@ impl Drop for Ticket {
 }
 
 /// Drops a `server_invoke` still out: its caller is answered `cancelled` now,
-/// and the server is told to stop, which it does for reads alone (`CANCELLABLE`
+/// and the server is told to stop, which it does for eligible calls (`CANCELLABLE`
 /// in serve.rs). A hover's prefetch is the caller — a transcript the reader
 /// moved away from is not worth the rest of its transfer. An unknown ticket
 /// was answered already, or never sent, and is ignored.
@@ -3390,6 +3433,28 @@ mod tests {
         assert_eq!(cloud_phase(None, "awake", State::Unknown), BoatPhase::Running);
         assert_eq!(cloud_phase(Some(BoatPhase::Running), "paused", State::Unknown), BoatPhase::Stopped);
         assert_eq!(cloud_phase(None, "deleted", State::Unknown), BoatPhase::Stopped);
+    }
+
+    /// A bot's own machine (#258) is the Mac's server's row: a listing parks,
+    /// wakes and renames it, but a bot's machine with no row gets none.
+    #[tokio::test]
+    async fn a_listing_parks_and_renames_a_bots_machine_but_adds_none() {
+        let saved = Saved { id: "b1".into(), name: "Designer on Cloud".into(), url: "wss://a".into(), ssh: None, off: false, beta: false, ignored: None, boat: None, cloud: None, cloud_machine: Some("m1".into()), os: None, unknown: Default::default() };
+        let mut list = vec![Conn::new(saved)];
+        let listed = |id: &str, phase: &str, state: &str, url: Option<&str>| -> cloud::Listed {
+            serde_json::from_value(json!({ "id": id, "repo": "", "size": "4cpu-8gb", "state": state, "phase": phase, "url": url,
+                "bot": { "name": "Ada", "line": { "kind": "needs_plan", "text": "Plorigo is on Free. Bots on Cloud need Plus or Pro." } } })).unwrap()
+        };
+        assert!(apply_bot_listing(&mut list, listed("m1", "paused", "stopped", None), 7), "renamed");
+        assert_eq!(list[0].saved.name, "Ada on Cloud");
+        assert_eq!(list[0].saved.url, "wss://a", "a paused machine keeps its last address");
+        assert_eq!(list[0].boat.as_ref().map(|r| r.phase), Some(BoatPhase::Stopped));
+        assert_eq!(list[0].cloud_view.as_ref().and_then(|(v, _)| v.bot.as_ref()?.line.as_ref()).map(|l| l.kind.as_str()), Some("needs_plan"));
+        assert!(!apply_bot_listing(&mut list, listed("m1", "awake", "running", Some("wss://a")), 8), "nothing to save");
+        assert_eq!(list[0].boat.as_ref().map(|r| r.phase), Some(BoatPhase::Running));
+        assert!(!apply_bot_listing(&mut list, listed("m2", "awake", "running", Some("wss://b")), 9));
+        assert_eq!(list.len(), 1);
+        assert_eq!(kind_of(&list[0].saved, None), ServerKind::Cloud);
     }
 
     #[test]

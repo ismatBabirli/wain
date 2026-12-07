@@ -159,9 +159,20 @@ async fn write(list: &[Saved]) -> Result<(), String> {
 /// bot's Tasks tab finds a task one hop further away.
 pub async fn sharing() -> Value {
     let on = crate::settings::read().await.share_machines;
-    let machines: Vec<Value> =
-        relayed(on).await.iter().map(|s| json!({ "id": s.id, "name": s.name, "cloud": s.cloud })).collect();
+    let machines: Vec<Value> = relayed(on).await.iter().map(shared_entry).collect();
     json!({ "on": on, "machines": machines })
+}
+
+/// One machine as [`sharing`] lists it. `cloud` is its Wain Cloud machine's
+/// id either way it was added, and `bot` marks a bot's own (#258), which a
+/// phone draws as that bot's machine and never offers for a task.
+fn shared_entry(s: &Saved) -> Value {
+    let cloud = s.cloud.as_ref().or(s.cloud_machine.as_ref());
+    let mut entry = json!({ "id": s.id, "name": s.name, "cloud": cloud });
+    if s.cloud_machine.is_some() {
+        entry["bot"] = json!(true);
+    }
+    entry
 }
 
 /// The machines a client reaches through this server, with sharing `on` or off.
@@ -174,11 +185,13 @@ async fn relayed(on: bool) -> Vec<Saved> {
 }
 
 /// [`relayed`]'s rule on a list in hand: every machine on with sharing on,
-/// else the ones in `tasks`, and never one turned off. A Wain Cloud task's
-/// machine always: it is the signed-in user's own task, which their phone
-/// reaches through this server whatever sharing says (#256).
+/// else the ones in `tasks`, and never one turned off. A Wain Cloud machine
+/// always, a task's or a bot's own: it is the signed-in user's, which their
+/// phone reaches through this server whatever sharing says (#256, #258).
 fn relayable(list: Vec<Saved>, on: bool, tasks: &std::collections::HashSet<String>) -> Vec<Saved> {
-    list.into_iter().filter(|s| !s.off && (on || tasks.contains(&s.id) || s.cloud.is_some())).collect()
+    list.into_iter()
+        .filter(|s| !s.off && (on || tasks.contains(&s.id) || s.cloud.is_some() || s.cloud_machine.is_some()))
+        .collect()
 }
 
 /// The switch on Settings → Servers and `wain machine share`.
@@ -321,10 +334,9 @@ pub struct Welcome {
     /// (#168); its version of that wire. Absent from one older.
     #[serde(default, rename = "liveBrowser")]
     pub live_browser: Option<u32>,
-    /// The server files its bots under groups (`set_bot_group`, #183).
-    /// Absent from one older, which answers that `unknown command`.
-    #[serde(default, rename = "botGroups")]
-    pub bot_groups: Option<u32>,
+    /// The server can place its bots in spaces.
+    #[serde(default, rename = "botSpaces")]
+    pub bot_spaces: Option<u32>,
     /// The server makes a bot from a template (`create_template_bot`, #192).
     /// Absent from one older, which answers that `unknown command`.
     #[serde(default, rename = "botTemplates")]
@@ -360,7 +372,7 @@ pub async fn admit_with(url: &str, hello: Value) -> Result<(Socket, Welcome), St
         // for the server's delayed ACK, ~40ms.
         let (mut ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(socket_config()), true)
             .await
-            .map_err(|e| format!("could not reach {url}: {e}"))?;
+            .map_err(|e| unreached(url, format!("could not reach {url}: {e}")))?;
         ws.send(Message::text(hello.to_string()))
             .await
             .map_err(|e| e.to_string())?;
@@ -381,7 +393,18 @@ pub async fn admit_with(url: &str, hello: Value) -> Result<(Socket, Welcome), St
     };
     tokio::time::timeout(ADMIT, attempt)
         .await
-        .unwrap_or_else(|_| Err(format!("{url} did not answer in time")))
+        .unwrap_or_else(|_| Err(unreached(url, format!("{url} did not answer in time"))))
+}
+
+/// A tailnet address answers nobody off the tailnet, and its server has no
+/// other way in by choice, so that is the whole of what to say.
+fn unreached(url: &str, otherwise: String) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().unwrap_or_default();
+    if host.ends_with(".ts.net") {
+        "Only reachable over Tailscale. Turn Tailscale on here and it connects.".into()
+    } else {
+        otherwise
+    }
 }
 
 /// SSH logins kept up between calls, by machine id. Dropping one kills `ssh`.
@@ -524,6 +547,18 @@ async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<Socket,
         }
     }
     admit(&url, token).await.map(|(ws, _)| ws)
+}
+
+/// Wakes the Cloud machine this server added as `cloud_machine` (#258), for a
+/// phone's send to a paused bot, once it admits.
+pub async fn wake_added(cloud_machine: &str) -> Result<(), String> {
+    let saved = load()
+        .await
+        .into_iter()
+        .find(|s| s.cloud_machine.as_deref() == Some(cloud_machine))
+        .ok_or("Wain Cloud no longer has that machine.")?;
+    let (_, token) = reach(&saved).await?;
+    wake_cloud(&saved, &token, false).await.map(drop)
 }
 
 /// Whether `token` admits a client at `url`: a Cloud machine's server is up.
@@ -967,6 +1002,13 @@ mod tests {
         assert!(kept(&saved.id).is_none(), "the stale login is gone");
     }
 
+    #[test]
+    fn a_tailnet_address_says_tailscale() {
+        assert!(unreached("wss://box.tail1a2b.ts.net", "x".into()).contains("Tailscale"));
+        assert!(unreached("wss://box.tail1a2b.ts.net:443/", "x".into()).contains("Tailscale"));
+        assert_eq!(unreached("wss://a.relay.wainhq.com:4433", "x".into()), "x");
+    }
+
     /// Sharing off still relays a machine holding a bot's task (#53), or that
     /// bot's Tasks tab reads empty on every client one hop away.
     #[test]
@@ -992,6 +1034,10 @@ mod tests {
         assert_eq!(ids(relayable(list(), true, &Default::default())), ["task", "idle"]);
         let cloud = Saved { cloud: Some("6f1c".into()), ..saved("cloud", false) };
         assert_eq!(ids(relayable(vec![cloud], false, &Default::default())), ["cloud"], "a Cloud task's machine is always the user's own");
+        let bot = Saved { cloud_machine: Some("m1".into()), ..saved("bot", false) };
+        assert_eq!(ids(relayable(vec![bot.clone()], false, &Default::default())), ["bot"], "so is a bot's own Cloud machine");
+        assert_eq!(shared_entry(&bot), json!({ "id": "bot", "name": "bot", "cloud": "m1", "bot": true }));
+        assert_eq!(shared_entry(&saved("box", false)), json!({ "id": "box", "name": "box", "cloud": null }));
     }
 
     /// A stopped machine's tasks can't be settled, so unsettled alone says

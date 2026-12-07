@@ -230,14 +230,33 @@ describe("cloud routes", { skip }, () => {
     assert.deepEqual([stranger.status, (await stranger.json()).error], [403, "no_org"]);
   });
 
-  test("your Boat wants the app's sign-in; a key connects it, a task starts there with no plan, and Remove asks about it", async () => {
+  test("your Boat wants the app's sign-in; a key connects it once the terms are accepted, a task starts there with no plan, and Remove asks about it", async () => {
     assert.equal((await call("GET", "/api/app/cloud/boat", { token: null })).status, 401);
-    assert.deepEqual(await (await call("GET", "/api/app/cloud/boat")).json(), { signIn: true, available: true, boat: null });
+    const first = await (await call("GET", "/api/app/cloud/boat")).json();
+    const { url, changes } = first.terms;
+    assert.deepEqual(first, { signIn: true, available: true, terms: { version: first.terms.version, accepted: false, url, changes }, boat: null });
+    assert.match(first.terms.version, /^\d{4}-\d{2}-\d{2}$/);
+    assert.deepEqual([new URL(url).pathname, new URL(changes).hash], ["/docs/reference/cloud-terms", "#changes"]);
     const bad = await call("PUT", "/api/app/cloud/boat", { body: { key: "nope" } });
     assert.deepEqual([bad.status, (await bad.json()).error], [400, "invalid_key"]);
-    const put = await call("PUT", "/api/app/cloud/boat", { body: { key: "boat_test_key" } });
+    const unaccepted = await call("PUT", "/api/app/cloud/boat", { body: { key: "boat_test_key" } });
+    assert.deepEqual([unaccepted.status, await unaccepted.json()], [
+      400,
+      { error: "terms_not_accepted", message: "Accept the Wain Cloud terms to connect your Boat.", terms: first.terms.version },
+    ]);
+    assert.equal((await db.query(`select 1 from boat_account where "userId" = $1`, [USER])).rowCount, 0);
+    const put = await call("PUT", "/api/app/cloud/boat", { body: { key: "boat_test_key", terms: first.terms.version } });
     assert.equal(put.status, 200);
-    assert.deepEqual((await put.json()).boat.account, { id: "usr_1", name: "ada" });
+    const connected = await put.json();
+    assert.deepEqual([connected.boat.account, connected.terms.accepted], [{ id: "usr_1", name: "ada" }, true]);
+    // The terms move on: the connection stays, and accepting them is its own call.
+    await db.query(`delete from cloud_terms_acceptance where "userId" = $1`, [USER]);
+    const stale = await call("POST", "/api/app/cloud/boat/terms", { body: { terms: "2026-01-01" } });
+    assert.deepEqual([stale.status, (await stale.json()).error], [400, "terms_not_accepted"]);
+    const agreed = await (await call("POST", "/api/app/cloud/boat/terms", { body: { terms: first.terms.version } })).json();
+    assert.deepEqual([agreed.boat.account.name, agreed.terms.accepted], ["ada", true]);
+    const shown = await (await fetch(`${app.base}/cloud/boat?boat=connected`, { headers: { Cookie: await siteCookie(USER) } })).text();
+    assert.match(shown, /Your tasks can now run on your Boat account\.[\s\S]*ada[\s\S]*Boat account · Billed by Boat/, "the return page names the account");
     const tested = await call("POST", "/api/app/cloud/boat/test");
     assert.equal((await tested.json()).boat.broken, null);
     const started = await call("POST", "/api/app/cloud/machines", { body: { repo: REPO, host: "boat", size: "2cpu-4gb" } });
@@ -256,7 +275,8 @@ describe("cloud routes", { skip }, () => {
   });
 
   test("Sign in with Boat starts in the app and goes through the site's own sign-in", async () => {
-    const res = await call("POST", "/api/app/cloud/boat/connect");
+    const { terms } = await (await call("GET", "/api/app/cloud/boat")).json();
+    const res = await call("POST", "/api/app/cloud/boat/connect", { body: { terms: terms.version } });
     const { url } = await res.json();
     assert.match(url, new RegExp(`^${app.base}/api/cloud/boat/start\\?state=wbs_`));
     const hop = await fetch(url, { redirect: "manual" });
@@ -266,7 +286,11 @@ describe("cloud routes", { skip }, () => {
     assert.equal(login.searchParams.get("next"), new URL(url).pathname + new URL(url).search, "signed out, the browser signs in and comes back");
     const back = await fetch(`${app.base}/api/cloud/boat/callback?code=x&state=y`, { redirect: "manual" });
     const landed = new URL(back.headers.get("location"));
-    assert.deepEqual([landed.pathname, landed.search], ["/app/account", "?boat=failed&reason=signed_out"], "codes only, never text");
+    assert.deepEqual([landed.pathname, landed.search], ["/cloud/boat", "?boat=failed&reason=signed_out"], "codes only, never text");
+    const page = await (await fetch(landed)).text();
+    assert.match(page, /Couldn(&#x27;|')t connect Boat[\s\S]*Sign in to Wain in this browser/);
+    const moved = await (await fetch(`${app.base}/cloud/boat?boat=failed&reason=terms_not_accepted`)).text();
+    assert.match(moved, /Accept the Wain Cloud terms in Wain, then connect again\./, "the terms moving mid sign-in has its own line");
   });
 
   test("a heartbeat wants the machine's own secret; with no billing it pauses the machine to finish later", async () => {

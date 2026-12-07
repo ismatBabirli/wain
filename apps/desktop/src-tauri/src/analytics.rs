@@ -459,14 +459,14 @@ pub fn message_sent(session_id: String) {
 }
 
 /// Reports an alert reaching the reader (#224): its kind (`asks`, `messages`,
-/// `ready`, `failures`), the surface that drew it (`banner`, `island`, `card`,
+/// `ready`, `failures`, `cloud`), the surface that drew it (`banner`, `island`, `card`,
 /// `push`) and the device (`desktop`, `phone`). Never what it said.
 pub fn alert_shown(kind: &str, surface: &str, device: &str) {
     let tag = |v: &str, set: &[&'static str]| set.iter().find(|s| **s == v).copied().unwrap_or("other");
     track(
         "alert_shown",
         json!({
-            "kind": tag(kind, &["asks", "messages", "ready", "failures"]),
+            "kind": tag(kind, &["asks", "messages", "ready", "failures", "cloud"]),
             "surface": tag(surface, &["banner", "island", "card", "push"]),
             "device": tag(device, &["desktop", "phone"]),
         }),

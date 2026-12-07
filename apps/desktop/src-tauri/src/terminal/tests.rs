@@ -20,6 +20,7 @@ fn meta(id: &str, session: &str, number: u32) -> Meta {
         last_command: None,
         cols: 80,
         rows: 24,
+        private: false,
     }
 }
 
@@ -65,6 +66,16 @@ fn output(events: &[Value]) -> String {
 }
 
 const PROMPT: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07";
+
+#[test]
+fn the_first_prompt_drops_what_the_probe_saw_the_shell_start() {
+    let term = term();
+    lock(&term.inner).start_command(Some("mv".into()), &mut Effects::default());
+    ingest(&term, PROMPT);
+    let inner = lock(&term.inner);
+    assert!(inner.command.is_none(), "the shell's startup reads as a command that never ends");
+    assert!(inner.at_prompt);
+}
 
 #[test]
 fn shell_marks_open_and_close_a_command() {
@@ -424,6 +435,24 @@ async fn the_gate_checks_again_after_waiting() {
     assert_eq!(lock(&term.inner).agent, None, "the strip still says the agent waits");
 }
 
+/// A new shell echoes what arrives before its first prompt above that prompt,
+/// so the agent waits for it, and says nothing: the reader is not typing.
+#[tokio::test]
+async fn the_gate_waits_for_a_new_shells_first_prompt() {
+    let term = term();
+    let _keys = live(&term);
+    let gated = tokio::spawn({
+        let term = term.clone();
+        async move { gate(&term, |_: &Term| Ok(())).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!gated.is_finished(), "the agent typed before the shell drew its prompt");
+    ingest(&term, PROMPT);
+    let waited = tokio::time::timeout(Duration::from_secs(2), gated).await.unwrap().unwrap();
+    assert_eq!(waited.unwrap(), None);
+    assert_eq!(lock(&term.inner).agent, None);
+}
+
 /// A password prompt that comes up mid-typing stops the rest: neither the
 /// Enter nor any later line goes into it.
 #[tokio::test]
@@ -466,6 +495,29 @@ async fn a_closed_terminal_stays_off_disk() {
     term.save();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!path.exists(), "a save after remove wrote the terminal back");
+}
+
+/// A Wain Cloud sign-in's terminal (#257) is the reader's alone: the agent
+/// never finds it, and nothing of it lands on disk.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_terminal_stays_off_disk_and_out_of_the_agents_reach() {
+    DIR.get_or_init(tempdir);
+    let session = uuid::Uuid::now_v7().to_string();
+    let shared_one = term_in(&session, 1);
+    let mut program = portable_pty::CommandBuilder::new("/bin/sh");
+    program.args(["-c", "echo signing in; exit 3"]);
+    let private = open_private(&session, "/", program).await.unwrap();
+    let info = private.info();
+    assert!(info.private && info.number == 2, "{info:?}");
+    let code = tokio::time::timeout(Duration::from_secs(10), private.watch(|_, ended| ended.map(|e| e.code))).await.unwrap();
+    assert_eq!(code, Some(3));
+    assert!(private.watch(|bytes, _| Some(text::plain(bytes))).await.contains("signing in"));
+    for path in [meta_path(&private.id), log_path(&private.id)].into_iter().flatten() {
+        assert!(!path.exists(), "{} was written", path.display());
+    }
+    assert_eq!(shared(&session).iter().map(|t| t.id.clone()).collect::<Vec<_>>(), [shared_one.id.clone()]);
+    assert!(find(&session, Some("2")).is_err() && find(&session, Some(&private.id)).is_err());
 }
 
 /// The agent's own command line, echoed as it types, must not satisfy its
@@ -515,6 +567,19 @@ fn the_agent_stopping_its_own_command_is_not_reported_back() {
     assert!(fx.report.is_none());
     assert!(matches!(fx.logs.as_slice(), [AgentEventPayload::TerminalCommandEnded { stopped: true, stopped_by: None, .. }]));
     assert_eq!(lock(&term.inner).meta.marks.last().unwrap().who, Some(Who::Agent));
+    assert_eq!(lock(&term.inner).meta.last_exit, None, "a stopped command reads as failed");
+
+    // A new command forgets the last one's exit: cut off by a restart, it
+    // would otherwise wear the failure of the command before it.
+    ingest(&term, b"\x1b]133;C\x07\x1b]133;D;64\x07");
+    assert_eq!(lock(&term.inner).meta.last_exit, Some(64));
+    lock(&term.inner).pending = Some(Pending { text: "ping".into(), id: "e".into(), at: Instant::now() });
+    let fx = ingest(&term, b"\x1b]133;C\x07");
+    assert_eq!(lock(&term.inner).meta.last_exit, None, "a running command keeps the last one's exit");
+    assert!(fx.meta, "the cleared exit is not saved, so a restart brings it back");
+    lock(&term.inner).pending = None;
+    lock(&term.inner).command = None;
+    lock(&term.inner).agent = None;
 
     // The user's Stop is reported, by name.
     lock(&term.inner).pending = Some(Pending { text: "pnpm dev".into(), id: "d".into(), at: Instant::now() });

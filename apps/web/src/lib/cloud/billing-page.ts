@@ -1,11 +1,12 @@
 import { pool } from "../db.ts";
 import { PLANS, type PlanId } from "../plans.ts";
-import { CLOUD_TERMS, managed } from "./checkout.ts";
+import { managed } from "./checkout.ts";
 import { type Dodo, dodoFromEnv } from "./dodo.ts";
 import { month, readAccount } from "./ledger.ts";
 import { sizeSpend } from "./meter.ts";
 import { Refused } from "./refused.ts";
 import { day, leftLine, money, planSummary, price } from "./spend.ts";
+import { CLOUD_TERMS } from "./terms.ts";
 
 /// What the site's Billing page (#255) reads for one org, beyond Settings →
 /// Cloud's plan summary: this month's spend by size, and for those who

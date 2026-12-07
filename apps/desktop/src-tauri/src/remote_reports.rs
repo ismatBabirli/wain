@@ -91,6 +91,10 @@ pub struct Taken {
     pub logins: Vec<crate::browser_ask::BotAsk>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins_answered: Vec<crate::browser_ask::BotAnswered>,
+    /// Those tasks held on a Cloud machine until the user signs their agent
+    /// in (#257), which the bot's chat draws as a card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_ins: Vec<crate::cloud_held::SignInAsk>,
 }
 
 /// Both files are rewritten whole by more than one task.
@@ -240,6 +244,7 @@ pub async fn take(
     drop(_guard);
     taken.secrets = crate::secrets::asks_for(&children).await;
     (taken.logins, taken.logins_answered) = crate::browser_ask::asks_for(&children).await;
+    taken.sign_ins = crate::cloud_held::asks_for(&children).await;
     #[cfg(any(feature = "serve", feature = "desktop"))]
     if !children.is_empty() {
         let owed: Vec<String> = live.into_iter().filter(|c| !taken.gone.contains(c)).collect();
@@ -507,6 +512,7 @@ mod collect {
             let Some(saved) = machines.iter().find(|m| m.id == id) else {
                 // Removed, token and all: nothing will ever reach it again.
                 untrack(&mine.iter().map(|r| r.child.clone()).collect::<Vec<_>>()).await;
+                crate::cloud_held::close_machine(id, app).await;
                 continue;
             };
             if saved.off {
@@ -590,6 +596,12 @@ mod collect {
             }
         }
         crate::browser_ask::close_vanished(saved, &taken.logins, &taken.logins_answered, app).await;
+        for ask in taken.sign_ins.iter().filter(|a| !a.failed) {
+            if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.session_id) {
+                crate::cloud_held::relay(saved, ask.clone(), to, app).await;
+            }
+        }
+        crate::cloud_held::close_vanished(saved, &taken.sign_ins, &children, &taken.gone, app).await;
         untrack(&closed).await;
         // Only this machine's own tasks: an answer naming another
         // machine's is not its to close.

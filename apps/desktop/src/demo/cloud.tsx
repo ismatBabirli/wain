@@ -19,6 +19,10 @@
 // `?orgs=` seeds who can pay: `one` (the default), `two`, `free`, `noplan`,
 // `trial`, `out`, `cap`, `nogithub`. `&signedOut` draws no Cloud at all.
 // `&pace=5` stretches each faked wait five times, to catch a start's steps.
+// `?boat=` connects the reader's own Boat (#260): `connected`, `key_refused`,
+// `sign_in_ended`, `unreachable` or `none`; without it the Boat is never
+// connected and draws nothing in the picker. `&base` gives every org a
+// ready base for the repo, for the notice a Boat pick draws over the composer.
 
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
@@ -29,6 +33,7 @@ import "streamdown/styles.css";
 import { channel } from "@/lib/channel";
 import { connect, type Socket } from "@/demo/serveSocket";
 import type { CloudState } from "@/lib/cloud";
+import type { BoatAccount, BoatState } from "@/lib/cloudBoat";
 import type { CloudInfo, CloudMachine, Project, ServerInfo } from "@/types/events";
 
 const query = new URLSearchParams(location.search);
@@ -119,6 +124,43 @@ let failNext: string | null = null;
 const kept = new Map<string, unknown>();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const perHour = (size: string) => ({ "2cpu-4gb": 5, "4cpu-8gb": 10, "8cpu-16gb": 20 })[size] ?? 10;
+
+/// The reader's Boat as `?boat=` seeds it, as `cloud_boat` answers.
+const boatAccount = (over: Partial<BoatAccount> = {}): BoatAccount => ({
+  way: "key",
+  account: { id: "acct_demo", name: "plorigo-boat" },
+  broken: null,
+  unreachable: false,
+  checkedAt: new Date().toISOString(),
+  connectedAt: new Date().toISOString(),
+  sizes: ["2cpu-4gb", "4cpu-8gb", "8cpu-16gb"],
+  tasks: [],
+  ...over,
+});
+let boat: BoatState = {
+  signIn: true,
+  available: true,
+  boat: (() => {
+    switch (query.get("boat")) {
+      case null:
+      case "none":
+        return null;
+      case "key_refused":
+        return boatAccount({ broken: { reason: "key_refused", message: "Boat refused the key. It may have been revoked." }, sizes: null });
+      case "sign_in_ended":
+        return boatAccount({ way: "sign_in", broken: { reason: "sign_in_ended", message: "Your Boat sign-in ended." }, sizes: null });
+      case "unreachable":
+        return boatAccount({ unreachable: true, sizes: null });
+      default:
+        return boatAccount();
+    }
+  })(),
+};
+const boatTasks = () =>
+  listed()
+    .filter((m) => m.view?.host === "boat")
+    .map((m) => ({ id: m.sandbox, repo: m.view!.repo, title: m.info.name, state: m.view!.phase }));
+const boatNow = (): BoatState => (boat.boat ? { ...boat, boat: { ...boat.boat, tasks: boatTasks() } } : boat);
 
 /// The orgs `?orgs=` seeds, as `cloud_state` answers for `repo`.
 function cloudState(repo: string): CloudState {
@@ -218,6 +260,7 @@ async function place(a: Record<string, unknown>) {
   const size = String(a.size ?? "4cpu-8gb");
   const org = cloudState(repo).orgs.find((o) => o.id === a.org) ?? cloudState(repo).orgs[0];
   spare.listed = true;
+  const onBoat = a.host === "boat";
   spare.view = {
     id: spare.sandbox,
     repo,
@@ -225,13 +268,16 @@ async function place(a: Record<string, unknown>) {
     state: "starting",
     phase: "awake",
     pausedFor: null,
+    host: onBoat ? "boat" : "cloud",
+    unreachable: null,
     seconds: 0,
     cents: 0,
-    perHourCents: perHour(size),
+    perHourCents: onBoat ? null : perHour(size),
     org: { id: org.id, name: org.name },
     deletesAt: null,
     deletedAt: null,
     deletedFor: null,
+    bot: null,
   };
   setState(spare, "starting");
   await sleep(WAKE_MS);
@@ -255,6 +301,13 @@ async function place(a: Record<string, unknown>) {
   }
 }
 
+/// A Boat machine Wain can't use now, as the site lists it after Remove only.
+function setUnreachable(m: Machine, on: boolean) {
+  if (!m.view) return;
+  m.view = { ...m.view, unreachable: on ? { code: "boat_not_connected", message: "Can't reach your Boat." } : null };
+  setState(m, m.state);
+}
+
 /// Moves a task's machine as the site would, for the header's states.
 function setPhase(m: Machine, phase: Phase | "deletes_soon") {
   if (!m.view) return;
@@ -274,8 +327,9 @@ function setPhase(m: Machine, phase: Phase | "deletes_soon") {
     deletedFor: phase === "deleted" ? "lapsed" : null,
     // Time awake so far, made up so the menu has something to count on from.
     seconds: Math.max(m.view.seconds, 7800),
-    cents: Math.max(m.view.cents, 43.3),
+    cents: m.view.host === "boat" ? 0 : Math.max(m.view.cents, 43.3),
   };
+  if (m.view.host === "boat") m.view.perHourCents = null;
   setState(m, phase === "awake" ? "running" : "stopped");
 }
 
@@ -297,6 +351,27 @@ async function onLocal(cmd: string, a: Record<string, unknown>): Promise<unknown
     }
     case "cloud_github_connect":
       return { url: "https://github.com/apps/wain-cloud/installations/new" };
+    case "cloud_repo_projects":
+      if (!query.has("base")) return local.call(cmd, a);
+      return {
+        repo: a.repo,
+        orgs: cloudState(String(a.repo)).orgs.map((o) => ({ id: o.id, name: o.name, project: { id: `p_${o.id}`, state: "ready", hasBase: true } })),
+      };
+    case "cloud_boat":
+    case "cloud_boat_test":
+      return boatNow();
+    case "cloud_boat_key":
+      if (!/^boat_/.test(String(a.key ?? ""))) throw "Boat refused the key. Check it and try again.";
+      boat = { ...boat, boat: boatAccount() };
+      for (const m of listed()) if (m.view?.host === "boat") setUnreachable(m, false);
+      return boatNow();
+    case "cloud_boat_connect":
+      return { url: "http://localhost:3000/api/cloud/boat/start" };
+    case "cloud_boat_remove":
+      for (const m of listed()) if (m.view?.host === "boat") setUnreachable(m, true);
+      boat = { ...boat, boat: null };
+      changed.emit();
+      return { boat: null };
     default:
       return local.call(cmd, a);
   }
@@ -388,7 +463,7 @@ ports.forEach((port, i) => {
       cloud: true,
       via: null,
       liveBrowser: false,
-      botGroups: false, botTemplates: false, alerts: false, kind: "cloud", cloudMachine: null, cloudListedAt: null,
+      botSpaces: false, botTemplates: false, alerts: false, kind: "cloud", cloudBot: false, cloudMachine: null, cloudListedAt: null,
     },
     conn: connect(
       `ws://127.0.0.1:${port}`,
@@ -408,7 +483,8 @@ ports.forEach((port, i) => {
 function ControlPlane() {
   useSyncExternalStore(
     changed.subscribe,
-    () => `${failNext}${machines.map((m) => `${m.listed}${m.state}${m.info.status}${m.view?.phase}${m.diskFull}`).join()}`,
+    () =>
+      `${failNext}${machines.map((m) => `${m.listed}${m.state}${m.info.status}${m.view?.phase}${m.diskFull}${!!m.view?.unreachable}`).join()}`,
   );
   const phases: [Phase | "deletes_soon", string][] = [
     ["awake", "Awake"],
@@ -432,6 +508,12 @@ function ControlPlane() {
                 {label}
               </button>
             ))}
+            {m.view?.host === "boat" && (
+              <label className="flex items-center gap-1">
+                <input type="checkbox" checked={!!m.view.unreachable} onChange={(e) => setUnreachable(m, e.target.checked)} />
+                Can't reach
+              </label>
+            )}
             <label className="flex items-center gap-1">
               <input
                 type="checkbox"

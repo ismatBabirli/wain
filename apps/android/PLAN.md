@@ -20,13 +20,19 @@ reads and drives it over the same WebSocket the desktop and iOS use
   the tab's list instead of over it (`Route.inPane`). The bar hides in a chat
   and under a sheet. Home is what waits on the reader, what works and what is
   new (`model/Home.kt`, `store/StoreTabs.kt`), one row per session at its
-  most urgent place; Bots is the roster, waiting first, and a bot's chat says
+  most urgent place; Bots is a flat roster scoped by space, and a bot's chat says
   "<machine> · N tasks" under its name and labels a reply to a routine run's
   report with the routine; Tasks is the list below; Routines is every bot's routines
   (`list_routines`, pause, delete), soonest first. A bot's Tasks sheet lists
   that bot's routines under its tasks, and a tap opens one to edit its name and
   instructions (`update_routine`, `ui/BotRoutines.kt`). Home's yellow badge counts
   what waits; Bots' red one counts bots with unread replies.
+- **Terminals** (#271), a button beside Local servers: the session's list,
+  then a terminal over the chat on ConnectBot's termlib (`ui/Terminal.kt`,
+  `store/StoreTerminals.kt`), with the extra-key row, Add to chat, Read as text
+  under TalkBack and Settings → Terminal. No gutter marks: termlib keeps what
+  they need internal. The rules it shares with iOS are in
+  `apps/desktop/docs/terminal.md`'s Phones.
 - **Machines**, where the gear was: the button leading every top bar, its dot
   the worst of the shown machines, opening a sheet that shows every machine or
   exactly one (`Store.machine`, kept per device), each with its health and
@@ -100,7 +106,14 @@ reads and drives it over the same WebSocket the desktop and iOS use
   while held: the field grows into the strip (the words as they come, Cancel,
   the level, the time, Done) and the words land in the field to edit. Under it
   the session's model and stance open **This task** (model, effort, fast mode,
-  stance, each locked mid-turn per `Picks.lockedMidTurn`).
+  stance, each locked mid-turn per `Picks.lockedMidTurn`). A leading `/` lists
+  the agent's commands (`list_slash_commands`) and an `@` word searches the
+  project's files (`search_files`), a card floating over the field
+  (`AssistMenu.kt`, `slash.ts` and `mention.ts` restated in `model/Assist.kt`);
+  no `@` files in a bot's chat. New task has both under its prompt. The newest
+  queued bubble has Cancel (`cancel_queued`), its text back in the field. A
+  session waiting out a usage limit says when it continues, with Cancel and
+  the way back on (`continueAt`, `set_auto_continue`).
 - **Permission and question cards**, answered in place, in the transcript and
   under the row in the list.
 - **Servers** in Settings: state, on/off, Fix, remove, add.
@@ -176,10 +189,14 @@ reads and drives it over the same WebSocket the desktop and iOS use
   `MermaidDemoActivity`.
 - **Secrets** (#69, the desktop's [secrets.md](../desktop/docs/secrets.md)):
   `wain secret request`'s card (`SecretCard.kt`) in the chat, a bot's chat and
-  under the row, answered through `answer_secret_request`; its closed lines in
-  both chats; Settings › Vault (`SecretsSettings.kt`), one machine at a time.
-  A value lives in plain `remember`, never saved state, and is cleared once
-  sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
+  under the row, answered through `answer_secret_request`. Names one request
+  asks together (a shared `group`) draw as one card (`SecretGroupCard`), a row
+  each, led by the group's first open ask; one Share answers them all through
+  `answer_secret_requests`, a declined row going out as its `requestId` alone,
+  so the agent gets one prompt; debug builds draw it in `SecretDemoActivity`.
+  Its closed lines in both chats; Settings › Vault (`SecretsSettings.kt`), one
+  machine at a time. A value lives in plain `remember`, never saved state, and
+  is cleared once sent. Wain's own hidden prompts draw no bubble, as on the desktop, since an
   answered card's prompt carries the file's path.
 - **A bot's Library** (#136): a section of its Tasks sheet (`BotLibrary.kt`),
   `list_library` read again on `library_changed`. One-line rows, pinned first;
@@ -203,6 +220,11 @@ reads and drives it over the same WebSocket the desktop and iOS use
   start steps (`Route.CloudStart`) and lands on the relayed machine. A Cloud
   machine is never offline, a send wakes it, and Machines and Settings leave
   it out. No prices on the phone.
+- **Bots on Wain Cloud** (#258, `StoreCloud.kt`'s `startCloudBot`): New bot
+  and the templates offer Cloud with organization and size, a bot's machine
+  rides `share_machines` marked `bot`, so it is the bot's server and never a
+  machine, and Settings → Cloud has the Bots section. Rules as iOS's
+  `CloudBotText`.
 
 Left for the tasks building on this: creating, editing or running a routine
 from the phone (the wire has list, pause and delete), the rest of Settings,

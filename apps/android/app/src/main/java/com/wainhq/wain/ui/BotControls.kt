@@ -43,6 +43,7 @@ import com.wainhq.wain.model.unifiedDiff
 import com.wainhq.wain.store.AutoMergeHint
 import com.wainhq.wain.store.allBots
 import com.wainhq.wain.store.deleteBot
+import com.wainhq.wain.store.isCloudBot
 import com.wainhq.wain.store.learnedDiff
 import com.wainhq.wain.store.setBotAutoMerge
 import com.wainhq.wain.store.undoLearned
@@ -224,7 +225,11 @@ fun DeleteBotConfirm(server: String, bot: Bot, close: () -> Unit) {
         onDismissRequest = close,
         containerColor = Wain.page,
         title = { Text("Delete ${bot.name}?", style = Wain.Font.headline.copy(fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.Normal)) },
-        text = { Text("Its instructions and memory go with it, and its chat is settled.", style = line14.copy(color = Wain.secondary)) },
+        text = {
+            val gone = "Its instructions and memory go with it, and its chat is settled."
+            // A bot on Cloud takes its machine with it (#258).
+            Text(if (store.isCloudBot(server)) "$gone Its Cloud machine and everything on it go too." else gone, style = line14.copy(color = Wain.secondary))
+        },
         confirmButton = {
             TextButton({
                 close()

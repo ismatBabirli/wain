@@ -132,6 +132,12 @@ has() { case "$1" in "$2"|"$2".*) return 0 ;; *) return 1 ;; esac; }
 # A function, not a variable: the runtime step runs these in a bash of its own,
 # which sees exported functions, and a project's own ARCH is left alone.
 wain_arch() { uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/'; }
+# Piped straight into tar or sh, a failed download reads as an empty archive or
+# script, which bsdtar and sh both take as success; saved first, it's checked.
+wain_fetch() {
+  curl -fsSL -o "$2" "$1" || { echo "Couldn't download $1."; return 1; }
+  [ -s "$2" ] || { echo "Got an empty download from $1."; return 1; }
+}
 use_node() {
   local want=$1 have; have=$(node -v 2>/dev/null | sed 's/^v//')
   if [ -z "$want" ] || has "$have" "$want"; then echo "Node.js $have"; return; fi
@@ -139,8 +145,9 @@ use_node() {
   v=$(curl -fsSL https://nodejs.org/dist/index.json | jq -r --arg w "v$want" '[.[] | .version | select(. == $w or startswith($w + "."))][0] // empty')
   [ -n "$v" ] || { echo "No Node.js release matches $want."; return 1; }
   local share="$HOME/.local/share/node" tmp; tmp=$(mktemp -d)
-  curl -fsSL "https://nodejs.org/dist/$v/node-$v-linux-$arch.tar.xz" | tar -xJ -C "$tmp" --strip-components 1 || return 1
-  rm -rf "$share" && mv "$tmp" "$share" && mkdir -p "$HOME/.local/bin" || return 1
+  wain_fetch "https://nodejs.org/dist/$v/node-$v-linux-$arch.tar.xz" "$tmp/node.tar.xz" || return 1
+  mkdir "$tmp/node" && tar -xJf "$tmp/node.tar.xz" -C "$tmp/node" --strip-components 1 || return 1
+  rm -rf "$share" && mkdir -p "$HOME/.local/share" "$HOME/.local/bin" && mv "$tmp/node" "$share" && rm -rf "$tmp" || return 1
   for b in node npm npx corepack; do ln -sf "$share/bin/$b" "$HOME/.local/bin/$b"; done
   echo "Node.js $(node -v)"
 }
@@ -157,13 +164,16 @@ use_yarn() {
 use_bun() {
   local have; have=$(bun --version 2>/dev/null)
   if [ -n "$have" ] && { [ -z "$1" ] || has "$have" "$1"; }; then echo "bun $have"; return; fi
-  curl -fsSL https://bun.sh/install | bash -s \${1:+"bun-v$1"} >/dev/null || return 1
+  local tmp; tmp=$(mktemp -d)
+  wain_fetch https://bun.sh/install "$tmp/install" && bash "$tmp/install" \${1:+"bun-v$1"} >/dev/null && rm -rf "$tmp" || return 1
   ln -sf "$HOME/.bun/bin/bun" "$HOME/.local/bin/bun" && echo "bun $(bun --version)"
 }
 use_uv() {
   local have; have=$(uv --version 2>/dev/null | awk '{print $2}')
   if [ -n "$have" ] && { [ -z "$1" ] || has "$have" "$1"; }; then echo "uv $have"; return; fi
-  curl -LsSf "https://astral.sh/uv/\${1:+$1/}install.sh" | env UV_NO_MODIFY_PATH=1 sh >/dev/null && echo "uv $(uv --version | awk '{print $2}')"
+  local tmp; tmp=$(mktemp -d)
+  wain_fetch "https://astral.sh/uv/\${1:+$1/}install.sh" "$tmp/install.sh" && env UV_NO_MODIFY_PATH=1 sh "$tmp/install.sh" >/dev/null && rm -rf "$tmp" \\
+    && echo "uv $(uv --version | awk '{print $2}')"
 }
 use_python() {
   local have; have=$(python3 --version 2>/dev/null | awk '{print $2}')
@@ -184,8 +194,10 @@ use_go() {
   if [ -n "$have" ] && { [ -z "$1" ] || has "$have" "$1"; }; then echo "Go $have"; return; fi
   local v; v=$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | jq -r --arg w "go$1" '[.[] | select(.stable) | .version | select($w == "go" or . == $w or startswith($w + "."))][0] // empty')
   [ -n "$v" ] || { echo "No Go release matches $1."; return 1; }
+  local tmp; tmp=$(mktemp -d)
+  wain_fetch "https://go.dev/dl/$v.linux-$(wain_arch).tar.gz" "$tmp/go.tar.gz" || return 1
   rm -rf "$HOME/.local/share/go" && mkdir -p "$HOME/.local/share" "$HOME/.local/bin" || return 1
-  curl -fsSL "https://go.dev/dl/$v.linux-$(wain_arch).tar.gz" | tar -xz -C "$HOME/.local/share" || return 1
+  tar -xzf "$tmp/go.tar.gz" -C "$HOME/.local/share" && rm -rf "$tmp" || return 1
   ln -sf "$HOME/.local/share/go/bin/go" "$HOME/.local/bin/go" && ln -sf "$HOME/.local/share/go/bin/gofmt" "$HOME/.local/bin/gofmt" && go version
 }
 seal() {
@@ -200,7 +212,7 @@ seal() {
   if [ -n "$left" ]; then echo "$out"; return 1; fi
   echo "Sealed. The audit's findings are all inside the checkout and its package stores."
 }
-export -f has wain_arch use_node use_global use_pnpm use_yarn use_bun use_uv use_python use_poetry use_rust use_go
+export -f has wain_arch wain_fetch use_node use_global use_pnpm use_yarn use_bun use_uv use_python use_poetry use_rust use_go
 ${steps.join("\n")}
 echo sealed >>"$P"
 `;
@@ -352,8 +364,15 @@ const seconds = (b: { startedAt: Date }) => Math.max(0, Math.round((Date.now() -
 /// Ends a build that did not pass: the step under way is marked, its machine
 /// deleted, its run closed and any snapshot it began dropped. A build already
 /// over is left as it is.
-export async function endBuild(cloud: Cloud, buildId: string, status: Exclude<BuildStatus, "building" | "ready">, reason: string | null, steps?: Step[]) {
-  const { rows } = await pool.query<{ steps: Step[]; phase: string | null; providerId: string | null; startedAt: Date }>(
+export async function endBuild(
+  cloud: Cloud,
+  buildId: string,
+  status: Exclude<BuildStatus, "building" | "ready">,
+  reason: string | null,
+  steps?: Step[],
+  db: Pick<typeof pool, "query"> = pool,
+) {
+  const { rows } = await db.query<{ steps: Step[]; phase: string | null; providerId: string | null; startedAt: Date }>(
     `select steps, phase, "providerId", "startedAt" from cloud_base_build where id = $1 and status = 'building'`,
     [buildId],
   );
@@ -364,13 +383,13 @@ export async function endBuild(cloud: Cloud, buildId: string, status: Exclude<Bu
   const running = now.findIndex((s) => s.state === "running");
   const idx = now.some((s) => s.state === "failed") ? -1 : running !== -1 ? running : now.findIndex((s) => s.state === "waiting");
   const marked = now.map((s, i) => (i === idx ? { ...s, state: (status === "failed" ? "failed" : "stopped") as StepState } : s));
-  const ended = await pool.query<{ providerId: string | null; phase: string | null }>(
+  const ended = await db.query<{ providerId: string | null; phase: string | null }>(
     `update cloud_base_build set status = $2, reason = $3, steps = $4, phase = null, "endedAt" = now()
       where id = $1 and status = 'building' returning "providerId", phase`,
     [buildId, status, reason, JSON.stringify(marked)],
   );
   if (!ended.rows[0]) return;
-  await closeBuildRun(buildId);
+  await closeBuildRun(buildId, db);
   // Read back from the update: a machine made a moment ago is named there.
   await drop(cloud, ended.rows[0].providerId);
   if (rows[0].phase === "saving") await cloud.provider.deleteSnapshot(baseName(buildId)).catch((e) => console.error(`base build ${buildId}:`, e));

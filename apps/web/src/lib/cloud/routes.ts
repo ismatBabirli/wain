@@ -8,10 +8,12 @@ import { cloudOpenTo } from "./access.ts";
 import { countKeySignIn, listAccounts, machineKeys, removeKey, saveKey, setWay, signInReport } from "./accounts.ts";
 import { BOAT_API, BOAT_OAUTH } from "./boat.ts";
 import {
+  acceptBoatTerms,
   type BoatSetup,
   boatAuthorize,
   boatCallback,
   boatConnectUrl,
+  boatDevice,
   boatStatus,
   countBoatRefused,
   countBoatStart,
@@ -79,7 +81,8 @@ export function cloudFromEnv(): Cloud | null {
 /// Your Boat (#260) as this deployment reaches it. `WAIN_BOAT_IMAGE` is
 /// Wain's image as a Boat share code, without which no task starts on a Boat;
 /// `WAIN_BOAT_CLIENT_ID` and `WAIN_BOAT_CLIENT_SECRET` are Wain's OAuth app on
-/// Boat, without which a Boat connects by API key alone.
+/// Boat, without which a Boat connects by API key alone. `WAIN_BOAT_PORT_URL`
+/// moves where machines answer, for a fake Boat on this machine.
 function boatFromEnv(): BoatSetup {
   const id = process.env.WAIN_BOAT_CLIENT_ID;
   const secret = process.env.WAIN_BOAT_CLIENT_SECRET;
@@ -89,6 +92,7 @@ function boatFromEnv(): BoatSetup {
     plan: { ...PLAN, image: process.env.WAIN_BOAT_IMAGE || "" },
     client: id && secret ? { id, secret } : null,
     background: after,
+    portUrl: process.env.WAIN_BOAT_PORT_URL || undefined,
   };
 }
 
@@ -124,7 +128,7 @@ export const startRoute = userRoute(async (req, cloud, userId) => {
     const started = await startMachine(cloud, userId, requestOrigin(req), body, undefined, req.headers);
     countKeySignIn(started.signIn, req.headers);
     if (started.machine.host === "boat") {
-      countBoatStart(isSize(body?.size) ? body.size : DEFAULT_MACHINE, (await appKindFor(bearer(req))) ?? "unknown", req.headers);
+      countBoatStart(isSize(body?.size) ? body.size : DEFAULT_MACHINE, boatDevice(body?.device, await appKindFor(bearer(req))), req.headers);
     }
     return started;
   } catch (e) {
@@ -272,8 +276,12 @@ export async function githubTokenRoute(req: Request) {
 /// on a Boat are set up here.
 export const boatRoute = userRoute((_req, cloud, userId) => boatStatus(cloud, userId));
 
-/// `{key}`: connects the user's Boat by API key, once Boat takes it.
+/// `{key, terms?}`: connects the user's Boat by API key, once the terms step
+/// and Boat take it.
 export const saveBoatKeyRoute = userRoute(async (req, cloud, userId) => saveBoatKey(cloud, userId, await req.json().catch(() => null), req.headers));
+
+/// `{terms}`: accepts the current Cloud terms, for someone already connected.
+export const boatTermsRoute = userRoute(async (req, cloud, userId) => acceptBoatTerms(cloud, userId, await req.json().catch(() => null)));
 
 /// Test: asks Boat about the connection again.
 export const testBoatRoute = userRoute((_req, cloud, userId) => testBoat(cloud, userId));
@@ -286,12 +294,15 @@ export const removeBoatRoute = userRoute(async (req, cloud, userId) => {
   return removeBoat(cloud, userId, body, req.headers);
 });
 
-/// Sign in with Boat, from the app: the site's page to open in the browser.
-export const boatConnectRoute = userRoute((req, cloud, userId) => boatConnectUrl(cloud, userId, requestOrigin(req)));
+/// `{terms?}`: Sign in with Boat, from the app: the site's page to open in
+/// the browser.
+export const boatConnectRoute = userRoute(async (req, cloud, userId) =>
+  boatConnectUrl(cloud, userId, requestOrigin(req), await req.json().catch(() => null)),
+);
 
 /// Where a connect lands on the site, as codes, never as text: the site's
 /// pageviews send the URL whole to PostHog.
-const landing = (req: Request, outcome: Outcome) => Response.redirect(`${requestOrigin(req)}/app/account?${new URLSearchParams(outcome)}`, 303);
+const landing = (req: Request, outcome: Outcome) => Response.redirect(`${requestOrigin(req)}/cloud/boat?${new URLSearchParams(outcome)}`, 303);
 
 /// `GET /api/cloud/boat/start?state=`: the site's page between the app's
 /// Sign in with Boat and Boat's own. Signed out, the browser signs in to the

@@ -1,9 +1,14 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
+import { trackFeature } from "@/lib/analytics";
 import { channel } from "@/lib/channel";
+import { SIGN_IN_NAME } from "@/lib/cloudAccounts";
+import { setPlace, showTerminal } from "@/lib/terminalUi";
+import { adoptTerminal } from "@/lib/terminals";
 import { cloudServer, remoteServers, subscribeServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, qualify, qualifyPaths, type ServerId } from "@/lib/transport";
-import type { Attachment, CloudInfo, CloudMachine, Harness, Project, WorkStatus } from "@/types/events";
+import type { Attachment, CloudInfo, CloudMachine, Harness, Project, TerminalInfo, WorkStatus } from "@/types/events";
 
 /// Wain Cloud (#256): a task can run on a machine of its own, started for it
 /// and paid by the organization holding its repo. The server does the work
@@ -48,7 +53,8 @@ function subscribe(listener: () => void): () => void {
 }
 
 export function useCloud(): CloudInfo {
-  return useSyncExternalStore(subscribe, () => info);
+  const read = () => info;
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /// Signed in to Wain: the only state in which Cloud can be asked anything.
@@ -78,9 +84,16 @@ export type CloudOrgState = {
   largest: string;
   /// Owner or admin: who gets See plans and Connect GitHub.
   manage: boolean;
+  /// At the 80% warning: the row says "80% used". Absent from an older site.
+  low?: boolean;
   /// Sizes above the plan, each with the plan it needs.
   blocked: Record<string, string>;
   refused: Refusal | null;
+  /// May run a bot on its own Cloud machine (#258): Plus or Pro. Absent from
+  /// a site older than bots on Cloud, which offers none.
+  bots?: boolean;
+  /// The size a new bot on Cloud here starts at.
+  botSize?: string;
 };
 /// `cloud_state`'s answer, as the server passes the site's on.
 export type CloudState = {
@@ -89,6 +102,8 @@ export type CloudState = {
   sizes: CloudSize[];
   defaultSize: string | null;
   lastSize: string | null;
+  /// The size last picked on the reader's own Boat (#260).
+  lastBoatSize?: string | null;
   orgs: CloudOrgState[];
   repo: { slug: string; owner: string; orgIds: string[]; refused: Refusal | null; payer?: string | null } | null;
 };
@@ -100,13 +115,14 @@ const loading = new Set<string>();
 
 /// Asks the server for the picker's state for `repo`, at most once per
 /// `STALE_MS` unless `fresh`. A refusal reads as no Cloud row at all: the site
-/// has no Cloud, or not for this account.
+/// has no Cloud, or not for this account. `ORGS_ALONE` asks with no repo, as
+/// a bot's machine has none.
 export async function loadCloudState(repo: string, fresh = false): Promise<void> {
   const held = states.get(repo);
   if (loading.has(repo) || (!fresh && held && Date.now() - held.at < STALE_MS)) return;
   loading.add(repo);
   try {
-    const state = await invoke<CloudState>("cloud_state", { repo }, LOCAL).catch(() => null);
+    const state = await invoke<CloudState>("cloud_state", repo ? { repo } : {}, LOCAL).catch(() => null);
     states.set(repo, { at: Date.now(), state });
     changed.emit();
   } finally {
@@ -119,10 +135,16 @@ export async function loadCloudState(repo: string, fresh = false): Promise<void>
 export function useCloudState(repo: string | null): CloudState | null {
   const on = useCloud().on;
   useEffect(() => {
-    if (repo && on) void loadCloudState(repo);
+    if (repo !== null && on) void loadCloudState(repo);
   }, [repo, on]);
-  return useSyncExternalStore(subscribe, () => (repo && on ? (states.get(repo)?.state ?? null) : null));
+  const read = () => (repo !== null && on ? (states.get(repo)?.state ?? null) : null);
+  return useSyncExternalStore(subscribe, read, read);
 }
+
+export const ORGS_ALONE = "";
+
+/// The picker's state for a bot's machine: the orgs alone, loaded on first use.
+export const useBotCloudState = (): CloudState | null => useCloudState(ORGS_ALONE);
 
 /// What the Cloud row is for one repo: not drawn, picked from (one payer, or
 /// several to choose between), or greyed with why and what can be done.
@@ -192,8 +214,10 @@ export function startingSize(state: CloudState, org: CloudOrgState): string {
 
 // ── the pick ──────────────────────────────────────────────────────────────────
 
-/// Cloud picked for the next new task in `repo`: who pays and how big.
-export type CloudPick = { repo: string; org: CloudOrgState; size: string };
+/// Cloud picked for the next new task in `repo`: who pays and how big, or
+/// with `host` the reader's own Boat (#260), which Boat bills and `org`'s
+/// GitHub access clones.
+export type CloudPick = { repo: string; org: CloudOrgState; size: string; host?: "boat" };
 let pick: CloudPick | null = null;
 
 export function setCloudPick(next: CloudPick | null) {
@@ -278,6 +302,7 @@ export type CloudStart = {
   repo: string;
   size: string;
   org: { id: string; name: string };
+  host?: "boat";
   /// The agent the task starts, named by the card's last step.
   harness: Harness;
   /// The project's path here, which the task belongs to until it is placed.
@@ -292,6 +317,12 @@ export type CloudStart = {
   /// The machine and checkout once placed, so a Retry after the agent failed
   /// to start reuses them rather than starting another.
   placed: Placed | null;
+  /// The agent waits on the reader's own sign-in on the machine (#257): the
+  /// card asks, its sign-in runs in the task's Terminal tab, or the reader
+  /// declined it and the prompt still waits.
+  signIn: "needed" | "signing_in" | "declined" | null;
+  /// Why Sign in couldn't start, under the card.
+  signInError: string | null;
 };
 
 const startsById = new Map<string, CloudStart>();
@@ -299,10 +330,12 @@ const startsById = new Map<string, CloudStart>();
 const fresh = (state: StepState = "waiting") => ({ state, since: Date.now(), took: null });
 
 /// Opens (or reopens, for Retry) a task's start, every step waiting but the first.
-export function beginStart(start: Omit<CloudStart, "steps" | "error">) {
+export function beginStart(start: Omit<CloudStart, "steps" | "error" | "signIn" | "signInError">) {
   startsById.set(start.sessionId, {
     ...start,
     error: null,
+    signIn: null,
+    signInError: null,
     steps: { machine: fresh("running"), clone: fresh(), agent: fresh() },
   });
   changed.emit();
@@ -351,6 +384,87 @@ export function notePlaced(sessionId: string, placed: Placed) {
   changed.emit();
 }
 
+function patchStart(sessionId: string, patch: Partial<CloudStart>) {
+  const start = startsById.get(sessionId);
+  if (!start) return;
+  startsById.set(sessionId, { ...start, ...patch });
+  changed.emit();
+}
+
+/// One agent's sign-in on a Cloud machine, as `cloud_agent_sign_ins` reads it.
+type AgentSignIn = { harness: Harness; way: "key" | "machine" | null; signingIn: boolean; needed: boolean };
+
+/// Whether `harness` on `machine` can't start a task until the reader signs
+/// it in: no key there and signed out. A status that can't be read asks
+/// nothing; the machine refuses the send itself if it must.
+export async function needsSignIn(machine: ServerId, harness: Harness): Promise<boolean> {
+  if (!SIGN_IN_NAME[harness]) return false;
+  return !!(await signInOf(machine, harness))?.needed;
+}
+
+/// How `harness` signs in on `machine` now, or null where that can't be read.
+async function signInOf(machine: ServerId, harness: Harness): Promise<AgentSignIn | null> {
+  const all = await invoke<AgentSignIn[]>("cloud_agent_sign_ins", {}, machine).catch(() => null);
+  return all?.find((a) => a.harness === harness) ?? null;
+}
+
+/// A connect to `machine`. `agent_sign_in` is never logged, so one sent while
+/// the connection was down is gone: ask again for each start there still
+/// signing in. Signed in sends its prompt (`onSigned`); a login no longer
+/// running puts the card back. A status that can't be read changes nothing.
+export async function recheckSignIns(machine: ServerId, onSigned: (sessionId: string) => void) {
+  for (const start of [...startsById.values()]) {
+    if (start.signIn !== "signing_in" || start.placed?.machine !== machine) continue;
+    const now = await signInOf(machine, start.harness);
+    if (!now || startsById.get(start.sessionId)?.signIn !== "signing_in") continue;
+    if (now.way) onSigned(start.sessionId);
+    else if (!now.signingIn) askSignIn(start.sessionId);
+  }
+}
+
+/// Shows the sign-in card under a held prompt.
+export const askSignIn = (sessionId: string) => patchStart(sessionId, { signIn: "needed", signInError: null });
+
+/// Sign in with Claude (or ChatGPT): starts the agent's own login on the
+/// machine, in a private terminal the task's Terminal tab shows, and opens
+/// Claude's page in the browser. How it ends arrives as `agent_sign_in`. An
+/// agent the machine says is signed in already sends the prompt (`onSigned`).
+export async function startSignIn(sessionId: string, onSigned: (sessionId: string) => void): Promise<void> {
+  const start = startsById.get(sessionId);
+  if (!start?.placed) return;
+  const machine = start.placed.machine;
+  patchStart(sessionId, { signIn: "signing_in", signInError: null });
+  trackFeature("cloud_sign_in_started");
+  try {
+    const { terminal, url } = await invoke<{ terminal: TerminalInfo | null; url: string | null }>(
+      "cloud_agent_sign_in",
+      { harness: start.harness, sessionId },
+      machine,
+    );
+    if (!terminal) return onSigned(sessionId);
+    adoptTerminal(terminal, machine);
+    setPlace(terminal.id, "tab");
+    showTerminal(sessionId, terminal.id);
+    if (url) void openUrl(url).catch(console.error);
+  } catch (e) {
+    patchStart(sessionId, { signIn: "needed", signInError: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/// The card's ×: no sign-in now. The prompt keeps waiting, and the machine
+/// ends a login under way and counts the decline.
+export function declineSignIn(sessionId: string) {
+  const start = startsById.get(sessionId);
+  if (!start) return;
+  patchStart(sessionId, { signIn: "declined", signInError: null });
+  if (start.placed) void invoke("cloud_agent_sign_in_cancel", { harness: start.harness }, start.placed.machine).catch(() => {});
+}
+
+/// A sign-in ended without signing in: the card asks again.
+export function signInEnded(sessionId: string) {
+  if (startsById.get(sessionId)?.signIn === "signing_in") askSignIn(sessionId);
+}
+
 /// The first send landed: the task is an ordinary one from here.
 export function endStart(sessionId: string) {
   if (startsById.delete(sessionId)) changed.emit();
@@ -363,11 +477,12 @@ export function useCloudStart(sessionId: string | null | undefined): CloudStart 
   return useSyncExternalStore(subscribe, () => startOf(sessionId));
 }
 
-/// The agent the prompt `eventId` waits on, while its task's machine starts.
-export function useWaitsOnCloud(eventId: string | undefined): Harness | null {
+/// The start the prompt `eventId` waits on, while its task's machine starts
+/// or its agent waits on a sign-in.
+export function useWaitsOnCloud(eventId: string | undefined): CloudStart | null {
   return useSyncExternalStore(subscribe, () => {
     if (!eventId) return null;
-    for (const start of startsById.values()) if (start.eventId === eventId) return start.harness;
+    for (const start of startsById.values()) if (start.eventId === eventId) return start;
     return null;
   });
 }
@@ -385,6 +500,7 @@ export async function placeCloudTask(args: {
   task: string;
   agent: string;
   sessionId: string;
+  host?: "boat";
 }): Promise<Placed> {
   const placed = await invoke<Placed>("place_cloud_task", { ...args, device: "desktop" }, LOCAL);
   return {
@@ -399,6 +515,7 @@ export async function placeCloudTask(args: {
 /// The phase a task's header draws: the site's, or a client's own while its
 /// wake is out, or the start's while there is no machine yet.
 export type MachinePhase =
+  | "unreachable"
   | "starting"
   | "failed"
   | "awake"
@@ -417,6 +534,7 @@ export function machineOf(server: ServerId): CloudMachine | null {
 /// The header's phase for a machine, from the site's and whether its wake is out.
 export function phaseOf(machine: CloudMachine, waking: boolean): MachinePhase {
   if (machine.phase === "deleted") return "deleted";
+  if (machine.unreachable) return "unreachable";
   if (machine.phase === "saved") return waking ? "restoring" : "saved";
   if (machine.phase === "paused") {
     if (waking) return "waking";
@@ -426,6 +544,7 @@ export function phaseOf(machine: CloudMachine, waking: boolean): MachinePhase {
 }
 
 export const PHASE_LABEL: Record<MachinePhase, string> = {
+  unreachable: "Can't reach",
   starting: "Starting",
   failed: "Couldn't start",
   awake: "Awake",
@@ -456,8 +575,12 @@ export function spentSince(machine: CloudMachine, listedAt: number | null, now: 
   };
 }
 
-/// "Awake 2 h 10 min · $0.43".
-export const awakeLine = (seconds: number, cents: number): string => `Awake ${duration(seconds)} · ${money(cents)}`;
+/// "Awake 2 h 10 min · $0.43", or no cost on a Boat, which bills it.
+export const awakeLine = (seconds: number, cents: number | null): string =>
+  cents === null ? `Awake ${duration(seconds)}` : `Awake ${duration(seconds)} · ${money(cents)}`;
+
+/// Whether a machine is on the reader's own Boat rather than Wain Cloud.
+export const onBoat = (machine: CloudMachine | null | undefined): boolean => machine?.host === "boat";
 
 /// "31 Jan" for a date in this year, "31 Jan 2027" otherwise.
 export function shortDate(iso: string, now = new Date()): string {
@@ -530,6 +653,6 @@ export const githubConnectUrl = async (org: string) => {
   return url;
 };
 
-/// The org's page on the site, where its plan is picked.
-export const plansUrl = (site: string, org: CloudOrgState) => `${site.replace(/\/$/, "")}/app/${org.slug}/settings`;
+/// The org's Billing page on the site, where its plan is picked.
+export const plansUrl = (site: string, org: CloudOrgState) => `${site.replace(/\/$/, "")}/app/${org.slug}/billing`;
 

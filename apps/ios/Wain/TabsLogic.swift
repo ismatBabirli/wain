@@ -82,96 +82,6 @@ func botOrder(_ bots: [BotFact]) -> [String] {
     }.map(\.element.id)
 }
 
-// MARK: Bot groups
-
-// The desktop's rules from `lib/bots.ts` (#183), restated for #196 and held by the same cases.
-
-/// A group's identity: its name trimmed and in any case, as the server matches it.
-/// Nil is ungrouped, a blank name included.
-func groupKey(_ group: String?) -> String? {
-    let key = group?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-    return key.isEmpty ? nil : key
-}
-
-/// One run of the Bots tab: the ungrouped bots, under no header, or a group,
-/// spelled as its first bot spells it.
-struct BotSection<T> {
-    let key: String?
-    let name: String?
-    var items: [T]
-}
-
-/// The ungrouped run first, then each group where its first bot sits; the same name
-/// on two servers is one group, and a run with no bots is left out (`botSections`).
-func botSections<T>(_ list: [T], group: (T) -> String?) -> [BotSection<T>] {
-    var ungrouped = BotSection<T>(key: nil, name: nil, items: [])
-    var groups: [BotSection<T>] = []
-    for item in list {
-        guard let key = groupKey(group(item)) else { ungrouped.items.append(item); continue }
-        if let i = groups.firstIndex(where: { $0.key == key }) { groups[i].items.append(item) }
-        else { groups.append(BotSection(key: key, name: group(item)!.trimmingCharacters(in: .whitespacesAndNewlines), items: [item])) }
-    }
-    return (ungrouped.items.isEmpty ? [] : [ungrouped]) + groups
-}
-
-/// Why `name` cannot name a new group, or a renamed one whose key is `own`: blank,
-/// or another group's in any case. Worded as the iPhone board words it.
-func groupNameProblem(_ name: String, groups: [String], own: String? = nil) -> String? {
-    guard let key = groupKey(name) else { return "A group needs a name." }
-    return key != own && groups.contains { groupKey($0) == key } ? "A group with that name already exists." : nil
-}
-
-/// A grouped bot's name with its group's name, and a separator after it, off the front:
-/// in Wain, "Wain: Senior Engineer" reads "Senior Engineer" and "Wain Manager" reads
-/// "Manager". The whole name where it does not start with the group's, or nothing is left.
-func shortName(_ name: String, group: String) -> String {
-    let head = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    let lead = group.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !lead.isEmpty, head.lowercased().hasPrefix(lead.lowercased()) else { return name }
-    let rest = String(head.dropFirst(lead.count))
-    guard let m = rest.wholeMatch(of: /(?:\s*[:\-·]\s*|\s+)(\S.*)/.dotMatchesNewlines()) else { return name }
-    return String(m.output.1)
-}
-
-/// One group's names, short where that leaves no two alike: two that would read the same keep their whole names.
-func shortNames(_ names: [String], group: String) -> [String] {
-    let short = names.map { shortName($0, group: group).lowercased() }
-    return names.indices.map { i in short.filter { $0 == short[i] }.count == 1 ? shortName(names[i], group: group) : names[i] }
-}
-
-/// What a collapsed group's header says it hides: each on its own, both where both apply.
-struct BotRollUp: Equatable {
-    var asking = false
-    var unread = false
-
-    init(_ facts: [BotFact]) {
-        asking = facts.contains(where: \.waiting)
-        unread = facts.contains(where: \.unread)
-    }
-
-    /// The header's spoken roll-up: "needs you, unread", as the desktop's label reads.
-    var spoken: String { [asking ? "needs you" : nil, unread ? "unread" : nil].compactMap { $0 }.joined(separator: ", ") }
-}
-
-/// The collapsed groups' keys, kept on this phone alone (the desktop's `wain.collapsedBotGroups`).
-enum BotFolds {
-    static let key = "bots.collapsedGroups"
-
-    static func parse(_ raw: String) -> [String] { raw.split(separator: "\n").map(String.init) }
-
-    static func with(_ raw: String, _ key: String, collapsed: Bool) -> String {
-        let rest = parse(raw).filter { $0 != key }
-        return (collapsed ? rest + [key] : rest).joined(separator: "\n")
-    }
-
-    /// Opens `group` where it is collapsed: a bot opened from outside the list is seen in its group on the way back.
-    static func open(_ group: String?, in defaults: UserDefaults = .standard) {
-        guard let key = groupKey(group) else { return }
-        let raw = defaults.string(forKey: Self.key) ?? ""
-        if parse(raw).contains(key) { defaults.set(with(raw, key, collapsed: false), forKey: Self.key) }
-    }
-}
-
 // MARK: Routines
 
 /// Every bot's routines in one list: soonest next run first, one with no run
@@ -266,4 +176,12 @@ func windowLabel(_ w: UsageReading.Window) -> String {
         guard let m = w.minutes, m > 0 else { return "Other" }
         return m % 1440 == 0 ? "\(m / 1440)-day" : m % 60 == 0 ? "\(m / 60)-hour" : "\(m)-minute"
     }
+}
+
+/// What a machine added by its Tailscale address says when out of reach: nothing else answers there.
+let tailnetOnlyLine = "Only reachable over Tailscale. Turn Tailscale on here and it connects."
+
+/// A tailnet address, `<machine>.<tailnet>.ts.net`, answers no phone off the tailnet.
+func tailnetOnly(_ url: String) -> Bool {
+    URLComponents(string: url)?.host?.lowercased().hasSuffix(".ts.net") ?? false
 }

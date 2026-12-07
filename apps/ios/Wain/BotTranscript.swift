@@ -25,6 +25,10 @@ enum BotItem: Identifiable {
     case learned(id: String, lesson: Lesson, commit: String, sessionId: String, undone: Bool, ts: String?)
     /// A routine's report-back: its name and when it reported, over the bot's reply to it.
     case routine(id: String, name: String, ts: String?)
+    /// A routine's prompt as its run sends it (#258): drawn once per run, as the reader's own message would sit.
+    case routinePrompt(id: String, name: String, prompt: String, ts: String?)
+    /// A notice: on a bot on Cloud, one of the lines its machine posts (#258), marked by `CloudBotText.lineKind`.
+    case line(id: String, kind: String?, text: String, ts: String?)
     /// A closed secret card: "Saved GH_TOKEN for 24 hours", "Sent GH_TOKEN to <task>".
     case secret(AgentEvent)
 
@@ -32,7 +36,7 @@ enum BotItem: Identifiable {
         switch self {
         case .user(let id, _, _, _, _), .assistant(let id, _, _, _, _), .notice(let id, _, _), .card(let id, _, _),
              .issues(let id, _, _, _, _), .task(let id, _, _, _), .sent(let id, _, _), .botMessage(let id, _, _, _, _), .botSent(let id, _, _, _),
-             .learned(let id, _, _, _, _, _), .routine(let id, _, _): id
+             .learned(let id, _, _, _, _, _), .routine(let id, _, _), .routinePrompt(let id, _, _, _), .line(let id, _, _, _): id
         case .secret(let e): e.id
         }
     }
@@ -41,7 +45,7 @@ enum BotItem: Identifiable {
         switch self {
         case .user(_, _, _, _, let ts), .assistant(_, _, _, _, let ts), .notice(_, _, let ts), .card(_, _, let ts),
              .issues(_, _, _, _, let ts), .task(_, _, _, let ts), .sent(_, _, let ts), .botMessage(_, _, _, _, let ts), .botSent(_, _, _, let ts),
-             .learned(_, _, _, _, _, let ts), .routine(_, _, let ts): ts
+             .learned(_, _, _, _, _, let ts), .routine(_, _, let ts), .routinePrompt(_, _, _, let ts), .line(_, _, _, let ts): ts
         case .secret(let e): e.ts
         }
     }
@@ -89,6 +93,8 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
     for e in main { if case .issueApproved(let card, let n) = e.payload { started[card, default: []].insert(n) } }
 
     var items: [BotItem] = []
+    // A run that asks its bot something reports more than once; its prompt draws once.
+    var runs = Set<String>()
     var starts = Set<String>()
     var sends: [String: [(target: String, bot: Bool)]] = [:]
     var review = false
@@ -99,6 +105,10 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             if let fromBot {
                 items.append(.botMessage(id: e.id, botId: fromBot, title: fromTitle ?? "",
                                          text: stripSender(text, title: fromTitle, id: fromId, bot: true), ts: e.ts))
+            } else if let fromId, let note = e.routine {
+                if runs.insert(fromId.lowercased()).inserted {
+                    items.append(.routinePrompt(id: e.id, name: note.name, prompt: note.prompt, ts: e.ts))
+                }
             } else if let fromId {
                 if routines.contains(fromId.lowercased()) {
                     items.append(.routine(id: e.id, name: fromTitle ?? "Routine", ts: e.ts))
@@ -113,6 +123,9 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             }
         case .error(let message):
             items.append(.notice(id: e.id, text: message, ts: e.ts))
+        case .notice(let text):
+            if let note = e.routine { items.append(.routinePrompt(id: "\(e.id):routine", name: note.name, prompt: note.prompt, ts: e.ts)) }
+            items.append(.line(id: e.id, kind: CloudBotText.lineKind(text), text: text, ts: e.ts))
         case .mergeCard(let card):
             items.append(.card(id: e.id, card, ts: e.ts))
         case .issueCard(let card):
@@ -123,7 +136,7 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             items.append(.secret(e))
         case .restartCut(let cut) where cut.line() != nil:
             items.append(.secret(e))
-        case .cloudGitHubLost:
+        case .cloudGitHubLost, .agentSignedIn:
             items.append(.secret(e))
         case .notifySet:
             items.append(.secret(e))

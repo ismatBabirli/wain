@@ -33,7 +33,7 @@ pub mod questions;
 pub mod service;
 
 use crate::attachments::PreparedImage;
-use crate::events::{AgentEventPayload, ApprovalPolicy};
+use crate::events::{AgentEventPayload, ApprovalPolicy, PermissionBehavior};
 use crate::harness::acp::{self, PermissionChoice};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions, PendingRequest, Reply};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
@@ -49,8 +49,8 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    process::{Child, Command},
     sync::Mutex,
 };
 
@@ -639,7 +639,7 @@ struct ReaderHandles {
 const WAKE_QUIET: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn read_stdout(
-    stdout: ChildStdout,
+    stdout: impl AsyncRead + Unpin,
     handles: ReaderHandles,
     ready: tokio::sync::oneshot::Receiver<OpenCodeSession>,
     status: Arc<Mutex<StatusTracker>>,
@@ -732,6 +732,12 @@ async fn read_stdout(
         let event = match session.and_then(|s| prompt_answer(s, &line)) {
             Some(done) => done,
             None => match handles.client.accept(&line).await {
+                Incoming::Notification { method, params } if method == "$/cancel_request" => {
+                    if let Some(decision) = withdrawn_request(&handles.pending, &params) {
+                        let _ = handles.app.emit("agent_event", mapper.synthesize(decision));
+                    }
+                    continue;
+                }
                 Incoming::Notification { method, params } => match parser::parse_notification(&method, params) {
                     Ok(note) => {
                         // A subagent's child session is dropped on its own id.
@@ -930,6 +936,23 @@ fn prompt_answer(session: &OpenCodeSession, line: &str) -> Option<parser::OpenCo
     Some(parser::OpenCodeEvent::PromptDone(Box::new(response)))
 }
 
+/// Retires a card by its ACP id. The agent has already stopped waiting for a reply.
+fn withdrawn_request(pending: &PendingPermissions, params: &Value) -> Option<AgentEventPayload> {
+    let rpc_id = params.get("requestId")?.as_i64()?;
+    let mut pending = pending.lock().expect("pending permissions mutex poisoned");
+    let request_id = pending
+        .iter()
+        .find_map(|(id, request)| (request.reply == Reply::Rpc(rpc_id)).then(|| id.clone()))?;
+    let request = pending.remove(&request_id)?;
+    Some(AgentEventPayload::PermissionDecided {
+        request_id,
+        tool_use_id: request.tool_use_id,
+        behavior: PermissionBehavior::Deny,
+        label: "Withdrawn".into(),
+        automatic: true,
+    })
+}
+
 /// Answers one client-bound request: a permission becomes a card, and anything
 /// else is refused so the turn moves on.
 async fn answer_request(
@@ -1055,6 +1078,116 @@ fn ask_input(raw: Option<&Value>, running: Option<&Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_retires_only_withdrawn_cards_in_wire_order() {
+        use crate::harness::rpc::Outbound;
+        use tokio::{
+            io::AsyncWriteExt,
+            sync::{mpsc, oneshot},
+            time::timeout,
+        };
+
+        let (tx, mut outgoing) = mpsc::unbounded_channel();
+        let client = RpcClient::over(tx);
+        let session = OpenCodeSession {
+            client: client.clone(),
+            id: "agent-session".into(),
+            prompt_id: Arc::new(std::sync::Mutex::new(Some(10))),
+            steers: true,
+        };
+        let (emit, mut events) = mpsc::unbounded_channel();
+        let pending: PendingPermissions = Default::default();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let handles = ReaderHandles {
+            client,
+            session_id: session_id.clone(),
+            session_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            pending: pending.clone(),
+            app: Sink::new(move |name, event| {
+                if name == "agent_event" {
+                    let _ = emit.send(event);
+                }
+            }),
+        };
+        let (ready, rx) = oneshot::channel();
+        ready.send(session.clone()).unwrap();
+        let (mut peer, stdout) = tokio::io::duplex(4096);
+        let reader = tokio::spawn(read_stdout(
+            stdout,
+            handles,
+            rx,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        ));
+
+        peer.write_all(concat!(
+            r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"shell","kind":"execute"}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":10,"method":"elicitation/create","params":{"toolCallId":"form","requestedSchema":{"properties":{"q0":{"type":"string","title":"Pick a color"}}}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":12,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"other","kind":"execute"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow once"}]}}"#, "\n",
+        ).as_bytes()).await.unwrap();
+
+        let (permission, question, other, before, done, after) = timeout(WAKE_QUIET, async {
+            let permission = events.recv().await.unwrap();
+            let question = events.recv().await.unwrap();
+            let other = events.recv().await.unwrap();
+            assert_eq!(pending.lock().unwrap().len(), 3);
+
+            cancel(&session).unwrap();
+            let Outbound::Line(stop) = outgoing.recv().await.unwrap() else { panic!("expected Stop") };
+            assert_eq!(serde_json::from_str::<Value>(&stop).unwrap(), json!({
+                "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "agent-session"}
+            }));
+            assert_eq!(pending.lock().unwrap().len(), 3);
+
+            peer.write_all(concat!(
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":404}}"#, "\n",
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":0}}"#, "\n",
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":0}}"#, "\n",
+                r#"{"jsonrpc":"2.0","id":10,"result":{"stopReason":"cancelled"}}"#, "\n",
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":10}}"#, "\n",
+            ).as_bytes()).await.unwrap();
+            let before = events.recv().await.unwrap();
+            let done = events.recv().await.unwrap();
+            let after = events.recv().await.unwrap();
+            drop(peer);
+            reader.await.unwrap().unwrap();
+            (permission, question, other, before, done, after)
+        }).await.expect("OpenCode reader did not finish");
+        tokio::fs::remove_file(store::get_session_path(&session_id).await.unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(permission["payload"]["type"], "permission_requested");
+        assert_eq!(question["payload"]["type"], "questions_asked");
+        for (request, decision) in [(&permission, &before), (&question, &after)] {
+            assert_eq!(
+                decision["payload"],
+                json!({
+                    "type": "permission_decided",
+                    "requestId": request["payload"]["requestId"],
+                    "toolUseId": request["payload"]["toolUseId"],
+                    "behavior": "deny", "label": "Withdrawn", "automatic": true
+                })
+            );
+        }
+        assert_eq!(done["payload"]["type"], "turn_completed");
+        assert_eq!(done["payload"]["stopReason"], "cancelled");
+        assert!(before["seq"].as_u64().unwrap() < done["seq"].as_u64().unwrap());
+        assert!(done["seq"].as_u64().unwrap() < after["seq"].as_u64().unwrap());
+        assert!(events.try_recv().is_err());
+        let remaining = pending.lock().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[other["payload"]["requestId"].as_str().unwrap()].reply,
+            Reply::Rpc(12)
+        );
+        while let Ok(Outbound::Line(line)) = outgoing.try_recv() {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(message["method"], "session/list");
+        }
+    }
 
     /// A session recorded `plan` must never come out freer than asked, and the
     /// plan agent is what refuses its edits.

@@ -97,6 +97,9 @@ pub struct SessionIndexItem {
     /// default rather than failing the whole index.
     #[serde(default)]
     pub permission_mode: ApprovalPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_approval: Option<CodexApproval>,
     /// Whether the session runs at its harness's faster tier.
     ///
     /// **A bool and not an enum, deliberately.** Every harness with a fast mode
@@ -782,6 +785,7 @@ impl SessionIndexItem {
             // Never set in memory; `encode_effort` mints it on the way to disk.
             effort_above: None,
             permission_mode,
+            codex_approval: (harness == Harness::Codex).then(CodexApproval::default),
             fast,
             status: SessionStatus::default(),
             issues: Vec::new(),
@@ -860,6 +864,10 @@ impl SessionIndexItem {
             // Never set in memory; `encode_effort` mints it on the way to disk.
             effort_above: None,
             permission_mode: self.permission_mode,
+            codex_approval: self.codex_approval.clone().map(|mut approval| {
+                approval.notice = false;
+                approval
+            }),
             // Inherited like the rest of how the agent runs. fx is the one that
             // cannot honour it — its fast mode is stamped on the fx session at
             // creation — but a fork there makes a *new* fx session, so the
@@ -1128,9 +1136,42 @@ pub async fn append_session_index_item(session: SessionIndexItem) -> Result<()> 
     let _guard = INDEX_LOCK.lock().await;
 
     let mut sessions = read_index().await?;
+    // A Cloud task held for its agent's sign-in (#257) is written ahead of its
+    // start, which writes it again; two rows for one id would split it.
+    sessions.retain(|s| s.session_id != session.session_id);
     sessions.push(session);
 
     write_session_index(sessions).await
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "events.ts")]
+pub struct CodexApproval {
+    pub review: Option<bool>,
+    pub effective: Option<ApprovalPolicy>,
+    pub reviewing: bool,
+    pub reason: Option<String>,
+    pub notice: bool,
+}
+
+/// Updates Codex's choice and effective settings as one index write.
+pub async fn edit_codex_approval(
+    session_id: &str,
+    change: impl FnOnce(&mut CodexApproval, &mut ApprovalPolicy),
+) -> Result<Option<SessionIndexItem>> {
+    Ok(edit_item(session_id, |item| {
+        if item.harness != Harness::Codex {
+            return (None, false);
+        }
+        let original = item.codex_approval.clone();
+        let original_mode = item.permission_mode;
+        let mut approval = original.clone().unwrap_or_default();
+        change(&mut approval, &mut item.permission_mode);
+        let changed = original.as_ref() != Some(&approval) || original_mode != item.permission_mode;
+        item.codex_approval = Some(approval);
+        (changed.then(|| item.clone()), changed)
+    }).await?.flatten())
 }
 
 /// Records the settable per-session fields, writing only when one changed —
@@ -1692,6 +1733,7 @@ pub async fn unlink_session_issue(session_id: &str, key: &str) -> Result<Vec<Iss
 pub async fn delete_session(session_id: &str) -> Result<bool> {
     crate::secrets::forget(session_id).await;
     crate::browser_ask::forget(session_id).await;
+    crate::cloud_held::forget(session_id).await;
     crate::session::forget_queue(session_id);
     let existed = {
         let _guard = INDEX_LOCK.lock().await;
@@ -2290,6 +2332,7 @@ fn tail_of(events: &[AgentEvent]) -> Tail {
     let mut counting = true;
     // Held until the reader's message is reached, so a reply in between wins.
     let mut reaction = None;
+    let mut signed: Vec<&str> = Vec::new();
     for (event, review) in events.iter().zip(review).rev() {
         if event.subagent.is_some() || review {
             continue;
@@ -2315,6 +2358,13 @@ fn tail_of(events: &[AgentEvent]) -> Tail {
                     // Its message is older than the page read.
                     None => Some(format!("Reacted {emoji} to your message")),
                 };
+            }
+            AgentEventPayload::AgentSignInAnswered { request_id, .. } => signed.push(request_id),
+            // A Cloud task's sign-in card open in the chat is what the bot waits on (#257).
+            AgentEventPayload::AgentSignInRequested { request_id, harness, .. }
+                if tail.line.is_none() && reaction.is_none() && !signed.contains(&request_id.as_str()) =>
+            {
+                tail.line = Some(format!("Sign in to {}", crate::cloud_agents::sign_in_name(*harness)));
             }
             AgentEventPayload::UserMessage { from: None, kickoff: false, text, images, .. } => {
                 counting = false;
@@ -5210,6 +5260,27 @@ mod inbox_tests {
         let events = [typed("hi"), reply("Hello"), typed("and now?")];
         let tail = tail_of(&events);
         assert_eq!(tail, Tail { reply: Some("Hello".into()), line: Some("You: and now?".into()), since: 0 });
+    }
+
+    #[test]
+    fn an_open_cloud_sign_in_card_is_the_line_until_it_closes() {
+        let task = crate::events::SecretTask {
+            session_id: "t".into(),
+            title: "Redo the settings cards".into(),
+            machine: "cloud-1".into(),
+            machine_id: "m".into(),
+            request_id: "r".into(),
+        };
+        let asked = event(AgentEventPayload::AgentSignInRequested { request_id: "c".into(), harness: Harness::ClaudeCode, task: task.clone() });
+        let events = [typed("Redo them on Cloud"), reply("On it."), asked.clone()];
+        assert_eq!(inbox_line_of(&events).0.as_deref(), Some("Sign in to Claude"));
+        let closed = event(AgentEventPayload::AgentSignInAnswered {
+            request_id: "c".into(),
+            harness: Harness::ClaudeCode,
+            outcome: crate::events::SignInOutcome::Started,
+            task,
+        });
+        assert_eq!(inbox_line_of(&[typed("Redo them on Cloud"), reply("On it."), asked, closed]).0.as_deref(), Some("On it."));
     }
 
     #[test]

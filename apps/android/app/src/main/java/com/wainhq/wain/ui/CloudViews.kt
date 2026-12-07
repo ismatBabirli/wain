@@ -23,6 +23,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Login
+import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Error
@@ -40,18 +43,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wainhq.wain.model.CloudAccount
 import com.wainhq.wain.model.CloudMachine
 import com.wainhq.wain.model.CloudNotice
 import com.wainhq.wain.model.CloudText
@@ -59,8 +72,11 @@ import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.TurnPrompt
 import com.wainhq.wain.store.CloudStart
+import com.wainhq.wain.store.declineCloudSignIn
+import com.wainhq.wain.store.loadCloudAccounts
 import com.wainhq.wain.store.loadCloudMachines
 import com.wainhq.wain.store.runCloudStart
+import com.wainhq.wain.store.startCloudSignIn
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -88,26 +104,57 @@ fun CloudStartScreen(id: String, back: () -> Unit, landed: (SessionKey) -> Unit)
         landed(key)
     }
     val failed = start.failure != null
+    val context = LocalContext.current
+    // Use an API key's paste sheet, for the agent the card asks about.
+    var adding by remember { mutableStateOf<CloudAccount?>(null) }
+    val agent = Picks.agentLabels[start.harness] ?: start.harness
+    val name = CloudText.signInName(start.harness) ?: agent
+    val scroll = rememberScrollState()
+    // At large text the card lands below the steps, out of sight; it is what the reader must act on.
+    val needed = start.signIn == CloudStart.SignIn.Needed
+    LaunchedEffect(needed) {
+        if (!needed) return@LaunchedEffect
+        withFrameNanos {}
+        scroll.animateScrollTo(scroll.maxValue)
+    }
     Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().height(56.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
             Column(Modifier.weight(1f)) {
                 Text(start.title.ifEmpty { "Untitled" }, style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                CloudLine(if (failed) "Couldn't start" else "Starting", failed)
+                CloudLine(if (failed) "Couldn't start" else "Starting", failed, boat = start.host == "boat")
             }
         }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+        Column(Modifier.weight(1f).verticalScroll(scroll).padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             MaxWidth {
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     UserBubble(TurnPrompt(start.prompt, null, emptyList()))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Icon(Icons.Outlined.Schedule, null, Modifier.size(12.dp), tint = Wain.tertiary)
-                        Text("Sends once ${Picks.agentLabels[start.harness] ?: start.harness} starts", style = Wain.Font.footnote.copy(fontSize = 12.sp, color = Wain.tertiary))
+                        Text(if (start.signIn == null) "Sends once $agent starts" else "Sends once you sign in to $name", style = Wain.Font.footnote.copy(fontSize = 12.sp, color = Wain.tertiary))
                     }
                 }
             }
             MaxWidth { CloudSteps(start) }
+            when (start.signIn) {
+                CloudStart.SignIn.Declined -> MaxWidth { NotSignedIn(name) }
+                CloudStart.SignIn.Needed, CloudStart.SignIn.SigningIn -> MaxWidth {
+                    SignInCard(
+                        start, name,
+                        signIn = { store.scope.launch { store.startCloudSignIn(start)?.let { open(context, it) } } },
+                        useKey = {
+                            store.scope.launch {
+                                runCatching { store.loadCloudAccounts(start.server) }
+                                    .onSuccess { adding = store.cloud.accounts?.firstOrNull { it.agent == start.harness } }
+                                    .onFailure { start.signInError = it.message }
+                            }
+                        },
+                        decline = { store.declineCloudSignIn(start) },
+                    )
+                }
+                null -> {}
+            }
             start.failure?.let { line ->
                 MaxWidth {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -125,6 +172,93 @@ fun CloudStartScreen(id: String, back: () -> Unit, landed: (SessionKey) -> Unit)
         Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             Composer(SessionKey(start.server, id), "Queue a message", busy = false, sending = false, canSend = false, send = {})
         }
+    }
+    adding?.let { account ->
+        CloudKeySheet(account, start.server, saved = { store.scope.launch { store.runCloudStart(start) } }) { adding = null }
+    }
+}
+
+/**
+ * Sign in to Claude (or Codex), under a Cloud task's held message (#257): its agent on the machine has
+ * no key and isn't signed in. Sign in runs the agent's own login in the task's terminal, full screen; Use
+ * an API key adds one to the Vault; × leaves the message waiting. The secret card's shape: Paper's
+ * "Cloud 4 · Agent sign-in", board 3.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SignInCard(start: CloudStart, name: String, signIn: () -> Unit, useKey: () -> Unit, decline: () -> Unit) {
+    // At 200% the two buttons stack full width, as the board draws them.
+    val big = LocalDensity.current.fontScale >= 1.6f
+    val label = Wain.Font.subhead.copy(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.xl)).background(Wain.page)
+            .border(1.dp, Wain.hairline, RoundedCornerShape(Wain.Radius.xl)).padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Login, null, Modifier.size(18.dp), tint = Wain.text)
+                    Text("Sign in to $name", Modifier.semantics { heading() }, style = Wain.Font.body.copy(fontWeight = FontWeight.Medium))
+                }
+                Box(Modifier.size(40.dp).clip(CircleShape).clickable(onClick = decline).semantics { contentDescription = "Don't sign in" }, Alignment.Center) {
+                    Icon(Icons.Filled.Close, null, Modifier.size(18.dp), tint = Wain.secondary)
+                }
+            }
+            Text(CloudText.signInBody(start.harness), style = Wain.Font.subhead.copy(fontSize = 14.sp, color = Wain.secondary))
+            if (start.harness == "codex") Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.card).padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Outlined.Info, null, Modifier.size(16.dp), tint = Wain.secondary)
+                Text(CloudText.DEVICE_CODE, style = Wain.Font.footnote.copy(color = Wain.secondary))
+            }
+            start.signInError?.let { Text(sentence(it), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+        }
+        val signInButton: @Composable (Modifier) -> Unit = { m ->
+            Row(
+                m.heightIn(min = 40.dp).clip(CircleShape).background(Wain.text).clickable(onClick = signIn).padding(start = 16.dp, end = 24.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            ) {
+                Icon(Icons.AutoMirrored.Outlined.Login, null, Modifier.size(18.dp), tint = Wain.page)
+                Text("Sign in with ${if (start.harness == "codex") "ChatGPT" else name}", style = label.copy(color = Wain.page))
+            }
+        }
+        val keyButton: @Composable (Modifier) -> Unit = { m ->
+            Box(
+                m.heightIn(min = 40.dp).clip(CircleShape).border(1.dp, Wain.tertiary, CircleShape).clickable(onClick = useKey).padding(horizontal = 20.dp, vertical = 10.dp),
+                Alignment.Center,
+            ) { Text("Use an API key", style = label) }
+        }
+        if (big) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            signInButton(Modifier.fillMaxWidth())
+            keyButton(Modifier.fillMaxWidth())
+        } else FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            signInButton(Modifier)
+            keyButton(Modifier)
+        }
+    }
+}
+
+/** The card's ×: one quiet line, the message still waiting above it. */
+@Composable
+private fun NotSignedIn(name: String) {
+    Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Icon(Icons.Outlined.Cancel, null, Modifier.size(14.dp), tint = Wain.tertiary)
+        Text("Not signed in to $name", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+    }
+}
+
+/** Under a Cloud task's first turn once its agent signed in on the machine (#257). Says nothing of the sign-in itself. */
+@Composable
+fun SignedInLine(harness: String) {
+    val name = CloudText.signInName(harness) ?: Picks.agentLabels[harness] ?: harness
+    Row(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(Icons.AutoMirrored.Outlined.Login, null, Modifier.size(13.dp), tint = Wain.tertiary)
+        Text("Signed in to $name · kept on this machine", style = Wain.Font.footnote.copy(color = Wain.tertiary), textAlign = TextAlign.Center)
     }
 }
 
@@ -164,13 +298,14 @@ fun CloudSteps(start: CloudStart) {
     }
 }
 
-/** "Cloud · Awake" under a task's title, with the chevron that says it opens. */
+/** "Cloud · Awake" under a task's title, or "Your Boat · Awake" on the reader's own Boat, with the chevron that says it opens. */
 @Composable
-fun CloudLine(word: String, failed: Boolean = false, modifier: Modifier = Modifier) {
+fun CloudLine(word: String, failed: Boolean = false, boat: Boolean = false, modifier: Modifier = Modifier) {
     val tint = if (failed) Wain.destructive else Wain.tertiary
-    Row(modifier.semantics(mergeDescendants = true) { contentDescription = "Cloud, $word" }, verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.Cloud, null, Modifier.size(12.dp), tint = tint)
-        Text(" Cloud · $word", style = Wain.Font.footnote.copy(color = tint), maxLines = 1)
+    val name = if (boat) "Your Boat" else "Cloud"
+    Row(modifier.semantics(mergeDescendants = true) { contentDescription = "$name, $word" }, verticalAlignment = Alignment.CenterVertically) {
+        if (boat) Glyph24(12.dp) { boatGlyph(tint) } else Icon(Icons.Outlined.Cloud, null, Modifier.size(12.dp), tint = tint)
+        Text(" $name · $word", style = Wain.Font.footnote.copy(color = tint), maxLines = 1)
         Icon(Icons.Filled.ExpandMore, null, Modifier.size(14.dp), tint = tint)
     }
 }
@@ -185,16 +320,20 @@ fun CloudMachineSheet(machine: String, parent: String?, dismiss: () -> Unit) {
     LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
     val m = store.cloud.machines[machine]
     val word = CloudText.state(m, store.cloud.waking[machine])
+    val boat = m?.host == "boat"
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Wain.page,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp)) {
             Text("Machine", Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 16.dp), style = TitleStyle())
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Icon(Icons.Outlined.Cloud, null, Modifier.size(24.dp), tint = Wain.text)
+                if (boat) Glyph24 { boatGlyph(Wain.text) } else Icon(Icons.Outlined.Cloud, null, Modifier.size(24.dp), tint = Wain.text)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(listOfNotNull("Cloud", CloudText.sizeName(m?.size, store.cloud.state?.sizes.orEmpty())).joinToString(" · "), style = Wain.Font.body)
-                    m?.org?.let { org ->
+                    Text(listOfNotNull(if (boat) "Your Boat" else "Cloud", CloudText.sizeName(m?.size, store.cloud.state?.sizes.orEmpty())).joinToString(" · "),
+                        style = Wain.Font.body)
+                    // Boat bills a task on the reader's own Boat; no org pays for it.
+                    if (boat) Text(CloudText.BILLED_BY_BOAT, style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    else m?.org?.let { org ->
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OrgBadge(org.id, org.name, 16.dp)
                             Text("${org.name} pays", style = Wain.Font.footnote.copy(color = Wain.secondary))
@@ -220,6 +359,7 @@ fun CloudMachineSheet(machine: String, parent: String?, dismiss: () -> Unit) {
 @Composable
 private fun dot(m: CloudMachine?): Color =
     when {
+        m?.unreachable != null && m.phase != "deleted" -> Wain.destructive
         m?.phase == "awake" -> Wain.add
         m?.phase == "deleted" -> Wain.destructive
         m?.phase == "paused" && m.pausedFor == "no_credit" -> Wain.mark

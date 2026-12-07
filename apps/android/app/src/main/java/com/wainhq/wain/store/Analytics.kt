@@ -73,9 +73,11 @@ object Analytics {
         if (day != today && send("active_day")) day = today
     }
 
-    /** `feature_used`, as the desktop names it: never a host or URL. */
-    fun feature(feature: String, via: String? = null) {
-        send("feature_used", JsonObject(listOfNotNull("feature" to JsonPrimitive(feature), via?.let { "via" to JsonPrimitive(it) }).toMap()))
+    /** `feature_used`, as the desktop names it: never a host or URL. `device` where the count is split by device. */
+    fun feature(feature: String, via: String? = null, device: String? = null) {
+        send("feature_used", JsonObject(listOfNotNull(
+            "feature" to JsonPrimitive(feature), via?.let { "via" to JsonPrimitive(it) }, device?.let { "device" to JsonPrimitive(it) },
+        ).toMap()))
     }
 
     /**
@@ -100,6 +102,20 @@ object Analytics {
             "via" to JsonPrimitive("app"), "template" to JsonPrimitive(template ?: "scratch"), "location" to JsonPrimitive("remote"),
             "device" to JsonPrimitive("android"), harness?.let { "harness" to JsonPrimitive(it) },
         ).toMap()))
+    }
+
+    /** A terminal opened full screen on this phone (#271). */
+    fun terminalOpened() = send("terminal_opened", JsonObject(mapOf("device" to JsonPrimitive("android"))))
+
+    /** Stop pressed on a terminal's command from this phone. */
+    fun terminalStopped() = send("terminal_stopped", JsonObject(mapOf("device" to JsonPrimitive("android"))))
+
+    /** A terminal screen closing: whether the reader typed, each extra key's presses and the reconnects. Never the text. */
+    fun terminalUsed(typed: Boolean, keys: Map<String, Int>, reconnects: Int) {
+        send("terminal_used", JsonObject(mapOf(
+            "device" to JsonPrimitive("android"), "typed" to JsonPrimitive(typed),
+            "keys" to JsonObject(keys.mapValues { JsonPrimitive(it.value) }), "reconnects" to JsonPrimitive(reconnects),
+        )))
     }
 
     fun turnUsage(on: Boolean) { usage = on; saved() }

@@ -1590,6 +1590,46 @@ impl SessionManager {
         }
     }
 
+    /// Persists a Codex picker choice between turns, including a return to Auto.
+    pub async fn set_codex_approval(
+        &self, session_id: &str, choice: Option<bool>, app: &Sink,
+    ) -> Result<()> {
+        let slot = self.slot(session_id).await;
+        let guard = slot.lock().await;
+        if let Some(session) = guard.as_ref() {
+            if choice.is_some() && session.status.lock().await.turn_in_flight() {
+                bail!("Permission can't be changed mid-turn.");
+            }
+        }
+        let item = get_session_index_item(session_id).await?.context("Session not found")?;
+        if item.harness != Harness::Codex {
+            bail!("Automatic approval review is only available for Codex.");
+        }
+        let selected = if let Some(review) = choice {
+            let options = crate::harness::codex::approval_options_for(&item.cwd, review).await?;
+            let available = if review { options.reviewing } else { options.auto_allowed };
+            if !available || options.effective != Some(ApprovalPolicy::Auto) {
+                bail!("{}", options.reason.as_deref().unwrap_or("The host couldn't confirm that Codex permission setting."));
+            }
+            Some((review, options))
+        } else {
+            None
+        };
+        if let Some(item) = crate::store::edit_codex_approval(session_id, |approval, mode| {
+            if let Some((review, options)) = selected {
+                approval.review = Some(review);
+                approval.effective = options.effective;
+                approval.reviewing = options.reviewing;
+                approval.reason = options.reason;
+                *mode = ApprovalPolicy::Auto;
+            }
+            approval.notice = false;
+        }).await? {
+            app.emit(crate::orchestration::SESSION_CHANGED, &item).ok();
+        }
+        Ok(())
+    }
+
     /// Routes a prompt to a session: spawns a new child, reuses a live one, or
     /// respawns via `--resume` when the id is known but its process is gone.
     pub async fn send_msg(
@@ -1650,6 +1690,7 @@ impl SessionManager {
         // holds while it drops the schedule, so whichever goes first wins and
         // a prompt of theirs is never followed by a stale `continue`.
         claim_continue: Option<&str>,
+        codex_auto_review: Option<bool>,
         app: &Sink,
     ) -> Result<SendOutcome> {
         let _counted = Sending::enter().await;
@@ -1711,6 +1752,10 @@ impl SessionManager {
         let issues = &expanded.mentioned;
         let linked_issues = &expanded.linked;
 
+        // No child has ever run for it, so a send would resume nothing.
+        if !is_new_session && crate::cloud_held::holds(session_id) {
+            bail!("This task hasn't started: it waits for the user to sign its agent in on its Cloud machine, or add an API key.");
+        }
         if is_new_session {
             // Refused before anything is written, and that ordering is the
             // whole of it. The index entry lands before spawn on purpose, so a
@@ -1794,7 +1839,7 @@ impl SessionManager {
             // cover, and the shortest window is the one least able to go wrong.
             let branch = match branch {
                 Some(b) => Some(b.to_string()),
-                None => git::list_branches(cwd).await?.current,
+                None => git::head_branch(cwd).await,
             };
 
             // A base ref is the one case Wain makes the tree itself. The harness
@@ -1849,6 +1894,9 @@ impl SessionManager {
                 fast,
                 parent_session_id,
             );
+            if let Some(approval) = &mut item.codex_approval {
+                approval.review = Some(codex_auto_review.unwrap_or(true));
+            }
             // A tree on an existing branch is on that branch, not
             // `worktree-<name>`, even detached, and the record is what every
             // reader of a session's branch goes by.
@@ -1913,16 +1961,9 @@ impl SessionManager {
                 crate::analytics::session_started(&item);
             }
 
-            // Detached: generation takes ~16s and the snapshot below is what the
-            // composer waits on. The title written above stands until this lands.
-            //
-            // Spawned at the project root, not `session_cwd`, for the same
-            // reason the harness child is: a worktree's directory does not exist
-            // until the CLI creates it, and `current_dir` on a missing path
-            // fails the spawn outright. Nothing waits on this, so that took
-            // every worktree session's title with it in silence.
+            // The snapshot can return the indexed title while generation runs.
             if title.is_none() {
-                crate::title::spawn_title_generation(session_id, harness, prompt, cwd, app);
+                crate::title::spawn_title_generation(session_id, harness, prompt, app);
             }
 
             // Taken before the child exists, so nothing it does can end up
@@ -1991,6 +2032,7 @@ impl SessionManager {
             // back rather than returning empty — otherwise the frontend's first
             // render drops the user's own message.
             let events = list_session_events(session_id).await?;
+            let item = get_session_index_item(session_id).await?.unwrap_or(item);
             *self.slot(session_id).await.lock().await = Some(session);
 
             // Returned so the frontend learns the resolved worktree name and
@@ -2012,6 +2054,13 @@ impl SessionManager {
         // session's Stop and send carry on.
         let slot = self.slot(session_id).await;
         let mut slot_guard = slot.lock().await;
+
+        let codex_review = if harness == Harness::Codex {
+            get_session_index_item(session_id).await?.and_then(|item| item.codex_approval)
+                .and_then(|approval| approval.review).unwrap_or(true)
+        } else {
+            false
+        };
 
         // A child that exited on its own still sits in the slot, and writing to
         // it fails. Dropped here, so this send resumes it like any idle session.
@@ -2124,7 +2173,11 @@ impl SessionManager {
         let settings_changed = slot_guard.as_ref().is_some_and(|s| {
             let caps = s.harness.caps();
 
-            (s.effort != effort && !caps.applies_effort_in_place)
+            (matches!(&s.stdin, Transport::Rpc(thread) if
+                s.permission_mode != permission_mode
+                || (permission_mode == ApprovalPolicy::Auto
+                    && (thread.requested_review != codex_review || s.model != model))))
+                || (s.effort != effort && !caps.applies_effort_in_place)
                 || (s.model != model && !caps.applies_model_in_place)
                 || (s.permission_mode != permission_mode
                     && !stance_in_place(s.harness, s.launch_stance, permission_mode))
@@ -2225,6 +2278,10 @@ impl SessionManager {
             // whatever it is — under this lock, so no ordering can lose it.
             if s.harness == Harness::ClaudeCode && indexed.as_ref().is_some_and(|i| i.model != s.model) {
                 s.model = ModelId::default();
+            }
+
+            if !turn_in_flight && settings_changed && busy && matches!(s.stdin, Transport::Rpc(_)) {
+                bail!("The new Codex permission setting takes effect once background work finishes.");
             }
 
             // Before the send, so the index reflects intent even if writing to
@@ -2927,8 +2984,13 @@ impl SessionManager {
         // A card drawn here waits on the reader; `bot: true` is one another
         // machine's bot chat draws, and alerts there.
         let ask = match &event.payload {
+            // Names asked together are one card, so one alert.
+            AgentEventPayload::SecretRequested { bot: false, group: Some(group), .. } if !crate::secrets::first_of_group(group) => None,
             AgentEventPayload::SecretRequested { bot: false, reason, .. } => Some(("Needs a secret", reason.clone())),
             AgentEventPayload::BrowserLoginRequested { bot: false, what, .. } => Some(("Needs a login", what.clone())),
+            AgentEventPayload::AgentSignInRequested { harness, task, .. } => {
+                Some(("Needs a sign-in", format!("Sign in to {} for {}", crate::cloud_agents::sign_in_name(*harness), task.title)))
+            }
             _ => None,
         };
         if let Some((label, body)) = ask {
@@ -2988,6 +3050,7 @@ impl SessionManager {
     pub async fn settle(&self, session_id: &str) -> Result<()> {
         crate::secrets::forget(session_id).await;
         crate::browser_ask::forget(session_id).await;
+        crate::cloud_held::forget(session_id).await;
         // Before the worktree goes: a shell in it would hold the folder.
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::end_session(session_id).await;
@@ -4540,6 +4603,7 @@ async fn deliver_prompt(
         app.emit("agent_event", &event)?;
         append_session_event(session_id, event).await?;
     }
+    let counter = seq;
     let seq = seq.fetch_add(1, Relaxed);
     let wain = crate::bots::take_wain_prompt(session_id, prompt);
     crate::bots::learn::note_prompt(session_id, prompt, from.as_ref(), wain);
@@ -4587,6 +4651,15 @@ async fn deliver_prompt(
     app.emit("agent_event", &agent_event)?;
 
     append_session_event(session_id, agent_event).await?;
+
+    // The reader signed the agent in on this Wain Cloud machine for this very
+    // prompt (#257), which waited on it.
+    if crate::cloud_agents::take_signed_in(session_id) {
+        let payload = AgentEventPayload::AgentSignedIn { harness };
+        let event = AgentEvent::mint(session_id.to_string(), harness, counter.fetch_add(1, Relaxed), None, None, payload);
+        app.emit("agent_event", &event)?;
+        append_session_event(session_id, event).await?;
+    }
 
     // Logged, not sent: the caller holds the text and opens the turn itself.
     if !send {

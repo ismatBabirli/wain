@@ -56,7 +56,7 @@ fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// One call to an org's routes, `area` being `github` or `projects`, refused
+/// One call to an org's routes, `area` being `github`, `projects` or `billing`, refused
 /// before it leaves where the org id could reach another path.
 async fn org_call(org: &str, area: &str, method: reqwest::Method, rest: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
     if !plain_id(org) {
@@ -122,6 +122,13 @@ pub async fn orgs() -> Result<Value, String> {
 /// `cloud_github {org}`: the GitHub card, `{account, canManage, owners}`.
 pub async fn github(org: String) -> Result<Value, String> {
     github_call(&org, reqwest::Method::GET, "").await
+}
+
+/// `cloud_billing {org}`: the plan and usage cards (#255), the site's summary
+/// whole: plan, month, included time used, credit, balance, warning, the
+/// 30-day clock and the month's usage. Buying stays on the website.
+pub async fn billing(org: String) -> Result<Value, String> {
+    org_call(&org, "billing", reqwest::Method::GET, "", None, TIMEOUT).await
 }
 
 /// `cloud_github_connect {org}`: `{url}`, GitHub's install page, which the
@@ -217,6 +224,97 @@ pub async fn repo_projects(repo: String) -> Result<Value, String> {
     call(&held, reqwest::Method::GET, &format!("/api/app/cloud/projects?repo={repo}"), None, TIMEOUT).await.map_err(|(_, e)| e)
 }
 
+/// The path of one provider's account, for the providers Wain Cloud takes
+/// keys for, so nothing else a client sends reaches the site's path.
+fn account_path(provider: &str) -> Result<String, String> {
+    match provider {
+        "anthropic" | "openai" => Ok(format!("/api/app/cloud/accounts/{provider}")),
+        _ => Err("Wain Cloud takes no API key for that.".into()),
+    }
+}
+
+async fn account_call(method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
+    let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
+    call(&held, method, path, body.as_ref(), TIMEOUT).await.map_err(|(_, e)| e)
+}
+
+/// `cloud_accounts`: Settings → Cloud → Your accounts (#257), `{accounts:
+/// [{provider, name, agent, agentName, key: {last4, addedAt} | null, way}]}`.
+/// The user's own, the same in every org.
+pub async fn accounts() -> Result<Value, String> {
+    account_call(reqwest::Method::GET, "/api/app/cloud/accounts", None).await
+}
+
+/// `cloud_account_save {provider, key}`: Add or Replace an API key, sealed
+/// by the site, which makes it the way Cloud tasks sign in. Passed through,
+/// never kept or logged here.
+pub async fn save_account(provider: String, key: String) -> Result<Value, String> {
+    account_call(reqwest::Method::PUT, &account_path(&provider)?, Some(json!({ "key": key }))).await
+}
+
+/// `cloud_account_way {provider, way}`: "key" or "machine".
+pub async fn account_way(provider: String, way: String) -> Result<Value, String> {
+    account_call(reqwest::Method::PATCH, &account_path(&provider)?, Some(json!({ "way": way }))).await
+}
+
+/// `cloud_account_remove {provider}`: Remove the key.
+pub async fn remove_account(provider: String) -> Result<Value, String> {
+    account_call(reqwest::Method::DELETE, &account_path(&provider)?, None).await
+}
+
+/// One call to the reader's own Boat routes (#260), which are the reader's
+/// alone and name no org.
+async fn boat_call(method: reqwest::Method, rest: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
+    let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
+    call(&held, method, &format!("/api/app/cloud/boat{rest}"), body.as_ref(), timeout).await.map_err(|(_, e)| e)
+}
+
+/// `cloud_boat`: Settings → Cloud → Your accounts → Boat, `{signIn,
+/// available, terms: {version, accepted, url, changes}, boat}`, `boat` null
+/// until one is connected. `url` is the published terms, `changes` what the
+/// current version changed.
+pub async fn boat() -> Result<Value, String> {
+    boat_call(reqwest::Method::GET, "", None, TIMEOUT).await
+}
+
+/// `cloud_boat_key {key, terms?}`: connects Boat with an API key, which goes
+/// to the site's Vault and nowhere else: never a log, never an answer.
+/// `terms` is the Cloud terms version the client showed and the reader
+/// accepted, where `cloud_boat` said they hadn't yet.
+pub async fn boat_key(key: String, terms: Option<String>) -> Result<Value, String> {
+    boat_call(reqwest::Method::PUT, "", Some(json!({ "key": key.trim(), "terms": terms })), TIMEOUT).await
+}
+
+/// `cloud_boat_connect {terms?}`: `{url}`, the site's page that starts Sign in
+/// with Boat, which the client opens in the browser. `terms` as for
+/// `cloud_boat_key`.
+pub async fn boat_connect(terms: Option<String>) -> Result<Value, String> {
+    boat_call(reqwest::Method::POST, "/connect", Some(json!({ "terms": terms })), TIMEOUT).await
+}
+
+/// `cloud_boat_terms {terms}`: accepts the Cloud terms version shown, for a
+/// reader connected on an earlier one, and answers as `cloud_boat` does.
+pub async fn boat_terms(terms: String) -> Result<Value, String> {
+    boat_call(reqwest::Method::POST, "/terms", Some(json!({ "terms": terms })), TIMEOUT).await
+}
+
+/// `cloud_boat_test`: checks the connection with Boat now and answers as
+/// `cloud_boat` does.
+pub async fn boat_test() -> Result<Value, String> {
+    boat_call(reqwest::Method::POST, "/test", None, TIMEOUT).await
+}
+
+/// `cloud_boat_remove {machines}`: forgets the Boat. With tasks on it the
+/// site wants `delete` (their machines go first) or `keep`.
+pub async fn boat_remove(machines: Option<String>) -> Result<Value, String> {
+    let rest = match machines.as_deref() {
+        None => String::new(),
+        Some(m @ ("delete" | "keep")) => format!("?machines={m}"),
+        Some(_) => return Err("Say whether to delete those machines or keep them.".into()),
+    };
+    boat_call(reqwest::Method::DELETE, &rest, None, SLOW).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +332,7 @@ mod tests {
     async fn an_org_or_owner_id_never_reaches_another_path() {
         for org in ["", "../me", "a/b", "a?b"] {
             assert_eq!(github(org.into()).await.unwrap_err(), "No such organization.", "{org}");
+            assert_eq!(billing(org.into()).await.unwrap_err(), "No such organization.", "{org}");
         }
         assert_eq!(owner_path(0).unwrap_err(), "No such GitHub account.");
         assert_eq!(owner_path(42).unwrap(), "/42");
@@ -242,6 +341,16 @@ mod tests {
         }
         assert_eq!(project_path("3f2c-9a_b").unwrap(), "/3f2c-9a_b");
         assert_eq!(save_project("acme".into(), "p1".into(), json!("install")).await.unwrap_err(), "Nothing to save.");
+        assert_eq!(boat_remove(Some("all&x=1".into())).await.unwrap_err(), "Say whether to delete those machines or keep them.");
+    }
+
+    #[tokio::test]
+    async fn only_a_known_provider_reaches_the_accounts_path() {
+        assert_eq!(account_path("anthropic").unwrap(), "/api/app/cloud/accounts/anthropic");
+        assert_eq!(account_path("openai").unwrap(), "/api/app/cloud/accounts/openai");
+        for bad in ["", "xai", "../orgs", "anthropic/x", "openai?x=1"] {
+            assert_eq!(remove_account(bad.into()).await.unwrap_err(), "Wain Cloud takes no API key for that.", "{bad}");
+        }
     }
 
     #[test]

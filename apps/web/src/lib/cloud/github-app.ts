@@ -21,11 +21,15 @@ export const MACHINE_PERMISSIONS = {
 } as const;
 
 export class GitHubError extends Error {
-  // A plain field, not a parameter property, which Node's type stripping refuses.
+  // Plain fields, not parameter properties, which Node's type stripping refuses.
   readonly status: number;
-  constructor(status: number, message: string) {
+  /// GitHub answered from where the asked path moved to: a repo transferred
+  /// to another owner or renamed still answers to its old `owner/name`.
+  readonly moved: boolean;
+  constructor(status: number, message: string, moved = false) {
     super(message);
     this.status = status;
+    this.moved = moved;
   }
 }
 
@@ -71,7 +75,7 @@ async function call<T>(method: string, path: string, auth: string, body?: unknow
     throw new GitHubError(502, `GitHub out of reach: ${e.message}`);
   });
   const json = res.status === 204 ? {} : await res.json().catch(() => ({}));
-  if (!res.ok) throw new GitHubError(res.status, json.message ?? res.statusText);
+  if (!res.ok) throw new GitHubError(res.status, json.message ?? res.statusText, res.redirected);
   return json as T;
 }
 
@@ -193,11 +197,16 @@ const view = (i: RawInstallation): Installation => ({
 /// The installation covering `slug` (`owner/name`), or null where the app
 /// isn't installed there. Its `account.id` names the owner as
 /// `org_github_account` keys it, whatever the owner is called today.
-export async function installationFor(slug: string): Promise<Installation | null> {
+export const installationFor = async (slug: string): Promise<Installation | null> => (await repoInstallation(slug)).installation;
+
+/// `installationFor`, and where none covers `slug`, whether GitHub looked for
+/// it at a new home: the repo moved away from the owner its name gives, so
+/// that owner's install, connected or not, can't help (#339).
+export async function repoInstallation(slug: string): Promise<{ installation: Installation | null; moved: boolean }> {
   try {
-    return view(await call<RawInstallation>("GET", `/repos/${slug}/installation`, appJwt()));
+    return { installation: view(await call<RawInstallation>("GET", `/repos/${slug}/installation`, appJwt())), moved: false };
   } catch (e) {
-    if (missing(e)) return null;
+    if (missing(e)) return { installation: null, moved: (e as GitHubError).moved };
     throw e;
   }
 }

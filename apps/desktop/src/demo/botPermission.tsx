@@ -98,6 +98,8 @@ function Demo() {
         </pre>
       </main>
       <NewBotDialog
+        spaces={[]}
+        initialSpace={null}
         open={open}
         onOpenChange={setOpen}
         editing={editing}
@@ -112,6 +114,7 @@ function Demo() {
         }
         pick={{ harness, model: "default", effort: null, fast: false }}
         onStarted={() => {}}
+        onCloudStart={() => {}}
       />
     </TooltipProvider>
   );

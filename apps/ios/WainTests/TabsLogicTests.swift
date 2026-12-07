@@ -74,85 +74,15 @@ final class TabsLogicTests: XCTestCase {
         XCTAssertEqual(order, ["waiting", "first", "second", "idle-new", "idle-old"])
     }
 
-    // MARK: Bot groups (the desktop's cases in `lib/bots.test.ts`)
-
-    private func groups(_ list: [(String, String?)]) -> [(String?, [String])] {
-        botSections(list) { $0.1 }.map { ($0.name, $0.items.map(\.0)) }
-    }
-
-    func testGroupsDrawUngroupedFirstThenEachWhereItsFirstBotSits() {
-        let list: [(String, String?)] = [("w1", "Wain"), ("u1", nil), ("c1", "Chatale AI"), ("w2", " wain "), ("u2", nil)]
-        let drawn = groups(list)
-        XCTAssertEqual(drawn.map(\.0), [nil, "Wain", "Chatale AI"])
-        XCTAssertEqual(drawn.map(\.1), [["u1", "u2"], ["w1", "w2"], ["c1"]])
-        XCTAssertEqual(botSections(list) { $0.1 }.map(\.key), [nil, "wain", "chatale ai"])
-    }
-
-    func testGroupsLeaveOutAnEmptyUngroupedRunAndReadBlankAsNone() {
-        XCTAssertEqual(botSections([("a", "Ops")]) { $0.1 }.map(\.key), ["ops"])
-        XCTAssertNil(groupKey("  "))
-        XCTAssertNil(groupKey(nil))
-        XCTAssertTrue(groups([("a", nil), ("b", "")]).count == 1)
-    }
-
-    func testGroupNameProblem() {
-        let names = ["Wain", "Chatale AI"]
-        XCTAssertEqual(groupNameProblem("  ", groups: names), "A group needs a name.")
-        XCTAssertEqual(groupNameProblem("chatale ai ", groups: names), "A group with that name already exists.")
-        XCTAssertNil(groupNameProblem("Jango AI", groups: names))
-        // A rename keeps its own name in another case, and still may not take another's.
-        XCTAssertNil(groupNameProblem("WAIN", groups: names, own: "wain"))
-        XCTAssertEqual(groupNameProblem("Wain", groups: names, own: "chatale ai"), "A group with that name already exists.")
-    }
-
-    func testShortNameTakesTheGroupAndASeparatorOff() {
-        XCTAssertEqual(shortName("Wain: Senior Engineer", group: "Wain"), "Senior Engineer")
-        XCTAssertEqual(shortName("Wain Manager", group: "Wain"), "Manager")
-        XCTAssertEqual(shortName("chatale ai - Engineer", group: "Chatale AI"), "Engineer")
-        XCTAssertEqual(shortName("Jango·QA", group: "Jango"), "QA")
-    }
-
-    func testShortNameKeepsTheWholeNameWhereNothingWouldBeLeft() {
-        XCTAssertEqual(shortName("Wainwright", group: "Wain"), "Wainwright")
-        XCTAssertEqual(shortName("Research", group: "Wain"), "Research")
-        XCTAssertEqual(shortName("Wain", group: "Wain"), "Wain")
-        XCTAssertEqual(shortName("Wain: ", group: "Wain"), "Wain: ")
-    }
-
-    func testShortNamesKeepTheWholeNamesOfTwoThatReadAlike() {
-        XCTAssertEqual(shortNames(["Wain: QA", "QA", "Wain Manager"], group: "Wain"), ["Wain: QA", "QA", "Manager"])
-        XCTAssertEqual(shortNames(["Wain: Designer", "Wain: Engineer"], group: "Wain"), ["Designer", "Engineer"])
-        // The Scroll through groups board: Infra's two engineers keep their names.
-        XCTAssertEqual(shortNames(["Infra: Engineer", "Engineer", "Ops"], group: "Infra"), ["Infra: Engineer", "Engineer", "Ops"])
-    }
-
-    func testRollUpSaysEachOnItsOwnAndBothWhereBothApply() {
-        XCTAssertEqual(BotRollUp([BotFact(id: "a", waiting: true), BotFact(id: "b")]).spoken, "needs you")
-        XCTAssertEqual(BotRollUp([BotFact(id: "a", unread: true)]).spoken, "unread")
-        XCTAssertEqual(BotRollUp([BotFact(id: "a", waiting: true), BotFact(id: "b", unread: true)]).spoken, "needs you, unread")
-        XCTAssertEqual(BotRollUp([BotFact(id: "a", working: true)]).spoken, "")
-    }
-
-    func testFoldsAreKeptPerKeyAndOpenedFromOutside() throws {
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "bot-folds-\(UUID())"))
-        var raw = BotFolds.with("", "wain", collapsed: true)
-        raw = BotFolds.with(raw, "chatale ai", collapsed: true)
-        raw = BotFolds.with(raw, "wain", collapsed: true)
-        XCTAssertEqual(BotFolds.parse(raw), ["chatale ai", "wain"])
-        defaults.set(raw, forKey: BotFolds.key)
-        BotFolds.open(" Wain ", in: defaults)
-        XCTAssertEqual(BotFolds.parse(defaults.string(forKey: BotFolds.key) ?? ""), ["chatale ai"])
-        BotFolds.open(nil, in: defaults)
-        XCTAssertEqual(BotFolds.parse(defaults.string(forKey: BotFolds.key) ?? ""), ["chatale ai"])
-    }
-
-    func testBotGroupDecodesAndOlderServersReadUngrouped() throws {
-        let json = #"[{"id":"a","name":"Wain: QA","path":"/a","group":"Wain"},{"id":"b","name":"B","path":"/b"}]"#
+    func testBotSpaceUsesExactNamesAndIgnoresLegacyGroups() throws {
+        let json = #"[{"id":"a","name":"Work: QA","path":"/a","group":"Work","order":2},{"id":"b","name":"B","path":"/b","space":"Work","order":1}]"#
         let bots = try JSONDecoder().decode([Bot].self, from: Data(json.utf8))
-        XCTAssertEqual(bots.map(\.group), ["Wain", nil])
-        let welcome = try JSONDecoder().decode(Welcome.self, from: Data(#"{"botGroups":1}"#.utf8))
-        XCTAssertEqual(welcome.botGroups, 1)
-        XCTAssertNil(try JSONDecoder().decode(Welcome.self, from: Data("{}".utf8)).botGroups)
+        XCTAssertEqual(bots.map(\.space), [nil, "Work"])
+        XCTAssertEqual(bots.map(\.order), [2, 1])
+        XCTAssertEqual(bots.filter { $0.isInSpace("work") }.map(\.name), ["Work: QA"])
+        XCTAssertEqual(bots.filter { $0.isInSpace("") }.map(\.id), ["a", "b"])
+        let old = try JSONDecoder().decode(Welcome.self, from: Data(#"{"botGroups":1}"#.utf8))
+        XCTAssertNil(old.botSpaces)
     }
 
     /// New bot's templates (#202): the server it said, on the machine of the bot made last on any device,
@@ -344,5 +274,12 @@ final class RoutineLabelTests: XCTestCase {
         XCTAssertEqual(name, "Morning PR sweep")
         XCTAssertEqual(ts, "2026-11-27T09:01:00Z")
         XCTAssertEqual(botItems(try events(lines)).map(\.id), ["a", "b"], "with no routine runs held, no label")
+    }
+
+    func testATailnetAddressIsKnownByItsHostAlone() {
+        XCTAssertTrue(tailnetOnly("wss://box.tail1a2b.ts.net"))
+        XCTAssertTrue(tailnetOnly("https://Box.tail1a2b.TS.NET:443/"))
+        XCTAssertFalse(tailnetOnly("wss://a.relay.wainhq.com"))
+        XCTAssertFalse(tailnetOnly("wss://ts.net.example.com"))
     }
 }

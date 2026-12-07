@@ -169,8 +169,8 @@ struct Welcome: Decodable {
     let app: Bool?
     /// Its sessions' browsers can be watched and driven (#168); absent from a server to update.
     let liveBrowser: Int?
-    /// Its bots take a group (`set_bot_group`, #183); absent from a server to update.
-    let botGroups: Int?
+    /// Its bots can be assigned to a space, absent on older servers.
+    let botSpaces: Int?
     /// `get_integrations` names the Linear workspace and an issue link may open on the issue screen (#191).
     let issueLinks: Int?
     /// It makes a bot from a template (`create_template_bot`, #192); absent from a server to update.
@@ -178,12 +178,59 @@ struct Welcome: Decodable {
     /// It decides every alert and keeps the reader's switches and chats' own settings (#224):
     /// `notify_state`, `set_notify_toggles`, `set_chat_notify`, followed on `notify_changed`.
     var alerts: Int? = nil
+    /// Its sessions have terminals, reached over the `terminal_*` commands (#270, #271).
+    var terminals: Int? = nil
 
     /// The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too.
     var isApp: Bool { app ?? (dictation == true) }
 
     /// Wain on a Mac, whose server follows the app's own updates.
     var macApp: Bool { isApp && release == nil && dev != true }
+}
+
+struct CodexApproval: Codable, Hashable {
+    let review: Bool?
+    let effective: String?
+    let reviewing: Bool
+    let reason: String?
+    let notice: Bool
+}
+
+struct CodexApprovalOptions: Decodable {
+    let effective: String?
+    let reviewing: Bool
+    let reason: String?
+    let autoAllowed: Bool
+    let manualAllowed: Bool
+    let legacyHost: Bool?
+
+    static func unavailable(_ message: String) -> Self {
+        let legacy = message == "unknown command codex_approval_options"
+        return Self(effective: legacy ? "auto" : nil, reviewing: false,
+                    reason: legacy ? "Update Wain on this host to check whether Codex can review approvals." : message,
+                    autoAllowed: legacy, manualAllowed: legacy, legacyHost: legacy)
+    }
+
+    static func keepsLegacyAuto(_ choice: Bool?, error message: String) -> Bool {
+        choice == false && message == "unknown command set_codex_approval"
+    }
+
+    func allows(_ mode: String) -> Bool {
+        switch mode {
+        case "approveForMe": reviewing
+        case "auto": effective != nil && autoAllowed
+        case "manual": effective != nil && manualAllowed
+        default: true
+        }
+    }
+
+    func reviewForStart(mode: String, requested: JSON?) throws -> JSON? {
+        let permitted = requested == .bool(true) ? effective != nil : allows(mode)
+        guard permitted else {
+            throw WainError(reason ?? "This host has no confirmed workspace permission mode.")
+        }
+        return legacyHost == true ? nil : requested
+    }
 }
 
 /// One index entry. Fields the phone does not read are left undecoded, so a
@@ -198,6 +245,7 @@ struct SessionItem: Codable, Hashable {
     let model: String
     let effort: String?
     let permissionMode: String
+    var codexApproval: CodexApproval? = nil
     let fast: Bool?
     var status: String
     var modified: String
@@ -219,9 +267,20 @@ struct SessionItem: Codable, Hashable {
     let routineRun: String?
     /// A lazy fork the CLI has not carried out yet: it has run no turn, so there is nothing to mark unread.
     let forkFrom: String?
+    /// When the server sends `continue` after a usage limit resets, RFC3339; cleared by any send.
+    let continueAt: String?
+    /// The reader cancelled that continue, kept so it can be turned back on.
+    let continueOff: Bool?
+    /// A server restart cut the turn off, and `continueAt` is its resume rather than a usage limit's.
+    let cut: Cut?
 
     var busy: Bool { status == "in_progress" }
     var project: String { (projectPath as NSString).lastPathComponent }
+}
+
+/// A restart's cut on an index entry; only that there was one is read.
+struct Cut: Codable, Hashable {
+    let at: String
 }
 
 /// A bot task's need: drawn only while written after the task last moved.
@@ -244,8 +303,10 @@ struct Bot: Codable, Hashable {
     var greeting: [String]? = nil
     /// Its place in the list, set by dragging it in the desktop sidebar; absent while unplaced.
     var order: Int? = nil
-    /// The group it is filed under (#183), matched in any case; absent where ungrouped or from a server before groups.
-    var group: String? = nil
+    var space: String? = nil
+
+    /// Unassigned bots appear in every space.
+    func isInSpace(_ scope: String) -> Bool { scope.isEmpty || space == nil || space == scope }
     /// When it was made, which picks the machine New bot's templates go to; absent from a server before it said.
     var created: String? = nil
     /// The template it was made from (#192), as `wain bot new --template` names it.
@@ -459,6 +520,8 @@ struct Sharing: Decodable {
         let name: String
         /// The Wain Cloud machine this is (#256), by its `cloud_machines` id: a task's own, never offline.
         var cloud: String? = nil
+        /// A bot's own Cloud machine (#258): drawn as that bot's, never offered for a task.
+        var bot: Bool? = nil
     }
     let on: Bool
     let machines: [Machine]
@@ -573,6 +636,22 @@ struct SendOutcome: Decodable {
     let queued: Queued?
 }
 
+/// One of `list_slash_commands`' answer: what `/` offers in a session.
+struct SlashCommand: Decodable, Hashable {
+    let name: String
+    let description: String
+    /// What the command takes after its name, `<model>`; empty for most.
+    let argumentHint: String?
+    let aliases: [String]?
+}
+
+/// One of `search_files`' answer: a path in the project, its name split from its folder.
+struct FileMatch: Decodable, Hashable {
+    let path: String
+    let name: String
+    let dir: String
+}
+
 struct Queued: Decodable, Hashable {
     let id: String
     let text: String
@@ -599,6 +678,57 @@ struct AgentEvent: Decodable, Identifiable {
     /// Set on a subagent's own events, which the chat does not draw.
     let subagent: JSON?
     let payload: Payload
+    /// The routine a bot's chat draws as its prompt (#258): a run reporting back, or a
+    /// notice of one Wain Cloud skipped. Kept off `Payload` so no pattern on it moves.
+    var routine: RoutineNote? = nil
+
+    /// A card's place in a list: names asked together share their group's, so the card keeps
+    /// what its rows hold when its first one is answered elsewhere.
+    var slot: String { if case .secretRequested(let r) = payload, let g = r.group { g } else { id } }
+}
+
+extension AgentEvent {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        id = try c.decode(String.self, forKey: "id")
+        sessionId = try c.decode(String.self, forKey: "sessionId")
+        ts = try c.decodeIfPresent(String.self, forKey: "ts")
+        harness = try c.decodeIfPresent(String.self, forKey: "harness")
+        subagent = try c.decodeIfPresent(JSON.self, forKey: "subagent")
+        payload = try c.decode(Payload.self, forKey: "payload")
+        routine = (try? c.decode(RoutineCarrier.self, forKey: "payload"))?.note
+    }
+}
+
+/// A routine by what a bot's chat draws of it.
+struct RoutineNote: Decodable, Hashable {
+    let name: String
+    let prompt: String
+}
+
+/// Where a payload names a routine: a notice's own `routine`, or a report's `from` once the
+/// server writes the routine's prompt there.
+private struct RoutineCarrier: Decodable {
+    struct From: Decodable {
+        let routine: Bool?
+        let prompt: String?
+        let title: String?
+    }
+    let routine: RoutineNote?
+    let from: From?
+
+    var note: RoutineNote? {
+        if let routine { return routine }
+        guard let from, from.routine == true, let prompt = from.prompt else { return nil }
+        return RoutineNote(name: from.title ?? "Routine", prompt: prompt)
+    }
+}
+
+/// A session's cards with names asked together listed once, at the group's first open ask, so a
+/// list keyed on `slot` keeps one card, and what its rows hold, as rows are answered elsewhere.
+func oneCardEach(_ cards: [AgentEvent]) -> [AgentEvent] {
+    var seen = Set<String>()
+    return cards.filter { seen.insert($0.slot).inserted }
 }
 
 struct PermissionOption: Decodable, Hashable {
@@ -654,6 +784,8 @@ struct SecretRequest: Decodable, Hashable {
     let bot: Bool?
     /// Set in a bot's chat: the task on another machine the card answers.
     let task: SecretTask?
+    /// Shared by the names one `wain secret request` asked together, which draw as one card.
+    let group: String?
 }
 
 /// The task on another machine a bot's secret card answers.
@@ -890,9 +1022,17 @@ enum Payload: Decodable {
     case restartCut(RestartCut)
     /// A Cloud machine's GitHub access stopped (#254), logged once per reason.
     case cloudGitHubLost(CloudGitHubLost)
+    /// A Cloud task's agent was signed in on its machine for its first prompt (#257): the
+    /// harness alone, never anything of the sign-in.
+    case agentSignedIn(harness: String)
     /// A bot set or cleared a chat's own notification setting (#224), logged where the reader asked.
     case notifySet(NotifySet)
+    /// The agent ran a command in one of the session's terminals (#270), and how it ended.
+    case terminalCommand(commandId: String, terminalId: String, terminal: String, command: String)
+    case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool)
     case error(String)
+    /// A line Wain wrote into the chat: a Wain Cloud bot's machine posts its lines this way (#258).
+    case notice(String)
     case other(String)
 
     /// A payload whose shape moved decodes as `.other` rather than failing the
@@ -953,6 +1093,8 @@ enum Payload: Decodable {
                 self = .subagentCompleted(agentId: (try? c.decode(String.self, forKey: "agentId")) ?? "")
             case "error":
                 self = .error(try c.decode(String.self, forKey: "message"))
+            case "notice":
+                self = .notice(try c.decode(String.self, forKey: "text"))
             case "merge_card":
                 self = .mergeCard(try MergeCard(from: decoder))
             case "issue_card":
@@ -987,8 +1129,19 @@ enum Payload: Decodable {
                 self = .restartCut(try RestartCut(from: decoder))
             case "cloud_github_lost":
                 self = .cloudGitHubLost(try CloudGitHubLost(from: decoder))
+            case "agent_signed_in":
+                self = .agentSignedIn(harness: try c.decode(String.self, forKey: "harness"))
             case "notify_set":
                 self = .notifySet(try NotifySet(from: decoder))
+            case "terminal_command":
+                self = .terminalCommand(commandId: try c.decode(String.self, forKey: "commandId"),
+                                        terminalId: try c.decode(String.self, forKey: "terminalId"),
+                                        terminal: (try? c.decode(String.self, forKey: "terminal")) ?? "Terminal",
+                                        command: try c.decode(String.self, forKey: "command"))
+            case "terminal_command_ended":
+                self = .terminalCommandEnded(commandId: try c.decode(String.self, forKey: "commandId"),
+                                             exitCode: try? c.decodeIfPresent(Int.self, forKey: "exitCode"),
+                                             stopped: (try? c.decode(Bool.self, forKey: "stopped")) ?? false)
             default:
                 self = .other(type)
             }
@@ -1101,4 +1254,10 @@ struct CloudGitHubLost: Decodable, Hashable {
     let repo: String
     let reason: String
     let message: String
+}
+
+extension BotAvatar {
+    /// As `create_bot`, `edit_bot` and `start_cloud_bot` take it. Here, not beside the type,
+    /// since the alert extension compiles BotAvatar.swift without the wire.
+    var json: JSON { .object(["shape": .string(shape), "hue": .number(hue)]) }
 }

@@ -34,7 +34,7 @@ const server = (name: string): ServerInfo => ({
   cloud: false,
   via: null,
   liveBrowser: false,
-  botGroups: false, botTemplates: false, alerts: false, kind: "boat", cloudMachine: null, cloudListedAt: null,
+  botSpaces: false, botTemplates: false, alerts: false, kind: "boat", cloudBot: false, cloudMachine: null, cloudListedAt: null,
 });
 
 const CASES: { title: string; name: string; seconds: number; refused?: string }[] = [

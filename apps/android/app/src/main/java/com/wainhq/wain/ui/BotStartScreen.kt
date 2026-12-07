@@ -49,7 +49,6 @@ import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
-import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.botChat
 import com.wainhq.wain.wire.Bot
@@ -79,8 +78,6 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
     var failed by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
     val connected = store.serverState[server] == ConnState.Connected
-    // Opened from anywhere outside the list, so back finds its group open.
-    LaunchedEffect(bot.id) { groupKey(bot.group)?.let { store.collapseGroup(it, false) } }
 
     // A chat that opened meanwhile (another client wrote first) takes this page's place.
     val chat = store.botChat(server, bot).lastOrNull()
@@ -101,10 +98,12 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
                 val models = store.models(server, harness)
                 val model = Picks.defaultModel[harness].orEmpty().let { want -> models.firstOrNull { it.id == want } ?: models.firstOrNull() }
                 val id = UUID.randomUUID().toString()
-                val reply = store.call(server, "send_msg", jsonOf(
+                val reply = store.sendNewTask(server, jsonOf(
                     "sessionId" to id, "prompt" to words, "attachmentPaths" to emptyList<String>(),
                     "harness" to harness, "model" to (model?.id ?: ""), "effort" to model?.let { m: Model -> Picks.usableEffort(m, null) },
-                    "permissionMode" to Picks.stanceFor(harness, "auto"), "fast" to false, "cwd" to bot.path,
+                    "permissionMode" to Picks.stanceFor(harness, "auto"),
+                    "codexAutoReview" to if (harness == "codex") true else null,
+                    "fast" to false, "cwd" to bot.path,
                     "branch" to null, "useWorktree" to false, "worktreeName" to null, "baseRef" to null, "isNewSession" to true,
                     *sentFrom(),
                 ))
@@ -124,7 +123,7 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
             BotTitle(bot, Modifier.weight(1f, fill = false)) { editing = true }
             Spacer(Modifier.weight(1f))
-            BotGroupButton(server, bot)
+            BotActionsButton(server, bot)
             Spacer(Modifier.width(4.dp))
         }
         Column(

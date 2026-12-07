@@ -1,5 +1,7 @@
 package com.wainhq.wain.ui
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,10 +52,12 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wainhq.wain.model.Assist
 import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
@@ -63,9 +68,12 @@ import com.wainhq.wain.store.botSend
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.rememberedModel
+import com.wainhq.wain.store.setAutoContinue
 import com.wainhq.wain.store.usagePercent
 import com.wainhq.wain.voice.Dictation
 import com.wainhq.wain.voice.Dictations
+import com.wainhq.wain.wire.CodexApprovalOptions
+import com.wainhq.wain.wire.parseDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -87,6 +95,7 @@ fun ReplyDock(key: SessionKey) {
     var sending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf<String?>(null) }
     var sheet by remember { mutableStateOf(false) }
+    var codexOptions by remember(key) { mutableStateOf<CodexApprovalOptions?>(null) }
     // Tagged with the agent they were read for, so a pick is never judged against the last agent's list.
     var modelsOf by remember { mutableStateOf("" to emptyList<Model>()) }
     var agents by remember { mutableStateOf(emptyList<com.wainhq.wain.model.AgentAvailability>()) }
@@ -146,10 +155,39 @@ fun ReplyDock(key: SessionKey) {
     }
 
     val bot = store.bot(key)
-    val stance = Picks.stanceFor(harness, picks.stance ?: item.permissionMode)
+    val approval = item.codexApproval.takeIf { harness == "codex" && !moving }
+    val stance = picks.stance ?: when {
+        approval?.reviewing == true -> "approveForMe"
+        else -> approval?.effective ?: item.permissionMode
+    }
+    LaunchedEffect(key, harness, sheet) {
+        if (harness == "codex" && sheet) codexOptions = store.codexApprovalOptions(key.server, item.cwd)
+    }
+    fun setReview(choice: Boolean?) {
+        scope.launch {
+            try {
+                store.setCodexApproval(key, choice)
+                if (choice != null) picks = picks.copy(stance = null)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                failed = error.message
+            }
+        }
+    }
     notice?.let { Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)) { CloudNoticeCard(it) } }
     // A deleted task's machine is gone with everything on it: nothing left to send to.
     if (notice?.deleted != true) Column(Modifier.alpha(if (away) 0.4f else 1f)) {
+        if (approval?.notice == true) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(12.dp)) {
+                Text("This session switched from Auto to Approve for me.", style = Wain.Font.body)
+                androidx.compose.material3.TextButton(
+                    onClick = { setReview(false) }, enabled = !item.busy && codexOptions?.allows("auto") != false,
+                ) { Text("Switch to Auto") }
+                androidx.compose.material3.TextButton(onClick = { setReview(null) }) { Text("Close") }
+            }
+        }
         if (moving) Row(Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AgentMark(harness, 13.dp)
             Text(
@@ -157,6 +195,12 @@ fun ReplyDock(key: SessionKey) {
                 style = Wain.Font.footnote.copy(fontWeight = FontWeight.Medium),
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
+        }
+        else item.continueAt?.let { at ->
+            AutoContinue(at, item.continueOff == true, item.cut != null) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                store.setAutoContinue(key, it)
+            }
         }
         failed?.let {
             Text("Couldn't send. ${sentence(it)}", Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp).clickable { failed = null },
@@ -173,13 +217,14 @@ fun ReplyDock(key: SessionKey) {
             send = ::send,
             stop = { store.interrupt(key) },
             focus = focus,
+            assist = AssistSource(key.server, item.cwd, harness, files = bot == null),
         ) {
             ComposerChip(
                 model?.label ?: modelId.ifEmpty { Picks.agentLabels[harness] ?: harness },
                 effort?.let { Picks.effortLabels[it] ?: it },
                 store.usagePercent(key, harness),
             ) { sheet = true }
-            if (Picks.offersStances(harness)) ComposerChip(Picks.stances.firstOrNull { it.first == stance }?.second ?: "Auto") { sheet = true }
+            if (Picks.offersStances(harness)) ComposerChip(Picks.stanceLabel(stance)) { sheet = true }
         }
     }
 
@@ -187,7 +232,7 @@ fun ReplyDock(key: SessionKey) {
     val choices = agents.filter { it.available }.map { it.harness }.let { up -> if (item.harness in up) up else listOf(item.harness) + up }
     val context = LocalContext.current
     if (sheet) ThisTaskSheet(harness, item.harness, item.busy, choices, models, modelId, effort,
-        picks.stance ?: item.permissionMode, picks.fast ?: item.fast ?: false,
+        stance, picks.fast ?: item.fast ?: false, codexOptions,
         onAgent = { to ->
             // Back on its own agent is no move; another starts on the model last started a task on here.
             if (to == item.harness) store.botState.unsent.remove(key)
@@ -195,8 +240,53 @@ fun ReplyDock(key: SessionKey) {
             picks = picks.copy(model = null, effort = null)
         },
         onModel = { picks = picks.copy(model = it, effort = null) },
-        onEffort = { picks = picks.copy(effort = it) }, onStance = { picks = picks.copy(stance = it) },
+        onEffort = { picks = picks.copy(effort = it) }, onStance = { mode ->
+            if (!moving && harness == "codex" && (mode == "auto" || mode == "approveForMe")) {
+                setReview(mode == "approveForMe")
+            } else picks = picks.copy(stance = mode)
+        },
         onFast = { picks = picks.copy(fast = it) }) { sheet = false }
+}
+
+/**
+ * The `continue` the server sends once the usage limit resets, and its switch: Cancel turns it
+ * off, and the line stays as the way back on until it goes out. Never holds a send back; any send
+ * drops the schedule. `cut` is a restart's resume instead, whose time is only a slot in the
+ * restart's stagger. The desktop's `AutoContinueNotice`.
+ */
+@Composable
+private fun AutoContinue(at: String, off: Boolean, cut: Boolean, toggle: (Boolean) -> Unit) {
+    val time = parseDate(at)?.let { Assist.resetTime(it) } ?: return
+    val edge = Modifier.padding(horizontal = 12.dp)
+    if (off) {
+        Row(
+            edge.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.sm)).clickable(onClickLabel = "Turn auto-continue back on") { toggle(true) }
+                .padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(Modifier.height(20.dp), contentAlignment = Alignment.Center) { Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp), tint = Wain.text) }
+            Text(if (cut) "Resume" else "Continue when limit resets", style = Wain.Font.pill)
+        }
+        return
+    }
+    val line = @Composable { m: Modifier ->
+        Row(m, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.height(20.dp), contentAlignment = Alignment.Center) { Orb(OrbKind.Waiting, 18.dp) }
+            Text(if (cut) "Resuming after a restart…" else "Continues automatically at $time", style = Wain.Font.subhead)
+        }
+    }
+    val cancel = @Composable { m: Modifier ->
+        Box(m.heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.sm)).clickable(onClickLabel = "Cancel auto-continue") { toggle(false) },
+            contentAlignment = Alignment.CenterStart) { Text("Cancel", style = Wain.Font.pill) }
+    }
+    // At a large font the words take the width they need and Cancel goes under them.
+    if (LocalDensity.current.fontScale >= 1.5f) Column(edge.fillMaxWidth().padding(start = 16.dp, top = 8.dp)) {
+        line(Modifier.fillMaxWidth())
+        cancel(Modifier.padding(end = 12.dp))
+    } else Row(edge.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        line(Modifier.weight(1f))
+        cancel(Modifier.padding(start = 12.dp, end = 4.dp))
+    }
 }
 
 /**
@@ -210,7 +300,7 @@ fun ReplyDock(key: SessionKey) {
 @Composable
 private fun ThisTaskSheet(
     harness: String, own: String, busy: Boolean, agents: List<String>, models: List<Model>, model: String,
-    effort: String?, stance: String, fast: Boolean, onAgent: (String) -> Unit,
+    effort: String?, stance: String, fast: Boolean, codexOptions: CodexApprovalOptions?, onAgent: (String) -> Unit,
     onModel: (String) -> Unit, onEffort: (String) -> Unit, onStance: (String) -> Unit, onFast: (Boolean) -> Unit, dismiss: () -> Unit,
 ) {
     val picked = models.firstOrNull { it.id == model }
@@ -222,7 +312,7 @@ private fun ThisTaskSheet(
             ModelLibrary(models, harness) { library = false }
             return@ModalBottomSheet
         }
-        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
             Text("This task", style = Wain.Font.title)
             val locked = { c: String -> Picks.lockedMidTurn(harness, c, busy) }
             if (offersAgents) Section("Agent", false) {
@@ -257,7 +347,9 @@ private fun ThisTaskSheet(
             if (Picks.offersStances(harness)) {
                 Section("Permissions", locked("stance")) {
                     Column(Modifier.clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised)) {
-                        for ((mode, label) in Picks.stances.filter { Picks.honours(harness, it.first) }) {
+                        if (harness == "codex") {
+                            CodexPermissionRows(stance, codexOptions, onStance, locked("stance"))
+                        } else for ((mode, label) in Picks.stances.filter { Picks.honours(harness, it.first) }) {
                             Row(Modifier.fillMaxWidth().clickable { onStance(mode) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(label, Modifier.weight(1f), style = Wain.Font.body)
                                 if (mode == Picks.stanceFor(harness, stance)) Icon(Icons.Filled.Check, null, Modifier.size(18.dp), tint = Wain.text)

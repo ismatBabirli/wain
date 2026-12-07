@@ -1,6 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowUpFromLine, Bot, Check, ChevronDown, Copy, ExternalLink, MoreHorizontal, Plus, RotateCw } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type SVGProps } from "react";
 
 import PairPhoneDialog from "@/components/PairPhoneDialog";
 import CommandChip from "@/components/settings/CommandChip";
@@ -13,13 +13,23 @@ import {
   Note,
   Notes,
   RowIconButton,
-  RowToggle,
   SettingsCard,
   SettingsSection,
   TitleChip,
 } from "@/components/settings/SettingsCard";
 import ServerSetupDialog from "@/components/settings/ServerSetupDialog";
+import TailscaleSetup, { TailscaleChoice, TailscaleGuideNote } from "@/components/settings/TailscaleSetup";
 import { SpaceNameField } from "@/components/settings/SpacesSettings";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -41,13 +51,15 @@ import {
 import { Input } from "@/components/ui/input";
 import Spinner from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { PhoneIcon, RemoteIcon, ShareIcon } from "@/components/WainIcons";
+import { CloudIcon, PhoneIcon, RemoteIcon, ShareIcon, TailscaleIcon } from "@/components/WainIcons";
 import { useCopied } from "@/hooks/useCopied";
 import { useRemoteAccess, useServerOrgs } from "@/hooks/useServerOrgs";
 import { boatAsleep, resumeBoat } from "@/lib/boat";
+import { sizeLabel } from "@/lib/cloud";
+import { botAsks } from "@/lib/cloudBots";
 import { relativeTime } from "@/lib/format";
-import { MACHINE } from "@/lib/platform";
-import { connectsVia, orgsOf, reasonOf, sameHost, serverCards, type OrgFilter } from "@/lib/serverOrgs";
+import { DEVICE, MACHINE } from "@/lib/platform";
+import { connectsVia, orgsOf, reasonOf, sameHost, serverCards, TAILNET_ONLY, type OrgFilter } from "@/lib/serverOrgs";
 import { serverName, useLocalServer, useServers } from "@/lib/servers";
 import { invoke, listen, LOCAL, type ServerId } from "@/lib/transport";
 import { unfinishedWarning } from "@/lib/serverCache";
@@ -60,7 +72,9 @@ import type {
   LinkedOrg,
   LinkState,
   Pairing,
+  RemoteAccess,
   ServerInfo,
+  ServerKind,
   Stage,
 } from "@/types/events";
 
@@ -145,14 +159,21 @@ export default function ServersSettings() {
   const local = useLocalServer();
   // A relayed machine is its own server's to add and remove.
   const servers = all.filter((s) => !s.cloud && !s.via);
+  // A bot's own Cloud machine (#258) links to no org: it is its org's by
+  // being billed there, and takes a row on that org's card.
+  const machines = servers.filter((s) => !s.cloudBot);
   const links = useServerOrgs([
     { id: LOCAL, connected: local?.status === "connected" },
-    ...servers.map((s) => ({ id: s.id, connected: s.status === "connected" })),
+    ...machines.map((s) => ({ id: s.id, connected: s.status === "connected" })),
   ]);
+  const orgOf = (id: ServerId): LinkedOrg | null => {
+    const billed = servers.find((s) => s.id === id && s.cloudBot)?.cloudMachine?.org;
+    return billed ? { ...billed, slug: "" } : links.orgOf(id);
+  };
   const ids = [LOCAL, ...servers.map((s) => s.id)];
-  const orgs = orgsOf(ids.map(links.orgOf), links.orgOf(LOCAL)?.id);
+  const orgs = orgsOf(ids.map(orgOf), links.orgOf(LOCAL)?.id);
   const [filter, setFilter] = useState<OrgFilter>("all");
-  const page = serverCards(ids, links.orgOf, orgs, filter);
+  const page = serverCards(ids, orgOf, orgs, filter);
   const site = links.site ?? DEFAULT_SITE;
 
   const [adding, setAdding] = useState(false);
@@ -246,6 +267,7 @@ export default function ServersSettings() {
         />
       );
     const server = servers.find((s) => s.id === id)!;
+    if (server.cloudBot) return <BotMachineRow key={id} server={server} />;
     const connected = server.status === "connected";
     const state = updates[server.id] ?? {};
     return (
@@ -351,10 +373,13 @@ export default function ServersSettings() {
             <SettingsCard key="all">{group.items.map(row)}</SettingsCard>
           ),
         )}
-        {servers.length > 0 && <ShareServersCard />}
+        {machines.length > 0 && <ShareServersCard />}
         <Notes>
           <Note>Shared servers go down when the server sharing them is off.</Note>
           <Note>You can also ask your bot to add servers.</Note>
+          <Note>
+            <TailscaleGuideNote />
+          </Note>
         </Notes>
       </div>
 
@@ -401,6 +426,34 @@ export default function ServersSettings() {
         />
       )}
     </>
+  );
+}
+
+/// A bot's own Cloud machine: awake or paused at its size, and its bot's
+/// chat or delete from the menu, since the machine goes with the bot.
+function BotMachineRow({ server }: { server: ServerInfo }) {
+  const machine = server.cloudMachine;
+  const awake = machine?.phase === "awake";
+  const phase = machine ? machine.phase.charAt(0).toUpperCase() + machine.phase.slice(1) : null;
+  return (
+    <CardRow
+      icon={
+        <IconTile status={awake ? "connected" : "disconnected"}>
+          <CloudIcon />
+        </IconTile>
+      }
+      title={server.name}
+      detail={phase && machine && <span className="tabular-nums">{`${phase} · ${sizeLabel(machine.size)}`}</span>}
+    >
+      <RowMenu name={server.name}>
+        <DropdownMenuItem className="text-ui" onSelect={() => botAsks.emit({ server: server.id })}>
+          Open chat
+        </DropdownMenuItem>
+        <DropdownMenuItem className="text-ui text-destructive" onSelect={() => botAsks.emit({ server: server.id, delete: true })}>
+          Delete bot…
+        </DropdownMenuItem>
+      </RowMenu>
+    </CardRow>
   );
 }
 
@@ -536,74 +589,211 @@ function MoveTo({ menu }: { menu: OrgMenu }) {
   );
 }
 
+type Way = "relay" | "tailscale";
+// Tailscale first: the row's order, Cancel then Tailscale then Wain relay.
+const WAYS: { value: Way; label: string; Icon: (props: SVGProps<SVGSVGElement>) => React.JSX.Element }[] = [
+  { value: "tailscale", label: "Tailscale", Icon: TailscaleIcon },
+  { value: "relay", label: "Wain relay", Icon: RemoteIcon },
+];
+const wayLabel = (way: Way) => WAYS.find((w) => w.value === way)!.label;
+
 /// Remote and Connect a device: the same two controls on This Mac and on
-/// every server that answers Remote access. Turning Remote on opens Pair a
-/// phone, since pairing one is what it is mostly turned on for.
-function RemoteControls({
+/// every server that answers Remote access. Turning Remote on asks which way
+/// in first, and turning it off asks too; either question takes over the
+/// row's controls, so this hands back that as well as the controls. Picking
+/// a way opens Pair a phone, since pairing one is what Remote is mostly
+/// turned on for.
+function useRemoteControls({
   server,
   connected,
+  machine,
   onPair,
   reachedAt = null,
 }: {
   server: ServerId;
   connected: boolean;
+  machine: ServerKind | null;
   onPair: () => void;
   /// The address this app connects to the server by, where that is not SSH.
   reachedAt?: string | null;
-}) {
+}): { controls: ReactNode; takeover: ReactNode; line: ReactNode } {
   const [remote, setRemote] = useRemoteAccess(server, connected);
-  const [asking, setAsking] = useState(false);
-  if (!connected || !remote) return null;
-  // Reached through its own relay, turning Remote off withdraws the only route
-  // in, and the saved setting keeps it off across restarts: asked first.
+  const [picking, setPicking] = useState(false);
+  const [confirmingOff, setConfirmingOff] = useState(false);
+  // The way a switch asks about, before Remote comes on over it.
+  const [switching, setSwitching] = useState<Way | null>(null);
+  if (!connected || !remote) return { controls: null, takeover: null, line: null };
+  // While off, the way last served on: the server keeps it for the next on.
+  const way: Way = remote.tailscale ? "tailscale" : "relay";
+  // A server from before Tailscale sends no `tailscale` and drops it from a
+  // switch, so picking Tailscale there would start the relay instead.
+  const speaksTailscale = (remote as Partial<RemoteAccess>).tailscale !== undefined;
+  // Never on there, nothing can have connected, so a switch has nothing to warn of.
+  const used = (remote as Partial<RemoteAccess>).used ?? true;
+  // Reached through its own Remote address, turning Remote off withdraws the
+  // only route in, and the saved setting keeps it off across restarts.
   const cutsOff = remote.on && !!reachedAt && !!remote.address && sameHost(reachedAt, remote.address);
-  if (asking)
-    return (
-      <CancelOrConfirm
-        verb="Turn off"
-        autoFocus
-        onCancel={() => setAsking(false)}
-        onConfirm={() => {
-          setAsking(false);
-          setRemote(false);
-        }}
-      >
-        <span className="text-xs text-muted-foreground">This drops Wain's connection to it.</span>
-      </CancelOrConfirm>
-    );
-  const toggle = () => {
-    if (cutsOff) return setAsking(true);
-    setRemote(!remote.on);
-    if (!remote.on) onPair();
+  const turnOn = (to: Way) => {
+    setRemote(true, to === "tailscale");
+    onPair();
   };
+
+  if (confirmingOff) {
+    const keep = () => setConfirmingOff(false);
+    return {
+      controls: null,
+      takeover: (
+        <TurnOffInPlace
+          onKeep={keep}
+          onTurnOff={() => {
+            keep();
+            setRemote(false);
+          }}
+        />
+      ),
+      line: cutsOff ? <p>This drops Wain's connection to it.</p> : null,
+    };
+  }
+  if (picking)
+    return {
+      controls: null,
+      takeover: (
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+          <Button autoFocus variant="ghost" size="sm" onClick={() => setPicking(false)}>
+            Cancel
+          </Button>
+          {WAYS.filter((w) => w.value === "relay" || speaksTailscale).map(({ value, label, Icon }) => {
+            const pick = () => {
+              setPicking(false);
+              if (value === way || !used) turnOn(value);
+              else setSwitching(value);
+            };
+            return value === "tailscale" ? (
+              <TailscaleChoice key={value} icon={<Icon />} machine={machine} onPick={pick} />
+            ) : (
+              <Button key={value} variant="outline" size="sm" className="pl-2" onClick={pick}>
+                <Icon />
+                {label}
+              </Button>
+            );
+          })}
+        </div>
+      ),
+      line: null,
+    };
+  return {
+    controls: (
+      <>
+        <RowIconButton
+          label="Remote"
+          tip={remote.on ? wayLabel(way) : "Remote · Off"}
+          pressed={remote.on}
+          onClick={() => (remote.on ? setConfirmingOff(true) : setPicking(true))}
+        >
+          {remote.on && way === "tailscale" ? <TailscaleIcon /> : <RemoteIcon />}
+        </RowIconButton>
+        <RowIconButton label="Connect a device" onClick={onPair}>
+          <PhoneIcon />
+        </RowIconButton>
+        <SwitchConfirm
+          to={switching}
+          from={way}
+          onClose={() => setSwitching(null)}
+          onSwitch={() => {
+            if (switching) turnOn(switching);
+            setSwitching(null);
+          }}
+        />
+      </>
+    ),
+    takeover: null,
+    line: null,
+  };
+}
+
+/// Remote's own spot asking before it goes off: Cancel, then a red Turn off.
+/// Escape, Cancel or a click anywhere else keeps it on.
+function TurnOffInPlace({ onKeep, onTurnOff }: { onKeep: () => void; onTurnOff: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const keep = useRef(onKeep);
+  keep.current = onKeep;
+  useEffect(() => {
+    const away = (e: PointerEvent) => {
+      if (!box.current?.contains(e.target as Node)) keep.current();
+    };
+    // Captured and prevented: Settings' own Escape listener sits on the
+    // document too, registered first, and leaves the page on an unhandled one.
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      keep.current();
+    };
+    document.addEventListener("pointerdown", away, true);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      document.removeEventListener("pointerdown", away, true);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, []);
   return (
-    <>
-      <RowToggle on={remote.on} icon={<RemoteIcon />} label="Remote" onPress={toggle} />
-      <RowIconButton label="Connect a device" onClick={onPair}>
-        <PhoneIcon />
-      </RowIconButton>
-    </>
+    <div ref={box} className="min-w-0">
+      <CancelOrConfirm verb="Turn off Remote Access" autoFocus className="flex-wrap justify-end" onCancel={onKeep} onConfirm={onTurnOff} />
+    </div>
   );
 }
 
-/// "Remote over Wain relay" once Remote access has its address, for the end
-/// of a row's line.
+/// Asks before Remote comes on over the other way, whose address no device
+/// paired over the last way knows. The server keeps no list of paired
+/// devices, so this shows on every switch once Remote has been on there.
+function SwitchConfirm({
+  to,
+  from,
+  onClose,
+  onSwitch,
+}: {
+  to: Way | null;
+  /// The way devices last connected over.
+  from: Way;
+  onClose: () => void;
+  onSwitch: () => void;
+}) {
+  return (
+    <AlertDialog open={to !== null} onOpenChange={(open) => !open && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Switch to {wayLabel(to ?? from)}?</AlertDialogTitle>
+          <AlertDialogDescription>Devices connected over {wayLabel(from)} need the new QR or address.</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction onClick={onSwitch}>Switch</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/// "Remote over Wain relay" or "Remote over Tailscale" once Remote access has
+/// its address, for the end of a row's line.
 function useRemoteVia(server: ServerId, connected: boolean): string | null {
   const [remote] = useRemoteAccess(server, connected);
-  return connected && remote?.on && remote.address ? "Remote over Wain relay" : null;
+  return connected && remote?.on && remote.address ? `Remote over ${wayLabel(remote.tailscale ? "tailscale" : "relay")}` : null;
 }
 
 /// What Remote access is doing, while it is worth a line under the row:
-/// starting, or why it is not answering.
-function RemoteLine({ server, connected }: { server: ServerId; connected: boolean }) {
+/// starting, what Tailscale still wants, or why it is not answering.
+function RemoteLine({ server, connected, machine }: { server: ServerId; connected: boolean; machine: ServerKind | null }) {
   const [remote] = useRemoteAccess(server, connected);
   if (!connected || !remote?.on) return null;
   if (remote.error) return <span className="text-destructive">{remote.error}</span>;
   if (remote.address) return null;
+  // Keyed by the need, so a press still waiting on the last one leaves no spinner on the next.
+  if (remote.tailscale && remote.need) return <TailscaleSetup key={remote.need.kind} need={remote.need} server={server} machine={machine} />;
   return (
     <span className="inline-flex items-center gap-1.5">
       <Spinner className="size-3" />
-      Starting remote access. The first time takes about 30 seconds.
+      {/* Tailscale serves in a moment; the relay's first start makes keys and a certificate. */}
+      {remote.tailscale ? "Starting remote access" : "Starting remote access. The first time takes about 30 seconds."}
     </span>
   );
 }
@@ -646,6 +836,8 @@ function ThisMacRow({
   const connected = server?.status === "connected";
   const down = server?.status === "disconnected";
   const via = useRemoteVia(LOCAL, connected);
+  const machine = server?.kind ?? DEVICE;
+  const remote = useRemoteControls({ server: LOCAL, connected, machine, onPair });
   const detail = down ? (
     <span className="text-destructive">{server.error ?? `The server on this ${MACHINE} is not running.`}</span>
   ) : link?.pending ? (
@@ -664,6 +856,7 @@ function ThisMacRow({
       chip={server?.name && server.name !== serverName(LOCAL) ? `This ${MACHINE}` : undefined}
       detail={detail}
       confirm={confirming ? { verb: "Unlink", onCancel, onConfirm } : null}
+      takeover={remote.takeover}
       controls={
         <>
           {link?.pending && (
@@ -671,7 +864,7 @@ function ThisMacRow({
               Cancel
             </Button>
           )}
-          <RemoteControls server={LOCAL} connected={connected} onPair={onPair} />
+          {remote.controls}
         </>
       }
       menu={
@@ -693,7 +886,8 @@ function ThisMacRow({
         ) : null
       }
     >
-      <RemoteLine server={LOCAL} connected={connected} />
+      {remote.line}
+      <RemoteLine server={LOCAL} connected={connected} machine={machine} />
       {linkError && !link?.pending && <p>{linkError}</p>}
       {REMOTE_MCP && !down && <Assistants server={LOCAL} />}
     </Row>
@@ -747,6 +941,7 @@ function RemoteRow({
 }) {
   const connected = server.status === "connected";
   const via = useRemoteVia(server.id, connected);
+  const remote = useRemoteControls({ server: server.id, connected, machine: server.kind, onPair, reachedAt: server.ssh ? null : server.url });
   const failure = failureOf(server);
   const state = stateOf(server);
   const detail = link?.pending ? (
@@ -778,6 +973,7 @@ function RemoteRow({
       onTrust={onTrust}
       onNewAddress={(url) => invoke("set_server_address", { id: server.id, url: splitConnectLine(url).url }, LOCAL)}
       confirm={confirming ? { verb: confirming, onCancel, onConfirm, busy: reading, warning } : null}
+      takeover={remote.takeover}
       controls={
         <>
           {link?.pending && (
@@ -808,7 +1004,7 @@ function RemoteRow({
               Try again
             </Button>
           )}
-          <RemoteControls server={server.id} connected={connected} onPair={onPair} reachedAt={server.ssh ? null : server.url} />
+          {remote.controls}
         </>
       }
       menu={
@@ -838,7 +1034,9 @@ function RemoteRow({
         onChange: (on) => void invoke("set_server_on", { id: server.id, on }, LOCAL).catch(console.error),
       }}
     >
-      <RemoteLine server={server.id} connected={connected} />
+      {remote.line}
+      {failure && server.error === TAILNET_ONLY && <p>{TAILNET_ONLY}</p>}
+      <RemoteLine server={server.id} connected={connected} machine={server.kind} />
       {showsUpdate(server, update) && <UpdateLine server={server} state={update} onChange={onUpdateLine} />}
       {linkError && !link?.pending && <p>{linkError}</p>}
       {REMOTE_MCP && connected && <Assistants server={server.id} />}
@@ -862,6 +1060,7 @@ function Row({
   menu,
   toggle,
   confirm,
+  takeover = null,
   children,
 }: {
   /// Kept for its height while a field is drawn over it.
@@ -884,6 +1083,8 @@ function Row({
   toggle?: { on: boolean; onChange: (on: boolean) => void };
   /// The question a ⋯ item asked, answered in the row in place of its controls.
   confirm?: { verb: string; onCancel: () => void; onConfirm: () => void; busy?: boolean; warning?: string | null } | null;
+  /// A question Remote asks in the row, drawn in place of its controls, ⋯ and switch.
+  takeover?: ReactNode;
   /// Drawn under the row. A child may draw nothing, which `empty:` hides.
   children?: ReactNode;
 }) {
@@ -894,6 +1095,7 @@ function Row({
     <CardRow
       className={cn(hidden && "opacity-0")}
       inert={hidden}
+      wrap={!confirm && !!takeover}
       icon={icon}
       title={
         <>
@@ -927,6 +1129,8 @@ function Row({
         // Asked in the row, the transcription models' own reading: a modal
         // is more than forgetting an address is worth.
         <CancelOrConfirm verb={confirm.verb} onConfirm={confirm.onConfirm} onCancel={confirm.onCancel} busy={confirm.busy} autoFocus />
+      ) : takeover ? (
+        takeover
       ) : (
         <>
           {controls}

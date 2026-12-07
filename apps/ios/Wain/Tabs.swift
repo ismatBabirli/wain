@@ -26,7 +26,6 @@ final class Nav {
     var paths: [AppTab: [Route]] = [:]
     var sheet: RootSheet?
     /// New group… or Rename group…, drawn over every tab by the root.
-    var groupPrompt: GroupPrompt?
     /// A composer to focus once it is on screen: Routines' "Ask Wain" opens a bot's field ready to type.
     var focus: SessionKey?
     /// Shows tasks and bots from one machine alone; nil shows every one. Kept on this phone.
@@ -206,6 +205,7 @@ struct MachinesSheet: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         // A Cloud task's machine comes and goes with its task, so it is never one to pick here.
@@ -268,37 +268,49 @@ struct MachinesSheet: View {
                 }
                 return health?.title ?? store.stateLabel(s.id)
             }()
-            HStack(spacing: Theme.Space.m) {
-                Button { nav.machine = s.id } label: {
-                    HStack(spacing: Theme.Space.m) {
-                        tile(Image(systemName: mac ? "laptopcomputer" : "server.rack"))
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(s.name).font(Theme.Font.body).foregroundStyle(Theme.text).lineLimit(1)
-                            HStack(spacing: 5) {
-                                Circle().fill(connected && health == nil ? Theme.add : health?.needsYou == true ? Theme.accentFill : Theme.dim)
-                                    .frame(width: 6, height: 6)
-                                Text(detail).font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1)
+            let tailnet = !connected && health?.action == .retry && tailnetOnly(s.url)
+            // At accessibility sizes Retry leaves the text column a word wide, so the line takes the row's width.
+            let below = tailnet && typeSize.isAccessibilitySize
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.m) {
+                    Button { nav.machine = s.id } label: {
+                        HStack(spacing: Theme.Space.m) {
+                            tile(Image(systemName: mac ? "laptopcomputer" : "server.rack"))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(s.name).font(Theme.Font.body).foregroundStyle(Theme.text).lineLimit(1)
+                                HStack(spacing: 5) {
+                                    Circle().fill(connected && health == nil ? Theme.add : health?.needsYou == true ? Theme.accentFill : Theme.dim)
+                                        .frame(width: 6, height: 6)
+                                    Text(detail).font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1)
+                                }
+                                if tailnet, !below { tailnetLine }
                             }
+                            Spacer(minLength: 0)
                         }
-                        Spacer(minLength: 0)
+                        .contentShape(.rect)
                     }
-                    .contentShape(.rect)
-                }
-                .buttonStyle(RowButtonStyle())
-                if let action = health?.action, !health!.working {
-                    Button(action == .fix ? "Fix" : "Retry") {
-                        Haptic.tap()
-                        if action == .fix { nav.sheet = .settings(server: s.id) } else { Task { await store.retry(s.id) } }
+                    .buttonStyle(RowButtonStyle())
+                    if let action = health?.action, !health!.working {
+                        Button(action == .fix ? "Fix" : "Retry") {
+                            Haptic.tap()
+                            if action == .fix { nav.sheet = .settings(server: s.id) } else { Task { await store.retry(s.id) } }
+                        }
+                        .font(Theme.Font.pill).foregroundStyle(Theme.link)
+                    } else if nav.machine == s.id {
+                        check
                     }
-                    .font(Theme.Font.pill).foregroundStyle(Theme.link)
-                } else if nav.machine == s.id {
-                    check
                 }
+                if below { tailnetLine.padding(.bottom, Theme.Space.s) }
             }
             .padding(.horizontal, Theme.Space.m)
             .frame(minHeight: 56)
             .accessibilityIdentifier("machine.\(s.name)")
         }
+    }
+
+    private var tailnetLine: some View {
+        Text(tailnetOnlyLine).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func row(icon: String, title: String, detail: String, on: Bool, pick: @escaping () -> Void) -> some View {

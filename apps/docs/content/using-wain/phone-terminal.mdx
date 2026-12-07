@@ -1,0 +1,52 @@
+---
+title: Terminals on your phone
+description: Open a task's terminals on iPhone, iPad or Android, watch the agent's commands run, type into them, stop one, and set the text size, cursor and extra keys.
+sidebar:
+  order: 10
+---
+
+A task's terminals run on its machine, not on your phone. The phone shows the same terminal as the desktop: what the agent ran there, what you ran, and what is running now. Typing on the phone types into it.
+
+## Open one
+
+A task's title bar has a terminal button beside **Local servers**, with a count of its terminals. It turns yellow when one needs you. Tap it for the list: what needs you first, then what runs, then the rest. **New** opens a terminal in the task's folder.
+
+When the agent runs a command in a terminal, the chat shows a row for it: the command, the terminal, its exit code, and **Open**.
+
+A terminal asking for a password opens on its own the first time you open its task, with **Needs you** at the bottom. Close it, and it stays closed.
+
+To end a terminal, swipe its row left on iPhone or iPad, or touch and hold it on Android.
+
+## Type into it
+
+Tap the terminal, or the keyboard button, to type. Above the keyboard sits one row of extra keys: `esc`, `tab`, `ctrl`, `alt`, the arrows, `|`, `~`, and more if you scroll it sideways. `ctrl` and `alt` stay held for the next key. The arrows repeat while you hold them. At the largest text sizes the row becomes two rows of five keys.
+
+A paste of more than one line asks first, since each line runs as it lands.
+
+Tap a link to open it. A `localhost` link is on the task's machine, not your phone, so it opens **Local servers** on that server instead.
+
+**Stop** sends Ctrl-C to the running command. If it does not stop, the button turns to **Kill**.
+
+## Add lines to the chat
+
+Touch and hold the terminal to select, then drag the handles. On iPhone and iPad the menu offers **Copy** and **Add to chat**. On Android, **Copy** sits by the selection and **Add to chat** in the bar at the top. Add to chat puts the lines into the task's reply box as a quote, without their colours, and takes you back to the chat to say what you want done with them.
+
+## Who sets the size
+
+A terminal has one size for every device. The device you opened it on or typed in last sets it. While another device sets it, your phone fits that size into its screen, never with larger text than your own.
+
+## While the link is down
+
+When your phone loses its server, the terminal fades and says it is reconnecting. Typing is paused, and the terminal keeps running on its machine. Once back, it catches up on what you missed.
+
+## Settings
+
+**Settings → Terminal** sets these for this phone only:
+
+- **Text size** starts at your phone's text size. Pinch the terminal to change it, or set it here. **Follow my phone's text size** goes back.
+- **Cursor**: block, bar or underline, and whether it blinks. Reduce Motion on iPhone, or removing animations on Android, keeps it still.
+- **Extra keys** picks the keys in the row and their order. Shift+Tab is there to add.
+
+## With VoiceOver and TalkBack
+
+The phone reads out the agent's commands as they start, a command finishing with its exit code, and a password prompt. **Read as text** opens what the terminal holds as plain text, one line at a time: on iPhone and iPad it is in the terminal's actions, and on Android a button in the top bar while TalkBack is on.

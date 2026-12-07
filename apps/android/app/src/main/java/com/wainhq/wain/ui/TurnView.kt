@@ -11,6 +11,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -124,6 +125,7 @@ fun ItemRow(item: Item) {
         is Item.Group -> GroupRow(item)
         is Item.Prompt -> UserBubble(TurnPrompt(item.text, item.from, item.images))
         is Item.Failure -> FailureRow(item.text)
+        is Item.Terminal -> TerminalRunRow(item)
         is Item.Secret -> SecretItemLine(item)
     }
 }
@@ -153,27 +155,40 @@ fun FailureRow(text: String) {
 
 /** The reader's own words: right-aligned in the sent blue. A relayed one names its sender above. */
 @Composable
-fun UserBubble(prompt: TurnPrompt, queued: Boolean = false) {
+fun UserBubble(prompt: TurnPrompt, queued: Boolean = false, cancel: (() -> Unit)? = null) {
     Column(
-        Modifier.fillMaxWidth().padding(start = 48.dp).alpha(if (queued) 0.55f else 1f),
+        Modifier.fillMaxWidth().padding(start = 48.dp),
         horizontalAlignment = Alignment.End,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        prompt.from?.let {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Icon(Icons.Filled.SubdirectoryArrowRight, null, Modifier.width(13.dp), tint = Wain.tertiary)
-                Text("From $it", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+        // The message dims, the line under it doesn't: Cancel there is a control.
+        Column(Modifier.alpha(if (queued) 0.55f else 1f), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            prompt.from?.let {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Filled.SubdirectoryArrowRight, null, Modifier.width(13.dp), tint = Wain.tertiary)
+                    Text("From $it", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                }
+            }
+            Thumbnails(prompt.images, end = true, sent = true)
+            if (prompt.text.isNotBlank()) {
+                ClampedText(
+                    prompt.text,
+                    Wain.Font.body.copy(color = Wain.onSent),
+                    Modifier.clip(RoundedCornerShape(Wain.Radius.xl)).background(Wain.sent).padding(horizontal = 14.dp, vertical = 10.dp),
+                )
             }
         }
-        Thumbnails(prompt.images, end = true, sent = true)
-        if (prompt.text.isNotBlank()) {
-            ClampedText(
-                prompt.text,
-                Wain.Font.body.copy(color = Wain.onSent),
-                Modifier.clip(RoundedCornerShape(Wain.Radius.xl)).background(Wain.sent).padding(horizontal = 14.dp, vertical = 10.dp),
-            )
+        if (queued) Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Queued", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+            // Only on the newest: `cancel_queued` takes that one back, so Cancel on each would promise more.
+            cancel?.let {
+                Box(
+                    Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.sm)).clickable(onClickLabel = "Cancel queued message", onClick = it)
+                        .padding(start = 8.dp, end = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text("Cancel", style = Wain.Font.footnoteStrong) }
+            }
         }
-        if (queued) Text("Queued", style = Wain.Font.footnote.copy(color = Wain.tertiary))
     }
 }
 

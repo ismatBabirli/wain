@@ -24,6 +24,9 @@ import com.wainhq.wain.net.Connection
 import com.wainhq.wain.net.Network
 import com.wainhq.wain.net.connectionFailure
 import com.wainhq.wain.net.socketUrl
+import com.wainhq.wain.wire.CodexApprovalOptions
+import com.wainhq.wain.wire.bool
+import com.wainhq.wain.wire.str
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.UsageReading
 import com.wainhq.wain.wire.BackgroundTask
@@ -81,6 +84,8 @@ data class Server(
     @Transient val via: Via? = null,
     /** The Wain Cloud machine this relayed server is, by its `cloud_machines` id (#256). Never saved. */
     @Transient val cloud: String? = null,
+    /** That machine is a bot's own (#258), not a task's. Never saved. */
+    @Transient val cloudBot: Boolean = false,
 )
 
 /** A relayed server's way in: the paired server it goes through, whose token it uses, and its id there. */
@@ -131,6 +136,7 @@ class Store(private val context: Context) {
     val sends = mutableStateMapOf<SessionKey, Int>()
     /** Counts `session_changed` per session, so a send can tell whether the server already spoke for it. */
     private val announced = mutableMapOf<SessionKey, Int>()
+    internal val declaredBotSpaces = mutableStateMapOf<String, List<String>>()
     var projects by mutableStateOf(mapOf<String, List<Project>>())
         private set
     /** Each repo's PR marks by branch, as `pr_marks` last answered. */
@@ -188,6 +194,7 @@ class Store(private val context: Context) {
     val cloud = CloudModel()
     /** Server sessions' own browsers, watched and driven (#168): StoreBrowser.kt. */
     val browserState = BrowserState()
+    val terminals = TerminalState(context.getSharedPreferences("terminal", Context.MODE_PRIVATE))
 
     /** Each alert-deciding server's switches and chats' own settings (#224): StoreNotify.kt. */
     val notify = mutableStateMapOf<String, NotifyState>()
@@ -208,14 +215,22 @@ class Store(private val context: Context) {
     var machine by mutableStateOf(prefs.getString("machine", null))
         private set
 
-    /** The Bots tab's collapsed groups by `groupKey`: kept on this phone alone, so every other device keeps its own. */
-    var collapsedGroups by mutableStateOf(prefs.getStringSet("collapsedBotGroups", null).orEmpty().toSet())
+    var botsCollapsed by mutableStateOf(prefs.getBoolean("botsCollapsed", false))
         private set
 
-    fun collapseGroup(key: String, collapsed: Boolean) {
-        if (collapsed == key in collapsedGroups) return
-        collapsedGroups = if (collapsed) collapsedGroups + key else collapsedGroups - key
-        prefs.edit().putStringSet("collapsedBotGroups", collapsedGroups).apply()
+    /** The Bots tab keeps one local preference across all spaces. */
+    fun toggleBotsCollapsed() {
+        botsCollapsed = !botsCollapsed
+        prefs.edit().putBoolean("botsCollapsed", botsCollapsed).apply()
+    }
+
+    var botSpace by mutableStateOf(prefs.getString("botSpace", null))
+        private set
+
+    /** The selected scope belongs to this client. */
+    fun showBotSpace(space: String?) {
+        botSpace = space
+        prefs.edit().putString("botSpace", space).apply()
     }
 
     fun showMachine(id: String?) {
@@ -425,6 +440,7 @@ class Store(private val context: Context) {
         serving.keys.filter { it.server == id }.forEach { serving.remove(it) }
         queued.keys.filter { it.server == id }.forEach { queued.remove(it) }
         projects = projects - id
+        declaredBotSpaces.remove(id)
         bots = bots - id
         loadErrors.remove(id)
         listed = listed - id
@@ -493,6 +509,38 @@ class Store(private val context: Context) {
     }
 
     /** A command on one server, for a screen reading what the store does not hold. */
+    suspend fun codexApprovalOptions(server: String, cwd: String): CodexApprovalOptions {
+        return try {
+            decodeOrNull<CodexApprovalOptions>(call(server, "codex_approval_options", jsonOf("cwd" to cwd)))
+                ?: CodexApprovalOptions(reason = "The host did not report its Codex permissions.")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            CodexApprovalOptions.unavailable(error.message ?: "The host did not report its Codex permissions.")
+        }
+    }
+
+    suspend fun setCodexApproval(key: SessionKey, choice: Boolean?) {
+        try {
+            call(key.server, "set_codex_approval", jsonOf("sessionId" to key.id, "choice" to choice))
+        } catch (error: WainError) {
+            if (!CodexApprovalOptions.keepsLegacyAuto(choice, error.message)) throw error
+        }
+    }
+
+    /** Checks the actual destination's policy before starting a new task. */
+    suspend fun sendNewTask(server: String, args: JsonObject, timeoutMs: Long = 60_000): JsonElement {
+        val cwd = args["cwd"].str
+        val mode = args["permissionMode"].str
+        val confirmed = if (args["harness"].str == "codex" && cwd != null && (mode == "auto" || mode == "manual")) {
+            val options = codexApprovalOptions(server, cwd)
+            val review = options.reviewForStart(mode, args["codexAutoReview"].bool)
+            if (review == null) JsonObject(args - "codexAutoReview")
+            else JsonObject(args + ("codexAutoReview" to JsonPrimitive(review)))
+        } else args
+        return call(server, "send_msg", confirmed, timeoutMs)
+    }
+
     suspend fun call(server: String, cmd: String, args: JsonObject = JsonObject(emptyMap()), timeoutMs: Long = 60_000): JsonElement {
         val c = connections[server] ?: throw WainError("Not connected")
         return c.call(cmd, args, timeoutMs).ok
@@ -539,10 +587,10 @@ class Store(private val context: Context) {
                 continue
             }
             if (servers.any { it.id == id }) {
-                servers = servers.map { if (it.id == id) it.copy(name = m.name, cloud = m.cloud) else it }
+                servers = servers.map { if (it.id == id) it.copy(name = m.name, cloud = m.cloud, cloudBot = m.bot) else it }
                 continue
             }
-            val s = Server(id, m.name, p.url, via = Via(parent, m.id), cloud = m.cloud)
+            val s = Server(id, m.name, p.url, via = Via(parent, m.id), cloud = m.cloud, cloudBot = m.bot)
             // Listed under the server it goes through.
             val after = servers.indexOfLast { it.id == parent || it.via?.parent == parent }
             servers = servers.toMutableList().apply { add(after + 1, s) }
@@ -646,6 +694,7 @@ class Store(private val context: Context) {
         for (key in (transcripts.keys + transcriptErrors.keys + opened).toSet()) if (key.server == server) reload(key)
         // After the transcripts: a mark costs a `gh` call per repo, missed messages must not wait on it.
         loadProjects(server)
+        loadBotSpaces(server)
         loadMarks(server, force = false)
     }
 
@@ -670,6 +719,13 @@ class Store(private val context: Context) {
         runCatching { decodeList<Project>(call(server, "list_projects")) }.getOrNull()?.let {
             projects = projects + (server to it)
             keepList()
+        }
+    }
+
+    private suspend fun loadBotSpaces(server: String) {
+        if (botSpacesBlocked(server) != null) return
+        runCatching { decodeList<String>(call(server, "list_bot_spaces")) }.getOrNull()?.let {
+            declaredBotSpaces[server] = it
         }
     }
 
@@ -1099,6 +1155,12 @@ class Store(private val context: Context) {
         retire(key, requestId)
     }
 
+    /** Answers a grouped secret card whole, one `secretReply` per row, so the agent gets one prompt. */
+    suspend fun answerSecrets(key: SessionKey, answers: List<Map<String, Any>>) {
+        call(key.server, "answer_secret_requests", jsonOf("sessionId" to key.id, "answers" to answers))
+        answers.forEach { retire(key, it["requestId"] as String) }
+    }
+
     private fun retire(key: SessionKey, requestId: String) {
         asks[key]?.let { list -> asks[key] = list.filter { it.payload.askId != requestId } }
     }
@@ -1117,10 +1179,13 @@ class Store(private val context: Context) {
         val payload = frame["payload"]
         botFrame(server, name, payload)
         browserEvent(server, name, payload)
+        terminalEvent(server, name, payload)
         when (name) {
             "agent_event" -> AgentEvent.decode(payload)?.let { apply(SessionKey(server, it.sessionId), it) }
             "live_state" -> {
                 val live = payload ?: return
+                // `agent_sign_in` is never logged, so one sent while this socket was down is gone.
+                if (cloud.starts.isNotEmpty()) scope.launch { recheckSignIns(server) }
                 // Replaces what is held: a card answered while the socket was down goes.
                 asks.keys.filter { it.server == server }.forEach { asks.remove(it) }
                 tasks.keys.filter { it.server == server }.forEach { tasks.remove(it) }
@@ -1168,6 +1233,10 @@ class Store(private val context: Context) {
                 items[key]?.let { setItem(key, it.copy(title = t.title)) }
             }
             "session_deleted" -> decodeOrNull<DeletedEvent>(payload)?.let { forget(SessionKey(server, it.sessionId)) }
+            "bot_spaces_changed" -> scope.launch {
+                loadBotSpaces(server)
+                loadProjects(server)
+            }
             "bots_changed" -> scope.launch { loadBots(server) }
             "routines_changed" -> routinesRevision++
             "library_changed" -> libraryRevision++
@@ -1182,6 +1251,7 @@ class Store(private val context: Context) {
             }
             "machines_shared" -> decodeOrNull<Sharing>(payload)?.let { share(server, it.machines) }
             "cloud_task_step" -> decodeOrNull<com.wainhq.wain.model.CloudStepEvent>(payload)?.let { cloud.heard(it) }
+            "agent_sign_in" -> decodeOrNull<com.wainhq.wain.model.SignInEnded>(payload)?.let { signInEnded(it) }
             "session_created", "session_changed" -> decodeOrNull<SessionItem>(payload)?.let { item ->
                 SessionKey(server, item.sessionId).let { announced[it] = (announced[it] ?: 0) + 1 }
                 dropStalePick(SessionKey(server, item.sessionId), item)

@@ -488,7 +488,22 @@ esac
     await assert.rejects(projects.startBuild(cloud, MEMBER, ORG, projectId), refusal("no_push"), "only someone who can push builds");
     await assert.rejects(projects.startBuild(cloud, USER, ORG, projectId), refusal("build_running"));
     assert.equal((await db.query(`select count(*) from machine_run where "buildId" is not null and "endedAt" is null and "organizationId" = $1`, [ORG])).rows[0].count, "1");
-    const after = (await projects.cancelBuild(cloud, MEMBER, ORG, projectId)).project;
+    await assert.rejects(projects.cancelBuild(cloud, OUTSIDER, ORG, projectId), refusal("not_found"));
+    await assert.rejects(projects.cancelBuild(cloud, MEMBER, ORG, projectId), refusal("no_push"));
+    await assert.rejects(projects.removeProject(cloud, MEMBER, ORG, projectId), refusal("no_push"));
+    const ownerPush = gh.users.get(OCTO).push;
+    ownerPush.delete(REPO_ID);
+    try {
+      await assert.rejects(projects.cancelBuild(cloud, USER, ORG, projectId), refusal("no_push"), "a cached edit grant and the org owner role cannot authorize a cancel");
+    } finally {
+      ownerPush.add(REPO_ID);
+    }
+    assert.equal((await buildRow(id)).status, "building");
+    assert.ok(fake.held(on.providerId));
+    assert.equal((await runOf(id))[0].endedAt, null);
+    const memberPush = gh.users.get(MONA).push;
+    memberPush.add(REPO_ID);
+    const { project: after } = await projects.cancelBuild(cloud, MEMBER, ORG, projectId).finally(() => memberPush.delete(REPO_ID));
     const b = await buildRow(id);
     assert.equal(b.status, "cancelled");
     assert.equal(b.steps[3].state, "stopped");
@@ -505,6 +520,28 @@ esac
     const { project } = await projects.startBuild(cloud, USER, ORG, projectId);
     const b = await until(project.build.id, (b) => b.status !== "building");
     assert.equal(b.status, "failed");
+    await db.query("update cloud_base_build set reason = $2 where id = $1", [b.id, "private provider detail"]);
+    const { project: full } = await projects.getProject(cloud, USER, ORG, projectId);
+    const { project: restricted } = await projects.getProject(cloud, MEMBER, ORG, projectId);
+    assert.ok(full.build.steps.some((step) => step.log.some((line) => line.includes("boom"))));
+    assert.equal(full.build.reason, "private provider detail");
+    assert.equal(restricted.canEdit, false);
+    assert.equal(restricted.state, "failed");
+    assert.equal(restricted.build.id, full.build.id);
+    assert.equal(restricted.build.at, full.build.at);
+    assert.equal(restricted.build.reason, null);
+    assert.deepEqual(restricted.build.steps, full.build.steps.map((step) => ({ ...step, log: [] })));
+    const ownerPush = gh.users.get(OCTO).push;
+    ownerPush.delete(REPO_ID);
+    try {
+      const { project: revoked } = await projects.getProject(cloud, USER, ORG, projectId);
+      assert.equal(revoked.canEdit, false);
+      assert.equal(revoked.state, "failed");
+      assert.equal(revoked.build.reason, null);
+      assert.deepEqual(revoked.build.steps, restricted.build.steps);
+    } finally {
+      ownerPush.add(REPO_ID);
+    }
     assert.deepEqual(b.steps.map((s) => s.state), ["done", "done", "done", "failed", "waiting", "waiting", "waiting"]);
     assert.deepEqual(b.steps[3].log, ["boom", "Exited with code 3."]);
     const { project: p } = await projects.getProject(cloud, USER, ORG, projectId);
@@ -514,17 +551,21 @@ esac
     assert.deepEqual(counts("cloud_base_build").at(-1), { outcome: "failed", step: "install", seconds: counts("cloud_base_build").at(-1).seconds, source: "site", $process_person_profile: false });
   });
 
-  test("the runtime step fetches the Node.js or Go the setup names, built for the machine's arch", async () => {
-    // A curl that answers the release lists and records the download it is asked for.
-    bins.curl = `#!/bin/sh
-for a; do url=$a; done
+  /// A curl that answers the release lists, records each URL it is asked for,
+  /// and answers any other with `download`, a line of shell that may write `$out`.
+  const fakeCurl = (download) => `#!/bin/sh
+out=
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; *) url=$1 ;; esac; shift; done
 echo "$url" >>"$HOME/curl.log"
 case "$url" in
   */index.json) echo '[{"version":"v99.1.0"}]' ;;
   *mode=json*) echo '[{"version":"go1.99.0","stable":true}]' ;;
-  *) exit 22 ;;
+  *) ${download} ;;
 esac
 `;
+
+  test("the runtime step fetches the Node.js or Go the setup names, built for the machine's arch", async () => {
+    bins.curl = fakeCurl("exit 22");
     const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
     try {
       for (const [tool, version, url] of [
@@ -537,6 +578,59 @@ esac
         assert.deepEqual([b.status, b.steps[2].name, b.steps[2].state], ["failed", "Runtime", "failed"]);
         const log = readFileSync(join(rootOf((await buildRow(project.build.id)).providerId), "home/curl.log"), "utf8").trim().split("\n");
         assert.equal(log.at(-1), url, tool);
+      }
+    } finally {
+      bins = {};
+    }
+  });
+
+  test("a download that arrives is unpacked into the Node.js or Go the setup names", async () => {
+    const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
+    const nodeDir = `node-v99.1.0-linux-${arch === "amd64" ? "x64" : arch}`;
+    const src = join(tmp, "releases");
+    for (const [path, says] of [[`${nodeDir}/bin/node`, "v99.1.0"], ["go/bin/go", `go version go1.99.0 linux/${arch}`], ["go/bin/gofmt", ""]]) {
+      mkdirSync(join(src, path, ".."), { recursive: true });
+      writeFileSync(join(src, path), `#!/bin/sh\necho "${says}"\n`);
+      chmodSync(join(src, path), 0o755);
+    }
+    const nodeTar = join(tmp, "node.tar.xz");
+    const goTar = join(tmp, "go.tar.gz");
+    for (const [flags, file, dir] of [["-cJf", nodeTar, nodeDir], ["-czf", goTar, "go"]]) {
+      assert.equal(spawnSync("tar", [flags, file, "-C", src, dir]).status, 0);
+    }
+    bins.curl = fakeCurl(`case "$url" in *.tar.xz) cp '${nodeTar}' "$out" ;; *) cp '${goTar}' "$out" ;; esac`);
+    try {
+      for (const [tool, version, says] of [["node", "99", "Node.js v99.1.0"], ["go", "1.99", `go version go1.99.0 linux/${arch}`]]) {
+        await projects.saveProject(cloud, USER, ORG, projectId, { runtime: [{ tool, version }] });
+        const { project } = await projects.startBuild(cloud, USER, ORG, projectId);
+        const b = await until(project.build.id, (b) => b.status !== "building");
+        assert.deepEqual([b.steps[2].name, b.steps[2].state, b.steps[2].log.at(-1)], ["Runtime", "done", says], tool);
+      }
+    } finally {
+      bins = {};
+    }
+  });
+
+  test("a download that comes back empty fails the runtime step, whatever tar the machine has", async () => {
+    // An empty 200 for every download, and a tar that takes an empty archive
+    // as success the way macOS's bsdtar does, so GNU tar can't fail it for us.
+    bins.curl = fakeCurl('if [ -n "$out" ]; then : >"$out"; fi');
+    bins.tar = `#!/bin/sh\necho "$@" >>"$HOME/tar.log"\n`;
+    const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
+    try {
+      for (const [tool, version, url] of [
+        ["node", "99", `https://nodejs.org/dist/v99.1.0/node-v99.1.0-linux-${arch === "amd64" ? "x64" : arch}.tar.xz`],
+        ["go", "1.99", `https://go.dev/dl/go1.99.0.linux-${arch}.tar.gz`],
+        ["bun", "9.9.9", "https://bun.sh/install"],
+        ["uv", "9.9.9", "https://astral.sh/uv/9.9.9/install.sh"],
+      ]) {
+        await projects.saveProject(cloud, USER, ORG, projectId, { runtime: [{ tool, version }] });
+        const { project } = await projects.startBuild(cloud, USER, ORG, projectId);
+        const b = await until(project.build.id, (b) => b.status !== "building");
+        assert.deepEqual([b.status, b.steps[2].name, b.steps[2].state], ["failed", "Runtime", "failed"], tool);
+        assert.ok(b.steps[2].log.includes(`Got an empty download from ${url}.`), `${tool}: ${b.steps[2].log.join(" | ")}`);
+        const home = join(rootOf((await buildRow(project.build.id)).providerId), "home");
+        assert.equal(existsSync(join(home, "tar.log")), false, `${tool}: tar never sees it`);
       }
     } finally {
       bins = {};
@@ -646,5 +740,54 @@ esac
     for (const { snapshot } of snapshots) assert.ok(!fake.images.has(snapshot));
     assert.equal((await db.query(`select count(*) from cloud_project_activity where "projectId" = $1`, [projectId])).rows[0].count, "0");
     assert.equal(await projects.baseFor(ORG, REPO_ID), null);
+  });
+
+  test("removing an active project blocks a replacement build through provider cleanup", { timeout: 10_000 }, async () => {
+    const { project } = await projects.addProject(cloud, USER, ORG, { repo: REPO });
+    const { project: running } = await projects.startBuild(cloud, USER, ORG, project.id);
+    const build = await buildRow(running.build.id);
+    assert.ok(build.providerId);
+    const deleting = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const provider = {
+      ...fake.provider,
+      async delete(machine) {
+        deleting.resolve();
+        await release.promise;
+        await fake.provider.delete(machine);
+      },
+    };
+    const removal = projects.removeProject({ ...cloud, provider }, USER, ORG, project.id);
+    let replacement;
+    try {
+      await Promise.race([deleting.promise, removal.then(() => assert.fail("removal skipped the machine delete"))]);
+      assert.equal((await buildRow(build.id)).status, "cancelled");
+      replacement = projects.startBuild(cloud, USER, ORG, project.id).then(
+        () => ({ started: true }),
+        (error) => ({ error }),
+      );
+      const waitForStart = async () => {
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          const { rows } = await db.query(
+            `select 1 from pg_locks where locktype = 'advisory' and not granted
+              and objid::bigint = (hashtext($1)::bigint & 4294967295)`,
+            [`wain-base-project:${project.id}`],
+          );
+          if (rows.length) return;
+          await sleep(20);
+        }
+        assert.fail("replacement did not wait for the removal lock");
+      };
+      await Promise.race([waitForStart(), replacement.then(() => assert.fail("replacement finished during removal"))]);
+    } finally {
+      release.resolve();
+      await removal;
+      if (replacement) assert.equal((await replacement).error?.code, "not_found");
+    }
+    assert.equal(await projectRow(project.id), undefined);
+    assert.equal(fake.held(build.providerId), undefined);
+    assert.ok((await runOf(build.id))[0].endedAt);
+    assert.equal((await db.query(`select count(*) from machine_run where "organizationId" = $1 and "endedAt" is null`, [ORG])).rows[0].count, "0");
   });
 });

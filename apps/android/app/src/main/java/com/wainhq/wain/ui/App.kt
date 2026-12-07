@@ -58,6 +58,8 @@ sealed interface Route {
     data class BotStart(val server: String, val botId: String) : Route
     /** Settings opened on one server's page, as a banner's Fix does. */
     data class ServerSettings(val id: String) : Route
+    /** Settings opened on Cloud, as the machine menu's Fix for a broken Boat does (#260). */
+    data object CloudSettings : Route
     data object Notifications : Route
     data object Dictation : Route
     data object Pulls : Route
@@ -80,6 +82,7 @@ sealed interface Route {
         Settings -> listOf("settings")
         is BotStart -> listOf("bot-start", server, botId)
         is ServerSettings -> listOf("server-settings", id)
+        CloudSettings -> listOf("cloud-settings")
         Notifications -> listOf("notifications")
         Dictation -> listOf("dictation")
         Pulls -> listOf("pulls")
@@ -98,6 +101,7 @@ sealed interface Route {
             "settings" -> Settings
             "bot-start" -> BotStart(s[1], s[2])
             "server-settings" -> ServerSettings(s[1])
+            "cloud-settings" -> CloudSettings
             "notifications" -> Notifications
             "dictation" -> Dictation
             "pulls" -> Pulls
@@ -124,7 +128,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
     // Only a fresh launch builds this; a restored one keeps the stack the reader left.
     val stack = rememberSaveable(saver = Route.stackSaver) {
         mutableStateListOf<Route>(Route.List).apply {
-            if (incoming == null && Push.opening == null) launchRoute(store)?.let(::add)
+            if (incoming == null && Push.opening == null && Push.openingCloud == null) launchRoute(store)?.let(::add)
         }
     }
     val forward = remember { mutableStateOf(true) }
@@ -159,6 +163,21 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         if (stack.last() != route) holder.removeState(route.toString())
         stack.removeAll { it != Route.List }
         push(route)
+    }
+    // A tapped Cloud warning opens Settings → Cloud on its org, the pick kept as the page keeps one.
+    val appContext = LocalContext.current.applicationContext
+    LaunchedEffect(Push.openingCloud) {
+        val org = Push.openingCloud ?: return@LaunchedEffect
+        Push.openingCloud = null
+        appContext.getSharedPreferences("cloud", android.content.Context.MODE_PRIVATE).edit().putString("org", org).apply()
+        stack.removeAll { it != Route.List }
+        push(Route.CloudSettings)
+    }
+    // A terminal goes with its chat: an alert or a link that takes the chat off the stack closes it.
+    // A Cloud task's sign-in terminal goes with its start, which has no chat yet (#257).
+    LaunchedEffect(stack.toList()) {
+        val shown = store.terminals.shown ?: return@LaunchedEffect
+        if (stack.none { (it is Route.Session && it.key == shown.first) || (it is Route.CloudStart && it.id == shown.first.id) }) store.terminals.shown = null
     }
     LaunchedEffect(stack.last()) {
         Push.viewing = (stack.last() as? Route.Session)?.key
@@ -199,6 +218,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
         startBot = { server, bot -> push(Route.BotStart(server, bot)) },
         openCloudStart = { push(Route.CloudStart(it)) },
         openSettings = { push(it?.let(Route::ServerSettings) ?: Route.Settings) },
+        openCloudSettings = { push(Route.CloudSettings) },
         addServer = { push(Route.Add(scan = it)) },
         openPulls = { push(Route.Pulls) },
         openIssues = { push(Route.Issues) },
@@ -229,6 +249,7 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
             is Route.Add -> AddServerScreen(route.link, route.scan, ::pop)
             Route.Settings -> SettingsScreen(null, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }) { push(Route.Add()) }
             is Route.ServerSettings -> SettingsScreen(route.id, ::pop, { push(Route.Dictation) }, { push(Route.Notifications) }) { push(Route.Add()) }
+            Route.CloudSettings -> SettingsScreen(null, ::pop, openCloud = true) { push(Route.Add()) }
             Route.Notifications -> NotificationSettings(::pop)
             Route.Dictation -> DictationSettings(::pop)
             Route.Pulls -> PullsScreen(::pop) { row ->
@@ -264,6 +285,9 @@ fun App(incoming: PairLink?, consumed: () -> Unit) {
             },
             label = "route",
         ) { route -> Screen(route) }
+        store.terminals.shown?.let { (key, id) ->
+            TerminalScreen(key, id, switchTo = { store.terminals.shown = key to it }) { store.terminals.shown = null }
+        }
         Box(Modifier.align(Alignment.TopCenter).statusBarsPadding()) { ErrorToast() }
     } }
 }

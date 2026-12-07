@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
@@ -48,7 +49,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
+import com.wainhq.wain.model.CloudAccount
+import com.wainhq.wain.model.CloudText
+import com.wainhq.wain.store.loadCloudAccounts
+import com.wainhq.wain.store.removeCloudKey
+import com.wainhq.wain.store.setCloudWay
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -87,7 +98,17 @@ fun SecretsSettings(back: () -> Unit) {
     var target by remember { mutableStateOf<SecretSummary?>(null) }
     var deleting by remember { mutableStateOf<SecretSummary?>(null) }
     var picking by remember { mutableStateOf(false) }
+    // The first connected server Cloud is open to, which Cloud keys read through; none hides them.
+    var cloudServer by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(machines.map { it.id }) {
+        // As Settings › Cloud picks its server. No answer yet keeps what is shown.
+        val answers = cloudAnswers(store, machines.map { it.id })
+        if (answers.isEmpty()) return@LaunchedEffect
+        cloudServer = answers.firstOrNull { it.second.available }?.first
+        cloudServer?.let { runCatching { store.loadCloudAccounts(it) } }
+    }
 
     LaunchedEffect(server, store.secretsRevision[server ?: ""]) {
         val s = server ?: return@LaunchedEffect
@@ -147,6 +168,7 @@ fun SecretsSettings(back: () -> Unit) {
                 }
             }
         }
+        cloudServer?.let { CloudKeys(it) }
     }
 
     if (server != null && editing) SecretSheet(server, target, secrets.orEmpty()) { editing = false }
@@ -189,6 +211,119 @@ private fun SecretRow(secret: SecretSummary, setAuto: (Boolean) -> Unit, replace
                 DropdownMenuItem(text = { Text("Delete", style = Wain.Font.body.copy(color = Wain.destructive)) }, onClick = { menu = false; delete() })
             }
         }
+    }
+}
+
+/**
+ * Cloud keys under the machine's secrets (#257): the API keys Settings › Cloud › Your accounts keeps
+ * sealed on the site, by their last four alone, the same whichever machine is picked. Auto is Your
+ * accounts' "Cloud tasks use", one `way` in the one `store.cloud.accounts`, so either page shows the
+ * other's change.
+ */
+@Composable
+private fun CloudKeys(server: String) {
+    val store = LocalStore.current
+    val scope = rememberCoroutineScope()
+    var replacing by remember { mutableStateOf<CloudAccount?>(null) }
+    var removing by remember { mutableStateOf<CloudAccount?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val kept = store.cloud.accounts.orEmpty().filter { it.key != null }
+    if (kept.isEmpty()) return
+    val big = bigText()
+
+    // A change through the account's server; a refusal says why under the keys.
+    fun act(run: suspend () -> Unit) = scope.launch {
+        runCatching { run() }.onSuccess { error = null }.onFailure { error = sentence(it.message ?: "The server didn't answer.") }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val title = Wain.Font.footnote.copy(color = Wain.secondary)
+        val note = Wain.Font.footnote.copy(color = Wain.tertiary)
+        if (big) Column(Modifier.padding(horizontal = 12.dp)) {
+            Text("Cloud keys", style = title)
+            Text("On every Cloud machine you start", style = note)
+        } else Row(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Cloud keys", Modifier.alignByBaseline(), style = title)
+            Text("On every Cloud machine you start", Modifier.weight(1f).alignByBaseline(), style = note.copy(textAlign = TextAlign.End))
+        }
+        RowGroup {
+            kept.forEachIndexed { i, a ->
+                if (i > 0) RowDivider()
+                CloudKeyRow(
+                    a, big,
+                    setAuto = { on -> act { store.setCloudWay(server, a.provider, if (on) "key" else "machine") } },
+                    replace = { replacing = a },
+                    remove = { removing = a },
+                )
+            }
+        }
+        Column(Modifier.padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            error?.let { Text(it, style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+            Text("Your API keys for Cloud tasks, from Settings › Cloud. Only the last four characters are shown.", style = note)
+            Text("Auto lets Cloud tasks use a key without asking. With it off, each new machine asks you to sign in.", style = note)
+        }
+    }
+
+    replacing?.let { a -> CloudKeySheet(a, server) { replacing = null } }
+    removing?.let { a ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            containerColor = Wain.well,
+            title = { Text("Remove your ${a.name} API key?", style = Wain.Font.body.copy(fontSize = 24.sp, lineHeight = 32.sp)) },
+            text = { Text("It goes from Settings › Cloud as well. Your next Cloud task signs in on its machine.", style = Wain.Font.subhead.copy(color = Wain.secondary, fontSize = 14.sp)) },
+            confirmButton = {
+                TextButton({
+                    removing = null
+                    act { store.removeCloudKey(server, a.provider) }
+                }) { Text("Remove", style = Wain.Font.subhead.copy(color = Wain.destructive, fontSize = 14.sp, fontWeight = FontWeight.Medium)) }
+            },
+            dismissButton = { TextButton({ removing = null }) { Text("Cancel", style = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)) } },
+        )
+    }
+}
+
+/** A Cloud key: name and detail, Auto, ⋯ for Replace and Remove; stacked under them at 200%, as that board draws it. */
+@Composable
+private fun CloudKeyRow(account: CloudAccount, big: Boolean, setAuto: (Boolean) -> Unit, replace: () -> Unit, remove: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    val title = "${account.name} API key"
+    val words: @Composable (Modifier) -> Unit = { m ->
+        Column(m, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = Wain.Font.body)
+            Text(CloudText.keyDetail(account), style = Wain.Font.footnote.copy(color = Wain.tertiary))
+        }
+    }
+    // The switch is named for its key, since "Auto" alone says nothing of which.
+    val auto: @Composable () -> Unit = {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (big) 12.dp else 8.dp)) {
+            Text("Auto", style = Wain.Font.subhead.copy(color = Wain.secondary))
+            PickSwitch(account.way == "key", modifier = Modifier.semantics { contentDescription = "Let Cloud tasks use your $title without asking" }, set = setAuto)
+        }
+    }
+    val more: @Composable () -> Unit = {
+        Box {
+            IconButton({ menu = true }) { Icon(Icons.Filled.MoreHoriz, "$title options", tint = Wain.secondary) }
+            DropdownMenu(menu, { menu = false }, Modifier.widthIn(min = 160.dp), containerColor = Wain.raised) {
+                DropdownMenuItem(text = { Text("Replace", style = Wain.Font.body) }, onClick = { menu = false; replace() })
+                DropdownMenuItem(text = { Text("Remove", style = Wain.Font.body.copy(color = Wain.destructive)) }, onClick = { menu = false; remove() })
+            }
+        }
+    }
+    if (big) Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        words(Modifier.fillMaxWidth())
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            auto()
+            Spacer(Modifier.weight(1f))
+            more()
+        }
+    } else Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        words(Modifier.weight(1f).padding(vertical = 8.dp))
+        auto()
+        more()
     }
 }
 

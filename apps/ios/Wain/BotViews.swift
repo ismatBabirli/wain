@@ -43,29 +43,27 @@ struct BotListRow: View {
     let bot: Bot
     /// None until its first message: Wain Bot opens on its welcome with no session behind it.
     let chat: SessionKey?
-    /// Its name inside a group, the group's name off the front (`shortNames`); the whole name elsewhere.
-    var label: String? = nil
-
     var body: some View {
         let item = chat.flatMap { store.items[$0] }
-        // A task's card is drawn in this chat, so the bot waits on the reader too.
-        let asking = (chat.map(store.isAsking) ?? false) || !store.hiddenAsks(store.botTasks(store.botChat(server, bot))).isEmpty
-        let unread = item?.status == "completed"
+        let attention = BotAttention(store, server: server, bot: bot, chat: chat)
+        let asking = attention.asking
+        let unread = attention.unread
         let preview = chat.flatMap { store.previews[$0] }
         HStack(spacing: Theme.Space.m) {
             BotFace(bot: bot, size: 44)
-                .overlay(alignment: .bottomTrailing) { badge(asking: asking, unread: unread, replies: preview?.replies ?? 0) }
+                .overlay(alignment: .bottomTrailing) { attention.badge }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Theme.Space.s) {
                     HStack(spacing: 5) {
-                        Text(label ?? bot.name)
+                        Text(bot.name)
                             .font(unread ? Theme.Font.body.font.weight(.semibold) : Theme.Font.body.font)
                             .foregroundStyle(Theme.text)
                             .lineLimit(1)
+                        if store.cloudBot(of: server) != nil { CloudGlyph(size: 16) }
                         if let bell = store.chatSetting(server, chat?.id, bot: bot.id) { ChatBell(setting: bell) }
                     }
                     Spacer(minLength: 0)
-                    if store.lost.contains(server) {
+                    if store.offline(server) {
                         Image(systemName: "wifi.slash").font(Theme.Font.footnote.font).foregroundStyle(Theme.tertiary)
                     } else if let at = item.flatMap({ parseDate($0.modified) }) {
                         Text(shortAge(at)).font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.tertiary)
@@ -92,9 +90,31 @@ struct BotListRow: View {
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
     }
+}
+
+/// A task's card can also make its bot need the reader.
+@MainActor
+struct BotAttention {
+    let asking: Bool
+    let unread: Bool
+    let replies: Int
+
+    init(_ store: Store, server: UUID, bot: Bot, chat: SessionKey?) {
+        asking = (chat.map(store.isAsking) ?? false) || !store.hiddenAsks(store.botTasks(store.botChat(server, bot))).isEmpty
+        unread = chat.flatMap { store.items[$0]?.status } == "completed"
+        replies = chat.flatMap { store.previews[$0]?.replies } ?? 0
+    }
+
+    var priority: Int { asking ? 0 : unread ? 1 : 2 }
+
+    var accessibilityStatus: String {
+        if asking { return "Waiting on you" }
+        if unread { return replies == 1 ? "1 new reply" : "\(replies) new replies" }
+        return ""
+    }
 
     /// Ringed in the page's colour, the desktop's cut-out hole.
-    @ViewBuilder private func badge(asking: Bool, unread: Bool, replies: Int) -> some View {
+    @ViewBuilder var badge: some View {
         if asking {
             Circle().fill(Theme.accentFill).frame(width: 12, height: 12)
                 .overlay(Circle().stroke(Theme.page, lineWidth: 2.5))
@@ -400,6 +420,10 @@ private struct BotRowView: View {
                 .buttonStyle(RowButtonStyle())
                 .padding(.bottom, -20)
                 .accessibilityIdentifier("routineLabel")
+            case .routinePrompt(_, let name, let prompt, _):
+                RoutinePromptRow(name: name, prompt: prompt)
+            case .line(_, let kind, let text, _):
+                CloudBotLineRow(kind: kind ?? "info", text: text)
             case .botMessage(_, let botId, let title, let text, _):
                 VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                     line("Message from") { botChip(id: botId, name: title) }

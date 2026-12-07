@@ -71,6 +71,10 @@ final class NewTask {
     var cloudRepo: String? = UserDefaults.standard.string(forKey: "new.cloudRepo") {
         didSet { UserDefaults.standard.set(cloudRepo, forKey: "new.cloudRepo") }
     }
+    /// Your Boat picked rather than Wain Cloud (#260); read only while `cloud` is.
+    var boat = UserDefaults.standard.bool(forKey: "new.boat") {
+        didSet { UserDefaults.standard.set(boat, forKey: "new.boat") }
+    }
     /// The size picked here; nil runs the one picked last anywhere, else the default.
     var cloudSize: String?
     /// Who pays, where two orgs hold the repo. The server remembers it once a start uses it.
@@ -86,29 +90,50 @@ final class NewTask {
 
     /// Machines to start on; a Cloud task's own machine is never one.
     var connected: [Server] { store.live.filter { store.serverState[$0.id] == .connected && store.cloudMachine(of: $0.id) == nil } }
+    /// Paired machines that are down: the menu greys them rather than dropping them (#340).
+    var offline: [Server] { store.machines.filter { store.serverState[$0.id] != .connected && store.cloudMachine(of: $0.id) == nil } }
 
     /// Cloud is the pick, the account's server is up to place it, and its row shows: an
     /// account Cloud isn't open to, or in no org, keeps no Cloud pick from before.
     var onCloud: Bool {
         guard cloud, bot == nil, let id = store.cloud.server else { return false }
-        return store.serverState[id] == .connected && cloudRow != nil
+        // Your Boat stands while its connection does, whatever the repo: going by the repo's
+        // answer would move `cloudAsk`, which asks again, which could bring it back.
+        let boatHeld = store.cloud.boat?.boat != nil && store.cloud.boat?.available == true
+        return store.serverState[id] == .connected && cloudRow != nil && (!boat || boatHeld)
     }
+    /// The task goes to a machine on the reader's own Boat (#260), which Boat bills.
+    var onBoat: Bool { onCloud && boat }
+    var boatRow: BoatRow? { CloudText.boatRow(store.cloud.boat, store.cloud.state) }
     /// The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo.
     var cloudAsk: String? { onCloud ? cloudRepo : held.first { $0.path == cwd }.flatMap { CloudText.slug(remote: $0.remote) } }
     var cloudRow: CloudRow? { CloudText.row(store.cloud.state, pick: cloudOrg) }
     var size: String? {
         let s = store.cloud.state
+        if onBoat {
+            let sizes = boatRow?.sizes ?? []
+            return cloudSize.flatMap { sizes.contains($0) ? $0 : nil } ?? CloudText.boatSize(s, sizes)
+        }
         return cloudSize ?? s?.lastSize ?? s?.defaultSize
     }
-    var payer: CloudOrg? { store.cloud.state.flatMap { CloudText.payer($0, pick: cloudOrg) } }
+    /// Who pays on Cloud; on a Boat, which bills nobody, the org whose GitHub access clones the repo.
+    var payer: CloudOrg? { onBoat ? boatRow?.org : store.cloud.state.flatMap { CloudText.payer($0, pick: cloudOrg) } }
     /// Two orgs hold the repo and neither is picked or remembered.
-    var asksPayer: Bool { store.cloud.state.map { CloudText.asksPayer($0, pick: cloudOrg) } ?? false }
+    var asksPayer: Bool { !onBoat && store.cloud.state.map { CloudText.asksPayer($0, pick: cloudOrg) } ?? false }
 
     /// Picks Cloud, carrying the local project's repo over where it has one on GitHub.
-    func pickCloud() {
+    func pickCloud() { pickCloud(boat: false) }
+
+    /// Picks Your Boat (#260) the same way.
+    func pickBoat() { pickCloud(boat: true) }
+
+    private func pickCloud(boat toBoat: Bool) {
         if let slug = cloudAsk, !cloud { cloudRepo = slug }
+        // Sizes differ between the two: a Boat may not offer what was picked on Cloud.
+        if boat != toBoat { cloudSize = nil }
         bot = nil
         cloud = true
+        boat = toBoat
         failure = nil
     }
 
@@ -237,11 +262,36 @@ final class NewTask {
         return server.flatMap { agents[$0] } ?? []
     }
     private var agent: AgentAvailability? { available.first { $0.harness == harness } }
-    var stanceLabel: String { Picks.stances.first { $0.0 == Picks.stanceFor(harness, stance) }?.1 ?? "Auto" }
+    var codexStance = "approveForMe"
+    var codexOptions: CodexApprovalOptions?
+
+    var selectedStance: String { harness == "codex" ? codexStance : Picks.stanceFor(harness, stance) }
+    var stanceLabel: String {
+        if selectedStance == "approveForMe", let codexOptions, !codexOptions.reviewing {
+            return codexOptions.effective.map(Picks.stanceLabel) ?? "Permissions"
+        }
+        return Picks.stanceLabel(selectedStance)
+    }
+
+    func pickPermission(_ mode: String) {
+        if harness == "codex" { codexStance = mode }
+        else { stance = mode }
+    }
+
+    func checkCodexPermissions() async {
+        codexOptions = nil
+        guard harness == "codex", let server, let checkout else { return }
+        let options = await store.codexApprovalOptions(server, cwd: checkout)
+        if !Task.isCancelled, self.server == server, self.checkout == checkout { codexOptions = options }
+    }
+
 
     var ready: Bool {
         let models = models[modelsKey] != nil || modelsFailed.contains(modelsKey)
-        if onCloud { return !sending && hasText && cloudRepo != nil && size != nil && cloudRow?.greyed == false && models }
+        if onCloud {
+            let row = onBoat ? boatRow?.greyed : cloudRow?.greyed
+            return !sending && hasText && cloudRepo != nil && size != nil && row == false && models
+        }
         // An unread availability lets Start stand: `send_msg` refuses a missing agent itself, in words.
         return !sending && hasText && (checkout != nil || cloning != nil) && (agent?.available == true || server.map(agentsFailed.contains) == true)
             && models
@@ -311,7 +361,7 @@ final class NewTask {
         let id = UUID().uuidString.lowercased()
         let base = basePick
         do {
-            let outcome: SendOutcome = try await store.call(server, "send_msg", [
+            let outcome = try await store.sendNewTask(server, [
                 "sessionId": .string(id),
                 "prompt": .string(sent),
                 "attachmentPaths": [],
@@ -319,7 +369,8 @@ final class NewTask {
                 "model": .string(modelId),
                 "effort": JSON(effort),
                 // A bot's first message starts its chat on Auto, as New bot does: the dock's stance is a task's.
-                "permissionMode": .string(Picks.stanceFor(harness, bot == nil ? stance : "auto")),
+                "permissionMode": .string(Picks.stanceFor(harness, bot == nil ? selectedStance : "auto")),
+                "codexAutoReview": harness == "codex" && bot == nil ? .bool(selectedStance == "approveForMe") : .null,
                 "fast": .bool(fast && Picks.offersFast(harness, model)),
                 "cwd": .string(cwd),
                 "branch": nil,
@@ -352,11 +403,12 @@ final class NewTask {
     private func startCloud(on server: UUID) async -> Route? {
         guard let repo = cloudRepo, let size else { return nil }
         let start = CloudStart(id: UUID().uuidString.lowercased(), server: server, repo: repo, org: payer?.id, size: size,
-                               prompt: text, harness: harness, picks: [
+                               host: onBoat ? "boat" : nil, prompt: text, harness: harness, picks: [
                                    "harness": .string(harness),
                                    "model": .string(modelId),
                                    "effort": JSON(effort),
-                                   "permissionMode": .string(Picks.stanceFor(harness, stance)),
+                                   "permissionMode": .string(Picks.stanceFor(harness, selectedStance)),
+                                   "codexAutoReview": harness == "codex" ? .bool(selectedStance == "approveForMe") : .null,
                                    "fast": .bool(fast && Picks.offersFast(harness, model)),
                                ])
         store.cloud.begin(start)
@@ -409,7 +461,7 @@ final class NewTask {
             "harness": .string(harness),
             "model": .string(modelId),
             "effort": JSON(effort),
-            "permissionMode": .string(Picks.stanceFor(harness, stance)),
+            "permissionMode": .string(Picks.stanceFor(harness, selectedStance)),
             "fast": .bool(fast && Picks.offersFast(harness, model)),
             "useWorktree": .bool(worktree),
             "base": JSON(worktree ? worktreeBase : nil),

@@ -16,8 +16,12 @@ enum Theme {
     static let card = Color(dark: 0x1A1A1A, light: 0xF2F2F2)
     /// `--muted`: one step above a card — chips, second buttons.
     static let raised = Color(dark: 0x262626, light: 0xE6E6E6)
+    /// A settings group on a card page: white in light, raised in dark, as the phone boards draw it.
+    static let groupFill = Color(dark: 0x262626, light: 0xFFFFFF)
     /// `--surface-selected`: the current row.
     static let selected = Color(dark: 0x2B2B2B, light: 0xEBEBEB)
+    /// A menu floating over the page: the composer's `/` and `@` pickers. A card on dark, the page itself on light.
+    static let menu = Color(dark: 0x1A1A1A, light: 0xFFFFFF)
     /// An icon's tile or a control on a raised card: a server, Add server,
     /// Scan QR code, Local servers' round and pill buttons, the PR sheet's
     /// Reopen and avatar placeholder.
@@ -117,6 +121,9 @@ enum Theme {
         static let headline = TypeStyle(17, 22, .semibold, .headline)
         /// List rows, settings rows, the transcript, fields, the project strip.
         static let body = TypeStyle(16, 22, .regular, .body)
+        static let bodyStrong = TypeStyle(16, 22, .semibold, .body)
+        /// A balance: "$31.20 left".
+        static let amount = TypeStyle(22, 28, .semibold, .title2)
         /// Supporting lines. Status words stay regular: colour alone marks them.
         static let subhead = TypeStyle(15, 20, .regular, .subheadline)
         /// Compact pill buttons (Next, Retry now). Full-width buttons take `headline`.

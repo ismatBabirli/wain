@@ -71,6 +71,10 @@ object Push {
     var wantsPermission by mutableStateOf(false)
     /** A chat a tapped alert asks to open, taken by the root view. */
     var opening by mutableStateOf<SessionKey?>(null)
+    /** The org a tapped Cloud warning names (#255), which opens Settings → Cloud on it. */
+    var openingCloud by mutableStateOf<String?>(null)
+    /** A Cloud warning's session: `cloud:<org>:<warning>`, never a chat. */
+    const val CLOUD_SESSION = "cloud:"
     /** The chat on screen, which raises no alert of its own while the app is in front. */
     @Volatile var viewing: SessionKey? = null
     @Volatile var foreground = false

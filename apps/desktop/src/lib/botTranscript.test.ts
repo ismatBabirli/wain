@@ -109,6 +109,23 @@ describe("botItems", () => {
     expect(firstUnread(items)).toBe(onIt.id);
   });
 
+  it("draws a routine's prompt once per run, and above the notice that skipped one", () => {
+    const report = (sessionId: string, prompt?: string) =>
+      ev({
+        type: "user_message", text: "found two", images: [], issues: [], baseline: null, queued: false,
+        from: { sessionId, title: "Morning check", routine: true, prompt }, cwd: null, kickoff: false,
+      } as unknown as AgentEventPayload);
+    const job = "Check yesterday's merged PRs.";
+    const skipped = ev({
+      type: "notice", text: "Skipped: Plorigo is out of Cloud time.", routine: { name: "Morning check", prompt: job },
+    } as unknown as AgentEventPayload);
+    const items = botItems([report("r1", job), report("r1", job), said("Both match."), skipped, report("r0")]);
+    expect(items.map((i) => i.kind)).toEqual(["routine", "assistant", "routine", "notice", "report"]);
+    expect(items[0]).toMatchObject({ name: "Morning check", prompt: job });
+    expect(items[2]).toMatchObject({ key: `${skipped.id}:routine`, prompt: job });
+    expect(new Set(items.map(itemKey)).size).toBe(items.length);
+  });
+
   it("draws a message the bot sent a task, and none for a send that failed", () => {
     const items = botItems([
       call("s1", `wain session send ${ID} "Use the \\"plain\\" tone"`),

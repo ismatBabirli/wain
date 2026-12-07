@@ -155,14 +155,26 @@ environment
 
 systemd() { [ -d /run/systemd/system ]; }
 
-# The control plane writes serve-token and cloud.json into every create. A
-# server up first mints a token of its own and never reads the one written
-# over it, so it waits — a minute at most, then starts regardless.
+IDENTITY_FILE="${WAIN_CLOUD_IDENTITY_FILE:-/etc/instabox/identity}"
+
+needs_machine_mark() { [ -e "$IDENTITY_FILE" ] || [ -e "$STATE/cloud-machine" ]; }
+
+files_ready() {
+  [ -s "$STATE/cloud.json" ] && [ -s "$STATE/serve-token" ] || return 1
+  needs_machine_mark || return 0
+  local id
+  id=$(cat "$IDENTITY_FILE" 2>/dev/null) || return 1
+  [ -n "$id" ] && [ "$(cat "$STATE/cloud-machine" 2>/dev/null)" = "$id" ]
+}
+
+# Instabox writes the mark last. A restored disk may already have both files
+# from its source, so only a mark for this machine can release the server.
 wait_files() {
   for _ in $(seq 60); do
-    [ -f "$STATE/cloud.json" ] && [ -f "$STATE/serve-token" ] && return 0
+    files_ready && return 0
     sleep 1
   done
+  files_ready || ! needs_machine_mark
 }
 
 boot() {
@@ -170,14 +182,17 @@ boot() {
     systemctl --user start wain
     return
   fi
-  wait_files
-  wain server start
-  [ "${1:-}" = --foreground ] || return 0
-  # Stands in for an init: brings the server back when it dies.
+  if [ "${1:-}" != --foreground ]; then
+    wait_files && wain server start
+    return
+  fi
+  # Keep the container up while provisioning and recheck credentials on restart.
   trap 'wain server stop; exit 0' TERM INT
   while :; do
+    if ! wain server status >/dev/null 2>&1; then
+      wait_files && wain server start
+    fi
     sleep 5 & wait $!
-    wain server status >/dev/null 2>&1 || wain server start
   done
 }
 
@@ -190,7 +205,7 @@ seal() {
   # here would ride every machine; a machine reaches GitHub through its own
   # token. `opentunnel` is the server's tunnel key: kept, every machine would
   # share one public address and the key behind it.
-  rm -rf "$STATE/sessions" "$STATE"/serve-* "$STATE/serve.lock" "$STATE/cloud.json" "$STATE/wain.sock" \
+  rm -rf "$STATE/sessions" "$STATE"/serve-* "$STATE/serve.lock" "$STATE/cloud.json" "$STATE/cloud-machine" "$STATE/wain.sock" \
     "$STATE/tunnel-url" "$STATE"/*.log "$STATE/bin" "$STATE/opentunnel" "$HOME/.config/gh/hosts.yml" \
     "$HOME/.cache/wain-image" "$HOME"/.*_history "$HOME/.lesshst" "$HOME/.claude/backups"
   # Claude Code's install ids, kept, would make every machine one install to
@@ -210,7 +225,7 @@ audit() {
   for f in .claude/.credentials.json .codex/auth.json .pi/agent/auth.json .grok/auth.json .fx/auth.json \
     .local/share/opencode/auth.json .config/opencode/auth.json .config/gh/hosts.yml .git-credentials \
     .config/git/credentials .netrc .docker/config.json .wain/account.json .wain/org-link.json \
-    .wain/credentials.json .wain/mcp.json .wain/push.json .wain/serve-token .wain/cloud.json \
+    .wain/credentials.json .wain/mcp.json .wain/push.json .wain/serve-token .wain/cloud.json .wain/cloud-machine \
     .wain/opentunnel .wain/bin .wain/browser/logins; do
     [ -e "$HOME/$f" ] && { echo "found: ~/$f"; bad=1; }
   done

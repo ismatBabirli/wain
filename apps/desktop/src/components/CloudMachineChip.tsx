@@ -1,12 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { ErrorDot, useNow } from "@/components/chat/CloudStart";
 import OrgBadge from "@/components/OrgBadge";
 import Spinner from "@/components/ui/spinner";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { CloudIcon } from "@/components/WainIcons";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { BoatIcon, CloudIcon } from "@/components/WainIcons";
 import {
   awakeLine,
+  onBoat,
   PHASE_LABEL,
   phaseOf,
   sizeLabel,
@@ -14,14 +15,19 @@ import {
   useCloudStart,
   type MachinePhase,
 } from "@/lib/cloud";
+import { SIGN_IN_NAME } from "@/lib/cloudAccounts";
 import { useServers } from "@/lib/servers";
-import type { ServerId } from "@/lib/transport";
+import { invoke, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
+import type { Harness } from "@/types/events";
 
 /// The task header's machine for a Cloud task (#256): its size and state,
 /// and one click away who pays, how long it has been awake and what that has
-/// cost so far (E1). Draws nothing for a task off Cloud.
-export default function CloudMachineChip({ sessionId, server }: { sessionId: string; server: ServerId }) {
+/// cost so far (E1). On the reader's own Boat (#260) it says Boat bills it,
+/// and how long the machine has been awake. Sign out of Claude shows where
+/// the agent signed in on the machine itself (#257). Draws nothing for a task
+/// off Cloud.
+export default function CloudMachineChip({ sessionId, server, harness }: { sessionId: string; server: ServerId; harness: Harness }) {
   const start = useCloudStart(sessionId);
   const info = useServers().find((s) => s.id === server && s.cloud) ?? null;
   const machine = info?.cloudMachine ?? null;
@@ -34,16 +40,20 @@ export default function CloudMachineChip({ sessionId, server }: { sessionId: str
       ? phaseOf(machine, info?.boat?.phase === "resuming")
       : null;
   const now = useNow(open && phase === "awake");
+  const signedIn = useSignedInHere(open && phase === "awake", server, harness);
   if (!phase) return null;
   const size = start?.size ?? machine?.size ?? "";
   const org = start?.org ?? machine?.org ?? null;
+  const boat = start ? start.host === "boat" : onBoat(machine);
+  const Icon = boat ? BoatIcon : CloudIcon;
+  const title = `${boat ? "Your Boat" : "Cloud"} · ${sizeLabel(size)}`;
   const face = (
     <>
-      <CloudIcon className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="truncate text-muted-foreground">Cloud · {sizeLabel(size)}</span>
+      <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="truncate text-muted-foreground">{title}</span>
       <span className="ml-1 flex shrink-0 items-center gap-[5px]">
         <PhaseMark phase={phase} />
-        <span className={cn("font-medium", phase === "failed" ? "text-destructive" : "text-foreground")}>
+        <span className={cn("font-medium", phase === "failed" || phase === "unreachable" ? "text-destructive" : "text-foreground")}>
           {PHASE_LABEL[phase]}
         </span>
       </span>
@@ -65,8 +75,10 @@ export default function CloudMachineChip({ sessionId, server }: { sessionId: str
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-[270px] p-[5px]">
-        <Row icon={<CloudIcon className="size-4 shrink-0 text-foreground" />} title={`Cloud · ${sizeLabel(size)}`}>
-          {org && (
+        <Row icon={<Icon className="size-4 shrink-0 text-foreground" />} title={title}>
+          {boat ? (
+            "Billed by Boat"
+          ) : org && (
             <span className="flex items-center gap-1.5">
               <OrgBadge org={org} small className="size-3 rounded-[3px] text-[7px]" />
               {org.name} pays
@@ -75,11 +87,50 @@ export default function CloudMachineChip({ sessionId, server }: { sessionId: str
         </Row>
         <DropdownMenuSeparator className="mx-0 my-1" />
         <Row icon={<span className="flex size-4 shrink-0 items-center justify-center"><PhaseMark phase={phase} /></span>} title={PHASE_LABEL[phase]}>
-          {spent ? awakeLine(spent.seconds, spent.cents) : start?.error ? `Couldn't start: ${start.error}` : "Making the machine"}
+          {machine?.unreachable
+            ? machine.unreachable.message
+            : spent
+              ? phase === "awake" || !boat
+                ? awakeLine(spent.seconds, boat ? null : spent.cents)
+                : "Wakes on your next message"
+              : start?.error
+                ? `Couldn't start: ${start.error}`
+                : "Making the machine"}
         </Row>
+        {signedIn && (
+          <>
+            <DropdownMenuSeparator className="mx-0 my-1" />
+            <DropdownMenuItem
+              className="gap-2.5 px-2 py-[7px] text-ui"
+              onSelect={() => void invoke("sign_out_agent", { harness }, server).catch(console.error)}
+            >
+              <svg viewBox="0 0 24 24" className="size-4 shrink-0 text-muted-foreground" aria-hidden>
+                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              Sign out of {SIGN_IN_NAME[harness]} on this machine
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
+}
+
+/// Whether `harness` on the machine is signed in by its own sign-in, read
+/// each time the menu opens: an API key in use has nothing here to sign out.
+function useSignedInHere(open: boolean, server: ServerId, harness: Harness): boolean {
+  const [signedIn, setSignedIn] = useState(false);
+  useEffect(() => {
+    if (!open || !SIGN_IN_NAME[harness]) return;
+    let live = true;
+    invoke<{ harness: Harness; way: string | null }[]>("cloud_agent_sign_ins", {}, server)
+      .then((all) => live && setSignedIn(all.some((a) => a.harness === harness && a.way === "machine")))
+      .catch(() => live && setSignedIn(false));
+    return () => {
+      live = false;
+    };
+  }, [open, server, harness]);
+  return signedIn;
 }
 
 function Row({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
@@ -105,6 +156,7 @@ function PhaseMark({ phase }: { phase: MachinePhase }) {
   if (phase === "starting" || phase === "waking" || phase === "restoring") return <Spinner className="size-3 shrink-0 text-foreground" />;
   if (phase === "failed") return <ErrorDot className="size-3" />;
   if (phase === "awake") return <span className="size-[7px] shrink-0 rounded-full bg-accent-add" />;
+  if (phase === "unreachable") return <span className="size-[7px] shrink-0 rounded-full bg-destructive" />;
   const path: Record<"paused" | "out_of_time" | "saved" | "deleted", [string, string]> = {
     paused: ["M7 5h3.5v14H7ZM13.5 5H17v14h-3.5Z", "var(--muted-foreground)"],
     out_of_time: [

@@ -13,6 +13,8 @@ struct CloudOrgs: Decodable {
     var orgs: [CloudOrg]?
     var createOrgUrl: String?
     var linkGithubUrl: String?
+    /// The site the server signs in to, whose Billing page Manage on wainhq.com opens.
+    var siteUrl: String?
 
     /// Signed in, and the site lets this account use Cloud: the only case Settings shows Cloud in.
     var available: Bool { signedIn == true && open != false }
@@ -99,6 +101,14 @@ extension CloudText {
 
     static func disconnect(_ owner: String, from org: String) -> String { "Disconnect \(owner) from \(org)?" }
 
+    static let boatKeyNote = "It's kept in your Vault. Tasks you run on your Boat use it, and Boat bills you for them."
+
+
+    /// The Remove confirm's message: how many tasks, each by name, and what Remove only means.
+    static func removeBoat(_ tasks: [BoatTask]) -> String {
+        ([boatTasks(tasks.count)] + tasks.map { $0.title ?? $0.repo } + ["", removeOnly]).joined(separator: "\n")
+    }
+
     static func reposNote(org: String, count: Int) -> String {
         count == 1 ? "\(org)'s Cloud machines can reach this one. Each task gets one of them."
             : "\(org)'s Cloud machines can reach these \(count). Each task gets one of them."
@@ -146,9 +156,10 @@ struct OrgBadge: View {
 
 // MARK: Screen
 
-/// Settings → Cloud (#254): which Wain org, and its GitHub card. Read through the first
-/// connected server signed in to Wain; read again on coming back to the app, so a
-/// connect finished in the browser shows by itself, and every minute while open.
+/// Settings → Cloud (#254): which Wain org, its plan, usage and biggest spenders (#255), and
+/// its GitHub card. Read through the first connected server signed in to Wain; read again on
+/// coming back to the app, so a connect finished in the browser shows by itself, and every
+/// minute while open.
 struct CloudSettings: View {
     @Environment(Store.self) private var store
     @Environment(\.openURL) private var openURL
@@ -160,9 +171,29 @@ struct CloudSettings: View {
     @State private var server: UUID?
     @State private var orgs: CloudOrgs?
     @State private var card: GitHubCard?
+    @State private var billing: CloudBilling?
+    @State private var linksOut = false
+    // `.task` runs again on coming back from a page pushed over Cloud; one open counts once.
+    @State private var counted = false
     @State private var error: String?
     @State private var busy = false
     @State private var disconnecting: GitHubOwner?
+    @State private var adding: CloudAccount?
+    @State private var removingKey: CloudAccount?
+    @State private var accountsError: String?
+    @State private var askingKey = false
+    @State private var boatKey = ""
+    /// Remove's keep-or-delete question, with the tasks whose machines are on the Boat.
+    @State private var removing: [BoatTask]?
+    /// The Cloud terms step (#260), and what its Continue goes on to.
+    @State private var termsAsk: TermsAsk?
+    /// Set by Continue, so the sheet closing goes on rather than counting as Not now.
+    @State private var termsTaken: TermsAsk?
+    /// Not now on the terms: the Boat row says so until they're accepted or the page is left.
+    @State private var termsDeclined = false
+    @State private var askedRenewal = false
+    /// The terms version the key goes with, where the reader accepted them on the way to it.
+    @State private var keyTerms: String?
 
     private var org: CloudOrg? {
         let all = orgs?.orgs ?? []
@@ -177,8 +208,21 @@ struct CloudSettings: View {
                 if let orgs, org == nil {
                     noOrg(orgs)
                 } else if let org {
-                    RowGroup { picker(org) }
+                    // The Bots section draws its own gap, so a hidden one leaves none.
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 18) {
+                            RowGroup(fill: Theme.groupFill, radius: Theme.Radius.group) { picker(org) }
+                            if let billing, billing.organization.id == org.id {
+                                CloudPlanCard(billing: billing, manage: manageUrl(org, billing))
+                                if let usage = billing.usage, usage.totalCents > 0 { CloudUsageCard(usage: usage) }
+                                if let usage = billing.usage, !usage.spenders.isEmpty { CloudSpendersCard(org: org.name, usage: usage) }
+                            }
+                        }
+                        if let server { CloudBotsSection(org: org, server: server) }
+                    }
                     github(org)
+                    accounts(org)
+                    if let server { CloudProjectsGroup(server: server, org: org) }
                 }
                 if let error {
                     Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).padding(.horizontal, Theme.Space.m)
@@ -193,15 +237,65 @@ struct CloudSettings: View {
         .navigationTitle("Cloud")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: connectedServers) { await loadOrgs() }
+        .task {
+            if !counted {
+                counted = true
+                Analytics.send("feature_used", ["feature": "cloud_settings_opened",
+                                                "device": UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"])
+            }
+            linksOut = await Storefronts.linksOut()
+        }
+        .task(id: server) {
+            await store.cloud.loadBoat(store, on: server, fresh: true)
+            askRenewal()
+        }
         .task(id: "\(server?.uuidString ?? "")|\(org?.id ?? "")") {
             // Every minute while open: a repo added on GitHub shows without a reopen.
             while !Task.isCancelled {
                 await loadCard()
+                await loadBilling()
                 try? await Task.sleep(for: .seconds(60))
             }
         }
+        .task(id: server) { await loadAccounts() }
         .onChange(of: phase) { _, now in
-            if now == .active { Task { await loadOrgs(); await loadCard() } }
+            // Sign in with Boat ends in the browser too.
+            if now == .active { Task { await loadOrgs(); await loadCard(); await loadBilling(); await store.cloud.loadBoat(store, on: server, fresh: true) } }
+        }
+        .sheet(item: $termsAsk, onDismiss: termsClosed) { ask in
+            if let terms = store.cloud.boat?.terms {
+                CloudTermsSheet(terms: terms, title: CloudText.termsTitle(store.cloud.boat), changed: CloudText.renewsTerms(store.cloud.boat),
+                                toBoat: ask == .signIn) {
+                    termsTaken = ask
+                    termsAsk = nil
+                }
+            }
+        }
+        .alert("Add a Boat API key", isPresented: $askingKey) {
+            SecureField("API key", text: $boatKey)
+            Button("Cancel", role: .cancel) { boatKey = ""; keyTerms = nil }
+            Button("Save") { Task { await saveBoatKey() } }
+        } message: {
+            Text(CloudText.boatKeyNote)
+        }
+        .confirmationDialog("Remove your Boat?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            titleVisibility: .visible, presenting: removing) { _ in
+            Button("Delete their machines and remove", role: .destructive) { Task { await removeBoat("delete") } }
+            Button("Remove only") { Task { await removeBoat("keep") } }
+            Button("Cancel", role: .cancel) {}
+        } message: { tasks in
+            Text(CloudText.removeBoat(tasks))
+        }
+        .sheet(item: $adding) { account in
+            if let server { CloudKeySheet(account: account, server: server) }
+        }
+        .confirmationDialog("Remove your \(removingKey?.name ?? "") API key?",
+                            isPresented: Binding(get: { removingKey != nil }, set: { if !$0 { removingKey = nil } }),
+                            titleVisibility: .visible, presenting: removingKey) { account in
+            Button("Remove", role: .destructive) { act { try await store.cloud.removeKey(store, via: $0, provider: account.provider) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Your next Cloud task signs in on its machine.")
         }
         .confirmationDialog(CloudText.disconnect(disconnecting?.login ?? "", from: org?.name ?? ""),
                             isPresented: Binding(get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }),
@@ -233,7 +327,7 @@ struct CloudSettings: View {
 
     private func picker(_ org: CloudOrg) -> some View {
         Menu {
-            Picker("Organization", selection: Binding(get: { org.id }, set: { pickedOrg = $0; card = nil; error = nil })) {
+            Picker("Organization", selection: Binding(get: { org.id }, set: { pickedOrg = $0; card = nil; billing = nil; error = nil })) {
                 ForEach(orgs?.orgs ?? []) { o in
                     Label { Text(o.name) } icon: { Image(uiImage: badgeImage(o)) }.tag(o.id)
                 }
@@ -268,7 +362,7 @@ struct CloudSettings: View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             Text("GitHub").font(Theme.Font.footnote).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.m)
             if let card {
-                RowGroup {
+                RowGroup(fill: Theme.groupFill, radius: Theme.Radius.group) {
                     accountRow(card.account)
                     ForEach(card.owners ?? []) { owner in
                         RowDivider(inset: 0)
@@ -284,6 +378,147 @@ struct CloudSettings: View {
             }
             Text(CloudText.note).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m)
         }
+    }
+
+    /// Your accounts (#257, #260): how the agents on the reader's Cloud machines sign in, per
+    /// provider, then the reader's own Boat. The reader's own, the same in every org. Paper's
+    /// "Cloud 4 · Agent sign-in" and "Cloud 7 · Your own Boat".
+    @ViewBuilder private func accounts(_ org: CloudOrg) -> some View {
+        let list = store.cloud.accounts ?? []
+        let boat = store.cloud.boat
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            Text("Your accounts").font(Theme.Font.footnote).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.m)
+            if store.cloud.accounts == nil && accountsError == nil {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 52)
+            }
+            if !list.isEmpty || boat != nil {
+                RowGroup {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, account in
+                        if i > 0 { RowDivider(inset: 0) }
+                        accountRow(account)
+                        RowDivider(inset: 0)
+                        if account.key != nil { wayRow(account) } else { addKeyRow(account) }
+                    }
+                    if let boat {
+                        if !list.isEmpty { RowDivider(inset: 0) }
+                        boatRows(boat)
+                    }
+                }
+            }
+            if let accountsError {
+                Text(accountsError).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).padding(.horizontal, Theme.Space.m)
+            }
+            Text(CloudText.accountsNote(org: org.name, boat: boat != nil)).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                .padding(.horizontal, Theme.Space.m)
+        }
+    }
+
+    /// The Boat's rows in Your accounts, drawn to "Cloud 7 · Your own Boat" on "iPhone — tabs".
+    /// Nothing until the server answers, and nothing where it won't (an older server, Cloud not
+    /// open to the account).
+    @ViewBuilder private func boatRows(_ state: BoatState) -> some View {
+        let account = state.boat
+        row(title: "Boat", detail: CloudText.boatDetail(account, declined: termsDeclined), alarm: account?.broken != nil) {
+            BoatGlyph().fill(Theme.secondary).frame(width: 22, height: 22)
+        } trailing: {
+            if account != nil {
+                Menu {
+                    Button { Task { await testBoat() } } label: { Label("Test", systemImage: "checkmark.circle") }
+                    Button(role: .destructive) { Task { await askRemove() } } label: { Label("Remove", systemImage: "trash") }
+                } label: { moreGlyph }
+                .accessibilityLabel("Boat options")
+                .disabled(busy)
+            }
+        }
+        if account == nil {
+            if state.signIn == true {
+                RowDivider(inset: 0)
+                boatAction("Sign in with Boat") { SignInGlyph().stroke(Theme.text, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)) } do: {
+                    connect(.signIn)
+                }
+            }
+            RowDivider(inset: 0)
+            boatAction("Use an API key") { Image(systemName: "plus").font(.system(size: 18)) } do: { connect(.key) }
+        } else if account?.broken != nil {
+            RowDivider(inset: 0)
+            boatAction("Connect again") { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .medium)) } do: {
+                connect(account?.way == "sign_in" ? .signIn : .key)
+            }
+        }
+    }
+
+    private func accountRow(_ a: CloudAccount) -> some View {
+        row(title: "\(a.agentName) (\(a.name))", detail: CloudText.accountLine(a)) {
+            Image(systemName: "apple.terminal.fill").font(.system(size: 18)).foregroundStyle(Theme.secondary).frame(width: 22)
+        } trailing: {
+            if a.key != nil {
+                Menu {
+                    Button("Replace") { adding = a }
+                    Button("Remove", role: .destructive) { removingKey = a }
+                } label: { moreGlyph }
+                .accessibilityLabel("\(a.agentName) (\(a.name)) options")
+            }
+        }
+    }
+
+    /// Which way Cloud tasks sign the agent in, under an account with a key.
+    private func wayRow(_ a: CloudAccount) -> some View {
+        Menu {
+            Picker("Cloud tasks use", selection: Binding(get: { a.way }, set: { way in
+                guard way != a.way else { return }
+                act { try await store.cloud.setWay(store, via: $0, provider: a.provider, way: way) }
+            })) {
+                Text("API key").tag("key")
+                Text("Sign in on each machine").tag("machine")
+            }
+        } label: {
+            let picked = HStack(spacing: 5) {
+                Text(a.way == "key" ? "API key" : "Sign in on each machine").foregroundStyle(Theme.secondary)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary)
+            }
+            Group {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) { Text("Cloud tasks use"); picked }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: Theme.Space.m) { Text("Cloud tasks use").frame(maxWidth: .infinity, alignment: .leading); picked }
+                }
+            }
+            .font(Theme.Font.body)
+            .foregroundStyle(Theme.text)
+            .padding(.leading, 50)
+            .padding(.trailing, 14)
+            .padding(.vertical, 11)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .accessibilityLabel("Cloud tasks use, \(a.way == "key" ? "API key" : "Sign in on each machine")")
+    }
+
+    private func addKeyRow(_ a: CloudAccount) -> some View {
+        Button { adding = a } label: {
+            row(title: "Add an \(a.name) API key", detail: nil) {
+                Image(systemName: "plus").font(.system(size: 18)).foregroundStyle(Theme.text).frame(width: 22)
+            } trailing: { EmptyView() }
+        }
+        .buttonStyle(RowButtonStyle())
+    }
+
+    /// A row that is one action: its 22pt mark and its words, 44pt as the board draws it.
+    private func boatAction<Mark: View>(_ title: String, @ViewBuilder mark: () -> Mark, do action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Space.m) {
+                mark().foregroundStyle(Theme.text).frame(width: 22, height: 22)
+                Text(title).font(Theme.Font.body).foregroundStyle(Theme.text).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, Theme.Space.l)
+            .padding(.trailing, 14)
+            .padding(.vertical, 11)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(RowButtonStyle())
+        .disabled(busy)
     }
 
     private func accountRow(_ account: GitHubCard.Account?) -> some View {
@@ -382,6 +617,30 @@ struct CloudSettings: View {
         }
     }
 
+    private func loadAccounts() async {
+        guard let server else { return }
+        do {
+            try await store.cloud.loadAccounts(store, via: server)
+            accountsError = nil
+        } catch let e {
+            accountsError = sentence(e.localizedDescription)
+        }
+    }
+
+    /// A change to Your accounts through the account's server; a refusal says why under the card.
+    private func act(_ run: @escaping (UUID) async throws -> Void) {
+        guard let server else { return }
+        Task {
+            do {
+                try await run(server)
+                accountsError = nil
+            } catch let e {
+                Haptic.error()
+                accountsError = sentence(e.localizedDescription)
+            }
+        }
+    }
+
     private func loadCard() async {
         guard let server, let org else { return }
         do {
@@ -390,6 +649,21 @@ struct CloudSettings: View {
         } catch let e {
             error = sentence(e.localizedDescription)
         }
+    }
+
+    /// The plan and usage. A server from before #255 answers `unknown command`, which leaves
+    /// the page as it was: no cards, and no error line.
+    private func loadBilling() async {
+        guard let server, let org else { return }
+        if let read = try? await store.call(server, "cloud_billing", ["org": .string(org.id)], as: CloudBilling.self) {
+            billing = read
+        }
+    }
+
+    /// Manage on wainhq.com: a manager's, on the US storefront alone, as App Store rules allow.
+    private func manageUrl(_ org: CloudOrg, _ billing: CloudBilling) -> URL? {
+        guard linksOut, billing.manage == true || org.manage == true, let slug = org.slug else { return nil }
+        return CloudText.billingUrl(site: orgs?.siteUrl ?? "https://wainhq.com", slug: slug)
     }
 
     private func link() {
@@ -425,11 +699,418 @@ struct CloudSettings: View {
         }
     }
 
+    // MARK: Your Boat
+
+    /// Connecting goes through the Cloud terms step first (#260), unless the reader accepted the
+    /// version in force, at a checkout say. A site from before the terms sends none.
+    private func connect(_ ask: TermsAsk) {
+        if store.cloud.boat?.terms?.accepted == false { termsAsk = ask } else { go(ask, terms: nil) }
+    }
+
+    /// Connected, but not on the terms in force: asked once each time Settings → Cloud opens.
+    private func askRenewal() {
+        guard !askedRenewal, termsAsk == nil, CloudText.renewsTerms(store.cloud.boat) else { return }
+        askedRenewal = true
+        termsAsk = .renew
+    }
+
+    /// The sheet is gone: Continue goes on with the version shown, anything else is Not now.
+    private func termsClosed() {
+        guard let ask = termsTaken else {
+            termsDeclined = true
+            return
+        }
+        termsTaken = nil
+        termsDeclined = false
+        go(ask, terms: store.cloud.boat?.terms?.version)
+    }
+
+    private func go(_ ask: TermsAsk, terms: String?) {
+        switch ask {
+        case .signIn: Task { await signInBoat(terms: terms) }
+        case .key:
+            keyTerms = terms
+            boatKey = ""
+            askingKey = true
+        case .renew: Task { await acceptTerms(terms) }
+        }
+    }
+
+    /// The key goes to the site's Vault through the server and is never kept here. Boat refusing
+    /// it saves nothing, and the site's line says why.
+    private func saveBoatKey() async {
+        let key = boatKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = keyTerms
+        boatKey = ""
+        keyTerms = nil
+        guard let server, !key.isEmpty else { return }
+        await boatCall {
+            store.cloud.setBoat(try await store.call(server, "cloud_boat_key", ["key": .string(key), "terms": JSON(terms)], as: BoatState.self))
+        }
+    }
+
+    /// Boat's sign-in in the browser; coming back reads the Boat again.
+    private func signInBoat(terms: String?) async {
+        guard let server else { return }
+        struct Started: Decodable { let url: String }
+        await boatCall {
+            let started = try await store.call(server, "cloud_boat_connect", ["terms": JSON(terms)], as: Started.self)
+            if let url = URL(string: started.url) { openURL(url) }
+        }
+    }
+
+    /// Accepts the terms in force for a Boat already connected, which changes nothing else.
+    private func acceptTerms(_ terms: String?) async {
+        guard let server, let terms else { return }
+        await boatCall { store.cloud.setBoat(try await store.call(server, "cloud_boat_terms", ["terms": .string(terms)], as: BoatState.self)) }
+    }
+
+    private func testBoat() async {
+        guard let server else { return }
+        await boatCall { store.cloud.setBoat(try await store.call(server, "cloud_boat_test", as: BoatState.self)) }
+    }
+
+    /// With tasks on the Boat, asks whether to keep their machines. The held list can be 30
+    /// seconds old, so a refusal reads the Boat again and asks where tasks turned up.
+    private func askRemove() async {
+        if let tasks = store.cloud.boat?.boat?.tasks, !tasks.isEmpty {
+            removing = tasks
+            return
+        }
+        await removeBoat(nil)
+        if error != nil, let tasks = store.cloud.boat?.boat?.tasks, !tasks.isEmpty {
+            error = nil
+            removing = tasks
+        }
+    }
+
+    private func removeBoat(_ machines: String?) async {
+        guard let server else { return }
+        await boatCall { _ = try await store.call(server, "cloud_boat_remove", ["machines": JSON(machines)], as: JSON.self) }
+        await store.cloud.loadBoat(store, on: server, fresh: true)
+    }
+
+    private func boatCall(_ work: () async throws -> Void) async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await work()
+            error = nil
+        } catch let e {
+            Haptic.error()
+            error = sentence(e.localizedDescription)
+        }
+    }
+
     /// A menu's icon is an image, so the badge is drawn into one.
     @MainActor private func badgeImage(_ org: CloudOrg) -> UIImage {
         let renderer = ImageRenderer(content: OrgBadge(org: org).environment(\.colorScheme, scheme))
         renderer.scale = 3
         return renderer.uiImage?.withRenderingMode(.alwaysOriginal) ?? UIImage()
+    }
+}
+
+/// Add an Anthropic (or OpenAI) API key by paste (#257, board 2): sent once to the site
+/// through the account's server, sealed there, and kept nowhere on the phone. `saved` hears
+/// it once the site took it.
+struct CloudKeySheet: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    let account: CloudAccount
+    let server: UUID
+    var saved: (() -> Void)?
+    @State private var key = ""
+    @State private var busy = false
+    @State private var error: String?
+    @FocusState private var focused: Bool
+
+    private var filled: Bool { !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Button("Cancel") { dismiss() }.font(Theme.Font.body).foregroundStyle(Theme.text)
+                    .frame(width: 72, alignment: .leading)
+                Spacer(minLength: 0)
+                Text("\(account.name) API key").font(Theme.Font.body.font.weight(.semibold)).foregroundStyle(Theme.text)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                Button("Save") { Task { await save() } }
+                    .font(Theme.Font.body.font.weight(.semibold))
+                    .foregroundStyle(filled && !busy ? Theme.text : Theme.tertiary)
+                    .disabled(!filled || busy)
+                    .frame(width: 72, alignment: .trailing)
+            }
+            .frame(minHeight: 24)
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                HStack(spacing: 10) {
+                    // Masked, and no content type, so no password manager offers to keep it.
+                    SecureField("Paste your key", text: $key)
+                        .font(Theme.Font.body)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .onSubmit { Task { await save() } }
+                        .disabled(busy)
+                        .accessibilityIdentifier("cloudKey")
+                    Button {
+                        if let pasted = UIPasteboard.general.string { key = pasted.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clipboard").font(.system(size: 14, weight: .semibold))
+                            Text("Paste").font(Theme.Font.pill)
+                        }
+                        .foregroundStyle(Theme.page)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 36)
+                        .background(Theme.text, in: Capsule())
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                }
+                .padding(.leading, Theme.Space.l)
+                .padding(.trailing, Theme.Space.s)
+                .padding(.vertical, Theme.Space.s)
+                .frame(minHeight: 52)
+                .background(Theme.page, in: .rect(cornerRadius: Theme.Radius.group, style: .continuous))
+                if let error {
+                    Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).padding(.horizontal, Theme.Space.m)
+                }
+                Text("It's kept in your Vault. Your Cloud tasks use it for \(Picks.agentLabels[account.agent] ?? "Claude Code"), and your bots' tasks run without you.")
+                    .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).padding(.horizontal, Theme.Space.m)
+            }
+            if let page = CloudText.keyPage(account.provider) {
+                Button { openURL(page) } label: {
+                    HStack(spacing: 5) {
+                        Text("Get a key from \(account.name)").underline()
+                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
+                    }
+                    .font(Theme.Font.subhead).foregroundStyle(Theme.text)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, Theme.Space.m)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.top, 22)
+        .background(Theme.card)
+        .presentationDetents([.height(284), .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.card)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func save() async {
+        let typed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, !busy else { return }
+        busy = true
+        error = nil
+        do {
+            try await store.cloud.saveKey(store, via: server, provider: account.provider, key: typed)
+            key = ""
+            saved?()
+            dismiss()
+        } catch let e {
+            Haptic.error()
+            error = sentence(e.localizedDescription)
+            busy = false
+        }
+    }
+}
+
+/// Where the Cloud terms step goes on to: Boat's sign-in, the key, or nothing more for a Boat
+/// already connected whose terms changed.
+private enum TermsAsk: String, Identifiable {
+    case signIn, key, renew
+    var id: String { rawValue }
+}
+
+/// The Cloud terms step (#260), "Cloud 7 · Your own Boat" on "iPhone — tabs": what they say in
+/// short, a link to them, and Continue once ticked, as the website's checkout asks. At the largest
+/// text the heading stays put and the rest scrolls.
+struct CloudTermsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var scheme
+    let terms: BoatState.Terms
+    let title: String
+    /// Titled "The Cloud terms changed", with What changed.
+    let changed: Bool
+    /// Continue opens Boat's sign-in in the browser.
+    let toBoat: Bool
+    let accept: () -> Void
+    @State private var ticked = false
+    @State private var headerHeight: CGFloat = 80
+    @State private var bodyHeight: CGFloat = 420
+
+    private var big: Bool { typeSize.isAccessibilitySize }
+    /// The board's group: white on light, raised on dark.
+    private var group: Color { scheme == .dark ? Theme.raised : Theme.page }
+    /// The tick and Continue: near-black on light, the primary grey on dark.
+    private var ink: Color { scheme == .dark ? Theme.primary : Theme.text }
+
+    /// The scale's rung, or at the accessibility sizes the size the board's largest text draws, so
+    /// the heading stays put and Continue keeps to one line.
+    private func type(_ style: TypeStyle, _ largest: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        big ? .system(size: largest, weight: weight) : style.font
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.top, 26)
+                .padding(.bottom, big ? Theme.Space.m : Theme.Space.l)
+                .overlay(alignment: .bottom) { if big { Rectangle().fill(Theme.hairline).frame(height: 0.5) } }
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { headerHeight = $0 }
+            ScrollView {
+                VStack(spacing: Theme.Space.l) {
+                    inShort
+                    acceptRow
+                    buttons
+                }
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.top, big ? Theme.Space.l : 0)
+                .padding(.bottom, Theme.Space.s)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { bodyHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        // Fitted to the step; past the screen's height iOS holds it at full and the rest scrolls.
+        .presentationDetents([.height(headerHeight + bodyHeight)])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.card)
+    }
+
+    private var header: some View {
+        VStack(spacing: Theme.Space.xs) {
+            Text(title).font(type(Theme.Font.headline, 22, .semibold))
+            Text(CloudText.termsIntro).font(type(Theme.Font.subhead, 26)).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, Theme.Space.l)
+            if changed, let page = terms.changes.flatMap(URL.init(string:)) {
+                Button { openURL(page) } label: {
+                    HStack(spacing: 5) {
+                        Text("What changed").underline()
+                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
+                    }
+                    .font(type(Theme.Font.subhead, 26)).foregroundStyle(Theme.text)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, Theme.Space.xs)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .foregroundStyle(Theme.text)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var inShort: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("In short").font(type(Theme.Font.footnote, 22)).foregroundStyle(Theme.secondary).padding(.horizontal, Theme.Space.l)
+            VStack(spacing: 0) {
+                ForEach(Array(CloudText.termsInShort.enumerated()), id: \.offset) { i, line in
+                    if i > 0 { Rectangle().fill(Theme.hairline).frame(height: 0.5) }
+                    Text(line).font(type(Theme.Font.subhead, 26)).foregroundStyle(Theme.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, Theme.Space.l)
+                        .padding(.vertical, Theme.Space.m)
+                }
+            }
+            .background(group, in: .rect(cornerRadius: Theme.Radius.group, style: .continuous))
+        }
+    }
+
+    /// The tick is its own control, so the link in the sentence still opens the terms.
+    private var acceptRow: some View {
+        HStack(alignment: big ? .top : .center, spacing: Theme.Space.m) {
+            Button { ticked.toggle() } label: {
+                ZStack {
+                    Circle().fill(ticked ? ink : .clear)
+                    Circle().strokeBorder(ticked ? .clear : Theme.tertiary, lineWidth: 1.5)
+                    if ticked {
+                        Image(systemName: "checkmark").font(.system(size: big ? 15 : 11, weight: .bold)).foregroundStyle(Theme.onPrimary)
+                    }
+                }
+                .frame(width: big ? 32 : 24, height: big ? 32 : 24)
+                // A 44pt target around the drawn tick, without moving the sentence off the board's place.
+                .padding(10)
+                .contentShape(.rect)
+                .padding(-10)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("I accept the Cloud terms")
+            .accessibilityValue(ticked ? "Checked" : "Not checked")
+            Text(acceptLine).font(type(Theme.Font.body, 28)).foregroundStyle(Theme.text)
+                .tint(Theme.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+                .onTapGesture { ticked.toggle() }
+        }
+        .padding(.leading, Theme.Space.l)
+        .padding(.trailing, Theme.Space.l)
+        .padding(.vertical, big ? Theme.Space.m : Theme.Space.xs)
+        .frame(minHeight: 52)
+        .background(group, in: .rect(cornerRadius: Theme.Radius.group, style: .continuous))
+    }
+
+    /// "I accept the Cloud terms.", the last two words underlined and opening the terms.
+    private var acceptLine: AttributedString {
+        var line = AttributedString("I accept the ")
+        var link = AttributedString("Cloud terms")
+        link.underlineStyle = .single
+        if let url = terms.url.flatMap(URL.init(string:)) { link.link = url }
+        line.append(link)
+        line.append(AttributedString("."))
+        return line
+    }
+
+    private var buttons: some View {
+        VStack(spacing: Theme.Space.xs) {
+            Button(action: accept) {
+                HStack(spacing: 6) {
+                    Text(toBoat ? "Continue to Boat" : "Continue").font(type(Theme.Font.headline, 28, .semibold))
+                    if toBoat { Image(systemName: "arrow.up.right").font(.system(size: big ? 18 : 13, weight: .bold)) }
+                }
+                .foregroundStyle(ticked ? Theme.onPrimary : Theme.tertiary)
+                .frame(maxWidth: .infinity, minHeight: big ? 64 : 50)
+                .background(ticked ? ink : Theme.raised, in: .rect(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(!ticked)
+            .accessibilityHint(toBoat ? "Opens Boat in your browser" : "")
+            Button { dismiss() } label: {
+                Text("Not now").font(type(TypeStyle(17, 22, .regular, .headline), 28)).foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity, minHeight: big ? 56 : 44)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+/// Sign in with Boat's mark: an arrow into a door, on a 24-unit grid, stroked by the caller.
+struct SignInGlyph: Shape {
+    func path(in r: CGRect) -> Path {
+        let s = r.width / 24
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + x * s, y: r.minY + y * s) }
+        var p = Path()
+        p.move(to: pt(14, 4))
+        p.addLine(to: pt(17.5, 4))
+        p.addQuadCurve(to: pt(20, 6.5), control: pt(20, 4))
+        p.addLine(to: pt(20, 17.5))
+        p.addQuadCurve(to: pt(17.5, 20), control: pt(20, 20))
+        p.addLine(to: pt(14, 20))
+        p.move(to: pt(4, 12))
+        p.addLine(to: pt(14.5, 12))
+        p.move(to: pt(10.5, 8))
+        p.addLine(to: pt(14.5, 12))
+        p.addLine(to: pt(10.5, 16))
+        return p
     }
 }
 

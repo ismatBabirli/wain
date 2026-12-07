@@ -1,5 +1,6 @@
 package com.wainhq.wain.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,8 +9,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
@@ -24,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -32,6 +37,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Search
@@ -42,6 +48,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,12 +56,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -65,14 +85,19 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.Item
 import com.wainhq.wain.model.SECRET_SEARCH_AFTER
+import com.wainhq.wain.model.SecretField
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.matchSecrets
+import com.wainhq.wain.model.secretCardReady
+import com.wainhq.wain.model.secretReply
 import com.wainhq.wain.store.Store
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.RestartCut
@@ -113,7 +138,6 @@ private val fieldFill get() = Wain.text.copy(alpha = 0.08f)
 fun SecretCard(key: SessionKey, request: SecretRequest, asker: SecretParty?, modifier: Modifier = Modifier) {
     val store = LocalStore.current
     val haptics = LocalHapticFeedback.current
-    val uri = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     val closest = request.closest
     val saved = request.savedNames
@@ -198,29 +222,13 @@ fun SecretCard(key: SessionKey, request: SecretRequest, asker: SecretParty?, mod
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.Top) {
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(
-                                Modifier.size(KEY_TILE).clip(RoundedCornerShape(Wain.Radius.sm)).background(Wain.raised),
-                                contentAlignment = Alignment.Center,
-                            ) { Icon(Icons.Filled.Key, null, Modifier.size(16.dp), tint = Wain.text) }
+                            KeyTile()
                             // Its first line centred on the tile; a long title wraps under it.
                             Text(title, Modifier.padding(top = (KEY_TILE - 20.dp) / 2), style = Wain.Font.subhead.copy(fontWeight = FontWeight.SemiBold))
                         }
                         if (asker == null) Box(Modifier.height(KEY_TILE), contentAlignment = Alignment.Center) { decline() }
                     }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        if (request.reason.isNotBlank()) Text(request.reason, style = Wain.Font.subhead.copy(color = Wain.secondary))
-                        request.url?.let { url ->
-                            // The system browser: the phone has no session browser for the agent to drive.
-                            Row(
-                                Modifier.clip(RoundedCornerShape(6.dp)).clickable { runCatching { uri.openUri(url) } },
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(14.dp), tint = Wain.text)
-                                Text(hostOf(url), Modifier.widthIn(max = 260.dp), style = Wain.Font.subhead, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
+                    ReasonLine(request.reason, request.url)
                 }
             }
 
@@ -305,6 +313,322 @@ fun SecretCard(key: SessionKey, request: SecretRequest, asker: SecretParty?, mod
 }
 
 /**
+ * Several names one `wain secret request` asked at once, the desktop's `SecretGroupRequest`: a row
+ * each, its field with Save to Vault and Auto as icon toggles, and a × that folds the row to its
+ * struck name until Share. One Share answers them all in one call, so the agent gets one prompt;
+ * the card's own × declines every row.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SecretGroupCard(key: SessionKey, asks: List<SecretRequest>, asker: SecretParty?, modifier: Modifier = Modifier) {
+    val store = LocalStore.current
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    // Keyed by request id, so a row taken back leaves and the rest keep what was typed.
+    val fields = remember { mutableStateMapOf<String, SecretField>() }
+    val focus = remember { mutableMapOf<String, FocusRequester>() }
+    fun fieldOf(ask: SecretRequest) = fields[ask.requestId] ?: SecretField.fresh(ask)
+    fun setField(ask: SecretRequest, change: (SecretField) -> SecretField) { fields[ask.requestId] = change(fieldOf(ask)) }
+    var sending by remember { mutableStateOf<Answer?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var picking by remember { mutableStateOf<SecretRequest?>(null) }
+    val busy = sending != null
+    val first = asks.first()
+    val all = asks.map(::fieldOf)
+    val ready = secretCardReady(all)
+    val pasted = all.filter { !it.declined && it.pasting }
+    val kept = pasted.count { it.keep || it.auto }
+    // While it sends, everything but Share fades.
+    val fade = Modifier.alpha(if (busy) 0.5f else 1f)
+
+    fun send(declineAll: Boolean) {
+        if (busy) return
+        if (!declineAll) {
+            // Send on a field with another still empty goes on to that one.
+            asks.firstOrNull { fieldOf(it).let { f -> !f.declined && f.pasting && !f.filled } }?.let {
+                focus[it.requestId]?.requestFocus()
+                return
+            }
+            if (!ready) return
+        }
+        sending = if (declineAll) Answer.Decline else Answer.Paste
+        error = null
+        val answers = asks.map { secretReply(it.requestId, fieldOf(it), declineAll) }
+        scope.launch {
+            try {
+                store.answerSecrets(key, answers)
+                fields.clear()
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            } catch (e: Exception) {
+                error = e.message ?: "Couldn't answer"
+                sending = null
+            }
+        }
+    }
+
+    val decline = @Composable { CloseTarget("Decline", enabled = !busy) { send(true) } }
+
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(Wain.Radius.group))
+                .background(Wain.well)
+                .border(1.dp, Wain.hairline, RoundedCornerShape(Wain.Radius.group))
+                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Column(fade, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                asker?.let { party ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val open = LocalOpenSession.current
+                        FlowRow(
+                            Modifier.weight(1f).clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = party.key != null && open != null) { party.key?.let { open?.invoke(it) } },
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            val mid = Modifier.align(Alignment.CenterVertically)
+                            if (party.bot != null) BotFace(party.bot, 18.dp, mid) else BotFace(party.seed, size = 18.dp, modifier = mid)
+                            Text(party.title, mid, style = Wain.Font.subhead.copy(color = Wain.secondary))
+                            party.machine?.let { Box(mid) { MachineMark(it) } }
+                        }
+                        decline()
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        KeyTile()
+                        Text(first.label ?: "${asks.size} secrets", Modifier.weight(1f), style = Wain.Font.subhead.copy(fontWeight = FontWeight.SemiBold))
+                        if (asker == null) decline()
+                    }
+                    ReasonLine(first.reason, first.url)
+                }
+            }
+
+            Column(fade) {
+                asks.forEachIndexed { i, ask ->
+                    if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Wain.hairline))
+                    GroupRow(
+                        ask, fieldOf(ask), busy,
+                        focus = focus.getOrPut(ask.requestId) { FocusRequester() },
+                        set = { change -> error = null; setField(ask, change) },
+                        pick = { picking = ask },
+                        send = { send(false) },
+                    )
+                }
+            }
+
+            // Full width on a phone, where the rows above fill the card; a tablet's wider card keeps it at its size.
+            val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
+            FilledButton(
+                if (sending == Answer.Paste) "Sharing…" else "Share",
+                enabled = !busy && ready,
+                modifier = (if (phone) Modifier.fillMaxWidth() else Modifier).alpha(if (ready || busy) 1f else 0.5f),
+                icon = { Icon(Icons.Filled.VerifiedUser, null, Modifier.size(18.dp), tint = Wain.onPrimary) },
+            ) { send(false) }
+
+            error?.let { Text(sentence(it), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
+        }
+        if (pasted.isNotEmpty()) Text(
+            lifeLine(kept > 0 && kept == pasted.size, first.task, some = kept in 1 until pasted.size),
+            Modifier.padding(horizontal = 16.dp).then(fade),
+            style = Wain.Font.footnote.copy(color = Wain.tertiary),
+        )
+    }
+    picking?.let { ask ->
+        SecretPicker(ask.savedNames, fieldOf(ask).pick, ask.name, store.name(key.server), { p -> setField(ask) { it.copy(pick = p) } }) { picking = null }
+    }
+}
+
+/** A grouped card's row: the name with its switch and ×, then the field and its toggles. Declined, the struck name and Undo. */
+@Composable
+private fun GroupRow(
+    ask: SecretRequest,
+    field: SecretField,
+    busy: Boolean,
+    focus: FocusRequester,
+    set: ((SecretField) -> SecretField) -> Unit,
+    pick: () -> Unit,
+    send: () -> Unit,
+) {
+    val nameStyle = Wain.Font.subhead.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
+    if (field.declined) {
+        NameLine(
+            8.dp, Modifier.padding(vertical = 6.dp),
+            name = { Text(ask.name, style = nameStyle.copy(color = Wain.tertiary, textDecoration = TextDecoration.LineThrough)) },
+        ) { RowLink("Undo", strong = true, enabled = !busy) { set { it.copy(declined = false) } } }
+        return
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        NameLine(4.dp, wrap = ask.closest == null, name = { Text(ask.name, style = nameStyle.copy(color = Wain.text)) }) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                // On the name's line, so the field keeps the row's whole width.
+                if (ask.closest != null) RowLink(if (field.pasting) "Use saved" else "Paste a new one", strong = false, enabled = !busy) {
+                    set { it.copy(pasting = !it.pasting) }
+                }
+                // The pasted text goes with the field it was typed in.
+                CloseTarget("Decline ${ask.name}", enabled = !busy) { set { it.copy(declined = true, value = "") } }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (field.pasting) Box(
+                Modifier.weight(1f).heightIn(min = CONTROL).clip(controlShape).background(fieldFill).padding(horizontal = 12.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (field.value.isEmpty()) Text("Paste the value", style = Wain.Font.subhead.copy(color = Wain.tertiary), maxLines = 1)
+                BasicTextField(
+                    field.value, { v -> set { it.copy(value = v) } },
+                    Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDescription = ask.name },
+                    enabled = !busy,
+                    singleLine = true,
+                    textStyle = Wain.Font.subhead.copy(fontFamily = FontFamily.Monospace, color = Wain.text),
+                    cursorBrush = SolidColor(Wain.text),
+                    // A password keyboard learns nothing; no autofill hint, so no password manager offers to keep it.
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Password, imeAction = ImeAction.Send,
+                    ),
+                    keyboardActions = KeyboardActions(onSend = { send() }),
+                )
+            } else Row(Modifier.weight(1f).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                // What this row sends, split with the picker where more than one is saved.
+                val many = ask.savedNames.size > 1
+                val start = if (many) RoundedCornerShape(topStart = Wain.Radius.md, bottomStart = Wain.Radius.md) else controlShape
+                Row(
+                    Modifier.weight(1f).heightIn(min = CONTROL).clip(start).background(Wain.primary)
+                        .clickable(enabled = !busy && many, onClick = pick).padding(horizontal = 14.dp)
+                        .semantics(mergeDescendants = true) { contentDescription = "Use saved ${field.pick}" },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Filled.Key, null, Modifier.size(16.dp), tint = Wain.onPrimary)
+                    Text("Use saved", style = Wain.Font.pill.copy(color = Wain.onPrimary))
+                }
+                if (many) Box(
+                    Modifier.width(CONTROL).fillMaxHeight().clip(RoundedCornerShape(topEnd = Wain.Radius.md, bottomEnd = Wain.Radius.md))
+                        .background(Wain.primary).clickable(enabled = !busy, onClick = pick)
+                        .semantics { contentDescription = "Pick another saved secret" },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(20.dp), tint = Wain.onPrimary) }
+            }
+            // Use saved keeps nothing new, so it has no lock and its button takes that room.
+            if (field.pasting) IconToggle(field.keep || field.auto, "Save to Vault", enabled = !busy && !field.auto, { set { it.copy(keep = !it.keep) } }) { tint ->
+                Icon(Icons.Filled.Lock, null, Modifier.size(18.dp), tint = tint)
+            }
+            IconToggle(field.auto, "Let agents use it without asking you", enabled = !busy, { set { it.copy(auto = !it.auto) } }) { tint ->
+                NewBotGlyph(tint, 18.dp)
+            }
+        }
+    }
+}
+
+/**
+ * The name beside what follows it while it fits there whole, or, with [wrap], while 150dp of it
+ * still fits, the name taking the rest and wrapping inside it; otherwise what follows drops to its
+ * own line, at the end. A link never splits a name, as on the iPhone; a lone × does, as drawn.
+ */
+@Composable
+private fun NameLine(gap: Dp, modifier: Modifier = Modifier, wrap: Boolean = true, name: @Composable () -> Unit, trailing: @Composable () -> Unit) {
+    Layout(listOf(name, trailing), modifier.fillMaxWidth()) { (n, t), c ->
+        val width = c.maxWidth
+        val end = t.first().measure(Constraints(maxWidth = width))
+        val g = gap.roundToPx()
+        val room = width - g - end.width
+        val one = n.first().maxIntrinsicWidth(Constraints.Infinity) <= room || (wrap && 150.dp.roundToPx() <= room)
+        val nameWidth = if (one) room else width
+        val text = n.first().measure(Constraints.fixedWidth(nameWidth))
+        val height = if (one) maxOf(text.height, end.height) else text.height + end.height
+        layout(width, height) {
+            if (one) {
+                text.placeRelative(0, (height - text.height) / 2)
+                end.placeRelative(width - end.width, (height - end.height) / 2)
+            } else {
+                text.placeRelative(0, 0)
+                end.placeRelative(width - end.width, text.height)
+            }
+        }
+    }
+}
+
+/** A row's text button on the name's line: Undo, or the switch between pasting and a saved one. */
+@Composable
+private fun RowLink(label: String, strong: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.sm)).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        val style = if (strong) Wain.Font.subhead.copy(fontWeight = FontWeight.SemiBold, color = Wain.text) else Wain.Font.subhead.copy(color = Wain.secondary)
+        Text(label, style = style, maxLines = 1)
+    }
+}
+
+/** Filled while on, the field's tint while off. */
+@Composable
+private fun IconToggle(on: Boolean, label: String, enabled: Boolean, toggle: () -> Unit, icon: @Composable (Color) -> Unit) {
+    val haptics = LocalHapticFeedback.current
+    Box(
+        Modifier.size(CONTROL).clip(controlShape).background(if (on) Wain.primary else fieldFill)
+            .toggleable(on, enabled = enabled, role = Role.Switch) { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); toggle() }
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) { icon(if (on) Wain.onPrimary else Wain.secondary) }
+}
+
+/** The sidebar's New bot glyph, the desktop's `NewBotIcon`: a soft square with two eyes knocked out. */
+@Composable
+private fun NewBotGlyph(tint: Color, size: Dp) {
+    Canvas(Modifier.size(size)) {
+        val face = Path().apply { addRoundRect(RoundRect(1.75f, 2.25f, 14.25f, 13.75f, CornerRadius(5f))) }
+        val eyes = Path().apply {
+            addRoundRect(RoundRect(5.35f, 6f, 7.15f, 9.8f, CornerRadius(0.9f)))
+            addRoundRect(RoundRect(8.85f, 6f, 10.65f, 9.8f, CornerRadius(0.9f)))
+        }
+        val glyph = Path().apply { op(face, eyes, PathOperation.Difference) }
+        scale(this.size.width / 16f, pivot = Offset.Zero) { drawPath(glyph, tint) }
+    }
+}
+
+/** A 36dp ×. */
+@Composable
+private fun CloseTarget(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.size(36.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) { Icon(Icons.Filled.Close, null, Modifier.size(18.dp), tint = Wain.secondary) }
+}
+
+@Composable
+private fun KeyTile() {
+    Box(
+        Modifier.size(KEY_TILE).clip(RoundedCornerShape(Wain.Radius.sm)).background(Wain.raised),
+        contentAlignment = Alignment.Center,
+    ) { Icon(Icons.Filled.Key, null, Modifier.size(16.dp), tint = Wain.text) }
+}
+
+/** Why the agent asks, and the page to get it from. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReasonLine(reason: String, url: String?) {
+    val uri = LocalUriHandler.current
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (reason.isNotBlank()) Text(reason, style = Wain.Font.subhead.copy(color = Wain.secondary))
+        url?.let { u ->
+            // The system browser: the phone has no session browser for the agent to drive.
+            Row(
+                Modifier.clip(RoundedCornerShape(6.dp)).clickable { runCatching { uri.openUri(u) } },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(14.dp), tint = Wain.text)
+                Text(hostOf(u), Modifier.widthIn(max = 260.dp), style = Wain.Font.subhead, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/**
  * The card's ⌄: every secret saved on the answering machine, the current pick ticked. Picking one
  * makes it the card's Use saved; nothing is sent until that is tapped. A search sits on top once
  * there are more than [SECRET_SEARCH_AFTER].
@@ -378,9 +702,10 @@ private fun SecretPicker(names: List<String>, pick: String, asked: String, machi
  * and a relayed task always gets that day-long copy on its own machine. "Out of chat and logs" and
  * no more: the agent can read the file, so it could still print it.
  */
-private fun lifeLine(keeps: Boolean, task: SecretTask?): String {
+private fun lifeLine(keeps: Boolean, task: SecretTask?, some: Boolean = false): String {
     val out = "Kept out of chat and logs."
     if (task != null) return "$out On ${task.machine} for 24 hours."
+    if (some) return "$out Unsaved ones deleted in 24 hours."
     return if (keeps) "$out Saved on this machine." else "$out Deleted in 24 hours."
 }
 
@@ -397,7 +722,8 @@ internal fun FilledButton(
     Row(
         modifier.height(CONTROL).clip(shape).background(Wain.primary).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        // Centred where a modifier stretches it, as the grouped card's Share does on a phone.
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
     ) {
         icon()
         val style = Wain.Font.pill.copy(color = Wain.onPrimary)
@@ -500,6 +826,7 @@ fun SecretItemLine(item: Item.Secret) {
     val key = LocalCallSession.current
     item.restart?.let { return RestartLine(it) }
     item.cloudLost?.let { return CloudLostLine(it) }
+    item.signedIn?.let { return SignedInLine(it) }
     item.notify?.let { set ->
         if (key != null) NotifySetLine(key.server, set)
         return

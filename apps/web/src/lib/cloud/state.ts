@@ -2,10 +2,12 @@ import { pool } from "../db.ts";
 import { DEFAULT_MACHINE, MACHINES, PLANS, TRIAL_AWAKE } from "../plans.ts";
 import type { Cloud } from "./cloud.ts";
 import { isSlug } from "./github.ts";
-import { trialOpen } from "./ledger.ts";
-import { noOrgLine, orgsHolding } from "./machines.ts";
+import { balance, trialOpen } from "./ledger.ts";
+import { botSize, repoHolders } from "./machines.ts";
+import { botsAllowed } from "./meter.ts";
 import { blocked, greyed } from "./picker.ts";
 import { Refused } from "./refused.ts";
+import { isLow } from "./spend.ts";
 
 /// What the machine picker draws before a start (#256): the sizes, every org
 /// of the user's with its plan, balance and why Cloud is greyed there, and
@@ -36,25 +38,33 @@ export async function cloudState(cloud: Cloud, userId: string, repo: string | nu
         plan: { id: plan.id, name: plan.name },
         trial: { open: await trialOpen(pool, o.id, userId), on: !!standing?.trial },
         leftCents: Math.max(0, Math.round(standing?.leftCents ?? 0)),
+        // At the 80% warning: the Cloud row's "80% used" mark (#255).
+        low: !!standing && isLow(await balance(pool, o.id), o.name),
         awake,
         awakeCap: cap,
         largest: plan.largest,
         manage: manages(o.role),
         blocked: blocked(plan),
         refused: greyed(o.name, standing, awake, cap),
+        // A bot's machine (#258): whether this org may run one, and the size it starts at.
+        bots: botsAllowed(standing),
+        botSize: await botSize(o.id),
       };
     }),
   );
-  const holding = repo ? await orgsHolding(userId, repo) : [];
+  const held = repo ? await repoHolders(userId, repo) : null;
   return {
     sizes: MACHINES.map(({ id, name, vcpu, memoryGb, perHourCents }) => ({ id, name, vcpu, memoryGb, perHourCents })),
     defaultSize: DEFAULT_MACHINE,
     orgs,
-    repo: repo && {
-      slug: repo,
-      owner: repo.split("/")[0],
-      orgIds: holding.map((o) => o.id),
-      refused: holding.length ? null : { code: "no_org", message: noOrgLine(repo) },
-    },
+    repo: repo &&
+      held && {
+        slug: repo,
+        owner: held.owner ?? repo.split("/")[0],
+        orgIds: held.orgs.map((o) => o.id),
+        // `no_org` whatever is missing: each client's Connect GitHub opens
+        // GitHub's install page, which is where every one of them is fixed.
+        refused: held.missing && { code: "no_org", message: held.missing },
+      },
   };
 }
