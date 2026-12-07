@@ -5,9 +5,9 @@ function slotAt(target: EventTarget | null) {
   return target instanceof Element ? target.closest<HTMLElement>("[data-bot-name]") : null;
 }
 
-/// Keeps the name in its own band so it can be read and hovered without covering a button.
+/// Floats the name above its trigger so all avatars stay visible and reachable.
 export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivElement>; children: ReactNode }) {
-  const band = useRef<HTMLDivElement>(null);
+  const row = useRef<HTMLDivElement>(null);
   const label = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<HTMLElement | null>(null);
   const [focus, setFocus] = useState<HTMLElement | null>(null);
@@ -15,7 +15,7 @@ export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivEleme
   const name = target?.isConnected ? target.dataset.botName : undefined;
 
   useLayoutEffect(() => {
-    const area = band.current;
+    const area = row.current;
     const nameBox = label.current;
     if (!area || !nameBox || !target) return;
     const position = () => {
@@ -29,7 +29,7 @@ export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivEleme
     observer.observe(area);
     observer.observe(nameBox);
     return () => observer.disconnect();
-  });
+  }, [target, name, children]);
 
   useEffect(() => {
     if (!name) return;
@@ -42,6 +42,8 @@ export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivEleme
 
   return (
     <div
+      ref={row}
+      className="relative"
       onPointerOver={(e) => {
         if (e.pointerType === "touch") return;
         const slot = slotAt(e.target);
@@ -59,19 +61,17 @@ export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivEleme
       }}
       onBlur={() => setFocus(null)}
     >
-      <div ref={band} className="relative h-[58px]">
-        {name && (
-          <div
-            key={name}
-            ref={label}
-            aria-hidden
-            data-bot-preview-name
-            className="absolute bottom-0 z-10 max-h-full w-max max-w-[min(240px,100%)] overflow-y-auto rounded-md border border-border bg-popover px-2 py-1.5 text-ui leading-4 font-medium break-words text-popover-foreground shadow-xs [overflow-wrap:anywhere]"
-          >
-            {name}
-          </div>
-        )}
-      </div>
+      {name && (
+        <div
+          key={name}
+          ref={label}
+          aria-hidden
+          data-bot-preview-name
+          className="absolute bottom-full z-10 max-h-[58px] w-max max-w-[min(240px,100%)] overflow-y-auto rounded-md border border-border bg-popover px-2 py-1.5 text-ui leading-4 font-medium break-words text-popover-foreground shadow-xs [overflow-wrap:anywhere]"
+        >
+          {name}
+        </div>
+      )}
       <div ref={strip} data-bot-preview className="flex min-w-0 gap-[4px]">
         {children}
       </div>
@@ -95,7 +95,7 @@ export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, durati
   current.animate([{ opacity: 0 }, { opacity: 1 }], { duration });
 }
 
-/// A quiet outline keeps work visible around the bot's own face and badge.
-export function BotWorkingRing() {
-  return <span aria-hidden className="bot-strip-working pointer-events-none absolute inset-0.5 rounded-md border border-dashed border-sidebar-foreground/65" />;
+/// Pulses behind the avatar, with a steady halo when motion is reduced.
+export function BotWorkingHalo() {
+  return <span aria-hidden className="bot-strip-working pointer-events-none absolute -inset-[3px] rounded-full bg-sidebar-foreground/15" />;
 }
