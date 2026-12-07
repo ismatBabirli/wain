@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import Spinner from "@/components/ui/spinner";
 import { BoatIcon } from "@/components/WainIcons";
 import { trackFeature } from "@/lib/analytics";
 import { setCloudPick, type CloudPick } from "@/lib/cloud";
 import { baseNotice, baseNoticeSkipped, requestCloudProject, skipBaseNotice, type RepoProjects } from "@/lib/cloudProjects";
+import { focusComposer } from "@/lib/composerFocus";
 import { invoke, LOCAL } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 
@@ -118,18 +120,6 @@ export function BoatUnreachable({ onConnect }: { onConnect: () => void }) {
   );
 }
 
-/// Set up: the repo's project in that org, added first where it has none, is
-/// what Settings → Cloud opens on. A failed add still opens the Cloud page,
-/// whose Projects card says why when the reader tries there.
-async function setUp(org: string, project: string | null, repo: string) {
-  const id =
-    project ??
-    (await invoke<{ project: { id: string } }>("cloud_project_add", { org, repo }, LOCAL)
-      .then((r) => r.project.id)
-      .catch(() => null));
-  if (id) requestCloudProject(org, id);
-}
-
 /// A Cloud task for a repo with no base (#259): it would start on a bare
 /// machine and install as it goes. Asked of wainhq.com once per repo while
 /// Cloud is picked; says nothing where any org that could run the repo has a
@@ -143,13 +133,21 @@ export function CloudBaseNotice({
   repo: string;
   /// The org the Cloud pick bills, which alone is asked about.
   org: string;
-  onStart: () => void;
+  onStart: () => "empty" | void;
   onOpenSettings: () => void;
 }) {
   const [due, setDue] = useState<{ repo: string; org: string; project: string | null } | null>(null);
   const [skipped, setSkipped] = useState(() => baseNoticeSkipped(repo));
+  const [feedback, setFeedback] = useState<"reading" | "empty" | { error: string } | null>(null);
+  const setup = useRef<Promise<{ project: { id: string } }> | null>(null);
+
+  // A reply from the previous composer must never open Settings here.
+  useLayoutEffect(() => () => {
+    setup.current = null;
+  }, [repo, org]);
 
   useEffect(() => {
+    setFeedback(null);
     setSkipped(baseNoticeSkipped(repo));
     if (baseNoticeSkipped(repo)) return;
     let live = true;
@@ -166,6 +164,39 @@ export function CloudBaseNotice({
   }, [repo, org]);
 
   if (skipped || due?.repo !== repo || due.org !== org) return null;
+  const reading = feedback === "reading";
+  const openProject = (id: string) => {
+    requestCloudProject(org, id);
+    onOpenSettings();
+  };
+
+  const setUp = async () => {
+    if (setup.current) return;
+    trackFeature("cloud_base_notice_setup");
+    if (due.project) {
+      setFeedback(null);
+      openProject(due.project);
+      return;
+    }
+
+    setFeedback("reading");
+    const request = invoke<{ project: { id: string } }>("cloud_project_add", { org, repo }, LOCAL);
+    setup.current = request;
+    try {
+      const { project } = await request;
+      if (setup.current !== request) return;
+      setDue({ repo, org, project: project.id });
+      setFeedback(null);
+      openProject(project.id);
+    } catch (error) {
+      if (setup.current === request) {
+        setFeedback({ error: error instanceof Error ? error.message : String(error) });
+      }
+    } finally {
+      if (setup.current === request) setup.current = null;
+    }
+  };
+
   return (
     <div className="mb-2 flex items-start gap-2 px-1">
       <BaseGlyph />
@@ -176,28 +207,34 @@ export function CloudBaseNotice({
         </p>
         <div className={BUTTONS}>
           <Button
+            type="button"
             variant="outline"
             size="xs"
+            disabled={reading}
             onClick={() => {
               trackFeature("cloud_base_notice_start");
-              onStart();
+              if (onStart() === "empty") {
+                setFeedback("empty");
+                focusComposer();
+              }
             }}
           >
             Start anyway
           </Button>
           <Button
+            type="button"
             variant="outline"
             size="xs"
-            onClick={() => {
-              trackFeature("cloud_base_notice_setup");
-              setUp(due.org, due.project, repo).finally(onOpenSettings);
-            }}
+            disabled={reading}
+            onClick={setUp}
           >
             Set up
           </Button>
           <Button
+            type="button"
             variant="ghost"
             size="xs"
+            disabled={reading}
             className="text-muted-foreground"
             onClick={() => {
               trackFeature("cloud_base_notice_skip");
@@ -208,6 +245,22 @@ export function CloudBaseNotice({
             Don't ask for this project
           </Button>
         </div>
+        {reading && (
+          <p role="status" className="flex items-center gap-1.5 text-ui leading-4 text-muted-foreground">
+            <Spinner className="size-3.5 shrink-0" />
+            Reading the repo…
+          </p>
+        )}
+        {feedback === "empty" && (
+          <p role="status" className="text-ui leading-4 text-muted-foreground">
+            Enter a prompt or attach a file to start.
+          </p>
+        )}
+        {typeof feedback === "object" && feedback && (
+          <p role="alert" className="break-words text-ui leading-4 text-destructive">
+            Couldn't set up the project. {feedback.error}
+          </p>
+        )}
       </div>
     </div>
   );
