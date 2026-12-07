@@ -2030,3 +2030,14 @@ body.session-drag * {
 .terminal-screen[data-foreign] .xterm-screen {
   background: var(--term-bg);
 }
+
+@keyframes bot-strip-working {
+  from { opacity: 0.45; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bot-strip-working {
+    animation: bot-strip-working 850ms ease-in-out infinite alternate;
+  }
+}

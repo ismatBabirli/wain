@@ -1,6 +1,26 @@
 package com.wainhq.wain.ui
 
+import android.animation.ValueAnimator
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -11,11 +31,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -24,11 +57,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +74,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.botChat
@@ -45,6 +90,7 @@ import com.wainhq.wain.store.moveBot
 import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.shownBots
 import com.wainhq.wain.wire.Bot
+import kotlinx.coroutines.launch
 
 /** The flat bot roster in the selected space. */
 @Composable
@@ -54,6 +100,7 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
     val spaces = store.botSpaceNames
     val space = store.botSpace.takeIf { it in spaces }
     val bots = store.shownBots.filter { (_, bot) -> bot.isInSpace(space) }
+    val motion = botStripMotionEnabled()
     var menuFor by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<Pair<String, Bot>?>(null) }
     var deleting by remember { mutableStateOf<Pair<String, Bot>?>(null) }
@@ -63,7 +110,10 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
         // New bot is the floating button TabsScreen draws over this list (#202).
         TabBar("Bots", sheets, machineButton) {
             IconButton(
-                onClick = store::toggleBotsCollapsed,
+                onClick = {
+                    menuFor = null
+                    store.toggleBotsCollapsed()
+                },
                 modifier = Modifier.semantics { stateDescription = if (store.botsCollapsed) "Collapsed" else "Expanded" },
             ) {
                 Icon(
@@ -83,57 +133,209 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
             }
             return
         }
-        if (store.botsCollapsed) {
-            BotIconStrip(bots) { server, bot -> store.openBot(nav, server, bot) }
-            return
-        }
-        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp)) {
-            items(bots, key = { (server, bot) -> "$server/${bot.id}" }) { (server, bot) ->
-                val id = "$server/${bot.id}"
-                val actions = if (store.botSpacesBlocked(server) != null) emptyList()
-                else spaceActions(spaces, bot) { store.moveBot(server, bot, it) }
-                Box {
-                    BotListRow(
-                        server, bot, store.botChat(server, bot).lastOrNull(),
-                        pressed = menuFor == id, onLongClick = { menuFor = id }, actions = actions,
-                    ) { store.openBot(nav, server, bot) }
-                    if (menuFor == id) BotSpaceMenu(
-                        server, bot, spaces, MenuPlace(above = true, inset = 24.dp),
-                        edit = { editing = server to bot }, delete = { deleting = server to bot },
-                    ) { menuFor = null }
+        AnimatedContent(
+            targetState = store.botsCollapsed,
+            modifier = Modifier.fillMaxSize(),
+            transitionSpec = {
+                val duration = if (targetState) 120 else 140
+                val fade = if (motion) tween<Float>(duration) else snap()
+                (fadeIn(fade) togetherWith fadeOut(fade)).using(null)
+            },
+            label = "Bots roster",
+        ) { collapsed ->
+            val active = collapsed == store.botsCollapsed
+            val layer = if (active) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }
+            if (collapsed) {
+                Box(layer.fillMaxSize()) {
+                    BotIconStrip(bots, active, motion) { server, bot -> store.openBot(nav, server, bot) }
+                }
+            } else {
+                LazyColumn(
+                    layer.fillMaxSize(), state = list, userScrollEnabled = active,
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp),
+                ) {
+                    items(bots, key = { (server, bot) -> "$server/${bot.id}" }) { (server, bot) ->
+                        val id = "$server/${bot.id}"
+                        val actions = if (!active || store.botSpacesBlocked(server) != null) emptyList()
+                        else spaceActions(spaces, bot) { store.moveBot(server, bot, it) }
+                        Box {
+                            BotListRow(
+                                server, bot, store.botChat(server, bot).lastOrNull(),
+                                pressed = menuFor == id, onLongClick = { menuFor = id }, actions = actions, enabled = active,
+                            ) { store.openBot(nav, server, bot) }
+                            if (active && menuFor == id) BotSpaceMenu(
+                                server, bot, spaces, MenuPlace(above = true, inset = 24.dp),
+                                edit = { editing = server to bot }, delete = { deleting = server to bot },
+                            ) { menuFor = null }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/** Fits whole touch targets inside the roster's current width. */
+/** Fits whole touch targets, then passes the same visible entries to the sheet. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BotIconStrip(bots: List<Pair<String, Bot>>, open: (String, Bot) -> Unit) {
+private fun BotIconStrip(bots: List<Pair<String, Bot>>, active: Boolean, motion: Boolean, open: (String, Bot) -> Unit) {
     val store = LocalStore.current
     val density = LocalDensity.current
     val slot = 48.dp * density.fontScale.coerceAtLeast(1f)
     val gap = Wain.Space.s
+    var showNames by remember { mutableStateOf(false) }
+    var restoreFocus by remember { mutableStateOf(false) }
+    val namesFocus = remember { FocusRequester() }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
         val capacity = with(density) {
             val gapPx = gap.roundToPx()
             (constraints.maxWidth + gapPx) / (slot.roundToPx() + gapPx)
         }
-        val ranked = bots.map { (server, bot) ->
-            Triple(server, bot, botAttention(server, bot, store.botChat(server, bot).lastOrNull()))
-        }.sortedBy { it.third.priority }
-        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-            for ((server, bot, attention) in ranked.take(capacity)) {
+        val shown = bots.map { (server, bot) ->
+            Triple(server, bot, botAttention(server, bot, store.botChat(server, bot).lastOrNull(), includeWork = true))
+        }.sortedBy { it.third.stripPriority }.take(capacity)
+        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                for ((server, bot, attention) in shown) {
+                    key(server, bot.id) {
+                        val tint = remember { Animatable(0f) }
+                        val unread = attention.unreadCount
+                        var previous by remember { mutableStateOf(unread) }
+                        LaunchedEffect(unread, motion, active) {
+                            val increased = unread > previous
+                            previous = unread
+                            if (increased && motion && active) {
+                                tint.snapTo(1f)
+                                tint.animateTo(0f, tween(160))
+                            } else tint.snapTo(0f)
+                        }
+                        val fill = Wain.mark.copy(alpha = 0.16f)
+                        Box(
+                            Modifier.size(slot).clip(RoundedCornerShape(Wain.Radius.md))
+                                .stripButton(active, motion) { open(server, bot) }
+                                .drawBehind { if (motion) drawRect(fill, alpha = tint.value) }
+                                .workingRing(attention.working, motion && active)
+                                .semantics {
+                                    contentDescription = bot.name
+                                    if (attention.statusText.isNotEmpty()) stateDescription = attention.statusText
+                                }
+                                .alpha(if (store.offline(server)) 0.5f else 1f),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(Modifier.clearAndSetSemantics {}) { BotAttentionFace(bot, attention) }
+                        }
+                    }
+                }
+            }
+            if (shown.isNotEmpty()) {
                 Box(
-                    Modifier.size(slot).clip(RoundedCornerShape(Wain.Radius.md))
-                        .clickable(role = Role.Button) { open(server, bot) }
-                        .semantics { contentDescription = bot.name }
-                        .alpha(if (store.offline(server)) 0.5f else 1f),
+                    Modifier.heightIn(min = 44.dp).clip(CircleShape).background(Wain.raised)
+                        .focusRequester(namesFocus).stripButton(active, motion) { showNames = true }
+                        .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center,
-                ) { BotAttentionFace(bot, attention) }
+                ) { Text("Show names", style = Wain.Font.footnoteStrong.copy(fontSize = 13.sp)) }
+                LaunchedEffect(showNames, restoreFocus) {
+                    if (!showNames && restoreFocus) {
+                        namesFocus.requestFocus()
+                        restoreFocus = false
+                    }
+                }
+            }
+        }
+        if (showNames && active) {
+            val dismiss = {
+                showNames = false
+                restoreFocus = true
+            }
+            val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val scope = rememberCoroutineScope()
+            ModalBottomSheet(dismiss, sheetState = sheet, containerColor = Wain.card) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Bot names", Modifier.weight(1f).semantics { heading() },
+                        style = Wain.Font.headline.copy(fontSize = 23.sp, lineHeight = 31.sp))
+                    TextButton(onClick = {
+                        scope.launch {
+                            sheet.hide()
+                            dismiss()
+                        }
+                    }) { Text("Close", color = Wain.text) }
+                }
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(Wain.Space.m),
+                ) {
+                    items(shown, key = { (server, bot) -> "$server/${bot.id}" }) { (server, bot, attention) ->
+                        val status = attention.statusText
+                        Row(
+                            Modifier.fillMaxWidth().alpha(if (store.offline(server)) 0.5f else 1f)
+                                .clearAndSetSemantics { contentDescription = listOf(bot.name, status).filter { it.isNotEmpty() }.joinToString(", ") },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Wain.Space.m),
+                        ) {
+                            BotAttentionFace(bot, attention)
+                            Column(Modifier.weight(1f)) {
+                                Text(bot.name, style = Wain.Font.headline)
+                                if (status.isNotEmpty()) Text(status, style = Wain.Font.footnote.copy(color = Wain.secondary))
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+@Composable
+private fun Modifier.stripButton(enabled: Boolean, motion: Boolean, onClick: () -> Unit): Modifier {
+    val interactions = remember { MutableInteractionSource() }
+    val pressed by interactions.collectIsPressedAsState()
+    val fill = if (enabled && pressed && !motion) Wain.mark.copy(alpha = 0.16f) else Color.Transparent
+    return background(fill)
+        .clickable(interactions, if (motion) ripple() else null, enabled = enabled, role = Role.Button, onClick = onClick)
+}
+
+/** The outline pulses around the existing avatar and stays visible at zero duration. */
+@Composable
+private fun Modifier.workingRing(working: Boolean, motion: Boolean): Modifier {
+    if (!working) return this
+    val opacity = if (motion) {
+        rememberInfiniteTransition(label = "Working").animateFloat(
+            0.45f, 1f, infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "Ring opacity",
+        )
+    } else null
+    val stroke = Wain.secondary
+    return drawWithContent {
+        drawContent()
+        val inset = 1.5.dp.toPx()
+        val dash = 3.dp.toPx()
+        drawRoundRect(
+            stroke, topLeft = Offset(inset, inset), size = Size(size.width - 2 * inset, size.height - 2 * inset),
+            cornerRadius = CornerRadius(8.dp.toPx()), alpha = opacity?.value ?: 1f,
+            style = Stroke(1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash))),
+        )
+    }
+}
+
+/** Keep the zero-duration press feedback in sync with the system animator setting. */
+@Composable
+private fun botStripMotionEnabled(): Boolean {
+    val resolver = LocalContext.current.contentResolver
+    var enabled by remember { mutableStateOf(ValueAnimator.areAnimatorsEnabled()) }
+    DisposableEffect(resolver) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                // Read the setting directly since the framework's animator cache can update later.
+                enabled = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f
+            }
+        }
+        resolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer)
+        onDispose { resolver.unregisterContentObserver(observer) }
+    }
+    return enabled
 }
 
 /** A bot's face inside two rings, the empty roster's drawing. */

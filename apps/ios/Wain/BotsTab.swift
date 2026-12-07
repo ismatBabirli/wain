@@ -6,7 +6,7 @@ struct BotsView: View {
     @Environment(Nav.self) private var nav
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("bots.collapsed") private var collapsed = false
-    @ScaledMetric(relativeTo: .caption) private var iconSlot = 48.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("bots.activeSpace") private var storedSpace = ""
     @State private var editing: BotStart?
     /// The bot whose Delete is waiting on its confirm.
@@ -17,18 +17,18 @@ struct BotsView: View {
         let spaces = store.botSpaceNames
         let space = spaces.contains(storedSpace) ? storedSpace : ""
         let bots = store.allBots.filter { shown.contains($0.server) && $0.bot.isInSpace(space) }
-        List {
-            if collapsed && !bots.isEmpty {
-                iconStrip(bots)
-            } else {
+        let showStrip = collapsed && !bots.isEmpty
+        ZStack(alignment: .topLeading) {
+            rosterList {
                 ForEach(bots, id: \.bot.id) { row($0) }
             }
+            .botRosterLayer(visible: !showStrip, animation: rosterFade)
+
+            rosterList {
+                if !bots.isEmpty { BotIconStrip(bots: bots) }
+            }
+            .botRosterLayer(visible: showStrip, animation: rosterFade)
         }
-        .listStyle(.plain)
-        .listSectionSpacing(0)
-        .contentMargins(.top, Theme.Space.s, for: .scrollContent)
-        .themedList()
-        .refreshable { await store.refresh() }
         .overlay {
             if let blocked = ConnectState(store: store, nav: nav) {
                 blocked
@@ -102,35 +102,17 @@ struct BotsView: View {
         }
     }
 
-    /// The row measures the list's content width after its insets.
-    private func iconStrip(_ bots: [(server: UUID, bot: Bot)]) -> some View {
-        let slot = max(48, iconSlot)
-        let gap = Theme.Space.s
-        let ranked = bots.enumerated().map { index, row in
-            let attention = BotAttention(store, server: row.server, bot: row.bot, chat: store.botChat(row.server, row.bot).last)
-            return (index: index, row: row, attention: attention)
-        }.sorted { ($0.attention.priority, $0.index) < ($1.attention.priority, $1.index) }
-        return GeometryReader { geometry in
-            let count = max(0, Int((geometry.size.width + gap) / (slot + gap)))
-            HStack(spacing: gap) {
-                ForEach(Array(ranked.prefix(count)), id: \.row.bot.id) { entry in
-                    Button { nav.openBot(entry.row.server, entry.row.bot, in: store) } label: {
-                        BotFace(bot: entry.row.bot, size: 44)
-                            .overlay(alignment: .bottomTrailing) { entry.attention.badge }
-                            .frame(width: slot, height: slot)
-                            .contentShape(.rect)
-                            .opacity(store.offline(entry.row.server) ? 0.45 : 1)
-                    }
-                    .buttonStyle(RowButtonStyle())
-                    .accessibilityLabel(entry.row.bot.name)
-                    .accessibilityValue(entry.attention.accessibilityStatus)
-                    .accessibilityIdentifier("bot.icon.\(entry.row.bot.name)")
-                }
-            }
-        }
-        .frame(height: slot)
-        .padding(.horizontal, 14)
-        .sessionRow(selected: false)
+    private var rosterFade: Animation? {
+        reduceMotion ? nil : .easeOut(duration: collapsed ? 0.12 : 0.14)
+    }
+
+    private func rosterList<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        List(content: content)
+            .listStyle(.plain)
+            .listSectionSpacing(0)
+            .contentMargins(.top, Theme.Space.s, for: .scrollContent)
+            .themedList()
+            .refreshable { await store.refresh() }
     }
 
     /// A bot keeps its full name in every space.
@@ -155,6 +137,171 @@ struct BotsView: View {
     }
 
 
+}
+
+private extension View {
+    /// Keep the outgoing list visible only for the crossfade. Input switches with the toolbar.
+    func botRosterLayer(visible: Bool, animation: Animation?) -> some View {
+        opacity(visible ? 1 : 0)
+            .animation(animation, value: visible)
+            .allowsHitTesting(visible)
+            .disabled(!visible)
+            .accessibilityHidden(!visible)
+    }
+}
+
+/// Measures whole targets once, then shares those entries with the names sheet.
+private struct BotIconStrip: View {
+    @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
+    @ScaledMetric(relativeTo: .caption) private var iconSlot = 48.0
+    @State private var width = 0.0
+    @State private var showNames = false
+    @FocusState private var namesFocused: Bool
+    @AccessibilityFocusState private var namesAccessibilityFocused: Bool
+
+    let bots: [(server: UUID, bot: Bot)]
+
+    var body: some View {
+        let slot = max(48, iconSlot)
+        let gap = Theme.Space.s
+        let count = max(0, Int((width + gap) / (slot + gap)))
+        let shown = Array(bots.enumerated().map { index, row in
+            let attention = BotAttention(store, server: row.server, bot: row.bot, chat: store.botChat(row.server, row.bot).last, includeWork: true)
+            return (index: index, row: row, attention: attention)
+        }.sorted { ($0.attention.stripPriority, $0.index) < ($1.attention.stripPriority, $1.index) }.prefix(count))
+
+        VStack(alignment: .leading, spacing: gap) {
+            HStack(spacing: gap) {
+                ForEach(shown, id: \.row.bot.id) { entry in
+                    Button { nav.openBot(entry.row.server, entry.row.bot, in: store) } label: {
+                        BotStripFace(bot: entry.row.bot, attention: entry.attention, slot: slot)
+                            .opacity(store.offline(entry.row.server) ? 0.45 : 1)
+                    }
+                    .buttonStyle(BotStripPress())
+                    .accessibilityLabel(entry.row.bot.name)
+                    .accessibilityValue(entry.attention.accessibilityStatus)
+                    .accessibilityIdentifier("bot.icon.\(entry.row.bot.name)")
+                }
+            }
+            if !shown.isEmpty {
+                Button { showNames = true } label: {
+                    Text("Show names")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.text)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(BotStripPress(shape: AnyShape(Capsule()), resting: Theme.raised))
+                .focused($namesFocused)
+                .accessibilityFocused($namesAccessibilityFocused)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
+        .padding(.horizontal, 14)
+        .sessionRow(selected: false)
+        .sheet(isPresented: $showNames, onDismiss: {
+            namesFocused = true
+            namesAccessibilityFocused = true
+        }) {
+            VStack(spacing: Theme.Space.s) {
+                HStack {
+                    Text("Bot names")
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Done") { showNames = false }
+                        .font(.body.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.Space.m) {
+                        ForEach(shown, id: \.row.bot.id) { entry in
+                            HStack(spacing: Theme.Space.m) {
+                                BotFace(bot: entry.row.bot, size: 44)
+                                    .overlay(alignment: .bottomTrailing) { entry.attention.badge }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.row.bot.name).font(Theme.Font.headline)
+                                    if !entry.attention.accessibilityStatus.isEmpty {
+                                        Text(entry.attention.accessibilityStatus)
+                                            .font(.subheadline)
+                                            .foregroundStyle(Theme.secondary)
+                                    }
+                                }
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .opacity(store.offline(entry.row.server) ? 0.45 : 1)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(entry.row.bot.name)
+                            .accessibilityValue(entry.attention.accessibilityStatus)
+                            .accessibilityIdentifier("bot.name.\(entry.row.bot.name)")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(Theme.Space.l)
+            .foregroundStyle(Theme.text)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(Theme.page)
+        }
+    }
+}
+
+private struct BotStripPress: ButtonStyle {
+    var shape: AnyShape = AnyShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
+    var resting: Color = .clear
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? Theme.hairline : resting, in: shape)
+            .contentShape(shape)
+    }
+}
+
+private struct BotStripFace: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = 0
+    let bot: Bot
+    let attention: BotAttention
+    let slot: CGFloat
+
+    var body: some View {
+        BotFace(bot: bot, size: 44)
+            .overlay(alignment: .bottomTrailing) { attention.badge }
+            .frame(width: slot, height: slot)
+            .background {
+                if !reduceMotion {
+                    RoundedRectangle(cornerRadius: Theme.Radius.md)
+                        .fill(Theme.hairline)
+                        .keyframeAnimator(initialValue: 0.0, trigger: pulse) { view, opacity in
+                            view.opacity(opacity)
+                        } keyframes: { _ in
+                            MoveKeyframe(1.0)
+                            LinearKeyframe(0.0, duration: 0.16)
+                        }
+                }
+            }
+            .overlay {
+                if attention.working {
+                    let ring = RoundedRectangle(cornerRadius: Theme.Radius.md)
+                        .inset(by: 2)
+                        .stroke(Theme.secondary, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    if reduceMotion {
+                        ring
+                    } else {
+                        ring.phaseAnimator([false, true]) { content, bright in
+                            content.opacity(bright ? 1 : 0.45)
+                        } animation: { _ in .easeInOut(duration: 0.85) }
+                    }
+                }
+            }
+            .onChange(of: attention.asking || !attention.unread ? 0 : max(1, attention.replies)) { old, new in
+                if new > old && !reduceMotion { pulse += 1 }
+            }
+    }
 }
 
 /// An iPad sidebar's bot: its chat as the tab's root, or its first page before it has one.

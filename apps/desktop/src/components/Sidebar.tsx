@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import Orb from "@/components/Orb";
 import BotAvatar from "@/components/BotAvatar";
+import { BotWorkingRing, CollapsedBotStrip, fadeBotRoster } from "@/components/CollapsedBotStrip";
 import ChatNotifyMark from "@/components/ChatNotifyMark";
 import { MoveToSpace } from "@/components/BotSpacePicker";
 import { TypingDots } from "@/components/chat/BotTranscript";
@@ -58,6 +59,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import ShortcutKeys, { DigitKeys } from "@/components/ShortcutKeys";
 import { HAS_SWIPE, useSwipe } from "@/lib/swipe";
+import type { collapsedBotActivity } from "@/lib/crew";
 import { playSwipeTick } from "@/lib/tick";
 import { HintBlock, HintSurface, Kbd } from "@/components/ui/kbd";
 import {
@@ -142,6 +144,7 @@ type SidebarProps = {
   // status machine still reads these as `in_progress`, and it is right to —
   // the turn is open, it is only the agent that has stopped.
   askingSessions: Set<string>;
+  botStripActivity: ReturnType<typeof collapsedBotActivity>;
   /// The pull request this session's branch is marked with — open, draft or
   /// merged — or nothing. A lookup rather than a field on the item, because
   /// pull requests are read per repo and the index knows nothing about them.
@@ -1141,6 +1144,7 @@ export default function Sidebar({
   statusBySession,
   unreadWorking,
   askingSessions,
+  botStripActivity,
   prFor,
   selectedSessionId,
   collapsed,
@@ -1549,6 +1553,7 @@ export default function Sidebar({
         statusBySession={statusBySession}
         unreadWorking={unreadWorking}
         askingSessions={askingSessions}
+        botStripActivity={botStripActivity}
         selectedSessionId={selectedSessionId}
         newBotId={newBotId}
         onOpenBot={onOpenBot}
@@ -2119,6 +2124,7 @@ type BotListProps = {
   statusBySession: Record<string, SessionStatus>;
   unreadWorking: ReadonlySet<string>;
   askingSessions: ReadonlySet<string>;
+  botStripActivity: ReturnType<typeof collapsedBotActivity>;
   selectedSessionId: string | null | undefined;
   newBotId?: string | null;
   onOpenBot?: (bot: Bot) => void;
@@ -2155,6 +2161,8 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
   const [folded, setFolded] = useLocalStorage("wain.botsCollapsed", false);
   const compact = folded && !iconOnly;
   const strip = useRef<HTMLDivElement>(null);
+  const roster = useRef<HTMLDivElement>(null);
+  const outgoing = useRef<HTMLDivElement>(null);
   const [slots, setSlots] = useState(0);
   useLayoutEffect(() => {
     const el = strip.current;
@@ -2167,8 +2175,8 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
   }, [compact]);
   const shown = compact ? [...bots].sort((a, b) => {
     const priority = (entry: BotEntry) => {
-      const { asking, unread } = botState(entry, props);
-      return asking ? 0 : unread ? 1 : 2;
+      const { path } = entry.bot;
+      return props.botStripActivity.waiting.has(path) ? 0 : props.botStripActivity.running.has(path) ? 1 : 2;
     };
     return priority(a) - priority(b);
   }).slice(0, slots) : bots;
@@ -2181,6 +2189,33 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
     true,
     { select: "[data-bot-slot]" },
   );
+  const botRows = shown.map((entry, at) => {
+    const { bot, session, preview } = entry;
+    const state = botState(entry, props);
+    const row = <BotRow
+      key={bot.path}
+      bot={bot}
+      preview={preview}
+      sessionId={session?.sessionId}
+      modified={session?.modified}
+      {...state}
+      asking={compact ? props.botStripActivity.waiting.has(bot.path) : state.asking}
+      stripRunning={compact && props.botStripActivity.running.has(bot.path)}
+      active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
+      onOpen={() => onOpenBot?.(bot)}
+      onDelete={() => onDeleteBot?.(bot)}
+      onEdit={() => onEditBot?.(bot)}
+      spaces={spaces}
+      onMoveToSpace={(space) => onMoveToSpace?.(bot, space)}
+      iconOnly={iconOnly || compact}
+      compact={compact}
+      onDragStart={compact ? undefined : (e) => rows.start(e, at)}
+      transform={compact ? undefined : rows.offset(at)}
+      held={rows.drag?.from === at}
+      gliding={!!rows.drag && rows.drag.from !== at}
+    />;
+    return compact ? <div key={bot.path} data-bot-name={bot.name} className="w-[44px] shrink-0">{row}</div> : row;
+  });
   return (
     <div ref={rows.list} data-rail-keep className="mt-4 flex flex-col gap-px px-2">
       {!iconOnly && (
@@ -2191,50 +2226,38 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
           className="min-w-0 justify-start"
           aria-label={compact ? "Expand Bots" : "Collapse Bots"}
           aria-expanded={!compact}
-          onClick={() => setFolded(!folded)}
+          onClick={() => {
+            if (roster.current && outgoing.current && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+              fadeBotRoster(roster.current, outgoing.current, compact ? 140 : 120);
+            }
+            setFolded(!folded);
+          }}
         >
           {compact ? <ChevronRight /> : <ChevronDown />}
           <span className="truncate">Bots</span>
         </Button>
       )}
-      {!compact && starts.map((start) => (
-        <StartingBotRow
-          key={start.key}
-          start={start}
-          active={start.key === openStartKey}
-          iconOnly={iconOnly}
-          onOpen={() => onOpenStart?.(start.key)}
-        />
-      ))}
-      <div ref={strip} data-bot-preview={compact || undefined} className={compact ? "flex min-w-0 gap-[4px] px-0" : "contents"}>
-        {shown.map((entry, at) => {
-          const { bot, session, preview } = entry;
-          const row = <BotRow
-            key={bot.path}
-            bot={bot}
-            preview={preview}
-            sessionId={session?.sessionId}
-            modified={session?.modified}
-            {...botState(entry, props)}
-            active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
-            onOpen={() => onOpenBot?.(bot)}
-            onDelete={() => onDeleteBot?.(bot)}
-            onEdit={() => onEditBot?.(bot)}
-            spaces={spaces}
-            onMoveToSpace={(space) => onMoveToSpace?.(bot, space)}
-            iconOnly={iconOnly || compact}
-            onDragStart={compact ? undefined : (e) => rows.start(e, at)}
-            transform={compact ? undefined : rows.offset(at)}
-            held={rows.drag?.from === at}
-            gliding={!!rows.drag && rows.drag.from !== at}
-          />;
-          return compact ? <div key={bot.path} className="w-[44px] shrink-0">{row}</div> : row;
-        })}
-        {compact && starts.slice(0, Math.max(0, slots - shown.length)).map((start) => (
-          <div key={start.key} className="w-[44px] shrink-0">
-            <StartingBotRow start={start} active={start.key === openStartKey} iconOnly onOpen={() => onOpenStart?.(start.key)} />
-          </div>
-        ))}
+      <div className="relative">
+        <div ref={roster} className="flex flex-col gap-px">
+          {compact ? (
+            <CollapsedBotStrip strip={strip}>
+              {botRows}
+              {starts.slice(0, Math.max(0, slots - shown.length)).map((start) => (
+                <div key={start.key} data-bot-name={start.name} className="w-[44px] shrink-0">
+                  <StartingBotRow start={start} active={start.key === openStartKey} iconOnly compact onOpen={() => onOpenStart?.(start.key)} />
+                </div>
+              ))}
+            </CollapsedBotStrip>
+          ) : (
+            <>
+              {starts.map((start) => (
+                <StartingBotRow key={start.key} start={start} active={start.key === openStartKey} iconOnly={iconOnly} onOpen={() => onOpenStart?.(start.key)} />
+              ))}
+              {botRows}
+            </>
+          )}
+        </div>
+        <div ref={outgoing} aria-hidden className="pointer-events-none absolute inset-x-0 top-0 motion-reduce:hidden" />
       </div>
     </div>
   );
@@ -2242,7 +2265,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
 
 /// A bot on Cloud before its bot exists: its face and name, and what its
 /// start is doing. Opens the start's chat.
-function StartingBotRow({ start, active, iconOnly, onOpen }: { start: BotStart; active: boolean; iconOnly: boolean; onOpen: () => void }) {
+function StartingBotRow({ start, active, iconOnly, compact, onOpen }: { start: BotStart; active: boolean; iconOnly: boolean; compact?: boolean; onOpen: () => void }) {
   return (
     <button
       type="button"
@@ -2252,6 +2275,7 @@ function StartingBotRow({ start, active, iconOnly, onOpen }: { start: BotStart; 
         "relative flex h-11 w-full cursor-pointer items-center gap-2 rounded-md text-left",
         iconOnly ? "justify-center px-1" : "pr-[5px] pl-1",
         "transition-[color,background-color] focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none",
+        compact && "duration-80 ease-out active:bg-sidebar-accent focus-visible:bg-sidebar-accent/50 motion-reduce:transition-none",
         active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50",
       )}
     >
@@ -2288,6 +2312,8 @@ function BotRow({
   spaces,
   onMoveToSpace,
   iconOnly = false,
+  compact = false,
+  stripRunning = false,
   onDragStart,
   transform,
   held = false,
@@ -2298,6 +2324,8 @@ function BotRow({
   onMoveToSpace: (space: string | null) => void;
   /// The rail: the face alone, the name in a tooltip.
   iconOnly?: boolean;
+  compact?: boolean;
+  stripRunning?: boolean;
   /// The list's reorder: a press dragged past the dead zone.
   onDragStart?: (e: React.PointerEvent<HTMLElement>) => void;
   transform?: string;
@@ -2323,6 +2351,16 @@ function BotRow({
   const digit = useJumpDigit(sessionId ?? "");
   const [hovered, setHovered] = useState(false);
   const badge = asking ? "asking" : unread ? "unread" : null;
+  const count = badge === "unread" ? preview?.replies || 1 : 0;
+  const previousCount = useRef(count);
+  const tint = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (compact && previousCount.current < count && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      for (const animation of tint.current?.getAnimations() ?? []) animation.cancel();
+      tint.current?.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160 });
+    }
+    previousCount.current = count;
+  }, [compact, count]);
   const mask = badge === "asking" ? DOT_CUTOUT : badge === "unread" ? COUNT_CUTOUT : undefined;
   // Before its first chat, Wain Bot's greeting is what its chat opens on.
   // A server that words the line sends it plain: cleaning it again would eat
@@ -2335,7 +2373,7 @@ function BotRow({
   const offline = offlineLine(serverOfPath(bot.path));
   const prefetch = useHoverPrefetch(offline ? null : sessionId);
   return (
-    <Tooltip open={iconOnly && !held ? undefined : false} delayDuration={iconOnly ? undefined : 700}>
+    <Tooltip open={iconOnly && !compact && !held ? undefined : false} delayDuration={iconOnly ? undefined : 700}>
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <TooltipTrigger asChild>
@@ -2356,12 +2394,13 @@ function BotRow({
           }}
           data-bot-slot
           style={transform ? { transform } : undefined}
-          aria-label={iconOnly ? [bot.name, asking ? "Waiting for you" : unread ? `${preview?.replies || 1} unread` : null].filter(Boolean).join(", ") : undefined}
+          aria-label={iconOnly ? [bot.name, asking ? "Waiting for you" : unread ? `${preview?.replies || 1} unread` : null, stripRunning ? "Working" : null].filter(Boolean).join(", ") : undefined}
           className={cn(
             "group relative flex w-full cursor-pointer touch-none items-center gap-2 rounded-md text-left",
             // One height both ways, so a snap never moves the rows under it.
             "h-11", iconOnly ? "justify-center px-1" : "pr-[5px] pl-1",
             "transition-[color,background-color] focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none",
+            compact && "duration-80 ease-out active:bg-sidebar-accent focus-visible:bg-sidebar-accent/50 motion-reduce:transition-none",
             active
               ? "bg-sidebar-accent text-sidebar-accent-foreground"
               : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50",
@@ -2373,6 +2412,8 @@ function BotRow({
             held && "z-10 cursor-grabbing bg-popover shadow-(--shadow-button) backdrop-blur-xl hover:bg-popover",
           )}
         >
+          {stripRunning && <BotWorkingRing />}
+          {compact && <span ref={tint} aria-hidden className="pointer-events-none absolute inset-0 rounded-md bg-sidebar-accent/60 opacity-0 motion-reduce:hidden" />}
           <span className="relative shrink-0">
             <span
               className="block size-8"
@@ -2382,7 +2423,7 @@ function BotRow({
                   : undefined
               }
             >
-              <BotAvatar seed={bot.id} avatar={bot.avatar} follow={hovered} className="block size-8 scale-[1.18]" />
+              <BotAvatar seed={bot.id} avatar={bot.avatar} follow={hovered && !compact} className="block size-8 scale-[1.18]" />
             </span>
             {badge === "asking" && (
               <span

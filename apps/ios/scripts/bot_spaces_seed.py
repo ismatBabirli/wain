@@ -72,7 +72,7 @@ def seed_peer_chat(home, bot, *, unread=False):
 primary = make_home("primary", PRIMARY_TOKEN)
 peer = make_home("peer", PEER_TOKEN)
 legacy = make_bot(primary, "Legacy: QA", 0, group="QA")
-paired = make_bot(peer, "Paired Engineer", 20 if args.preview else 1, space="Work")
+paired = make_bot(peer, "Paired Engineer", 1, space="Work")
 research = make_bot(primary, "Research", 2, space="Studio")
 extras = [
     make_bot(primary, f"Fixture Bot {n}", n + 2, space="Work")

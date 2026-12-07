@@ -301,7 +301,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { crewRows, crewSeen, inSidebar, withHiddenAsks, type CrewRow } from "@/lib/crew";
+import { collapsedBotActivity, crewRows, crewSeen, inSidebar, withHiddenAsks, type CrewRow } from "@/lib/crew";
 import type { Stall } from "@/lib/stalled";
 import { useStalledTasks } from "@/hooks/useStalledTasks";
 import { useLibrary } from "@/hooks/useLibrary";
@@ -1713,6 +1713,11 @@ function App() {
   const sidebarAsking = useMemo(
     () => withHiddenAsks(sessionIndexItems, askingSessions),
     [sessionIndexItems, askingSessions],
+  );
+
+  const botStripActivity = useMemo(
+    () => collapsedBotActivity(sessionIndexItems, bots, { statusBySession, askingSessions }),
+    [sessionIndexItems, bots, statusBySession, askingSessions],
   );
 
   // The sidebar's marks: one `gh` per repo on screen rather than one per row —
@@ -4656,6 +4661,7 @@ function App() {
           statusBySession={statusBySession}
           unreadWorking={unreadWorking}
           askingSessions={sidebarAsking}
+          botStripActivity={botStripActivity}
           prFor={prMarks.prFor}
           // Cleared while the page is up. The column is showing issues, so a
           // lit row would name a session that is nowhere on screen — and the

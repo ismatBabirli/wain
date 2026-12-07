@@ -1,16 +1,11 @@
-/// What a bare Escape does once nothing else on the page has answered it.
-///
-/// Called from `main.tsx`'s window listener, which runs after every handler on
-/// the document, so a dialog, menu, search field or the composer always has
-/// first claim on the key. One slot, not a list: a second fallback would need
-/// an order between the two, and nothing yet wants one.
-let fallback: (() => boolean) | null = null;
+// Window bubbling runs after dialogs, menus and the composer's document handler.
+const handlers: Partial<Record<"transient" | "fallback", () => boolean>> = {};
 
-/// Sets the fallback; the returned function clears it, for an effect's cleanup.
-export function onUnhandledEscape(fn: () => boolean): () => void {
-  fallback = fn;
+/// Registers a transient surface or the app's last answer to an unclaimed Escape.
+export function onUnhandledEscape(fn: () => boolean, priority: "transient" | "fallback" = "fallback"): () => void {
+  handlers[priority] = fn;
   return () => {
-    if (fallback === fn) fallback = null;
+    if (handlers[priority] === fn) delete handlers[priority];
   };
 }
 
@@ -25,5 +20,5 @@ export function cancelsWindow(e: KeyboardEvent): boolean {
 export function runUnhandledEscape(e: KeyboardEvent): boolean {
   if (e.key !== "Escape" || e.defaultPrevented) return false;
   if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
-  return fallback?.() ?? false;
+  return handlers.transient?.() || handlers.fallback?.() || false;
 }

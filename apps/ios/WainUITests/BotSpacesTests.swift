@@ -98,10 +98,22 @@ final class BotSpacesTests: XCTestCase {
         XCTAssertTrue(peer.waitForExistence(timeout: 10))
         XCTAssertEqual(icons.count, capacity)
         XCTAssertEqual(icons.firstMatch.label, "Paired Engineer")
-        XCTAssertEqual(peer.value as? String, "1 new reply")
+        let unread = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1 new reply"), object: peer)
+        XCTAssertEqual(XCTWaiter.wait(for: [unread], timeout: 10), .completed)
         XCTAssertFalse(app.buttons["bot.icon.Research"].exists)
         XCTAssertFalse(app.buttons["bot.icon.Legacy: QA"].exists)
         snap(app, "iphone-collapsed-\(capacity)")
+
+        let visibleNames = icons.allElementsBoundByIndex.map(\.label)
+        let showNames = app.buttons["Show names"]
+        showNames.tap()
+        XCTAssertTrue(app.staticTexts["Bot names"].waitForExistence(timeout: 5))
+        let names = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'bot.name.'"))
+        XCTAssertEqual(names.allElementsBoundByIndex.map(\.label), visibleNames)
+        XCTAssertEqual(names.matching(identifier: "bot.name.Paired Engineer").firstMatch.value as? String, "1 new reply")
+        snap(app, "iphone-bot-names")
+        app.buttons["Done"].tap()
+        XCTAssertTrue(showNames.waitForExistence(timeout: 5))
 
         scope(app, "Studio")
         XCTAssertEqual(toggle.label, "Expand Bots")

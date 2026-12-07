@@ -136,6 +136,7 @@ fun BotListRow(
     pressed: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     actions: List<androidx.compose.ui.semantics.CustomAccessibilityAction> = emptyList(),
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -152,6 +153,7 @@ fun BotListRow(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(Wain.Radius.md))
             .background(if (pressed) Wain.raised else Color.Transparent)
             .combinedClickable(
+                enabled = enabled,
                 onClick = onClick,
                 onLongClickLabel = onLongClick?.let { "Bot actions" },
                 onLongClick = onLongClick?.let { open -> { haptics.performHapticFeedback(HapticFeedbackType.LongPress); open() } },
@@ -191,18 +193,32 @@ fun BotListRow(
     }
 }
 
-internal data class BotAttention(val asking: Boolean, val unread: Boolean, val replies: Int) {
-    val priority: Int get() = if (asking) 0 else if (unread) 1 else 2
+internal data class BotAttention(val asking: Boolean, val unread: Boolean, val replies: Int, val working: Boolean) {
+    val stripPriority: Int get() = if (asking) 0 else if (working) 1 else 2
+    val unreadCount: Int get() = if (asking || !unread) 0 else maxOf(1, replies)
+    val statusText: String get() {
+        val badge = when {
+            asking -> "Waiting on you"
+            unread -> unreadReplyText(replies)
+            else -> null
+        }
+        return listOfNotNull(badge, "Working".takeIf { working }).joinToString(", ")
+    }
 }
 
 /** A request from a bot's task is shown in its chat too. */
 @Composable
-internal fun botAttention(server: String, bot: Bot, chat: SessionKey?): BotAttention {
+internal fun botAttention(server: String, bot: Bot, chat: SessionKey?, includeWork: Boolean = false): BotAttention {
     val store = LocalStore.current
+    val chats = store.botChat(server, bot)
+    val tasks = store.botTasks(chats)
+    val sessions = if (includeWork) chats + tasks else emptyList()
     return BotAttention(
-        chat?.let { store.isAsking(it) } == true || store.hiddenAsks(store.botTasks(store.botChat(server, bot))).isNotEmpty(),
-        chat?.let { store.items[it]?.status } == "completed",
-        chat?.let { store.botState.previews[it]?.replies } ?: 0,
+        asking = if (includeWork) sessions.any { store.isAsking(it) }
+        else chat?.let { store.isAsking(it) } == true || store.hiddenAsks(tasks).isNotEmpty(),
+        unread = chat?.let { store.items[it]?.status } == "completed",
+        replies = chat?.let { store.botState.previews[it]?.replies } ?: 0,
+        working = sessions.any { store.items[it]?.busy == true && !store.isAsking(it) },
     )
 }
 
@@ -214,6 +230,8 @@ internal fun BotAttentionFace(bot: Bot, attention: BotAttention) {
         Box(Modifier.align(Alignment.BottomEnd)) { Badge(attention.asking, attention.unread, attention.replies) }
     }
 }
+
+private fun unreadReplyText(replies: Int) = if (replies == 1) "1 new reply" else "$replies new replies"
 
 /** Ringed in the page's colour, the desktop's cut-out hole. */
 @Composable
@@ -227,7 +245,7 @@ private fun Badge(asking: Boolean, isUnread: Boolean, replies: Int) {
         Box(
             Modifier.offset(x = 2.dp, y = 1.dp).clip(CircleShape).background(Wain.page).padding(2.dp)
                 .heightIn(min = 18.dp).widthIn(min = 18.dp).clip(CircleShape).background(Wain.unread)
-                .semantics { contentDescription = if (replies == 1) "1 new reply" else "$replies new replies" },
+                .semantics { contentDescription = unreadReplyText(replies) },
             contentAlignment = Alignment.Center,
         ) {
             if (replies > 0) Text("$replies", Modifier.padding(horizontal = 5.dp), style = Wain.Font.footnoteStrong.copy(fontSize = 11.sp, lineHeight = 14.sp))
