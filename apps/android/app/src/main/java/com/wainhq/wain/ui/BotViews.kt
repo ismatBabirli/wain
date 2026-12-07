@@ -390,7 +390,7 @@ private fun Modifier.hung(x: Dp, y: Dp = 0.dp) = layout { measurable, _ ->
 fun NewDivider() {
     Row(Modifier.fillMaxWidth().semantics { contentDescription = "New messages" }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.weight(1f).height(1.dp).background(Wain.border))
-        Text("NEW", style = Wain.Font.footnote.copy(fontSize = 11.sp, letterSpacing = 0.3.sp, color = Wain.secondary))
+        Text("New messages", style = Wain.Font.footnote.copy(fontSize = 11.sp, letterSpacing = 0.3.sp, color = Wain.secondary))
         Box(Modifier.weight(1f).height(1.dp).background(Wain.border))
     }
 }

@@ -353,7 +353,7 @@ struct NewDivider: View {
     var body: some View {
         HStack(spacing: Theme.Space.m) {
             Rectangle().fill(Theme.border).frame(height: 1)
-            Text("NEW").font(.system(size: 11, weight: .medium)).tracking(0.3).foregroundStyle(Theme.secondary)
+            Text("New messages").font(.system(size: 11, weight: .medium)).tracking(0.3).foregroundStyle(Theme.secondary)
             Rectangle().fill(Theme.border).frame(height: 1)
         }
         .accessibilityElement(children: .ignore)

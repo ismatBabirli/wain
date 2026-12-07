@@ -15,7 +15,7 @@ export function NewDivider({ ref, className }: { ref?: Ref<HTMLDivElement>; clas
       className={cn("flex items-center gap-3", className)}
     >
       <span className="h-px flex-1 bg-border" />
-      <span className="text-[11px] font-medium tracking-wide text-muted-foreground">NEW</span>
+      <span className="text-[11px] font-medium tracking-wide text-muted-foreground">New messages</span>
       <span className="h-px flex-1 bg-border" />
     </div>
   );
