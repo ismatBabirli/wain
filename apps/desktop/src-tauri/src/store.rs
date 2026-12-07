@@ -1469,6 +1469,37 @@ fn tree_parent_in<'a>(items: &'a [SessionIndexItem], item: &SessionIndexItem) ->
     }
 }
 
+/// Checks lineage in this index and identifies any first step that needs another server's index.
+pub async fn check_ancestry(from: &str, target: &str) -> Result<(bool, Option<String>)> {
+    let items = cached_index().await?;
+    let (above, unresolved) = check_ancestry_in(&items, from, target);
+    Ok((above, unresolved.map(str::to_string)))
+}
+
+fn check_ancestry_in<'a>(
+    items: &'a [SessionIndexItem],
+    from: &str,
+    target: &str,
+) -> (bool, Option<&'a str>) {
+    let mut at = items.iter().find(|item| item.session_id == from);
+    let mut unresolved = None;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(item) = at.filter(|item| seen.insert(item.session_id.as_str())) {
+        let parent_id = item.parent_session_id.as_deref();
+        if item.session_id == target || parent_id == Some(target) {
+            return (true, None);
+        }
+        at = tree_parent_in(items, item);
+        if at.map(|parent| parent.session_id.as_str()) != parent_id {
+            unresolved = unresolved.or(parent_id);
+        }
+        if at.is_none() {
+            unresolved = unresolved.or(item.adopted_by.as_deref());
+        }
+    }
+    (from == target, unresolved)
+}
+
 /// Live is unsettled and not `gone`, the session a delete is about to remove.
 fn live(item: &SessionIndexItem, gone: Option<&str>) -> bool {
     !item.archived && gone != Some(item.session_id.as_str())
@@ -3678,6 +3709,17 @@ mod tests {
 
     fn adopted<'a>(items: &'a [SessionIndexItem], id: &str) -> Option<&'a str> {
         items.iter().find(|i| i.session_id == id)?.adopted_by.as_deref()
+    }
+
+    #[test]
+    fn settle_ancestry_follows_adoption_and_remembers_a_missing_parent() {
+        let mut caller = tree_item("caller", Some("missing"));
+        caller.adopted_by = Some("root".into());
+        let items = [caller, tree_item("root", None), tree_item("sibling", Some("root"))];
+        assert_eq!(check_ancestry_in(&items, "caller", "root"), (true, None));
+        assert_eq!(check_ancestry_in(&items, "caller", "missing"), (true, None));
+        assert_eq!(check_ancestry_in(&items, "caller", "sibling"), (false, Some("missing")));
+        assert_eq!(check_ancestry_in(&items, "unknown", "root"), (false, None));
     }
 
     /// bot → task → sub → subsub. Settling the task hands `sub` to the bot;
