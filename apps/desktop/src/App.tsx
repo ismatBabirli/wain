@@ -3256,23 +3256,30 @@ function App() {
   // screen, tab or drawer, else open the last one or a new one where its place
   // setting says. ⌃` stays the focus-aware one, which leaves a terminal from
   // inside it but never closes one the reader is elsewhere from.
+  const hiddenTerminal = useRef<Record<string, string | null>>({});
   useHotkey("terminal.panel", () => {
     if (!selectedSessionId) return;
     if (viewTab === "terminal") {
+      hiddenTerminal.current[selectedSessionId] = terminalLit[selectedSessionId] ?? null;
       setViewTab("chat");
       focusComposer();
       return;
     }
-    if (drawerOf(selectedSessionId).open) {
+    const drawer = drawerOf(selectedSessionId);
+    if (drawer.open) {
+      hiddenTerminal.current[selectedSessionId] = drawer.lit;
       setDrawer(selectedSessionId, { open: false });
       focusComposer();
       return;
     }
-    // The one on screen before it was hidden, not the newest: with two
-    // terminals open, hiding 1 and pressing again must come back to 1.
+    // What this toggle itself hid comes first, then where each surface was
+    // last lit, then the newest: with A in the tab and B in the drawer,
+    // hiding B and pressing again must come back to B, not to A.
+    const back = hiddenTerminal.current[selectedSessionId];
+    delete hiddenTerminal.current[selectedSessionId];
     const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
-    const drawer = drawerOf(selectedSessionId);
     const last =
+      open.find((t) => t.id === back) ??
       open.find((t) => t.id === terminalLit[selectedSessionId]) ??
       open.find((t) => t.id === drawer.lit) ??
       open[open.length - 1];
