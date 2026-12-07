@@ -1,5 +1,6 @@
 import { onUnhandledEscape } from "@/lib/escape";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
+import { createPortal } from "react-dom";
 
 function slotAt(target: EventTarget | null) {
   return target instanceof Element ? target.closest<HTMLElement>("[data-bot-name]") : null;
@@ -22,17 +23,29 @@ export function CollapsedBotStrip({ strip, disclosure, children }: {
     const area = row.current;
     const nameBox = label.current;
     if (!area || !nameBox || !target) return;
+    const scroll = area.closest("[data-bot-scroll]");
     const position = () => {
       const box = target.getBoundingClientRect();
       const bounds = area.getBoundingClientRect();
-      const centered = box.left + (box.width - nameBox.offsetWidth) / 2 - bounds.left;
-      nameBox.style.left = `${Math.max(0, Math.min(centered, bounds.width - nameBox.offsetWidth))}px`;
+      const viewport = scroll?.getBoundingClientRect();
+      // A name must clear the scroll container's clip without following a hidden avatar.
+      nameBox.style.visibility = viewport && (box.top < viewport.top || box.top >= viewport.bottom) ? "hidden" : "";
+      nameBox.style.maxWidth = `${Math.min(240, bounds.width)}px`;
+      nameBox.style.bottom = `${window.innerHeight - bounds.top}px`;
+      const centered = box.left + (box.width - nameBox.offsetWidth) / 2;
+      nameBox.style.left = `${Math.max(bounds.left, Math.min(centered, bounds.right - nameBox.offsetWidth))}px`;
     };
     position();
     const observer = new ResizeObserver(position);
     observer.observe(area);
     observer.observe(nameBox);
-    return () => observer.disconnect();
+    window.addEventListener("scroll", position, true);
+    window.addEventListener("resize", position);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("scroll", position, true);
+      window.removeEventListener("resize", position);
+    };
   }, [target, name, children]);
 
   useEffect(() => {
@@ -47,7 +60,6 @@ export function CollapsedBotStrip({ strip, disclosure, children }: {
   return (
     <div
       ref={row}
-      className="relative"
       onPointerOver={(e) => {
         if (e.pointerType === "touch") return;
         const slot = slotAt(e.target);
@@ -65,7 +77,7 @@ export function CollapsedBotStrip({ strip, disclosure, children }: {
       }}
       onBlur={() => setFocus(null)}
     >
-      {name && (
+      {name && createPortal(
         <div
           key={name}
           ref={label}
@@ -76,10 +88,11 @@ export function CollapsedBotStrip({ strip, disclosure, children }: {
             const button = disclosure.current;
             if (button && document.elementsFromPoint(e.clientX, e.clientY).includes(button)) button.click();
           }}
-          className="absolute bottom-full z-10 max-h-[58px] w-max max-w-[min(240px,100%)] overflow-y-auto rounded-md border border-border bg-popover px-2 py-1.5 text-ui leading-4 font-medium break-words text-popover-foreground shadow-xs [overflow-wrap:anywhere]"
+          className="fixed z-10 max-h-[58px] w-max overflow-y-auto rounded-md border border-border bg-popover px-2 py-1.5 text-ui leading-4 font-medium break-words text-popover-foreground shadow-xs [overflow-wrap:anywhere]"
         >
           {name}
-        </div>
+        </div>,
+        document.body,
       )}
       <div ref={strip} data-bot-preview className="flex min-w-0 gap-[4px]">
         {children}
@@ -95,7 +108,6 @@ export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, durati
     element.removeAttribute("id");
     element.removeAttribute("data-bot-slot");
   }
-  copy.querySelector("[data-bot-preview-name]")?.remove();
   overlay.inert = true;
   overlay.replaceChildren(copy);
   const leaving = copy.animate([{ opacity: 1 }, { opacity: 0 }], { duration, fill: "forwards" });
