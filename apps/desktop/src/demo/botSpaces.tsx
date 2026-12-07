@@ -1,18 +1,6 @@
-// The whole app with bots filed into groups (#183), for the sidebar's group
-// headers, their collapse and roll-up, the short names, Move to group, the
-// group menu, the New bot picker and the rail. Tauri's IPC is mocked: grouping,
-// renaming, ordering and making a bot change the page's own list and announce
-// `bots_changed`, as the server does. Each board's state is one URL:
-//
-// - `?many` adds a bot or two to every group, `?nogroups` files nothing
-//   (today's sidebar), `?rollup` has a Chatale AI bot unread and working again.
-// - `?old` adds a server from before groups with one bot on it, whose Move to
-//   group is disabled.
-// - `?fold=chatale ai,jango ai` and `?foldtasks` collapse groups and the task
-//   list, `?rail` folds the sidebar to its rail, `?mode=dark` turns it dark.
-// - `#menu=<text>` and `#drag=<text>` stand in for a right-click and a drag,
-//   which `wain browser` has no verb for (at the end).
-
+// Isolated desktop fixture for bot scoping, legacy groups and pending requests.
+// The mocked transport never starts an agent. ?upgrade loads only legacy group tags.
+// ?old adds a peer without space support. #menu=<name> opens a bot's context menu.
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
 import React from "react";
@@ -23,7 +11,7 @@ import type { AgentAvailability, AgentEvent, Bot, BotPreview, Model, Project, Se
 
 const params = new URLSearchParams(location.search);
 const MANY = params.has("many");
-const NO_GROUPS = params.has("nogroups");
+const UPGRADE = params.has("upgrade");
 const OLD = params.has("old");
 const ROLLUP = params.has("rollup");
 
@@ -31,7 +19,7 @@ const LOCAL = "local";
 const OLD_SERVER = "old-box";
 const REPO = "/Users/you/code/wain";
 const BOTS_DIR = "/Users/you/.wain/bots";
-const PROJECTS: Project[] = [{ path: REPO, name: "wain", space: null, lastSelected: "2026-11-06T00:00:00Z" }];
+let PROJECTS: Project[] = [{ path: REPO, name: "wain", space: null, lastSelected: "2026-11-06T00:00:00Z" }];
 
 const MODELS: Model[] = [
   {
@@ -105,7 +93,7 @@ const OLD_INFO: ServerInfo = {
   cloud: false,
   via: null,
   liveBrowser: false,
-  botGroups: false, botTemplates: false, alerts: false, kind: "linux", cloudBot: false, cloudMachine: null, cloudListedAt: null,
+  botSpaces: false, botTemplates: false, alerts: false, kind: "linux", cloudBot: false, cloudMachine: null, cloudListedAt: null,
 };
 
 function item(sessionId: string, title: string, more: Partial<SessionIndexItem>): SessionIndexItem {
@@ -163,7 +151,8 @@ seeds.forEach((s, i) => {
     created: ago(3000),
     avatar: { shape: s.shape, hue: s.hue },
     order: bots.get(server)!.length,
-    group: NO_GROUPS ? undefined : s.group,
+    group: s.group,
+    space: UPGRADE ? undefined : s.group,
   };
   bots.get(server)!.push(bot);
   const chat = sid(i + 1);
@@ -189,9 +178,11 @@ seeds.forEach((s, i) => {
 const ASKING = seeds.flatMap((s, i) => (s.asking ? [sid(i + 1)] : []));
 const ROLLED = ROLLUP ? seeds.flatMap((s, i) => (s.rollup ? [sid(i + 1)] : [])) : [];
 
-function changed(server: string) {
-  void (server === LOCAL ? emit("bots_changed", null) : emit("server_event", { server, event: "bots_changed", payload: null }));
+function changed(server: string, event = "bots_changed") {
+  void (server === LOCAL ? emit(event, null) : emit("server_event", { server, event, payload: null }));
 }
+
+let spaces = ["Wain", "Chatale AI", "Jango AI"];
 
 function answer(cmd: string, a: Record<string, unknown>, server: string): unknown {
   const mine = bots.get(server) ?? [];
@@ -233,13 +224,25 @@ function answer(cmd: string, a: Record<string, unknown>, server: string): unknow
       return { events: [], olderBefore: null };
     case "get_session_since":
       return [];
-    case "set_bot_group": {
-      const ids = a.ids as string[];
-      const group = (a.group as string | null)?.trim() || undefined;
-      bots.set(server, mine.map((b) => (ids.includes(b.id) ? { ...b, group } : b)));
+    case "list_bot_spaces":
+      return server === LOCAL ? spaces : [];
+    case "declare_bot_spaces":
+      spaces = [...new Set([...spaces, ...(a.names as string[])])];
+      changed(server, "bot_spaces_changed");
+      return null;
+    case "set_bot_space":
+      bots.set(server, mine.map((b) => b.id === a.id ? { ...b, space: a.space as string | null } : b));
       changed(server);
       return null;
-    }
+    case "retag_space":
+      bots.set(server, mine.map((b) => b.space === a.from ? { ...b, space: a.to as string | null } : b));
+      if (server === LOCAL) {
+        spaces = spaces.flatMap((space) => space !== a.from ? [space] : a.to ? [String(a.to)] : []);
+        PROJECTS = PROJECTS.map((p) => p.space === a.from ? { ...p, space: a.to as string | null } : p);
+      }
+      changed(server);
+      changed(server, "bot_spaces_changed");
+      return server === LOCAL ? PROJECTS : [];
     case "set_bot_order": {
       const places = a.places as Record<string, number>;
       bots.set(server, mine.map((b) => (b.id in places ? { ...b, order: places[b.id] } : b)));
@@ -249,20 +252,20 @@ function answer(cmd: string, a: Record<string, unknown>, server: string): unknow
     case "edit_bot": {
       const at = mine.findIndex((b) => b.id === a.id);
       const next = { ...mine[at], name: String(a.name), avatar: a.avatar as Bot["avatar"] };
-      if (typeof a.group === "string") next.group = a.group.trim() || undefined;
       mine[at] = next;
       changed(server);
       return next;
     }
+    case "create_template_bot":
     case "create_bot": {
       const id = `b${String(100 + mine.length).padStart(7, "0")}`;
       const bot: Bot = {
         id,
-        name: String(a.name),
+        name: String(a.name ?? "Designer"),
         path: `${BOTS_DIR}/${id}`,
         created: new Date().toISOString(),
         avatar: a.avatar as Bot["avatar"],
-        group: (a.group as string | null) ?? undefined,
+        space: a.space as string | null,
       };
       mine.push(bot);
       changed(server);
@@ -295,7 +298,7 @@ function answer(cmd: string, a: Record<string, unknown>, server: string): unknow
     default:
       // Writes the app makes in passing: selection, read marks, analytics.
       if (/^(set_|mark_|track_|notify_|warm_|reconnect_|watch_|island_|configure_|save_)/.test(cmd)) return null;
-      console.info("[bot-groups] nothing stubbed for", cmd, server, a);
+      console.info("[bot-spaces] nothing stubbed for", cmd, server, a);
       throw `demo: nothing stubbed for ${cmd}`;
   }
 }
@@ -325,10 +328,9 @@ localStorage.setItem("ade.theme", params.get("theme") ?? "default");
 localStorage.setItem("ade.mode", params.get("mode") ?? "light");
 // `?rail` folds the sidebar to its 56px rail; the boards' sidebar otherwise.
 localStorage.setItem("ade.sidebarWidth", params.has("rail") ? "56" : "240");
-// `?fold=chatale ai,jango ai` collapses those groups and `?foldtasks` the task
-// list, so each board's state is one URL; without them all is open.
-localStorage.setItem("wain.collapsedBotGroups", JSON.stringify(params.get("fold")?.split(",") ?? []));
-localStorage.setItem("wain.tasksCollapsed", JSON.stringify(params.has("foldtasks")));
+localStorage.setItem("ade.space", JSON.stringify(null));
+localStorage.setItem("ade.spaces", "[]");
+localStorage.setItem("wain.spacesMigrated", "true");
 
 // After the mock: the app's modules reach for Tauri as they load.
 const { default: App } = await import("@/App");
@@ -346,7 +348,7 @@ function rowWith(text: string): Element | undefined {
 }
 
 // `wain browser` has no right-click: `#menu=<text>` opens the menu of the
-// sidebar row or header whose text holds that.
+// sidebar row whose text holds that.
 function openMenu() {
   const text = decodeURIComponent(/^#menu=(.+)$/.exec(location.hash)?.[1] ?? "");
   const el = text && rowWith(text);
@@ -356,9 +358,9 @@ function openMenu() {
 }
 window.addEventListener("hashchange", openMenu);
 
-// Nor a drag: `#drag=<text>` presses that row or group header and carries it
+// Nor a drag: `#drag=<text>` presses that row and carries it
 // one row down, `#drag=<text>><target>` carries its middle onto the top of
-// the row or header reading `<target>`, held for a screenshot, and `#drop`
+// the row reading `<target>`, held for a screenshot, and `#drop`
 // lets go.
 let held: { el: Element; x: number; y: number } | null = null;
 const pointer = (x: number, y: number, buttons: number) =>

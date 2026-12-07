@@ -98,6 +98,8 @@ function Demo() {
         </pre>
       </main>
       <NewBotDialog
+        spaces={[]}
+        initialSpace={null}
         open={open}
         onOpenChange={setOpen}
         editing={editing}

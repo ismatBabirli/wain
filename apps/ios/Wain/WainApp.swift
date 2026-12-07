@@ -117,7 +117,6 @@ struct RootView: View {
             .onChange(of: width != .regular && !(nav.paths[nav.tab] ?? []).isEmpty, initial: true) { _, hidden in
                 Task { TabBarTint.hide(hidden) }
             }
-            .overlay { if let p = nav.groupPrompt { GroupNamePrompt(prompt: p) { nav.groupPrompt = nil }.id(p.id) } }
             .sheet(item: $nav.sheet) { s in
                 switch s {
                 case .settings(let server): SettingsView(focus: server)
@@ -137,8 +136,6 @@ struct RootView: View {
             }
             .onChange(of: nav.onScreen(store), initial: true) { _, now in
                 Push.shared.viewing = now
-                // A bot opened from outside the list, a push or Home, is seen in its group on the way back.
-                BotFolds.open(now.flatMap(store.bot)?.group)
             }
             .onChange(of: phase, initial: true) { _, now in Push.shared.active = now == .active }
             .onChange(of: Push.shared.openingCloud, initial: true) { _, org in

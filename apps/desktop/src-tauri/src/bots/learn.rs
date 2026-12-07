@@ -553,6 +553,7 @@ mod tests {
             greeting: Vec::new(),
             order: None,
             group: None,
+            space: None,
             template: None,
             opening: None,
             counted_here: false,

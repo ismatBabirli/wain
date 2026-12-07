@@ -1,7 +1,7 @@
 import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
-import { botsOf, isBotPath, keepBots, refreshBots, useBots } from "@/lib/bots";
+import { botsOf, botSpaceNames, botSpacesOf, isBotPath, keepBots, refreshBots, refreshBotSpaces, useBots } from "@/lib/bots";
 import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
 import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, withKept } from "@/lib/serverCache";
@@ -66,7 +66,7 @@ import { questionDrafts } from "@/lib/questionDrafts";
 import { appendLive, mergeMissed, missedEvents, type LiveState } from "@/lib/resync";
 import { forgetTranscript, keepTranscript, takeTranscript } from "@/lib/keptTranscripts";
 import { playNotification } from "@/lib/sound";
-import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KEY, SPACE_KEY, SPACE_LIST_KEY } from "@/lib/space";
+import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KEY, SPACE_KEY, SPACE_LIST_KEY, SPACE_MIGRATED_KEY } from "@/lib/space";
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
@@ -762,37 +762,42 @@ const moveProject = async (path: string, delta: number) => {
   }
 };
 
-// Moves every project in one space to another, or out of any space with `null`.
-// Answers `false` unless every server took it, which is what lets the caller
-// keep its own record of which spaces exist in step with the tags.
-//
-// A space is device-local and its tags live in each server's projects file,
-// so every server is retagged. One that holds the space and cannot be reached
-// refuses the whole move, since it would come back carrying the old name. One
-// that fails partway is named, and asking again finishes the job: a server
-// already retagged holds nothing under `from` and writes nothing.
+// Retag each owner before updating the local declaration. If a remote fails,
+// the name stays selectable and retrying can finish the remaining writes.
 const retagSpace = async (from: string, to: string | null) => {
-  const unreachable = remoteServers().find(
-    (s) => s.status !== "connected" && projects.some((p) => p.space === from && serverOfPath(p.path) === s.id),
+  const unreachable = remoteServers().find((s) =>
+    s.status !== "connected" && (
+      lastProjects.get(s.id)?.some((p) => p.space === from) ||
+      botsOf(s.id)?.some((bot) => bot.space === from) ||
+      botSpacesOf(s.id)?.includes(from)
+    ),
   );
   if (unreachable) {
-    setError(`${unreachable.name} is disconnected and holds projects in this space. Reconnect it first.`);
+    setError(`${unreachable.name} is disconnected and holds this space. Reconnect it first.`);
     return false;
   }
-  const servers = [LOCAL, ...connectedRemotes()];
-  const results = await Promise.allSettled(
-    servers.map((server) => invoke<Project[]>("retag_space", { from, to }, server)),
+  const retag = async (server: ServerId) => {
+    const list = await invoke<Project[]>("retag_space", { from, to }, server);
+    lastProjects.set(server, list);
+    setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
+    await Promise.all([refreshBotSpaces(server), refreshBots(server)]);
+  };
+  const peers = connectedRemotes();
+  const results = await Promise.allSettled(peers.map(retag));
+  const failed = results.flatMap((result, i) =>
+    result.status === "rejected" ? [`${serverName(peers[i])}: ${String(result.reason)}`] : [],
   );
-  const failed: string[] = [];
-  results.forEach((result, i) => {
-    if (result.status === "fulfilled") {
-      setProjects((prev) => mergeFrom(prev, servers[i], result.value, pathOfProject));
-    } else {
-      failed.push(`${serverName(servers[i])}: ${String(result.reason)}`);
-    }
-  });
-  if (failed.length) setError(`Could not update the space on ${failed.join("; ")}`);
-  return !failed.length;
+  if (failed.length) {
+    setError(`Could not update the space on ${failed.join(", ")}`);
+    return false;
+  }
+  try {
+    await retag(LOCAL);
+    return true;
+  } catch (error) {
+    setError(String(error));
+    return false;
+  }
 };
 
 // `null` is no project at all, which a space holding none is — and it has to be
@@ -2577,6 +2582,19 @@ useEffect(() => {
 /// time it connects — its `live_state` says so — This Mac's included, since
 /// its background server can restart under the app. A server that drops keeps
 /// its last answer, which the sidebar draws dimmed.
+const readServerProjects = (server: ServerId) => {
+  invoke<Project[]>("list_projects", {}, server)
+    .then((list) => {
+      if (removed(server)) return;
+      lastProjects.set(server, list);
+      answered.add(`${server}:projects`);
+      setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
+      // A launch whose first read beat the server to it picked nothing.
+      if (server === LOCAL) setProjectPath((path) => path ?? lastSelected(list)?.path ?? null);
+    })
+    .catch(() => {});
+};
+
 const readServer = (server: ServerId) => {
   const archived = showArchivedRef.current;
   invoke<SessionIndexItem[]>("list_session_index_items", { archived }, server)
@@ -2609,17 +2627,9 @@ const readServer = (server: ServerId) => {
     .catch((e) => {
       if (server === LOCAL) setError(String(e));
     });
-  invoke<Project[]>("list_projects", {}, server)
-    .then((list) => {
-      if (removed(server)) return;
-      lastProjects.set(server, list);
-      answered.add(`${server}:projects`);
-      setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
-      // A launch whose first read beat the server to it picked nothing.
-      if (server === LOCAL) setProjectPath((path) => path ?? lastSelected(list)?.path ?? null);
-    })
-    .catch(() => {});
+  readServerProjects(server);
   void refreshBots(server);
+  void refreshBotSpaces(server);
 };
 
 // A server taken off the list or turned off takes its rows with it; one that
@@ -3253,6 +3263,10 @@ const missedFromTail = async (sessionId: string, held: AgentEvent[]) => {
 /// Only the sending server's sessions are touched: another server's cards and
 /// statuses are that server's to say, and its socket never dropped.
 useEffect(() => {
+  const spaceChanges = listen("bot_spaces_changed", ({ server }) => {
+    void refreshBotSpaces(server);
+    readServerProjects(server);
+  });
   const listenerPromise = listen<LiveState>("live_state", ({ payload, server }) => {
     const { asks, tasks, secrets = [], logins = [], signIns = [] } = payload;
     for (const e of [...asks, ...tasks]) noteSession(e.sessionId, server);
@@ -3356,6 +3370,7 @@ useEffect(() => {
   // again. Listeners registered before this one are already in place.
   void listenerPromise.then(() => invoke("reconnect_servers", {}, LOCAL).catch(() => {}));
   return () => {
+    void spaceChanges.then((unlisten) => unlisten());
     listenerPromise.then((unlisten) => unlisten());
   };
 }, []);
@@ -3827,7 +3842,9 @@ const canAnnounce = (sessionId: string, kind?: NoticeKind): boolean => {
   const space = activeSpace(
     projectsRef.current,
     readLocalStorage<string | null>(SPACE_KEY, null),
-    readLocalStorage<string[]>(SPACE_LIST_KEY, []),
+    readLocalStorage(SPACE_MIGRATED_KEY, false)
+      ? botSpaceNames()
+      : [...botSpaceNames(), ...readLocalStorage<string[]>(SPACE_LIST_KEY, [])],
   );
   return allowedInSpace(projectsRef.current, space, item?.projectPath ?? null);
 };

@@ -49,7 +49,6 @@ import androidx.compose.ui.unit.sp
 import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
-import com.wainhq.wain.model.groupKey
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.botChat
 import com.wainhq.wain.wire.Bot
@@ -79,8 +78,6 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
     var failed by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
     val connected = store.serverState[server] == ConnState.Connected
-    // Opened from anywhere outside the list, so back finds its group open.
-    LaunchedEffect(bot.id) { groupKey(bot.group)?.let { store.collapseGroup(it, false) } }
 
     // A chat that opened meanwhile (another client wrote first) takes this page's place.
     val chat = store.botChat(server, bot).lastOrNull()
@@ -126,7 +123,7 @@ fun BotStartScreen(server: String, bot: Bot, back: () -> Unit, started: (Session
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
             BotTitle(bot, Modifier.weight(1f, fill = false)) { editing = true }
             Spacer(Modifier.weight(1f))
-            BotGroupButton(server, bot)
+            BotActionsButton(server, bot)
             Spacer(Modifier.width(4.dp))
         }
         Column(

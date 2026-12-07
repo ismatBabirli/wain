@@ -77,6 +77,7 @@ final class Store {
     /// Counts the phone's own sends per session: a send brings its chat back to the bottom.
     private(set) var sends: [SessionKey: Int] = [:]
     private(set) var boatAlerts: [BoatAlert] = [] { didSet { boatChanged() } }
+    private var declaredBotSpaces: [UUID: [String]] = [:]
     private(set) var projects: [UUID: [Project]] = [:] { didSet { keepList() } }
     /// Each repo's PR marks by branch, as `pr_marks` last answered.
     private(set) var marks: [ProjectKey: [String: PrMark]] = [:]
@@ -753,6 +754,7 @@ final class Store {
         for key in Set(transcripts.keys).union(transcriptErrors.keys).union(opened) where key.server == server { await reload(key) }
         // After the transcripts: a mark costs a `gh` call per repo, missed messages must not wait on it.
         await loadProjects(server)
+        await loadBotSpaces(server)
         await loadMarks(server, force: false)
     }
 
@@ -765,37 +767,39 @@ final class Store {
         await loadPreviews(server)
     }
 
-    /// Whether `server` stores bot groups: one from before #183 answers `set_bot_group` with `unknown command`.
-    func groupsOn(_ server: UUID) -> Bool { connections[server]?.welcome?.botGroups != nil }
+    /// Peers predating bot spaces accept old creates and have no assignment command.
+    func botSpacesOn(_ server: UUID) -> Bool { connections[server]?.welcome?.botSpaces != nil }
 
-    /// Files `list` under `group`, or takes them out of theirs where it is nil: Move to group,
-    /// Remove from group, Ungroup, and a rename, which names every bot in the group. Drawn at
-    /// once; each server is sent its own bots, and one that refuses is read again, which puts
-    /// its bots back (the desktop's `setBotGroup`). Answers whether every server took it.
-    @discardableResult
-    func setBotGroup(_ list: [(server: UUID, bot: Bot)], _ group: String?) async -> Bool {
-        let trimmed = group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let name = trimmed.isEmpty ? nil : trimmed
-        let moved = Dictionary(grouping: list, by: \.server).mapValues { Set($0.map(\.bot.id)) }
-        for (server, ids) in moved {
-            bots[server] = bots[server]?.map { b in
-                guard ids.contains(b.id) else { return b }
-                var b = b
-                b.group = name
-                return b
-            }
+    /// Resolves names from declarations, projects and bot assignments on reachable servers.
+    var botSpaceNames: [String] {
+        let declared = live.flatMap { declaredBotSpaces[$0.id] ?? [] }
+        let tagged = live.flatMap { projects[$0.id] ?? [] }.compactMap(\.space)
+        return Set(declared + tagged + allBots.compactMap(\.bot.space)).sorted()
+    }
+
+    private func loadBotSpaces(_ server: UUID) async {
+        guard botSpacesOn(server) else { return }
+        if let names: [String] = try? await connections[server]?.call("list_bot_spaces") {
+            declaredBotSpaces[server] = names
         }
-        var took = true
-        for (server, ids) in moved {
-            do {
-                let _: JSON = try await call(server, "set_bot_group", ["ids": .array(ids.sorted().map(JSON.string)),
-                                                                      "group": name.map(JSON.string) ?? .null])
-            } catch {
-                took = false
-                await loadBots(server)
-            }
+    }
+
+    /// Changes the assignment on the bot's own connection.
+    func moveBot(_ server: UUID, _ bot: Bot, to space: String?) async {
+        guard bot.space != space else { return }
+        do {
+            let _: JSON = try await call(server, "set_bot_space", ["id": .string(bot.id), "space": space.map(JSON.string) ?? .null])
+            await loadBots(server)
+        } catch {
+            lastError = error.localizedDescription
         }
-        return took
+    }
+
+    /// Refuses an assigned create on an older host before it makes an unassigned bot.
+    func botSpaceArgs(_ server: UUID, _ space: String) throws -> [String: JSON] {
+        guard !space.isEmpty else { return [:] }
+        guard botSpacesOn(server) else { throw WainError("Update \(name(of: server)) to assign its bots to spaces.") }
+        return ["space": .string(space)]
     }
 
     /// Set once the strip under merge cards should stop asking: turned on once, or dismissed.
@@ -1782,6 +1786,11 @@ final class Store {
             cloneProgress[server, default: [:]][p.slug] = p.line
         case "host_changed":
             linksMayHaveMoved()
+        case "bot_spaces_changed":
+            Task {
+                await loadBotSpaces(server)
+                await loadProjects(server)
+            }
         case "bots_changed":
             Task { await loadBots(server) }
         case "drafts_changed":
@@ -2152,7 +2161,7 @@ extension Store {
     /// New bot on Cloud: its machine made and saved by the account's server, the bot made there
     /// through the relay, then for a blank bot its chat started on `start`. A template bot's chat
     /// starts with its first message. A failure deletes the machine, which a retry makes again.
-    func startCloudBot(name: String, avatar: BotAvatar, pick: BotCloudPick, template: String? = nil,
+    func startCloudBot(name: String, avatar: BotAvatar, pick: BotCloudPick, template: String? = nil, space: String = "",
                        start: ((Bot) -> [String: JSON])? = nil,
                        step: (CloudBotStep) -> Void) async throws -> (server: UUID, bot: Bot, chat: SessionItem?) {
         guard let account = cloud.server else { throw WainError("Wain Cloud isn't reachable right now.") }
@@ -2166,9 +2175,11 @@ extension Store {
             await loadShared(account)
             let target = relayedId(account, made.server)
             try await waitConnected(target, for: .seconds(120))
+            let args = template.map { ["template": JSON.string($0), "device": .string(sendingDevice)] }
+                ?? ["name": .string(name), "avatar": avatar.json]
+            let placement = try botSpaceArgs(target, space)
             let bot: Bot = try await call(target, template == nil ? "create_bot" : "create_template_bot",
-                                          template.map { ["template": .string($0), "device": .string(sendingDevice)] }
-                                              ?? ["name": .string(name), "avatar": avatar.json])
+                                          args.merging(placement) { _, new in new })
             await loadBots(target)
             step(.agent)
             var chat: SessionItem?

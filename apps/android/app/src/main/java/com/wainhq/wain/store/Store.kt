@@ -136,6 +136,7 @@ class Store(private val context: Context) {
     val sends = mutableStateMapOf<SessionKey, Int>()
     /** Counts `session_changed` per session, so a send can tell whether the server already spoke for it. */
     private val announced = mutableMapOf<SessionKey, Int>()
+    internal val declaredBotSpaces = mutableStateMapOf<String, List<String>>()
     var projects by mutableStateOf(mapOf<String, List<Project>>())
         private set
     /** Each repo's PR marks by branch, as `pr_marks` last answered. */
@@ -214,14 +215,22 @@ class Store(private val context: Context) {
     var machine by mutableStateOf(prefs.getString("machine", null))
         private set
 
-    /** The Bots tab's collapsed groups by `groupKey`: kept on this phone alone, so every other device keeps its own. */
-    var collapsedGroups by mutableStateOf(prefs.getStringSet("collapsedBotGroups", null).orEmpty().toSet())
+    var botsCollapsed by mutableStateOf(prefs.getBoolean("botsCollapsed", false))
         private set
 
-    fun collapseGroup(key: String, collapsed: Boolean) {
-        if (collapsed == key in collapsedGroups) return
-        collapsedGroups = if (collapsed) collapsedGroups + key else collapsedGroups - key
-        prefs.edit().putStringSet("collapsedBotGroups", collapsedGroups).apply()
+    /** The Bots tab keeps one local preference across all spaces. */
+    fun toggleBotsCollapsed() {
+        botsCollapsed = !botsCollapsed
+        prefs.edit().putBoolean("botsCollapsed", botsCollapsed).apply()
+    }
+
+    var botSpace by mutableStateOf(prefs.getString("botSpace", null))
+        private set
+
+    /** The selected scope belongs to this client. */
+    fun showBotSpace(space: String?) {
+        botSpace = space
+        prefs.edit().putString("botSpace", space).apply()
     }
 
     fun showMachine(id: String?) {
@@ -431,6 +440,7 @@ class Store(private val context: Context) {
         serving.keys.filter { it.server == id }.forEach { serving.remove(it) }
         queued.keys.filter { it.server == id }.forEach { queued.remove(it) }
         projects = projects - id
+        declaredBotSpaces.remove(id)
         bots = bots - id
         loadErrors.remove(id)
         listed = listed - id
@@ -684,6 +694,7 @@ class Store(private val context: Context) {
         for (key in (transcripts.keys + transcriptErrors.keys + opened).toSet()) if (key.server == server) reload(key)
         // After the transcripts: a mark costs a `gh` call per repo, missed messages must not wait on it.
         loadProjects(server)
+        loadBotSpaces(server)
         loadMarks(server, force = false)
     }
 
@@ -708,6 +719,13 @@ class Store(private val context: Context) {
         runCatching { decodeList<Project>(call(server, "list_projects")) }.getOrNull()?.let {
             projects = projects + (server to it)
             keepList()
+        }
+    }
+
+    private suspend fun loadBotSpaces(server: String) {
+        if (botSpacesBlocked(server) != null) return
+        runCatching { decodeList<String>(call(server, "list_bot_spaces")) }.getOrNull()?.let {
+            declaredBotSpaces[server] = it
         }
     }
 
@@ -1215,6 +1233,10 @@ class Store(private val context: Context) {
                 items[key]?.let { setItem(key, it.copy(title = t.title)) }
             }
             "session_deleted" -> decodeOrNull<DeletedEvent>(payload)?.let { forget(SessionKey(server, it.sessionId)) }
+            "bot_spaces_changed" -> scope.launch {
+                loadBotSpaces(server)
+                loadProjects(server)
+            }
             "bots_changed" -> scope.launch { loadBots(server) }
             "routines_changed" -> routinesRevision++
             "library_changed" -> libraryRevision++

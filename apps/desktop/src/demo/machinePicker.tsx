@@ -38,7 +38,7 @@ const info = (id: string, name: string, extra: Partial<ServerInfo> = {}): Server
   cloudBot: false,
   via: null,
   liveBrowser: false,
-  botGroups: true,
+  botSpaces: true,
   botTemplates: true,
   alerts: true,
   kind: "linux",

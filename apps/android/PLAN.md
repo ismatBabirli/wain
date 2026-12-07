@@ -20,7 +20,7 @@ reads and drives it over the same WebSocket the desktop and iOS use
   the tab's list instead of over it (`Route.inPane`). The bar hides in a chat
   and under a sheet. Home is what waits on the reader, what works and what is
   new (`model/Home.kt`, `store/StoreTabs.kt`), one row per session at its
-  most urgent place; Bots is the roster, waiting first, and a bot's chat says
+  most urgent place; Bots is a flat roster scoped by space, and a bot's chat says
   "<machine> · N tasks" under its name and labels a reply to a routine run's
   report with the routine; Tasks is the list below; Routines is every bot's routines
   (`list_routines`, pause, delete), soonest first. A bot's Tasks sheet lists

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
 import { BotCloudChips, BotMachinePickers } from "@/components/BotCloudPickers";
-import { GroupPicker } from "@/components/BotGroups";
+import { BotSpacePicker } from "@/components/BotSpacePicker";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,8 +19,7 @@ import { Input } from "@/components/ui/input";
 import { CloudIcon } from "@/components/WainIcons";
 import PermissionSelector, { offersPermissionModes } from "@/components/composer/PermissionSelector";
 import { DEFAULT_AVATAR, HUES, SHAPES, swatch } from "@/lib/botAvatar";
-import { trackFeature } from "@/lib/analytics";
-import { botSections, groupsOn, refreshBots, serverOfBot, useBots } from "@/lib/bots";
+import { botSpacesOn, refreshBots, requireBotSpaces, serverOfBot } from "@/lib/bots";
 import { sizeLabel, useBotCloudState } from "@/lib/cloud";
 import { botCloudShown, cloudBotMachine, resizeCloudBot, type BotCloudPick, type CloudBotAsk } from "@/lib/cloudBots";
 import { stanceFor } from "@/lib/permission";
@@ -65,8 +64,12 @@ export default function NewBotDialog({
   pick,
   onStarted,
   onCloudStart,
+  spaces,
+  initialSpace,
 }: {
   open: boolean;
+  spaces: string[];
+  initialSpace: string | null;
   onOpenChange: (open: boolean) => void;
   editing?: Bot | null;
   /// The edited bot's chat, whose stance the dialog shows and saves. A bot
@@ -86,9 +89,7 @@ export default function NewBotDialog({
   const [name, setName] = useState("");
   const [avatar, setAvatar] = useState<Avatar>(DEFAULT_AVATAR);
   const [permissionMode, setPermissionMode] = useState<ApprovalPolicy>("auto");
-  // Picked by the reader alone (#183): nothing files a bot from its name.
-  const [group, setGroup] = useState<string | null>(null);
-  const groups = botSections(useBots(), (b) => b).flatMap((s) => (s.name ? [s.name] : []));
+  const [space, setSpace] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // A bot already made whose first chat failed to start: a retry starts it
@@ -99,7 +100,6 @@ export default function NewBotDialog({
   const seeded = useRef<ApprovalPolicy | null>(null);
 
   const harness = editing ? chat?.harness : pick.harness;
-  // Where the bot lives, which is what says whether it can be grouped.
   const home = editing ? serverOfBot(editing) : server;
   useServers();
   const cloudState = useBotCloudState();
@@ -125,13 +125,13 @@ export default function NewBotDialog({
     const opening = (editing && chat?.permissionMode) || "auto";
     seeded.current = opening;
     setPermissionMode(opening);
-    setGroup(editing ? (editing.group ?? null) : null);
+    setSpace(botSpacesOn(server) ? initialSpace : null);
     if (editing) {
       setName(editing.name);
       setAvatar(editing.avatar ?? DEFAULT_AVATAR);
     }
     setSize(null);
-  }, [open, editing, chat]);
+  }, [open, editing, chat, initialSpace, server]);
 
   const shut = () => {
     onOpenChange(false);
@@ -168,15 +168,10 @@ export default function NewBotDialog({
     if (wokenBySend(at) && !serverConnected(at)) await resumeBoat(at);
     const stance = harness && stanceFor(harness, permissionMode);
     const moved = harness && seeded.current !== null && stance !== stanceFor(harness, seeded.current);
-    // Sent only when changed, and empty to take it out, as `edit_bot` reads it.
-    const regrouped = (group ?? "") !== (bot.group ?? "");
-    await invoke<Bot>(
-      "edit_bot",
-      { id: bot.id, name: name.trim(), avatar, ...(moved && { permissionMode: stance }), ...(regrouped && { group: group ?? "" }) },
-      at,
-    );
+    await invoke<Bot>("edit_bot", {
+      id: bot.id, name: name.trim(), avatar, ...(moved && { permissionMode: stance }),
+    }, at);
     await refreshBots(at);
-    if (regrouped && group) trackFeature("bot_grouped");
     // Last: a resize restarts the machine, and nothing reaches it until it is back.
     return resize(restart);
   };
@@ -184,12 +179,10 @@ export default function NewBotDialog({
   const create = async () => {
     let bot = made;
     if (!bot) {
-      // An older server would make it ungrouped and answer as if filed.
-      const filed = groupsOn(server) ? group : null;
-      bot = await invoke<Bot>("create_bot", { name: name.trim(), avatar, group: filed }, server);
+      await requireBotSpaces(server, space);
+      bot = await invoke<Bot>("create_bot", { name: name.trim(), avatar, space }, server);
       setMade(bot);
       await refreshBots(server);
-      if (filed) trackFeature("bot_grouped");
     }
     return invoke<SessionIndexItem>(
       "start_bot",
@@ -205,7 +198,7 @@ export default function NewBotDialog({
         name: name.trim(),
         avatar,
         pick: cloud,
-        group,
+        space,
         harness: pick.harness,
         agent: { ...pick, permissionMode: stanceFor(pick.harness, permissionMode) },
       });
@@ -343,14 +336,13 @@ export default function NewBotDialog({
           {harness && offersPermissionModes(harness) && (
             <PermissionSelector harness={harness} value={permissionMode} onChange={setPermissionMode} />
           )}
-          {/* Locked from Create on too: a retry starts the bot already made. */}
-          <GroupPicker
-            value={group}
-            groups={groups}
-            blocked={groupsOn(home) ? null : `Update ${serverName(home)} to group its bots`}
-            disabled={busy || (!editing && !!made)}
-            onChange={setGroup}
-          />
+          {!editing && <BotSpacePicker
+            value={space}
+            spaces={spaces}
+            blocked={!cloud && !botSpacesOn(home) ? `Update ${serverName(home)} to assign bots` : undefined}
+            disabled={busy || !!made}
+            onChange={setSpace}
+          />}
         </div>
         </div>
 

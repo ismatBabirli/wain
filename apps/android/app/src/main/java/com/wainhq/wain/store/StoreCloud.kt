@@ -288,7 +288,7 @@ data class CloudBotMade(val server: String, val bot: Bot, val chat: SessionItem?
  */
 suspend fun Store.startCloudBot(
     name: String, avatar: BotAvatar, org: String, size: String,
-    template: String? = null, chat: Array<Pair<String, Any?>>? = null, step: (CloudBotStep) -> Unit = {},
+    template: String? = null, space: String? = null, chat: Array<Pair<String, Any?>>? = null, step: (CloudBotStep) -> Unit = {},
 ): CloudBotMade {
     val parent = cloud.server ?: throw WainError("No machine is signed in to Wain.")
     val face = jsonOf("shape" to avatar.shape, "hue" to avatar.hue)
@@ -300,9 +300,10 @@ suspend fun Store.startCloudBot(
         val target = relayedId(parent, row)
         loadShared(parent)
         waitConnected(target, 120_000, "Its Cloud machine started but never answered.")
+        if (space != null) botSpacesBlocked(target)?.let { throw WainError(it) }
         val bot = decodeOrNull<Bot>(
-            if (template != null) call(target, "create_template_bot", jsonOf("template" to template, "device" to "android"))
-            else call(target, "create_bot", jsonOf("name" to name, "avatar" to face, "group" to null)),
+            if (template != null) call(target, "create_template_bot", jsonOf("template" to template, "device" to "android", "space" to space))
+            else call(target, "create_bot", jsonOf("name" to name, "avatar" to face, "space" to space)),
         ) ?: throw WainError("The bot wasn't made.")
         loadBots(target)
         val started = chat?.let {

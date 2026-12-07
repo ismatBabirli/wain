@@ -5,21 +5,13 @@ import {
   botBrowser,
   botChat,
   botNamed,
-  botSections,
+  botInSpace,
   botSession,
-  botSlots,
-  drawnBots,
-  dropTarget,
   greetingOf,
-  groupKey,
-  groupNameProblem,
   inBotTree,
   inOrder,
-  placesAfterGroupMove,
   placesAfterMove,
   previewLine,
-  shortName,
-  shortNames,
 } from "@/lib/bots";
 import type { Bot, SessionIndexItem } from "@/types/events";
 
@@ -159,158 +151,21 @@ describe("inOrder", () => {
     expect(inOrder(list).map((b) => b.id)).toEqual(["a", "b", "new", "old"]);
   });
 
-  it("gives every bot its place after a move", () => {
+  it("keeps a hidden bot in its slot when the visible bots are reordered", () => {
     const list = [bot("a"), bot("b"), bot("c")];
-    expect([...placesAfterMove(list, list[2], 0)]).toEqual([["c", 0], ["a", 1], ["b", 2]]);
-    expect([...placesAfterMove(list, list[0], 2)]).toEqual([["b", 0], ["c", 1], ["a", 2]]);
-  });
-});
-
-describe("bot groups", () => {
-  const bot = (id: string, group?: string): Bot => ({ id, name: id, path: `/b/${id}`, created: "", group });
-  const ids = (list: readonly Bot[]) => list.map((b) => b.id);
-
-  it("draws the ungrouped bots first, then each group where its first bot sits", () => {
-    const list = [bot("w1", "Wain"), bot("u1"), bot("c1", "Chatale AI"), bot("w2", " wain "), bot("u2")];
-    const sections = botSections(list, (b) => b);
-    expect(sections.map((s) => [s.name, ids(s.items)])).toEqual([
-      [null, ["u1", "u2"]],
-      ["Wain", ["w1", "w2"]],
-      ["Chatale AI", ["c1"]],
-    ]);
-    expect(sections.map((s) => s.key)).toEqual([null, "wain", "chatale ai"]);
-  });
-
-  it("leaves out an empty ungrouped run, and reads a blank group as none", () => {
-    expect(botSections([bot("a", "Ops")], (b) => b).map((s) => s.key)).toEqual(["ops"]);
-    expect(groupKey("  ")).toBeNull();
-    expect(groupKey(undefined)).toBeNull();
-  });
-
-  it("walks the drawn order and skips a collapsed group's bots", () => {
-    const list = [bot("w1", "Wain"), bot("u1"), bot("c1", "Chatale AI"), bot("w2", "Wain"), bot("c2", "Chatale AI")];
-    expect(ids(drawnBots(list, (b) => b, []))).toEqual(["u1", "w1", "w2", "c1", "c2"]);
-    expect(ids(drawnBots(list, (b) => b, ["wain"]))).toEqual(["u1", "c1", "c2"]);
-  });
-
-  it("moves a bot within its group and keeps every group where it was", () => {
-    // Drawn: u, then Wain (a1, a2), then Jango (b1, b2).
-    const list = [bot("a1", "Wain"), bot("b1", "Jango"), bot("a2", "Wain"), bot("b2", "Jango"), bot("u")];
-    const places = placesAfterMove(list, list[0], 1);
-    const after = inOrder(list.map((b) => ({ ...b, order: places.get(b.id) })));
-    expect(botSections(after, (b) => b).map((s) => [s.key, ids(s.items)])).toEqual([
-      [null, ["u"]],
-      ["wain", ["a2", "a1"]],
-      ["jango", ["b1", "b2"]],
-    ]);
-  });
-
-  const drawn = (list: readonly Bot[], places: Map<string, number>, group?: [string, string | undefined]) =>
-    botSections(
-      inOrder(list.map((b) => ({ ...b, order: places.get(b.id), group: b.id === group?.[0] ? group[1] : b.group }))),
-      (b) => b,
-    ).map((s) => [s.key, ids(s.items)]);
-
-  it("moves a bot into another group at its place, and its old group stays where it was", () => {
-    // Drawn: Wain (a1, a2), then Jango (b1). Wain's first bot leaves it.
-    const list = [bot("a1", "Wain"), bot("b1", "Jango"), bot("a2", "Wain")];
-    expect(drawn(list, placesAfterMove(list, list[0], 1, "Jango"), ["a1", "Jango"])).toEqual([
-      ["wain", ["a2"]],
-      ["jango", ["b1", "a1"]],
-    ]);
-  });
-
-  it("ungroups a bot onto the front of the list, with no ungrouped run before it", () => {
-    const list = [bot("a1", "Wain"), bot("b1", "Jango")];
-    expect(drawn(list, placesAfterMove(list, list[1], 0, null), ["b1", undefined])).toEqual([
-      [null, ["b1"]],
-      ["wain", ["a1"]],
-    ]);
-  });
-
-  it("moves a whole group, its bots kept in order, below the ungrouped run", () => {
-    const list = [bot("u"), bot("a1", "Wain"), bot("a2", "Wain"), bot("b1", "Jango"), bot("c1", "Chatale AI")];
-    expect(drawn(list, placesAfterGroupMove(list, "chatale ai", 1))).toEqual([
-      [null, ["u"]],
-      ["chatale ai", ["c1"]],
-      ["wain", ["a1", "a2"]],
-      ["jango", ["b1"]],
-    ]);
-    expect(drawn(list, placesAfterGroupMove(list, "wain", 3))).toEqual([
-      [null, ["u"]],
-      ["jango", ["b1"]],
-      ["chatale ai", ["c1"]],
-      ["wain", ["a1", "a2"]],
+    expect([...placesAfterMove(list, [list[0], list[2]], list[2], 0)]).toEqual([
+      ["/b/c", 0], ["/b/b", 1], ["/b/a", 2],
     ]);
   });
 });
 
-describe("dropTarget", () => {
-  const bot = (id: string, group?: string): Bot => ({ id, name: id, path: `/b/${id}`, created: "", group });
-  // Drawn: u1; Wain (w1, w2); Chatale AI, collapsed over c1; Jango (j1).
-  const list = [bot("u1"), bot("w1", "Wain"), bot("w2", "Wain"), bot("c1", "Chatale AI"), bot("j1", "Jango")];
-  const slots = botSlots(botSections(list, (b) => b), ["chatale ai"]);
-  const at = (id: string) => slots.findIndex((s) => s.item?.id === id);
-
-  it("passes over every header and the drawn bots, a collapsed group's header alone", () => {
-    expect(slots.map((s) => s.item?.id ?? `[${s.section.name}]`)).toEqual([
-      "u1", "[Wain]", "w1", "w2", "[Chatale AI]", "[Jango]", "j1",
-    ]);
-  });
-
-  it("lands a bot in the group whose header is nearest above it, at the bots between", () => {
-    expect(dropTarget(slots, at("j1"), 3)).toEqual({ group: "Wain", place: 1 });
-    expect(dropTarget(slots, at("w1"), 6)).toEqual({ group: "Jango", place: 1 });
-    expect(dropTarget(slots, at("u1"), 1)).toEqual({ group: "Wain", place: 0 });
-    expect(dropTarget(slots, at("w2"), 2)).toEqual({ group: "Wain", place: 0 });
-  });
-
-  it("ungroups a bot dropped above every header, and files one under a collapsed group's first", () => {
-    expect(dropTarget(slots, at("j1"), 1)).toEqual({ group: null, place: 1 });
-    expect(dropTarget(slots, at("w1"), 4)).toEqual({ group: "Chatale AI", place: 0 });
-    const grouped = botSlots(botSections(list.slice(1), (b) => b), []);
-    expect(dropTarget(grouped, grouped.length - 1, 0)).toEqual({ group: null, place: 0 });
-  });
-
-  it("is the bot's place in the whole list where nothing is grouped", () => {
-    const flat = botSlots(botSections([bot("a"), bot("b"), bot("c")], (b) => b), []);
-    expect(dropTarget(flat, 2, 0)).toEqual({ group: null, place: 0 });
-    expect(dropTarget(flat, 0, 2)).toEqual({ group: null, place: 2 });
-  });
-});
-
-describe("groupNameProblem", () => {
-  const groups = ["Wain", "Chatale AI"];
-
-  it("refuses a blank name and another group's in any case", () => {
-    expect(groupNameProblem("  ", groups)).toBe("A group needs a name.");
-    expect(groupNameProblem("chatale ai ", groups)).toBe("Chatale AI is already a group.");
-    expect(groupNameProblem("Jango AI", groups)).toBeNull();
-  });
-
-  it("lets a rename keep its own name in another case", () => {
-    expect(groupNameProblem("WAIN", groups, "wain")).toBeNull();
-    expect(groupNameProblem("Wain", groups, "chatale ai")).toBe("Wain is already a group.");
-  });
-});
-
-describe("shortName", () => {
-  it("takes the group's name and a separator off the front", () => {
-    expect(shortName("Wain: Senior Engineer", "Wain")).toBe("Senior Engineer");
-    expect(shortName("Wain Manager", "Wain")).toBe("Manager");
-    expect(shortName("chatale ai - Engineer", "Chatale AI")).toBe("Engineer");
-    expect(shortName("Jango·QA", "Jango")).toBe("QA");
-  });
-
-  it("keeps the whole name where the group is not a word at its start, or nothing is left", () => {
-    expect(shortName("Wainwright", "Wain")).toBe("Wainwright");
-    expect(shortName("Research", "Wain")).toBe("Research");
-    expect(shortName("Wain", "Wain")).toBe("Wain");
-    expect(shortName("Wain: ", "Wain")).toBe("Wain: ");
-  });
-
-  it("keeps the whole names of two that would read alike", () => {
-    expect(shortNames(["Wain: QA", "QA", "Wain Manager"], "Wain")).toEqual(["Wain: QA", "QA", "Manager"]);
-    expect(shortNames(["Wain: Designer", "Wain: Engineer"], "Wain")).toEqual(["Designer", "Engineer"]);
+describe("bot scopes", () => {
+  it("ignores legacy groups and matches only the exact space name", () => {
+    const legacy = { ...bot, group: "Work", name: "Work: QA" };
+    const assigned = { ...bot, space: "Work" };
+    expect(botInSpace(legacy, "Personal")).toBe(true);
+    expect(botInSpace(assigned, "Work")).toBe(true);
+    expect(botInSpace(assigned, "work")).toBe(false);
+    expect(botInSpace(assigned, null)).toBe(true);
   });
 });

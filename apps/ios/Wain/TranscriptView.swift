@@ -199,9 +199,9 @@ struct TranscriptView: View {
         .toolbar {
             ToolbarItem(placement: .principal) { title }
             if let bot {
-                // Move to group from inside the chat, as well as from its row's long press (#196).
+                // The same Move to space action as the bot row.
                 ToolbarItem(placement: .primaryAction) {
-                    Menu { MoveToGroupMenu(server: key.server, bot: bot, removable: false) } label: { Image(systemName: "ellipsis") }
+                    Menu { MoveToSpaceMenu(server: key.server, bot: bot) } label: { Image(systemName: "ellipsis") }
                         .accessibilityLabel("More")
                 }
                 if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }

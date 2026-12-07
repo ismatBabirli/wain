@@ -80,6 +80,8 @@ import com.wainhq.wain.store.botCloud
 import com.wainhq.wain.store.cloudBotStepLine
 import com.wainhq.wain.store.isCloudBot
 import com.wainhq.wain.store.refreshCloud
+import com.wainhq.wain.store.botSpaceNames
+import com.wainhq.wain.store.botSpacesBlocked
 import com.wainhq.wain.store.startCloudBot
 import com.wainhq.wain.store.botChat
 import com.wainhq.wain.wire.Bot
@@ -123,6 +125,7 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
     val connected = store.live.filter { store.serverState[it.id] == ConnState.Connected && it.cloud == null }
     val chatOf = editing?.let { (s, b) -> store.botChat(s, b).lastOrNull() }
 
+    var space by remember { mutableStateOf<String?>(null) }
     var name by remember { mutableStateOf(editing?.second?.name ?: "") }
     var avatar by remember { mutableStateOf(editing?.second?.face ?: Blobatar.defaultAvatar) }
     var server by remember { mutableStateOf(editing?.first ?: connected.firstOrNull()?.id) }
@@ -180,7 +183,7 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
             val org = cloudOrg
             if (editing == null && cloudPicked && org != null && size != null) {
                 val model = models.firstOrNull { it.id == modelId }
-                val onIt = store.startCloudBot(trimmed, avatar, org.id, size, chat = arrayOf(
+                val onIt = store.startCloudBot(trimmed, avatar, org.id, size, space = space, chat = arrayOf(
                     "harness" to harness, "model" to modelId, "effort" to model?.let { Picks.usableEffort(it, effort) },
                     "permissionMode" to Picks.stanceFor(harness, "auto"), "fast" to false, "device" to "android",
                 )) { step = it }
@@ -199,7 +202,7 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 close()
             } else {
-                var bot = made ?: create(store, at, trimmed, face).also { made = it }
+                var bot = made ?: create(store, at, trimmed, face, space).also { made = it }
                 // A retry carries what was changed since onto the bot made.
                 if (bot.name != trimmed || bot.face != avatar) {
                     bot = decodeOrNull<Bot>(store.call(at, "edit_bot", jsonOf("id" to bot.id, "name" to trimmed, "avatar" to face))) ?: bot
@@ -308,6 +311,10 @@ fun BotSheet(editing: Pair<String, Bot>?, close: () -> Unit, started: (SessionKe
                     pickOrg = { cloudOrgId = it.id; cloudSize = null },
                     pickSize = { cloudSize = it },
                 )
+                if (editing == null && made == null && !busy && store.botSpaceNames.isNotEmpty()) {
+                    val choices = if (cloudPicked || target?.let { store.botSpacesBlocked(it) } == null) store.botSpaceNames else emptyList()
+                    BotSpacePicker(choices, space, "No space") { space = it }
+                }
                 step?.let { Text(cloudBotStepLine(it, name.trim(), harness), style = Wain.Font.footnote.copy(color = Wain.secondary), textAlign = TextAlign.Center) }
                 error?.let { Text(sentence(it), style = Wain.Font.subhead.copy(color = Wain.destructive), textAlign = TextAlign.Center) }
             }
@@ -440,10 +447,11 @@ private fun pickNote(editing: Pair<String, Bot>?, chat: SessionKey?, harness: St
  * `create_bot`, and where it fails, the bot of this name that appeared during the call: one a lost
  * reply made. A bot there before is a refused name, never adopted.
  */
-private suspend fun create(store: com.wainhq.wain.store.Store, at: String, name: String, face: kotlinx.serialization.json.JsonObject): Bot {
+private suspend fun create(store: com.wainhq.wain.store.Store, at: String, name: String, face: kotlinx.serialization.json.JsonObject, space: String?): Bot {
+    if (space != null) store.botSpacesBlocked(at)?.let { throw com.wainhq.wain.wire.WainError(it) }
     val before = decodeList<Bot>(store.call(at, "list_bots")).map { it.id }.toSet()
     return try {
-        decodeOrNull<Bot>(store.call(at, "create_bot", jsonOf("name" to name, "avatar" to face))) ?: throw com.wainhq.wain.wire.WainError("The bot wasn't made.")
+        decodeOrNull<Bot>(store.call(at, "create_bot", jsonOf("name" to name, "avatar" to face, "space" to space))) ?: throw com.wainhq.wain.wire.WainError("The bot wasn't made.")
     } catch (e: Exception) {
         decodeList<Bot>(runCatching { store.call(at, "list_bots") }.getOrNull()).firstOrNull {
             it.id !in before && it.name.equals(name, ignoreCase = true) && store.botChat(at, it).isEmpty()

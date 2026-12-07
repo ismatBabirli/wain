@@ -5,15 +5,10 @@ import type { Project } from "@/types/events";
 /// fires from a listener registered once and so cannot hold hook state.
 export const SPACE_KEY = "ade.space";
 
-/// Where spaces nobody has filled yet are stored.
-///
-/// Membership is a tag on the project and needs no list — but a space is made
-/// *before* it holds anything, and a space with no project has nowhere to live
-/// in `projects.json`. So a made space is declared here and existence is the
-/// union of the two: the reader's own list, plus every name a project carries.
-/// A tag whose name was never declared still counts, which is what keeps a
-/// project filed on another machine from reading as filed nowhere.
+/// The desktop's space order. Before bot spaces it also held declarations,
+/// so the first launch uploads these names to the local server.
 export const SPACE_LIST_KEY = "ade.spaces";
+export const SPACE_MIGRATED_KEY = "wain.spacesMigrated";
 
 /// Every space there is, in the order the switcher walks them.
 ///

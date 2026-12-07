@@ -25,6 +25,7 @@ struct BotSheet: View {
     var onStarted: (SessionKey) -> Void = { _ in }
 
     @State private var name = ""
+    @State private var space = ""
     @State private var avatar = defaultAvatar
     @State private var server: UUID?
     @State private var busy = false
@@ -66,6 +67,10 @@ struct BotSheet: View {
                     colours
                     agentPicks
                     place
+                    if editing == nil {
+                        BotSpacePicker(selection: $space, allowed: cloud != nil || target.map(store.botSpacesOn) == true)
+                            .disabled(busy || made != nil)
+                    }
                     if let step, busy {
                         HStack(spacing: Theme.Space.s) {
                             ProgressView()
@@ -394,7 +399,7 @@ struct BotSheet: View {
                 Haptic.success()
                 dismiss()
             } else if let pick = cloud {
-                let started = try await store.startCloudBot(name: name, avatar: avatar, pick: pick, start: { startArgs($0) }) { step = $0 }
+                let started = try await store.startCloudBot(name: name, avatar: avatar, pick: pick, space: space, start: { startArgs($0) }) { step = $0 }
                 step = nil
                 Analytics.botCreated(template: nil, harness: harness)
                 Haptic.success()
@@ -437,10 +442,12 @@ struct BotSheet: View {
     /// `create_bot`, and where it fails, the bot of this name that appeared during the call:
     /// one a lost reply made. A bot there before is a refused name, never adopted.
     private func create(_ name: String, on at: UUID) async throws -> Bot {
+        let placement = try store.botSpaceArgs(at, space)
         // Read fresh, not from the cache: a bot missing there would read as new.
         let before = Set(try await store.call(at, "list_bots", as: [Bot].self).map(\.id))
         do {
-            return try await store.call(at, "create_bot", ["name": .string(name), "avatar": avatar.json])
+            let args: [String: JSON] = ["name": .string(name), "avatar": avatar.json]
+            return try await store.call(at, "create_bot", args.merging(placement) { _, new in new })
         } catch {
             await store.loadBots(at)
             let orphan = (store.bots[at] ?? []).first {

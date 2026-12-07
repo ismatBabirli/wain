@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-import { refreshBots } from "@/lib/bots";
+import { refreshBots, requireBotSpaces } from "@/lib/bots";
 import { channel } from "@/lib/channel";
 import { type CloudOrgState, type CloudState } from "@/lib/cloud";
 import { DEVICE } from "@/lib/platform";
@@ -159,7 +159,7 @@ export type CloudBotAsk = {
   /// with the reader's first message, on these.
   first?: BotAgent;
   template?: string;
-  group?: string | null;
+  space?: string | null;
 };
 
 /// The whole start: its machine made and saved on This Mac's server, the bot
@@ -178,9 +178,10 @@ export async function startCloudBot(ask: CloudBotAsk): Promise<{ bot: Bot; chat:
     setBotStep(ask.key, "copy");
     // Saved by This Mac's server, then read back by the app, which connects.
     await connected(server, 120_000);
+    await requireBotSpaces(server, ask.space);
     const bot = ask.template
-      ? await invoke<Bot>("create_template_bot", { template: ask.template, device: DEVICE }, server)
-      : await invoke<Bot>("create_bot", { name: ask.name, avatar: ask.avatar, group: ask.group ?? null }, server);
+      ? await invoke<Bot>("create_template_bot", { template: ask.template, device: DEVICE, space: ask.space ?? null }, server)
+      : await invoke<Bot>("create_bot", { name: ask.name, avatar: ask.avatar, space: ask.space ?? null }, server);
     await refreshBots(server);
     setBotStep(ask.key, "agent");
     const chat = ask.agent ? await invoke<SessionIndexItem>("start_bot", { id: bot.id, ...ask.agent }, server) : null;

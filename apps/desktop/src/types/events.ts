@@ -824,11 +824,13 @@ greeting?: Array<string>,
  */
 order?: number | null, 
 /**
- * The group the sidebar files it under (#183), trimmed and never empty.
- * A group is only the name its bots share, matched in any case, so no
- * list of groups exists to drift from them. `None` is ungrouped.
+ * Legacy group retained for older clients and CLI requests.
  */
 group?: string | null, 
+/**
+ * Exact space name, shared with project tags. Legacy groups never seed it.
+ */
+space?: string | null,
 /**
  * The template it was made from (#192), as `wain bot new --template`
  * names it. Its files were copied in once; this only says where from.
@@ -2649,10 +2651,9 @@ via: string | null,
  */
 liveBrowser: boolean, 
 /**
- * The server files its bots under groups (#183). False until it first
- * connects, and from one older, whose bots read ungrouped.
+ * The server stores bot space assignments. False until the first welcome.
  */
-botGroups: boolean, 
+botSpaces: boolean,
 /**
  * The server makes a bot from a template (#192). False until it first
  * connects, and from one older.

@@ -334,10 +334,9 @@ pub struct Welcome {
     /// (#168); its version of that wire. Absent from one older.
     #[serde(default, rename = "liveBrowser")]
     pub live_browser: Option<u32>,
-    /// The server files its bots under groups (`set_bot_group`, #183).
-    /// Absent from one older, which answers that `unknown command`.
-    #[serde(default, rename = "botGroups")]
-    pub bot_groups: Option<u32>,
+    /// The server can place its bots in spaces.
+    #[serde(default, rename = "botSpaces")]
+    pub bot_spaces: Option<u32>,
     /// The server makes a bot from a template (`create_template_bot`, #192).
     /// Absent from one older, which answers that `unknown command`.
     #[serde(default, rename = "botTemplates")]

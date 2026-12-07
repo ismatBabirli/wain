@@ -118,7 +118,7 @@ const server = (id: string, name: string, kind: ServerKind, extra: Partial<Serve
   cloud: false,
   via: null,
   liveBrowser: false,
-  botGroups: true,
+  botSpaces: true,
   botTemplates: true,
   alerts: true,
   kind,

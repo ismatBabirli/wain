@@ -2,15 +2,16 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import BotAvatar from "@/components/BotAvatar";
+import { BotSpacePicker } from "@/components/BotSpacePicker";
 import { BotMachinePickers } from "@/components/BotCloudPickers";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { swatch } from "@/lib/botAvatar";
 import { BOT_TEMPLATES, templateServer, templatesBlocked, type BotTemplate } from "@/lib/botTemplates";
-import { refreshBots, useBots } from "@/lib/bots";
+import { botSpacesOn, refreshBots, requireBotSpaces, useBots } from "@/lib/bots";
 import { useBotCloudState } from "@/lib/cloud";
 import { botCloudShown, type BotCloudPick, type CloudBotAsk } from "@/lib/cloudBots";
-import { useServers } from "@/lib/servers";
+import { serverName, useServers } from "@/lib/servers";
 import { invoke, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type { Bot, Harness } from "@/types/events";
@@ -25,8 +26,12 @@ export default function NewBotChoices({
   onAdded,
   harness,
   onCloudAdd,
+  spaces,
+  initialSpace,
 }: {
   open: boolean;
+  spaces: string[];
+  initialSpace: string | null;
   onOpenChange: (open: boolean) => void;
   onScratch: () => void;
   onAdded: (bot: Bot) => void;
@@ -45,6 +50,7 @@ export default function NewBotChoices({
   const server = picked ?? fallback;
   const cloudState = useBotCloudState();
   const offersCloud = botCloudShown(cloudState) ? cloudState : null;
+  const [space, setSpace] = useState<string | null>(initialSpace);
   const [cloud, setCloud] = useState<BotCloudPick | null>(null);
   const blocked = templatesBlocked(fallback);
 
@@ -58,6 +64,7 @@ export default function NewBotChoices({
       setError(null);
       setPicked(null);
       setCloud(null);
+      setSpace(botSpacesOn(fallback) ? initialSpace : null);
     }
   }
 
@@ -69,7 +76,7 @@ export default function NewBotChoices({
     if (adding) return;
     if (cloud) {
       close();
-      onCloudAdd({ name: template.name, avatar: template.avatar, pick: cloud, template: template.id, harness });
+      onCloudAdd({ name: template.name, avatar: template.avatar, pick: cloud, template: template.id, harness, space });
       return;
     }
     const why = templatesBlocked(server);
@@ -77,7 +84,8 @@ export default function NewBotChoices({
     setAdding(template.id);
     setError(null);
     try {
-      const bot = await invoke<Bot>("create_template_bot", { template: template.id }, server);
+      await requireBotSpaces(server, space);
+      const bot = await invoke<Bot>("create_template_bot", { template: template.id, space }, server);
       await refreshBots(server);
       close();
       onAdded(bot);
@@ -117,6 +125,13 @@ export default function NewBotChoices({
                 </div>
               )
             }
+            placement={<BotSpacePicker
+              value={space}
+              spaces={spaces}
+              blocked={!cloud && !botSpacesOn(server) ? `Update ${serverName(server)} to assign bots` : undefined}
+              disabled={!!adding}
+              onChange={setSpace}
+            />}
             onAdd={(t) => void add(t)}
             onBack={() => {
               setGallery(false);
@@ -159,6 +174,7 @@ export function TemplateGallery({
   adding,
   error,
   machine,
+  placement,
   onAdd,
   onBack,
 }: {
@@ -167,6 +183,7 @@ export function TemplateGallery({
   error: string | null;
   /// Where the bot runs, with Wain Cloud among the choices (#258).
   machine?: ReactNode;
+  placement?: ReactNode;
   onAdd: (template: BotTemplate) => void;
   onBack: () => void;
 }) {
@@ -184,7 +201,10 @@ export function TemplateGallery({
         </button>
         <DialogTitle className="text-lg leading-6 font-semibold">Bot templates</DialogTitle>
       </div>
-      {machine}
+      <div className="flex flex-wrap items-center gap-2 empty:hidden">
+        {machine}
+        {placement}
+      </div>
       <div className="flex gap-3">
         {BOT_TEMPLATES.map((t) => (
           <div
