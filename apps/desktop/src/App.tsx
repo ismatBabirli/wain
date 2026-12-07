@@ -268,6 +268,7 @@ import {
   setTerminalReporter,
   showTerminal,
   terminalQuote,
+  useDrawer,
   usePlaces,
 } from "@/lib/terminalUi";
 import { changeRange, lastToolResult, writingTurns } from "@/lib/changes";
@@ -3286,6 +3287,14 @@ function App() {
     if (last) showTerminal(selectedSessionId, last.id);
     else void newTerminal(selectedSessionId);
   }, { enabled: !!selectedSessionId && !pageOpen });
+  // Any other way of showing a terminal (a tab click, ⌃`, a chat row) makes
+  // ⌘J's memory stale, so it is dropped the moment one is on screen again.
+  const drawerShown = useDrawer(selectedSessionId ?? "").open;
+  useEffect(() => {
+    if (selectedSessionId && (viewTab === "terminal" || drawerShown)) {
+      delete hiddenTerminal.current[selectedSessionId];
+    }
+  }, [selectedSessionId, viewTab, drawerShown]);
   useHotkey("terminal.new", () => selectedSessionId && void newTerminal(selectedSessionId), {
     enabled: !!selectedSessionId && !pageOpen,
   });
