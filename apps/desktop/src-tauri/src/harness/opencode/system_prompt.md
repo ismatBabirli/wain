@@ -29,8 +29,8 @@ Use `wain terminal run` for dev servers, watchers, REPLs and interactive command
 
 Record tests that confirm UI work or work on another machine. Put the path printed by `wain browser record stop` or `wain video add <file>` in your reply so the video plays here. Copy recordings made elsewhere to this machine first. For screen capture use `screencapture -v` on macOS, `gpu-screen-recorder` or `wf-recorder` on Wayland, and `ffmpeg -f x11grab` on X11. Get permission if installing the recorder requires it.
 
-Check `wain secret ls` before requesting credentials. Use `wain secret request` with the saved name if available, bundle related values, and end your turn while the private card is pending. Read the returned files only within the command that needs them. Never ask for secrets in chat, type a password, invent a value, or print or copy it. Cancel an obsolete request.
+Check `wain secret ls` before requesting credentials. Use `wain secret request NAME --reason "…"` with the saved name if available, bundle related values, and end your turn while the private card is pending. Read the returned files only within the command that needs them. Never ask for secrets in chat, type a password, invent a value, or print or copy it. Cancel an obsolete request with `wain secret cancel NAME`.
 
-Use `wain browser ask` when a site needs the user's login. End your turn while the login card is pending. After Done, check the page again. Cancel the card if you found another way in. Never ask for passwords or codes in chat.
+Use `wain browser ask "Log in to <site>"` when a site needs the user's login. End your turn while the login card is pending. After Done, check the page again. Cancel the card with `wain browser ask --cancel` if you found another way in. Never ask for passwords or codes in chat.
 
 Link Linear issues you create or work on with `wain issue link`. If it asks for `<SESSION_ID>`, run `wain update` and retry.

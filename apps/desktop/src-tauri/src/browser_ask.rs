@@ -606,8 +606,13 @@ mod tests {
             include_str!("harness/opencode/system_prompt.md"),
             include_str!("../../../cli/skill/SKILL.md"),
         ] {
-            assert!(prompt.contains("wain browser ask"));
+            assert!(prompt.contains("wain browser ask \""), "a login request needs a heading");
             assert!(prompt.contains("wain browser ask --cancel"));
+            assert!(
+                prompt.contains("After Done, check the page again")
+                    || prompt.contains("check the page before acting"),
+                "Done must prompt the agent to verify the login"
+            );
         }
     }
 }

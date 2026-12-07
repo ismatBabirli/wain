@@ -1437,9 +1437,16 @@ mod tests {
             include_str!("harness/opencode/system_prompt.md"),
             include_str!("../../../cli/skill/SKILL.md"),
         ] {
-            assert!(prompt.contains("wain secret request"));
-            assert!(prompt.contains("wain secret cancel"), "an agent leaves a card it no longer needs unless told how to take it back");
-            assert!(prompt.contains("never invent one"));
+            assert!(
+                prompt.lines().any(|line| line.contains("wain secret request ") && line.contains(" --reason ")),
+                "a secret request needs a name and a reason"
+            );
+            assert!(prompt.contains("wain secret cancel NAME"), "an agent leaves a card it no longer needs unless told how to take it back");
+            assert!(
+                prompt.contains("never invent one")
+                    || prompt.contains("Never ask for secrets in chat, type a password, invent a value"),
+                "the agent must be told never to invent a secret"
+            );
         }
         assert!(include_str!("bots/bot_prompt.md").contains("wain secret request"));
     }
