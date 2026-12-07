@@ -106,7 +106,10 @@ function Machine({ server, machines, onPick }: { server: ServerId; machines: Ser
     if (n !== policy.retentionDays) save({ ...policy, retentionDays: n });
   };
 
-  const removable = preview?.items.filter((i) => i.removable) ?? [];
+  // A worktree is picked only when it is past retention as well as safe; a
+  // cache is on demand. The server checks both again, this is what the reader sees.
+  const selectable = (i: CleanupItem) => (i.kind === "buildCache" ? i.removable : i.expired);
+  const removable = preview?.items.filter(selectable) ?? [];
   const selected = removable.filter((i) => picked.has(i.id));
   const selectedBytes = selected.reduce((n, i) => n + i.sizeBytes, 0);
   const toggle = (item: CleanupItem) => {
@@ -196,7 +199,7 @@ function Machine({ server, machines, onPick }: { server: ServerId; machines: Ser
             <CardRow icon={<IconTile><HardDrive /></IconTile>} title="Nothing to clean up" detail="No leftover Wain worktrees or rebuildable caches on this machine." dim />
           )}
           {preview?.items.map((item) => (
-            <PreviewRow key={item.id} item={item} checked={picked.has(item.id)} onToggle={() => toggle(item)} />
+            <PreviewRow key={item.id} item={item} selectable={selectable(item)} checked={picked.has(item.id)} onToggle={() => toggle(item)} />
           ))}
         </SettingsCard>
         <div className="flex items-center gap-2 px-1 pt-1">
@@ -235,6 +238,16 @@ function Machine({ server, machines, onPick }: { server: ServerId; machines: Ser
               This removes {formatBytes(selectedBytes)} of files on {machine}: Wain worktrees and rebuildable caches. Work here that is not committed or pushed is never among them. It cannot be undone.
             </DialogDescription>
           </DialogHeader>
+          {/* The exact items, not just a count: the confirm is the last place
+              a wrong pick can be seen before it is gone. */}
+          <div className="max-h-56 overflow-y-auto rounded-lg border border-hairline">
+            {selected.map((item) => (
+              <div key={item.id} className="flex items-center gap-2 border-t border-hairline px-3 py-1.5 text-ui first:border-t-0">
+                <span className="truncate text-foreground">{item.kind === "worktree" ? "Worktree" : "Cache"} · {item.name}</span>
+                <span className="ml-auto flex-shrink-0 text-xs text-muted-foreground">{formatBytes(item.sizeBytes)}</span>
+              </div>
+            ))}
+          </div>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={() => setAsking(false)}>Cancel</Button>
             <Button variant="destructive" size="sm" onClick={clean}>Remove</Button>
@@ -245,20 +258,20 @@ function Machine({ server, machines, onPick }: { server: ServerId; machines: Ser
   );
 }
 
-function PreviewRow({ item, checked, onToggle }: { item: CleanupItem; checked: boolean; onToggle: () => void }) {
+function PreviewRow({ item, selectable, checked, onToggle }: { item: CleanupItem; selectable: boolean; checked: boolean; onToggle: () => void }) {
   // The checkbox is a button so a protected row still shows its reason on
   // hover, which a disabled input would swallow.
   return (
     <div className="flex items-start gap-3 border-t border-hairline px-3.5 py-2.5 first:border-t-0">
       <button
         type="button"
-        aria-label={item.removable ? `Select ${item.name}` : `${item.name} is protected`}
+        aria-label={selectable ? `Select ${item.name}` : `${item.name} is protected`}
         aria-pressed={checked}
-        disabled={!item.removable}
+        disabled={!selectable}
         onClick={onToggle}
         className={`mt-0.5 flex size-4 flex-shrink-0 items-center justify-center rounded-[4px] border text-[10px] ${
           checked ? "border-primary bg-primary text-primary-foreground" : "border-input text-transparent"
-        } ${item.removable ? "cursor-pointer" : "cursor-default opacity-50"}`}
+        } ${selectable ? "cursor-pointer" : "cursor-default opacity-50"}`}
       >
         ✓
       </button>

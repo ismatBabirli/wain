@@ -217,7 +217,14 @@ pub async fn auto_pass() -> Option<CleanupReport> {
         return None;
     }
     let preview = scan_with(policy, SystemTime::now()).await;
-    let ids: Vec<String> = preview.items.iter().filter(|i| i.expired).map(|i| i.id.clone()).collect();
+    // Worktrees only: a cache is rebuilt when a person asks for it, never by
+    // the clock.
+    let ids: Vec<String> = preview
+        .items
+        .iter()
+        .filter(|i| i.kind == CleanupKind::Worktree && i.expired)
+        .map(|i| i.id.clone())
+        .collect();
     if ids.is_empty() {
         return None;
     }
@@ -416,11 +423,18 @@ async fn clean_items(items: &[CleanupItem], ids: &[String]) -> CleanupReport {
             });
             continue;
         };
-        if !item.removable {
+        // A manual pass takes a worktree only when it is past retention too,
+        // by the design's decision: the same age and safety checks as
+        // automatic. Caches are the exception, rebuildable and on demand.
+        let allowed = match item.kind {
+            CleanupKind::Worktree => item.expired,
+            CleanupKind::BuildCache => item.removable,
+        };
+        if !allowed {
             report.skipped.push(CleanupSkipped {
                 id: item.id.clone(),
                 name: item.name.clone(),
-                reason: item.reason.clone(),
+                reason: if item.removable { "Still inside the retention period".to_string() } else { item.reason.clone() },
             });
             continue;
         }
