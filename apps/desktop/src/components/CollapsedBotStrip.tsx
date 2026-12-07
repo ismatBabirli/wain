@@ -1,12 +1,16 @@
 import { onUnhandledEscape } from "@/lib/escape";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 
 function slotAt(target: EventTarget | null) {
   return target instanceof Element ? target.closest<HTMLElement>("[data-bot-name]") : null;
 }
 
 /// Floats the name above its trigger so all avatars stay visible and reachable.
-export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivElement>; children: ReactNode }) {
+export function CollapsedBotStrip({ strip, disclosure, children }: {
+  strip: Ref<HTMLDivElement>;
+  disclosure: RefObject<HTMLButtonElement | null>;
+  children: ReactNode;
+}) {
   const row = useRef<HTMLDivElement>(null);
   const label = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<HTMLElement | null>(null);
@@ -67,6 +71,11 @@ export function CollapsedBotStrip({ strip, children }: { strip: Ref<HTMLDivEleme
           ref={label}
           aria-hidden
           data-bot-preview-name
+          onClick={(e) => {
+            // The label stays hoverable above the strip, including where it overlaps the disclosure.
+            const button = disclosure.current;
+            if (button && document.elementsFromPoint(e.clientX, e.clientY).includes(button)) button.click();
+          }}
           className="absolute bottom-full z-10 max-h-[58px] w-max max-w-[min(240px,100%)] overflow-y-auto rounded-md border border-border bg-popover px-2 py-1.5 text-ui leading-4 font-medium break-words text-popover-foreground shadow-xs [overflow-wrap:anywhere]"
         >
           {name}

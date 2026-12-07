@@ -2160,6 +2160,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
   const { selectedSessionId, newBotId, onOpenBot, onDeleteBot, onEditBot, starts, openStartKey, onOpenStart, iconOnly } = props;
   const [folded, setFolded] = useLocalStorage("wain.botsCollapsed", false);
   const compact = folded && !iconOnly;
+  const disclosure = useRef<HTMLButtonElement>(null);
   const strip = useRef<HTMLDivElement>(null);
   const roster = useRef<HTMLDivElement>(null);
   const outgoing = useRef<HTMLDivElement>(null);
@@ -2220,6 +2221,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
     <div ref={rows.list} data-rail-keep className="mt-4 flex flex-col gap-px px-2">
       {!iconOnly && (
         <Button
+          ref={disclosure}
           type="button"
           variant="ghost"
           size="sm"
@@ -2240,7 +2242,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
       <div className="relative">
         <div ref={roster} className="flex flex-col gap-px">
           {compact ? (
-            <CollapsedBotStrip strip={strip}>
+            <CollapsedBotStrip strip={strip} disclosure={disclosure}>
               {botRows}
               {starts.slice(0, Math.max(0, slots - shown.length)).map((start) => (
                 <div key={start.key} data-bot-name={start.name} className="w-[44px] shrink-0">
