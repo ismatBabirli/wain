@@ -35,7 +35,11 @@ struct ReplyDock: View {
     /// A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     private var asleep: Bool { cloud.flatMap { store.cloud.machines[$0] }.map { $0.phase != "awake" } ?? false }
     private var cloudMachine: CloudMachine? { cloud.flatMap { store.cloud.machines[$0] }.flatMap { $0.host == "cloud" ? $0 : nil } }
-    private var cloudReply: CloudReply? { store.cloud.replies[key] }
+    private var recovery: CloudReply? { store.cloud.failedReplies[key]?.first }
+    private var cloudReply: CloudReply? {
+        let active = store.cloud.replies[key]
+        return active?.phase == .waking ? active : recovery ?? active
+    }
     /// An agent and model picked here or in the bot sheet, waiting for this reply.
     private var pick: AgentPick? { store.unsent[key] }
     /// The reply moves the session to another agent (#1414).
@@ -142,6 +146,8 @@ struct ReplyDock: View {
                 store.drafts[key] = pending.text
             }
         }
+        .onChange(of: recovery?.id) { restoreRecoveryDraft() }
+        .onChange(of: sending) { restoreRecoveryDraft() }
         .task(id: connected) {
             guard connected else { return }
             while !Task.isCancelled {
@@ -202,7 +208,7 @@ struct ReplyDock: View {
             if cloudMachine != nil { cloudNotice }
             Composer(draft: key, placeholder: busy ? "Queue a message" : asleep ? "Reply…" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
                      busy: busy, sending: sending, wakeOnSend: asleep && cloudMachine != nil,
-                     canSend: (connected || cloud != nil) && dictation == .idle, send: send,
+                     canSend: (connected || cloud != nil) && dictation == .idle, send: { send() },
                      stop: { Task { await store.interrupt(key) } }, assist: assist)
             .opacity(away ? 0.6 : 1)
             picks.opacity(away ? 0.4 : 1)
@@ -244,7 +250,7 @@ struct ReplyDock: View {
                         if let detail = status.detail { Text(detail).font(Theme.Font.body).foregroundStyle(Theme.secondary) }
                         if let action = status.action {
                             Button(action) {
-                                if action == "Retry" { send() }
+                                if action == "Retry", let recovery { send(retry: recovery) }
                                 else {
                                     Task {
                                         do { try await store.pauseCloudTask(key, action: "cancel") }
@@ -253,6 +259,7 @@ struct ReplyDock: View {
                                 }
                             }
                             .frame(minHeight: 44)
+                            .disabled(action == "Retry" && sending)
                             .accessibilityLabel(action == "Retry" ? "Retry sending message" : action)
                         }
                     }
@@ -412,14 +419,19 @@ struct ReplyDock: View {
             : AgentPick(harness: agent, model: Prefs.map("models")[agent] ?? Picks.defaultModel[agent] ?? "")
     }
 
-    private func send() {
-        let pending = cloudReply.flatMap { $0.phase == .sent ? nil : $0 }
-        let words = pending?.text ?? text
+    private func restoreRecoveryDraft() {
+        if !sending, let recovery, store.drafts[key]?.isEmpty != false { store.drafts[key] = recovery.text }
+    }
+
+    private func send(retry: CloudReply? = nil) {
+        let original = retry ?? recovery.flatMap { $0.text == text ? $0 : nil }
+        let words = original?.text ?? text
         // Spoken words still on their way would land after this send, as a reply of their own.
         guard !words.isEmpty, !sending, dictation == .idle else { return }
         sending = true
         failed = nil
-        let reply = pending ?? cloudMachine.map { _ in CloudReply(id: UUID().uuidString.lowercased(), text: words, phase: .sending) }
+        let reply = original ?? ((cloudMachine != nil || recovery != nil)
+            ? CloudReply(id: UUID().uuidString.lowercased(), text: words, phase: .sending) : nil)
         if var reply {
             reply.phase = .sending
             store.cloud.saveReply(key, reply)
@@ -433,8 +445,9 @@ struct ReplyDock: View {
             if let to {
                 // Only if untouched meanwhile: words added while the send was out were never sent.
                 if store.drafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines) == words { store.drafts[key] = nil }
-                if reply != nil {
-                    let held = store.cloud.queuedReplies(key).contains { $0.id == reply?.id }
+                if let reply {
+                    store.cloud.resolveFailure(key, id: reply.id)
+                    let held = store.cloud.queuedReplies(key).contains { $0.id == reply.id }
                     if var current = store.cloud.replies[key], current.didWake && !held {
                         current.phase = .sent
                         store.cloud.saveReply(key, current)

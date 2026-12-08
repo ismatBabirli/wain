@@ -363,6 +363,11 @@ fn put_back(session_id: &str, held: Vec<QueuedMessage>) {
     }
 }
 
+/// Lets the same session resume its unsent queue after a stopped pipe is replaced.
+pub(crate) async fn preserve_queue_for_resume(session_id: &str, queued: &QueuedMessages) {
+    put_back(session_id, std::mem::take(&mut *queued.lock().await));
+}
+
 /// Forgets a deleted session's queue, file and all.
 pub fn forget_queue(session_id: &str) {
     RESTORED.lock().unwrap().remove(session_id);
@@ -2102,6 +2107,12 @@ impl SessionManager {
 
         // A child that exited on its own still sits in the slot, and writing to
         // it fails. Dropped here, so this send resumes it like any idle session.
+        if slot_guard.as_ref().is_some_and(|s| s.stdin.interrupted_opencode_input()) {
+            if let Some(s) = slot_guard.take() {
+                preserve_queue_for_resume(session_id, &s.queued).await;
+                tokio::spawn(s.kill());
+            }
+        }
         if slot_guard
             .as_mut()
             .is_some_and(|s| matches!(s.child.try_wait(), Ok(Some(_))))
@@ -2841,14 +2852,21 @@ impl SessionManager {
         // agent left running on purpose (#270).
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::turn_stopped(session_id);
+        let stopped_write = crate::harness::opencode::stop_handoff(session_id);
         if let Some(desk) = crate::harness::pi::desk::find(session_id) {
             return desk.stop(app).await;
         }
 
         let slot = self.slot(session_id).await;
         let mut guard = slot.lock().await;
-        let session = live(&mut guard, session_id)?;
-        session.interrupt().await?;
+        let session = match live(&mut guard, session_id) {
+            Ok(session) => session,
+            Err(_) if stopped_write => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = session.interrupt().await {
+            if !stopped_write || !session.stdin.interrupted_opencode_input() { return Err(error); }
+        }
 
         // Claude Code acks an interrupt with no turn to stop and sends nothing
         // else (v2.1.310) — and a turn it opened for a task notification can
@@ -3301,6 +3319,10 @@ pub enum Transport {
 }
 
 impl Transport {
+    fn interrupted_opencode_input(&self) -> bool {
+        matches!(self, Transport::OpenCode(session) if session.client.interrupted_input())
+    }
+
     /// Whether this child takes **one prompt per turn**, with no way to inject
     /// a second into the one already running.
     ///
@@ -3357,6 +3379,7 @@ impl Transport {
     /// fx drops `images`: its Codex provider answered `refused` to one on capture.
     pub async fn open_turn(
         &self,
+        session_id: &str,
         text: &str,
         images: &[attachments::PreparedImage],
         journal: Option<WriteJournal>,
@@ -3367,7 +3390,7 @@ impl Transport {
                 Some(crate::harness::grok::start_turn(session, text, images).await)
             }
             Transport::OpenCode(session) => {
-                Some(crate::harness::opencode::start_turn(session, text, images, journal).await)
+                Some(crate::harness::opencode::start_turn(session, session_id, text, images, journal).await)
             }
             _ => None,
         }
@@ -4866,7 +4889,7 @@ async fn deliver_prompt(
                 .await
                 .context(Undelivered)?;
             if !injected {
-                crate::harness::opencode::start_turn(session, given, &prepared.images, None)
+                crate::harness::opencode::start_turn(session, session_id, given, &prepared.images, None)
                     .await
                     .context(Undelivered)?;
             }
@@ -4875,7 +4898,7 @@ async fn deliver_prompt(
         }
         // fx and grok take a prompt as a request that blocks for the turn, so the
         // write is the send and the reader settles the answer.
-        if let Some(sent) = transport.open_turn(given, &prepared.images, None).await {
+        if let Some(sent) = transport.open_turn(session_id, given, &prepared.images, None).await {
             sent?;
             handover.sent();
             return Ok(());
@@ -5966,7 +5989,7 @@ async fn flush_one_per_turn(
             .map(|delivery| delivery.event_id.clone()).collect();
         let journal = queued_handoff_journal(session_id, harness, message_ids, seq);
         let images = ready.iter_mut().flat_map(|delivery| std::mem::take(&mut delivery.images)).collect::<Vec<_>>();
-        if let Some(sent) = transport.open_turn(&given, &images, Some(journal)).await {
+        if let Some(sent) = transport.open_turn(session_id, &given, &images, Some(journal)).await {
             #[cfg(any(feature = "serve", feature = "desktop"))]
             for delivery in &ready {
                 if let Some(handoff) = &delivery.handoff {
@@ -5990,6 +6013,14 @@ async fn flush_one_per_turn(
                     crate::bots::talk::take_asks(session_id);
                     report_send_failure(session_id, harness, &err.to_string(), seq, app)
                         .await;
+                    if matches!(transport, Transport::OpenCode(_)) &&
+                        (err.is::<crate::harness::rpc::WriteStopped>() || err.is::<crate::harness::rpc::ReplyMissing>()) {
+                        let next = status.lock().await.release_reserved_turn();
+                        if let Some(next) = next {
+                            publish_status_moving(session_id, next, None, previous_finished, app).await;
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -6593,7 +6624,7 @@ mod tests {
                 Ok(SendOutcome::default())
             });
             let writer = async {
-                let Some(Outbound::PreparedLine { line, prepare, written }) = writer.recv().await else {
+                let Some(Outbound::PreparedLine { line, prepare, written, .. }) = writer.recv().await else {
                     panic!("the direct prompt must wait for a tracked write");
                 };
                 assert!(line.contains("session/prompt"));
@@ -6613,6 +6644,44 @@ mod tests {
         assert_eq!(transcript.iter().filter(|event| event.id == retry_id.to_string()).count(), 1);
         assert!(!transcript.iter().any(|event| event.id == uncertain_id.to_string()));
         crate::store::delete_session(session).await.unwrap();
+    }
+
+    #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
+    #[tokio::test]
+    async fn stop_unblocks_opencode_before_waiting_for_the_session_slot() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let session = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "dd bs=1 count=1 of=/dev/null 2>/dev/null; printf 'blocked\n'; exec sleep 30"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let open = crate::harness::opencode::OpenCodeSession::with_test_writer(child.stdin.take().unwrap());
+        let transport = Transport::OpenCode(open);
+        let manager = manager();
+        let slot = manager.slot(&session).await;
+        let sink = Sink::new(|_, _| {});
+        let counter = Arc::new(AtomicU64::new(0));
+        let payload = "x".repeat(2 * 1024 * 1024);
+        let send = async {
+            let _slot = slot.lock().await;
+            crate::cloud_pause::deliver(&session, id, async {
+                deliver_prompt(&session, Harness::OpenCode, &payload, &[], &[], None, false,
+                    Some(id.to_string()), crate::harness::pi::Delivery::WhenIdle, true, None, None, &counter, &transport, &sink).await?;
+                Ok(SendOutcome::default())
+            }).await
+        };
+        let stop = async {
+            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert_eq!(stdout.next_line().await.unwrap().as_deref(), Some("blocked"));
+            let stop = crate::bots::reader_did(&session, Some(crate::bots::Act::Stopped), &sink, manager.interrupt(&session, &sink));
+            tokio::time::timeout(Duration::from_secs(1), stop).await.unwrap().unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(send, stop) }).await.unwrap();
+        assert!(result.is_err());
+        let receipt = crate::cloud_pause::receipt(&session, id).await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(receipt).unwrap()["uncertain"], true);
+        assert!(crate::cloud_pause::deliver(&session, id, async { panic!("an uncertain message cannot be written again") }).await.is_err());
     }
 
     #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
@@ -6928,7 +6997,7 @@ mod tests {
 
         let guard = transport.hold_handoff().await;
         let deliver = async {
-            let result = transport.open_turn("Must not reach stdin", &[], Some(journal)).await.unwrap();
+            let result = transport.open_turn(&item.session_id, "Must not reach stdin", &[], Some(journal)).await.unwrap();
             drop(guard);
             result
         };

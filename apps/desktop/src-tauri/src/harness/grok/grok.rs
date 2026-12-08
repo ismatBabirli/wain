@@ -669,6 +669,7 @@ pub async fn start_turn(session: &GrokSession, text: &str, images: &[PreparedIma
         json!({"sessionId": session.id, "prompt": prompt}),
         &session.prompt_id,
         None,
+        None,
     ).await
 }
 

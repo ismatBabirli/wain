@@ -307,7 +307,7 @@ async fn change_inner(session: String, action: &str, sink: &Sink) -> Result<()> 
     if !crate::cloud_machine::can_pause_task().await {
         bail!("Not a Cloud task machine.");
     }
-    let mut state = PAUSE.write().await;
+    let mut state = pause_transition(&PAUSE, &session, action == "stop").await;
     if action == "cancel" {
         if state
             .as_ref()
@@ -354,6 +354,22 @@ async fn change_inner(session: String, action: &str, sink: &Sink) -> Result<()> 
     HOLD.store(true, Ordering::Release);
     spawn(id, sink.clone());
     Ok(())
+}
+
+/// Queues the pause fence before interrupting a blocked write that holds a read guard.
+async fn pause_transition<'a>(pause: &'a RwLock<Option<Request>>, session: &str, stop: bool) -> RwLockWriteGuard<'a, Option<Request>> {
+    let stop = stop && pause.try_read().is_ok_and(|state| state.is_none());
+    let write = pause.write();
+    tokio::pin!(write);
+    if !stop { return write.await; }
+    tokio::select! {
+        biased;
+        state = &mut write => state,
+        _ = std::future::ready(()) => {
+            crate::harness::opencode::stop_handoff(session);
+            write.await
+        }
+    }
 }
 
 fn spawn(id: Uuid, sink: Sink) {
@@ -577,4 +593,39 @@ async fn receipt_path(session: &str, id: Uuid) -> Result<std::path::PathBuf> {
         .join(session.to_string());
     tokio::fs::create_dir_all(&dir).await?;
     Ok(dir.join(id.to_string()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::harness::{codex::rpc::RpcClient, opencode::{self, OpenCodeSession}, rpc::Outbound};
+
+    #[tokio::test]
+    async fn stop_and_pause_cancels_the_blocked_write_before_waiting_for_its_read_guard() {
+        let session = Uuid::new_v4().to_string();
+        let pause = RwLock::new(None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let child = OpenCodeSession::with_test_client(RpcClient::over(tx));
+        let (blocked, wait_for_block) = tokio::sync::oneshot::channel();
+        let send = async {
+            let _guard = pause.read().await;
+            opencode::start_turn(&child, &session, "A reply that is still writing", &[], None).await
+        };
+        let writer = async {
+            let Some(Outbound::PreparedLine { prepare, written, control: Some(control), .. }) = rx.recv().await else {
+                panic!("expected a cancellable OpenCode write");
+            };
+            prepare.await.unwrap();
+            blocked.send(()).unwrap();
+            control.stopped().await;
+            assert!(pause.try_read().is_err(), "the queued pause fence wins before another reader");
+            drop(written);
+        };
+        let stop = async {
+            wait_for_block.await.unwrap();
+            let _guard = pause_transition(&pause, &session, true).await;
+        };
+        let (result, (), ()) = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(send, writer, stop) }).await.unwrap();
+        assert!(result.unwrap_err().is::<crate::harness::rpc::ReplyMissing>());
+    }
 }

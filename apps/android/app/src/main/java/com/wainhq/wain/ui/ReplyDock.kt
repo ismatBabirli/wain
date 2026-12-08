@@ -113,13 +113,20 @@ fun ReplyDock(key: SessionKey) {
     // A Cloud task's machine: a send wakes it, so its being down never holds the send.
     val cloud = store.cloudMachine(key.server)
     val machine = cloud?.let { store.cloud.machines[it] }?.takeIf { it.host == "cloud" }
-    val reply = store.cloud.replies[key]
-    val sending = sendingLocal || reply?.phase == CloudReplyPhase.Sending || reply?.phase == CloudReplyPhase.Waking
+    val active = store.cloud.replies[key]
+    val recovery = store.cloudReplyFailures[key]?.firstOrNull() ?: active?.takeIf {
+        it.phase == CloudReplyPhase.WakeFailed || it.phase == CloudReplyPhase.SendFailed
+    }
+    val reply = if (active?.phase == CloudReplyPhase.Waking) active else recovery ?: active
+    val sending = sendingLocal || active?.phase == CloudReplyPhase.Sending || active?.phase == CloudReplyPhase.Waking
     val notice = cloud?.let { CloudText.notice(store.cloud.machines[it]) }
     // A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     val asleep = cloud?.let { store.cloud.machines[it] }?.let { it.phase != "awake" } ?: false
     val draft = store.drafts[key].orEmpty()
     LaunchedEffect(key) { store.restoreCloudReply(key) }
+    LaunchedEffect(key, recovery?.id, sending) {
+        if (!sending && recovery != null && store.drafts[key].isNullOrEmpty()) store.drafts[key] = recovery.text
+    }
     LaunchedEffect(key, connected) {
         if (!connected) return@LaunchedEffect
         while (true) {
@@ -145,13 +152,13 @@ fun ReplyDock(key: SessionKey) {
     val model = models.firstOrNull { it.id == modelId }
     val effort = picks.effort ?: if (moving) null else item.effort
 
-    fun send() {
-        val pending = reply?.takeUnless { it.phase == CloudReplyPhase.Sent }
-        val text = pending?.text ?: draft.trim()
+    fun send(retry: CloudReply? = null) {
+        val original = retry ?: recovery?.takeIf { it.text == draft.trim() }
+        val text = original?.text ?: draft.trim()
         // Spoken words still on their way would land after this send, as a reply of their own.
         if (text.isEmpty() || sending || (!connected && cloud == null) || Dictations.state(key) != Dictation.Idle) return
         failed = null
-        val cloudReply = pending ?: machine?.let { CloudReply(UUID.randomUUID().toString(), text, CloudReplyPhase.Sending) }
+        val cloudReply = original ?: if (machine != null || recovery != null) CloudReply(UUID.randomUUID().toString(), text, CloudReplyPhase.Sending) else null
         if (cloudReply != null) {
             if (!store.saveCloudReply(key, cloudReply.copy(phase = CloudReplyPhase.Sending))) {
                 store.saveCloudReply(key, cloudReply.copy(phase = CloudReplyPhase.SendFailed))
@@ -175,6 +182,7 @@ fun ReplyDock(key: SessionKey) {
                 // Words typed while the send was out stay.
                 if (store.drafts[key]?.trim() == text) store.drafts.remove(key)
                 if (cloudReply != null) {
+                    store.resolveCloudReplyFailure(key, cloudReply.id)
                     val current = store.cloud.replies[key]
                     val held = store.queuedCloudReplies(key).any { it.id == cloudReply.id }
                     store.saveCloudReply(key, current?.takeIf { it.didWake && !held }?.copy(phase = CloudReplyPhase.Sent))
@@ -256,7 +264,7 @@ fun ReplyDock(key: SessionKey) {
                 else -> null
             }
             if (status != null) CloudReplyCard(status) {
-                if (status.action == "Retry") send()
+                if (status.action == "Retry") recovery?.let { send(retry = it) }
                 else scope.launch {
                     try { store.pauseCloudTask(key, "cancel") }
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -272,7 +280,7 @@ fun ReplyDock(key: SessionKey) {
             busy = item.busy,
             sending = sending,
             canSend = (connected || cloud != null) && !sending,
-            send = ::send,
+            send = { send() },
             stop = { store.interrupt(key) },
             focus = focus,
             assist = AssistSource(key.server, item.cwd, harness, files = bot == null),

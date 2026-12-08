@@ -680,15 +680,20 @@ final class CloudModel {
     private(set) var waking: [String: String] = [:]
     var pauses: [UUID: String] = [:]
     var replies: [SessionKey: CloudReply] = [:]
+    private(set) var failedReplies: [SessionKey: [CloudReply]] = [:]
 
     /// A pending send stays scoped to its task across a relaunch.
     func restoreReply(_ key: SessionKey) -> CloudReply? {
-        guard replies[key] == nil,
-              let data = UserDefaults.standard.data(forKey: replyKey(key)),
-              var reply = try? JSONDecoder().decode(CloudReply.self, from: data) else { return nil }
-        reply.phase = reply.phase == .waking || reply.phase == .wakeFailed ? .wakeFailed : .sendFailed
-        replies[key] = reply
-        return reply
+        if failedReplies[key] == nil {
+            failedReplies[key] = replyList(key, suffix: ".failed")
+        }
+        if replies[key] == nil, let data = UserDefaults.standard.data(forKey: replyKey(key)),
+           var reply = try? JSONDecoder().decode(CloudReply.self, from: data) {
+            reply.phase = reply.phase == .waking || reply.phase == .wakeFailed ? .wakeFailed : .sendFailed
+            recordFailure(key, reply)
+            saveReply(key, nil)
+        }
+        return failedReplies[key]?.first
     }
 
     func saveReply(_ key: SessionKey, _ reply: CloudReply?) {
@@ -702,16 +707,35 @@ final class CloudModel {
 
     private func replyKey(_ key: SessionKey) -> String { "cloud.reply.\(key.server.uuidString).\(key.id)" }
 
-    func queuedReplies(_ key: SessionKey) -> [CloudReply] {
-        guard let data = UserDefaults.standard.data(forKey: replyKey(key) + ".queued") else { return [] }
+    private func replyList(_ key: SessionKey, suffix: String) -> [CloudReply] {
+        guard let data = UserDefaults.standard.data(forKey: replyKey(key) + suffix) else { return [] }
         return (try? JSONDecoder().decode([CloudReply].self, from: data)) ?? []
     }
+
+    private func saveReplyList(_ key: SessionKey, _ replies: [CloudReply], suffix: String) {
+        UserDefaults.standard.set(replies.isEmpty ? nil : try? JSONEncoder().encode(replies), forKey: replyKey(key) + suffix)
+    }
+
+    func queuedReplies(_ key: SessionKey) -> [CloudReply] { replyList(key, suffix: ".queued") }
 
     func updateQueuedReply(_ key: SessionKey, id: String, reply: CloudReply? = nil) {
         var replies = queuedReplies(key).filter { $0.id != id }
         if let reply { replies.append(reply) }
-        let data = replies.isEmpty ? nil : try? JSONEncoder().encode(replies)
-        UserDefaults.standard.set(data, forKey: replyKey(key) + ".queued")
+        saveReplyList(key, replies, suffix: ".queued")
+    }
+
+    func recordFailure(_ key: SessionKey, _ reply: CloudReply) {
+        var failures = failedReplies[key] ?? replyList(key, suffix: ".failed")
+        if let position = failures.firstIndex(where: { $0.id == reply.id }) { failures[position] = reply }
+        else { failures.append(reply) }
+        saveReplyList(key, failures, suffix: ".failed")
+        failedReplies[key] = failures
+    }
+
+    func resolveFailure(_ key: SessionKey, id: String) {
+        let failures = (failedReplies[key] ?? replyList(key, suffix: ".failed")).filter { $0.id != id }
+        saveReplyList(key, failures, suffix: ".failed")
+        failedReplies[key] = failures
     }
     private(set) var starts: [String: CloudStart] = [:]
     /// Settings → Cloud → Your accounts (#257), read through the account's server: Settings,

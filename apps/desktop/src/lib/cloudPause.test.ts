@@ -38,8 +38,19 @@ test("a relaunched composer retries the original Cloud message in its own task",
   expect(afterAcknowledgement.reconcileQueuedCloudReply("server-a", "session-a", followup, {
     snapshot: null, queued: null, issues: [], uncertain: true,
   })).toBe(true);
-  expect(afterAcknowledgement.readCloudReply("server-a", "session-a")).toMatchObject({
+  const oldest = afterAcknowledgement.failedCloudReplies("server-a", "session-a")[0];
+  expect(oldest).toMatchObject({
     id: followup.id, text: followup.text, phase: "send_failed",
   });
+  expect(afterAcknowledgement.matchesCloudReply(oldest, "The edited prompt", oldest.attachments)).toBe(false);
+  expect(afterAcknowledgement.matchesCloudReply(oldest, oldest.text, [])).toBe(false);
+  expect(afterAcknowledgement.matchesCloudReply(oldest, oldest.text, oldest.attachments)).toBe(true);
   expect(afterAcknowledgement.queuedCloudReplies("server-a", "session-a")).toEqual([]);
+
+  const later = { ...followup, id: "later-id", text: "The next queued reply" };
+  afterAcknowledgement.updateQueuedCloudReply("server-a", "session-a", later.id, later);
+  expect(afterAcknowledgement.reconcileQueuedCloudReply("server-a", "session-a", later, null)).toBe(true);
+  expect(afterAcknowledgement.failedCloudReplies("server-a", "session-a").map((draft) => draft.id)).toEqual([followup.id, later.id]);
+  afterAcknowledgement.updateFailedCloudReply("server-a", "session-a", followup.id);
+  expect(afterAcknowledgement.failedCloudReplies("server-a", "session-a")[0]?.id).toBe(later.id);
 });

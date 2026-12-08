@@ -61,31 +61,51 @@ final class CloudTasksTests: XCTestCase, CloudProof {
         type(app, uncertain)
         XCTAssertTrue(app.buttons["Queue"].waitForExistence(timeout: 15))
         app.buttons["Queue"].tap()
+        let later = "Keep the next failed draft"
+        type(app, later)
+        XCTAssertTrue(app.buttons["Queue"].waitForExistence(timeout: 15))
+        app.buttons["Queue"].tap()
         let proof = URL(fileURLWithPath: try XCTUnwrap(env["PROOF"]))
         let home = proof.appendingPathComponent("homes/m1")
         let indexBytes = try Data(contentsOf: home.appendingPathComponent("sessions/index.json"))
         let index = try JSONSerialization.jsonObject(with: indexBytes) as? [[String: Any]]
         let session = try XCTUnwrap(index?.first?["sessionId"] as? String)
         let queue = home.appendingPathComponent("queued/\(session).json")
-        var id: String?
+        var ids: [String: String] = [:]
         for _ in 0..<50 {
             if let bytes = try? Data(contentsOf: queue), let json = try? JSONSerialization.jsonObject(with: bytes),
                let held = json as? [[String: Any]] {
-                id = held.first { $0["text"] as? String == uncertain }?["id"] as? String
-                if id != nil { break }
+                for reply in held {
+                    if let text = reply["text"] as? String, let id = reply["id"] as? String { ids[text] = id }
+                }
+                if ids[uncertain] != nil && ids[later] != nil { break }
             }
             Thread.sleep(forTimeInterval: 0.2)
         }
-        let message = try XCTUnwrap(id)
-        try Data("writing\n".utf8).write(to: home.appendingPathComponent("cloud-delivery/\(session)/\(message).intent"), options: .atomic)
+        let firstIntent = home.appendingPathComponent("cloud-delivery/\(session)/\(try XCTUnwrap(ids[uncertain])).intent")
+        let secondIntent = home.appendingPathComponent("cloud-delivery/\(session)/\(try XCTUnwrap(ids[later])).intent")
+        for intent in [firstIntent, secondIntent] { try Data("writing\n".utf8).write(to: intent, options: .atomic) }
         try Data().write(to: proof.appendingPathComponent("pause-reply-go"))
         XCTAssertTrue(app.staticTexts["Couldn’t send your message"].waitForExistence(timeout: 20))
         XCTAssertEqual(app.composer.value as? String, uncertain)
         app.buttons["Retry sending message"].tap()
         XCTAssertTrue(app.staticTexts["Couldn’t send your message"].waitForExistence(timeout: 15))
         XCTAssertEqual(app.composer.value as? String, uncertain)
+        let edited = "Send a separate edited reply"
+        type(app, edited)
+        app.buttons["Send"].tap()
+        XCTAssertTrue(app.staticTexts[edited].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].exists)
+        XCTAssertTrue(waitFor(app.composer, value: uncertain))
+        // The fake writer now supplies durable evidence for the first card only.
+        try Data("accepted\n".utf8).write(to: firstIntent, options: .atomic)
+        app.buttons["Retry sending message"].tap()
+        XCTAssertTrue(waitFor(app.composer, value: later))
+        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].exists)
         let prompts = try String(contentsOf: proof.appendingPathComponent("pause-prompts.txt"), encoding: .utf8)
         XCTAssertFalse(prompts.contains(uncertain))
+        XCTAssertFalse(prompts.contains(later))
+        XCTAssertTrue(prompts.contains(edited))
     }
 
     func testCloudTasks() throws {

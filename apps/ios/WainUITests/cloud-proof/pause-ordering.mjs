@@ -165,9 +165,17 @@ try {
         await restoredClient.call("send_msg", intentOnly);
         assert.equal((await restoredClient.call("cloud_task_message_status", { sessionId, messageId: uncertain.messageId })).uncertain, true);
         await assert.rejects(restoredClient.call("send_msg", uncertain), /could not confirm/);
+        const edit = args("An edited reply is a separate send", randomUUID());
+        await restoredClient.call("send_msg", edit);
+        await until(async () => {
+          const status = await restoredClient.call("cloud_task_message_status", { sessionId, messageId: edit.messageId });
+          return status && !status.queued && !status.uncertain;
+        });
         const after = await restoredClient.call("get_session_by_id", { sessionId });
         assert.equal(after.events.filter((event) => event.id === lost.messageId).length, 1);
         assert.equal(after.events.filter((event) => event.id === intentOnly.messageId).length, 1);
+        assert.equal(after.events.filter((event) => event.id === edit.messageId).length, 1);
+        assert.equal(after.events.filter((event) => event.id === uncertain.messageId).length, 0);
         assert.equal((await observed()).trim().split("\n").filter((line) => line === lost.prompt).length, 1);
       } finally {
         restoredClient.close();

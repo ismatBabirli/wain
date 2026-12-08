@@ -145,17 +145,18 @@ class Store(private val context: Context) {
     val marks = mutableStateMapOf<ProjectKey, Map<String, PrMark>>()
     /** Each session's unsent reply, kept across leaving the screen. */
     val drafts = mutableStateMapOf<SessionKey, String>()
+    val cloudReplyFailures = mutableStateMapOf<SessionKey, List<CloudReply>>()
 
     private fun replyKey(key: SessionKey) = "cloud.reply.${key.server}.${key.id}"
 
     /** An interrupted attempt can reconcile after restart with its original identity. */
     fun restoreCloudReply(key: SessionKey) {
+        if (key !in cloudReplyFailures) cloudReplyFailures[key] = cloudReplyList(key, "failed")
         if (cloud.replies[key] != null) return
         val saved = prefs.getString(replyKey(key), null) ?: return
         val reply = runCatching { wireJson.decodeFromString(CloudReply.serializer(), saved) }.getOrNull() ?: return
         val phase = if (reply.phase == CloudReplyPhase.Waking || reply.phase == CloudReplyPhase.WakeFailed) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
-        cloud.replies[key] = reply.copy(phase = phase)
-        if (drafts[key].isNullOrEmpty()) drafts[key] = reply.text
+        if (recordCloudReplyFailure(key, reply.copy(phase = phase))) saveCloudReply(key, null)
     }
 
     fun saveCloudReply(key: SessionKey, reply: CloudReply?): Boolean {
@@ -167,19 +168,39 @@ class Store(private val context: Context) {
         return saved
     }
 
-    private val cloudReplyList = ListSerializer(CloudReply.serializer())
+    private val cloudReplySerializer = ListSerializer(CloudReply.serializer())
 
-    fun queuedCloudReplies(key: SessionKey): List<CloudReply> {
-        val data = prefs.getString("${replyKey(key)}.queued", null) ?: return emptyList()
-        return runCatching { wireJson.decodeFromString(cloudReplyList, data) }.getOrDefault(emptyList())
+    private fun cloudReplyList(key: SessionKey, suffix: String): List<CloudReply> {
+        val data = prefs.getString("${replyKey(key)}.$suffix", null) ?: return emptyList()
+        return runCatching { wireJson.decodeFromString(cloudReplySerializer, data) }.getOrDefault(emptyList())
     }
+
+    fun queuedCloudReplies(key: SessionKey) = cloudReplyList(key, "queued")
 
     fun updateQueuedCloudReply(key: SessionKey, id: String, reply: CloudReply? = null): Boolean {
         val replies = queuedCloudReplies(key).filterNot { it.id == id } + listOfNotNull(reply)
-        val name = "${replyKey(key)}.queued"
+        return saveCloudReplyList(key, "queued", replies)
+    }
+
+    private fun saveCloudReplyList(key: SessionKey, suffix: String, replies: List<CloudReply>): Boolean {
+        val name = "${replyKey(key)}.$suffix"
         val edit = prefs.edit()
-        if (replies.isEmpty()) edit.remove(name) else edit.putString(name, wireJson.encodeToString(cloudReplyList, replies))
+        if (replies.isEmpty()) edit.remove(name) else edit.putString(name, wireJson.encodeToString(cloudReplySerializer, replies))
         return edit.commit()
+    }
+
+    fun recordCloudReplyFailure(key: SessionKey, reply: CloudReply): Boolean {
+        val failures = (cloudReplyFailures[key] ?: cloudReplyList(key, "failed")).toMutableList()
+        val position = failures.indexOfFirst { it.id == reply.id }
+        if (position == -1) failures.add(reply) else failures[position] = reply
+        if (!saveCloudReplyList(key, "failed", failures)) return false
+        cloudReplyFailures[key] = failures
+        return true
+    }
+
+    fun resolveCloudReplyFailure(key: SessionKey, id: String) {
+        val failures = (cloudReplyFailures[key] ?: cloudReplyList(key, "failed")).filterNot { it.id == id }
+        if (saveCloudReplyList(key, "failed", failures)) cloudReplyFailures[key] = failures
     }
 
     /** An emptied queue can mean a failed handoff. Retire each draft only on its own receipt. */
@@ -193,11 +214,10 @@ class Store(private val context: Context) {
             }
             if (receipt["queued"] is kotlinx.serialization.json.JsonObject || queuedCloudReplies(key).none { it.id == reply.id }) continue
             val delivered = receipt != JsonNull && receipt["uncertain"] != JsonPrimitive(true)
-            val free = cloud.replies[key]?.phase.let { it == null || it == CloudReplyPhase.Sent }
-            if (!delivered && !free) continue
-            if (!delivered || (free && reply.didWake)) {
-                if (!saveCloudReply(key, reply.copy(phase = if (delivered) CloudReplyPhase.Sent else CloudReplyPhase.SendFailed))) continue
-                if (!delivered && drafts[key].isNullOrEmpty()) drafts[key] = reply.text
+            if (!delivered) {
+                if (!recordCloudReplyFailure(key, reply.copy(phase = CloudReplyPhase.SendFailed))) continue
+            } else if (cloud.replies[key] == null && reply.didWake) {
+                saveCloudReply(key, reply.copy(phase = CloudReplyPhase.Sent))
             }
             updateQueuedCloudReply(key, reply.id)
         }
@@ -1164,7 +1184,9 @@ class Store(private val context: Context) {
         } catch (e: Exception) {
             if (messageId != null) cloud.replies[key]?.let {
                 val phase = if (it.phase == CloudReplyPhase.Waking) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
-                saveCloudReply(key, it.copy(phase = phase))
+                val failure = it.copy(phase = phase)
+                if (recordCloudReplyFailure(key, failure)) saveCloudReply(key, null)
+                else saveCloudReply(key, failure)
             }
             if (e is kotlinx.coroutines.CancellationException) throw e
             lastError = e.message

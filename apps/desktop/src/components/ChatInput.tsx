@@ -86,6 +86,7 @@ type ChatInputProps = {
   onSend: (message: string, attachments: Attachment[], lease?: PrewarmLease) => void;
   retainDraft?: boolean;
   sendingCloud?: boolean;
+  stoppableCloudSend?: boolean;
   wakeOnSend?: boolean;
   prewarm?: PrewarmSelection;
   /// What the `/` picker offers. Empty until the backend's probe lands, and
@@ -259,6 +260,7 @@ export default function ChatInput({
   onSend,
   retainDraft = false,
   sendingCloud = false,
+  stoppableCloudSend = false,
   wakeOnSend = false,
   prewarm,
   commands = [],
@@ -831,14 +833,14 @@ export default function ChatInput({
       {!isNewTask &&
         !dictating &&
         (() => {
-          const stopping = busy && !canSend && !sendingCloud;
+          const stopping = busy && !canSend && (!sendingCloud || stoppableCloudSend);
 
           return (
             <SendButton
               stopping={stopping}
               disabled={stopping ? !onStop : !canSend}
               onClick={stopping ? onStop : undefined}
-              loading={sendingCloud}
+              loading={sendingCloud && !stopping}
               title={stopping ? "Stop" : held ? held : wakeOnSend ? "Send message and wake Cloud machine" : busy ? "Send — queued onto this turn" : "Send"}
             />
           );

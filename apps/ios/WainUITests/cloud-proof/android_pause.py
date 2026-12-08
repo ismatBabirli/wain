@@ -36,9 +36,11 @@ tap("Retry sending message")
 check("Sent", "retry was not acknowledged")
 check("Check the expired token case", "reply didn't reach the transcript")
 
-def compose(words):
+def compose(words, replace=False):
     field = next(n for n in nodes() if n.get("class") == "android.widget.EditText")
     adb("shell", "input", "tap", *map(str, center(field)))
+    if replace:
+        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * len(field.get("text", ""))))
     type_text(words)
     back()
     tap("Send", exact=True)
@@ -49,28 +51,43 @@ compose(hold)
 check(hold, "the held reply didn't start")
 uncertain = "Keep this uncertain draft"
 compose(uncertain)
+later = "Keep the next failed draft"
+compose(later)
 proof = Path(R)
 home = proof / "homes/m1"
 session = json.loads((home / "sessions/index.json").read_text())[0]["sessionId"]
 queue = home / "queued" / f"{session}.json"
-message = None
+messages = {}
 for _ in range(50):
-    if queue.exists():
-        message = next((item["id"] for item in json.loads(queue.read_text()) if item["text"] == uncertain), None)
-        if message:
-            break
+    try:
+        messages.update({item["text"]: item["id"] for item in json.loads(queue.read_text())})
+    except FileNotFoundError:
+        pass
+    if uncertain in messages and later in messages:
+        break
     time.sleep(.2)
-if not message:
-    fail("the pending reply didn't enter the queue")
+if uncertain not in messages or later not in messages:
+    fail("both pending replies must enter the queue")
     sys.exit(1)
-(home / "cloud-delivery" / session / f"{message}.intent").write_text("writing\n")
+first_intent = home / "cloud-delivery" / session / f"{messages[uncertain]}.intent"
+for intent in [first_intent, home / "cloud-delivery" / session / f"{messages[later]}.intent"]:
+    intent.write_text("writing\n")
 (proof / "pause-reply-go").touch()
 check("Couldn’t send your message", "the uncertain draft didn't surface for recovery")
 check(uncertain, "the uncertain text disappeared")
 tap("Retry sending message")
 check("Couldn’t send your message", "retry hid the unresolved status")
 check(uncertain, "retry cleared the uncertain draft")
-if uncertain in (proof / "pause-prompts.txt").read_text():
-    fail("the uncertain message reached the agent")
+edited = "Send a separate edited reply"
+compose(edited, replace=True)
+check(edited, "the edited reply could not send independently")
+check(uncertain, "the oldest failure disappeared after sending the edit")
+first_intent.write_text("accepted\n")
+tap("Retry sending message")
+check(later, "the next failure stayed hidden after the first resolved")
+check("Couldn’t send your message", "the next failure has no recovery card")
+prompts = (proof / "pause-prompts.txt").read_text().splitlines()
+if uncertain in prompts or later in prompts or edited not in prompts:
+    fail("only the edited reply should have reached the agent")
 print("FAILS", len(fails))
 sys.exit(1 if fails else 0)

@@ -1657,7 +1657,8 @@ final class Store {
         } catch {
             if messageId != nil, var reply = cloud.replies[key] {
                 reply.phase = reply.phase == .waking ? .wakeFailed : .sendFailed
-                cloud.saveReply(key, reply)
+                cloud.recordFailure(key, reply)
+                cloud.saveReply(key, nil)
             }
             lastError = error.localizedDescription
             return nil
@@ -1673,13 +1674,13 @@ final class Store {
                 ])
                 guard !Task.isCancelled, outcome?.queued == nil,
                       cloud.queuedReplies(key).contains(where: { $0.id == reply.id }) else { continue }
-                let free = cloud.replies[key] == nil || cloud.replies[key]?.phase == .sent
                 let delivered = outcome != nil && outcome?.uncertain != true
-                if !delivered && !free { continue }
-                if !delivered || (free && reply.didWake) {
-                    reply.phase = delivered ? .sent : .sendFailed
+                if !delivered {
+                    reply.phase = .sendFailed
+                    cloud.recordFailure(key, reply)
+                } else if cloud.replies[key] == nil && reply.didWake {
+                    reply.phase = .sent
                     cloud.saveReply(key, reply)
-                    if !delivered && drafts[key]?.isEmpty != false { drafts[key] = reply.text }
                 }
                 cloud.updateQueuedReply(key, id: reply.id)
             } catch { continue }
