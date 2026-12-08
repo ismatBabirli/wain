@@ -345,6 +345,9 @@ pub struct Welcome {
     /// (#224). Absent from one older, whose clients judge from status.
     #[serde(default)]
     pub alerts: Option<u32>,
+    /// The owner can confirm cancellation for a superseded Archive.
+    #[serde(default, rename = "archiveFences")]
+    pub archive_fences: bool,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]
@@ -509,13 +512,17 @@ async fn admit(url: &str, token: &str) -> Result<(Socket, Welcome), String> {
 /// read as holding nothing to a bare id's sweep after a laptop woke. With
 /// `private`, an address that would carry the call in the clear is refused.
 async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
+    connect_with_welcome(saved, private).await.map(|(ws, _)| ws)
+}
+
+async fn connect_with_welcome(saved: &Saved, private: bool) -> Result<(Socket, Welcome), String> {
     let was_kept = saved.ssh.is_some() && kept(&saved.id).is_some();
     let (url, token) = reach(saved).await?;
     // Checked on each address about to be used, not one read earlier: a login
     // that fails between the two falls back to another.
     refuse_plain(private, &url)?;
     match admit(&url, &token).await {
-        Ok((ws, _)) => Ok(ws),
+        Ok(admitted) => Ok(admitted),
         // Paused, as a Cloud machine is after ten idle minutes: woken, then
         // admitted wherever it answers.
         Err(e) if saved.cloud_machine.is_some() => wake_cloud(saved, &token, private).await.map_err(|woke| format!("{e} ({woke})")),
@@ -526,14 +533,14 @@ async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
             }
             let (url, token) = reach(saved).await?;
             refuse_plain(private, &url)?;
-            admit(&url, &token).await.map(|(ws, _)| ws).inspect_err(|_| drop_login(&saved.id, &url))
+            admit(&url, &token).await.inspect_err(|_| drop_login(&saved.id, &url))
         }
     }
 }
 
 /// Wakes a Cloud machine this server added through the control plane, and
 /// admits once it answers. An address the wake moved is kept.
-async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<Socket, String> {
+async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<(Socket, Welcome), String> {
     let id = saved.cloud_machine.as_deref().unwrap_or_default();
     let machine = crate::wain_cloud::ready(crate::wain_cloud::wake(id).await?).await?;
     let url = machine.url.unwrap_or_default();
@@ -546,7 +553,13 @@ async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<Socket,
             write(&list).await?;
         }
     }
-    admit(&url, token).await.map(|(ws, _)| ws)
+    admit(&url, token).await
+}
+
+/// Rechecks the handshake after an older owner definitively refused cancellation.
+pub(crate) async fn archive_fence_supported(saved: &Saved) -> Result<bool, String> {
+    let (_, welcome) = connect_with_welcome(saved, false).await?;
+    Ok(welcome.archive_fences)
 }
 
 /// Wakes the Cloud machine this server added as `cloud_machine` (#258), for a

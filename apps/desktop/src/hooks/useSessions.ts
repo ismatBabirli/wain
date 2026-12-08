@@ -1,5 +1,5 @@
 import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
-import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
+import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, qualifyRecord, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, botSpaceNames, botSpacesOf, isBotPath, keepBots, refreshBots, refreshBotSpaces, useBots } from "@/lib/bots";
 import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
@@ -2102,15 +2102,20 @@ const setSessionFlags = async (
   try {
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.
-    if (flags.archived === false && server !== LOCAL && !isCloud(server)) {
-      await invoke("prepare_session_reopen", { machine: server, sessionId, created }, LOCAL);
-    } else if (flags.aside !== undefined || flags.archived !== undefined) {
+    const pairedReopen = flags.archived === false && server !== LOCAL && !isCloud(server);
+    if (!pairedReopen && (flags.aside !== undefined || flags.archived !== undefined)) {
       await unholdFlags(sessionId, created);
     }
     // Before the write, while the parent's server can still say what it keeps.
     const away = flags.archived !== undefined ? await childrenElsewhere(sessionId) : [];
     countFlagWrite(machine, 1);
     const write = async () => {
+      if (pairedReopen) {
+        const item = await invoke<SessionIndexItem | null>("reopen_paired_session", {
+          machine: server, sessionId, created, pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside,
+        }, LOCAL);
+        return item && qualifyRecord(item, server) as SessionIndexItem;
+      }
       if (end) {
         const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside });
         if (outcome?.status === "applied") {

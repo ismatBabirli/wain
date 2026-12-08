@@ -1731,7 +1731,7 @@ pub async fn set_session_flags(
     aside: Option<bool>,
 ) -> Result<Option<SessionIndexItem>> {
     check_archive_allowed(session_id, archived).await?;
-    Ok(write_session_flags(session_id, archived, pinned, hidden, aside, FlagCascade::None, None)
+    Ok(write_session_flags(session_id, archived, pinned, hidden, aside, FlagCascade::None, None, None)
         .await?.map(|write| write.item))
 }
 
@@ -2208,6 +2208,18 @@ pub(crate) struct ArchiveRequest<'a> {
     pub(crate) remove_worktree: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReopenFence {
+    pub(crate) target: ArchiveTarget,
+    pub(crate) request: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReopenRequest<'a> {
+    pub(crate) created: &'a str,
+    pub(crate) fences: &'a [ReopenFence],
+}
+
 /// Check this before detaching children in preparation for an archive.
 pub(crate) async fn check_archive_allowed(session_id: &str, archived: Option<bool>) -> Result<()> {
     if archived == Some(true) {
@@ -2229,12 +2241,16 @@ pub(crate) async fn write_session_flags(
     aside: Option<bool>,
     cascade: FlagCascade,
     archive_request: Option<ArchiveRequest<'_>>,
+    reopen: Option<ReopenRequest<'_>>,
 ) -> Result<Option<FlagWrite>> {
     let guard = INDEX_LOCK.lock().await;
     let mut sessions = read_index().await?;
     let Some(root) = sessions.iter().position(|item| item.session_id == session_id) else {
         return Ok(None);
     };
+    if let Some(reopen) = reopen {
+        anyhow::ensure!(sessions[root].created == reopen.created, "The session changed before it could be reopened.");
+    }
     let item = &mut sessions[root];
     let capture_checkout = archive_request.is_some_and(|request| request.remove_worktree)
         && archived == Some(true) && !item.archived && !item.worktree_removed;
@@ -2290,6 +2306,16 @@ pub(crate) async fn write_session_flags(
         (Some(_), FlagCascade::Adopt) => readopt_in(&mut sessions, session_id, None),
         _ => Vec::new(),
     };
+    if let Some(reopen) = reopen {
+        // The same index write selects the cascade and fences its exact generations.
+        for fence in reopen.fences.iter().filter(|fence| targets.contains(&fence.target)) {
+            let item = sessions.iter_mut().find(|item| item.session_id == fence.target.id).unwrap();
+            Uuid::parse_str(&fence.request).context("Invalid held action identifier")?;
+            if recorded_archive(item, &fence.request)?.is_none() {
+                push_archive_receipt(item, Value::String(fence.request.clone()));
+            }
+        }
+    }
     if let Some(request) = archive_request {
         let receipt = serde_json::to_value(ArchiveReceipt::Pending {
             request: request.id.to_owned(), targets: targets.clone(), detached: detached.clone(),

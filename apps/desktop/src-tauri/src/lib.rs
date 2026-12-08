@@ -1023,7 +1023,19 @@ async fn set_session_flags(
         Some(_) => Some((session_processes::CASCADE.lock().await, session_processes::lock(session_id).await)),
         None => None,
     };
-    write_session_flags(session_id, archived, pinned, hidden, aside, sink, locks, None).await
+    Ok(write_session_flags(session_id, archived, pinned, hidden, aside, sink, locks, None, None).await?
+        .map(|(item, _)| item))
+}
+
+/// Applies a paired reopen with Archive fences for the generations it changes.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn reopen_session_fenced(
+    session_id: &str, created: &str, fences: &[store::ReopenFence], pinned: Option<bool>, hidden: Option<bool>,
+    aside: Option<bool>, sink: Sink,
+) -> Result<Option<held_flags::Reopened>, Fail> {
+    let locks = (session_processes::CASCADE.lock().await, session_processes::lock(session_id).await);
+    Ok(write_session_flags(session_id, Some(false), pinned, hidden, aside, sink, Some(locks), None,
+        Some(store::ReopenRequest { created, fences })).await?.map(|(item, targets)| held_flags::Reopened { item, targets }))
 }
 
 /// Applies a generation-scoped held flag under the owner lifecycle lock.
@@ -1053,10 +1065,14 @@ async fn write_session_flags(
     sink: Sink,
     locks: Option<(tokio::sync::MutexGuard<'static, ()>, tokio::sync::OwnedMutexGuard<()>)>,
     request: Option<store::ArchiveRequest<'_>>,
-) -> Result<Option<SessionIndexItem>, Fail> {
+    reopen: Option<store::ReopenRequest<'_>>,
+) -> Result<Option<(SessionIndexItem, Vec<store::ArchiveTarget>)>, Fail> {
     let Some(previous) = store::get_session_index_item(session_id).await? else {
         return Ok(None);
     };
+    if reopen.is_some_and(|reopen| previous.created != reopen.created) {
+        return Err(anyhow::anyhow!("The session changed before it could be reopened.").into());
+    }
     store::check_archive_allowed(session_id, archived).await?;
     let cascade = match archived {
         Some(_) if bots::keeps_children(&previous).await => store::FlagCascade::Adopt,
@@ -1079,7 +1095,7 @@ async fn write_session_flags(
             }
         }
     }
-    let Some(write) = store::write_session_flags(session_id, archived, pinned, hidden, aside, cascade, request).await? else {
+    let Some(write) = store::write_session_flags(session_id, archived, pinned, hidden, aside, cascade, request, reopen).await? else {
         return Ok(None);
     };
     drop(locks);
@@ -1096,9 +1112,9 @@ async fn write_session_flags(
             eprintln!("could not finish detaching children of {session_id}: {error:?}");
         }
         return Ok(store::get_session_index_item(session_id).await?
-            .filter(|row| row.archived && row.created == write.item.created));
+            .filter(|row| row.archived && row.created == write.item.created).map(|row| (row, write.targets)));
     }
-    Ok(Some(write.item))
+    Ok(Some((write.item, write.targets)))
 }
 
 #[cfg(unix)]
@@ -1291,8 +1307,8 @@ async fn finish_held_session(
         None => bots::reader_did(
             session_id, Some(bots::Act::Settled), &sink.clone(),
             write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(),
-                Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree })),
-        ).await,
+                Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree }), None),
+        ).await.map(|result| result.map(|(item, _)| item)),
     };
     match result {
         Ok(item) => Ok(EndOutcome::applied(item)),
@@ -1876,6 +1892,44 @@ mod tests {
 
     #[cfg(any(feature = "serve", feature = "desktop"))]
     #[test]
+    fn reopen_fences_only_the_generations_in_its_hidden_cascade() {
+        use super::*;
+        in_disposable_home("tests::reopen_fences_only_the_generations_in_its_hidden_cascade", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let dir = home.to_str().unwrap();
+            let root = session_row("root", dir, None);
+            let child = session_row("child", dir, Some("root"));
+            let grandchild = session_row("grandchild", dir, Some("child"));
+            let mut visible = session_row("visible", dir, Some("root"));
+            visible.hidden = false;
+            let sink = Sink::new(|_, _| {});
+            for row in [&root, &child, &grandchild, &visible] {
+                store::append_session_index_item(row.clone()).await.unwrap();
+            }
+            set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
+            let mut fences: Vec<_> = [&child, &grandchild, &visible].into_iter().map(|row| store::ReopenFence {
+                target: store::ArchiveTarget::from(row),
+                request: uuid::Uuid::new_v4().to_string(),
+            }).collect();
+            fences.push(store::ReopenFence {
+                target: store::ArchiveTarget { id: child.session_id.clone(), created: "earlier".into() },
+                request: uuid::Uuid::new_v4().to_string(),
+            });
+            assert!(reopen_session_fenced("root", "earlier", &fences, None, None, None, sink.clone()).await.is_err());
+            assert!(store::get_session_index_item("child").await.unwrap().unwrap().archived);
+            let result = reopen_session_fenced("root", &root.created, &fences, None, None, None, sink).await.unwrap().unwrap();
+            let targets: std::collections::HashSet<_> = result.targets.into_iter().collect();
+            assert_eq!(targets, [&root, &child, &grandchild].into_iter().map(store::ArchiveTarget::from).collect());
+            for (fence, expected) in fences.iter().zip([true, true, false, false]) {
+                let row = store::get_session_index_item(&fence.target.id).await.unwrap().unwrap();
+                assert_eq!(store::recorded_archive(&row, &fence.request).unwrap().is_some(), expected);
+                assert!(!row.archived);
+            }
+        });
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
     fn queued_checkout_relocation_does_not_repeat_git() {
         use super::*;
         in_disposable_home("tests::queued_checkout_relocation_does_not_repeat_git", async {
@@ -2388,7 +2442,7 @@ mod tests {
                 let target = store::ArchiveTarget::from(&row);
                 flags("uchg");
                 let write = store::write_session_flags(parent, Some(true), None, None, None,
-                    store::FlagCascade::Hidden(vec![target.clone()]), request.as_deref().map(|id| store::ArchiveRequest { id, remove_worktree: false })).await.unwrap().unwrap();
+                    store::FlagCascade::Hidden(vec![target.clone()]), request.as_deref().map(|id| store::ArchiveRequest { id, remove_worktree: false }), None).await.unwrap().unwrap();
                 let failed = finish_archive_detachments(&write.detached).await;
                 let response = remote_reports::take(vec![child.into()], vec![], vec![], false, false).await;
                 flags("nouchg");

@@ -1865,6 +1865,7 @@ async fn connection(
         "botSpaces": 1,
         // A bot can be made from a template (`create_template_bot`, #192).
         "botTemplates": 1,
+        "archiveFences": true,
         // Alerts are decided here (#224): turns that only carried messages
         // between sessions and bots end `idle`, an `alert` event says what to
         // raise, and the reader's switches and chats' own settings are read
@@ -2510,8 +2511,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::supersede_held_archive(&session_id, &created, &request).await;
         unhold_session_flags(session_id: String, created: Option<String>, machine: Option<String>) =>
             crate::held_flags::unhold_and_announce(session_id, created, machine, sink).await;
-        prepare_session_reopen(machine: String, session_id: String, created: Option<String>) =>
-            crate::held_flags::prepare_reopen(&machine, &session_id, created.as_deref(), sink).await.map_err(crate::Fail::from);
+        reopen_paired_session(machine: String, session_id: String, created: Option<String>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::held_flags::reopen_paired(&machine, &session_id, created.as_deref(), pinned, hidden, aside, sink)).await.map_err(crate::Fail::from);
+        reopen_session_fenced(session_id: String, created: String, fences: Vec<crate::store::ReopenFence>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::reopen_session_fenced(&session_id, &created, &fences, pinned, hidden, aside, sink)).await;
         release_held_flag(session_id: String, at: String, created: Option<String>, machine: Option<String>) =>
             crate::held_flags::release_and_announce(session_id, at, created, machine, sink).await;
         flush_held_flags(machine: String) => ok(crate::held_flags::flush_now(machine, sink).await);
