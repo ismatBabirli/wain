@@ -78,6 +78,11 @@ pub struct AppSettings {
     /// launch; the key itself sits in `credentials.json`.
     #[serde(default)]
     pub wain_cloud: bool,
+    /// Settings → Storage: whether automatic cleanup runs, and how many days
+    /// an unused worktree keeps. Here because the server acts on it with no
+    /// webview open, on whichever machine owns the files.
+    #[serde(default)]
+    pub cleanup: crate::cleanup::CleanupSettings,
 }
 
 /// The transcription picks. Model and device mean "not chosen" when absent.
@@ -135,6 +140,7 @@ impl Default for AppSettings {
             remote_tailscale: false,
             share_machines: false,
             wain_cloud: false,
+            cleanup: crate::cleanup::CleanupSettings::default(),
         }
     }
 }
@@ -316,6 +322,7 @@ mod tests {
             remote_tailscale: true,
             share_machines: true,
             wain_cloud: true,
+            cleanup: crate::cleanup::CleanupSettings { auto: true, retention_days: 29 },
         };
 
         write_to(&dir, &off).await.unwrap();

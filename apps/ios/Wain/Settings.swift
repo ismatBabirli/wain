@@ -15,6 +15,7 @@ enum SettingsPage: Hashable {
     case notifications
     case terminal
     case privacy
+    case storage
     case vault
     case licences
     case licence(Licences.Component)
@@ -61,6 +62,10 @@ struct SettingsView: View {
                         NavigationLink(value: SettingsPage.terminal) { SettingsRow("Terminal", icon: "apple.terminal") }
                         RowDivider(inset: 48)
                         NavigationLink(value: SettingsPage.privacy) { SettingsRow("Privacy", icon: "hand.raised") }
+                        RowDivider(inset: 48)
+                        NavigationLink(value: SettingsPage.storage) {
+                            SettingsRow("Storage", icon: "externaldrive")
+                        }
                         RowDivider(inset: 48)
                         NavigationLink(value: SettingsPage.vault) {
                             SettingsRow("Vault", icon: "lock")
@@ -118,6 +123,7 @@ struct SettingsView: View {
                 case .notifications: NotificationSettings()
                 case .terminal: TerminalSettings()
                 case .privacy: PrivacySettings()
+                case .storage: StorageSettings()
                 case .vault: SecretsSettings()
                 case .licences: LicencesView()
                 case .licence(let c): LicenceView(component: c)

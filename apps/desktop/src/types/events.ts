@@ -647,7 +647,13 @@ shareMachines: boolean,
  * Wain Cloud's switch (#857). Here because Rust lists the machines at
  * launch; the key itself sits in `credentials.json`.
  */
-wainCloud: boolean, };
+wainCloud: boolean, 
+/**
+ * Settings → Storage: whether automatic cleanup runs, and how many days
+ * an unused worktree keeps. Here because the server acts on it with no
+ * webview open, on whichever machine owns the files.
+ */
+cleanup: CleanupSettings, };
 
 /**
  * Permission stance a session *runs under*, in roughly increasing order of
@@ -984,6 +990,97 @@ export type CheckState = "success" | "failure" | "pending" | "skipped" | "cancel
  * Where the download stands, for the settings row and the browser pane.
  */
 export type ChromiumStatus = { "state": "absent" } | { "state": "downloading", received: number, total: number, } | { "state": "extracting" } | { "state": "ready", version: string, sizeBytes: number, } | { "state": "failed", message: string, };
+
+/**
+ * One row of the preview: what it is, where, how big, and why it can or
+ * cannot go.
+ */
+export type CleanupItem = { 
+/**
+ * Stable across scans, and the only thing a client may send back.
+ */
+id: string, kind: CleanupKind, 
+/**
+ * The attached project the worktree belongs to.
+ */
+project: string, 
+/**
+ * The worktree's own name, or the cache directory's.
+ */
+name: string, path: string, sizeBytes: number, 
+/**
+ * RFC3339, from the worktree's mtime. Absent where it could not be read.
+ */
+lastUsed: string | null, 
+/**
+ * Every safety check passed, so it may be removed now.
+ */
+removable: boolean, 
+/**
+ * Removable and past the retention period, which is what automatic
+ * cleanup takes. A manually picked row need not be expired.
+ */
+expired: boolean, 
+/**
+ * Why it can go, or exactly which check is keeping it.
+ */
+reason: string, };
+
+/**
+ * What one preview row is.
+ */
+export type CleanupKind = "worktree" | "buildCache";
+
+/**
+ * Everything one scan found on this machine.
+ */
+export type CleanupPreview = { 
+/**
+ * The machine the files are on, so a phone knows what it is managing.
+ */
+machine: string, scannedAt: string, settings: CleanupSettings, items: Array<CleanupItem>, 
+/**
+ * Sum of every row cleanup would really take now.
+ */
+reclaimableBytes: number, 
+/**
+ * Sum of every row, kept or not.
+ */
+totalBytes: number, 
+/**
+ * Why nothing is offered, where the scan could not judge the machine
+ * (an unreadable session index). `None` on an ordinary scan.
+ */
+note: string | null, };
+
+/**
+ * One thing that really went.
+ */
+export type CleanupRemoved = { id: string, name: string, sizeBytes: number, };
+
+/**
+ * What a cleanup pass did, drawn under the page.
+ */
+export type CleanupReport = { removed: Array<CleanupRemoved>, skipped: Array<CleanupSkipped>, freedBytes: number, };
+
+/**
+ * The cleanup policy, stored in `settings.json` because the server acts on it
+ * without a webview.
+ */
+export type CleanupSettings = { 
+/**
+ * Opt-in, and off unless turned on.
+ */
+auto: boolean, 
+/**
+ * Days since last use. Always at least one once saved.
+ */
+retentionDays: number, };
+
+/**
+ * One thing asked for that stayed, and why.
+ */
+export type CleanupSkipped = { id: string, name: string, reason: string, };
 
 /**
  * One line of git's progress while a repo clones.

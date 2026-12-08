@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.Notifications
@@ -133,6 +134,7 @@ private sealed interface Page {
     data object ExtraKeys : Page
     data object Licences : Page
     data object Secrets : Page
+    data object Storage : Page
     data object Cloud : Page
     data class CloudRepos(val pick: CloudReposPick) : Page
     data class CloudSpenders(val usage: com.wainhq.wain.model.CloudBilling.Usage) : Page
@@ -173,6 +175,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
                 SettingsRow("Terminal", icon = { Icon(Icons.Outlined.Terminal, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Terminal) }
                 SettingsRow("Privacy", icon = { Icon(Icons.Outlined.PrivacyTip, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Privacy) }
                 OpenBotRow()
+                SettingsRow("Storage", icon = { Icon(Icons.Outlined.Storage, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Storage) }
                 SettingsRow("Vault", icon = { Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Secrets) }
             }
             BotAutoMergeGroup()
@@ -186,6 +189,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
         Page.Terminal -> SettingsPage("Terminal", ::pop) { TerminalSettings { pages.add(Page.ExtraKeys) } }
         Page.ExtraKeys -> SettingsPage("Extra keys", ::pop) { ExtraKeysSettings() }
         Page.Secrets -> SecretsSettings(::pop)
+        Page.Storage -> StorageSettings(::pop)
         Page.Cloud -> CloudSettings(::pop, repos = { pages.add(Page.CloudRepos(it)) }, spenders = { pages.add(Page.CloudSpenders(it)) }, project = { pages.add(Page.CloudProjectPage(it)) },
             addProject = { server, org -> pages.add(Page.CloudAddProject(server, org)) })
         is Page.CloudRepos -> CloudRepos(page.pick, ::pop)
