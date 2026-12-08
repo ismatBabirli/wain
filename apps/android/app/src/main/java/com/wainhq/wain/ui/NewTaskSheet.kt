@@ -58,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -136,10 +137,9 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     // "Which organization pays?" opened by Start goes on to start once answered.
     var thenStart by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    val view = LocalView.current
     val prefs = remember { context.getSharedPreferences("cloud", Context.MODE_PRIVATE) }
     fun scopeOf(): BaseNoticeScope? {
-        if (!task.onCloud || task.onBoat) return null
+        if (!task.onCloud || task.onBoat || task.cloudStateForRepo == null) return null
         val host = task.server ?: return null
         val repo = task.cloudRepo ?: return null
         return BaseNoticeScope(host, repo, task.payer?.id)
@@ -150,22 +150,19 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     var skippedRepo by remember { mutableStateOf<String?>(null) }
     var setting by remember { mutableStateOf<CloudProjectRef?>(null) }
     var checkingAccess by remember { mutableStateOf(false) }
+    var accessRead by remember { mutableIntStateOf(0) }
     val denied = answer?.canPush == false
     val notice = answer?.takeIf { !ProjectText.skipped(prefs, it.repo) && skippedRepo != it.repo }
         ?.let { ProjectText.baseNotice(it, decisionScope?.org) }
 
     suspend fun refreshDecision(scope: BaseNoticeScope): CloudRepoProjects? {
+        val request = ++accessRead
         val read = BaseNotice.read(store, scope)
-        if (read != null && currentScope == scope) answer = read
+        if (read != null && request == accessRead && currentScope == scope &&
+            (read.canPush != null || answer?.canPush != false)) answer = read
         return read
     }
 
-    @Suppress("DEPRECATION")
-    fun announce(message: String) = view.announceForAccessibility(message)
-
-    LaunchedEffect(denied) {
-        if (denied) announce("${ProjectText.PUSH_TITLE}. ${ProjectText.PUSH_MESSAGE}")
-    }
     // The checkout the branch row speaks for; read again whenever the place moves.
     LaunchedEffect(server, cwd, task.bot, task.clone) {
         branches = null
@@ -184,10 +181,10 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
                 return
             }
             if (checkingAccess || denied) return
+            val picked = scopeOf()
+            if (picked != null) checkingAccess = true
             scope.launch {
-                val picked = scopeOf()
                 if (picked != null) {
-                    checkingAccess = true
                     val latest = try {
                         refreshDecision(picked)
                     } finally {
@@ -219,9 +216,16 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         // A page takes Back for itself, to step out to the picks.
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = page == TaskPage.Main),
     ) {
+        val view = LocalView.current
+        @Suppress("DEPRECATION")
+        fun announce(message: String) = view.announceForAccessibility(message)
+
+        LaunchedEffect(denied) {
+            if (denied) announce("${ProjectText.PUSH_TITLE}. ${ProjectText.PUSH_MESSAGE}")
+        }
         val focused = LocalWindowInfo.current.isWindowFocused
         LaunchedEffect(decisionScope, page == TaskPage.Main, focused) {
-            if (page == TaskPage.Main && decisionScope != null) refreshDecision(decisionScope)
+            if (page == TaskPage.Main && !checkingAccess && decisionScope != null) refreshDecision(decisionScope)
         }
         val back = {
             // Leaving who pays without a pick must not start the task on a later pick.
@@ -243,29 +247,31 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
                 }, fixBoat, dismiss,
                 notice = notice, denied = denied, checkingAccess = checkingAccess,
                 setUp = {
-                    if (decisionScope != null && notice != null && !checkingAccess) scope.launch {
+                    if (decisionScope != null && notice != null && !checkingAccess) {
                         checkingAccess = true
-                        Analytics.feature("cloud_base_notice_setup")
-                        try {
-                            val latest = refreshDecision(decisionScope)
-                            if (currentScope != decisionScope || answer?.canPush == false) return@launch
-                            val target = if (latest == null) notice else ProjectText.baseNotice(latest, decisionScope.org)
-                            if (target == null) return@launch
-                            val ref = BaseNotice.open(store, decisionScope, target)
-                            if (currentScope == decisionScope && page == TaskPage.Main) {
-                                setting = ref
-                                page = TaskPage.Setup
-                                announce(ProjectText.SETUP_HINT)
+                        scope.launch {
+                            Analytics.feature("cloud_base_notice_setup")
+                            try {
+                                val latest = refreshDecision(decisionScope)
+                                if (currentScope != decisionScope || answer?.canPush == false) return@launch
+                                val target = if (latest == null) notice else ProjectText.baseNotice(latest, decisionScope.org)
+                                if (target == null) return@launch
+                                val ref = BaseNotice.open(store, decisionScope, target)
+                                if (currentScope == decisionScope && page == TaskPage.Main) {
+                                    setting = ref
+                                    page = TaskPage.Setup
+                                    announce(ProjectText.SETUP_HINT)
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                refreshDecision(decisionScope)
+                                if (currentScope == decisionScope && answer?.canPush != false) {
+                                    task.failure = "Couldn't set up the project. " + sentence(error.message ?: "The server didn't answer.")
+                                }
+                            } finally {
+                                checkingAccess = false
                             }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            refreshDecision(decisionScope)
-                            if (currentScope == decisionScope && answer?.canPush != false) {
-                                task.failure = "Couldn't set up the project. " + sentence(error.message ?: "The server didn't answer.")
-                            }
-                        } finally {
-                            checkingAccess = false
                         }
                     }
                 },
@@ -349,6 +355,7 @@ private fun Picks(
             else {
                 TextField(
                     value, edit, Modifier.fillMaxWidth().heightIn(min = 168.dp),
+                    enabled = !checkingAccess,
                     label = { Text("Prompt") },
                     placeholder = { Text("What should it do?", color = Wain.tertiary) },
                     textStyle = Wain.Font.body.copy(lineHeight = 24.sp),

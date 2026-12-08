@@ -744,6 +744,13 @@ fun CloudProjectSetup(ref: CloudProjectRef, back: () -> Unit) {
         }
     }
 
+    LaunchedEffect(ref, project?.canEdit == false && project?.state != "building") {
+        while (project?.canEdit == false && project?.state != "building") {
+            delay(60_000)
+            load()
+        }
+    }
+
     SettingsPage(project?.repo ?: ref.repo, back) {
         val p = project
         if (p == null) {

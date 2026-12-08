@@ -56,6 +56,7 @@ const DIALOG_TITLE = "text-lg leading-[22px] font-semibold";
 /// How often a page watching a build reads it again; the site moves the build
 /// on at most this often.
 const BUILD_POLL = 2000;
+const PERMISSION_POLL = 60_000;
 
 function Failure({ text }: { text: string }) {
   return <p className="px-0.5 text-ui text-destructive">{text}</p>;
@@ -432,11 +433,12 @@ export function ProjectPage({
 
   useEffect(() => { void load(); }, [load]);
   const building = project?.state === "building";
+  const readOnly = project?.canEdit === false;
   useEffect(() => {
-    if (!building) return;
-    const timer = setInterval(load, BUILD_POLL);
+    if (!building && !readOnly) return;
+    const timer = setInterval(load, building ? BUILD_POLL : PERMISSION_POLL);
     return () => clearInterval(timer);
-  }, [building, load]);
+  }, [building, readOnly, load]);
 
   /// Runs one change the site answers with the project as it now stands,
   /// drawn unless `stale` says a newer edit is still on its way.
@@ -473,19 +475,27 @@ export function ProjectPage({
     return run;
   };
 
+  const readOnlyMessage = readOnly
+    ? `Only someone who can push to ${project?.repo} can change its setup, build its base or see its values.`
+    : "";
+  const maintainerTip = "Ask a repository maintainer for push access.";
+  const permissionStatus = <div role="status" className="sr-only">{readOnly ? `${readOnlyMessage} ${maintainerTip}` : ""}</div>;
+
   if (!project) {
     return (
       <>
+        {permissionStatus}
         <SettingsCard className="items-center py-6">{!error && <Spinner />}</SettingsCard>
         {error && <Failure text={error} />}
       </>
     );
   }
-  const canEdit = project.canEdit !== false;
+  const canEdit = !readOnly;
   const marked = (part: Part) => project.detected.includes(part);
 
   return (
     <>
+      {permissionStatus}
       <SettingsHeaderAction>
         <div className="ml-auto flex items-center gap-1.5">
           {/* Removing deletes the setup, so it goes with the other edits. */}
@@ -505,9 +515,9 @@ export function ProjectPage({
         </div>
       </SettingsHeaderAction>
       {!canEdit && (
-        <div role="status" className="-mt-3 space-y-1 px-0.5 text-ui leading-4 text-muted-foreground">
-          <p>Only someone who can push to {project.repo} can change its setup, build its base or see its values.</p>
-          <p>Ask a repository maintainer for push access.</p>
+        <div className="-mt-3 space-y-1 px-0.5 text-ui leading-4 text-muted-foreground">
+          <p>{readOnlyMessage}</p>
+          <p>{maintainerTip}</p>
         </div>
       )}
       {error && <Failure text={error} />}

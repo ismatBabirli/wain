@@ -718,10 +718,12 @@ esac
       const refused = await projects.repoProjects(USER, REPO, true);
       assert.equal(refused.canPush, false);
       assert.deepEqual(refused.orgs, seen.orgs);
+      assert.equal((await projects.getProject(cloud, USER, ORG, projectId)).project.canEdit, false);
     } finally {
       writer.push.add(REPO_ID);
     }
     assert.equal((await projects.repoProjects(USER, REPO, true)).canPush, true);
+    assert.equal((await projects.getProject(cloud, USER, ORG, projectId)).project.canEdit, true);
     const fresh = await projects.repoProjects(USER, `${OWNER}/empty`);
     assert.deepEqual(fresh.orgs, [{ id: ORG, name: "Plorigo", project: null }]);
     assert.deepEqual((await projects.repoProjects(OUTSIDER, REPO)).orgs, []);

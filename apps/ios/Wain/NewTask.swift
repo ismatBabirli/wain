@@ -108,6 +108,12 @@ final class NewTask {
     /// The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo.
     var cloudAsk: String? { onCloud ? cloudRepo : held.first { $0.path == cwd }.flatMap { CloudText.slug(remote: $0.remote) } }
     var cloudRow: CloudRow? { CloudText.row(store.cloud.state, pick: cloudOrg) }
+    /// A payer and its remembered picks belong to the repo named in the state reply.
+    var cloudStateForRepo: CloudState? {
+        guard let repo = cloudRepo, let state = store.cloud.state,
+              state.repo?.slug.caseInsensitiveCompare(repo) == .orderedSame else { return nil }
+        return state
+    }
     var size: String? {
         let s = store.cloud.state
         if onBoat {
@@ -117,9 +123,9 @@ final class NewTask {
         return cloudSize ?? s?.lastSize ?? s?.defaultSize
     }
     /// Who pays on Cloud; on a Boat, which bills nobody, the org whose GitHub access clones the repo.
-    var payer: CloudOrg? { onBoat ? boatRow?.org : store.cloud.state.flatMap { CloudText.payer($0, pick: cloudOrg) } }
+    var payer: CloudOrg? { onBoat ? boatRow?.org : cloudStateForRepo.flatMap { CloudText.payer($0, pick: cloudOrg) } }
     /// Two orgs hold the repo and neither is picked or remembered.
-    var asksPayer: Bool { !onBoat && store.cloud.state.map { CloudText.asksPayer($0, pick: cloudOrg) } ?? false }
+    var asksPayer: Bool { !onBoat && cloudStateForRepo.map { CloudText.asksPayer($0, pick: cloudOrg) } ?? false }
 
     /// Picks Cloud, carrying the local project's repo over where it has one on GitHub.
     func pickCloud() { pickCloud(boat: false) }
@@ -290,7 +296,7 @@ final class NewTask {
         let models = models[modelsKey] != nil || modelsFailed.contains(modelsKey)
         if onCloud {
             let row = onBoat ? boatRow?.greyed : cloudRow?.greyed
-            return !sending && hasText && cloudRepo != nil && size != nil && row == false && models
+            return !sending && hasText && cloudStateForRepo != nil && size != nil && row == false && models
         }
         // An unread availability lets Start stand: `send_msg` refuses a missing agent itself, in words.
         return !sending && hasText && (checkout != nil || cloning != nil) && (agent?.available == true || server.map(agentsFailed.contains) == true)

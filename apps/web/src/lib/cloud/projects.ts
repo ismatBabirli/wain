@@ -821,6 +821,14 @@ export async function repoProjects(userId: string, slug: unknown, checkPush = fa
       (error) => error instanceof RepoRefused && error.reason === "no_push" ? false : undefined,
     ) : undefined,
   ]);
+  if (canPush !== undefined) {
+    for (const { projectId } of rows) {
+      if (!projectId) continue;
+      const key = `${userId}:${projectId}`;
+      // Setup rechecks access against the saved GitHub repository ID.
+      if (editable.get(key)?.can !== canPush) editable.delete(key);
+    }
+  }
   return {
     repo: slug,
     canPush,

@@ -23,12 +23,13 @@ struct NewTaskSheet: View {
     @State private var decision: (BaseNoticeScope, CloudRepoProjects)?
     @State private var pickingProject = false
     @State private var checkingAccess = false
+    @State private var accessRead = 0
     @State private var visible = false
     @State private var skippedRepo: String?
     @State private var settingUp: CloudProjectRef?
 
     private var decisionScope: BaseNoticeScope? {
-        guard task.onCloud, !task.onBoat, let repo = task.cloudRepo, let server = store.cloud.server else { return nil }
+        guard task.onCloud, !task.onBoat, task.cloudStateForRepo != nil, let repo = task.cloudRepo, let server = store.cloud.server else { return nil }
         return BaseNoticeScope(server: server, repo: repo, org: task.payer?.id)
     }
 
@@ -49,7 +50,7 @@ struct NewTaskSheet: View {
                     // Locked while starting: a clone can take minutes, and the start runs on the picks it began with.
                     Composer(draft: .newSession, placeholder: task.bot.map { "Message \($0.bot.name)" } ?? "What should it do?",
                              form: true, assist: assist)
-                        .disabled(task.sending)
+                        .disabled(task.sending || checkingAccess)
                         // Its picker hangs over the picks below.
                         .zIndex(1)
                     if let failure = task.failure {
@@ -210,10 +211,13 @@ struct NewTaskSheet: View {
         return AssistScope(server: server, cwd: cwd, harness: task.harness, files: task.bot == nil)
     }
 
-    @discardableResult private func refreshDecision() async -> CloudRepoProjects? {
-        guard let scope = decisionScope, let read = await BaseNotice.read(store, scope: scope),
-              !Task.isCancelled, decisionScope == scope else { return nil }
-        decision = (scope, read)
+    @discardableResult private func refreshDecision(forAction: Bool = false) async -> CloudRepoProjects? {
+        guard (forAction || !checkingAccess), let scope = decisionScope else { return nil }
+        accessRead += 1
+        let request = accessRead
+        guard let read = await BaseNotice.read(store, scope: scope), !Task.isCancelled,
+              request == accessRead, decisionScope == scope else { return nil }
+        if read.canPush != nil || !denied { decision = (scope, read) }
         return read
     }
 
@@ -221,7 +225,7 @@ struct NewTaskSheet: View {
         guard !checkingAccess else { return }
         checkingAccess = true
         defer { checkingAccess = false }
-        let latest = await refreshDecision()
+        let latest = await refreshDecision(forAction: true)
         guard visible, decisionScope == scope, !denied else { return }
         let picked = latest.map { ProjectText.baseNotice($0, org: scope.org) } ?? target
         guard let picked else { return }
@@ -231,7 +235,7 @@ struct NewTaskSheet: View {
             settingUp = ref
             announce(ProjectText.setupHint)
         } catch {
-            await refreshDecision()
+            await refreshDecision(forAction: true)
             guard visible, decisionScope == scope, !denied else { return }
             task.failure = "Couldn't set up the project. \(error.localizedDescription)"
         }
@@ -241,7 +245,7 @@ struct NewTaskSheet: View {
         guard !checkingAccess else { return }
         if let scope = decisionScope {
             checkingAccess = true
-            await refreshDecision()
+            await refreshDecision(forAction: true)
             checkingAccess = false
             guard visible, decisionScope == scope, !denied else { return }
         }

@@ -550,23 +550,12 @@ function App() {
   /// and that clear would otherwise be saved as the draft's prompt. It goes
   /// once a session exists, and comes back open if none was made.
   const sendFromComposer = async (message: string, attachments: Attachment[], warmId?: string) => {
-    const savedPrompt = openDraftRef.current ? getDraft(openDraftRef.current)?.prompt : undefined;
     // A bot on Cloud still starting keeps the text for its chat. Its pictures
     // wait in the tray, since nothing is sent yet to carry them.
     if (startShownRef.current) {
       if (message.trim()) holdBotMessage(startShownRef.current, message);
       if (attachments.length) restoreAttachments(attachmentKey(composerKey, composerCwd), attachments);
       return;
-    }
-    if (cloudDecisionKey) {
-      const nav = navGen.current;
-      const trayKey = attachmentKey(composerKey, composerCwd);
-      const permission = await cloudDecision.refresh();
-      if (nav !== navGen.current || permission === "stale" || permission?.canPush === false) {
-        if (!readDraft(composerKey)) writeDraft(composerKey, message);
-        restoreAttachments(trayKey, attachments);
-        return;
-      }
     }
     // A new task in a project other than the filtered one would land outside
     // the list it was started from, so the filter follows it. All Projects
@@ -595,7 +584,7 @@ function App() {
       }
       return;
     }
-    const prompt = savedPrompt ?? message;
+    const prompt = getDraft(id)?.prompt ?? message;
     const base = getDraft(id)?.base ?? null;
     openDraftRef.current = null;
     // A send is not leaving: an attachment-only prompt has no text, and the
@@ -618,17 +607,32 @@ function App() {
   };
 
 
-  /// Sends what the composer holds, as Enter would: the no-base notice's
-  /// Start without a base. A refused start restores the draft and attachments.
+  const verifyCloudStart = async () => {
+    const nav = navGen.current;
+    const permission = await cloudDecision.refresh();
+    return nav === navGen.current && permission !== "stale" && permission?.canPush !== false;
+  };
+
+  /// Sends the draft from the notice without clearing it during the access check.
   const sendComposer = (): "empty" | void => {
     if (sendHeld !== null) return;
     const trayKey = attachmentKey(composerKey, composerCwd);
-    const text = readDraft(composerKey).trim();
+    const draft = readDraft(composerKey);
+    const text = draft.trim();
     const attachments = readAttachments(trayKey);
     if (!text && !attachments.length) return "empty";
-    void sendFromComposer(text, attachments);
-    writeDraft(composerKey, "");
-    clearAttachments(trayKey);
+    const send = () => {
+      void sendFromComposer(text, attachments);
+      writeDraft(composerKey, "");
+      clearAttachments(trayKey);
+    };
+    if (cloudDecisionKey) {
+      void verifyCloudStart().then((allowed) => {
+        if (allowed && readDraft(composerKey) === draft && readAttachments(trayKey) === attachments) send();
+      });
+    } else {
+      send();
+    }
   };
 
   // ⌘S inside a draft has nothing to do, so the "Changes auto-saved" hint
@@ -5376,6 +5380,7 @@ function App() {
           onSend={(message, attachments, lease) =>
             void sendFromComposer(message, attachments, lease?.id).finally(() => lease?.cancel())
           }
+          beforeSend={cloudDecisionKey ? verifyCloudStart : undefined}
           prewarm={
             !shownSession && !selectedSessionId && !welcomeBot && !startShown &&
             projectPath && activeServer === serverOfPath(projectPath) &&

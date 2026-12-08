@@ -29,7 +29,7 @@ import {
   removeAttachment,
   useAttachments,
 } from "@/hooks/useAttachments";
-import { useDraft } from "@/hooks/useDraft";
+import { readDraft, useDraft } from "@/hooks/useDraft";
 import { noteTyping } from "@/lib/typing";
 import { useFileSearch } from "@/hooks/useFileSearch";
 import { useHotkey } from "@/hooks/useHotkey";
@@ -84,6 +84,7 @@ type ChatInputProps = {
   /// but a prompt that ends up *queued* is drawn from these, rather than having
   /// its paths described a second time.
   onSend: (message: string, attachments: Attachment[], lease?: PrewarmLease) => void;
+  beforeSend?: () => Promise<boolean>;
   prewarm?: PrewarmSelection;
   /// What the `/` picker offers. Empty until the backend's probe lands, and
   /// empty forever where the harness publishes none — fx, and Codex with no
@@ -253,6 +254,7 @@ const NO_BOTS_NOTE = "No other bots";
 
 export default function ChatInput({
   onSend,
+  beforeSend,
   prewarm,
   commands = [],
   commandsLoading = false,
@@ -838,7 +840,7 @@ export default function ChatInput({
     </div>
   );
 
-  const submit = () => {
+  const submit = async () => {
     // Enter has its own path into here, so the disabled button is not the
     // guard — without this, the one route that never touches the button still
     // sends.
@@ -850,6 +852,12 @@ export default function ChatInput({
     if (!trimmed && !attachments.length) return;
     // A file the server would refuse can only fail the send; its tile says so.
     if (server !== LOCAL && attachments.some((a) => a.size > MAX_UPLOAD_BYTES)) return;
+
+    // Leave the saved draft intact until the permission check accepts this submission.
+    if (beforeSend) {
+      if (!await beforeSend()) return;
+      if (readDraft(sessionId) !== message || readAttachments(attachKey) !== attachments) return;
+    }
 
     // Recorded on send rather than on pick: choosing a command from the list
     // and then deleting it is not using it. Taken from the text, so a command

@@ -716,6 +716,12 @@ struct CloudProjectPage: View {
                 await load()
             }
         }
+        .task(id: project?.canEdit == false && project?.state != "building") {
+            while project?.canEdit == false && project?.state != "building" {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                await load()
+            }
+        }
         .sheet(item: $editing) { edit in
             EnvSheet(edit: edit, taken: project?.env.map(\.name) ?? [], shown: edit.name.flatMap { revealed[$0] }) { change in
                 Task { await saveEnv(change) }
