@@ -62,6 +62,8 @@ data class Welcome(
     val alerts: Int? = null,
     /** It holds built-in terminals (`terminal_*`, #270): the session's terminal button shows (#271). */
     val terminals: Int? = null,
+    /** The CLI on disk has changed and this process still runs the old binary. */
+    val stale: Boolean = false,
 ) {
     /** The desktop app's server, whose `gh` and keys are the reader's: a `wain-serve` with a model says `dictation` too. */
     val isApp: Boolean get() = app ?: (dictation == true)
