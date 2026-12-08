@@ -169,7 +169,7 @@ function Machine({ server, machines, onPick }: { server: ServerId; machines: Ser
                 min={1}
                 step={1}
                 inputMode="numeric"
-                className="w-20 text-right"
+                className="w-20 text-right [&::-webkit-inner-spin-button]:ms-2"
                 value={days}
                 disabled={!policy}
                 onChange={(e) => setDays(e.target.value)}
