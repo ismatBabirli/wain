@@ -803,9 +803,9 @@ pub struct Forward {
     /// the bot's answer by (#1463).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<String>,
-    /// Where the caller's lineage leaves the forwarding server's index.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settle_ancestor: Option<String>,
+    /// Ancestor IDs the forwarding server could not verify.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settle_ancestors: Vec<String>,
 }
 
 /// The calling session's row, carried whole with its depth, since the
@@ -877,7 +877,7 @@ pub async fn answer_forward(forward: Forward, app: Sink) -> Response {
             Request::StartDraft(start) => start_draft(start, caller, &app).await,
             Request::SendMessage(send) => send_message(send, forward.sender, &app).await,
             Request::SendToBot(send) => send_to_bot(send, forward.sender, forward.ask, &app).await,
-            Request::SettleSession(settle) => settle_session(settle, forward.settle_ancestor, &app).await,
+            Request::SettleSession(settle) => settle_session(settle, forward.settle_ancestors, &app).await,
             // A bot's machine handing it a task that runs here (`attach_from_afar`).
             Request::AttachSession(attach) if caller.is_some_and(|c| c.bot_tree) => {
                 let chat = &caller.expect("matched above").session;
@@ -1306,8 +1306,8 @@ pub(crate) mod elsewhere {
         let mut project = None;
         match &mut request {
             Request::SettleSession(settle) => {
-                forward.settle_ancestor = check_settle_caller(settle).await?;
-                check_paired_settle_ancestors(forward.settle_ancestor.clone(), &settle.session_id).await?;
+                let unresolved = check_settle_caller(settle).await?;
+                forward.settle_ancestors = check_paired_settle_ancestors(unresolved, &settle.session_id).await?;
             }
             Request::CreateSession(create) => {
                 let parent = parent_of(create.parent_session_id.as_deref()).await?;
@@ -1524,7 +1524,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             crate::interrupt_session(&stop.session_id, app.clone()).await?;
             answer_session(&stop.session_id).await
         }
-        Request::SettleSession(settle) => settle_session(settle, None, app).await,
+        Request::SettleSession(settle) => settle_session(settle, Vec::new(), app).await,
         Request::DetachSession(detach) => detach_session(&detach.session_id, app).await,
         Request::AttachSession(attach) => match attach_to_bot(&attach.session_id, &attach.bot, app).await? {
             Attached::Here(item) => Ok(Response::Session { session: summarize(item) }),
@@ -2002,8 +2002,8 @@ async fn list_shares(list: ListSessions) -> Result<Response> {
 }
 
 /// Refuses self-settles and checks the caller's ancestry before routing or writing flags.
-async fn check_settle_caller(settle: &wain_proto::SettleSession) -> Result<Option<String>> {
-    let Some(caller) = settle.from_session_id.as_deref().filter(|_| settle.settled) else { return Ok(None) };
+async fn check_settle_caller(settle: &wain_proto::SettleSession) -> Result<Vec<String>> {
+    let Some(caller) = settle.from_session_id.as_deref().filter(|_| settle.settled) else { return Ok(Vec::new()) };
     let id = &settle.session_id;
     if caller == id {
         bail!("a session cannot settle itself ({id})");
@@ -2015,44 +2015,49 @@ async fn check_settle_caller(settle: &wain_proto::SettleSession) -> Result<Optio
     Ok(unresolved)
 }
 
-/// Continues a known lineage through the paired indexes, including when it returns here.
+/// Continues lineage through paired indexes and returns each link still unverified.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-async fn check_paired_settle_ancestors(first: Option<String>, target: &str) -> Result<()> {
-    let mut pending: Vec<_> = first.into_iter().collect();
-    let mut queried = std::collections::HashSet::new();
+async fn check_paired_settle_ancestors(mut pending: Vec<String>, target: &str) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unverified = Vec::new();
     for _ in 0..8 {
         let Some(id) = pending.pop() else { break };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let (above, unresolved) = store::check_ancestry(&id, target).await?;
         if above {
             bail!("a session cannot settle its ancestor ({target})");
         }
-        let lookup = match unresolved {
-            Some(id) => id,
-            None if store::get_session_index_item(&id).await?.is_some() => continue,
-            None => id,
-        };
-        if !queried.insert(lookup.clone()) {
+        if store::get_session_index_item(&id).await?.is_some() {
+            pending.extend(unresolved);
             continue;
         }
-        if let Some((_, row)) = elsewhere::session_row(&lookup).await {
+        if let Some((_, row)) = elsewhere::session_row(&id).await {
             pending.extend(row.adopted_by);
             pending.extend(row.parent_session_id);
+        } else {
+            unverified.push(id);
         }
     }
-    Ok(())
+    unverified.extend(pending.into_iter().filter(|id| !seen.contains(id)));
+    Ok(unverified)
 }
 
 /// Settles or unsettles through the sidebar's own command, which also stops
 /// a settled session's processes and carries its hidden children along.
-async fn settle_session(settle: wain_proto::SettleSession, ancestor: Option<String>, app: &Sink) -> Result<Response> {
+async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<String>, app: &Sink) -> Result<Response> {
     let id = settle.session_id.as_str();
-    let _unresolved = check_settle_caller(&settle).await?;
+    let mut unresolved = check_settle_caller(&settle).await?;
     let item = store::get_session_index_item(id).await?.with_context(|| format!("no session {id}"))?;
-    #[cfg(any(feature = "serve", feature = "desktop"))]
-    check_paired_settle_ancestors(
-        _unresolved.or(ancestor.filter(|_| settle.settled && settle.from_session_id.is_some())),
-        id,
-    ).await?;
+    if settle.settled && settle.from_session_id.is_some() {
+        unresolved.extend(ancestors);
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        let unresolved = check_paired_settle_ancestors(unresolved, id).await?;
+        if !unresolved.is_empty() {
+            bail!("cannot settle session {id}: cannot verify caller lineage. Try again when the ancestor's server is reachable");
+        }
+    }
     if settle.settled && manager().turn_in_flight(id).await {
         bail!("session {id} is mid-turn — settle it once the turn finishes, or stop it first");
     }
@@ -2305,7 +2310,7 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
         from_session_id: None,
     };
     let response = match machine {
-        None => settle_session(settle, None, app).await?,
+        None => settle_session(settle, Vec::new(), app).await?,
         #[cfg(any(feature = "serve", feature = "desktop"))]
         Some(machine) => on_machine(&machine, None, Request::SettleSession(settle), app).await?,
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
