@@ -681,6 +681,9 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
         eprintln!("[status reset err] {e}");
         Vec::new()
     });
+    if let Err(e) = store::backfill_finished_sessions().await {
+        eprintln!("[finish backfill err] {e}");
+    }
     if let Err(e) = store::backfill_removed_worktrees().await {
         eprintln!("[worktree backfill err] {e}");
     }

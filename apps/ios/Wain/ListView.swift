@@ -117,6 +117,8 @@ struct SessionList: View {
                     // Set aside fades as the desktop sidebar's does, back to full once it is the open one.
                     SessionRow(key: row.key, item: row.item, lines: elbows(run.rows, j))
                         .opacity(run.stage == .aside && selection.wrappedValue != row.key ? 0.3 : 1)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { nav.open(.session(row.key)) }
                         .tag(row.key)
                         .sessionRow(selected: selection.wrappedValue == row.key)
                         .notifyMenu(store.chatSetting(row.key.server, row.key.id)) {
@@ -248,7 +250,7 @@ struct SessionList: View {
                 task.open(entry.draft, on: entry.server)
                 nav.sheet = .newTask
             } label: {
-                RowLine(title: entry.draft.title, time: entry.draft.created.flatMap(parseDate))
+                RowLine(title: entry.draft.title, time: entry.draft.created.flatMap(parseDate), draft: true)
             }
             .buttonStyle(RowButtonStyle())
             .sessionRow(selected: false)
@@ -466,7 +468,8 @@ struct SessionRow: View {
     var body: some View {
         let pr = store.prMark(key, item)
         RowLine(title: item.title.isEmpty ? "Untitled" : item.title, time: parseDate(item.modified),
-                rail: store.isAsking(key) ? Theme.accent : item.status == "completed" ? Theme.add : nil,
+                asking: store.isAsking(key), unread: item.status == "completed",
+                finished: item.finished == true && !item.busy,
                 lines: lines, pr: pr, bell: store.chatSetting(key.server, key.id),
                 checks: pr?.state == "OPEN" && pr?.checksState == "RUNNING", working: item.busy,
                 offline: store.offline(key.server), cloud: store.cloudMachine(of: key.server) != nil)
@@ -477,9 +480,13 @@ struct SessionRow: View {
 /// what outranks the time — running checks, then the orb — since "last
 /// activity" is the least useful thing to say of a row with anything in flight.
 struct RowLine: View {
+    @Environment(\.dynamicTypeSize) private var dynamicType
     let title: String
     let time: Date?
-    var rail: Color? = nil
+    var draft = false
+    var asking = false
+    var unread = false
+    var finished = false
     var lines: [Bool] = []
     var pr: PrMark? = nil
     /// The chat's own notification setting, drawn as a bell after the title.
@@ -492,28 +499,68 @@ struct RowLine: View {
     var cloud = false
 
     var body: some View {
-        HStack(spacing: 0) {
-            // The desktop rail's marks: yellow waits on the reader, green is finished and unread.
-            ZStack {
-                if let rail { RoundedRectangle(cornerRadius: 1.5).fill(rail).frame(width: 2.5, height: 12) }
+        let expanded = !draft && dynamicType.isAccessibilitySize
+        let layout = expanded
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(spacing: 4))
+        HStack(alignment: expanded ? .top : .center, spacing: 0) {
+            VStack(spacing: 2) {
+                if asking { Capsule().fill(Theme.accent).frame(width: 2.5, height: 12) }
+                if unread { Circle().fill(Theme.add).frame(width: 6, height: 6) }
             }
-            .frame(width: 14)
-            ForEach(Array(lines.enumerated()), id: \.offset) { level, runsOn in
-                Elbow(own: level == lines.count - 1, runsOn: runsOn)
-            }
+            .frame(width: 14, height: 24)
+            .padding(.top, expanded ? 12 : 0)
+            .accessibilityHidden(true)
+            Color.clear.frame(width: CGFloat(lines.count) * 24)
+                .accessibilityHidden(true)
             if let pr { PrGlyph(mark: pr, size: 15).padding(.trailing, 6) }
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(Theme.Font.body)
-                    .foregroundStyle(Theme.text.opacity(0.88))
-                    .lineLimit(1)
-                if let bell { ChatBell(setting: bell) }
-                if cloud {
-                    Image(systemName: "cloud").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.tertiary)
-                        .accessibilityLabel("Cloud")
+            layout {
+                HStack(spacing: 5) {
+                    Text(title)
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(expanded ? 2 : 1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .font(draft ? Theme.Font.body : Theme.Font.sessionTitle)
+                    if let bell { ChatBell(setting: bell) }
+                    if cloud {
+                        Image(systemName: "cloud").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.tertiary)
+                            .accessibilityLabel("Cloud")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                details.frame(minWidth: expanded ? nil : 36, alignment: .trailing)
+            }
+            .padding(.vertical, expanded ? Theme.Space.s : 0)
+        }
+        .frame(minHeight: draft ? 44 : 60)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(alignment: .leading) {
+            HStack(spacing: 0) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { level, runsOn in
+                    Elbow(own: level == lines.count - 1, runsOn: runsOn, anchored: expanded)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 14)
+        }
+        .padding(.trailing, Theme.Space.m)
+        .contentShape(.rect)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue([
+            asking ? "Needs attention" : nil,
+            working && !asking && !offline ? "Running" : nil,
+            finished ? "Finished" : nil,
+            unread ? "unread replies" : nil,
+        ].compactMap { $0 }.joined(separator: ", "))
+    }
+
+    private var details: some View {
+        HStack(spacing: 6) {
+            if finished {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 17))
+                    .foregroundStyle(Theme.secondary)
+                    .accessibilityHidden(true)
+            }
             Group {
                 if offline {
                     // The desktop's offline mark, never the orb: nobody can say it is still working.
@@ -521,21 +568,18 @@ struct RowLine: View {
                         .accessibilityLabel("Server unreachable")
                 } else if checks {
                     ChecksSpinner().frame(width: 15, height: 15)
-                } else if working {
-                    Orb(.working, label: "Working")
+                } else if working && !asking {
+                    Orb(.working, label: "Running").accessibilityHidden(true)
                 } else if let time {
                     Text(shortAge(time))
-                        .font(Theme.Font.footnote.font.monospacedDigit())
-                        .foregroundStyle(Theme.tertiary)
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.secondary)
                         .lineLimit(1)
                         .fixedSize()
+                        .font(Theme.Font.footnote)
                 }
             }
-            .frame(minWidth: 36, alignment: .trailing)
         }
-        .frame(height: 44)
-        .padding(.trailing, Theme.Space.m)
-        .contentShape(.rect)
     }
 }
 
@@ -545,23 +589,26 @@ private struct Elbow: View {
     /// This row's own depth, which draws the curve into the title.
     let own: Bool
     let runsOn: Bool
+    let anchored: Bool
 
     var body: some View {
         Canvas { ctx, size in
             var p = Path()
+            let center = anchored ? 24 : size.height / 2
+            let bend = center - 10
             if runsOn {
                 p.move(to: CGPoint(x: 6, y: 0))
                 p.addLine(to: CGPoint(x: 6, y: size.height))
             }
             if own {
-                p.move(to: CGPoint(x: 6, y: runsOn ? 12 : 0))
-                if !runsOn { p.addLine(to: CGPoint(x: 6, y: 12)) }
-                p.addQuadCurve(to: CGPoint(x: 16, y: 22), control: CGPoint(x: 6, y: 22))
-                p.addLine(to: CGPoint(x: 20, y: 22))
+                p.move(to: CGPoint(x: 6, y: runsOn ? bend : 0))
+                if !runsOn { p.addLine(to: CGPoint(x: 6, y: bend)) }
+                p.addQuadCurve(to: CGPoint(x: 16, y: center), control: CGPoint(x: 6, y: center))
+                p.addLine(to: CGPoint(x: 20, y: center))
             }
             ctx.stroke(p, with: .color(Theme.connector), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
         }
-        .frame(width: 24, height: 44)
+        .frame(width: 24)
         .accessibilityHidden(true)
     }
 }

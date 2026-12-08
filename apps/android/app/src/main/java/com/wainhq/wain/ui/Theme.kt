@@ -97,6 +97,7 @@ object Wain {
         val title get() = TextStyle(fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.SemiBold, color = text)
         val headline get() = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, color = text)
         val body get() = TextStyle(fontSize = 16.sp, lineHeight = 22.sp, color = text)
+        val sessionTitle get() = TextStyle(fontSize = 18.sp, lineHeight = 23.sp, color = text)
         val subhead get() = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, color = text)
         val pill get() = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = text)
         val footnote get() = TextStyle(fontSize = 13.sp, lineHeight = 18.sp, color = text)

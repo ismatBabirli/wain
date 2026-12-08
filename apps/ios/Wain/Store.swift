@@ -1161,6 +1161,7 @@ final class Store {
         if let s = statuses[key], let m = s.modified, m >= item.modified {
             item.status = s.status
             item.modified = m
+            item.finished = s.finished ?? item.finished
         }
         return item
     }
@@ -1793,6 +1794,7 @@ final class Store {
             }
             items[key]?.status = s.status
             if let m = s.modified { items[key]?.modified = m }
+            if let finished = s.finished { items[key]?.finished = finished }
             if s.status != "in_progress" { strand(key) }
             // Live events reach memory alone; the turn's end re-reads it so a cold open has the reply.
             if ended, home == nil, transcripts[key] != nil { Task { await reload(key) } }

@@ -2879,6 +2879,10 @@ fast: boolean,
  */
 status: SessionStatus, 
 /**
+ * The latest main turn ended successfully. Missing on indexes that still need a log backfill.
+ */
+finished?: boolean,
+/**
  * An instruction, not a record of lineage: the session this one was forked
  * from, set until the CLI has actually forked. The fork is lazy — copying
  * this app's own log and index entry is instant, while the CLI's half only
@@ -3094,6 +3098,10 @@ fast: boolean,
  */
 status: SessionStatus, 
 /**
+ * The latest main turn ended successfully. Missing on indexes that still need a log backfill.
+ */
+finished?: boolean,
+/**
  * An instruction, not a record of lineage: the session this one was forked
  * from, set until the CLI has actually forked. The fork is lazy — copying
  * this app's own log and index entry is instant, while the CLI's half only
@@ -3200,9 +3208,8 @@ adoptedBy?: string,
 routineRun?: string, };
 
 /**
- * Driven by [`StatusTracker`](crate::session::StatusTracker). `Completed`
- * means finished *and unread* — the transition back to `Idle` is the user
- * looking at the session, not anything the agent does.
+ * Driven by [`StatusTracker`](crate::session::StatusTracker). At rest,
+ * `Completed` carries the unread mark, and `Idle` clears it.
  */
 export type SessionStatus = "idle" | "in_progress" | "completed";
 
@@ -3217,7 +3224,11 @@ export type SessionStatusEvent = { sessionId: string, status: SessionStatus,
  * and the sidebar orders by it, so a session finishing has to move to the
  * top without a refetch. `None` only when the id is no longer indexed.
  */
-modified: string | null, };
+modified: string | null,
+/**
+ * The last turn's result when known; a read leaves it alone.
+ */
+finished?: boolean, };
 
 /**
  * Emitted as `session_title` once a generated title lands, so the sidebar row

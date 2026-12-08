@@ -60,6 +60,10 @@ pub struct SessionStatusEvent {
     /// and the sidebar orders by it, so a session finishing has to move to the
     /// top without a refetch. `None` only when the id is no longer indexed.
     pub modified: Option<String>,
+    /// The last turn's result when known; a read leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub finished: Option<bool>,
 }
 
 /// Emitted as `session_serving` when the serving sweep's verdict on a session
@@ -942,12 +946,18 @@ static UNREAD_BEFORE: std::sync::LazyLock<std::sync::Mutex<std::collections::Has
 /// propagated: status is derived state, and losing one update must not take
 /// down the stdout loop that noticed it.
 pub async fn publish_status(session_id: &str, status: SessionStatus, app: &Sink) {
-    publish_status_moving(session_id, status, None, app).await
+    publish_status_moving(session_id, status, None, None, app).await
 }
 
 /// [`publish_status`], with `moves` saying whether the row's time moves where
 /// the default would not do: a quiet turn's end leaves the row where it was.
-pub async fn publish_status_moving(session_id: &str, status: SessionStatus, moves: Option<bool>, app: &Sink) {
+async fn publish_status_moving(
+    session_id: &str,
+    status: SessionStatus,
+    moves: Option<bool>,
+    finished: Option<bool>,
+    app: &Sink,
+) {
     // A turn only the reader's own prompt opened moves the row up as it starts;
     // anyone else's waits to see whether it ends with anything for them (#224).
     let moves = moves.unwrap_or(match status {
@@ -955,7 +965,7 @@ pub async fn publish_status_moving(session_id: &str, status: SessionStatus, move
         SessionStatus::InProgress => crate::notify::starter_now(session_id) == Some(crate::notify::Starter::User),
         _ => true,
     });
-    let modified = match crate::store::set_session_status_moving(session_id, status, moves).await {
+    let (modified, finished) = match crate::store::set_session_status_moving(session_id, status, moves, finished).await {
         Ok(Some((item, was))) => {
             if status == SessionStatus::InProgress && was != SessionStatus::InProgress {
                 let mut unread = UNREAD_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -965,12 +975,12 @@ pub async fn publish_status_moving(session_id: &str, status: SessionStatus, move
                     unread.remove(session_id);
                 }
             }
-            Some(item.modified)
+            (Some(item.modified), item.finished)
         }
-        Ok(None) => None,
+        Ok(None) => (None, None),
         Err(e) => {
             eprintln!("[status write err] {e}");
-            None
+            (None, None)
         }
     };
 
@@ -978,6 +988,7 @@ pub async fn publish_status_moving(session_id: &str, status: SessionStatus, move
         session_id: session_id.to_string(),
         status,
         modified,
+        finished,
     };
     if let Err(e) = app.emit("session_status", &event) {
         eprintln!("[status emit err] {e}");
@@ -5184,8 +5195,29 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         let after = tracker.status();
         ((after != before).then_some(after), reserve, limit_reset)
     };
+    let completion = agent_event.subagent.is_none().then(|| crate::store::completed_turn(&agent_event.payload)).flatten();
+    let finished = if let Some(finished) = completion {
+        // Publish the check only once the result can be replayed from disk.
+        match append_session_event(ctx.session_id, agent_event.clone()).await {
+            Ok(()) => Some(finished),
+            Err(err) => {
+                eprintln!("[write err] {err}");
+                Some(false)
+            }
+        }
+    } else {
+        None
+    };
     if let Some(next) = next_status {
-        publish_status_moving(ctx.session_id, next, quiet_turn.then_some(false), app).await;
+        publish_status_moving(ctx.session_id, next, quiet_turn.then_some(false), finished, app).await;
+    } else if !reserved && tracked {
+        if let Some(finished) = finished {
+            match crate::store::set_session_finished(ctx.session_id, finished).await {
+                Ok(Some(item)) => { app.emit(crate::orchestration::SESSION_CHANGED, &item).ok(); }
+                Ok(None) => {}
+                Err(err) => eprintln!("[finish write err] {err}"),
+            }
+        }
     }
     if let Some(at) = limit_reset {
         crate::auto_continue::schedule(ctx.session_id, &at, app).await;
@@ -5244,8 +5276,10 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         }
     }
 
-    if let Err(err) = append_session_event(ctx.session_id, agent_event).await {
-        eprintln!("[write err] {err}");
+    if completion.is_none() {
+        if let Err(err) = append_session_event(ctx.session_id, agent_event).await {
+            eprintln!("[write err] {err}");
+        }
     }
 
     // A new bot's greeting, then Wain's question for the user's name as a

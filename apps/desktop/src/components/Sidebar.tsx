@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  CircleCheck,
   CircleDashed,
   Ellipsis,
   GitBranchPlus,
@@ -3611,8 +3612,11 @@ function SessionRow({
   // A restart's resume is due (#165): marked, so the reader does not type
   // "continue" over it.
   const resuming = !!item.cut && !!item.continueAt && !item.continueOff && status !== "in_progress";
+  const working = status === "in_progress" && !asking;
+  const finished = !!item.finished && status !== "in_progress" && !resuming;
+  const unread = status === "completed";
   const live =
-    !!offline || (marksLive && pr?.checksState === "RUNNING") || status === "in_progress" || resuming;
+    !!offline || (marksLive && pr?.checksState === "RUNNING") || working || resuming;
   // While the jump modifier is held, this row's digit takes the slot.
   const digit = useJumpDigit(item.sessionId);
 
@@ -3637,6 +3641,15 @@ function SessionRow({
         ref={ref}
         role="button"
         tabIndex={0}
+        aria-label={[
+          item.title,
+          asking && "Needs attention",
+          working && !offline && "Running",
+          finished && "Finished",
+          unread && "unread replies",
+          offline,
+          resuming && !offline && "Resumes after a restart",
+        ].filter(Boolean).join(", ")}
         onClick={() => void onSelect(item.sessionId)}
         onPointerEnter={prefetch.onPointerEnter}
         onPointerLeave={prefetch.onPointerLeave}
@@ -3684,36 +3697,13 @@ function SessionRow({
           // inactive branch only: the selected row's fill is already stronger.
           active
             ? "bg-sidebar-accent text-sidebar-accent-foreground"
-            : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 data-[state=open]:bg-sidebar-accent/50",
+            : "text-sidebar-foreground hover:bg-sidebar-accent/50 data-[state=open]:bg-sidebar-accent/50",
         )}
       >
-        {/* Two things put a mark here, and both are the reader's to clear: the
-            session finished and hasn't been read, or it has stopped and is
-            waiting on an answer. Working is shown on the right instead, in place
-            of the timestamp — this rail is the "over to you" mark alone, so it
-            keeps the left edge it can be scanned down.
-
-            Waiting wins where both could apply, and it is the command yellow
-            against the finished green: one is news that will keep, the other is
-            an agent standing still until it is dealt with. `--accent-command`
-            rather than a fresh amber, so the app keeps to one yellow — it
-            already means "this is for you" wherever a slash command is drawn.
-
-            The slot is always here and the rail inside it is what comes and
-            goes: a mark that reflows the title would shift the text of a row
-            just because its agent finished. A fixed height rather than the row's
-            own, so the rail reads the same length whatever the row grows to. */}
-        <span className="flex w-2 shrink-0 items-center self-stretch">
-          {(asking || status === "completed") && (
-            <span
-              role="img"
-              aria-label={asking ? "Waiting for you" : "Unread"}
-              className={cn(
-                "h-1.5 w-0.5 rounded-[1px]",
-                asking ? "bg-accent-command" : "bg-accent-add",
-              )}
-            />
-          )}
+        {/* Both marks share a slot so they can change without moving the title. */}
+        <span aria-hidden className="flex w-2 shrink-0 flex-col items-center justify-center gap-0.5 self-stretch">
+          {asking && <span className="h-2.5 w-0.5 rounded-[1px] bg-accent-command" />}
+          {unread && <span className="size-1.5 rounded-full bg-accent-add" />}
         </span>
 
         {/* The lineage, drawn as rails: this row elbows onto its parent's, and
@@ -3821,10 +3811,10 @@ function SessionRow({
             buttons sit left of the orb and cover more. */}
         <span
           className={cn(
-            "flex min-w-0 flex-1 items-center gap-1 text-ui",
-            live
+            "flex min-w-0 flex-1 items-center gap-1 text-session-title",
+            !finished && (live
               ? "row-reached:[mask-image:linear-gradient(to_left,transparent_48px,black_64px)]"
-              : "row-reached:[mask-image:linear-gradient(to_left,transparent_24px,black_40px)]",
+              : "row-reached:[mask-image:linear-gradient(to_left,transparent_24px,black_40px)]"),
           )}
         >
           <span className="min-w-0 truncate">{item.title}</span>
@@ -3842,13 +3832,14 @@ function SessionRow({
         {/* The slot is the timestamp's alone; the hover buttons float over it
             and the title's tail. Sharing a cell sized it to the buttons on
             every row, cutting each title for controls only one row shows. */}
-        <div className="flex shrink-0 items-center self-stretch pl-2 text-ui">
+        <div className="flex shrink-0 items-center gap-1 self-stretch pl-2 text-ui">
+          {finished && <CircleCheck aria-hidden className="size-4 text-muted-foreground" strokeWidth={1.8} />}
           <span
             className={cn(
               "pointer-events-none relative flex items-center whitespace-nowrap text-ui text-muted-foreground transition-opacity duration-150",
               // Only the timestamp gives way to the buttons. Something in
               // flight is still in flight under the cursor.
-              !live && !digit && "row-reached:opacity-0",
+              !live && !digit && (finished ? "row-reached:hidden" : "row-reached:opacity-0"),
             )}
           >
             {/* The orb takes the timestamp's place rather than a slot of its
@@ -3884,7 +3875,7 @@ function SessionRow({
                 </span>
               ) : marksLive && pr?.checksState === "RUNNING" ? (
                 <ChecksRunningIcon className="mr-[3px]" />
-              ) : status === "in_progress" ? (
+              ) : working ? (
                 <Orb state="working" label="Working" />
               ) : resuming ? (
                 <Tooltip>
@@ -3908,9 +3899,11 @@ function SessionRow({
           {/* `pointer-events-none` keeps the invisible buttons unclickable. */}
           <div
             className={cn(
-              "pointer-events-none absolute inset-y-0 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 row-reached:pointer-events-auto row-reached:opacity-100",
-              // Beside the orb's 20px box rather than over it.
-              live ? "right-6.5" : "right-0.5",
+              "items-center gap-0.5",
+              finished
+                ? "hidden row-reached:flex"
+                : "pointer-events-none absolute inset-y-0 flex opacity-0 transition-opacity duration-150 row-reached:pointer-events-auto row-reached:opacity-100",
+              !finished && (live ? "right-6.5" : "right-0.5"),
             )}
           >
             {/* Opens the right-click menu under the button: a synthetic
