@@ -78,6 +78,7 @@ import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.TurnPrompt
+import com.wainhq.wain.store.CloudReplyPhase
 import com.wainhq.wain.store.CloudStart
 import com.wainhq.wain.store.declineCloudSignIn
 import com.wainhq.wain.store.loadCloudAccounts
@@ -328,7 +329,7 @@ fun CloudMachineSheet(machine: String, key: SessionKey, dismiss: () -> Unit) {
     var failed by remember { mutableStateOf(false) }
     var changing by remember { mutableStateOf(false) }
     val phase = store.cloud.pauses[key.server]
-    val busy = store.items[key]?.busy == true
+    val busy = store.items[key]?.busy == true || store.cloud.replies[key]?.phase == CloudReplyPhase.Dispatching
     fun act(action: String) {
         failed = false
         changing = true

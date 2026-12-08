@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 
@@ -67,7 +67,8 @@ const args = (prompt, messageId) => ({
   attachmentPaths: [], device: "iphone",
 });
 const attachment = `${root}/late-attachment.png`;
-await writeFile(attachment, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH+0AAAAASUVORK5CYII=", "base64"));
+const attachmentBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH+0AAAAASUVORK5CYII=", "base64");
+await writeFile(attachment, attachmentBytes);
 const phone = await connect("m1", 47303);
 const desktop = await connect("m1", 47303);
 const owner = await connect("acct", 47301);
@@ -93,14 +94,24 @@ try {
   const archive = `${machine}/attachments/${sessionId}`;
   await mkdir(`${machine}/attachments`, { recursive: true });
   await writeFile(archive, "The test blocks the attachment archive until the retry.\n");
-  const reply = { ...wake, attachmentPaths: [attachment] };
+  const frozenAttachment = await desktop.call("snapshot_cloud_attachment", { path: attachment });
+  const reply = { ...wake, attachmentPaths: [frozenAttachment] };
   await assert.rejects(desktop.call("send_msg", reply), /couldn.t send this message/);
   assert.equal(await phone.call("cloud_task_message_status", { sessionId, messageId: wake.messageId }), null);
   assert.equal(await phone.call("cloud_task_message_status", { sessionId, messageId: queuedAttachment.messageId }), null);
   await until(async () => (await observed()).includes(later.prompt));
   assert.ok(!(await observed()).includes(wake.prompt));
   await rm(archive);
+  await writeFile(attachment, Buffer.alloc(attachmentBytes.length, "x"));
   await Promise.all([phone.call("send_msg", reply), desktop.call("send_msg", reply)]);
+  await until(async () => {
+    const status = await desktop.call("cloud_task_message_status", { sessionId, messageId: wake.messageId });
+    return status && !status.queued && !status.uncertain;
+  });
+  const archivedFiles = await readdir(archive);
+  assert.equal(archivedFiles.length, 1);
+  assert.deepEqual(await readFile(join(archive, archivedFiles[0])), attachmentBytes);
+  await writeFile(attachment, attachmentBytes);
   await phone.call("send_msg", queuedAttachment);
   phone.close();
   const reconnected = await connect("m1", 47303);

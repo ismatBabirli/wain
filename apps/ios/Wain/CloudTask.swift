@@ -680,20 +680,40 @@ final class CloudModel {
     private(set) var waking: [String: String] = [:]
     var pauses: [UUID: String] = [:]
     var replies: [SessionKey: CloudReply] = [:]
-    private(set) var failedReplies: [SessionKey: [CloudReply]] = [:]
+    private var failedReplies: [SessionKey: [CloudReply]] = [:]
 
     /// A pending send stays scoped to its task across a relaunch.
     func restoreReply(_ key: SessionKey) -> CloudReply? {
         if failedReplies[key] == nil {
             failedReplies[key] = replyList(key, suffix: ".failed")
         }
-        if replies[key] == nil, let data = UserDefaults.standard.data(forKey: replyKey(key)),
-           var reply = try? JSONDecoder().decode(CloudReply.self, from: data) {
-            reply.phase = reply.phase == .waking || reply.phase == .wakeFailed ? .wakeFailed : .sendFailed
-            recordFailure(key, reply)
+        if replies[key] == nil, var reply = savedReply(key) {
+            if !queuedReplies(key).contains(where: { $0.id == reply.id }) {
+                reply.phase = reply.phase == .waking || reply.phase == .wakeFailed ? .wakeFailed : .sendFailed
+                recordFailure(key, reply)
+            }
             saveReply(key, nil)
         }
-        return failedReplies[key]?.first
+        return recoveryReply(key)
+    }
+
+    func recoveryReply(_ key: SessionKey) -> CloudReply? {
+        let queued = queuedReplies(key)
+        return failedReplies[key]?.first { reply in !queued.contains { $0.id == reply.id } }
+    }
+
+    private func savedReply(_ key: SessionKey) -> CloudReply? {
+        guard let data = UserDefaults.standard.data(forKey: replyKey(key)) else { return nil }
+        return try? JSONDecoder().decode(CloudReply.self, from: data)
+    }
+
+    private func clearInterruptedReply(_ key: SessionKey, id: String) {
+        if let active = replies[key] {
+            guard active.id == id, active.phase == .wakeFailed || active.phase == .sendFailed else { return }
+        } else if savedReply(key)?.id != id {
+            return
+        }
+        saveReply(key, nil)
     }
 
     func saveReply(_ key: SessionKey, _ reply: CloudReply?) {
@@ -736,6 +756,24 @@ final class CloudModel {
         let failures = (failedReplies[key] ?? replyList(key, suffix: ".failed")).filter { $0.id != id }
         saveReplyList(key, failures, suffix: ".failed")
         failedReplies[key] = failures
+    }
+
+    /// Retires the queued record last so a restart can finish clearing a duplicate recovery.
+    func reconcileQueuedReply(_ key: SessionKey, _ reply: CloudReply, delivered: Bool) {
+        if delivered {
+            resolveFailure(key, id: reply.id)
+        } else {
+            var failed = reply
+            failed.phase = .sendFailed
+            recordFailure(key, failed)
+        }
+        clearInterruptedReply(key, id: reply.id)
+        if delivered, replies[key] == nil, reply.didWake {
+            var sent = reply
+            sent.phase = .sent
+            saveReply(key, sent)
+        }
+        updateQueuedReply(key, id: reply.id)
     }
     private(set) var starts: [String: CloudStart] = [:]
     /// Settings → Cloud → Your accounts (#257), read through the account's server: Settings,
@@ -850,7 +888,7 @@ final class CloudModel {
 }
 
 struct CloudReply: Codable {
-    enum Phase: String, Codable { case sending, waking, wakeFailed, sendFailed, sent }
+    enum Phase: String, Codable { case sending, waking, dispatching, wakeFailed, sendFailed, sent }
     let id: String
     let text: String
     var phase: Phase

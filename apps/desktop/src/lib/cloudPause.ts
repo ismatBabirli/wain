@@ -2,12 +2,18 @@ import { useEffect, useState } from "react";
 
 import type { Attachment, SendOutcome } from "@/types/events";
 import { channel } from "@/lib/channel";
-import { invoke, LOCAL, type ServerId } from "@/lib/transport";
+import { invoke, LOCAL, qualify, splitPath, type ServerId } from "@/lib/transport";
 
 export type PausePhase = "scheduled" | "pausing" | "failed" | null;
 export type PauseAction = "now" | "after_reply" | "stop" | "cancel" | "retry";
-export type CloudReplyPhase = "waking" | "sending" | "wake_failed" | "send_failed" | "sent";
-export type PendingCloudReply = { id: string; text: string; attachments: Attachment[]; phase: CloudReplyPhase };
+export type CloudReplyPhase = "waking" | "sending" | "dispatching" | "wake_failed" | "send_failed" | "sent";
+export type PendingCloudReply = {
+  id: string;
+  text: string;
+  attachments: Attachment[];
+  attachmentPayload?: (string | null)[];
+  phase: CloudReplyPhase;
+};
 export type CloudMessageStatus = SendOutcome & { uncertain?: boolean };
 
 const cloudReplies = new Map<string, PendingCloudReply>();
@@ -18,6 +24,11 @@ function replyKey(server: ServerId, session: string) {
 
 /// A restart leaves an interrupted reply ready to reconcile with the same message ID.
 export function readCloudReply(server: ServerId, session: string): PendingCloudReply | undefined {
+  const reply = storedCloudReply(server, session);
+  return reply && !queuedCloudReplies(server, session).some((item) => item.id === reply.id) ? reply : undefined;
+}
+
+function storedCloudReply(server: ServerId, session: string): PendingCloudReply | undefined {
   const key = replyKey(server, session);
   const live = cloudReplies.get(key);
   if (live) return live;
@@ -60,6 +71,11 @@ export function updateQueuedCloudReply(server: ServerId, session: string, id: st
 }
 
 export function failedCloudReplies(server: ServerId, session: string): PendingCloudReply[] {
+  const queued = queuedCloudReplies(server, session);
+  return storedCloudFailures(server, session).filter((reply) => !queued.some((item) => item.id === reply.id));
+}
+
+function storedCloudFailures(server: ServerId, session: string): PendingCloudReply[] {
   const stored = localStorage.getItem(`${replyKey(server, session)}.failed`);
   const failed: PendingCloudReply[] = stored ? JSON.parse(stored) : [];
   const interrupted = readCloudReply(server, session);
@@ -70,7 +86,7 @@ export function failedCloudReplies(server: ServerId, session: string): PendingCl
 
 /// Keeps recovery ordered when an unrelated send succeeds or another queued reply fails.
 export function updateFailedCloudReply(server: ServerId, session: string, id: string, reply?: PendingCloudReply) {
-  const failed = failedCloudReplies(server, session);
+  const failed = storedCloudFailures(server, session);
   const existing = failed.findIndex((item) => item.id === id);
   if (reply) {
     const safe = { ...reply, attachments: reply.attachments.map((file) => ({ ...file, preview: null })) };
@@ -89,13 +105,45 @@ export function matchesCloudReply(reply: PendingCloudReply, text: string, attach
     attachments.every((attachment, i) => attachment.path === reply.attachments[i].path);
 }
 
+export function isCloudReplyInFlight(phase?: CloudReplyPhase) {
+  return phase === "waking" || phase === "sending" || phase === "dispatching";
+}
+
+async function snapshotAttachment(path: string, server: ServerId) {
+  return qualify(await invoke<string>("snapshot_cloud_attachment", { path }, server), server);
+}
+
+/// Bind local bytes before waking. A server-owned source can only be copied once it is awake.
+export async function bindCloudReplyAttachments(attachments: Attachment[]) {
+  return Promise.all(attachments.map(({ path }) =>
+    splitPath(path).server === LOCAL ? snapshotAttachment(path, LOCAL) : null));
+}
+
+/// A saved ID without a known attachment payload can only reconcile a server receipt.
+export async function finishCloudReplyAttachments(reply: PendingCloudReply, server: ServerId, firstAttempt = false) {
+  if (!reply.attachments.length) return [];
+  if (reply.attachmentPayload?.length !== reply.attachments.length) throw new Error("Couldn’t send your message");
+  return Promise.all(reply.attachmentPayload.map((snapshot, index) => {
+    if (snapshot !== null) return snapshot;
+    if (!firstAttempt) throw new Error("Couldn’t send your message");
+    const { path } = reply.attachments[index];
+    if (splitPath(path).server !== server) throw new Error("This file is on another server.");
+    return snapshotAttachment(path, server);
+  }));
+}
+
 /// Keeps an uncertain or failed handoff on the existing retry surface under its original ID.
 export function reconcileQueuedCloudReply(server: ServerId, session: string, reply: PendingCloudReply, status: CloudMessageStatus | null) {
   // Cancel can remove the local record while the status read is out.
   if (status?.queued || !queuedCloudReplies(server, session).some((item) => item.id === reply.id)) return false;
   const delivered = status !== null && !status.uncertain;
   if (!delivered) updateFailedCloudReply(server, session, reply.id, { ...reply, phase: "send_failed" });
-  else if (!readCloudReply(server, session) && reply.phase === "wake_failed") writeCloudReply(server, session, { ...reply, phase: "sent" });
+  else updateFailedCloudReply(server, session, reply.id);
+  const active = storedCloudReply(server, session);
+  if (active?.id === reply.id && !isCloudReplyInFlight(active.phase)) writeCloudReply(server, session);
+  if (delivered && !storedCloudReply(server, session) && reply.phase === "wake_failed") {
+    writeCloudReply(server, session, { ...reply, phase: "sent" });
+  }
   updateQueuedCloudReply(server, session, reply.id);
   return true;
 }

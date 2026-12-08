@@ -422,7 +422,7 @@ struct CloudMachineSheet: View {
 
     private var controls: some View {
         let phase = store.cloud.pauses[key.server]
-        let busy = store.items[key]?.busy == true
+        let busy = store.items[key]?.busy == true || store.cloud.replies[key]?.phase == .dispatching
         return VStack(alignment: .leading, spacing: 6) {
             if phase == "pausing" {
                 ProgressView("Pausing…").frame(minHeight: 44)

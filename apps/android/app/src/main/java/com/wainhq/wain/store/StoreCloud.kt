@@ -180,7 +180,7 @@ class CloudModel {
 }
 
 @Serializable
-enum class CloudReplyPhase { Sending, Waking, WakeFailed, SendFailed, Sent }
+enum class CloudReplyPhase { Sending, Waking, Dispatching, WakeFailed, SendFailed, Sent }
 @Serializable
 data class CloudReply(val id: String, val text: String, val phase: CloudReplyPhase, val didWake: Boolean = false)
 

@@ -145,7 +145,7 @@ class Store(private val context: Context) {
     val marks = mutableStateMapOf<ProjectKey, Map<String, PrMark>>()
     /** Each session's unsent reply, kept across leaving the screen. */
     val drafts = mutableStateMapOf<SessionKey, String>()
-    val cloudReplyFailures = mutableStateMapOf<SessionKey, List<CloudReply>>()
+    private val cloudReplyFailures = mutableStateMapOf<SessionKey, List<CloudReply>>()
 
     private fun replyKey(key: SessionKey) = "cloud.reply.${key.server}.${key.id}"
 
@@ -153,10 +153,30 @@ class Store(private val context: Context) {
     fun restoreCloudReply(key: SessionKey) {
         if (key !in cloudReplyFailures) cloudReplyFailures[key] = cloudReplyList(key, "failed")
         if (cloud.replies[key] != null) return
-        val saved = prefs.getString(replyKey(key), null) ?: return
-        val reply = runCatching { wireJson.decodeFromString(CloudReply.serializer(), saved) }.getOrNull() ?: return
+        val reply = savedCloudReply(key) ?: return
         val phase = if (reply.phase == CloudReplyPhase.Waking || reply.phase == CloudReplyPhase.WakeFailed) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
-        if (recordCloudReplyFailure(key, reply.copy(phase = phase))) saveCloudReply(key, null)
+        if (queuedCloudReplies(key).any { it.id == reply.id } ||
+            recordCloudReplyFailure(key, reply.copy(phase = phase))) saveCloudReply(key, null)
+    }
+
+    fun cloudRecoveryReply(key: SessionKey): CloudReply? {
+        val queued = queuedCloudReplies(key)
+        return cloudReplyFailures[key]?.firstOrNull { reply -> queued.none { it.id == reply.id } }
+    }
+
+    private fun savedCloudReply(key: SessionKey): CloudReply? {
+        val saved = prefs.getString(replyKey(key), null) ?: return null
+        return runCatching { wireJson.decodeFromString(CloudReply.serializer(), saved) }.getOrNull()
+    }
+
+    private fun clearInterruptedCloudReply(key: SessionKey, id: String): Boolean {
+        val active = cloud.replies[key]
+        val stale = if (active != null) {
+            active.id == id && (active.phase == CloudReplyPhase.WakeFailed || active.phase == CloudReplyPhase.SendFailed)
+        } else {
+            savedCloudReply(key)?.id == id
+        }
+        return !stale || saveCloudReply(key, null)
     }
 
     fun saveCloudReply(key: SessionKey, reply: CloudReply?): Boolean {
@@ -198,9 +218,11 @@ class Store(private val context: Context) {
         return true
     }
 
-    fun resolveCloudReplyFailure(key: SessionKey, id: String) {
+    fun resolveCloudReplyFailure(key: SessionKey, id: String): Boolean {
         val failures = (cloudReplyFailures[key] ?: cloudReplyList(key, "failed")).filterNot { it.id == id }
-        if (saveCloudReplyList(key, "failed", failures)) cloudReplyFailures[key] = failures
+        if (!saveCloudReplyList(key, "failed", failures)) return false
+        cloudReplyFailures[key] = failures
+        return true
     }
 
     /** An emptied queue can mean a failed handoff. Retire each draft only on its own receipt. */
@@ -216,7 +238,11 @@ class Store(private val context: Context) {
             val delivered = receipt != JsonNull && receipt["uncertain"] != JsonPrimitive(true)
             if (!delivered) {
                 if (!recordCloudReplyFailure(key, reply.copy(phase = CloudReplyPhase.SendFailed))) continue
-            } else if (cloud.replies[key] == null && reply.didWake) {
+            } else if (!resolveCloudReplyFailure(key, reply.id)) {
+                continue
+            }
+            if (!clearInterruptedCloudReply(key, reply.id)) continue
+            if (delivered && cloud.replies[key] == null && reply.didWake) {
                 saveCloudReply(key, reply.copy(phase = CloudReplyPhase.Sent))
             }
             updateQueuedCloudReply(key, reply.id)
@@ -1144,6 +1170,9 @@ class Store(private val context: Context) {
                 permissionMode = Picks.taskStance(item.harness, stance ?: item.permissionMode),
                 fast = fast ?: item.fast ?: false,
             )
+            if (messageId != null && sent.harness == "opencode") {
+                cloud.replies[key]?.let { saveCloudReply(key, it.copy(phase = CloudReplyPhase.Dispatching)) }
+            }
             val reply = c.call(
                 "send_msg",
                 jsonOf(

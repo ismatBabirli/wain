@@ -114,11 +114,12 @@ fun ReplyDock(key: SessionKey) {
     val cloud = store.cloudMachine(key.server)
     val machine = cloud?.let { store.cloud.machines[it] }?.takeIf { it.host == "cloud" }
     val active = store.cloud.replies[key]
-    val recovery = store.cloudReplyFailures[key]?.firstOrNull() ?: active?.takeIf {
+    val dispatching = active?.phase == CloudReplyPhase.Dispatching
+    val recovery = store.cloudRecoveryReply(key) ?: active?.takeIf {
         it.phase == CloudReplyPhase.WakeFailed || it.phase == CloudReplyPhase.SendFailed
     }
     val reply = if (active?.phase == CloudReplyPhase.Waking) active else recovery ?: active
-    val sending = sendingLocal || active?.phase == CloudReplyPhase.Sending || active?.phase == CloudReplyPhase.Waking
+    val sending = sendingLocal || dispatching || active?.phase == CloudReplyPhase.Sending || active?.phase == CloudReplyPhase.Waking
     val notice = cloud?.let { CloudText.notice(store.cloud.machines[it]) }
     // A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     val asleep = cloud?.let { store.cloud.machines[it] }?.let { it.phase != "awake" } ?: false
@@ -277,7 +278,7 @@ fun ReplyDock(key: SessionKey) {
         Composer(
             draft = key,
             placeholder = if (asleep) "Reply…" else bot?.let { "Message ${it.name}" } ?: "Message",
-            busy = item.busy,
+            busy = item.busy || dispatching,
             sending = sending,
             canSend = (connected || cloud != null) && !sending,
             send = { send() },

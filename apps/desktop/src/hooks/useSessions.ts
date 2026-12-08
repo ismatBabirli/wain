@@ -1014,7 +1014,7 @@ const handleSendMsg = async (
   // its prompt already exist here, and only the start runs again.
   retryOf: string | null = null,
   warmId?: string,
-  cloudReply?: { id: string; stage: (phase: CloudReplyPhase) => void; queued: () => void },
+  cloudReply?: { id: string; stage: (phase: CloudReplyPhase) => void; queued: () => void; payload: (server: ServerId) => Promise<string[]> },
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -1299,8 +1299,10 @@ const handleSendMsg = async (
       })
       : null;
     if (receipt?.uncertain) throw new Error("Couldn’t send your message");
+    const payloadPaths = !receipt && cloudReply ? await cloudReply.payload(server) : attachmentPaths;
+    sentPaths = payloadPaths;
     if (!receipt && (remote || ahead || (asleep && !cloudReply))) {
-      if (remote) waitFor(provisional, server, attachmentPaths);
+      if (remote) waitFor(provisional, server, payloadPaths);
       const gate = (async () => {
         await ahead;
         if (asleep && !cloudReply) {
@@ -1308,7 +1310,7 @@ const handleSendMsg = async (
             throw wokenBySend(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
         }
-        return remote ? Promise.all(attachments.map((a) => upload(server, a.path, a.size))) : attachmentPaths;
+        return remote ? Promise.all(payloadPaths.map((path, index) => upload(server, path, attachments[index].size))) : payloadPaths;
       })();
       const settled = gate.then(
         () => {},
@@ -1317,7 +1319,7 @@ const handleSendMsg = async (
       uploadsAhead.set(sessionId, settled);
       try {
         sentPaths = await gate;
-        if (remote) forget(server, attachmentPaths);
+        if (remote) forget(server, payloadPaths);
       } finally {
         stopWaiting(provisional);
         if (uploadsAhead.get(sessionId) === settled) uploadsAhead.delete(sessionId);
@@ -1336,6 +1338,7 @@ const handleSendMsg = async (
       );
     }
     const approval = codexOptionsAtSend.current;
+    if (!receipt && harness === "opencode") cloudReply?.stage("dispatching");
     const outcome = receipt ?? await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,

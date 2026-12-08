@@ -89,5 +89,32 @@ check("Couldn’t send your message", "the next failure has no recovery card")
 prompts = (proof / "pause-prompts.txt").read_text().splitlines()
 if uncertain in prompts or later in prompts or edited not in prompts:
     fail("only the edited reply should have reached the agent")
+
+# Recreate the disk state of a process stopped between saving queue admission and clearing its active reply.
+adb("shell", "am", "force-stop", "com.plorigo.wain")
+preferences = ET.fromstring(adb("exec-out", "run-as", "com.plorigo.wain", "cat", "shared_prefs/store.xml"))
+failed = next(node for node in preferences if node.get("name", "").endswith(f".{session}.failed"))
+key = failed.get("name").removesuffix(".failed")
+confirmed = {"id": messages[uncertain], "text": uncertain, "phase": "SendFailed"}
+failed.text = json.dumps([confirmed] + json.loads(failed.text))
+for suffix, payload in [("", {**confirmed, "phase": "Sending"}), (".queued", [confirmed])]:
+    old = preferences.find(f"./string[@name='{key}{suffix}']")
+    if old is not None:
+        preferences.remove(old)
+    ET.SubElement(preferences, "string", name=f"{key}{suffix}").text = json.dumps(payload)
+subprocess.run(
+    ADB + ["shell", "-T", "run-as com.plorigo.wain sh -c 'cat > shared_prefs/store.xml'"],
+    input=ET.tostring(preferences, encoding="utf-8", xml_declaration=True), check=True, timeout=20,
+)
+adb("shell", "am", "start", "-n", "com.plorigo.wain/com.wainhq.wain.MainActivity")
+if not find("Retry sending message", timeout=8):
+    tab("Tasks")
+    tap("Fix the login redirect loop")
+check(later, "the confirmed reply's duplicate recovery hid the later draft")
+(home / "cloud-delivery" / session / f"{messages[later]}.intent").write_text("accepted\n")
+tap("Retry sending message")
+if not find("Retry sending message", gone=True):
+    fail("the confirmed reply reappeared after clearing the later failure")
+
 print("FAILS", len(fails))
 sys.exit(1 if fails else 0)

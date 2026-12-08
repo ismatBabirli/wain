@@ -1625,6 +1625,10 @@ final class Store {
                     throw WainError("Update this server to switch a task to \(label).")
                 }
             }
+            if messageId != nil, agent == "opencode", var reply = cloud.replies[key] {
+                reply.phase = .dispatching
+                cloud.saveReply(key, reply)
+            }
             let outcome: SendOutcome = try await c.call("send_msg", picks.merging([
                 "sessionId": .string(to.id),
                 "prompt": .string(text),
@@ -1667,22 +1671,14 @@ final class Store {
 
     /// A queue entry can go away after failure, so check its matching receipt before retiring the draft.
     func reconcileCloudReplies(_ key: SessionKey) async {
-        for var reply in cloud.queuedReplies(key) {
+        for reply in cloud.queuedReplies(key) {
             do {
                 let outcome: CloudMessageStatus? = try await call(key.server, "cloud_task_message_status", [
                     "sessionId": .string(key.id), "messageId": .string(reply.id),
                 ])
                 guard !Task.isCancelled, outcome?.queued == nil,
                       cloud.queuedReplies(key).contains(where: { $0.id == reply.id }) else { continue }
-                let delivered = outcome != nil && outcome?.uncertain != true
-                if !delivered {
-                    reply.phase = .sendFailed
-                    cloud.recordFailure(key, reply)
-                } else if cloud.replies[key] == nil && reply.didWake {
-                    reply.phase = .sent
-                    cloud.saveReply(key, reply)
-                }
-                cloud.updateQueuedReply(key, id: reply.id)
+                cloud.reconcileQueuedReply(key, reply, delivered: outcome != nil && outcome?.uncertain != true)
             } catch { continue }
         }
     }

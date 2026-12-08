@@ -14,6 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -504,6 +505,34 @@ pub async fn upload_path(name: &str) -> Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+/// Gives a Cloud reply its own attachment bytes before any handoff can occur.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn snapshot_cloud_attachment(path: String) -> Result<String, String> {
+    async {
+        let path = Path::new(&path);
+        let name = path.file_name().and_then(|name| name.to_str()).context("not a file name")?;
+        let metadata = fs::metadata(path).await?;
+        anyhow::ensure!(metadata.is_file() && metadata.len() <= MAX_UPLOAD_BYTES, "not an uploadable file");
+        let source = fs::File::open(path).await?;
+        let snapshot = upload_path(name).await?;
+        let copied = async {
+            let mut target = fs::File::create(&snapshot).await?;
+            let size = tokio::io::copy(&mut source.take(MAX_UPLOAD_BYTES + 1), &mut target).await?;
+            anyhow::ensure!(size <= MAX_UPLOAD_BYTES, "attachment exceeds the upload limit");
+            target.sync_all().await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if copied.is_err() {
+            let _ = fs::remove_file(&snapshot).await;
+        }
+        copied?;
+        Ok(snapshot.to_string_lossy().into_owned())
+    }
+    .await
+    .map_err(|err: anyhow::Error| err.to_string())
+}
+
 /// `attachments/uploads`, the root every [`upload_path`] sits under.
 pub async fn uploads_dir() -> Result<PathBuf> {
     Ok(get_home_app_dir().await?.join("attachments").join("uploads"))
@@ -719,6 +748,23 @@ pub async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cloud_attachment_snapshot_keeps_original_bytes_after_source_replacement() {
+        let dir = std::env::temp_dir().join(format!("wain-cloud-attachment-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).await.unwrap();
+        let source = dir.join("evidence.txt");
+        fs::write(&source, b"before").await.unwrap();
+        let snapshot = PathBuf::from(snapshot_cloud_attachment(source.to_str().unwrap().into()).await.unwrap());
+        let replacement = dir.join("replacement.txt");
+        fs::write(&replacement, b"edited").await.unwrap();
+        fs::rename(replacement, source).await.unwrap();
+
+        assert_eq!(snapshot.file_name().unwrap(), "evidence.txt");
+        assert_eq!(fs::read(&snapshot).await.unwrap(), b"before");
+        fs::remove_dir_all(snapshot.parent().unwrap()).await.unwrap();
+        fs::remove_dir_all(dir).await.unwrap();
+    }
 
     /// Files outrank text, text outranks an image, and TIFF comes back as PNG.
     /// On a private pasteboard, so running it leaves the clipboard alone.

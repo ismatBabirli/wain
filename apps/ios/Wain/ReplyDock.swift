@@ -24,6 +24,11 @@ struct ReplyDock: View {
 
     private var item: SessionItem? { store.items[key] }
     private var busy: Bool { item?.busy ?? false }
+    private var dispatching: Bool { store.cloud.replies[key]?.phase == .dispatching }
+    private var sendingReply: Bool {
+        let phase = store.cloud.replies[key]?.phase
+        return sending || phase == .sending || phase == .waking || phase == .dispatching
+    }
     private var dictation: Dictation { Dictations.shared.state(key) }
     private var text: String { (store.drafts[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
     private var connected: Bool { store.serverState[key.server] == .connected }
@@ -35,7 +40,7 @@ struct ReplyDock: View {
     /// A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     private var asleep: Bool { cloud.flatMap { store.cloud.machines[$0] }.map { $0.phase != "awake" } ?? false }
     private var cloudMachine: CloudMachine? { cloud.flatMap { store.cloud.machines[$0] }.flatMap { $0.host == "cloud" ? $0 : nil } }
-    private var recovery: CloudReply? { store.cloud.failedReplies[key]?.first }
+    private var recovery: CloudReply? { store.cloud.recoveryReply(key) }
     private var cloudReply: CloudReply? {
         let active = store.cloud.replies[key]
         return active?.phase == .waking ? active : recovery ?? active
@@ -147,7 +152,7 @@ struct ReplyDock: View {
             }
         }
         .onChange(of: recovery?.id) { restoreRecoveryDraft() }
-        .onChange(of: sending) { restoreRecoveryDraft() }
+        .onChange(of: sendingReply) { restoreRecoveryDraft() }
         .task(id: connected) {
             guard connected else { return }
             while !Task.isCancelled {
@@ -207,7 +212,7 @@ struct ReplyDock: View {
             }
             if cloudMachine != nil { cloudNotice }
             Composer(draft: key, placeholder: busy ? "Queue a message" : asleep ? "Reply…" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
-                     busy: busy, sending: sending, wakeOnSend: asleep && cloudMachine != nil,
+                     busy: busy || dispatching, sending: sendingReply, wakeOnSend: asleep && cloudMachine != nil,
                      canSend: (connected || cloud != nil) && dictation == .idle, send: { send() },
                      stop: { Task { await store.interrupt(key) } }, assist: assist)
             .opacity(away ? 0.6 : 1)
@@ -259,7 +264,7 @@ struct ReplyDock: View {
                                 }
                             }
                             .frame(minHeight: 44)
-                            .disabled(action == "Retry" && sending)
+                            .disabled(action == "Retry" && sendingReply)
                             .accessibilityLabel(action == "Retry" ? "Retry sending message" : action)
                         }
                     }
@@ -420,14 +425,14 @@ struct ReplyDock: View {
     }
 
     private func restoreRecoveryDraft() {
-        if !sending, let recovery, store.drafts[key]?.isEmpty != false { store.drafts[key] = recovery.text }
+        if !sendingReply, let recovery, store.drafts[key]?.isEmpty != false { store.drafts[key] = recovery.text }
     }
 
     private func send(retry: CloudReply? = nil) {
         let original = retry ?? recovery.flatMap { $0.text == text ? $0 : nil }
         let words = original?.text ?? text
         // Spoken words still on their way would land after this send, as a reply of their own.
-        guard !words.isEmpty, !sending, dictation == .idle else { return }
+        guard !words.isEmpty, !sendingReply, dictation == .idle else { return }
         sending = true
         failed = nil
         let reply = original ?? ((cloudMachine != nil || recovery != nil)

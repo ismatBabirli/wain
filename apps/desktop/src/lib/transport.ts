@@ -235,6 +235,7 @@ export const APP_COMMANDS = new Set([
   "save_cloud_transcript",
   "cloud_transcript",
   "paste_attachments",
+  "snapshot_cloud_attachment",
   "pick_paths",
   "read_file",
   "browser_open",

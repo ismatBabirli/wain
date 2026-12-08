@@ -6648,11 +6648,19 @@ mod tests {
 
     #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
     #[tokio::test]
-    async fn stop_unblocks_opencode_before_waiting_for_the_session_slot() {
+    async fn stop_unblocks_an_idle_opencode_send_before_waiting_for_the_session_slot() {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
         let session = Uuid::new_v4().to_string();
         let id = Uuid::new_v4();
+        let dir = std::env::temp_dir();
+        let cwd = dir.to_str().unwrap();
+        let item = SessionIndexItem::new(
+            &session, Harness::OpenCode, cwd, cwd, None, None, "Idle Cloud reply",
+            ModelId::new(""), None, ApprovalPolicy::default(), false, None,
+        );
+        assert_eq!(item.status, SessionStatus::Idle);
+        crate::store::append_session_index_item(item).await.unwrap();
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "dd bs=1 count=1 of=/dev/null 2>/dev/null; printf 'blocked\n'; exec sleep 30"])
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
@@ -6674,6 +6682,7 @@ mod tests {
         let stop = async {
             let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
             assert_eq!(stdout.next_line().await.unwrap().as_deref(), Some("blocked"));
+            assert_eq!(get_session_index_item(&session).await.unwrap().unwrap().status, SessionStatus::Idle);
             let stop = crate::bots::reader_did(&session, Some(crate::bots::Act::Stopped), &sink, manager.interrupt(&session, &sink));
             tokio::time::timeout(Duration::from_secs(1), stop).await.unwrap().unwrap();
         };
@@ -6682,6 +6691,7 @@ mod tests {
         let receipt = crate::cloud_pause::receipt(&session, id).await.unwrap().unwrap();
         assert_eq!(serde_json::to_value(receipt).unwrap()["uncertain"], true);
         assert!(crate::cloud_pause::deliver(&session, id, async { panic!("an uncertain message cannot be written again") }).await.is_err());
+        crate::store::delete_session(&session).await.unwrap();
     }
 
     #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
