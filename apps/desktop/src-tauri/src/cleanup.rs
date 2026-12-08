@@ -20,7 +20,7 @@ use std::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
     sync::{watch, Mutex, MutexGuard},
 };
@@ -41,6 +41,8 @@ const AUTO_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// A first pass waits a little, so it never competes with launch.
 const AUTO_FIRST: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+const REMOVAL_GRACE: Duration = Duration::from_secs(5);
+const REMOVAL_REAP: Duration = Duration::from_secs(2);
 
 /// Cache directories that can always be rebuilt. Only these names, inside a
 /// Wain worktree, so an unrelated `target/` somewhere else is out of reach.
@@ -174,6 +176,7 @@ struct Scans {
     files: Mutex<()>,
     removals: Mutex<()>,
     stopping: AtomicBool,
+    abort_removal: watch::Sender<bool>,
 }
 
 static SCANS: LazyLock<Arc<Scans>> = LazyLock::new(|| Arc::new(Scans::new()));
@@ -186,6 +189,7 @@ impl Scans {
             files: Mutex::new(()),
             removals: Mutex::new(()),
             stopping: AtomicBool::new(false),
+            abort_removal: watch::Sender::new(false),
         }
     }
 
@@ -239,7 +243,15 @@ impl Scans {
 
     async fn stop_removals(&self) {
         self.stopping.store(true, Ordering::Release);
-        let _active = self.removals.lock().await;
+        if tokio::time::timeout(REMOVAL_GRACE, self.removals.lock()).await.is_err() {
+            self.abort_removal.send_replace(true);
+            let _active = tokio::time::timeout(REMOVAL_REAP, self.removals.lock()).await;
+        }
+    }
+
+    async fn removal_cancelled(&self) {
+        let mut abort = self.abort_removal.subscribe();
+        let _ = abort.wait_for(|requested| *requested).await;
     }
 }
 
@@ -540,14 +552,16 @@ struct Reading {
     readable: bool,
 }
 
-/// One `git` call that reports failure instead of swallowing it.
+/// Storage needs Git's own view of disk without waiting on a configured filesystem monitor.
 async fn git_out(cwd: &Path, args: &[&str]) -> Result<String> {
     let out = tokio::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
         .output()
         .await?;
     if !out.status.success() {
@@ -929,46 +943,60 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
             .ok_or_else(|| anyhow::anyhow!("The worktree could not be identified"))?,
     };
     let tree = Path::new(&worktree.path);
-    anyhow::ensure!(same_directory(item) && same_directory(worktree), "The directory changed after the scan");
-    let projects = crate::projects::read_projects().await
-        .map_err(|_| anyhow::anyhow!("The project list could not be read"))?;
-    anyhow::ensure!(projects.iter().any(|p| p.path == item.project), "The project is no longer attached");
     let project = Path::new(&item.project);
-    anyhow::ensure!(tree.parent() == Some(git::worktrees_dir(project).as_path()), "The worktree is outside Wain's managed directory");
-    if item.kind == CleanupKind::Worktree {
-        let dir = tree.to_path_buf();
-        let last_used = tokio::task::spawn_blocking(move || dir_stats(&dir)).await?
-            .and_then(|(_, newest)| newest);
-        let policy = cleanup_settings().await;
-        anyhow::ensure!(!automatic || policy.auto, "Automatic cleanup is off");
-        anyhow::ensure!(last_used.and_then(|time| time.elapsed().ok())
-            .is_some_and(|age| age >= days(policy.retention_days)), "Last use is unknown or inside the retention period");
-    }
-    let reading = read_tree(project, tree).await;
-    anyhow::ensure!(reading.registered && reading.readable, "The worktree's safety could not be established");
-    let sessions = cleanup_sessions().await?;
-    let ours: Vec<_> = sessions.iter().filter(|s| belongs_to(s, &worktree.project, &worktree.name, &worktree.path)).collect();
-    match item.kind {
-        CleanupKind::Worktree => {
-            anyhow::ensure!(ours.is_empty(), "A session uses or can resume this worktree");
-            anyhow::ensure!(reading.blocked_by.is_none(), "The worktree is locked or in use");
-            anyhow::ensure!(reading.changed == 0, "It has local changes or untracked files");
-            anyhow::ensure!(reading.unpushed == 0, "It has commits only it holds");
-            anyhow::ensure!(!cache_paths(tree).iter().any(|c| c.file_name().is_some_and(|n| n == "target")
-                && cargo_lock_held(c)), "A cargo build is running");
-            if automatic {
-                anyhow::ensure!(cleanup_settings().await.auto, "Automatic cleanup is off");
+    let checks = async {
+        anyhow::ensure!(same_directory(item) && same_directory(worktree), "The directory changed after the scan");
+        let projects = crate::projects::read_projects().await
+            .map_err(|_| anyhow::anyhow!("The project list could not be read"))?;
+        anyhow::ensure!(projects.iter().any(|p| p.path == item.project), "The project is no longer attached");
+        anyhow::ensure!(tree.parent() == Some(git::worktrees_dir(project).as_path()), "The worktree is outside Wain's managed directory");
+        if item.kind == CleanupKind::Worktree {
+            let dir = tree.to_path_buf();
+            let last_used = tokio::task::spawn_blocking(move || dir_stats(&dir)).await?
+                .and_then(|(_, newest)| newest);
+            let policy = cleanup_settings().await;
+            anyhow::ensure!(!automatic || policy.auto, "Automatic cleanup is off");
+            anyhow::ensure!(last_used.and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age >= days(policy.retention_days)), "Last use is unknown or inside the retention period");
+        }
+        let reading = read_tree(project, tree).await;
+        anyhow::ensure!(reading.registered && reading.readable, "The worktree's safety could not be established");
+        let sessions = cleanup_sessions().await?;
+        let ours: Vec<_> = sessions.iter().filter(|s| belongs_to(s, &worktree.project, &worktree.name, &worktree.path)).collect();
+        match item.kind {
+            CleanupKind::Worktree => {
+                anyhow::ensure!(ours.is_empty(), "A session uses or can resume this worktree");
+                anyhow::ensure!(reading.blocked_by.is_none(), "The worktree is locked or in use");
+                anyhow::ensure!(reading.changed == 0, "It has local changes or untracked files");
+                anyhow::ensure!(reading.unpushed == 0, "It has commits only it holds");
+                anyhow::ensure!(!cache_paths(tree).iter().any(|c| c.file_name().is_some_and(|n| n == "target")
+                    && cargo_lock_held(c)), "A cargo build is running");
+                if automatic {
+                    anyhow::ensure!(cleanup_settings().await.auto, "Automatic cleanup is off");
+                }
             }
-            remove_checked_worktree(project, worktree, &reading).await?;
+            CleanupKind::BuildCache => {
+                anyhow::ensure!(path.file_name().and_then(|n| n.to_str()).is_some_and(|name| CACHE_DIRS.contains(&name)),
+                    "The directory is outside the recognized cache list");
+                let (safe, reason) = cache_safety(path, tree, &ours, &reading).await;
+                anyhow::ensure!(safe, "{reason}");
+                anyhow::ensure!(same_directory(item) && same_directory(worktree), "The cache or its worktree changed after the scan");
+            }
         }
-        CleanupKind::BuildCache => {
-            anyhow::ensure!(path.file_name().and_then(|n| n.to_str()).is_some_and(|name| CACHE_DIRS.contains(&name)),
-                "The directory is outside the recognized cache list");
-            let (safe, reason) = cache_safety(path, tree, &ours, &reading).await;
-            anyhow::ensure!(safe, "{reason}");
-            anyhow::ensure!(same_directory(item) && same_directory(worktree), "The cache or its worktree changed after the scan");
-            tokio::fs::remove_dir_all(path).await?;
-        }
+        Ok::<_, anyhow::Error>(reading)
+    };
+    let reading = tokio::select! {
+        biased;
+        _ = SCANS.removal_cancelled() => anyhow::bail!("Cleanup stopped for Wain shutdown"),
+        checked = checks => checked?,
+    };
+    match item.kind {
+        CleanupKind::Worktree => remove_checked_worktree(project, worktree, &reading).await?,
+        CleanupKind::BuildCache => tokio::select! {
+            biased;
+            _ = SCANS.removal_cancelled() => anyhow::bail!("Cleanup stopped for Wain shutdown"),
+            removed = tokio::fs::remove_dir_all(path) => removed?,
+        },
     }
     Ok(())
 }
@@ -977,14 +1005,46 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
 async fn remove_checked_worktree(project: &Path, worktree: &CleanupItem, reading: &Reading) -> Result<()> {
     let path = worktree.path.as_str();
     let tree = Path::new(path);
-    let lock = HeadLock::acquire(tree, &reading.head).await?;
+    let lock = tokio::select! {
+        biased;
+        _ = SCANS.removal_cancelled() => anyhow::bail!("Cleanup stopped for Wain shutdown"),
+        lock = HeadLock::acquire(tree, &reading.head) => lock?,
+    };
     let result = if same_directory(worktree) {
-        git_out(project, &["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", path]).await
+        let removed = tokio::process::Command::new("git").arg("-C").arg(project)
+            .args(["-c", "status.showUntrackedFiles=normal", "-c", "core.fsmonitor=false", "worktree", "remove", "--", path])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
+            .kill_on_drop(true).spawn();
+        match removed {
+            Ok(child) => wait_for_git_removal(child, &SCANS).await,
+            Err(error) => Err(error.into()),
+        }
     } else {
         Err(anyhow::anyhow!("The worktree changed after the scan"))
     };
     lock.release().await;
-    result.map(|_| ())
+    result
+}
+
+async fn wait_for_git_removal(mut child: Child, scans: &Scans) -> Result<()> {
+    let mut stderr = child.stderr.take().expect("piped Git stderr");
+    let errors = tokio::spawn(async move {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text).await;
+        text
+    });
+    let status = tokio::select! {
+        biased;
+        _ = scans.removal_cancelled() => {
+            let _ = child.kill().await;
+            errors.abort();
+            anyhow::bail!("Cleanup stopped for Wain shutdown");
+        }
+        status = child.wait() => status?,
+    };
+    let errors = errors.await.unwrap_or_default();
+    anyhow::ensure!(status.success(), "git worktree remove failed: {}", String::from_utf8_lossy(&errors).trim());
+    Ok(())
 }
 
 struct HeadLock {
@@ -1202,6 +1262,30 @@ mod tests {
         assert!(!shutdown.is_finished());
         drop(removal);
         shutdown.await.unwrap();
+        assert!(scans.begin_removal().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_reaps_a_stalled_git_removal() {
+        let scans = Arc::new(Scans::new());
+        let (ready, running) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn({
+            let scans = scans.clone();
+            async move {
+                let _removal = scans.begin_removal().unwrap();
+                let child = tokio::process::Command::new("sleep").arg("30")
+                    .stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+                let pid = child.id().unwrap();
+                ready.send(()).unwrap();
+                let stopped = wait_for_git_removal(child, &scans).await.unwrap_err();
+                assert!(stopped.to_string().contains("Cleanup stopped"));
+                assert!(!crate::platform::pid_alive(pid));
+            }
+        });
+        running.await.unwrap();
+        scans.stop_removals().await;
+        cleanup.await.unwrap();
         assert!(scans.begin_removal().is_err());
     }
 
