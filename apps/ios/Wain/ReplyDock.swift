@@ -142,6 +142,13 @@ struct ReplyDock: View {
                 store.drafts[key] = pending.text
             }
         }
+        .task(id: connected) {
+            guard connected else { return }
+            while !Task.isCancelled {
+                await store.reconcileCloudReplies(key)
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
         .task(id: "\(harness)|\(connected)") {
             guard connected, !harness.isEmpty else { return }
             let read: [Model]? = try? await store.call(key.server, "list_models", ["harness": .string(harness)])
@@ -427,7 +434,8 @@ struct ReplyDock: View {
                 // Only if untouched meanwhile: words added while the send was out were never sent.
                 if store.drafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines) == words { store.drafts[key] = nil }
                 if reply != nil {
-                    if var current = store.cloud.replies[key], current.didWake {
+                    let held = store.cloud.queuedReplies(key).contains { $0.id == reply?.id }
+                    if var current = store.cloud.replies[key], current.didWake && !held {
                         current.phase = .sent
                         store.cloud.saveReply(key, current)
                     } else { store.cloud.saveReply(key, nil) }

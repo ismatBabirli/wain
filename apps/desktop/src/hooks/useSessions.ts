@@ -1014,7 +1014,7 @@ const handleSendMsg = async (
   // its prompt already exist here, and only the start runs again.
   retryOf: string | null = null,
   warmId?: string,
-  cloudReply?: { id: string; stage: (phase: CloudReplyPhase) => void },
+  cloudReply?: { id: string; stage: (phase: CloudReplyPhase) => void; queued: () => void },
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -1416,11 +1416,12 @@ const handleSendMsg = async (
     }
 
     if (outcome.queued) {
+      cloudReply?.queued();
       const queued = outcome.queued;
       // The prompt is held, and the queue draws its own pending row — so the
       // provisional would be that sentence on screen twice.
       dropProvisional(sessionId, provisional);
-      setQueuedBySession((prev) => ({
+      if (!cloudReply) setQueuedBySession((prev) => ({
         ...prev,
         // By id: the server's `queue_changed` usually lands before this reply.
         [sessionId]: [

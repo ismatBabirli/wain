@@ -494,6 +494,10 @@ type SweptRow = Row & { lastSeenAt: Date | null; wokeAt: Date | null };
 
 /// [`sweep`] for one row at `provider`, `m` its machine where the list has it.
 async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefined, now: number) {
+  // Confirm a missing listing for a machine whose stop the provider may still be processing.
+  if (!m && (row.pausedFor === "manual_pending" || row.pausedFor === "manual_failed")) {
+    m = (await provider.get(row.providerId!)) ?? undefined;
+  }
   if (!m) {
     console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
     await settleSweptRow(row, row.saved?.ready ? "saved" : "deleted");
@@ -562,7 +566,7 @@ async function settleSweptRow(row: SweptRow, state: "paused" | "saved" | "delete
          "pausedFor" = case when $2 = 'paused' then 'silent' else "pausedFor" end,
          "idleSince" = case when $2 = 'paused' then coalesce("idleSince", now()) else "idleSince" end
          where id = $1 and state = $3 and "providerId" = $4 and "pausedFor" is not distinct from $5
-           and ("pausedFor" is null or "pausedFor" not in ('manual_pending', 'manual_failed'))
+           and ($2 <> 'paused' or "pausedFor" is null or "pausedFor" not in ('manual_pending', 'manual_failed'))
          returning id
      ), closed as (
        update machine_run set "endedAt" = greatest("startedAt", coalesce("lastSeenAt", "startedAt")) from settled

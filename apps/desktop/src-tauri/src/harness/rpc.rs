@@ -26,6 +26,18 @@ use tokio::{
 
 pub(crate) type WriteLog = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
+/// The request may already have been accepted when its response goes missing.
+#[derive(Debug)]
+pub(crate) struct ReplyMissing;
+
+impl Display for ReplyMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the agent did not acknowledge the request")
+    }
+}
+
+impl std::error::Error for ReplyMissing {}
+
 /// A recoverable send records its intent before writing and cancels it on a known failure.
 pub struct WriteJournal {
     pub prepare: WriteLog,
@@ -215,12 +227,12 @@ impl<K: Eq + Hash, E: Display> Pending<K, E> {
             Ok(Ok(Err(err))) => bail!("{what} failed: {err}"),
             // The sender was dropped without answering: the read loop reached
             // the end of the child's output and called `fail_all`.
-            Ok(Err(_)) => bail!("{what} was never answered — {who} exited"),
+            Ok(Err(_)) => Err(anyhow::Error::new(ReplyMissing).context(format!("{what} was never answered — {who} exited"))),
             // Giving up on the answer has to give up the slot too, or an
             // unresponsive child leaks one entry per attempt.
             Err(_) => {
                 self.forget(id);
-                bail!("{what} went unanswered for {}s", timeout.as_secs())
+                Err(anyhow::Error::new(ReplyMissing).context(format!("{what} went unanswered for {}s", timeout.as_secs())))
             }
         }
     }
@@ -254,5 +266,6 @@ mod tests {
         .expect("the wait ended at once")
         .unwrap_err();
         assert!(err.to_string().contains("the agent exited"), "{err}");
+        assert!(err.is::<ReplyMissing>());
     }
 }

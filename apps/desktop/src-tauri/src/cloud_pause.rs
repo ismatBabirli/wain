@@ -5,14 +5,17 @@ use std::{
     collections::BTreeMap,
     future::Future,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex as SyncMutex,
+    },
     time::Duration,
 };
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
 use crate::{
-    session::{manager, SendOutcome},
+    session::{manager, QueuedMessage, SendOutcome},
     sink::Sink,
     store,
 };
@@ -20,7 +23,13 @@ use crate::{
 const STATE_FILE: &str = "cloud-pause.json";
 static PAUSE: RwLock<Option<Request>> = RwLock::const_new(None);
 static HOLD: AtomicBool = AtomicBool::new(false);
-static DELIVERY: Mutex<BTreeMap<(String, Uuid), serde_json::Value>> = Mutex::const_new(BTreeMap::new());
+static DELIVERY: Mutex<BTreeMap<(String, Uuid), serde_json::Value>> =
+    Mutex::const_new(BTreeMap::new());
+static DRAINING: SyncMutex<BTreeMap<(String, String), QueuedMessage>> =
+    SyncMutex::new(BTreeMap::new());
+const PREPARED: &[u8] = b"pending\n";
+const WRITING: &[u8] = b"writing\n";
+const ACCEPTED: &[u8] = b"accepted\n";
 tokio::task_local! {
     static MESSAGE: Delivery;
     static CLIENT_SEND: ();
@@ -51,7 +60,7 @@ pub(crate) fn message_id(session: &str) -> Option<String> {
 }
 
 /// Records acceptance of this dispatch, independently of what else a batch drained.
-pub(crate) fn accepted(session: &str, id: &str) {
+fn accepted(session: &str, id: &str) {
     let _ = MESSAGE.try_with(|message| {
         if message.session == session && message.id == id {
             message.accepted.set(true);
@@ -59,9 +68,98 @@ pub(crate) fn accepted(session: &str, id: &str) {
     });
 }
 
+/// Keeps the matching queue entry visible while it is off disk for dispatch.
+pub(crate) fn draining(session: &str, batch: &[QueuedMessage]) -> Draining {
+    let mut active = DRAINING.lock().unwrap();
+    let keys = batch
+        .iter()
+        .map(|message| {
+            let key = (session.to_owned(), message.id.clone());
+            active.insert(key.clone(), message.clone());
+            key
+        })
+        .collect();
+    Draining(keys)
+}
+
+pub(crate) struct Draining(Vec<(String, String)>);
+
+impl Drop for Draining {
+    fn drop(&mut self) {
+        let mut active = DRAINING.lock().unwrap();
+        for key in &self.0 {
+            active.remove(key);
+        }
+    }
+}
+
+pub(crate) struct Handoff {
+    session: String,
+    id: String,
+    intent: std::path::PathBuf,
+}
+
+impl Handoff {
+    /// Identifies an app's retryable reply even when the read loop flushes it later.
+    pub(crate) async fn find(session: &str, id: &str) -> Result<Option<Self>> {
+        let (Ok(session_uuid), Ok(uuid)) = (Uuid::parse_str(session), Uuid::parse_str(id)) else {
+            return Ok(None);
+        };
+        let intent = store::get_home_app_dir()
+            .await?
+            .join("cloud-delivery")
+            .join(session_uuid.to_string())
+            .join(uuid.to_string())
+            .with_extension("intent");
+        if !tokio::fs::try_exists(&intent).await? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            session: session.to_owned(),
+            id: id.to_owned(),
+            intent,
+        }))
+    }
+
+    /// The prepared phase is safe to retry after a restart. The write phase needs evidence.
+    pub(crate) async fn begin(&self) -> Result<()> {
+        if read_delivery_file(&self.intent).await?.as_deref() != Some(PREPARED) {
+            bail!("This Cloud message already has a handoff record.");
+        }
+        write_intent(&self.intent, WRITING).await
+    }
+
+    /// Only acceptance at the transport boundary can confirm a matching message.
+    pub(crate) async fn finish(&self, result: &Result<()>) {
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<crate::harness::rpc::ReplyMissing>())
+        {
+            return;
+        }
+        let sent = result.is_ok();
+        if sent {
+            accepted(&self.session, &self.id);
+        }
+        if let Err(error) = write_intent(&self.intent, if sent { ACCEPTED } else { PREPARED }).await
+        {
+            eprintln!("[cloud delivery handoff] {error:#}");
+        }
+    }
+}
+
+async fn write_intent(path: &Path, state: &'static [u8]) -> Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || store::write_private_atomic(&path, state)).await??;
+    Ok(())
+}
+
 /// A dispatch can succeed even when later bookkeeping fails.
 pub(crate) fn was_accepted() -> bool {
-    MESSAGE.try_with(|message| message.accepted.get()).unwrap_or(false)
+    MESSAGE
+        .try_with(|message| message.accepted.get())
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -153,7 +251,10 @@ pub(crate) async fn before_send(user_send: bool) -> Result<SendGuard> {
             if state.is_none() {
                 return Ok(SendGuard(RwLockWriteGuard::downgrade(state)));
             }
-            if state.as_ref().is_some_and(|r| r.id == id && (status == "resumed" || r.phase == phase)) {
+            if state
+                .as_ref()
+                .is_some_and(|r| r.id == id && (status == "resumed" || r.phase == phase))
+            {
                 save(None).await?;
                 *state = None;
                 HOLD.store(false, Ordering::Release);
@@ -280,34 +381,75 @@ async fn lookup(
     id: Uuid,
     path: &Path,
 ) -> Result<Option<SendOutcome>> {
-    if let Some(value) = recent.get(&(session.to_owned(), id)) {
-        return current_receipt(session, id, serde_json::from_value(value.clone())?).await.map(Some);
+    let saved: Option<SendOutcome> = match recent.get(&(session.to_owned(), id)) {
+        Some(value) => Some(serde_json::from_value(value.clone())?),
+        None => match read_delivery_file(path).await? {
+            Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+            None => None,
+        },
+    };
+    if let Some(outcome) = saved.filter(|outcome| outcome.queued.is_none()) {
+        return current_receipt(session, outcome).await.map(Some);
     }
-    match tokio::fs::read(path).await {
-        Ok(bytes) => return current_receipt(session, id, serde_json::from_slice(&bytes)?).await.map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-        Err(e) => return Err(e.into()),
-    }
-    if !tokio::fs::try_exists(path.with_extension("intent")).await? {
+    let marker = path.with_extension("intent");
+    if !tokio::fs::try_exists(&marker).await? {
         return Ok(None);
     }
-
     let id = id.to_string();
-    let events = store::list_session_events(session).await?;
-    let handed = events.iter().any(|event| event.id == id && matches!(event.payload, crate::events::AgentEventPayload::UserMessage { .. }));
-    let queued = crate::session::persisted_message(session, &id).await?;
-    if handed || queued.is_some() {
-        let issues = store::get_session_index_item(session).await?.map(|item| item.issues).unwrap_or_default();
-        return Ok(Some(SendOutcome { queued, issues, ..Default::default() }));
+    let queued = crate::session::persisted_message(session, &id)
+        .await?
+        .or_else(|| {
+            DRAINING
+                .lock()
+                .unwrap()
+                .get(&(session.to_owned(), id.clone()))
+                .cloned()
+        });
+    let phase = read_delivery_file(&marker).await?;
+    if phase.as_deref() == Some(ACCEPTED) {
+        return current_receipt(session, SendOutcome::default())
+            .await
+            .map(Some);
     }
-    bail!("The Cloud machine could not confirm this message's delivery. Your draft is still here.")
+    if let Some(queued) = queued {
+        return current_receipt(
+            session,
+            SendOutcome {
+                queued: Some(queued),
+                ..Default::default()
+            },
+        )
+        .await
+        .map(Some);
+    }
+    if phase.as_deref() == Some(WRITING) {
+        // The receipt may have failed after dispatch, so recover from the matching transcript event.
+        let events = store::list_session_events(session).await?;
+        if events.iter().any(|event| {
+            event.id == id
+                && matches!(
+                    event.payload,
+                    crate::events::AgentEventPayload::UserMessage { .. }
+                )
+        }) {
+            return current_receipt(session, SendOutcome::default())
+                .await
+                .map(Some);
+        }
+        bail!("The Cloud machine could not confirm this message's delivery. Your draft is still here.");
+    }
+    Ok(None)
 }
 
-/// Replay acknowledges the original send without putting an old queue row back on screen.
-async fn current_receipt(session: &str, id: Uuid, mut outcome: SendOutcome) -> Result<SendOutcome> {
-    if outcome.queued.is_some() {
-        outcome.queued = crate::session::persisted_message(session, &id.to_string()).await?;
+async fn read_delivery_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
+}
+
+async fn current_receipt(session: &str, mut outcome: SendOutcome) -> Result<SendOutcome> {
     if let Some(item) = store::get_session_index_item(session).await? {
         outcome.issues = item.issues;
     }
@@ -363,23 +505,30 @@ pub(crate) async fn deliver(
     if let Some(outcome) = lookup(&recent, session, id, &path).await? {
         return Ok(outcome);
     }
-    // A message can reach the child even if the command loses its connection or cannot save its receipt.
     let intent = path.with_extension("intent");
-    let marker = intent.clone();
-    tokio::task::spawn_blocking(move || store::write_private_atomic(&marker, b"pending\n")).await??;
-    let message = Delivery { session: session.to_owned(), id: id.to_string(), accepted: Cell::new(false) };
-    let (outcome, accepted) = MESSAGE.scope(message, async { (send.await, was_accepted()) }).await;
+    write_intent(&intent, PREPARED).await?;
+    let message = Delivery {
+        session: session.to_owned(),
+        id: id.to_string(),
+        accepted: Cell::new(false),
+    };
+    let (outcome, accepted) = MESSAGE
+        .scope(message, async { (send.await, was_accepted()) })
+        .await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) if accepted => {
             eprintln!("[cloud delivery] {error:#}");
             SendOutcome::default()
         }
-        Err(error) => {
-            tokio::fs::remove_file(&intent).await?;
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
+    if outcome.queued.is_some() {
+        return Ok(outcome);
+    }
+    if !accepted {
+        bail!("The Cloud machine could not confirm this message's delivery. Your draft is still here.");
+    }
     let value = serde_json::to_value(&outcome)?;
     if let Err(error) = store::write_atomic(&path, serde_json::to_vec(&value)?).await {
         eprintln!("[cloud delivery receipt] {error:#}");

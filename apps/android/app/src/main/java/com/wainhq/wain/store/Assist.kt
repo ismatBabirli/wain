@@ -25,6 +25,7 @@ fun Store.cancelQueued(key: SessionKey, done: () -> Unit = {}) {
                 queued.remove(key)
             } else {
                 queued[key] = queued[key].orEmpty().filter { it.id != cancelled.id }
+                updateQueuedCloudReply(key, cancelled.id)
                 val before = drafts[key].orEmpty()
                 drafts[key] = if (before.isBlank()) cancelled.text else "$before\n${cancelled.text}"
             }

@@ -4574,6 +4574,8 @@ struct PromptDelivery {
     runs: bool,
     event_id: String,
     pending_event: Option<AgentEvent>,
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    handoff: Option<crate::cloud_pause::Handoff>,
 }
 
 fn delivery_id(session_id: &str) -> Option<String> {
@@ -4581,11 +4583,6 @@ fn delivery_id(session_id: &str) -> Option<String> {
     return crate::cloud_pause::message_id(session_id);
     #[cfg(not(any(feature = "serve", feature = "desktop")))]
     None
-}
-
-fn accept_cloud_handoff(_session: &str, _id: &str) {
-    #[cfg(any(feature = "serve", feature = "desktop"))]
-    crate::cloud_pause::accepted(_session, _id);
 }
 
 /// A flush can send an older message even when the reply that triggered it fails.
@@ -4638,7 +4635,15 @@ async fn deliver_prompt(
     // Ahead of the event, because it is what decides the event's own text:
     // a non-image attachment becomes an `@path` mention on the prompt, and
     // the transcript has to show what the model was actually given.
-    let identified_send = message_id.as_ref().is_some_and(|id| delivery_id(session_id).as_ref() == Some(id));
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    let handoff = match &message_id {
+        Some(id) => crate::cloud_pause::Handoff::find(session_id, id).await?,
+        None => None,
+    };
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    let identified_send = handoff.is_some();
+    #[cfg(not(any(feature = "serve", feature = "desktop")))]
+    let identified_send = false;
     let prepared = attachments::prepare(session_id, prompt, attachment_paths, harness, identified_send).await?;
     let text = prepared.text;
     // A bot chat taking over from another agent: the conversation so far goes
@@ -4772,7 +4777,11 @@ async fn deliver_prompt(
         record_prompt(session_id, agent_event.clone(), counter, app).await?;
     }
 
-    let mut delivery_result = PromptDelivery { text: given, runs: true, event_id, pending_event: None };
+    let mut delivery_result = PromptDelivery {
+        text: given, runs: true, event_id, pending_event: None,
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        handoff,
+    };
     let given = &delivery_result.text;
 
     // Logged, not sent: the caller holds the text and opens the turn itself.
@@ -4784,7 +4793,12 @@ async fn deliver_prompt(
         return Ok(delivery_result);
     }
 
-    async {
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if let Some(handoff) = &delivery_result.handoff {
+        handoff.begin().await?;
+    }
+
+    let sent = async {
         // Codex's and fx's compactions open a turn of their own, closed as any
         // other. pi's opens none, and [`Session::send_msg`] runs it as the turn
         // that send opens, off the session's lock.
@@ -4891,9 +4905,13 @@ async fn deliver_prompt(
         handover.sent();
         Ok::<_, anyhow::Error>(())
     }
-    .await?;
+    .await;
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if let Some(handoff) = &delivery_result.handoff {
+        handoff.finish(&sent).await;
+    }
+    sent?;
     if identified_send {
-        accept_cloud_handoff(session_id, &delivery_result.event_id);
         if let Err(error) = record_prompt(session_id, agent_event, counter, app).await {
             eprintln!("[cloud delivery] {error:#}");
         }
@@ -5769,14 +5787,15 @@ async fn flush_queued_admitted(
     // Every other transport takes the whole batch at a boundary. Drained under
     // one lock so a cancel arriving mid-flush either takes a message back before
     // any of this or finds nothing — never races a half-written batch.
-    let batch: Vec<QueuedMessage> = {
-        let mut held = queued.lock().await;
-        if held.is_empty() {
-            return;
-        }
-        save_queue(session_id, &[]);
-        std::mem::take(&mut *held)
-    };
+    let mut held = queued.lock().await;
+    if held.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(&mut *held);
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    let _draining = crate::cloud_pause::draining(session_id, &batch);
+    save_queue(session_id, &[]);
+    drop(held);
 
     let mut delivered = 0;
     deliver_batch(
@@ -5840,9 +5859,9 @@ async fn flush_one_per_turn(
     app: &Sink,
 ) {
     loop {
+        let mut tracker = status.lock().await;
+        let mut held = queued.lock().await;
         let (batch, deferred) = {
-            let mut tracker = status.lock().await;
-            let mut held = queued.lock().await;
             let batch = std::mem::take(&mut *held);
             // Nothing to hand over: the whole queue failed to send, or a cancel
             // emptied it. Give the reserved turn back under both locks, or the
@@ -5857,7 +5876,6 @@ async fn flush_one_per_turn(
                 }
                 return;
             }
-            save_queue(session_id, &[]);
             // Under the queue lock with the batch: a send defers before it
             // enqueues, so every prompt drained here has its settings here too.
             let deferred = match transport {
@@ -5866,6 +5884,11 @@ async fn flush_one_per_turn(
             };
             (batch, deferred)
         };
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        let _draining = crate::cloud_pause::draining(session_id, &batch);
+        save_queue(session_id, &[]);
+        drop(held);
+        drop(tracker);
 
         // Off the read loop: `ingest` spawns every fx flush.
         if let (Some(controls), Transport::Fx(fx)) = (deferred, transport) {
@@ -5877,9 +5900,7 @@ async fn flush_one_per_turn(
         // draws what the reader typed, separately, in the order they typed it.
         // The text comes back prepared — a non-image attachment is an `@path` on
         // it by now — which is what may be joined.
-        let mut texts = Vec::new();
-        let mut message_ids = Vec::new();
-        let mut pending_events = Vec::new();
+        let mut prepared = Vec::new();
         for message in batch {
             match deliver_prompt(
                 session_id,
@@ -5901,14 +5922,7 @@ async fn flush_one_per_turn(
             )
             .await
             {
-                Ok(delivery) => {
-                    texts.push(delivery.text);
-                    if let Some(event) = delivery.pending_event {
-                        pending_events.push(event);
-                    } else {
-                        message_ids.push(delivery.event_id);
-                    }
-                }
+                Ok(delivery) => prepared.push(delivery),
                 Err(err) => {
                     eprintln!("[queued flush err] {err}");
                     report_send_failure(session_id, harness, &err.to_string(), seq, app)
@@ -5918,7 +5932,7 @@ async fn flush_one_per_turn(
         }
         publish_queue(session_id, queued, app).await;
 
-        if texts.is_empty() {
+        if prepared.is_empty() {
             continue;
         }
 
@@ -5927,15 +5941,36 @@ async fn flush_one_per_turn(
         // batch's; on failure every message is already on screen and in the log,
         // so the sentence saying why is the only thing still owing.
         let mut handover = HandoverGuard { session_id, text: take_hidden(session_id).await, ask: false };
-        let joined = texts.join("\n\n");
+        let mut ready = Vec::with_capacity(prepared.len());
+        for delivery in prepared {
+            #[cfg(any(feature = "serve", feature = "desktop"))]
+            if let Some(handoff) = &delivery.handoff {
+                if let Err(error) = handoff.begin().await {
+                    report_send_failure(session_id, harness, &error.to_string(), seq, app).await;
+                    continue;
+                }
+            }
+            ready.push(delivery);
+        }
+        if ready.is_empty() {
+            continue;
+        }
+        let joined = ready.iter().map(|delivery| delivery.text.as_str()).collect::<Vec<_>>().join("\n\n");
         let given = lead_in_around(handover.text.as_deref(), &joined, joined.starts_with('/'));
+        let message_ids = ready.iter().filter(|delivery| delivery.pending_event.is_none())
+            .map(|delivery| delivery.event_id.clone()).collect();
         let journal = queued_handoff_journal(session_id, harness, message_ids, seq);
         if let Some(sent) = transport.open_turn(&given, &[], Some(journal)).await {
+            #[cfg(any(feature = "serve", feature = "desktop"))]
+            for delivery in &ready {
+                if let Some(handoff) = &delivery.handoff {
+                    handoff.finish(&sent).await;
+                }
+            }
             match sent {
                 Ok(()) => {
                     handover.sent();
-                    for event in pending_events {
-                        accept_cloud_handoff(session_id, &event.id);
+                    for event in ready.into_iter().filter_map(|delivery| delivery.pending_event) {
                         if let Err(error) = record_prompt(session_id, event, seq, app).await {
                             eprintln!("[cloud delivery] {error:#}");
                         }

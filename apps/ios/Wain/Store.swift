@@ -1563,7 +1563,12 @@ final class Store {
                     let receipt: SendOutcome? = try await c.call("cloud_task_message_status", [
                         "sessionId": .string(key.id), "messageId": .string(messageId),
                     ])
-                    if receipt != nil { return key }
+                    if let receipt {
+                        if receipt.queued != nil, let reply = cloud.replies[key] {
+                            cloud.updateQueuedReply(key, id: messageId, reply: reply)
+                        }
+                        return key
+                    }
                 } catch where error.localizedDescription.contains("unknown command") {}
             }
             let fresh: SessionItem? = try await c.call("get_session_by_id", ["sessionId": .string(key.id), "turns": 0])
@@ -1642,7 +1647,10 @@ final class Store {
             unsent[key] = nil
             switches[key] = nil
             // By id: the server's `queue_changed` usually lands before this reply.
-            if let q = outcome.queued, !(queued[to]?.contains(q) ?? false) { queued[to, default: []].append(q) }
+            if messageId == nil, let q = outcome.queued, !(queued[to]?.contains(q) ?? false) { queued[to, default: []].append(q) }
+            if outcome.queued != nil, let messageId, let reply = cloud.replies[key] {
+                cloud.updateQueuedReply(key, id: messageId, reply: reply)
+            }
             sends[to, default: 0] += 1
             return to
         } catch {
@@ -1652,6 +1660,27 @@ final class Store {
             }
             lastError = error.localizedDescription
             return nil
+        }
+    }
+
+    /// A queue entry can go away after failure, so check its matching receipt before retiring the draft.
+    func reconcileCloudReplies(_ key: SessionKey) async {
+        for var reply in cloud.queuedReplies(key) {
+            do {
+                let outcome: SendOutcome? = try await call(key.server, "cloud_task_message_status", [
+                    "sessionId": .string(key.id), "messageId": .string(reply.id),
+                ])
+                guard !Task.isCancelled, outcome?.queued == nil,
+                      cloud.queuedReplies(key).contains(where: { $0.id == reply.id }) else { continue }
+                let free = cloud.replies[key] == nil || cloud.replies[key]?.phase == .sent
+                if outcome == nil && !free { continue }
+                if outcome == nil || (free && reply.didWake) {
+                    reply.phase = outcome == nil ? .sendFailed : .sent
+                    cloud.saveReply(key, reply)
+                    if outcome == nil && drafts[key]?.isEmpty != false { drafts[key] = reply.text }
+                }
+                cloud.updateQueuedReply(key, id: reply.id)
+            } catch { continue }
         }
     }
 
@@ -1683,6 +1712,7 @@ final class Store {
             // Nothing to take back: the flush won, or the queue died with its child. The bubble is drawn for nothing.
             guard let cancelled else { queued[key] = nil; return }
             queued[key]?.removeAll { $0.id == cancelled.id }
+            cloud.updateQueuedReply(key, id: cancelled.id)
             let before = drafts[key] ?? ""
             drafts[key] = before.isEmpty ? cancelled.text : before + "\n" + cancelled.text
         } catch {

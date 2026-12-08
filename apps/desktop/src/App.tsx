@@ -218,7 +218,7 @@ import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { readCloudReply, writeCloudReply, useCloudPause, type CloudReplyPhase } from "@/lib/cloudPause";
+import { queuedCloudReplies, readCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, type CloudReplyPhase } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -244,7 +244,7 @@ import { useAgentUpdates, useAutoUpdateAgents } from "@/hooks/useAgentUpdates";
 import { overwritesInPlace, turnRunningOn } from "@/lib/agentUpdates";
 import LoginExpiredNotice from "@/components/composer/LoginExpiredNotice";
 import AutoContinueNotice from "@/components/composer/AutoContinueNotice";
-import type { Attachment, Bot, BotPreview, CloneProgress, Harness, IssueRef, MergeMethod, PrMark, Project, SessionIndexItem, SessionSnapshot, WorktreeDisposition } from "@/types/events";
+import type { Attachment, Bot, BotPreview, CloneProgress, Harness, IssueRef, MergeMethod, PrMark, Project, SendOutcome, SessionIndexItem, SessionSnapshot, WorktreeDisposition } from "@/types/events";
 import { useSlashCommands } from "@/hooks/useSlashCommands";
 import { useRecorder } from "@/hooks/useTranscription";
 import { useUpdater } from "@/hooks/useUpdater";
@@ -541,7 +541,7 @@ function App() {
   // in the list as an empty row. Every way out lands here, since each one
   // moves `openDraftId`.
   const leftDraft = useRef(openDraftId);
-  const [, cloudReplyChanged] = useState(0);
+  const [cloudReplyRevision, cloudReplyChanged] = useState(0);
   useEffect(() => {
     const left = leftDraft.current;
     leftDraft.current = openDraftId;
@@ -580,12 +580,17 @@ function App() {
         setError(`Couldn’t save your draft. ${String(error)}`);
         return;
       }
-      if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage })) {
+      let held = false;
+      const queued = () => {
+        updateQueuedCloudReply(activeServer, session, reply.id, { ...reply, phase: wentToWake ? "wake_failed" : "send_failed" });
+        held = true;
+      };
+      if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage, queued })) {
         if (readDraft(session).trim() === reply.text) writeDraft(session, "");
         for (const file of reply.attachments) {
           if (readAttachments(tray).some((item) => item.path === file.path)) removeAttachment(tray, file.path);
         }
-        if (wentToWake) stage("sent");
+        if (wentToWake && !held) stage("sent");
         else {
           writeCloudReply(activeServer, session);
           cloudReplyChanged((n) => n + 1);
@@ -2695,13 +2700,41 @@ function App() {
   // resolves against the same directory for the same reason, and off the same
   // expression so the two can't answer for different trees.
   const composerCwd = selectedSession?.cwd ?? projectPath;
+  const cloudConnected = allServers.some((server) => server.id === activeServer && server.status === "connected");
   useEffect(() => {
     if (!selectedSessionId) return;
     const pending = readCloudReply(activeServer, selectedSessionId);
     if (pending?.phase !== "wake_failed" && pending?.phase !== "send_failed") return;
     if (!readDraft(selectedSessionId)) writeDraft(selectedSessionId, pending.text);
     restoreAttachments(attachmentKey(selectedSessionId, composerCwd), pending.attachments);
-  }, [activeServer, selectedSessionId, composerCwd]);
+  }, [activeServer, selectedSessionId, composerCwd, cloudReplyRevision]);
+  useEffect(() => {
+    if (!selectedSessionId || !cloudConnected || !queuedCloudReplies(activeServer, selectedSessionId).length) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      for (const reply of queuedCloudReplies(activeServer, selectedSessionId)) {
+        const outcome = await invoke<SendOutcome | null>("cloud_task_message_status", {
+          sessionId: selectedSessionId, messageId: reply.id,
+        }, activeServer).catch(() => undefined);
+        if (!live) return;
+        if (outcome === undefined || outcome?.queued) continue;
+        // Cancel can remove the local record while the read is out.
+        if (!queuedCloudReplies(activeServer, selectedSessionId).some((item) => item.id === reply.id)) continue;
+        const active = readCloudReply(activeServer, selectedSessionId);
+        const free = !active || active.phase === "sent";
+        if (!outcome && !free) continue;
+        if (!outcome || (free && reply.phase === "wake_failed")) {
+          writeCloudReply(activeServer, selectedSessionId, { ...reply, phase: outcome ? "sent" : "send_failed" });
+        }
+        updateQueuedCloudReply(activeServer, selectedSessionId, reply.id);
+        cloudReplyChanged((n) => n + 1);
+      }
+      if (live && queuedCloudReplies(activeServer, selectedSessionId).length) timer = setTimeout(poll, 2500);
+    };
+    void poll();
+    return () => { live = false; clearTimeout(timer); };
+  }, [activeServer, selectedSessionId, cloudConnected, cloudReplyRevision]);
   // What the `&` picker offers: the space's sessions in the repo this composer
   // is aimed at. The **space** is the same outer scope `visibleSessions` takes,
   // and for the same reason — a session another space is running must not be
@@ -5435,7 +5468,13 @@ function App() {
           commandsLoading={slashCommandsLoading}
           cwd={composerCwd}
           onStop={handleInterrupt}
-          onCancelQueued={handleCancelQueued}
+          onCancelQueued={async () => {
+            const cancelled = await handleCancelQueued();
+            if (cancelled && selectedSessionId && taskMachine?.host === "cloud") {
+              updateQueuedCloudReply(activeServer, selectedSessionId, cancelled.id);
+            }
+            return cancelled;
+          }}
           onCancelRecording={() => {
             if (recorder.state !== "recording") return false;
             void recorder.cancel();

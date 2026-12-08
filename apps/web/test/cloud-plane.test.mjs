@@ -424,6 +424,28 @@ describe("cloud plane", { skip }, () => {
     assert.ok((await runs(id))[0].endedAt);
   });
 
+  test("a timed-out manual pause closes at the last beat only after the provider confirms disappearance", async () => {
+    const { id, p } = await running();
+    const request = { id: randomUUID() };
+    await cloudMod.manualPause(cloud, await row(id), request);
+    await db.query(`update cloud_machine set "updatedAt" = now() - interval '2 minutes' where id = $1`, [id]);
+    const { lastSeenAt } = (await runs(id))[0];
+    const list = fake.provider.list;
+    fake.provider.list = async () => [];
+    try {
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).pausedFor, "manual_failed");
+      assert.equal((await runs(id))[0].endedAt, null);
+      await fake.provider.delete({ id: p });
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).state, "deleted");
+      assert.equal((await row(id)).providerId, null);
+      assert.deepEqual((await runs(id))[0].endedAt, lastSeenAt);
+    } finally {
+      fake.provider.list = list;
+    }
+  });
+
   test("a manual request racing the idle pause can still wake its session", async () => {
     const { id, p } = await running();
     await beat(p, id, idleFor(600));

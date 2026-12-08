@@ -120,6 +120,13 @@ fun ReplyDock(key: SessionKey) {
     val asleep = cloud?.let { store.cloud.machines[it] }?.let { it.phase != "awake" } ?: false
     val draft = store.drafts[key].orEmpty()
     LaunchedEffect(key) { store.restoreCloudReply(key) }
+    LaunchedEffect(key, connected) {
+        if (!connected) return@LaunchedEffect
+        while (true) {
+            store.reconcileCloudReplies(key)
+            delay(2000)
+        }
+    }
     // The agent and model picked for this reply. Another agent moves the chat: a task in place
     // through `switch_agent`, a bot chat to a new session.
     val pick = store.botState.unsent[key]
@@ -169,7 +176,8 @@ fun ReplyDock(key: SessionKey) {
                 if (store.drafts[key]?.trim() == text) store.drafts.remove(key)
                 if (cloudReply != null) {
                     val current = store.cloud.replies[key]
-                    store.saveCloudReply(key, current?.takeIf { it.didWake }?.copy(phase = CloudReplyPhase.Sent))
+                    val held = store.queuedCloudReplies(key).any { it.id == cloudReply.id }
+                    store.saveCloudReply(key, current?.takeIf { it.didWake && !held }?.copy(phase = CloudReplyPhase.Sent))
                 }
                 picks = ReplyPicks()
             } else {

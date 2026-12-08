@@ -166,6 +166,42 @@ class Store(private val context: Context) {
         if (reply == null) cloud.replies.remove(key) else cloud.replies[key] = reply
         return saved
     }
+
+    private val cloudReplyList = ListSerializer(CloudReply.serializer())
+
+    fun queuedCloudReplies(key: SessionKey): List<CloudReply> {
+        val data = prefs.getString("${replyKey(key)}.queued", null) ?: return emptyList()
+        return runCatching { wireJson.decodeFromString(cloudReplyList, data) }.getOrDefault(emptyList())
+    }
+
+    fun updateQueuedCloudReply(key: SessionKey, id: String, reply: CloudReply? = null): Boolean {
+        val replies = queuedCloudReplies(key).filterNot { it.id == id } + listOfNotNull(reply)
+        val name = "${replyKey(key)}.queued"
+        val edit = prefs.edit()
+        if (replies.isEmpty()) edit.remove(name) else edit.putString(name, wireJson.encodeToString(cloudReplyList, replies))
+        return edit.commit()
+    }
+
+    /** An emptied queue can mean a failed handoff. Retire each draft only on its own receipt. */
+    suspend fun reconcileCloudReplies(key: SessionKey) {
+        for (reply in queuedCloudReplies(key)) {
+            val receipt = try {
+                call(key.server, "cloud_task_message_status", jsonOf("sessionId" to key.id, "messageId" to reply.id))
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                continue
+            }
+            if (receipt["queued"] is kotlinx.serialization.json.JsonObject || queuedCloudReplies(key).none { it.id == reply.id }) continue
+            val delivered = receipt != kotlinx.serialization.json.JsonNull
+            val free = cloud.replies[key]?.phase.let { it == null || it == CloudReplyPhase.Sent }
+            if (!delivered && !free) continue
+            if (!delivered || (free && reply.didWake)) {
+                if (!saveCloudReply(key, reply.copy(phase = if (delivered) CloudReplyPhase.Sent else CloudReplyPhase.SendFailed))) continue
+                if (!delivered && drafts[key].isNullOrEmpty()) drafts[key] = reply.text
+            }
+            updateQueuedCloudReply(key, reply.id)
+        }
+    }
     private var shownError by mutableStateOf<String?>(null)
     /** An action's failure, for the toast. One being offline explains is left out: the offline line says it already. */
     var lastError: String?
@@ -1063,7 +1099,12 @@ class Store(private val context: Context) {
             if (messageId != null) {
                 try {
                     val receipt = c.call("cloud_task_message_status", jsonOf("sessionId" to key.id, "messageId" to messageId)).ok
-                    if (receipt != kotlinx.serialization.json.JsonNull) return true
+                    if (receipt != kotlinx.serialization.json.JsonNull) {
+                        if (receipt["queued"] is kotlinx.serialization.json.JsonObject) {
+                            cloud.replies[key]?.let { check(updateQueuedCloudReply(key, messageId, it)) { "Couldn’t save your draft." } }
+                        }
+                        return true
+                    }
                 } catch (error: WainError) {
                     if (error.message?.contains("unknown command") != true) throw error
                 }
@@ -1112,7 +1153,10 @@ class Store(private val context: Context) {
             }
             // By id: the server's `queue_changed` usually lands before this reply.
             decodeOrNull<Queued>(reply["queued"])?.let { q ->
-                if (queued[key]?.contains(q) != true) queued[key] = queued[key].orEmpty() + q
+                if (messageId == null && queued[key]?.contains(q) != true) queued[key] = queued[key].orEmpty() + q
+                if (messageId != null) {
+                    cloud.replies[key]?.let { check(updateQueuedCloudReply(key, messageId, it)) { "Couldn’t save your draft." } }
+                }
             }
             sends[key] = (sends[key] ?: 0) + 1
             true

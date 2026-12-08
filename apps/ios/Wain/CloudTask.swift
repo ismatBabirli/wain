@@ -701,6 +701,18 @@ final class CloudModel {
     }
 
     private func replyKey(_ key: SessionKey) -> String { "cloud.reply.\(key.server.uuidString).\(key.id)" }
+
+    func queuedReplies(_ key: SessionKey) -> [CloudReply] {
+        guard let data = UserDefaults.standard.data(forKey: replyKey(key) + ".queued") else { return [] }
+        return (try? JSONDecoder().decode([CloudReply].self, from: data)) ?? []
+    }
+
+    func updateQueuedReply(_ key: SessionKey, id: String, reply: CloudReply? = nil) {
+        var replies = queuedReplies(key).filter { $0.id != id }
+        if let reply { replies.append(reply) }
+        let data = replies.isEmpty ? nil : try? JSONEncoder().encode(replies)
+        UserDefaults.standard.set(data, forKey: replyKey(key) + ".queued")
+    }
     private(set) var starts: [String: CloudStart] = [:]
     /// Settings → Cloud → Your accounts (#257), read through the account's server: Settings,
     /// and a task's card for Use an API key, read the one list.

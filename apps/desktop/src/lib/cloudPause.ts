@@ -44,6 +44,20 @@ export function writeCloudReply(server: ServerId, session: string, reply?: Pendi
   else cloudReplies.delete(key);
 }
 
+/// Queue admission keeps the payload until the matching handoff has finished.
+export function queuedCloudReplies(server: ServerId, session: string): PendingCloudReply[] {
+  const stored = localStorage.getItem(`${replyKey(server, session)}.queued`);
+  return stored ? JSON.parse(stored) : [];
+}
+
+export function updateQueuedCloudReply(server: ServerId, session: string, id: string, reply?: PendingCloudReply) {
+  const key = `${replyKey(server, session)}.queued`;
+  const all = queuedCloudReplies(server, session).filter((message) => message.id !== id);
+  if (reply) all.push({ ...reply, attachments: reply.attachments.map((file) => ({ ...file, preview: null })) });
+  if (all.length) localStorage.setItem(key, JSON.stringify(all));
+  else localStorage.removeItem(key);
+}
+
 const pauseChanged = channel<{ server: ServerId; phase: PausePhase }>();
 
 export function useCloudPause(server: ServerId, awake: boolean, connected: boolean) {

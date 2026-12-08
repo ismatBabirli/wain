@@ -9,7 +9,7 @@ test("a relaunched composer retries the original Cloud message in its own task",
     setItem: (key: string, data: string) => disk.set(key, data),
     removeItem: (key: string) => disk.delete(key),
   });
-  const { writeCloudReply } = await import("./cloudPause");
+  const { writeCloudReply, updateQueuedCloudReply } = await import("./cloudPause");
   const reply = {
     id: "message-id",
     text: "Check the expired token case",
@@ -17,6 +17,8 @@ test("a relaunched composer retries the original Cloud message in its own task",
     phase: "waking" as const,
   };
   writeCloudReply("server-a", "session-a", reply);
+  const followup = { ...reply, id: "queued-id", text: "Also check an invalid token" };
+  updateQueuedCloudReply("server-a", "session-a", followup.id, followup);
 
   vi.resetModules();
   const relaunch = await import("./cloudPause");
@@ -25,9 +27,14 @@ test("a relaunched composer retries the original Cloud message in its own task",
   });
   expect(relaunch.readCloudReply("server-b", "session-a")).toBeUndefined();
   expect(relaunch.readCloudReply("server-a", "session-b")).toBeUndefined();
+  expect(relaunch.queuedCloudReplies("server-a", "session-a").map((message) => message.id)).toEqual([followup.id]);
+  expect(relaunch.queuedCloudReplies("server-b", "session-a")).toEqual([]);
   relaunch.writeCloudReply("server-a", "session-a", { ...reply, phase: "sent" });
 
   vi.resetModules();
   const afterAcknowledgement = await import("./cloudPause");
   expect(afterAcknowledgement.readCloudReply("server-a", "session-a")).toBeUndefined();
+  expect(afterAcknowledgement.queuedCloudReplies("server-a", "session-a")[0]?.text).toBe(followup.text);
+  afterAcknowledgement.updateQueuedCloudReply("server-a", "session-a", followup.id);
+  expect(afterAcknowledgement.queuedCloudReplies("server-a", "session-a")).toEqual([]);
 });
