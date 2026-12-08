@@ -1546,11 +1546,17 @@ final class Store {
               messageId: String? = nil) async -> SessionKey? {
         do {
             if messageId != nil && cloudNeedsWake(key.server) {
-                cloud.replies[key]?.phase = .waking
-                cloud.replies[key]?.didWake = true
+                if var reply = cloud.replies[key] {
+                    reply.phase = .waking
+                    reply.didWake = true
+                    cloud.saveReply(key, reply)
+                }
             }
             try await wakeIfCloud(key.server)
-            if messageId != nil { cloud.replies[key]?.phase = .sending }
+            if messageId != nil, var reply = cloud.replies[key] {
+                reply.phase = .sending
+                cloud.saveReply(key, reply)
+            }
             guard let c = connections[key.server] else { throw WainError("Not connected") }
             if let messageId {
                 do {
@@ -1642,7 +1648,7 @@ final class Store {
         } catch {
             if messageId != nil, var reply = cloud.replies[key] {
                 reply.phase = reply.phase == .waking ? .wakeFailed : .sendFailed
-                cloud.replies[key] = reply
+                cloud.saveReply(key, reply)
             }
             lastError = error.localizedDescription
             return nil

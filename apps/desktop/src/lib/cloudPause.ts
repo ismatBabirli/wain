@@ -9,7 +9,40 @@ export type PauseAction = "now" | "after_reply" | "stop" | "cancel" | "retry";
 export type CloudReplyPhase = "waking" | "sending" | "wake_failed" | "send_failed" | "sent";
 export type PendingCloudReply = { id: string; text: string; attachments: Attachment[]; phase: CloudReplyPhase };
 
-export const cloudReplies = new Map<string, PendingCloudReply>();
+const cloudReplies = new Map<string, PendingCloudReply>();
+
+function replyKey(server: ServerId, session: string) {
+  return `wain.cloudReply.${JSON.stringify([server, session])}`;
+}
+
+/// A restart leaves an interrupted reply ready to reconcile with the same message ID.
+export function readCloudReply(server: ServerId, session: string): PendingCloudReply | undefined {
+  const key = replyKey(server, session);
+  const live = cloudReplies.get(key);
+  if (live) return live;
+  try {
+    const stored = localStorage.getItem(key);
+    if (!stored) return;
+    const reply = JSON.parse(stored) as PendingCloudReply;
+    const phase = reply.phase === "waking" || reply.phase === "wake_failed" ? "wake_failed" : "send_failed";
+    return { ...reply, phase };
+  } catch {
+    return undefined;
+  }
+}
+
+/// Keeps the pending payload alongside its identity until the server acknowledges it.
+export function writeCloudReply(server: ServerId, session: string, reply?: PendingCloudReply) {
+  const key = replyKey(server, session);
+  if (reply && reply.phase !== "sent") {
+    const attachments = reply.attachments.map((file) => ({ ...file, preview: null }));
+    localStorage.setItem(key, JSON.stringify({ ...reply, attachments }));
+  } else {
+    localStorage.removeItem(key);
+  }
+  if (reply) cloudReplies.set(key, reply);
+  else cloudReplies.delete(key);
+}
 
 const pauseChanged = channel<{ server: ServerId; phase: PausePhase }>();
 

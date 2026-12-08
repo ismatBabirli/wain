@@ -401,6 +401,29 @@ describe("cloud plane", { skip }, () => {
     assert.equal(fake.held(p).state, "stopping");
   });
 
+  test("a sweep with an old awake row leaves a manual stop and its live bill to confirmation", async () => {
+    const { id, p } = await running();
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    const list = fake.provider.list;
+    fake.provider.list = async () => {
+      const response = await cloudMod.manualPause(cloud, await row(id), { id: randomUUID() });
+      assert.deepEqual(await response.json(), { status: "pausing" });
+      return list();
+    };
+    try {
+      await cloudMod.sweep(cloud, USER);
+    } finally {
+      fake.provider.list = list;
+    }
+    assert.equal(fake.held(p).state, "stopping");
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "stopped");
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await row(id)).pausedFor, "manual");
+    assert.ok((await runs(id))[0].endedAt);
+  });
+
   test("a manual request racing the idle pause can still wake its session", async () => {
     const { id, p } = await running();
     await beat(p, id, idleFor(600));

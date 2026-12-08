@@ -137,6 +137,11 @@ struct ReplyDock: View {
         }
         // Never the old agent's models under the new one's name while its list is read.
         .onChange(of: harness) { models = [] }
+        .task(id: key) {
+            if let pending = store.cloud.restoreReply(key), store.drafts[key]?.isEmpty != false {
+                store.drafts[key] = pending.text
+            }
+        }
         .task(id: "\(harness)|\(connected)") {
             guard connected, !harness.isEmpty else { return }
             let read: [Model]? = try? await store.call(key.server, "list_models", ["harness": .string(harness)])
@@ -407,10 +412,10 @@ struct ReplyDock: View {
         guard !words.isEmpty, !sending, dictation == .idle else { return }
         sending = true
         failed = nil
-        let reply = cloudMachine.map { _ in pending ?? CloudReply(id: UUID().uuidString.lowercased(), text: words, phase: .sending) }
+        let reply = pending ?? cloudMachine.map { _ in CloudReply(id: UUID().uuidString.lowercased(), text: words, phase: .sending) }
         if var reply {
             reply.phase = .sending
-            store.cloud.replies[key] = reply
+            store.cloud.saveReply(key, reply)
         }
         Haptic.tap()
         // Only what the reader moved; a new model takes an effort it offers.
@@ -422,8 +427,10 @@ struct ReplyDock: View {
                 // Only if untouched meanwhile: words added while the send was out were never sent.
                 if store.drafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines) == words { store.drafts[key] = nil }
                 if reply != nil {
-                    if store.cloud.replies[key]?.didWake == true { store.cloud.replies[key]?.phase = .sent }
-                    else { store.cloud.replies[key] = nil }
+                    if var current = store.cloud.replies[key], current.didWake {
+                        current.phase = .sent
+                        store.cloud.saveReply(key, current)
+                    } else { store.cloud.saveReply(key, nil) }
                 }
                 model = nil
                 effort = nil

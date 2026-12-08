@@ -648,6 +648,7 @@ pub async fn prepare(
     prompt: &str,
     paths: &[String],
     harness: Harness,
+    require_files: bool,
 ) -> Result<Prepared> {
     if paths.is_empty() {
         return Ok(Prepared {
@@ -660,8 +661,10 @@ pub async fn prepare(
     let mut mentions = Vec::new();
 
     for path in paths {
-        let Ok(attachment) = inspect(path).await else {
-            continue;
+        let attachment = match inspect(path).await {
+            Ok(attachment) => attachment,
+            Err(error) if require_files => return Err(error),
+            Err(_) => continue,
         };
 
         if !attachment.is_image {
@@ -835,13 +838,13 @@ mod tests {
         fs::write(&file, b"a,b\n1,2\n").await.expect("temp file");
         let path = file.to_string_lossy().into_owned();
 
-        let claude = prepare("s", "look at this", &[path.clone()], Harness::ClaudeCode)
+        let claude = prepare("s", "look at this", &[path.clone()], Harness::ClaudeCode, false)
             .await
             .expect("prepared");
         assert_eq!(claude.text, format!("look at this\n@{path}"));
 
         for harness in [Harness::Pi, Harness::Codex] {
-            let other = prepare("s", "look at this", &[path.clone()], harness)
+            let other = prepare("s", "look at this", &[path.clone()], harness, false)
                 .await
                 .expect("prepared");
 

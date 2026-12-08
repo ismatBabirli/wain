@@ -36,6 +36,16 @@ final class CloudTasksTests: XCTestCase, CloudProof {
         XCTAssertTrue(app.staticTexts["Couldn’t wake the Cloud machine"].waitForExistence(timeout: 45))
         XCTAssertEqual(app.composer.value as? String, reply)
         snap(app, "manual-pause-retry")
+        app.terminate()
+        app.launchArguments.removeFirst(2) // Keep the proof's paired server across this launch.
+        app.launch()
+        if !app.composer.waitForExistence(timeout: 5) {
+            app.tab("Tasks")
+            XCTAssertTrue(task.waitForExistence(timeout: 30))
+            task.tap()
+        }
+        XCTAssertTrue(app.buttons["Retry sending message"].waitForExistence(timeout: 20))
+        XCTAssertEqual(app.composer.value as? String, reply)
         app.buttons["Retry sending message"].tap()
         XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 45))
         XCTAssertTrue(app.staticTexts[reply].exists)

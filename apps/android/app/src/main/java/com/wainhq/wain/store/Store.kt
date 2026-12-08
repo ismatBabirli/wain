@@ -145,6 +145,27 @@ class Store(private val context: Context) {
     val marks = mutableStateMapOf<ProjectKey, Map<String, PrMark>>()
     /** Each session's unsent reply, kept across leaving the screen. */
     val drafts = mutableStateMapOf<SessionKey, String>()
+
+    private fun replyKey(key: SessionKey) = "cloud.reply.${key.server}.${key.id}"
+
+    /** An interrupted attempt can reconcile after restart with its original identity. */
+    fun restoreCloudReply(key: SessionKey) {
+        if (cloud.replies[key] != null) return
+        val saved = prefs.getString(replyKey(key), null) ?: return
+        val reply = runCatching { wireJson.decodeFromString(CloudReply.serializer(), saved) }.getOrNull() ?: return
+        val phase = if (reply.phase == CloudReplyPhase.Waking || reply.phase == CloudReplyPhase.WakeFailed) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
+        cloud.replies[key] = reply.copy(phase = phase)
+        if (drafts[key].isNullOrEmpty()) drafts[key] = reply.text
+    }
+
+    fun saveCloudReply(key: SessionKey, reply: CloudReply?): Boolean {
+        val edit = prefs.edit()
+        if (reply == null || reply.phase == CloudReplyPhase.Sent) edit.remove(replyKey(key))
+        else edit.putString(replyKey(key), wireJson.encodeToString(CloudReply.serializer(), reply))
+        val saved = edit.commit()
+        if (reply == null) cloud.replies.remove(key) else cloud.replies[key] = reply
+        return saved
+    }
     private var shownError by mutableStateOf<String?>(null)
     /** An action's failure, for the toast. One being offline explains is left out: the offline line says it already. */
     var lastError: String?
@@ -1034,10 +1055,10 @@ class Store(private val context: Context) {
     ): Boolean {
         return try {
             if (messageId != null && cloudNeedsWake(key.server)) {
-                cloud.replies[key]?.let { cloud.replies[key] = it.copy(phase = CloudReplyPhase.Waking, didWake = true) }
+                cloud.replies[key]?.let { saveCloudReply(key, it.copy(phase = CloudReplyPhase.Waking, didWake = true)) }
             }
             wakeIfCloud(key.server)
-            if (messageId != null) cloud.replies[key]?.let { cloud.replies[key] = it.copy(phase = CloudReplyPhase.Sending) }
+            if (messageId != null) cloud.replies[key]?.let { saveCloudReply(key, it.copy(phase = CloudReplyPhase.Sending)) }
             val c = connections[key.server] ?: throw WainError("Not connected")
             if (messageId != null) {
                 try {
@@ -1098,7 +1119,7 @@ class Store(private val context: Context) {
         } catch (e: Exception) {
             if (messageId != null) cloud.replies[key]?.let {
                 val phase = if (it.phase == CloudReplyPhase.Waking) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
-                cloud.replies[key] = it.copy(phase = phase)
+                saveCloudReply(key, it.copy(phase = phase))
             }
             if (e is kotlinx.coroutines.CancellationException) throw e
             lastError = e.message

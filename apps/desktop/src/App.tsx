@@ -218,7 +218,7 @@ import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { cloudReplies, useCloudPause, type CloudReplyPhase } from "@/lib/cloudPause";
+import { readCloudReply, writeCloudReply, useCloudPause, type CloudReplyPhase } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -560,10 +560,10 @@ function App() {
       if (attachments.length) restoreAttachments(attachmentKey(composerKey, composerCwd), attachments);
       return;
     }
-    if (selectedSessionId && taskMachine?.host === "cloud") {
+    if (selectedSessionId && (taskMachine?.host === "cloud" || cloudReply)) {
       const session = selectedSessionId;
       const tray = attachmentKey(session, composerCwd);
-      const pending = cloudReplies.get(session);
+      const pending = readCloudReply(activeServer, session);
       if (pending?.phase === "waking" || pending?.phase === "sending") return;
       const reply = pending && pending.phase !== "sent"
         ? pending
@@ -571,21 +571,26 @@ function App() {
       let wentToWake = pending?.phase === "wake_failed" || pending?.phase === "send_failed";
       const stage = (phase: CloudReplyPhase) => {
         if (phase === "waking") wentToWake = true;
-        cloudReplies.set(session, { ...reply, phase });
+        writeCloudReply(activeServer, session, { ...reply, phase });
         cloudReplyChanged((n) => n + 1);
       };
-      stage("sending");
+      try {
+        stage("sending");
+      } catch (error) {
+        setError(`Couldn’t save your draft. ${String(error)}`);
+        return;
+      }
       if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage })) {
         if (readDraft(session).trim() === reply.text) writeDraft(session, "");
         for (const file of reply.attachments) {
-          if (readAttachments(tray).includes(file)) removeAttachment(tray, file.path);
+          if (readAttachments(tray).some((item) => item.path === file.path)) removeAttachment(tray, file.path);
         }
         if (wentToWake) stage("sent");
         else {
-          cloudReplies.delete(session);
+          writeCloudReply(activeServer, session);
           cloudReplyChanged((n) => n + 1);
         }
-      } else if (cloudReplies.get(session)?.phase === "sending") {
+      } else if (readCloudReply(activeServer, session)?.phase === "sending") {
         stage("send_failed");
       }
       return;
@@ -717,7 +722,7 @@ function App() {
   const taskMachine = selectedSessionId ? allServers.find((server) => server.id === activeServer && server.cloud)?.cloudMachine : null;
   const pause = useCloudPause(activeServer, taskMachine?.host === "cloud" && taskMachine.phase === "awake",
     allServers.some((server) => server.id === activeServer && server.status === "connected"));
-  const cloudReply = selectedSessionId ? cloudReplies.get(selectedSessionId) : undefined;
+  const cloudReply = selectedSessionId ? readCloudReply(activeServer, selectedSessionId) : undefined;
   // A task whose machine sits on a Boat Wain can't use now (#260).
   const boatGone = !!selectedSessionId && !!machineOf(activeServer)?.unreachable;
   useCloudBillingAlerts(useCloud().on);
@@ -2690,6 +2695,13 @@ function App() {
   // resolves against the same directory for the same reason, and off the same
   // expression so the two can't answer for different trees.
   const composerCwd = selectedSession?.cwd ?? projectPath;
+  useEffect(() => {
+    if (!selectedSessionId) return;
+    const pending = readCloudReply(activeServer, selectedSessionId);
+    if (pending?.phase !== "wake_failed" && pending?.phase !== "send_failed") return;
+    if (!readDraft(selectedSessionId)) writeDraft(selectedSessionId, pending.text);
+    restoreAttachments(attachmentKey(selectedSessionId, composerCwd), pending.attachments);
+  }, [activeServer, selectedSessionId, composerCwd]);
   // What the `&` picker offers: the space's sessions in the repo this composer
   // is aimed at. The **space** is the same outer scope `visibleSessions` takes,
   // and for the same reason — a session another space is running must not be

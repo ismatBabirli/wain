@@ -119,6 +119,7 @@ fun ReplyDock(key: SessionKey) {
     // A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     val asleep = cloud?.let { store.cloud.machines[it] }?.let { it.phase != "awake" } ?: false
     val draft = store.drafts[key].orEmpty()
+    LaunchedEffect(key) { store.restoreCloudReply(key) }
     // The agent and model picked for this reply. Another agent moves the chat: a task in place
     // through `switch_agent`, a bot chat to a new session.
     val pick = store.botState.unsent[key]
@@ -142,10 +143,15 @@ fun ReplyDock(key: SessionKey) {
         val text = pending?.text ?: draft.trim()
         // Spoken words still on their way would land after this send, as a reply of their own.
         if (text.isEmpty() || sending || (!connected && cloud == null) || Dictations.state(key) != Dictation.Idle) return
-        val cloudReply = machine?.let { pending ?: CloudReply(UUID.randomUUID().toString(), text, CloudReplyPhase.Sending) }
-        if (cloudReply != null) store.cloud.replies[key] = cloudReply.copy(phase = CloudReplyPhase.Sending)
-        else sendingLocal = true
         failed = null
+        val cloudReply = pending ?: machine?.let { CloudReply(UUID.randomUUID().toString(), text, CloudReplyPhase.Sending) }
+        if (cloudReply != null) {
+            if (!store.saveCloudReply(key, cloudReply.copy(phase = CloudReplyPhase.Sending))) {
+                store.saveCloudReply(key, cloudReply.copy(phase = CloudReplyPhase.SendFailed))
+                failed = "Couldn’t save your draft."
+                return
+            }
+        } else sendingLocal = true
         (if (cloudReply != null) store.scope else scope).launch {
             // Effort goes only where the reader moved it, coerced to a rung the model has.
             val moved = picks.model != null || picks.effort != null || pick != null
@@ -163,8 +169,7 @@ fun ReplyDock(key: SessionKey) {
                 if (store.drafts[key]?.trim() == text) store.drafts.remove(key)
                 if (cloudReply != null) {
                     val current = store.cloud.replies[key]
-                    if (current?.didWake == true) store.cloud.replies[key] = current.copy(phase = CloudReplyPhase.Sent)
-                    else store.cloud.replies.remove(key)
+                    store.saveCloudReply(key, current?.takeIf { it.didWake }?.copy(phase = CloudReplyPhase.Sent))
                 }
                 picks = ReplyPicks()
             } else {

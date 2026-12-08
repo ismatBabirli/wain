@@ -272,14 +272,20 @@ struct Kept {
 /// twice. A far task's report is left out: it is acked only once logged, so its
 /// server hands it again after a restart (`remote_reports::HANDED`).
 fn save_queue(session_id: &str, held: &[QueuedMessage]) {
-    let Some(dir) = QUEUE_DIR.get() else { return };
+    if let Err(e) = write_queue(session_id, held) {
+        eprintln!("[queue keep err] {session_id}: {e}");
+    }
+}
+
+fn write_queue(session_id: &str, held: &[QueuedMessage]) -> std::io::Result<()> {
+    let Some(dir) = QUEUE_DIR.get() else { return Ok(()) };
     let path = dir.join(format!("{session_id}.json"));
     let kept: Vec<Kept> = held
         .iter()
         .filter(|m| m.from.as_ref().is_none_or(|f| f.report.is_none()))
         .map(|m| Kept { message: m.clone(), ask_id: m.from.as_ref().and_then(|f| f.ask_id.clone()) })
         .collect();
-    let written = match kept.is_empty() {
+    match kept.is_empty() {
         true => std::fs::remove_file(&path).or_else(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Ok(()),
             _ => Err(e),
@@ -287,10 +293,20 @@ fn save_queue(session_id: &str, held: &[QueuedMessage]) {
         false => serde_json::to_vec(&kept)
             .map_err(std::io::Error::from)
             .and_then(|bytes| crate::store::write_private_atomic(&path, &bytes)),
-    };
-    if let Err(e) = written {
-        eprintln!("[queue keep err] {session_id}: {e}");
     }
+}
+
+/// A reply held on disk is already accepted, even if the client lost its receipt.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) async fn persisted_message(session: &str, id: &str) -> Result<Option<QueuedMessage>> {
+    let path = crate::store::get_home_app_dir().await?.join("queued").join(format!("{session}.json"));
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let kept: Vec<Kept> = serde_json::from_slice(&bytes)?;
+    Ok(kept.into_iter().map(|kept| kept.message).find(|message| message.id == id))
 }
 
 /// At server start, before any send: reads back the queues the last server
@@ -1702,7 +1718,7 @@ impl SessionManager {
         app: &Sink,
     ) -> Result<SendOutcome> {
         #[cfg(any(feature = "serve", feature = "desktop"))]
-        let cloud = crate::cloud_pause::before_send(origin.is_some() && !is_new_session).await?;
+        let cloud = crate::cloud_pause::before_send((origin.is_some() || crate::cloud_pause::is_client_send()) && !is_new_session).await?;
         #[cfg(any(feature = "serve", feature = "desktop"))]
         if cloud.scheduled() {
             if is_new_session || claim_continue.is_some() {
@@ -1711,8 +1727,8 @@ impl SessionManager {
             let slot = self.slot(session_id).await;
             let guard = slot.lock().await;
             let Some(session) = guard.as_ref() else { bail!("The Cloud machine has a scheduled pause.") };
-            let queued = session.queue_msg(prompt, attachment_paths, &[], from, origin, app).await;
             let issues = get_session_index_item(session_id).await?.map(|item| item.issues).unwrap_or_default();
+            let queued = session.queue_msg(prompt, attachment_paths, &[], from, origin, app).await?;
             return Ok(SendOutcome { queued: Some(queued), issues, ..Default::default() });
         }
         let _counted = Sending::enter().await;
@@ -2382,7 +2398,7 @@ impl SessionManager {
                     }
                     if let Some(queued) = s
                         .queue_if_in_flight(prompt, attachment_paths, issues, from.clone(), origin.clone(), app)
-                        .await
+                        .await?
                     {
                         return Ok(SendOutcome {
                             snapshot: None,
@@ -2401,9 +2417,9 @@ impl SessionManager {
                     }
                 } else {
                     if tool_in_flight {
-                        s.queue_and_flush(prompt, attachment_paths, issues, from, origin, app)
-                            .await;
+                        let queued = s.queue_and_flush(prompt, attachment_paths, issues, from, origin, app).await?;
                         return Ok(SendOutcome {
+                            queued,
                             issues: linked,
                             ..Default::default()
                         });
@@ -2415,7 +2431,7 @@ impl SessionManager {
                     // prompt waited on a boundary that never came.
                     if let Some(queued) = s
                         .queue_if_in_flight(prompt, attachment_paths, issues, from.clone(), origin.clone(), app)
-                        .await
+                        .await?
                     {
                         return Ok(SendOutcome {
                             snapshot: None,
@@ -2432,14 +2448,15 @@ impl SessionManager {
             let baseline = git::snapshot_tree(&session_cwd).await;
             if !s.queued.lock().await.is_empty() && !s.status.lock().await.turn_in_flight() {
                 let _handoff = s.stdin.hold_handoff().await;
-                s.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
+                s.queue_msg(prompt, attachment_paths, issues, from, origin, app).await?;
                 if s.stdin.one_prompt_per_turn() {
                     if let Some(next) = s.status.lock().await.on_send() {
                         publish_status(session_id, next, app).await;
                     }
                 }
                 flush_queued_admitted(session_id, harness, &s.queued, &s.seq, &s.stdin, &s.status, baseline, None, app).await;
-                return Ok(SendOutcome { issues: linked, ..Default::default() });
+                let queued = check_cloud_handoff(session_id, &s.queued).await?;
+                return Ok(SendOutcome { queued, issues: linked, ..Default::default() });
             }
             s.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app)
                 .await?;
@@ -2564,17 +2581,19 @@ impl SessionManager {
         *session.queued.lock().await = restored;
         let sent = if behind {
             let _handoff = session.stdin.hold_handoff().await;
-            session.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
+            let enqueued = session.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
             // The reservation `ingest` makes for a one-prompt-per-turn flush.
-            if session.stdin.one_prompt_per_turn() {
+            if enqueued.is_ok() && session.stdin.one_prompt_per_turn() {
                 if let Some(next) = session.status.lock().await.on_send() {
                     publish_status(session_id, next, app).await;
                 }
             }
             // A fresh turn on a new child, so its first prompt takes the send's baseline.
             let (queued, seq, stdin, status) = (&session.queued, &session.seq, &session.stdin, &session.status);
-            flush_queued_admitted(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
-            Ok(())
+            if enqueued.is_ok() {
+                flush_queued_admitted(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
+            }
+            enqueued.map(|_| ())
         } else {
             session.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app).await
         };
@@ -2585,8 +2604,10 @@ impl SessionManager {
             let _ = session.kill().await;
             return Err(error);
         }
+        let queued = if behind { check_cloud_handoff(session_id, &session.queued).await } else { Ok(None) };
         *slot_guard = Some(session);
         Ok(SendOutcome {
+            queued: queued?,
             issues: linked,
             ..Default::default()
         })
@@ -3681,9 +3702,7 @@ impl Session {
         Ok(())
     }
 
-    /// Holds a prompt typed during a running turn. Nothing is written or
-    /// persisted here — [`flush_queued`] does both once the turn reaches a
-    /// boundary, which is what leaves a cancel possible until then.
+    /// Keeps a prompt on disk until [`flush_queued`] hands it to the running child.
     pub async fn queue_msg(
         &self,
         prompt: &str,
@@ -3692,9 +3711,10 @@ impl Session {
         from: Option<MessageSender>,
         origin: Option<Origin>,
         app: &Sink,
-    ) -> QueuedMessage {
+    ) -> Result<QueuedMessage> {
+        let identified = delivery_id(&self.id);
         let message = QueuedMessage {
-            id: delivery_id(&self.id).unwrap_or_else(|| Uuid::now_v7().to_string()),
+            id: identified.clone().unwrap_or_else(|| Uuid::now_v7().to_string()),
             session_id: self.id.clone(),
             text: prompt.to_string(),
             attachment_paths: attachment_paths.to_vec(),
@@ -3707,9 +3727,16 @@ impl Session {
         };
         let mut held = self.queued.lock().await;
         held.push(message.clone());
-        save_queue(&self.id, &held);
+        if identified.is_some() {
+            if let Err(error) = write_queue(&self.id, &held) {
+                held.pop();
+                return Err(error.into());
+            }
+        } else {
+            save_queue(&self.id, &held);
+        }
         emit_queue(&self.id, &held, app);
-        message
+        Ok(message)
     }
 
     /// What keeps a prompt from being queued behind a turn that already ended.
@@ -3738,12 +3765,12 @@ impl Session {
         from: Option<MessageSender>,
         origin: Option<Origin>,
         app: &Sink,
-    ) -> Option<QueuedMessage> {
+    ) -> Result<Option<QueuedMessage>> {
         let _turn = self.status.lock().await;
         if !_turn.turn_in_flight() {
-            return None;
+            return Ok(None);
         }
-        Some(self.queue_msg(prompt, attachment_paths, issues, from, origin, app).await)
+        self.queue_msg(prompt, attachment_paths, issues, from, origin, app).await.map(Some)
     }
 
     /// Takes back the newest held prompt, newest-first because that is the one
@@ -3841,8 +3868,8 @@ impl Session {
         from: Option<MessageSender>,
         origin: Option<Origin>,
         app: &Sink,
-    ) {
-        self.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
+    ) -> Result<Option<QueuedMessage>> {
+        self.queue_msg(prompt, attachment_paths, issues, from, origin, app).await?;
         flush_queued_admitted(
             &self.id,
             self.harness,
@@ -3855,6 +3882,7 @@ impl Session {
             app,
         )
         .await;
+        check_cloud_handoff(&self.id, &self.queued).await
     }
 
     /// Switches the model of a running child. Verified against the CLI: the
@@ -4545,6 +4573,7 @@ struct PromptDelivery {
     text: String,
     runs: bool,
     event_id: String,
+    pending_event: Option<AgentEvent>,
 }
 
 fn delivery_id(session_id: &str) -> Option<String> {
@@ -4552,6 +4581,24 @@ fn delivery_id(session_id: &str) -> Option<String> {
     return crate::cloud_pause::message_id(session_id);
     #[cfg(not(any(feature = "serve", feature = "desktop")))]
     None
+}
+
+fn accept_cloud_handoff(_session: &str, _id: &str) {
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    crate::cloud_pause::accepted(_session, _id);
+}
+
+/// A flush can send an older message even when the reply that triggered it fails.
+async fn check_cloud_handoff(session: &str, queued: &QueuedMessages) -> Result<Option<QueuedMessage>> {
+    let Some(id) = delivery_id(session) else { return Ok(None) };
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if crate::cloud_pause::was_accepted() {
+        return Ok(None);
+    }
+    if let Some(message) = queued.lock().await.iter().find(|message| message.id == id) {
+        return Ok(Some(message.clone()));
+    }
+    bail!("The Cloud machine couldn't send this message. Your draft is still here.")
 }
 
 /// Delivers a prompt to the child and records it in the transcript.
@@ -4591,7 +4638,8 @@ async fn deliver_prompt(
     // Ahead of the event, because it is what decides the event's own text:
     // a non-image attachment becomes an `@path` mention on the prompt, and
     // the transcript has to show what the model was actually given.
-    let prepared = attachments::prepare(session_id, prompt, attachment_paths, harness).await?;
+    let identified_send = message_id.as_ref().is_some_and(|id| delivery_id(session_id).as_ref() == Some(id));
+    let prepared = attachments::prepare(session_id, prompt, attachment_paths, harness, identified_send).await?;
     let text = prepared.text;
     // A bot chat taking over from another agent: the conversation so far goes
     // ahead of the first prompt, sent and never logged, so the chat draws only
@@ -4703,7 +4751,6 @@ async fn deliver_prompt(
     };
     // Nothing tracks turns yet; Claude Code opens one per `init`.
     let mut agent_event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
-    let identified_send = send && !queued && message_id.is_some();
     if let Some(id) = message_id {
         agent_event.id = id;
     }
@@ -4725,12 +4772,15 @@ async fn deliver_prompt(
         record_prompt(session_id, agent_event.clone(), counter, app).await?;
     }
 
-    let mut delivery_result = PromptDelivery { text: given, runs: true, event_id };
+    let mut delivery_result = PromptDelivery { text: given, runs: true, event_id, pending_event: None };
     let given = &delivery_result.text;
 
     // Logged, not sent: the caller holds the text and opens the turn itself.
     if !send {
         handover.sent();
+        if identified_send {
+            delivery_result.pending_event = Some(agent_event);
+        }
         return Ok(delivery_result);
     }
 
@@ -4843,7 +4893,10 @@ async fn deliver_prompt(
     }
     .await?;
     if identified_send {
-        record_prompt(session_id, agent_event, counter, app).await?;
+        accept_cloud_handoff(session_id, &delivery_result.event_id);
+        if let Err(error) = record_prompt(session_id, agent_event, counter, app).await {
+            eprintln!("[cloud delivery] {error:#}");
+        }
     }
     Ok(delivery_result)
 }
@@ -5826,6 +5879,7 @@ async fn flush_one_per_turn(
         // it by now — which is what may be joined.
         let mut texts = Vec::new();
         let mut message_ids = Vec::new();
+        let mut pending_events = Vec::new();
         for message in batch {
             match deliver_prompt(
                 session_id,
@@ -5849,7 +5903,11 @@ async fn flush_one_per_turn(
             {
                 Ok(delivery) => {
                     texts.push(delivery.text);
-                    message_ids.push(delivery.event_id);
+                    if let Some(event) = delivery.pending_event {
+                        pending_events.push(event);
+                    } else {
+                        message_ids.push(delivery.event_id);
+                    }
                 }
                 Err(err) => {
                     eprintln!("[queued flush err] {err}");
@@ -5876,6 +5934,12 @@ async fn flush_one_per_turn(
             match sent {
                 Ok(()) => {
                     handover.sent();
+                    for event in pending_events {
+                        accept_cloud_handoff(session_id, &event.id);
+                        if let Err(error) = record_prompt(session_id, event, seq, app).await {
+                            eprintln!("[cloud delivery] {error:#}");
+                        }
+                    }
                     return;
                 }
                 Err(err) => {
@@ -6067,7 +6131,7 @@ pub async fn strand_queue_on_exit(
         // transcript while telling the reader to resend it. Best effort — a
         // failed prep still surfaces the text rather than losing the prompt.
         let (text, images) =
-            match attachments::prepare(session_id, &message.text, &message.attachment_paths, harness)
+            match attachments::prepare(session_id, &message.text, &message.attachment_paths, harness, false)
                 .await
             {
                 Ok(prepared) => (
@@ -6977,8 +7041,8 @@ mod tests {
         let guard = slot.lock().await;
         let session = guard.as_ref().unwrap();
         let report = MessageSender { session_id: "t".into(), title: "T".into(), machine: None, bot_id: None, routine: None, ..Default::default() };
-        session.queue_msg("mine", &[], &[], None, None, &sink).await;
-        session.queue_msg("done", &[], &[], Some(report), None, &sink).await;
+        session.queue_msg("mine", &[], &[], None, None, &sink).await.unwrap();
+        session.queue_msg("done", &[], &[], Some(report), None, &sink).await.unwrap();
 
         let last = shown.lock().unwrap().last().unwrap().clone();
         assert_eq!(last.as_array().unwrap().len(), 1);
@@ -7030,12 +7094,12 @@ mod tests {
                 ..Default::default()
             };
             let report = MessageSender { session_id: "t".into(), title: "T".into(), report: Some("r1".into()), ..Default::default() };
-            s.queue_msg("first", &[], &[], None, None, &sink).await;
-            s.queue_msg("asked", &[], &[], Some(ask), None, &sink).await;
-            s.queue_msg("far report", &[], &[], Some(report), None, &sink).await;
+            s.queue_msg("first", &[], &[], None, None, &sink).await.unwrap();
+            s.queue_msg("asked", &[], &[], Some(ask), None, &sink).await.unwrap();
+            s.queue_msg("far report", &[], &[], Some(report), None, &sink).await.unwrap();
             crate::bots::mark_wain_prompt(&id, "[Wain: x]");
-            s.queue_msg("[Wain: x]", &[], &[], None, None, &sink).await;
-            s.queue_msg("second", &[], &[], None, None, &sink).await;
+            s.queue_msg("[Wain: x]", &[], &[], None, None, &sink).await.unwrap();
+            s.queue_msg("second", &[], &[], None, None, &sink).await.unwrap();
         }
         let kept: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(file(&id)).unwrap()).unwrap();
         assert_eq!(kept.len(), 4, "the far report is left out");
@@ -7107,12 +7171,12 @@ mod tests {
 
         let stale = session.status.lock().await.turn_in_flight();
         assert!(stale, "the send's first read sees the turn running");
-        assert!(session.queue_if_in_flight("early", &[], &[], None, None, &sink).await.is_some());
+        assert!(session.queue_if_in_flight("early", &[], &[], None, None, &sink).await.unwrap().is_some());
         assert_eq!(session.queued.lock().await.len(), 1, "held for the turn-end flush");
         session.queued.lock().await.clear();
 
         session.status.lock().await.on_event(&turn_completed());
-        assert!(session.queue_if_in_flight("late", &[], &[], None, None, &sink).await.is_none());
+        assert!(session.queue_if_in_flight("late", &[], &[], None, None, &sink).await.unwrap().is_none());
         assert!(session.queued.lock().await.is_empty(), "nothing left for a flush that already ran");
     }
 

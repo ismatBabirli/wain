@@ -496,12 +496,7 @@ type SweptRow = Row & { lastSeenAt: Date | null; wokeAt: Date | null };
 async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefined, now: number) {
   if (!m) {
     console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
-    await pool.query(`update cloud_machine set state = $2, "providerId" = null, "updatedAt" = now() where id = $1 and state = $3`, [
-      row.id,
-      row.saved?.ready ? "saved" : "deleted",
-      row.state,
-    ]);
-    await closeRun(row.id, true);
+    await settleSweptRow(row, row.saved?.ready ? "saved" : "deleted");
     return;
   }
   if (row.state === "awake") {
@@ -515,17 +510,7 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     const stopped = !waking && (m.state === "stopped" || m.state === "stopping" || m.state === "error");
     const silent = !!row.lastSeenAt && (now - row.lastSeenAt.getTime()) / 1000 > SILENT;
     if (stopped || silent) {
-      // Written first and only over the awake row this read: a delete or a
-      // pause landing meanwhile wins, and a machine deleting reads stopping.
-      const { rowCount } = await pool.query(
-        `update cloud_machine set state = 'paused', "pausedFor" = 'silent', "idleSince" = coalesce("idleSince", now()), "updatedAt" = now()
-          where id = $1 and state = 'awake'`,
-        [row.id],
-      );
-      if (!rowCount) return;
-      // Its run ends with the row, whatever the provider says: a pause that
-      // fails leaves the machine to the provider's own idle suspend.
-      await closeRun(row.id, true);
+      if (!await settleSweptRow(row, "paused")) return;
       if (!stopped) await provider.pause(m).catch((e) => console.error(`cloud ${row.id}: not paused:`, e));
     }
     return;
@@ -566,4 +551,24 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     console.error(`cloud ${row.id}: ${row.providerId} not deleted after its save:`, e);
     await pool.query(`update cloud_machine set state = 'paused', "providerId" = $2 where id = $1 and state = 'saved'`, [row.id, row.providerId]);
   });
+}
+
+/// A stale provider listing must leave a manual pause and its open run to confirmation.
+async function settleSweptRow(row: SweptRow, state: "paused" | "saved" | "deleted") {
+  const { rowCount } = await pool.query(
+    `with settled as (
+       update cloud_machine set state = $2, "updatedAt" = now(),
+         "providerId" = case when $2 = 'paused' then "providerId" else null end,
+         "pausedFor" = case when $2 = 'paused' then 'silent' else "pausedFor" end,
+         "idleSince" = case when $2 = 'paused' then coalesce("idleSince", now()) else "idleSince" end
+         where id = $1 and state = $3 and "providerId" = $4 and "pausedFor" is not distinct from $5
+           and ("pausedFor" is null or "pausedFor" not in ('manual_pending', 'manual_failed'))
+         returning id
+     ), closed as (
+       update machine_run set "endedAt" = greatest("startedAt", coalesce("lastSeenAt", "startedAt")) from settled
+         where "machineId" = settled.id and "endedAt" is null
+     ) select id from settled`,
+    [row.id, state, row.state, row.providerId, row.pausedFor],
+  );
+  return rowCount === 1;
 }

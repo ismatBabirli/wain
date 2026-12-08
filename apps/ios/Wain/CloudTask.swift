@@ -680,6 +680,27 @@ final class CloudModel {
     private(set) var waking: [String: String] = [:]
     var pauses: [UUID: String] = [:]
     var replies: [SessionKey: CloudReply] = [:]
+
+    /// A pending send stays scoped to its task across a relaunch.
+    func restoreReply(_ key: SessionKey) -> CloudReply? {
+        guard replies[key] == nil,
+              let data = UserDefaults.standard.data(forKey: replyKey(key)),
+              var reply = try? JSONDecoder().decode(CloudReply.self, from: data) else { return nil }
+        reply.phase = reply.phase == .waking || reply.phase == .wakeFailed ? .wakeFailed : .sendFailed
+        replies[key] = reply
+        return reply
+    }
+
+    func saveReply(_ key: SessionKey, _ reply: CloudReply?) {
+        if let reply, reply.phase != .sent, let data = try? JSONEncoder().encode(reply) {
+            UserDefaults.standard.set(data, forKey: replyKey(key))
+        } else {
+            UserDefaults.standard.removeObject(forKey: replyKey(key))
+        }
+        replies[key] = reply
+    }
+
+    private func replyKey(_ key: SessionKey) -> String { "cloud.reply.\(key.server.uuidString).\(key.id)" }
     private(set) var starts: [String: CloudStart] = [:]
     /// Settings → Cloud → Your accounts (#257), read through the account's server: Settings,
     /// and a task's card for Use an API key, read the one list.
@@ -792,8 +813,8 @@ final class CloudModel {
     }
 }
 
-struct CloudReply {
-    enum Phase: Equatable { case sending, waking, wakeFailed, sendFailed, sent }
+struct CloudReply: Codable {
+    enum Phase: String, Codable { case sending, waking, wakeFailed, sendFailed, sent }
     let id: String
     let text: String
     var phase: Phase

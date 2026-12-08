@@ -179,7 +179,9 @@ class CloudModel {
     fun heard(e: CloudStepEvent) { e.sessionId?.let { starts[it]?.heard(e) } }
 }
 
+@Serializable
 enum class CloudReplyPhase { Sending, Waking, WakeFailed, SendFailed, Sent }
+@Serializable
 data class CloudReply(val id: String, val text: String, val phase: CloudReplyPhase, val didWake: Boolean = false)
 
 /** Paired servers up now: one of them holds the Wain sign-in Cloud runs on. */

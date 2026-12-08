@@ -393,6 +393,7 @@ async fn send_msg(
             Some(codex_auto_review.unwrap_or(false)),
             &sink,
         ));
+    let send = cloud_pause::from_client(send);
     let outcome = match message_id {
         Some(id) if !is_new_session => cloud_pause::deliver(session_id, id, send).await?,
         _ => send.await?,

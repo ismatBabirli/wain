@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 
 const root = process.env.WAIN_PROOF;
@@ -83,29 +86,95 @@ try {
   await assert.rejects(desktop.call("send_msg", wake), /pausing/);
   assert.equal(await phone.call("cloud_task_message_status", { sessionId, messageId: wake.messageId }), null);
   await owner.call("wake_cloud_machine", { id: "c1" });
-  await Promise.all([phone.call("send_msg", wake), desktop.call("send_msg", wake)]);
+  const attachment = `${root}/late-attachment.png`;
+  await writeFile(attachment, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH+0AAAAASUVORK5CYII=", "base64"));
+  const archive = `${machine}/attachments/${sessionId}`;
+  await mkdir(`${machine}/attachments`, { recursive: true });
+  await writeFile(archive, "The test blocks the attachment archive until the retry.\n");
+  const reply = { ...wake, attachmentPaths: [attachment] };
+  await assert.rejects(desktop.call("send_msg", reply), /couldn.t send this message/);
+  assert.equal(await phone.call("cloud_task_message_status", { sessionId, messageId: wake.messageId }), null);
+  await until(async () => (await observed()).includes(later.prompt));
+  assert.ok(!(await observed()).includes(wake.prompt));
+  await rm(archive);
+  await Promise.all([phone.call("send_msg", reply), desktop.call("send_msg", reply)]);
   phone.close();
   const reconnected = await connect("m1", 47303);
   try {
     assert.ok(await reconnected.call("cloud_task_message_status", { sessionId, messageId: wake.messageId }));
-    await reconnected.call("send_msg", wake);
+    await reconnected.call("send_msg", reply);
     await until(async () => (await observed()).includes(wake.prompt));
+    const drained = await reconnected.call("cloud_task_message_status", { sessionId, messageId: queued.messageId });
+    assert.equal(drained.queued, null);
     assert.deepEqual((await observed()).trim().split("\n"), [
       "Hold the current reply", queued.prompt, later.prompt, wake.prompt,
     ]);
     const lost = args("The client missed this acknowledgement", randomUUID());
+    const receipt = `${machine}/cloud-delivery/${sessionId}/${lost.messageId}`;
+    await mkdir(`${receipt}.json.tmp`);
     desktop.withoutReply("send_msg", lost);
     await until(async () => (await observed()).includes(lost.prompt));
     desktop.close();
+    assert.equal(await readFile(`${receipt}.intent`, "utf8"), "pending\n");
+    await assert.rejects(readFile(receipt), { code: "ENOENT" });
+    await reconnected.call("send_msg", args("A separate message after the lost receipt", randomUUID()));
     await reconnected.call("send_msg", lost);
     const snapshot = await reconnected.call("get_session_by_id", { sessionId });
     assert.equal(snapshot.events.filter((event) => event.id === wake.messageId).length, 1);
     assert.equal(snapshot.events.filter((event) => event.id === lost.messageId).length, 1);
     assert.equal((await observed()).trim().split("\n").filter((line) => line === lost.prompt).length, 1);
+
+    // A fresh process has only the durable intent and the accepted transcript event.
+    const restored = `${root}/homes/m1-receipt`;
+    const port = 47309;
+    await rm(restored, { recursive: true, force: true });
+    await mkdir(`${restored}/user`, { recursive: true });
+    for (const file of ["serve-token", "sessions", "cloud-delivery"]) {
+      await cp(`${machine}/${file}`, `${restored}/${file}`, { recursive: true });
+    }
+    const closedProxy = "http://127.0.0.1:1";
+    const server = spawn(process.env.WAIN_SERVE, ["--port", String(port + offset)], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env, HOME: `${restored}/user`, WAIN_HOME: restored, WAIN_NO_ANALYTICS: "1",
+        PATH: `${join(dirname(new URL(import.meta.url).pathname), "fake-agent")}:${process.env.PATH}`,
+        WAIN_ACCOUNT_URL: `http://127.0.0.1:${47310 + offset}`,
+        HTTPS_PROXY: closedProxy, HTTP_PROXY: closedProxy, ALL_PROXY: closedProxy, NO_PROXY: "127.0.0.1,localhost",
+      },
+    });
+    const exited = once(server, "exit");
+    let boot = "";
+    server.stdout.on("data", (chunk) => { boot += chunk; });
+    server.stderr.on("data", (chunk) => { boot += chunk; });
+    try {
+      await until(() => boot.includes("wain-serve listening on"));
+      const restoredClient = await connect("m1-receipt", port);
+      try {
+        assert.ok(await restoredClient.call("cloud_task_message_status", { sessionId, messageId: lost.messageId }));
+        await restoredClient.call("send_msg", lost);
+        const after = await restoredClient.call("get_session_by_id", { sessionId });
+        assert.equal(after.events.filter((event) => event.id === lost.messageId).length, 1);
+        assert.equal((await observed()).trim().split("\n").filter((line) => line === lost.prompt).length, 1);
+      } finally {
+        restoredClient.close();
+      }
+    } finally {
+      server.kill("SIGTERM");
+      await exited;
+    }
+
+    await until(async () => (await reconnected.call("get_session_by_id", { sessionId })).status !== "in_progress");
+    await reconnected.call("cloud_task_pause", { sessionId, action: "now" });
+    await until(async () => (await owner.call("cloud_machines", {})).machines.find((m) => m.id === "c1")?.phase === "paused");
+    await owner.call("wake_cloud_machine", { id: "c1" });
+    const legacy = args("Legacy send after waking without a device", undefined);
+    delete legacy.device;
+    await reconnected.call("send_msg", legacy);
+    await until(async () => (await observed()).includes(legacy.prompt));
   } finally {
     reconnected.close();
   }
-  console.log("Scheduled pause preceded both queued sends. Wake kept the session and files. Retry delivered once.");
+  console.log("Pause preceded queued work. Wake kept the session and files. Attachment retry, durable receipt recovery and legacy wake all passed.");
 } finally {
   phone.close();
   desktop.close();

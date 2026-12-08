@@ -1,0 +1,33 @@
+import { afterEach, expect, test, vi } from "vitest";
+
+afterEach(() => vi.unstubAllGlobals());
+
+test("a relaunched composer retries the original Cloud message in its own task", async () => {
+  const disk = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => disk.get(key) ?? null,
+    setItem: (key: string, data: string) => disk.set(key, data),
+    removeItem: (key: string) => disk.delete(key),
+  });
+  const { writeCloudReply } = await import("./cloudPause");
+  const reply = {
+    id: "message-id",
+    text: "Check the expired token case",
+    attachments: [{ path: "/tmp/test.png", name: "test.png", mimeType: "image/png", size: 72, isImage: true, preview: "data:image/png;base64,test" }],
+    phase: "waking" as const,
+  };
+  writeCloudReply("server-a", "session-a", reply);
+
+  vi.resetModules();
+  const relaunch = await import("./cloudPause");
+  expect(relaunch.readCloudReply("server-a", "session-a")).toEqual({
+    ...reply, phase: "wake_failed", attachments: [{ ...reply.attachments[0], preview: null }],
+  });
+  expect(relaunch.readCloudReply("server-b", "session-a")).toBeUndefined();
+  expect(relaunch.readCloudReply("server-a", "session-b")).toBeUndefined();
+  relaunch.writeCloudReply("server-a", "session-a", { ...reply, phase: "sent" });
+
+  vi.resetModules();
+  const afterAcknowledgement = await import("./cloudPause");
+  expect(afterAcknowledgement.readCloudReply("server-a", "session-a")).toBeUndefined();
+});

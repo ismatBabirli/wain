@@ -52,6 +52,8 @@ if "-p" in args:
             print(start, flush=True)
             if pause:
                 prompt = msg["message"]["content"]
+                if isinstance(prompt, list):
+                    prompt = "\n".join(block["text"] for block in prompt if block["type"] == "text")
                 with open(os.path.join(proof, "pause-prompts.txt"), "a") as seen:
                     print(prompt.split("\n")[0], file=seen)
                 if prompt.startswith("Hold the current reply"):
