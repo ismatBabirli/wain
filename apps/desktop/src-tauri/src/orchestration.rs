@@ -745,7 +745,7 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     if let (true, Some(caller), Response::Created { session, .. }) = (starts, &forward.caller, &response) {
         if caller.bot_tree {
             let saved = crate::machines::on(machine).await.map_err(anyhow::Error::msg)?;
-            crate::remote_reports::track(&saved.id, &session.session_id, &caller.session.session_id).await?;
+            crate::remote_reports::track(&saved.id, &session.session_id, &caller.session).await?;
         }
     }
     if let (Some(bot), Some(id), Some(from), Response::BotSent { .. }) =
@@ -2210,7 +2210,7 @@ async fn attach_from_afar(id: &str, bot: &bots::Bot) -> Result<SessionSummary> {
         Response::Error { message } => bail!("{}: {message}", saved.name),
         other => bail!("{} answered the attach with {other:?}", saved.name),
     };
-    crate::remote_reports::track(&saved.id, id, &chat.session_id).await?;
+    crate::remote_reports::track(&saved.id, id, &chat).await?;
     Ok(session)
 }
 

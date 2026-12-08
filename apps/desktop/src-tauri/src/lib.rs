@@ -1989,6 +1989,17 @@ mod tests {
 
             let plan = store::prepare_delete("middle", true, None).await.unwrap().unwrap();
             store::commit_delete("middle", &plan).await.unwrap();
+            let mut restored = middle.clone();
+            restored.created = "2026-12-08T00:00:00.123Z".into();
+            restored.parent_session_id = None;
+            store::append_session_index_item(restored.clone()).await.unwrap();
+            let plan = store::prepare_delete("middle", true, None).await.unwrap().unwrap();
+            store::commit_delete("middle", &plan).await.unwrap();
+            let jobs = store::delete_cleanups().await.unwrap();
+            assert!(jobs.iter().any(|job| job.target == store::ArchiveTarget::from(&restored) && job.adopt_to.is_none()));
+            assert!(jobs.iter().any(|job| job.target == store::ArchiveTarget::from(&middle) && job.adopt_to == Some(store::ArchiveTarget::from(&above))));
+            store::complete_delete_cleanup(&store::ArchiveTarget::from(&restored)).await.unwrap();
+            assert!(store::delete_cleanups().await.unwrap().iter().any(|job| job.adopt_to.as_ref() == Some(destination)));
             store::complete_delete_cleanup(&store::ArchiveTarget::from(&middle)).await.unwrap();
             let jobs = store::delete_cleanups().await.unwrap();
             assert_eq!(jobs.len(), 1);

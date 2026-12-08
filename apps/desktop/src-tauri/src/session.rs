@@ -1873,16 +1873,16 @@ impl SessionManager {
             let tree = match (base, &worktree_name) {
                 (Some(git::Base::Pr(head)), Some(name)) => {
                     // `start_pr_session` already put the push line in the prompt.
-                    git::create_worktree_on_branch(cwd, name, head).await?;
-                    Some((Some(head.branch.clone()), None))
+                    let (_, owner) = git::create_worktree_on_branch(cwd, name, head).await?;
+                    Some((Some(head.branch.clone()), None, owner))
                 }
                 (Some(git::Base::Branch(branch)), Some(name)) => {
-                    let made = git::create_worktree_from_branch(cwd, name, branch).await?;
-                    Some((Some(branch.clone()), matches!(made, git::PrTree::Detached).then_some(branch.as_str())))
+                    let (made, owner) = git::create_worktree_from_branch(cwd, name, branch).await?;
+                    Some((Some(branch.clone()), matches!(made, git::PrTree::Detached).then_some(branch.as_str()), owner))
                 }
                 (Some(git::Base::Fork(base)), Some(name)) => {
-                    git::create_worktree(cwd, name, base).await?;
-                    Some((None, None))
+                    let (_, owner) = git::create_worktree(cwd, name, base).await?;
+                    Some((None, None, owner))
                 }
                 (Some(_), None) => bail!("a base needs a worktree to check it out into"),
                 (None, _) => None,
@@ -1905,9 +1905,6 @@ impl SessionManager {
                 fast,
                 parent_session_id,
             );
-            if owned_worktree {
-                item.bind_created_worktree().await;
-            }
             if let Some(approval) = &mut item.codex_approval {
                 approval.review = Some(codex_auto_review.unwrap_or(true));
             }
@@ -1915,7 +1912,10 @@ impl SessionManager {
             // `worktree-<name>`, even detached, and the record is what every
             // reader of a session's branch goes by.
             let push_line = match tree {
-                Some((on_branch, push)) => {
+                Some((on_branch, push, owner)) => {
+                    if let Some(owner) = owner {
+                        item.bind_worktree(&owner);
+                    }
                     if on_branch.is_some() {
                         item.branch = on_branch;
                     }
@@ -1947,17 +1947,10 @@ impl SessionManager {
             // The spawn below is deliberately *not* covered — by then the row
             // exists, and deleting the session already takes the tree with it.
             //
-            // Only a tree Wain made. A `-w` one does not exist yet, and the
-            // failed create above left nothing to undo.
+            // Roll back only a published checkout whose ownership we can still verify.
             if let Err(e) = append_session_index_item(item.clone()).await {
-                if owned_worktree {
-                    // Logged, not propagated: the caller has to see what
-                    // actually failed, not how the tidy-up went.
-                    // `worktree-<name>`, as settling names it, never the
-                    // record: a tree on a PR's head leaves that branch to
-                    // the reader either way, since it may be theirs.
-                    let made = worktree_name.as_deref().map(git::worktree_branch);
-                    if let Err(undo) = git::remove_worktree(cwd, &session_cwd, made.as_deref()).await {
+                if let Some(owner) = item.owned_worktree() {
+                    if let Err(undo) = owner.discard().await {
                         eprintln!("could not roll back {session_cwd}: {undo}");
                     }
                 }
@@ -2485,9 +2478,11 @@ impl SessionManager {
                         .await
                         .unwrap_or_else(|| "HEAD".into());
 
-                    git::create_worktree(&item.project_path, &name, &base).await?;
-                    item.bind_created_worktree().await;
-                    crate::store::record_worktree_owner(&item).await?;
+                    let (_, owner) = git::create_worktree(&item.project_path, &name, &base).await?;
+                    if let Some(owner) = owner {
+                        item.bind_worktree(&owner);
+                        crate::store::record_worktree_owner(&item).await?;
+                    }
                 }
 
                 (session_cwd.clone(), git::snapshot_tree(&session_cwd).await)

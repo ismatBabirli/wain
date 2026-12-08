@@ -1200,16 +1200,6 @@ impl SessionIndexItem {
         self.unknown.remove(WORKTREE_OWNER);
     }
 
-    /// Records a checkout just created by Wain, preserving it if proof is unavailable.
-    pub(crate) async fn bind_created_worktree(&mut self) {
-        let Some(name) = self.worktree_name.as_deref() else { return };
-        match crate::git::DeferredWorktree::capture(&self.project_path, name).await {
-            Ok(Some(tree)) => self.bind_worktree(&tree),
-            Ok(None) => {},
-            Err(error) => eprintln!("[worktree] could not record ownership for {}: {error:#}", self.session_id),
-        }
-    }
-
     /// Stores the proof without giving it to sessions that only share the checkout path.
     pub(crate) fn bind_worktree(&mut self, tree: &crate::git::DeferredWorktree) {
         if let Ok(value) = serde_json::to_value(tree) {
@@ -1797,7 +1787,7 @@ impl std::fmt::Display for BotChatArchiveRefused {
 
 impl std::error::Error for BotChatArchiveRefused {}
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ArchiveTarget {
     pub(crate) id: String,
     pub(crate) created: String,
@@ -2156,6 +2146,26 @@ struct PreparedDelete {
     cleanup: Vec<DeleteCleanup>,
 }
 
+async fn read_delete_jobs(path: &Path) -> Result<HashMap<ArchiveTarget, DeleteCleanup>> {
+    // Older ledgers used only the session ID as their JSON key.
+    let records: HashMap<String, DeleteCleanup> = read_json(path).await?;
+    let mut jobs = HashMap::new();
+    for job in records.into_values() {
+        if jobs.insert(job.target.clone(), job).is_some() {
+            bail!("duplicate session generation in delete cleanup ledger");
+        }
+    }
+    Ok(jobs)
+}
+
+fn write_delete_jobs(path: &Path, jobs: &HashMap<ArchiveTarget, DeleteCleanup>) -> Result<()> {
+    let records: HashMap<_, _> = jobs.iter().map(|(target, job)| {
+        (format!("{}:{}{}", target.id.len(), target.id, target.created), job)
+    }).collect();
+    write_private_atomic(path, &serde_json::to_vec(&records)?)?;
+    Ok(())
+}
+
 /// Publish intents only if the prepared index actually replaced the index file.
 async fn publish_delete_cleanup(index: &Path) -> Result<()> {
     let path = index.with_file_name("delete-prepared.json");
@@ -2168,9 +2178,12 @@ async fn publish_delete_cleanup(index: &Path) -> Result<()> {
     let stamp = IndexStamp::at(index).await.context("could not verify the session index for delete recovery")?;
     if stamp == prepared.index {
         let committed = index.with_file_name("delete-cleanup.json");
-        let mut jobs: HashMap<String, DeleteCleanup> = read_json(&committed).await?;
-        jobs.extend(prepared.cleanup.into_iter().map(|job| (job.target.id.clone(), job)));
-        write_private_atomic(&committed, &serde_json::to_vec(&jobs)?)?;
+        let mut jobs = read_delete_jobs(&committed).await?;
+        for job in prepared.cleanup {
+            // A replay of the prepared file must preserve any route already advanced.
+            jobs.entry(job.target.clone()).or_insert(job);
+        }
+        write_delete_jobs(&committed, &jobs)?;
     }
     fs::remove_file(&path).await?;
     Ok(())
@@ -2181,34 +2194,36 @@ pub(crate) async fn delete_cleanups() -> Result<Vec<DeleteCleanup>> {
     let _guard = INDEX_LOCK.lock().await;
     let dir = get_sessions_dir().await?;
     publish_delete_cleanup(&dir.join("index.json")).await?;
-    let jobs: HashMap<String, DeleteCleanup> = read_json(&dir.join("delete-cleanup.json")).await?;
+    let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
     Ok(jobs.into_values().collect())
 }
 
 /// Pins the report destination until the caller commits its tracking update.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub(crate) async fn with_deleted_report_route<F>(from: &ArchiveTarget, adopt: impl FnOnce(String) -> F) -> Result<()>
+pub(crate) async fn with_deleted_report_route<F>(from: &ArchiveTarget, has_legacy_links: bool, adopt: impl FnOnce(ArchiveTarget) -> F) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
 {
     let _guard = INDEX_LOCK.lock().await;
     let dir = get_sessions_dir().await?;
     publish_delete_cleanup(&dir.join("index.json")).await?;
-    let jobs: HashMap<String, DeleteCleanup> = read_json(&dir.join("delete-cleanup.json")).await?;
+    let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
     let items = read_index().await?;
-    if items.iter().any(|row| row.session_id == from.id) {
-        bail!("the deleted report parent has been replaced");
+    if has_legacy_links && (items.iter().any(|row| row.session_id == from.id)
+        || jobs.keys().filter(|target| target.id == from.id).take(2).count() > 1)
+    {
+        bail!("the deleted report parent generation is ambiguous");
     }
 
     let mut current = from;
     let mut visited = HashSet::new();
-    while let Some(job) = jobs.get(&current.id).filter(|job| job.target == *current) {
+    while let Some(job) = jobs.get(current) {
         let Some(next) = &job.adopt_to else { return Ok(()) };
-        if !visited.insert(&current.id) {
+        if !visited.insert(current) {
             break;
         }
         if items.iter().any(|row| row.session_id == next.id && row.created == next.created) {
-            return adopt(next.id.clone()).await;
+            return adopt(next.clone()).await;
         }
         current = next;
     }
@@ -2221,13 +2236,12 @@ pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()
     let dir = get_sessions_dir().await?;
     publish_delete_cleanup(&dir.join("index.json")).await?;
     let path = dir.join("delete-cleanup.json");
-    let mut jobs: HashMap<String, DeleteCleanup> = read_json(&path).await?;
-    if let Some(completed) = jobs.get(&target.id).filter(|job| job.target == *target).cloned() {
-        jobs.remove(&target.id);
+    let mut jobs = read_delete_jobs(&path).await?;
+    if let Some(completed) = jobs.remove(target) {
         for job in jobs.values_mut().filter(|job| job.adopt_to.as_ref() == Some(target)) {
             job.adopt_to.clone_from(&completed.adopt_to);
         }
-        write_private_atomic(&path, &serde_json::to_vec(&jobs)?)?;
+        write_delete_jobs(&path, &jobs)?;
     }
     Ok(())
 }
@@ -2239,8 +2253,8 @@ impl DeleteCleanup {
         let dir = get_sessions_dir().await?;
         let path = dir.join("index.json");
         publish_delete_cleanup(&path).await?;
-        let jobs: HashMap<String, DeleteCleanup> = read_json(&dir.join("delete-cleanup.json")).await?;
-        if jobs.get(&self.target.id).is_none_or(|job| job.target != self.target) {
+        let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
+        if !jobs.contains_key(&self.target) {
             return Ok(None);
         }
         let items: Vec<SessionIndexItem> = serde_json::from_slice(&fs::read(path).await?)?;

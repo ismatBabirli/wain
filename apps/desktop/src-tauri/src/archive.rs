@@ -624,6 +624,11 @@ impl Undo {
         if let Some((project, tree)) = self.worktree {
             let _ = git(&project, &["worktree", "remove", "--force", &tree]).await;
         }
+        if let Some(owner) = self.checkout_owner {
+            if let Err(error) = owner.discard().await {
+                eprintln!("[worktree] could not roll back restored checkout: {error:#}");
+            }
+        }
         if let Some((project, branch)) = self.branch {
             let _ = git(&project, &["branch", "-D", "--", &branch]).await;
         }
@@ -945,6 +950,19 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
             Some(branch) => git(project_dir, &["checkout", "-q", branch]).await?,
             None => git(project_dir, &["checkout", "-q", "--detach", &repo.head]).await?,
         };
+    } else if let Some(name) = target.file_name().and_then(|name| name.to_str())
+        .filter(|name| target == crate::git::worktrees_dir(project_dir).join(name))
+    {
+        let project = project_dir.to_string_lossy();
+        let mut stage = crate::git::WorktreeStage::new(&project, name).await?;
+        let config = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"];
+        match &repo.branch {
+            Some(branch) => stage.add(&config, &["-q"], branch).await?,
+            None => stage.add(&config, &["-q", "--detach"], &repo.head).await?,
+        }
+        restore_checkout_files(repo, Path::new(stage.path())).await?;
+        undo.checkout_owner = stage.publish().await?;
+        return Ok(());
     } else {
         if target.exists() {
             bail!("{cwd} is already there");
@@ -952,20 +970,21 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match &repo.branch {
-            Some(branch) => git(project_dir, &["worktree", "add", "-q", cwd, branch]).await?,
-            None => git(project_dir, &["worktree", "add", "-q", "--detach", cwd, &repo.head]).await?,
-        };
+        add_checkout(repo, project_dir, cwd).await?;
         undo.worktree = Some((project_dir.to_path_buf(), cwd.to_string()));
-        if let Some(name) = target.file_name().and_then(|name| name.to_str())
-            .filter(|name| target == crate::git::worktrees_dir(project_dir).join(name))
-        {
-            match crate::git::DeferredWorktree::capture(&project_dir.to_string_lossy(), name).await {
-                Ok(owner) => undo.checkout_owner = owner,
-                Err(error) => eprintln!("[worktree] could not record ownership for {cwd}: {error:#}"),
-            }
-        }
     }
+    restore_checkout_files(repo, target).await
+}
+
+async fn add_checkout(repo: &RepoPart, project: &Path, cwd: &str) -> Result<()> {
+    match &repo.branch {
+        Some(branch) => git(project, &["worktree", "add", "-q", cwd, branch]).await?,
+        None => git(project, &["worktree", "add", "-q", "--detach", cwd, &repo.head]).await?,
+    };
+    Ok(())
+}
+
+async fn restore_checkout_files(repo: &RepoPart, target: &Path) -> Result<()> {
     git(target, &["read-tree", "-u", "--reset", &format!("{}^{{tree}}", repo.worktree)]).await?;
     git(target, &["read-tree", &format!("{}^{{tree}}", repo.index)]).await?;
     Ok(())

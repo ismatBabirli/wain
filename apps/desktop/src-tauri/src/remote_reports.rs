@@ -421,6 +421,14 @@ mod collect {
         pub machine: String,
         pub child: String,
         pub parent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_created: Option<String>,
+    }
+
+    impl Remote {
+        fn could_belong_to(&self, target: &store::ArchiveTarget) -> bool {
+            self.parent == target.id && self.parent_created.as_ref().is_none_or(|created| *created == target.created)
+        }
     }
 
     static TRACKED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -435,11 +443,11 @@ mod collect {
     }
 
     /// Starts collecting `child`'s reports from `machine` for `parent`.
-    pub async fn track(machine: &str, child: &str, parent: &str) -> anyhow::Result<()> {
+    pub(crate) async fn track(machine: &str, child: &str, parent: &store::SessionIndexItem) -> anyhow::Result<()> {
         let _guard = TRACKED.lock().await;
         let mut list = load().await;
         let first = !list.iter().any(|r| r.machine == machine);
-        list.push(Remote { machine: machine.into(), child: child.into(), parent: parent.into() });
+        list.push(Remote { machine: machine.into(), child: child.into(), parent: parent.session_id.clone(), parent_created: Some(parent.created.clone()) });
         store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await?;
         // A machine holding a bot's task is relayed to clients (#53).
         if first {
@@ -453,12 +461,14 @@ mod collect {
         let _guard = TRACKED.lock().await;
         let path = tracked_path().await?;
         let mut list: Vec<Remote> = store::read_json(&path).await?;
-        if !list.iter().any(|r| r.parent == from.id) {
+        if !list.iter().any(|r| r.could_belong_to(from)) {
             return Ok(());
         }
-        store::with_deleted_report_route(from, |destination| async move {
-            for remote in list.iter_mut().filter(|r| r.parent == from.id) {
-                remote.parent.clone_from(&destination);
+        let has_legacy_links = list.iter().any(|r| r.parent == from.id && r.parent_created.is_none());
+        store::with_deleted_report_route(from, has_legacy_links, |destination| async move {
+            for remote in list.iter_mut().filter(|r| r.could_belong_to(from)) {
+                remote.parent.clone_from(&destination.id);
+                remote.parent_created = Some(destination.created.clone());
             }
             store::write_atomic(&path, serde_json::to_string_pretty(&list)?).await
         }).await
@@ -563,19 +573,21 @@ mod collect {
         for remote in mine {
             let _lifecycle = crate::session_processes::lock(&remote.parent).await;
             let pending = store::delete_cleanups().await.map_err(|e| format!("{e:#}"))?;
-            if let Some(job) = pending.iter().find(|job| job.target.id == remote.parent) {
+            let parent = store::get_session_index_item(&remote.parent).await.map_err(|e| format!("{e:#}"))?
+                .filter(|row| remote.parent_created.as_ref().is_none_or(|created| *created == row.created));
+            let mut candidates = pending.iter().filter(|job| remote.could_belong_to(&job.target));
+            if let Some(job) = candidates.next() {
+                if remote.parent_created.is_none() && (parent.is_some() || candidates.next().is_some()) {
+                    continue;
+                }
                 if job.adopt_to.is_some() {
                     adopt_deleted_locked(&job.target).await.map_err(|e| format!("{e:#}"))?;
                     // The next round reads the link just committed by adoption.
                     continue;
                 }
             }
-            let parent = store::get_session_index_item(&remote.parent).await.map_err(|e| format!("{e:#}"))?;
             // This round may have read the old link before a delete retargeted it.
-            if parent.is_none() && !load().await.iter().any(|current| {
-                (current.machine.as_str(), current.child.as_str(), current.parent.as_str())
-                    == (remote.machine.as_str(), remote.child.as_str(), remote.parent.as_str())
-            }) {
+            if parent.is_none() && !load().await.iter().any(|current| current == remote) {
                 continue;
             }
             let to = match parent {
@@ -866,7 +878,9 @@ mod collect {
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub use collect::{machine_of, parent_of, run, track, tracked_machines};
+pub use collect::{machine_of, parent_of, run, tracked_machines};
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) use collect::track;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub(crate) use collect::adopt_deleted_locked;
 
