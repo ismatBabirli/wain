@@ -6,6 +6,9 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+/// Serializes acquiring multiple lifecycle locks for a session tree.
+pub(crate) static CASCADE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Orders creation of a session's work with archive, delete and cleanup retry.
 pub(crate) async fn lock(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
     type Locks = HashMap<String, Weak<tokio::sync::Mutex<()>>>;

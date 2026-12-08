@@ -2480,7 +2480,9 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
         () => undefined,
       );
       if (kept) applyIndexItem(kept);
-      else if (kept === null) await deleteSession(c.sessionId);
+      else if (kept === null && sessionIndexItems.some((item) => item.sessionId === c.sessionId && item.created === c.created)) {
+        forgetDeleted(c.sessionId);
+      }
     }),
   );
   await Promise.all(away.map((c) => deleteSession(c.sessionId)));

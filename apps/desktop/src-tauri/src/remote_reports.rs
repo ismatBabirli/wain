@@ -423,32 +423,19 @@ mod collect {
         Ok(())
     }
 
-    /// Moves the tasks tracked under `from`, a bot's task about to be deleted,
-    /// to `to`, the nearest live session above it: once `from` is gone the
-    /// collector would read their parent as closed and drop their reports.
-    /// Answers the tasks moved, for [`reparent`] to put back if the delete fails.
-    pub async fn retarget(from: &str, to: &str) -> anyhow::Result<Vec<String>> {
+    /// Keeps remote tasks reporting to the live ancestor of their deleted parent.
+    pub async fn retarget(from: &str, to: &str) -> anyhow::Result<()> {
         let _guard = TRACKED.lock().await;
         let mut list = load().await;
-        let moved: Vec<String> = list.iter().filter(|r| r.parent == from).map(|r| r.child.clone()).collect();
-        if moved.is_empty() {
-            return Ok(moved);
-        }
+        let mut changed = false;
         for r in list.iter_mut().filter(|r| r.parent == from) {
             r.parent = to.to_string();
+            changed = true;
         }
-        store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await?;
-        Ok(moved)
-    }
-
-    /// Tracks `children` under `parent` again.
-    pub async fn reparent(children: &[String], parent: &str) -> anyhow::Result<()> {
-        let _guard = TRACKED.lock().await;
-        let mut list = load().await;
-        for r in list.iter_mut().filter(|r| children.contains(&r.child)) {
-            r.parent = parent.to_string();
+        if changed {
+            store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await?;
         }
-        store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await
+        Ok(())
     }
 
     /// Every machine a task here is tracked on, by id.
@@ -548,7 +535,15 @@ mod collect {
         // the task's server is told, or it keeps them for nobody.
         let (mut open, mut closed) = (Vec::new(), Vec::new());
         for remote in mine {
-            let parent = store::get_session_index_item(&remote.parent).await.ok().flatten();
+            let _lifecycle = crate::session_processes::lock(&remote.parent).await;
+            let Ok(parent) = store::get_session_index_item(&remote.parent).await else { continue };
+            // This round may have read the old link before a delete retargeted it.
+            if parent.is_none() && !load().await.iter().any(|current| {
+                (current.machine.as_str(), current.child.as_str(), current.parent.as_str())
+                    == (remote.machine.as_str(), remote.child.as_str(), remote.parent.as_str())
+            }) {
+                continue;
+            }
             let to = match parent {
                 Some(p) => store::live_from(&p).await.ok().flatten(),
                 None => None,
@@ -837,7 +832,7 @@ mod collect {
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub use collect::{machine_of, parent_of, reparent, retarget, run, track, tracked_machines};
+pub use collect::{machine_of, parent_of, retarget, run, track, tracked_machines};
 
 #[cfg(test)]
 mod tests {

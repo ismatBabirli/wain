@@ -1368,22 +1368,25 @@ pub async fn set_cut(
 /// list, and detaching must not jump the row to the top of it.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn detach_session(session_id: &str) -> Result<Option<SessionIndexItem>, Fail> {
-    // A bot's task here whose bot runs on another machine reports through the
-    // outbox, not its parent link, so clearing the link alone kept it the bot's.
-    // First, so a failure leaves the link standing and a retry can finish.
-    crate::remote_reports::disown(session_id).await?;
-    // An attach's note to a child still running, not yet sent: it now names a
-    // bot this task no longer reports to.
-    crate::bots::take_handover(session_id);
+    let _lifecycle = crate::session_processes::lock(session_id).await;
+    finish_detach(session_id).await?;
     Ok(update_item(session_id, |item| {
-        item.parent_session_id = None;
-        // Or the walk would still find a way up through it.
-        item.adopted_by = None;
-        // No parent to surface beside, so a hidden session would show nowhere.
-        item.hidden = false;
+        detach_in(item);
         item.clone()
-    })
-    .await?)
+    }).await?)
+}
+
+fn detach_in(item: &mut SessionIndexItem) {
+    item.parent_session_id = None;
+    item.adopted_by = None;
+    item.hidden = false;
+}
+
+/// Clears reporting and handover state after the detached row commits.
+pub(crate) async fn finish_detach(session_id: &str) -> Result<()> {
+    crate::remote_reports::disown(session_id).await?;
+    crate::bots::take_handover(session_id);
+    Ok(())
 }
 
 /// Detach's reverse, for a task the reader hands to a bot (#1395): `chat` becomes
@@ -1394,6 +1397,7 @@ pub async fn detach_session(session_id: &str) -> Result<Option<SessionIndexItem>
 /// the stall clock starts at the hand-over: the bot is told where the task
 /// stands then, and a nudge for a week it already heard of says nothing new.
 pub async fn attach_session(session_id: &str, chat: &str) -> Result<Option<Vec<String>>> {
+    let _lifecycle = crate::session_processes::lock(session_id).await;
     let _guard = INDEX_LOCK.lock().await;
     let mut sessions = read_index().await?;
     let Some(changed) = attach_in(&mut sessions, session_id, chat, now_rfc3339()) else {
@@ -1562,21 +1566,7 @@ fn adoption_in(items: &[SessionIndexItem], item: &SessionIndexItem, gone: Option
     Some(live_from_in(items, start?, gone)?.session_id.clone())
 }
 
-/// Rewrites [`SessionIndexItem::adopted_by`] on every session below
-/// `root`, after `root` was settled, unsettled, or is about to be deleted
-/// (`gone`). Answers the ids whose entry changed, for the caller to announce.
-pub async fn readopt(root: &str, gone: Option<&str>) -> Result<Vec<String>> {
-    let _guard = INDEX_LOCK.lock().await;
-    let mut sessions = read_index().await?;
-    let changed = readopt_in(&mut sessions, root, gone);
-    if !changed.is_empty() {
-        write_session_index(sessions).await?;
-    }
-    Ok(changed)
-}
-
-/// [`readopt`] on a held index, top down, so each level reads the adoptions
-/// written above it.
+/// Rewrites adoptions top down as the parent settles, reopens, or is deleted.
 fn readopt_in(sessions: &mut [SessionIndexItem], root: &str, gone: Option<&str>) -> Vec<String> {
     let mut changed = Vec::new();
     let mut seen = std::collections::HashSet::from([root.to_string()]);
@@ -1608,7 +1598,7 @@ pub async fn hidden_descendants(parent_id: &str) -> Result<Vec<String>> {
     Ok(hidden_descendants_in(&read_index().await?, parent_id))
 }
 
-fn hidden_descendants_in(items: &[SessionIndexItem], parent: &str) -> Vec<String> {
+pub(crate) fn hidden_descendants_in(items: &[SessionIndexItem], parent: &str) -> Vec<String> {
     let mut seen = HashSet::from([parent]);
     let mut queue = std::collections::VecDeque::from([parent]);
     let mut ids = Vec::new();
@@ -1672,6 +1662,8 @@ pub async fn set_session_flags(
 }
 
 const HELD_ARCHIVES: &str = "heldArchiveRequests";
+const HELD_DELETES: &str = "heldDeleteRequests";
+const REOPEN_GENERATION: &str = "reopenGeneration";
 
 #[derive(Debug)]
 pub(crate) struct BotChatArchiveRefused {
@@ -1703,7 +1695,12 @@ impl From<&SessionIndexItem> for ArchiveTarget {
 #[serde(untagged)]
 pub(crate) enum ArchiveReceipt {
     Complete(String),
-    Pending { request: String, targets: Vec<ArchiveTarget> },
+    Pending {
+        request: String,
+        targets: Vec<ArchiveTarget>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        detached: Vec<ArchiveTarget>,
+    },
 }
 
 /// A completed or interrupted archive is never applied to the flags again.
@@ -1732,7 +1729,7 @@ pub(crate) async fn complete_archive(root: &ArchiveTarget, request: &str) -> Res
 
 pub(crate) enum FlagCascade {
     None,
-    Hidden,
+    Hidden(Vec<ArchiveTarget>),
     Adopt,
 }
 
@@ -1740,6 +1737,7 @@ pub(crate) struct FlagWrite {
     pub(crate) item: SessionIndexItem,
     pub(crate) targets: Vec<ArchiveTarget>,
     pub(crate) adopted: Vec<String>,
+    pub(crate) detached: Vec<ArchiveTarget>,
 }
 
 /// Check this before detaching children in preparation for an archive.
@@ -1777,7 +1775,7 @@ pub(crate) async fn write_session_flags(
         if item.archived != v {
             actions.push(if v { "settle" } else { "unsettle" });
         }
-        item.archived = v;
+        set_archived_in(item, v);
     }
     if let Some(v) = pinned {
         if item.pinned != v {
@@ -1800,11 +1798,20 @@ pub(crate) async fn write_session_flags(
     }
 
     let mut targets = vec![ArchiveTarget::from(&*item)];
+    let mut detached = Vec::new();
     let adopted = match (archived, cascade) {
-        (Some(archived), FlagCascade::Hidden) => {
+        (Some(archived), FlagCascade::Hidden(keep)) => {
+            let keep: HashSet<_> = keep.iter().map(|target| (&target.id, &target.created)).collect();
+            let leaving: HashSet<_> = left_behind_in(&sessions, session_id, |item| {
+                keep.contains(&(&item.session_id, &item.created))
+            }).into_iter().collect();
+            for child in sessions.iter_mut().filter(|item| leaving.contains(&item.session_id)) {
+                detach_in(child);
+                detached.push(ArchiveTarget::from(&*child));
+            }
             let ids: HashSet<_> = hidden_descendants_in(&sessions, session_id).into_iter().collect();
             for child in sessions.iter_mut().filter(|item| ids.contains(&item.session_id)) {
-                child.archived = archived;
+                set_archived_in(child, archived);
                 targets.push(ArchiveTarget::from(&*child));
             }
             Vec::new()
@@ -1813,7 +1820,9 @@ pub(crate) async fn write_session_flags(
         _ => Vec::new(),
     };
     if let Some(request) = archive_request {
-        let receipt = serde_json::to_value(ArchiveReceipt::Pending { request: request.to_owned(), targets: targets.clone() })?;
+        let receipt = serde_json::to_value(ArchiveReceipt::Pending {
+            request: request.to_owned(), targets: targets.clone(), detached: detached.clone(),
+        })?;
         let receipts = sessions[root].unknown.entry(HELD_ARCHIVES).or_insert_with(|| Value::Array(Vec::new()));
         match receipts.as_array_mut() {
             Some(receipts) => receipts.push(receipt),
@@ -1826,7 +1835,14 @@ pub(crate) async fn write_session_flags(
     for action in actions {
         crate::analytics::feature_used(action);
     }
-    Ok(Some(FlagWrite { item, targets, adopted }))
+    Ok(Some(FlagWrite { item, targets, adopted, detached }))
+}
+
+fn set_archived_in(item: &mut SessionIndexItem, archived: bool) {
+    if item.archived && !archived {
+        item.unknown.insert(REOPEN_GENERATION.into(), Value::String(Uuid::new_v4().to_string()));
+    }
+    item.archived = archived;
 }
 
 /// Records an issue against a session, answering with the list as written.
@@ -1914,40 +1930,121 @@ pub async fn restore_session_pr(session_id: &str, url: &str) -> Result<Vec<Dismi
     .with_context(|| format!("no such session: {session_id}"))
 }
 
-/// Drops one session from the index and deletes its `.jsonl` log. Returns
-/// whether the index held it — a `false` still means the log was removed if one
-/// was there, so an orphaned log can't outlive the entry that named it.
-///
-/// Index first: a log with no entry is invisible, an entry with no log reads
-/// back as a session with no events. Only one of those is a lie the UI shows.
-pub async fn delete_session(session_id: &str) -> Result<bool> {
-    crate::secrets::forget(session_id).await;
-    crate::browser_ask::forget(session_id).await;
-    crate::cloud_held::forget(session_id).await;
-    crate::session::forget_queue(session_id);
-    let existed = {
-        let _guard = INDEX_LOCK.lock().await;
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DeletePlan {
+    keeps_children: bool,
+    targets: Vec<DeleteTarget>,
+}
 
-        let mut sessions = read_index().await?;
-        let before = sessions.len();
-        sessions.retain(|i| i.session_id != session_id);
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct DeleteTarget {
+    session: ArchiveTarget,
+    archived: bool,
+    reopened: Option<String>,
+}
 
-        if sessions.len() == before {
-            false
-        } else {
-            write_session_index(sessions).await?;
-            true
-        }
-    };
-
-    let path = get_session_path(session_id).await?;
-    match fs::remove_file(&path).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("failed to delete session log"),
+impl DeletePlan {
+    /// The guarded root first, followed by the exact hidden descendants.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.targets.iter().map(|target| target.session.id.as_str())
     }
 
-    Ok(existed)
+    fn check(&self, sessions: &[SessionIndexItem]) -> Result<()> {
+        let root = &self.targets.first().context("empty delete plan")?.session.id;
+        if delete_plan_in(sessions, root, self.keeps_children).as_ref() != Some(self) {
+            return Err(DeleteTargetChanged.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DeleteTargetChanged;
+
+impl std::fmt::Display for DeleteTargetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The session or its hidden tasks changed before deletion. Review them and try again.")
+    }
+}
+
+impl std::error::Error for DeleteTargetChanged {}
+
+fn delete_plan_in(sessions: &[SessionIndexItem], root: &str, keeps_children: bool) -> Option<DeletePlan> {
+    let parent = sessions.iter().find(|item| item.session_id == root)?;
+    let children: HashSet<_> = if keeps_children { HashSet::new() } else {
+        hidden_descendants_in(sessions, root).into_iter().collect()
+    };
+    let mut rows: Vec<_> = sessions.iter().filter(|item| children.contains(&item.session_id)).collect();
+    rows.sort_unstable_by_key(|item| &item.session_id);
+    let targets = std::iter::once(parent).chain(rows).map(|item| DeleteTarget {
+        session: ArchiveTarget::from(item),
+        archived: item.archived,
+        reopened: item.unknown.get(REOPEN_GENERATION).and_then(Value::as_str).map(str::to_owned),
+    }).collect();
+    Some(DeletePlan { keeps_children, targets })
+}
+
+/// Records the exact generations in a held delete before shutdown. A replay
+/// must not capture new descendants or sessions reopened after that attempt.
+pub(crate) async fn prepare_delete(root: &str, keeps_children: bool, request: Option<&str>) -> Result<Option<DeletePlan>> {
+    let _guard = INDEX_LOCK.lock().await;
+    let mut sessions = read_index().await?;
+    let Some(plan) = delete_plan_in(&sessions, root, keeps_children) else { return Ok(None) };
+    if let Some(request) = request {
+        let item = sessions.iter_mut().find(|item| item.session_id == root).unwrap();
+        if let Some(receipt) = item.unknown.get(HELD_DELETES).and_then(|receipts| receipts.get(request)) {
+            let recorded: DeletePlan = serde_json::from_value(receipt.clone())?;
+            if plan != recorded {
+                return Err(DeleteTargetChanged.into());
+            }
+            return Ok(Some(recorded));
+        }
+        let mut receipts = item.unknown.get(HELD_DELETES).and_then(Value::as_object).cloned().unwrap_or_default();
+        receipts.insert(request.to_owned(), serde_json::to_value(&plan)?);
+        item.unknown.insert(HELD_DELETES.into(), Value::Object(receipts));
+        write_session_index(sessions).await?;
+    }
+    Ok(Some(plan))
+}
+
+/// Validates the plan after acquiring all target lifecycle locks.
+pub(crate) async fn check_delete(plan: &DeletePlan) -> Result<()> {
+    plan.check(&read_index().await?)
+}
+
+pub(crate) struct DeletedRows {
+    pub(crate) rows: Vec<SessionIndexItem>,
+    pub(crate) adopted: Vec<String>,
+    pub(crate) adopted_by: Option<String>,
+}
+
+/// Removes every verified row and adopts surviving tasks in one index write.
+pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan) -> Result<DeletedRows> {
+    let _guard = INDEX_LOCK.lock().await;
+    let mut sessions = read_index().await?;
+    plan.check(&sessions)?;
+    let (adopted, adopted_by) = if plan.keeps_children {
+        let root_item = sessions.iter().find(|item| item.session_id == root).unwrap();
+        let above = tree_parent_in(&sessions, root_item).and_then(|item| live_from_in(&sessions, item, Some(root)))
+            .map(|item| item.session_id.clone());
+        (readopt_in(&mut sessions, root, Some(root)), above)
+    } else {
+        (Vec::new(), None)
+    };
+    let ids: HashSet<_> = plan.ids().collect();
+    let (rows, remaining) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
+    write_session_index(remaining).await?;
+    Ok(DeletedRows { rows, adopted, adopted_by })
+}
+
+/// Drops a deleted generation's event log under its lifecycle lock.
+pub(crate) async fn delete_session_log(session_id: &str) -> Result<()> {
+    let path = get_session_path(session_id).await?;
+    match fs::remove_file(&path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("failed to delete session log"),
+    }
 }
 
 /// Sets one entry's status. Returns the entry as written, or `None` if the id

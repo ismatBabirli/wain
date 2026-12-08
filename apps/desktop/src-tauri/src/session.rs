@@ -18,7 +18,7 @@ use crate::{
     models::{find_model, resolve_effort, runs_on, Effort, Model, ModelId},
     store::{
         append_session_event, append_session_index_item, clear_fork_from, copy_session_log,
-        delete_session, get_session_index_item, link_session_issue, list_session_events, next_seq_by_session_id,
+        delete_session_log, get_session_index_item, link_session_issue, list_session_events, next_seq_by_session_id,
         relocate_session_to_project, resolve_unclaimed_worktree_name, set_session_status,
         touch_session_index_item, worktree_path, SessionIndexItem, SessionSnapshot, SessionStatus,
     },
@@ -3065,9 +3065,17 @@ impl SessionManager {
 
     /// Ends work under the lifecycle lock shared by sends and terminal opens.
     pub(crate) async fn settle_locked(&self, session_id: &str) -> Result<()> {
-        crate::secrets::forget(session_id).await;
-        crate::browser_ask::forget(session_id).await;
-        crate::cloud_held::forget(session_id).await;
+        let stopped = self.stop_processes_locked(session_id, false).await;
+        self.finish_end_locked(session_id).await;
+        stopped
+    }
+
+    /// A delete must verify shutdown before removing session or terminal data.
+    pub(crate) async fn stop_for_delete_locked(&self, session_id: &str) -> Result<()> {
+        self.stop_processes_locked(session_id, true).await
+    }
+
+    async fn stop_processes_locked(&self, session_id: &str, verify_cleanup: bool) -> Result<()> {
         #[cfg(unix)]
         if let Err(e) = crate::session_processes::mark_pending(session_id).await {
             eprintln!("[session processes] could not persist cleanup for {session_id}: {e:#}");
@@ -3087,24 +3095,36 @@ impl SessionManager {
             );
             match cleaned {
                 Ok(true) => killed,
+                Ok(false) if verify_cleanup => bail!("Cleanup for session {session_id} is still pending. Its data was kept."),
                 Ok(false) => {
                     eprintln!("[session processes] cleanup remains pending for {session_id}");
                     killed
                 }
                 Err(e) if e.is::<crate::session_processes::ScopedSignalsUnavailable>() => Err(e),
+                Err(e) if verify_cleanup => Err(e).context("Could not verify session cleanup. Its data was kept."),
                 Err(e) => {
                     eprintln!("[session processes] cleanup remains pending for {session_id}: {e:#}");
                     killed
                 }
             }
         };
+        #[cfg(not(unix))]
+        let killed = {
+            let _ = verify_cleanup;
+            match running {
+                Some(session) => session.kill_tree().await,
+                None => Ok(()),
+            }
+        };
+        killed
+    }
+
+    async fn finish_end_locked(&self, session_id: &str) {
+        crate::secrets::forget(session_id).await;
+        crate::browser_ask::forget(session_id).await;
+        crate::cloud_held::forget(session_id).await;
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::end_session(session_id).await;
-        #[cfg(not(unix))]
-        let killed = match running {
-            Some(session) => session.kill_tree().await,
-            None => Ok(()),
-        };
         #[cfg(feature = "cef")]
         if !crate::is_server() {
             crate::cef::close_session(session_id);
@@ -3124,48 +3144,22 @@ impl SessionManager {
         crate::cef::automation::delete_profile(session_id);
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::headless::automation::delete_profile(session_id);
-        killed
     }
 
-    /// Deletes a session: kills its child if one is running, then drops the
-    /// index entry and the log. Returns whether the index held it.
-    ///
-    /// The child goes first and its lock is released before the disk work, so a
-    /// dying process can't append one last event to a file we just removed.
-    ///
-    /// Every client hears [`SESSION_DELETED`](crate::orchestration::SESSION_DELETED)
-    /// once the entry is gone, and the worktree and files go after the answer:
-    /// `git worktree remove` on a tree holding `node_modules` and `target/`
-    /// took long enough that a phone's delete looked stuck (#1521).
-    ///
-    /// `with_children` false leaves its hidden children be: a bot's task's
-    /// sub-tasks outlive it ([`crate::bots::keeps_children`]).
-    pub(crate) async fn delete_locked(&self, session_id: &str, with_children: bool, sink: &Sink) -> Result<bool> {
-        // A hidden child is listed nowhere on screen, so it goes with
-        // it. Here rather than in the frontend, which holds one side of the
-        // settled split and can miss a child sitting on the other.
-        let children = match with_children {
-            true => crate::store::hidden_children(session_id).await?,
-            false => Vec::new(),
-        };
-        for child in children {
-            let _lifecycle = crate::session_processes::lock(&child.session_id).await;
-            if get_session_index_item(&child.session_id).await?.is_some_and(|row| row.created == child.created) {
-                Box::pin(self.delete_locked(&child.session_id, true, sink)).await?;
-            }
+    /// Releases artifacts after the entire delete has committed.
+    pub(crate) async fn finish_delete_locked(&self, session_id: &str, item: Option<SessionIndexItem>, sink: &Sink) {
+        self.finish_end_locked(session_id).await;
+        forget_queue(session_id);
+        crate::notify::forget_chat(session_id, sink).await;
+        if let Err(error) = delete_session_log(session_id).await {
+            eprintln!("could not remove the transcript for {session_id}: {error:#}");
         }
-
-        self.settle_locked(session_id).await?;
-
-        let item = get_session_index_item(session_id).await?;
-        let existed = delete_session(session_id).await?;
         let event = crate::orchestration::SessionDeletedEvent { session_id: session_id.to_string() };
         if let Err(e) = sink.emit(crate::orchestration::SESSION_DELETED, &event) {
             eprintln!("[delete emit err] {e}");
         }
         let id = session_id.to_string();
         tokio::spawn(async move { sweep_deleted(&id, item).await });
-        Ok(existed)
     }
 }
 
@@ -3181,6 +3175,9 @@ async fn sweep_deleted(session_id: &str, item: Option<SessionIndexItem>) {
     let _lifecycle = crate::session_processes::lock(session_id).await;
     if !matches!(get_session_index_item(session_id).await, Ok(None)) {
         return;
+    }
+    if let Err(error) = delete_session_log(session_id).await {
+        eprintln!("could not remove the transcript for {session_id}: {error:#}");
     }
     // Best-effort for the same reason the attachments below are, and with
     // one cost worth naming: a removal that fails here orphans the tree

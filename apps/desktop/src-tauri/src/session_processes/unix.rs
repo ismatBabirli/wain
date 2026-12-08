@@ -155,7 +155,7 @@ impl Scope {
         timeout: Duration,
     ) -> Result<bool> {
         if self.boot != boot()? {
-            self.remove(dir)?;
+            self.discard_verified(dir);
             return Ok(true);
         }
         let start = Instant::now();
@@ -168,7 +168,7 @@ impl Scope {
             let expires = start.elapsed();
             if owned.is_empty() {
                 if empty {
-                    self.remove(dir)?;
+                    self.discard_verified(dir);
                     return Ok(true);
                 }
                 // A launch can fork as the snapshot is being read.
@@ -215,6 +215,12 @@ impl Scope {
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn discard_verified(&self, dir: &Path) {
+        if let Err(error) = self.remove(dir) {
+            eprintln!("[session processes] could not discard an ended scope: {error:#}");
         }
     }
 }
@@ -574,6 +580,67 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("fixture never bound a port");
+    }
+
+    #[test]
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    fn refused_delete_keeps_hidden_rows_and_event_logs_until_cleanup_can_be_verified() {
+        use crate::{finish_held_session, held_flags::EndOutcome, sink::Sink, store, tests};
+        use std::os::unix::process::CommandExt;
+
+        tests::in_disposable_home(
+            "session_processes::unix::tests::refused_delete_keeps_hidden_rows_and_event_logs_until_cleanup_can_be_verified",
+            async {
+                let home = store::get_home_app_dir().await.unwrap();
+                let path = home.to_str().unwrap();
+                let root = tests::session_row("parent", path, None);
+                let child = tests::session_row("hidden", path, Some("parent"));
+                store::append_session_index_item(root.clone()).await.unwrap();
+                store::append_session_index_item(child).await.unwrap();
+                let logs = [store::get_session_path("parent").await.unwrap(), store::get_session_path("hidden").await.unwrap()];
+                for path in &logs {
+                    std::fs::write(path, "unchanged transcript").unwrap();
+                }
+
+                let mut command = Command::new("/bin/sleep");
+                command.arg("15");
+                // SAFETY: setsid only changes this disposable child.
+                unsafe {
+                    command.pre_exec(|| match libc::setsid() {
+                        -1 => Err(io::Error::last_os_error()),
+                        _ => Ok(()),
+                    });
+                }
+                let mut process = command.spawn().unwrap();
+                let dir = journal().await.unwrap();
+                std::fs::create_dir_all(&dir).unwrap();
+                Scope {
+                    id: "parent".into(), root: None, sid: process.id(), token: uuid::Uuid::new_v4().to_string(),
+                    boot: boot().unwrap(), terminal: false, nested: false, pending: true, observed: Vec::new(),
+                }.save(&dir).unwrap();
+                let sink = Sink::new(|_, _| {});
+                let request = uuid::Uuid::new_v4().to_string();
+                let first = finish_held_session("parent", &root.created, true, &request, None, None, None, sink.clone()).await;
+                let kept_running = process.try_wait().unwrap().is_none();
+                process.kill().unwrap();
+                process.wait().unwrap();
+                assert!(kept_running);
+                assert!(matches!(first, Err(error) if error.0.to_string().contains("still pending")));
+                assert!(store::get_session_index_item("parent").await.unwrap().is_some());
+                let child = store::get_session_index_item("hidden").await.unwrap().unwrap();
+                assert!(child.hidden && child.parent_session_id.as_deref() == Some("parent"));
+                for path in &logs {
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), "unchanged transcript");
+                }
+
+                let result = finish_held_session("parent", &root.created, true, &request, None, None, None, sink).await.unwrap();
+                assert!(matches!(result, EndOutcome::Applied { item: None, .. }));
+                for id in ["parent", "hidden"] {
+                    assert!(store::get_session_index_item(id).await.unwrap().is_none());
+                }
+                assert!(logs.iter().all(|path| !path.exists()));
+            },
+        );
     }
 
     #[test]

@@ -950,14 +950,14 @@ async fn set_session_flags(
     aside: Option<bool>,
     sink: Sink,
 ) -> Result<Option<SessionIndexItem>, Fail> {
-    let lifecycle = match archived {
-        Some(_) => Some(session_processes::lock(session_id).await),
+    let locks = match archived {
+        Some(_) => Some((session_processes::CASCADE.lock().await, session_processes::lock(session_id).await)),
         None => None,
     };
-    write_session_flags(session_id, archived, pinned, hidden, aside, sink, lifecycle, None).await
+    write_session_flags(session_id, archived, pinned, hidden, aside, sink, locks, None).await
 }
 
-// The lifecycle guard spans the row check, flag write, and any local cleanup.
+// Hold the root and cascade locks until the index replacement commits.
 async fn write_session_flags(
     session_id: &str,
     archived: Option<bool>,
@@ -965,7 +965,7 @@ async fn write_session_flags(
     hidden: Option<bool>,
     aside: Option<bool>,
     sink: Sink,
-    lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
+    locks: Option<(tokio::sync::MutexGuard<'static, ()>, tokio::sync::OwnedMutexGuard<()>)>,
     request: Option<&str>,
 ) -> Result<Option<SessionIndexItem>, Fail> {
     let Some(previous) = store::get_session_index_item(session_id).await? else {
@@ -974,13 +974,9 @@ async fn write_session_flags(
     store::check_archive_allowed(session_id, archived).await?;
     let cascade = match archived {
         Some(_) if bots::keeps_children(&previous).await => store::FlagCascade::Adopt,
-        Some(_) => store::FlagCascade::Hidden,
+        Some(true) => store::FlagCascade::Hidden(unlanded_work(session_id).await?),
+        Some(false) => store::FlagCascade::Hidden(Vec::new()),
         None => store::FlagCascade::None,
-    };
-    let mut changed = if archived == Some(true) && matches!(cascade, store::FlagCascade::Hidden) {
-        keep_unlanded_work(session_id).await?
-    } else {
-        Vec::new()
     };
     #[cfg(unix)]
     if archived == Some(false) {
@@ -988,7 +984,7 @@ async fn write_session_flags(
         if previous.archived {
             preserve_cleanup(session_id).await;
         }
-        if matches!(cascade, store::FlagCascade::Hidden) {
+        if matches!(cascade, store::FlagCascade::Hidden(_)) {
             for child in store::hidden_descendants(session_id).await? {
                 let _guard = session_processes::lock(&child).await;
                 if store::get_session_index_item(&child).await?.is_some_and(|row| row.archived) {
@@ -1000,14 +996,18 @@ async fn write_session_flags(
     let Some(write) = store::write_session_flags(session_id, archived, pinned, hidden, aside, cascade, request).await? else {
         return Ok(None);
     };
-    drop(lifecycle);
-    changed.extend(write.adopted);
-    changed.extend(write.targets.iter().map(|target| target.id.clone()));
+    drop(locks);
+    let mut changed = write.adopted;
+    changed.extend(write.targets.iter().chain(&write.detached).map(|target| target.id.clone()));
     orchestration::announce_change(&changed, &sink).await;
     if archived == Some(true) {
+        let detached = finish_archive_detachments(&write.detached).await;
         settle_archived(&write.targets, &sink).await?;
         if let Some(request) = request {
+            detached?;
             store::complete_archive(&store::ArchiveTarget::from(&write.item), request).await?;
+        } else if let Err(error) = detached {
+            eprintln!("could not finish detaching children of {session_id}: {error:?}");
         }
         return Ok(store::get_session_index_item(session_id).await?
             .filter(|row| row.archived && row.created == write.item.created));
@@ -1053,25 +1053,30 @@ async fn settle_archived(targets: &[store::ArchiveTarget], sink: &Sink) -> Resul
     Ok(())
 }
 
-/// Detaches each open hidden session below `parent` that its settle must not
-/// take along, answering their ids: one whose worktree holds unlanded work, or
-/// a bot's chat. Each surfaces in the reader's own list with everything below
-/// it still running, out of reach of the cascade that follows (#151), and of a
-/// `--delete-worktree` on the parent.
-async fn keep_unlanded_work(parent: &str) -> Result<Vec<String>, Fail> {
-    let below = store::hidden_descendants(parent).await?;
+/// Identifies descendants whose unlanded work or bot chat should stay open.
+async fn unlanded_work(parent: &str) -> Result<Vec<store::ArchiveTarget>, Fail> {
     let items = store::read_index().await?;
-    let mut staying = std::collections::HashSet::new();
+    let below: std::collections::HashSet<_> = store::hidden_descendants_in(&items, parent).into_iter().collect();
+    let mut staying = Vec::new();
     for item in items.iter().filter(|i| !i.archived && below.contains(&i.session_id)) {
         if stays_behind(item).await {
-            staying.insert(item.session_id.as_str());
+            staying.push(store::ArchiveTarget::from(item));
         }
     }
-    let kept = store::left_behind_in(&items, parent, |i| staying.contains(i.session_id.as_str()));
-    for id in &kept {
-        store::detach_session(id).await?;
+    Ok(staying)
+}
+
+/// Applies a committed detachment only while the same row is still detached.
+async fn finish_archive_detachments(targets: &[store::ArchiveTarget]) -> Result<(), Fail> {
+    for target in targets {
+        let _lifecycle = session_processes::lock(&target.id).await;
+        if store::get_session_index_item(&target.id).await?.is_some_and(|item| {
+            item.created == target.created && !item.hidden && item.parent_session_id.is_none() && item.adopted_by.is_none()
+        }) {
+            store::finish_detach(&target.id).await?;
+        }
     }
-    Ok(kept)
+    Ok(())
 }
 
 /// Whether `item` stays open when the parent above it settles.
@@ -1093,55 +1098,53 @@ async fn delete_session(
     session_id: &str,
     sink: Sink,
 ) -> Result<bool, Fail> {
+    let cascade = session_processes::CASCADE.lock().await;
     let _lifecycle = session_processes::lock(session_id).await;
-    delete_session_locked(session_id, sink).await
+    delete_session_locked(session_id, None, cascade, sink).await
 }
 
 async fn delete_session_locked(
     session_id: &str,
+    request: Option<&str>,
+    cascade: tokio::sync::MutexGuard<'static, ()>,
     sink: Sink,
 ) -> Result<bool, Fail> {
-    // A bot's task leaves its sub-tasks running, adopted by what is live above
-    // it. Adopted first, while the parent's title is still there to name.
     let keeps = match store::get_session_index_item(session_id).await? {
         Some(item) => bots::keeps_children(&item).await,
         None => false,
     };
-    let adopted = match keeps {
-        true => store::readopt(session_id, Some(session_id)).await?,
-        false => Vec::new(),
+    let Some(plan) = store::prepare_delete(session_id, keeps, request).await? else {
+        drop(cascade);
+        manager().stop_for_delete_locked(session_id).await?;
+        manager().finish_delete_locked(session_id, None, &sink).await;
+        return Ok(false);
     };
-    // Its tasks on other machines are tracked here under its id, not adopted.
-    #[cfg(any(feature = "serve", feature = "desktop"))]
-    let remote = match keeps {
-        true => match store::get_session_index_item(session_id).await? {
-            Some(item) => match store::live_ancestor(&item).await? {
-                Some(above) => remote_reports::retarget(session_id, &above.session_id).await?,
-                None => Vec::new(),
-            },
-            None => Vec::new(),
-        },
-        false => Vec::new(),
-    };
-    let deleted = manager().delete_locked(session_id, !keeps, &sink).await;
-    // A delete that failed before the entry went leaves the parent live, and
-    // its children back under it. One that failed after keeps the adoption.
-    let survived = deleted.is_err() && store::get_session_index_item(session_id).await.ok().flatten().is_some();
-    let adopted = match (survived, keeps) {
-        (true, true) => {
-            #[cfg(any(feature = "serve", feature = "desktop"))]
-            if let Err(e) = remote_reports::reparent(&remote, session_id).await {
-                eprintln!("could not put {session_id}'s remote tasks back: {e:#}");
-            }
-            store::readopt(session_id, None).await.unwrap_or(adopted)
-        }
-        _ => adopted,
-    };
-    orchestration::announce_change(&adopted, &sink).await;
-    if deleted.is_ok() {
-        notify::forget_chat(session_id, &sink).await;
+    let mut guards = Vec::new();
+    for id in plan.ids().skip(1) {
+        guards.push(session_processes::lock(id).await);
     }
-    Ok(deleted?)
+    drop(cascade);
+    store::check_delete(&plan).await?;
+
+    manager().stop_for_delete_locked(session_id).await?;
+    for result in futures_util::future::join_all(plan.ids().skip(1).map(|id| manager().stop_for_delete_locked(id))).await {
+        result?;
+    }
+
+    let deleted = store::commit_delete(session_id, &plan).await?;
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if let Some(above) = deleted.adopted_by {
+        if let Err(error) = remote_reports::retarget(session_id, &above).await {
+            eprintln!("could not retarget {session_id}'s remote tasks: {error:#}");
+        }
+    }
+    orchestration::announce_change(&deleted.adopted, &sink).await;
+    for item in deleted.rows {
+        let id = item.session_id.clone();
+        manager().finish_delete_locked(&id, Some(item), &sink).await;
+    }
+    drop(guards);
+    Ok(true)
 }
 
 /// A queued end goes only to the row the client saw before losing its host.
@@ -1160,17 +1163,21 @@ async fn finish_held_session(
     if uuid::Uuid::parse_str(request).is_err() {
         return Ok(EndOutcome::Refused { message: "Invalid held action identifier".into() });
     }
+    let cascade = session_processes::CASCADE.lock().await;
     let lifecycle = session_processes::lock(session_id).await;
     let Some(row) = store::get_session_index_item(session_id).await?.filter(|row| row.created == created) else {
         return Ok(EndOutcome::applied(None));
     };
     if delete {
         let deleted = bots::reader_did(
-            session_id, Some(bots::Act::Deleted), &sink.clone(), delete_session_locked(session_id, sink),
+            session_id, Some(bots::Act::Deleted), &sink.clone(), delete_session_locked(session_id, Some(request), cascade, sink),
         ).await;
-        #[cfg(unix)]
         if let Err(error) = &deleted {
-            if error.0.is::<session_processes::ScopedSignalsUnavailable>() {
+            #[cfg(unix)]
+            let unavailable = error.0.is::<session_processes::ScopedSignalsUnavailable>();
+            #[cfg(not(unix))]
+            let unavailable = false;
+            if unavailable || error.0.is::<store::DeleteTargetChanged>() {
                 return Ok(EndOutcome::Refused { message: error.0.to_string() });
             }
         }
@@ -1179,9 +1186,11 @@ async fn finish_held_session(
     }
     let result = match store::recorded_archive(&row, request)? {
         Some(store::ArchiveReceipt::Complete(_)) => return Ok(EndOutcome::applied(None)),
-        Some(store::ArchiveReceipt::Pending { targets, .. }) => {
+        Some(store::ArchiveReceipt::Pending { targets, detached, .. }) => {
             drop(lifecycle);
+            drop(cascade);
             async {
+                finish_archive_detachments(&detached).await?;
                 settle_archived(&targets, &sink).await?;
                 store::complete_archive(&store::ArchiveTarget::from(&row), request).await?;
                 Ok(None)
@@ -1189,7 +1198,7 @@ async fn finish_held_session(
         }
         None => bots::reader_did(
             session_id, Some(bots::Act::Settled), &sink.clone(),
-            write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(), Some(lifecycle), Some(request)),
+            write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(), Some((cascade, lifecycle)), Some(request)),
         ).await,
     };
     match result {
@@ -1694,35 +1703,45 @@ mod tests {
     use super::with_push_line;
 
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    #[test]
-    fn held_archive_resumes_an_interrupted_cascade() {
-        const TEST: &str = "tests::held_archive_resumes_an_interrupted_cascade";
-        const FIXTURE: &str = "WAIN_TEST_ARCHIVE_CASCADE";
+    pub(crate) fn in_disposable_home(test: &str, run: impl std::future::Future<Output = ()>) {
+        const FIXTURE: &str = "WAIN_TEST_SESSION_CASCADE";
         if std::env::var_os(FIXTURE).is_none() {
             let home = std::env::temp_dir().join(format!("wain-cascade-{}", uuid::Uuid::new_v4()));
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST]).env(FIXTURE, "1").env("WAIN_HOME", &home)
+                .args(["--exact", test]).env(FIXTURE, "1").env("WAIN_HOME", &home)
                 .env("WAIN_NO_ANALYTICS", "1").env_remove("WAIN_ENDPOINT").env_remove("WAIN_SESSION_ID")
                 .status().unwrap();
             std::fs::remove_dir_all(&home).ok();
             assert!(status.success());
             return;
         }
+        super::runtime().block_on(run);
+    }
 
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    pub(crate) fn session_row(id: &str, path: &str, parent: Option<&str>) -> super::SessionIndexItem {
         use super::*;
-        runtime().block_on(async {
+        let mut row = SessionIndexItem::new(
+            id, session::Harness::ClaudeCode, path, path, None, None,
+            "Session cascade fixture", models::ModelId::new("opus"), None,
+            events::ApprovalPolicy::Auto, false, parent,
+        );
+        row.hidden = parent.is_some();
+        row
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn held_archive_resumes_an_interrupted_cascade() {
+        use super::*;
+        in_disposable_home("tests::held_archive_resumes_an_interrupted_cascade", async {
             let home = store::get_home_app_dir().await.unwrap();
             let path = home.to_str().unwrap();
             let sink = Sink::new(|_, _| {});
             let mut created = String::new();
             for id in ["root", "hidden", "reopened"] {
                 let parent = (id != "root").then_some("root");
-                let mut row = SessionIndexItem::new(
-                    id, session::Harness::ClaudeCode, path, path, None, None,
-                    "Archive fixture", models::ModelId::new("opus"), None,
-                    events::ApprovalPolicy::Auto, false, parent,
-                );
-                row.hidden = parent.is_some();
+                let row = session_row(id, path, parent);
                 if parent.is_none() {
                     created = row.created.clone();
                 }
@@ -1768,6 +1787,101 @@ mod tests {
             let settings = notify::state().await.chats;
             assert!(!settings.iter().any(|c| c.chat == "hidden"));
             assert!(settings.iter().any(|c| c.chat == "reopened"));
+        });
+    }
+
+    #[cfg(all(target_os = "macos", any(feature = "serve", feature = "desktop")))]
+    #[test]
+    fn archive_rename_failure_preserves_a_dirty_child_and_its_links() {
+        use super::*;
+        in_disposable_home("tests::archive_rename_failure_preserves_a_dirty_child_and_its_links", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let project = home.join("fixture-repo");
+            std::fs::create_dir(&project).unwrap();
+            let git = |args: &[&str]| {
+                let result = std::process::Command::new("git").current_dir(&project).args(args).output().unwrap();
+                assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            };
+            git(&["init", "--quiet"]);
+            git(&["-c", "user.name=Wain fixture", "-c", "user.email=fixture@example.test", "commit", "--quiet", "--allow-empty", "-m", "Fixture"]);
+            let project = project.to_str().unwrap();
+            let tree = store::worktree_path(project, "dirty-child");
+            git(&["worktree", "add", "--quiet", "-b", "worktree-dirty-child", &tree]);
+            let dirty_file = std::path::Path::new(&tree).join("unlanded.txt");
+            std::fs::write(&dirty_file, "uncommitted work").unwrap();
+
+            let root = session_row("parent", project, None);
+            let mut child = session_row("dirty", project, Some("parent"));
+            child.cwd = tree;
+            child.worktree_name = Some("dirty-child".into());
+            let transcripts = [store::get_session_path("parent").await.unwrap(), store::get_session_path("dirty").await.unwrap()];
+            for path in &transcripts {
+                std::fs::write(path, "fixture transcript").unwrap();
+            }
+            store::append_session_index_item(root.clone()).await.unwrap();
+            store::append_session_index_item(child).await.unwrap();
+            remote_reports::owe("dirty").await.unwrap();
+            let index = home.join("sessions/index.json");
+            let original = std::fs::read(&index).unwrap();
+            let flags = |mode| {
+                assert!(std::process::Command::new("/usr/bin/chflags").arg(mode).arg(&index).status().unwrap().success());
+            };
+            let sink = Sink::new(|_, _| {});
+            let request = uuid::Uuid::new_v4().to_string();
+            flags("uchg");
+            let first = finish_held_session("parent", &root.created, false, &request, None, None, None, sink.clone()).await;
+            flags("nouchg");
+            assert!(matches!(first, Err(error) if error.0.to_string().contains("could not replace")));
+            assert_eq!(std::fs::read(&index).unwrap(), original);
+            assert!(remote_reports::owed("dirty").await);
+            for path in &transcripts {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "fixture transcript");
+            }
+
+            let retry = finish_held_session("parent", &root.created, false, &request, None, None, None, sink).await.unwrap();
+            assert!(matches!(retry, held_flags::EndOutcome::Applied { item: Some(item), .. } if item.archived));
+            let child = store::get_session_index_item("dirty").await.unwrap().unwrap();
+            assert!(!child.archived && !child.hidden && child.parent_session_id.is_none());
+            assert!(!remote_reports::owed("dirty").await);
+            assert_eq!(std::fs::read_to_string(dirty_file).unwrap(), "uncommitted work");
+            for path in transcripts {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "fixture transcript");
+            }
+        });
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn held_delete_cannot_follow_a_reopened_or_replaced_child() {
+        use super::*;
+        in_disposable_home("tests::held_delete_cannot_follow_a_reopened_or_replaced_child", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let path = home.to_str().unwrap();
+            let sink = Sink::new(|_, _| {});
+            for (root_id, child_id, replace) in [("a", "child-a", false), ("b", "child-b", true)] {
+                let root = session_row(root_id, path, None);
+                let mut child = session_row(child_id, path, Some(root_id));
+                child.archived = true;
+                store::append_session_index_item(root.clone()).await.unwrap();
+                store::append_session_index_item(child.clone()).await.unwrap();
+                let log = store::get_session_path(child_id).await.unwrap();
+                std::fs::write(&log, "newer transcript").unwrap();
+                let request = uuid::Uuid::new_v4().to_string();
+                store::prepare_delete(root_id, false, Some(&request)).await.unwrap();
+                if replace {
+                    child.created = "2000-01-01T00:00:00Z".into();
+                    store::append_session_index_item(child).await.unwrap();
+                } else {
+                    set_session_flags(child_id, Some(false), None, None, None, sink.clone()).await.unwrap();
+                    set_session_flags(child_id, Some(true), None, None, None, sink.clone()).await.unwrap();
+                }
+                let retry = finish_held_session(root_id, &root.created, true, &request, None, None, None, sink.clone()).await.unwrap();
+                assert!(matches!(retry, held_flags::EndOutcome::Refused { .. }));
+                assert!(store::get_session_index_item(root_id).await.unwrap().is_some());
+                let child = store::get_session_index_item(child_id).await.unwrap().unwrap();
+                assert!(child.archived && child.hidden && child.parent_session_id.as_deref() == Some(root_id));
+                assert_eq!(std::fs::read_to_string(log).unwrap(), "newer transcript");
+            }
         });
     }
 
