@@ -2434,12 +2434,17 @@ pub async fn keeps_children(item: &SessionIndexItem) -> bool {
 /// The instructions are not in it: the agent loads `AGENTS.md` itself, and
 /// injecting them too would put them in its context twice.
 pub async fn system_prompt(base: &str, session_id: &str, cwd: &str, harness: Harness) -> String {
+    #[cfg(target_os = "macos")]
+    let base = format!("{base}\n\n{}", include_str!("harness/macos_test_apps.md").trim_end());
+    #[cfg(not(target_os = "macos"))]
+    let base = base.to_owned();
+
     let bots = read_list().await.unwrap_or_default();
     let Some(bot) = bots.iter().find(|b| same_dir(&b.path, cwd)) else {
         return if reports_to_parent(session_id).await {
             format!("{base}\n\n{}", TASK_PROMPT.trim_end())
         } else {
-            base.to_string()
+            base
         };
     };
     let others = roster(&bots, bot).await;
