@@ -106,14 +106,40 @@ impl Link {
 pub(crate) struct WorktreeStage<'a> {
     project: &'a str,
     name: &'a str,
-    dir: PathBuf,
+    dir: Option<PathBuf>,
     checkout: String,
     lock: Option<String>,
+    acquired: Option<Generation>,
 }
 
 impl<'a> WorktreeStage<'a> {
     /// Gives Git a private location where the final path cannot be substituted.
     pub(crate) async fn new(project: &'a str, name: &'a str) -> Result<Self> {
+        Self::prepare(project, name, true).await
+    }
+
+    /// Lets checkout hooks work at the final path, including hooks that initialize submodules.
+    pub(crate) async fn for_create(project: &'a str, name: &'a str) -> Result<Self> {
+        let hook =
+            super::git_line(project, &["rev-parse", "--git-path", "hooks/post-checkout"]).await;
+        let hook = match hook {
+            Some(path) => match fs::metadata(Path::new(project).join(path)).await {
+                Ok(meta) => {
+                    meta.is_file() && (cfg!(windows) || crate::platform::mode(&meta) & 0o111 != 0)
+                }
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            },
+            None => true,
+        };
+        let recurses =
+            super::git_line(project, &["config", "--bool", "--get", "submodule.recurse"])
+                .await
+                .as_deref()
+                == Some("true");
+        Self::prepare(project, name, !(hook || recurses)).await
+    }
+
+    async fn prepare(project: &'a str, name: &'a str, staged: bool) -> Result<Self> {
         let parent = super::worktrees_dir(Path::new(project));
         let target = parent.join(name);
         if !super::is_managed_worktree(Path::new(project), &target) {
@@ -123,15 +149,25 @@ impl<'a> WorktreeStage<'a> {
             bail!("{} is already there", target.display());
         }
         fs::create_dir_all(&parent).await?;
-        let dir = parent.join(format!(".wain-create-{}", Uuid::new_v4()));
-        create_private_dir(&dir)?;
-        let checkout = dir.join(name).to_string_lossy().into_owned();
+        let dir = if staged {
+            let dir = parent.join(format!(".wain-create-{}", Uuid::new_v4()));
+            create_private_dir(&dir)?;
+            Some(dir)
+        } else {
+            None
+        };
+        let checkout = dir
+            .as_ref()
+            .map_or(target, |dir| dir.join(name))
+            .to_string_lossy()
+            .into_owned();
         Ok(Self {
             project,
             name,
             dir,
             checkout,
             lock: None,
+            acquired: None,
         })
     }
 
@@ -148,9 +184,15 @@ impl<'a> WorktreeStage<'a> {
     ) -> Result<()> {
         let reason = format!("Wain checkout {}", Uuid::new_v4());
         let mut args = config.to_vec();
-        args.extend(["worktree", "add", "--lock", "--reason", &reason]);
+        args.extend(["worktree", "add"]);
+        if self.dir.is_some() {
+            args.extend(["--lock", "--reason", &reason]);
+        }
         args.extend(options);
         args.extend(["--end-of-options", &self.checkout, start]);
+        if self.dir.is_none() {
+            return super::run(self.project, &args).await;
+        }
         match super::exec(self.project, &[("LC_ALL", "C")], &args).await {
             Ok(_) => self.lock = Some(reason),
             Err(error) if error.to_string().contains("unknown option `reason'") => {
@@ -159,17 +201,55 @@ impl<'a> WorktreeStage<'a> {
             }
             Err(error) => return Err(error),
         }
+        self.acquired = Some(self.inspect().await?);
         Ok(())
+    }
+
+    async fn inspect(&self) -> Result<Generation> {
+        let stage =
+            DeferredWorktree::capture_at(self.project, self.name, Path::new(&self.checkout), None)
+                .await?
+                .and_then(|tree| tree.generation)
+                .context("could not verify the staged Git worktree")?;
+        if let Some(reason) = &self.lock {
+            let lock = Link::read(&stage.admin.join("locked")).await?;
+            if lock.is_none_or(|link| link.contents.trim() != reason) {
+                bail!(
+                    "Git could not confirm ownership of the staged worktree at {}",
+                    self.checkout
+                );
+            }
+        }
+        if let Some(acquired) = &self.acquired {
+            if !acquired.same_checkout(&stage)
+                || acquired.link != stage.link
+                || acquired.backlink != stage.backlink
+            {
+                bail!("the staged worktree or its Git registration changed");
+            }
+        }
+        Ok(stage)
+    }
+
+    /// Revalidates the checkout and Git lock before archive restore writes files.
+    pub(crate) async fn verified_restore_path(&self) -> Result<&Path> {
+        if self.lock.is_none() || !self.inspect().await?.has_birth_identity() {
+            bail!(
+                "could not verify ownership before restoring files at {}",
+                self.checkout
+            );
+        }
+        Ok(Path::new(&self.checkout))
     }
 
     /// Carries the staged directory and registration identities across Git's move.
     pub(crate) async fn publish(self) -> Result<Option<DeferredWorktree>> {
+        if self.dir.is_none() {
+            return Ok(None);
+        }
         let target = super::worktrees_dir(Path::new(self.project)).join(self.name);
         let staged = Path::new(&self.checkout);
-        let before = DeferredWorktree::capture_at(self.project, self.name, staged, None)
-            .await?
-            .and_then(|tree| tree.generation)
-            .context("could not verify the staged Git worktree")?;
+        let before = self.inspect().await?;
         if metadata(&target).await?.is_some() {
             bail!(
                 "{} is already there; new checkout kept at {}",
@@ -177,14 +257,7 @@ impl<'a> WorktreeStage<'a> {
                 staged.display()
             );
         }
-        if let Some(reason) = &self.lock {
-            let lock = Link::read(&before.admin.join("locked")).await?;
-            if lock.is_none_or(|link| link.contents.trim() != reason) {
-                bail!(
-                    "Git could not confirm ownership of the staged worktree at {}",
-                    staged.display()
-                );
-            }
+        if self.lock.is_some() {
             super::run(self.project, &["worktree", "unlock", &self.checkout]).await?;
         }
         super::run(
@@ -205,29 +278,31 @@ impl<'a> WorktreeStage<'a> {
             .generation
             .as_ref()
             .context("the published worktree has no generation")?;
-        if before.tree != after.tree
-            || before.admin_id != after.admin_id
-            || before.admin != after.admin
-        {
+        if !before.same_checkout(after) {
             bail!("the worktree or its Git registration changed during creation");
         }
-        Ok((self.lock.is_some()
-            && [
-                &after.tree,
-                &after.link.id,
-                &after.admin_id,
-                &after.backlink.id,
-            ]
-            .iter()
-            .all(|id| id.born.is_some()))
-        .then_some(published))
+        Ok((self.lock.is_some() && after.has_birth_identity()).then_some(published))
     }
 }
 
 impl Drop for WorktreeStage<'_> {
     fn drop(&mut self) {
         // Failed publication can leave a valid staged checkout with user data.
-        let _ = std::fs::remove_dir(&self.dir);
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+impl Generation {
+    fn same_checkout(&self, other: &Self) -> bool {
+        self.tree == other.tree && self.admin_id == other.admin_id && self.admin == other.admin
+    }
+
+    fn has_birth_identity(&self) -> bool {
+        [&self.tree, &self.link.id, &self.admin_id, &self.backlink.id]
+            .iter()
+            .all(|id| id.born.is_some())
     }
 }
 
@@ -349,10 +424,22 @@ impl DeferredWorktree {
             && self.generation.is_some()
     }
 
-    /// Rolls back a checkout only when its captured generation is still unclaimed.
-    pub(crate) async fn discard(&self) -> Result<()> {
+    /// Answers whether rollback removed the captured, unclaimed checkout.
+    pub(crate) async fn discard(&self) -> Result<bool> {
         self.sweep(true).await?;
-        self.acknowledge().await
+        let removed = match &self.generation {
+            Some(generation) => {
+                marker(
+                    &self.quarantine(generation)?.checkout,
+                    "verified",
+                    &generation.token,
+                )
+                .await?
+            }
+            None => false,
+        };
+        self.acknowledge().await?;
+        Ok(removed)
     }
 
     /// Whether a current session claims this checkout, including aliases to its project path.
@@ -587,6 +674,7 @@ mod tests {
             super::super::run(&project, &["worktree", "add", "--quiet", "-b", "replacement", stage.path()]).await.unwrap();
             let registration = fs::read_to_string(staged.join(".git")).await.unwrap();
 
+            assert!(stage.verified_restore_path().await.unwrap_err().to_string().contains("Git could not confirm ownership"));
             assert!(stage.publish().await.unwrap_err().to_string().contains("Git could not confirm ownership"));
             assert_eq!(fs::read_to_string(staged.join(".git")).await.unwrap(), registration);
             assert!(!super::super::worktrees_dir(Path::new(&project)).join("selected").exists());

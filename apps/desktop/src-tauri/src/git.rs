@@ -1688,7 +1688,7 @@ pub(crate) async fn create_worktree(project_path: &str, name: &str, base: &str) 
         bail!("{base} is not a branch, tag or commit in this repository");
     }
 
-    let mut stage = WorktreeStage::new(project_path, name).await?;
+    let mut stage = WorktreeStage::for_create(project_path, name).await?;
     let branch = worktree_branch(name);
 
     // `--no-track` so the branch takes no upstream from the base. Without it a
@@ -1742,7 +1742,7 @@ pub enum PrTree {
 /// branch of that name is reset onto the remote only where that loses nothing
 /// — it is an ancestor of the remote's — and refused otherwise.
 pub(crate) async fn create_worktree_on_branch(project_path: &str, name: &str, head: &PrHead) -> Result<(PrTree, Option<DeferredWorktree>)> {
-    let mut stage = WorktreeStage::new(project_path, name).await?;
+    let mut stage = WorktreeStage::for_create(project_path, name).await?;
     let made = checkout_pr_branch(project_path, &mut stage, head).await?;
     Ok((made, stage.publish().await?))
 }
@@ -1907,7 +1907,7 @@ pub(crate) async fn create_worktree_from_branch(project_path: &str, name: &str, 
     if branch.starts_with('-') || git(project_path, &["check-ref-format", "--branch", branch]).await.is_none() {
         bail!("{branch} is not a branch name");
     }
-    let mut stage = WorktreeStage::new(project_path, name).await?;
+    let mut stage = WorktreeStage::for_create(project_path, name).await?;
     let made = checkout_named_branch(project_path, &mut stage, branch).await?;
     Ok((made, stage.publish().await?))
 }

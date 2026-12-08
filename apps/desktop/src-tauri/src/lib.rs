@@ -2012,6 +2012,42 @@ mod tests {
         });
     }
 
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn known_report_routes_advance_when_a_legacy_link_is_ambiguous() {
+        use super::*;
+        in_disposable_home("tests::known_report_routes_advance_when_a_legacy_link_is_ambiguous", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let dir = home.to_str().unwrap();
+            let bot = session_row("bot", dir, None);
+            let original = session_row("parent", dir, Some("bot"));
+            store::append_session_index_item(bot.clone()).await.unwrap();
+            store::append_session_index_item(original.clone()).await.unwrap();
+            let _lifecycle = session_processes::lock("parent").await;
+            let plan = store::prepare_delete("parent", true, None).await.unwrap().unwrap();
+            store::commit_delete("parent", &plan).await.unwrap();
+            let mut replacement = original.clone();
+            replacement.created = "2026-12-08T00:00:00.123Z".into();
+            store::append_session_index_item(replacement.clone()).await.unwrap();
+            let tracking = home.join("remote-tasks.json");
+            let links = serde_json::json!([
+                {"machine":"paired", "child":"exact", "parent":"parent", "parentCreated":original.created},
+                {"machine":"paired", "child":"legacy", "parent":"parent"},
+                {"machine":"paired", "child":"replacement", "parent":"parent", "parentCreated":replacement.created},
+            ]);
+            std::fs::write(&tracking, serde_json::to_vec(&links).unwrap()).unwrap();
+            let from = store::ArchiveTarget::from(&original);
+
+            assert!(!remote_reports::adopt_deleted_locked(&from).await.unwrap());
+            let updated: serde_json::Value = store::read_json(&tracking).await.unwrap();
+            assert_eq!(updated[0]["parent"], "bot");
+            assert_eq!(updated[0]["parentCreated"], bot.created);
+            assert_eq!(updated[1], links[1]);
+            assert_eq!(updated[2], links[2]);
+            assert!(store::delete_cleanups().await.unwrap().iter().any(|job| job.target == from));
+        });
+    }
+
     #[cfg(all(target_os = "macos", any(feature = "serve", feature = "desktop")))]
     #[test]
     fn stale_outbox_cannot_send_a_report_after_an_archive_detachment() {

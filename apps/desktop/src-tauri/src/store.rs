@@ -2200,30 +2200,27 @@ pub(crate) async fn delete_cleanups() -> Result<Vec<DeleteCleanup>> {
 
 /// Pins the report destination until the caller commits its tracking update.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub(crate) async fn with_deleted_report_route<F>(from: &ArchiveTarget, has_legacy_links: bool, adopt: impl FnOnce(ArchiveTarget) -> F) -> Result<()>
+pub(crate) async fn with_deleted_report_route<F>(from: &ArchiveTarget, adopt: impl FnOnce(Option<ArchiveTarget>, bool) -> F) -> Result<bool>
 where
-    F: std::future::Future<Output = Result<()>>,
+    F: std::future::Future<Output = Result<bool>>,
 {
     let _guard = INDEX_LOCK.lock().await;
     let dir = get_sessions_dir().await?;
     publish_delete_cleanup(&dir.join("index.json")).await?;
     let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
     let items = read_index().await?;
-    if has_legacy_links && (items.iter().any(|row| row.session_id == from.id)
-        || jobs.keys().filter(|target| target.id == from.id).take(2).count() > 1)
-    {
-        bail!("the deleted report parent generation is ambiguous");
-    }
+    let legacy_unambiguous = !items.iter().any(|row| row.session_id == from.id)
+        && jobs.keys().filter(|target| target.id == from.id).take(2).count() == 1;
 
     let mut current = from;
     let mut visited = HashSet::new();
     while let Some(job) = jobs.get(current) {
-        let Some(next) = &job.adopt_to else { return Ok(()) };
+        let Some(next) = &job.adopt_to else { return adopt(None, legacy_unambiguous).await };
         if !visited.insert(current) {
             break;
         }
         if items.iter().any(|row| row.session_id == next.id && row.created == next.created) {
-            return adopt(next.clone()).await;
+            return adopt(Some(next.clone()), legacy_unambiguous).await;
         }
         current = next;
     }

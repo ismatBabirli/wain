@@ -456,21 +456,28 @@ mod collect {
         Ok(())
     }
 
-    /// Commits the new report destination under the deleted parent's lifecycle lock.
-    pub(crate) async fn adopt_deleted_locked(from: &store::ArchiveTarget) -> anyhow::Result<()> {
+    /// Commits known report routes and keeps the delete job pending for ambiguous links.
+    pub(crate) async fn adopt_deleted_locked(from: &store::ArchiveTarget) -> anyhow::Result<bool> {
         let _guard = TRACKED.lock().await;
         let path = tracked_path().await?;
         let mut list: Vec<Remote> = store::read_json(&path).await?;
         if !list.iter().any(|r| r.could_belong_to(from)) {
-            return Ok(());
+            return Ok(true);
         }
         let has_legacy_links = list.iter().any(|r| r.parent == from.id && r.parent_created.is_none());
-        store::with_deleted_report_route(from, has_legacy_links, |destination| async move {
-            for remote in list.iter_mut().filter(|r| r.could_belong_to(from)) {
+        store::with_deleted_report_route(from, |destination, legacy_unambiguous| async move {
+            let complete = legacy_unambiguous || !has_legacy_links;
+            let Some(destination) = destination else { return Ok(complete) };
+            let mut changed = false;
+            for remote in list.iter_mut().filter(|r| r.could_belong_to(from) && (r.parent_created.is_some() || legacy_unambiguous)) {
                 remote.parent.clone_from(&destination.id);
                 remote.parent_created = Some(destination.created.clone());
+                changed = true;
             }
-            store::write_atomic(&path, serde_json::to_string_pretty(&list)?).await
+            if changed {
+                store::write_atomic(&path, serde_json::to_string_pretty(&list)?).await?;
+            }
+            Ok(complete)
         }).await
     }
 
@@ -569,7 +576,7 @@ mod collect {
         // The rule a local task's report follows: a settled parent hands its
         // reports to the nearest live session above it, and with none left,
         // the task's server is told, or it keeps them for nobody.
-        let (mut open, mut closed) = (Vec::new(), Vec::new());
+        let (mut open, mut closed, mut deferred) = (Vec::new(), Vec::new(), Vec::new());
         for remote in mine {
             let _lifecycle = crate::session_processes::lock(&remote.parent).await;
             let pending = store::delete_cleanups().await.map_err(|e| format!("{e:#}"))?;
@@ -578,10 +585,14 @@ mod collect {
             let mut candidates = pending.iter().filter(|job| remote.could_belong_to(&job.target));
             if let Some(job) = candidates.next() {
                 if remote.parent_created.is_none() && (parent.is_some() || candidates.next().is_some()) {
+                    deferred.push(remote.child.as_str());
                     continue;
                 }
                 if job.adopt_to.is_some() {
-                    adopt_deleted_locked(&job.target).await.map_err(|e| format!("{e:#}"))?;
+                    if let Err(error) = adopt_deleted_locked(&job.target).await {
+                        eprintln!("[remote reports err] {}: could not retarget {}: {error:#}", saved.name, remote.child);
+                    }
+                    deferred.push(remote.child.as_str());
                     // The next round reads the link just committed by adoption.
                     continue;
                 }
@@ -630,13 +641,13 @@ mod collect {
                 crate::secrets::relay(saved, ask.clone(), to, app).await;
             }
         }
-        crate::secrets::close_vanished(saved, &taken.secrets, app).await;
+        crate::secrets::close_vanished(saved, &taken.secrets, &deferred, app).await;
         for ask in &taken.logins {
             if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.child) {
                 crate::browser_ask::relay(saved, ask.clone(), to, app).await;
             }
         }
-        crate::browser_ask::close_vanished(saved, &taken.logins, &taken.logins_answered, app).await;
+        crate::browser_ask::close_vanished(saved, &taken.logins, &taken.logins_answered, &deferred, app).await;
         for ask in taken.sign_ins.iter().filter(|a| !a.failed) {
             if let Some((_, to)) = open.iter().find(|(r, _)| r.child == ask.session_id) {
                 crate::cloud_held::relay(saved, ask.clone(), to, app).await;

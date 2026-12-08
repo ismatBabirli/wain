@@ -3220,9 +3220,7 @@ async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result
     let _lifecycle = crate::session_processes::lock(id).await;
     let Some(disposition) = job.disposition().await? else { return Ok(()) };
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    if job.adopt_to.is_some() {
-        crate::remote_reports::adopt_deleted_locked(&job.target).await?;
-    }
+    let reports_complete = crate::remote_reports::adopt_deleted_locked(&job.target).await;
     if disposition.session_absent {
         manager().finish_delete_state(id, sink).await;
         delete_session_log(id).await?;
@@ -3235,6 +3233,10 @@ async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result
     }
     if let Some(worktree) = &job.worktree {
         worktree.sweep(disposition.may_capture_worktree).await?;
+    }
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if !reports_complete? {
+        return Ok(());
     }
     crate::store::complete_delete_cleanup(&job.target).await?;
     if let Some(worktree) = &job.worktree {

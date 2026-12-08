@@ -610,6 +610,21 @@ impl Undo {
         for file in self.files.iter().rev() {
             let _ = std::fs::remove_file(file);
         }
+        if let Some(owner) = self.checkout_owner {
+            match owner.discard().await {
+                Ok(true) => {},
+                Ok(false) => return,
+                Err(error) => {
+                    eprintln!("[worktree] could not roll back restored checkout: {error:#}");
+                    return;
+                }
+            }
+            if let Some(project) = &self.cloned {
+                if !std::fs::read_dir(crate::git::worktrees_dir(project)).is_ok_and(|mut entries| entries.next().is_none()) {
+                    return;
+                }
+            }
+        }
         if let Some(project) = self.cloned {
             let _ = std::fs::remove_dir_all(project);
             return;
@@ -623,11 +638,6 @@ impl Undo {
         }
         if let Some((project, tree)) = self.worktree {
             let _ = git(&project, &["worktree", "remove", "--force", &tree]).await;
-        }
-        if let Some(owner) = self.checkout_owner {
-            if let Err(error) = owner.discard().await {
-                eprintln!("[worktree] could not roll back restored checkout: {error:#}");
-            }
         }
         if let Some((project, branch)) = self.branch {
             let _ = git(&project, &["branch", "-D", "--", &branch]).await;
@@ -955,13 +965,21 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
     {
         let project = project_dir.to_string_lossy();
         let mut stage = crate::git::WorktreeStage::new(&project, name).await?;
+        // A refused restore may leave a checkout whose contents we cannot claim.
+        let cloned = undo.cloned.take();
+        let branch = undo.branch.take();
         let config = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"];
         match &repo.branch {
             Some(branch) => stage.add(&config, &["-q"], branch).await?,
             None => stage.add(&config, &["-q", "--detach"], &repo.head).await?,
         }
-        restore_checkout_files(repo, Path::new(stage.path())).await?;
+        git(stage.verified_restore_path().await?, &["read-tree", "-u", "--reset", &format!("{}^{{tree}}", repo.worktree)]).await?;
+        git(stage.verified_restore_path().await?, &["read-tree", &format!("{}^{{tree}}", repo.index)]).await?;
         undo.checkout_owner = stage.publish().await?;
+        if undo.checkout_owner.is_some() {
+            undo.cloned = cloned;
+            undo.branch = branch;
+        }
         return Ok(());
     } else {
         if target.exists() {
