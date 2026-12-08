@@ -9,6 +9,7 @@
 //! the tree. Age alone never makes anything eligible.
 
 use std::{
+    ffi::OsString,
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -552,15 +553,21 @@ struct Reading {
     readable: bool,
 }
 
-/// Storage needs Git's own view of disk without waiting on a configured filesystem monitor.
+/// Storage safety checks must finish without waiting on repository hooks or monitors.
+fn storage_git(cwd: &Path) -> Result<tokio::process::Command> {
+    // Git cannot find a hook under a regular file. This also works on Windows.
+    let mut hooks = OsString::from("core.hooksPath=");
+    hooks.push(std::env::current_exe()?);
+    let mut command = tokio::process::Command::new("git");
+    command.arg("-C").arg(cwd).arg("-c").arg(hooks)
+        .args(["-c", "core.fsmonitor=false"]).env("GIT_TERMINAL_PROMPT", "0");
+    Ok(command)
+}
+
 async fn git_out(cwd: &Path, args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["-c", "core.fsmonitor=false"])
+    let out = storage_git(cwd)?
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true)
         .output()
         .await?;
@@ -1005,17 +1012,16 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
 async fn remove_checked_worktree(project: &Path, worktree: &CleanupItem, reading: &Reading) -> Result<()> {
     let path = worktree.path.as_str();
     let tree = Path::new(path);
+    let mut remove = storage_git(project)?;
+    remove.args(["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", path])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     let lock = tokio::select! {
         biased;
         _ = SCANS.removal_cancelled() => anyhow::bail!("Cleanup stopped for Wain shutdown"),
         lock = HeadLock::acquire(tree, &reading.head) => lock?,
     };
     let result = if same_directory(worktree) {
-        let removed = tokio::process::Command::new("git").arg("-C").arg(project)
-            .args(["-c", "status.showUntrackedFiles=normal", "-c", "core.fsmonitor=false", "worktree", "remove", "--", path])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
-            .kill_on_drop(true).spawn();
-        match removed {
+        match remove.spawn() {
             Ok(child) => wait_for_git_removal(child, &SCANS).await,
             Err(error) => Err(error.into()),
         }
@@ -1057,8 +1063,8 @@ impl HeadLock {
         anyhow::ensure!(matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Git did not report a valid HEAD");
         // Git locks the active ref backend and releases the transaction when stdin closes.
-        let mut child = tokio::process::Command::new("git")
-            .arg("-C").arg(tree).args(["update-ref", "--no-deref", "--stdin"])
+        let mut child = storage_git(tree)?
+            .args(["update-ref", "--no-deref", "--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn()?;
         let mut input = child.stdin.take().expect("piped Git stdin");
@@ -1443,6 +1449,16 @@ mod tests {
 
         assert!(git_out(&tree, &["checkout", "--detach"]).await.is_ok());
         let head = git_out(&tree, &["rev-parse", "--verify", "HEAD"]).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hooks = dir.join("test-hooks");
+            std::fs::create_dir(&hooks).unwrap();
+            let hook = hooks.join("reference-transaction");
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(run(&["config", "core.hooksPath", hooks.to_str().unwrap()]).status.success());
+        }
         let lock = HeadLock::acquire(&tree, head.trim()).await.unwrap();
         assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "detached"]).await.is_err());
         lock.release().await;
