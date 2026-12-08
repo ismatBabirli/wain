@@ -923,11 +923,21 @@ async fn remove_session_worktree(
     Ok(manager().remove_worktree(session_id).await?)
 }
 
-/// A replay can remove only the checkout still held by its completed archive.
+/// Finishes a queued merge at the owner and reports the checkout outcome.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn finish_held_merge(session_id: &str, created: &str, request: &str, sink: Sink) -> Result<held_flags::EndOutcome, Fail> {
+    let outcome = finish_held_session(session_id, created, false, request, None, None, None, true, sink).await?;
+    match outcome {
+        held_flags::EndOutcome::Applied { cleanup_warning: None, .. } => finish_held_merge_checkout(session_id, created, request).await,
+        outcome => Ok(outcome),
+    }
+}
+
+/// Preserves queued checkouts and completes any index-only recovery from older receipts.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &str) -> Result<held_flags::EndOutcome, Fail> {
     use held_flags::EndOutcome;
-    use store::HeldMergeCheckout::{Ready, Removed, Started};
+    use store::HeldMergeCheckout::{Ready, Removed};
     // A parent reopen can change this row without taking its lifecycle lock.
     let _cascade = session_processes::CASCADE.lock().await;
     let _lifecycle = session_processes::lock(session_id).await;
@@ -940,48 +950,22 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
     if item.worktree_removed {
         return Ok(EndOutcome::applied(Some(item)));
     }
-    let kept = |message| EndOutcome::Applied { item: Some(Box::new(item.clone())), cleanup_warning: Some(message) };
     if item.worktree_name.is_none() {
-        return Ok(kept("That session has no checkout to remove.".into()));
+        return Ok(EndOutcome::applied(Some(item)));
     }
-    let target = if phase == Ready {
+    if phase == Ready {
         manager().verify_shutdown_locked(session_id).await?;
-        if !store::held_merge_checkout_was_verified(&item)? {
-            return Ok(kept("The checkout was kept because its identity was not verified during Archive.".into()));
-        }
-        match store::held_merge_checkout_needs_relocation(&item).await {
-            Ok(false) => {}
-            Ok(true) => {
-                let moved = store::relocate_held_merge_checkout(&item, request, Ready).await?;
-                return Ok(EndOutcome::Applied {
-                    item: moved.map(Box::new),
-                    cleanup_warning: Some("The checkout was kept because it changed after Archive.".into()),
-                });
-            }
-            Err(_) => return Ok(kept("The checkout was kept because its identity could not be reverified.".into())),
-        }
-        let Some(target) = store::advance_held_merge_checkout(&item, request, Ready, Started).await? else {
-            return Ok(EndOutcome::applied(None));
-        };
-        // The receipt authorizes only this checkout, never its descendants.
-        match session::remove_session_worktree(&target).await {
-            Ok(true) => analytics::feature_used("worktree_deleted"),
-            Ok(false) => {}
-            Err(error) => return Ok(kept(format!("{error:#}"))),
-        }
-        target
-    } else {
-        item.clone()
-    };
-    if phase != Removed {
-        if !store::held_merge_checkout_needs_relocation(&target).await? {
-            return Ok(kept("The checkout was kept because its removal could not be verified.".into()));
-        }
-        if store::advance_held_merge_checkout(&target, request, Started, Removed).await?.is_none() {
-            return Ok(EndOutcome::applied(None));
-        }
     }
-    Ok(EndOutcome::applied(store::relocate_held_merge_checkout(&target, request, Removed).await?))
+    // Git unlocks and removes by path, which can be rebound after verification.
+    let relocate = store::held_merge_checkout_needs_relocation(&item).await.unwrap_or(false);
+    let item = store::finish_held_merge_checkout(&item, request, phase, relocate).await?;
+    if phase == Removed || item.is_none() {
+        return Ok(EndOutcome::applied(item));
+    }
+    Ok(EndOutcome::CheckoutKept {
+        item: item.map(Box::new),
+        message: "The checkout was kept because queued cleanup could not safely remove it.".into(),
+    })
 }
 
 /// The reader's rename: written, locked against later generated titles, and
@@ -1887,7 +1871,8 @@ mod tests {
             std::fs::write(&replacement, "keep replacement data").unwrap();
 
             let result = finish_held_merge_checkout("root", &created, &request).await.unwrap();
-            assert!(matches!(result, held_flags::EndOutcome::Applied { item: Some(row), cleanup_warning: Some(_) } if row.cwd == tree));
+            assert!(matches!(result, held_flags::EndOutcome::CheckoutKept { item: Some(row), .. }
+                if row.cwd == tree && store::merge_checkout_preserved(&row)));
             row.unknown.insert("currentHeldArchiveRequest".into(), serde_json::json!({ "request": request, "checkout": "removed" }));
             store::append_session_index_item(row).await.unwrap();
             let result = finish_held_merge_checkout("root", &created, &request).await.unwrap();

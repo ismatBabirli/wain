@@ -34,7 +34,7 @@ pub struct Held {
     pub pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
-    /// Remove the session's worktree once the settle lands, as Merge does.
+    /// The merge requested removal of the session's worktree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_worktree: bool,
     /// The branch the merged PR came from, on a settle the server held for a
@@ -77,6 +77,7 @@ pub(crate) enum EndOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "cleanupWarning")]
         cleanup_warning: Option<String>,
     },
+    CheckoutKept { item: Option<Box<store::SessionIndexItem>>, message: String },
     Refused { message: String },
     ReceiptPending { message: String },
 }
@@ -670,13 +671,13 @@ mod flush {
                             }
                         }
                         let (command, args) = if let Some(end) = &held.end {
-                            ("finish_held_session", json!({
+                            let command = if !end.delete && held.remove_worktree { "finish_held_merge" } else { "finish_held_session" };
+                            (command, json!({
                                 "sessionId": held.session_id,
                                 "created": end.created,
                                 "delete": end.delete,
                                 "request": end.request,
                                 "reportReceiptPending": end.delete,
-                                "removeWorktree": held.remove_worktree,
                             }))
                         } else if let Some(created) = &held.created {
                             ("set_held_session_aside", json!({
@@ -724,25 +725,10 @@ mod flush {
                                             }
                                             Ok((json!(item), None))
                                         }
-                                        None if !end.delete && held.remove_worktree => {
-                                            // A replay acknowledgement may carry no row, but the checkout can still be pending.
-                                            match call("finish_verified_merge_checkout", json!({
-                                                "sessionId": held.session_id, "created": end.created, "request": end.request,
-                                            })).await {
-                                                Ok(value) => match serde_json::from_value::<EndOutcome>(value) {
-                                                    Ok(EndOutcome::Applied { item, cleanup_warning }) => Ok((json!(item), cleanup_warning)),
-                                                    _ => Err(machines::CallError::Refused("Invalid checkout cleanup response".into())),
-                                                },
-                                                Err(machines::CallError::Unsupported(_)) => {
-                                                    host_refusals.push(format!("Could not remove the checkout on {}. Update Wain on that host and try again.", saved.name));
-                                                    Ok((json!(item), None))
-                                                }
-                                                Err(error) => Err(error),
-                                            }
-                                        }
                                         None => Ok((json!(item), None)),
                                     }
                                 }
+                                Ok(EndOutcome::CheckoutKept { item, message }) => Ok((json!(item), Some(message))),
                                 Ok(EndOutcome::Refused { message }) => {
                                     let verb = if end.delete { "delete" } else { "archive" };
                                     host_refusals.push(format!("Could not {verb} the task on {}. {message}", saved.name));

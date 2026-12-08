@@ -921,10 +921,13 @@ async fn detached_push_line(project_path: &str, branch: &str) -> String {
 /// so its `Ok` means "the tree is gone" and not "a tree was deleted". The
 /// difference is the whole of it for anything counting the action — tidying up
 /// after a tree somebody already removed by hand is not somebody deleting one.
-pub(crate) async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
+async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
     let Some(name) = item.worktree_name.as_deref() else {
         return Ok(false);
     };
+    if crate::store::merge_checkout_preserved(item) {
+        bail!("The checkout was kept because queued cleanup could not safely remove it.");
+    }
     if crate::store::held_merge_checkout_needs_relocation(item).await? {
         return Ok(false);
     }

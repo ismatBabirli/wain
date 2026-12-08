@@ -1737,14 +1737,20 @@ pub async fn set_session_flags(
 
 const HELD_ARCHIVES: &str = "heldArchiveRequests";
 const CURRENT_HELD_ARCHIVE: &str = "currentHeldArchiveRequest";
+const PRESERVED_MERGE_CHECKOUT: &str = "preservedMergeCheckout";
 const HELD_DELETES: &str = "heldDeleteRequests";
 const REOPEN_GENERATION: &str = "reopenGeneration";
 
 /// Clears source-machine lifecycle metadata before saving a restored generation.
 pub(crate) fn clear_restored_lifecycle(item: &mut SessionIndexItem) {
-    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, HELD_DELETES, REOPEN_GENERATION, PENDING_REPORT_DETACH] {
+    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, PRESERVED_MERGE_CHECKOUT, HELD_DELETES, REOPEN_GENERATION, PENDING_REPORT_DETACH] {
         item.unknown.remove(key);
     }
+}
+
+/// Queued cleanup preserved the checkout for this session generation.
+pub(crate) fn merge_checkout_preserved(item: &SessionIndexItem) -> bool {
+    item.unknown.get(PRESERVED_MERGE_CHECKOUT).and_then(Value::as_bool) == Some(true)
 }
 
 #[derive(Debug)]
@@ -1922,11 +1928,6 @@ fn held_checkout_origin(item: &SessionIndexItem) -> Result<Option<CheckoutIdenti
         .filter(|value| !value.is_null()).map(|value| serde_json::from_value(value.clone())).transpose()?)
 }
 
-/// Only a checkout verified during the initial Archive can be eligible for Git removal.
-pub(crate) fn held_merge_checkout_was_verified(item: &SessionIndexItem) -> Result<bool> {
-    Ok(held_checkout_origin(item)?.is_some_and(|origin| origin.registration.is_some()))
-}
-
 /// A checkout phase belongs to the archive that still owns the settled row.
 pub(crate) fn held_merge_checkout(item: &SessionIndexItem, request: &str) -> Result<Option<HeldMergeCheckout>> {
     if !item.archived || !matches!(recorded_archive(item, request)?, Some(ArchiveReceipt::Complete(_))) {
@@ -1946,24 +1947,6 @@ fn checkout_phase(archive: &Value, request: &str) -> Result<Option<HeldMergeChec
     }
 }
 
-/// Records an attempt before Git and its observed outcome before relocation.
-pub(crate) async fn advance_held_merge_checkout(
-    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, next: HeldMergeCheckout,
-) -> Result<Option<SessionIndexItem>> {
-    if next == HeldMergeCheckout::Started && !held_merge_checkout_was_verified(row)? {
-        return Ok(None);
-    }
-    edit_held_merge_checkout(row, request, phase, |item| {
-        let mut state = serde_json::json!({ "request": request, "checkout": next });
-        if next == HeldMergeCheckout::Started {
-            if let Some(original) = item.unknown.get(CURRENT_HELD_ARCHIVE).and_then(|state| state.get("original")) {
-                state["original"] = original.clone();
-            }
-        }
-        item.unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
-    }).await
-}
-
 /// An attempted removal never grants authority over a replacement checkout.
 pub(crate) async fn held_merge_checkout_needs_relocation(item: &SessionIndexItem) -> Result<bool> {
     if !item.archived || item.worktree_removed || item.worktree_name.is_none() {
@@ -1981,15 +1964,9 @@ pub(crate) async fn held_merge_checkout_needs_relocation(item: &SessionIndexItem
     }
 }
 
-/// Relocation retries only the index write for the verified checkout removal.
-pub(crate) async fn relocate_held_merge_checkout(
-    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout,
-) -> Result<Option<SessionIndexItem>> {
-    edit_held_merge_checkout(row, request, phase, relocate_to_project).await
-}
-
-async fn edit_held_merge_checkout(
-    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, edit: impl FnOnce(&mut SessionIndexItem),
+/// Finishes queued checkout handling without running Git against its path.
+pub(crate) async fn finish_held_merge_checkout(
+    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, relocate: bool,
 ) -> Result<Option<SessionIndexItem>> {
     edit_item(&row.session_id, |item| {
         if item.created != row.created || item.worktree_removed || item.worktree_name != row.worktree_name
@@ -1999,7 +1976,10 @@ async fn edit_held_merge_checkout(
         }
         match held_merge_checkout(item, request) {
             Ok(Some(current)) if current == phase => {
-                edit(item);
+                item.unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::Bool(true));
+                if relocate {
+                    relocate_to_project(item);
+                }
                 (Ok(Some(item.clone())), true)
             }
             Ok(_) => (Ok(None), false),
@@ -2138,6 +2118,9 @@ pub(crate) async fn write_session_flags(
             }
         }
         sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
+        if request.remove_worktree && sessions[root].worktree_name.is_some() && !sessions[root].worktree_removed {
+            sessions[root].unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::Bool(true));
+        }
     }
     let item = sessions[root].clone();
     write_session_index(sessions).await?;
