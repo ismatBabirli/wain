@@ -113,7 +113,10 @@ phone reads and drives it over the same WebSocket the desktop uses
   task (#35). Save keeps it as a draft (`create_draft`); Cancel with words offers
   Save draft, Discard or Keep editing. Project pushes a page: the machine's
   projects, then the other connected machines' GitHub repos it lacks, each with
-  Clone, then Clone from GitHub and Attach a folder. A Clone pick clones nothing
+  Clone, then Clone from GitHub and Attach a folder. Attach a folder browses
+  that machine's home in the app (`browse_folders`), a path, an Up one level and
+  the folders under it, and Attach this folder attaches the one on screen. A Clone
+  pick clones nothing
   yet: the button reads Clone and start, and starting runs `clone_github_repo`
   first, then the task in the new checkout; a failed clone keeps the sheet open
   with the reason. Agent pushes a page of the machine's agents and the model as
@@ -365,7 +368,7 @@ Commands used: `list_session_index_items`, `get_session_by_id`,
 `answer_questions`, `list_projects`, `agent_availability`, `list_models`,
 `list_branches`, `checkout_branch`, `mark_session_read`, `work_status`,
 `prs_for_branch`, `merge_pr`, `mark_pr_ready`, `reopen_pr`, `set_last_selected_project`,
-`add_project`, `github_repos`, `clone_github_repo`, `recheck_gh`, `pr_marks`,
+`add_project`, `github_repos`, `clone_github_repo`, `browse_folders`, `recheck_gh`, `pr_marks`,
 `transcribe_upload`, `create_draft`, `delete_draft`, `list_bots`,
 `list_routines`, `set_routine_paused`, `delete_routine`, `update_routine`. Events read beyond
 the session ones: `usage_changed`, whose payload is the server's whole list.

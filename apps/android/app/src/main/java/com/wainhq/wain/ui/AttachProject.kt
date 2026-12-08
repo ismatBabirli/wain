@@ -3,19 +3,16 @@ package com.wainhq.wain.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -35,11 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.GithubRepo
@@ -61,7 +55,7 @@ private data class Unavailable(val kind: String, val detail: String?)
  * A repo already on the server attaches straight away. iOS's `AttachProjectView` in NewTask.swift.
  */
 @Composable
-fun AttachProject(server: String, projects: List<Project>, back: () -> Unit, enterPath: Boolean = false, attached: (List<Project>) -> Unit) {
+fun AttachProject(server: String, projects: List<Project>, back: () -> Unit, enterPath: Boolean = false, attached: (List<Project>, String?) -> Unit) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -74,12 +68,16 @@ fun AttachProject(server: String, projects: List<Project>, back: () -> Unit, ent
     var confirming by remember { mutableStateOf<GithubRepo?>(null) }
     var cloning by remember { mutableStateOf<String?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
-    // "Attach a folder" opens straight on the path; "Clone from GitHub" on the repositories.
-    var typing by remember { mutableStateOf(enterPath) }
-    var path by remember { mutableStateOf("") }
+    // "Attach a folder" opens straight on the folder browser; "Enter path" in the
+    // repository list switches to it without leaving this page.
+    var browsing by remember { mutableStateOf(enterPath) }
     val place = store.name(server)
     val here = projects.map { it.path }.toSet()
 
+    if (browsing) {
+        FolderPicker(server, place, back = { if (enterPath) back() else browsing = false }, attached = attached)
+        return
+    }
     suspend fun read() {
         loading = true
         unavailable = null
@@ -97,7 +95,7 @@ fun AttachProject(server: String, projects: List<Project>, back: () -> Unit, ent
         failure = null
         try {
             // A clone runs as long as the repository is big; progress arrives meanwhile.
-            attached(decodeList(store.call(server, cmd, args, timeoutMs = 1_800_000)))
+            attached(decodeList(store.call(server, cmd, args, timeoutMs = 1_800_000)), null)
         } catch (e: Exception) {
             failure = e.message
         }
@@ -109,7 +107,7 @@ fun AttachProject(server: String, projects: List<Project>, back: () -> Unit, ent
     PickSheet("Attach project", back = back) {
         // First, not under the repositories: a long list would bury it.
         PickCard {
-            PickRow("Enter path", Modifier.alpha(if (cloning != null) 0.35f else 1f).clickable(enabled = cloning == null) { path = ""; typing = true }) {
+            PickRow("Enter path", Modifier.alpha(if (cloning != null) 0.35f else 1f).clickable(enabled = cloning == null) { browsing = true }) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = Wain.tertiary)
             }
         }
@@ -193,21 +191,6 @@ fun AttachProject(server: String, projects: List<Project>, back: () -> Unit, ent
             containerColor = Wain.raised,
         )
     }
-    if (typing) {
-        AlertDialog(
-            { typing = false },
-            confirmButton = {
-                TextButton({
-                    typing = false
-                    attach("add_project", jsonOf("path" to path.trim()))
-                }, enabled = path.isNotBlank()) { Text("Attach", style = Wain.Font.pill.copy(color = if (path.isNotBlank()) Wain.text else Wain.tertiary)) }
-            },
-            dismissButton = { TextButton({ typing = false }) { Text("Cancel", style = Wain.Font.pill.copy(color = Wain.secondary)) } },
-            title = { Text("Folder on $place", style = Wain.Font.headline) },
-            text = { Field(path, "~/code/project") { path = it } },
-            containerColor = Wain.raised,
-        )
-    }
 }
 
 @Composable
@@ -239,21 +222,5 @@ internal fun SearchField(value: String, hint: String = "Search repositories", ch
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.raised).padding(horizontal = 14.dp, vertical = 10.dp)) {
         if (value.isEmpty()) Text(hint, style = Wain.Font.body.copy(color = Wain.tertiary))
         BasicTextField(value, change, Modifier.fillMaxWidth(), textStyle = Wain.Font.body, singleLine = true, cursorBrush = SolidColor(Wain.text))
-    }
-}
-
-@Composable
-private fun Field(value: String, placeholder: String, change: (String) -> Unit) {
-    val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
-    Box(
-        Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.card)
-            .border(1.dp, Wain.hairline, RoundedCornerShape(Wain.Radius.md)).padding(horizontal = 12.dp, vertical = 11.dp),
-    ) {
-        if (value.isEmpty()) Text(placeholder, style = Wain.Font.body.copy(color = Wain.tertiary))
-        BasicTextField(
-            value, change, Modifier.fillMaxWidth().focusRequester(focus), textStyle = Wain.Font.body, singleLine = true, cursorBrush = SolidColor(Wain.text),
-            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
-        )
     }
 }

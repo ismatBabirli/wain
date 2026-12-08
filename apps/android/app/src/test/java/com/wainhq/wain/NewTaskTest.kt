@@ -7,7 +7,10 @@ import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.cloneOffers
 import com.wainhq.wain.model.githubSlug
 import com.wainhq.wain.store.ProjectChoice
+import com.wainhq.wain.wire.FolderListing
 import com.wainhq.wain.wire.Project
+import com.wainhq.wain.wire.decodeOrNull
+import com.wainhq.wain.wire.wireJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -55,5 +58,18 @@ class NewTaskTest {
         assertEquals(Triple("main", listOf("feat", "fix-login"), listOf("release")), b.worktreeOptions(""))
         assertEquals(Triple(null, listOf("fix-login"), emptyList<String>()), b.worktreeOptions("fi"))
         assertFalse(BranchList("main", listOf("main")).offersWorktreeBase)
+    }
+
+    @Test fun folderListingDecodesAndMissingPartsAreLenient() {
+        val full = decodeOrNull<FolderListing>(wireJson.parseToJsonElement(
+            """{"path":"/Users/me","parent":"/Users","folders":[{"name":"code","path":"/Users/me/code"}]}"""
+        ))!!
+        assertEquals("/Users/me", full.path)
+        assertEquals("/Users", full.parent)
+        assertEquals(listOf(FolderListing.Folder("code", "/Users/me/code")), full.folders)
+
+        val bare = decodeOrNull<FolderListing>(wireJson.parseToJsonElement("""{"path":"/"}"""))!!
+        assertNull(bare.parent)
+        assertTrue(bare.folders.isEmpty())
     }
 }

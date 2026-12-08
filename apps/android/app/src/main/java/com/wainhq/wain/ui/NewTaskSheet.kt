@@ -86,6 +86,7 @@ import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.NEW_SESSION
 import com.wainhq.wain.store.Analytics
 import com.wainhq.wain.store.NewTask
+import com.wainhq.wain.store.ProjectChoice
 import com.wainhq.wain.model.CloudOrg
 import com.wainhq.wain.model.CloudSize
 import com.wainhq.wain.model.CloudText
@@ -230,9 +231,14 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
             TaskPage.Models -> Pane { ModelLibrary(task.list, task.harness, back) }
             TaskPage.Clone, TaskPage.Attach -> server?.let { s ->
                 Pane {
-                    AttachProject(s, store.projects[s].orEmpty(), back, enterPath = page == TaskPage.Attach) { list ->
+                    AttachProject(s, store.projects[s].orEmpty(), back, enterPath = page == TaskPage.Attach) { list, path ->
                         store.attached(s, list)
-                        task.pickProject(list.maxByOrNull { it.lastSelected }?.name)
+                        // The exact path a folder pick returned, else the newest project a clone made.
+                        val made = path?.let { p -> list.firstOrNull { it.path == p } } ?: list.maxByOrNull { it.lastSelected }
+                        if (made != null) {
+                            val split = list.count { it.name == made.name } > 1
+                            task.pick(ProjectChoice(made.name, made.path.takeIf { split }))
+                        }
                         page = TaskPage.Main
                     }
                 }

@@ -9,9 +9,8 @@ struct ProjectPage: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Bindable var task: NewTask
-    @State private var typing = false
-    @State private var path = ""
-    @State private var failure: String?
+    /// The folder picker in the page's place; Back on it returns to the project list.
+    @State private var browsing = false
 
     var body: some View {
         if task.onCloud { CloudProjects(task: task) } else { local }
@@ -19,7 +18,20 @@ struct ProjectPage: View {
 
     private var local: some View {
         let machine = task.server.map(store.name(of:)) ?? "this machine"
-        return ScrollView {
+        return Group {
+            if browsing, let server = task.server {
+                FolderPicker(server: server, machine: machine, back: { browsing = false }) { list, path in
+                    attached(list, path)
+                    dismiss()
+                }
+            } else {
+                projectList(machine)
+            }
+        }
+    }
+
+    private func projectList(_ machine: String) -> some View {
+        ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 if !task.projectChoices.isEmpty {
                     PickSection("On \(machine)") {
@@ -66,11 +78,8 @@ struct ProjectPage: View {
                             }
                         } label: { chevronRow("Clone from GitHub") }
                         PickDivider()
-                        Button { typing = true } label: { chevronRow("Attach a folder on \(machine)") }
-                    }
-                    if let failure {
-                        Text(sentence(failure)).font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
-                            .padding(.horizontal, Theme.Space.l)
+                        Button { browsing = true } label: { chevronRow("Attach a folder on \(machine)") }
+                            .accessibilityIdentifier("attach.folder")
                     }
                 }
                 .disabled(task.server == nil)
@@ -82,13 +91,6 @@ struct ProjectPage: View {
         .background(Theme.card)
         .navigationTitle("Project")
         .navigationBarTitleDisplayMode(.inline)
-        .alert("Folder on \(machine)", isPresented: $typing) {
-            TextField("~/code/project", text: $path)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Cancel", role: .cancel) {}
-            Button("Attach") { Task { await attachFolder() } }
-        }
     }
 
     private func offerRow(_ offer: CloneOffer) -> some View {
@@ -115,25 +117,14 @@ struct ProjectPage: View {
         }
     }
 
-    /// An attach or a GitHub clone lands as the server's new list: its newest is the pick.
-    private func attached(_ list: [Project]) {
+    /// An attach or a GitHub clone lands as the server's new list: the exact
+    /// path when one was named, else its newest project, is the pick.
+    private func attached(_ list: [Project], _ path: String? = nil) {
         guard let server = task.server else { return }
         store.attached(server, list)
-        if let made = list.max(by: { $0.lastSelected < $1.lastSelected }) {
-            task.pick(ProjectChoice(name: made.name, path: list.filter { $0.name == made.name }.count > 1 ? made.path : nil))
-        }
-    }
-
-    private func attachFolder() async {
-        guard let server = task.server else { return }
-        failure = nil
-        do {
-            let list: [Project] = try await store.call(server, "add_project", ["path": .string(path.trimmingCharacters(in: .whitespaces))])
-            attached(list)
-            dismiss()
-        } catch {
-            failure = error.localizedDescription
-        }
+        let made = path.flatMap { p in list.first { $0.path == p } } ?? list.max(by: { $0.lastSelected < $1.lastSelected })
+        guard let made else { return }
+        task.pick(ProjectChoice(name: made.name, path: list.filter { $0.name == made.name }.count > 1 ? made.path : nil))
     }
 }
 

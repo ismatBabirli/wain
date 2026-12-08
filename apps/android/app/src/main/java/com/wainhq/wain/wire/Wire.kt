@@ -239,6 +239,13 @@ data class Project(
     val space: String? = null,
 )
 
+/** `browse_folders`'s answer: where the picker stands, the parent it may go up to, and the folders inside. */
+@Serializable
+data class FolderListing(val path: String, val parent: String? = null, val folders: List<Folder> = emptyList()) {
+    @Serializable
+    data class Folder(val name: String, val path: String)
+}
+
 /** The routine a bot on Cloud skipped, drawn above the notice as its prompt (#258). */
 @Serializable
 data class RoutineNote(val name: String, val prompt: String)

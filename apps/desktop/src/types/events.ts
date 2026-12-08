@@ -1311,6 +1311,23 @@ export type Fix = { "kind": "copy", command: string, } | { "kind": "trust_host",
 export type FixAsk = { sessionId: string, pr: number, status: string, at: number, };
 
 /**
+ * One folder in the phones' attach-a-folder picker. `path` is absolute, the
+ * form the picker sends back to `add_project` and to the next browse.
+ */
+export type FolderEntry = { name: string, path: string, };
+
+/**
+ * What `browse_folders` answers: where the picker stands, the parent it may go
+ * up to, and the folders inside.
+ */
+export type FolderListing = { path: string, 
+/**
+ * `None` at a filesystem root, and where the parent cannot be read, so an
+ * Up row never leads the reader into a refusal.
+ */
+parent: string | null, folders: Array<FolderEntry>, };
+
+/**
  * A repository the signed-in `gh` user can reach.
  */
 export type GithubRepo = { 
