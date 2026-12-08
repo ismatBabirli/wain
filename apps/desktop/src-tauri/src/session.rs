@@ -1878,11 +1878,7 @@ impl SessionManager {
                 }
                 (Some(git::Base::Branch(branch)), Some(name)) => {
                     let made = git::create_worktree_from_branch(cwd, name, branch).await?;
-                    let push = match made {
-                        git::PrTree::Detached => Some(detached_push_line(cwd, branch).await),
-                        git::PrTree::OnBranch => None,
-                    };
-                    Some((Some(branch.clone()), push))
+                    Some((Some(branch.clone()), matches!(made, git::PrTree::Detached).then_some(branch.as_str())))
                 }
                 (Some(git::Base::Fork(base)), Some(name)) => {
                     git::create_worktree(cwd, name, base).await?;
@@ -1909,6 +1905,9 @@ impl SessionManager {
                 fast,
                 parent_session_id,
             );
+            if owned_worktree {
+                item.bind_created_worktree().await;
+            }
             if let Some(approval) = &mut item.codex_approval {
                 approval.review = Some(codex_auto_review.unwrap_or(true));
             }
@@ -1920,7 +1919,10 @@ impl SessionManager {
                     if on_branch.is_some() {
                         item.branch = on_branch;
                     }
-                    push
+                    match push {
+                        Some(branch) => Some(detached_push_line(cwd, branch).await),
+                        None => None,
+                    }
                 }
                 None => None,
             };
@@ -2467,7 +2469,7 @@ impl SessionManager {
                 let baseline = git::base_ref_tree(&item.project_path).await;
                 (item.project_path.clone(), baseline)
             }
-            Some(item) => {
+            Some(mut item) => {
                 // Made only once, however many times this runs. The tree is
                 // created before the child is spawned and `fork_from` is only
                 // cleared after it, so a spawn that fails leaves the
@@ -2484,6 +2486,8 @@ impl SessionManager {
                         .unwrap_or_else(|| "HEAD".into());
 
                     git::create_worktree(&item.project_path, &name, &base).await?;
+                    item.bind_created_worktree().await;
+                    crate::store::record_worktree_owner(&item).await?;
                 }
 
                 (session_cwd.clone(), git::snapshot_tree(&session_cwd).await)
@@ -3221,8 +3225,8 @@ async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result
     let _lifecycle = crate::session_processes::lock(id).await;
     let Some(disposition) = job.disposition().await? else { return Ok(()) };
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    if let Some(above) = &job.adopt_to {
-        crate::remote_reports::adopt_deleted_locked(&job.target, above).await?;
+    if job.adopt_to.is_some() {
+        crate::remote_reports::adopt_deleted_locked(&job.target).await?;
     }
     if disposition.session_absent {
         manager().finish_delete_state(id, sink).await;
@@ -6393,7 +6397,7 @@ mod tests {
         assert_eq!(crate::store::completed_turn(&events.last().unwrap().payload), Some(true));
         assert_eq!(updates.try_recv().unwrap()["finished"], true);
         assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6449,7 +6453,7 @@ mod tests {
         let recovered = get_session_index_item(&item.session_id).await.unwrap().unwrap();
         assert_eq!(recovered.status, SessionStatus::Idle);
         assert_eq!(recovered.finished, Some(true));
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6498,7 +6502,7 @@ mod tests {
         set_session_status(&item.session_id, SessionStatus::InProgress).await.unwrap();
         assert!(crate::store::reset_in_progress_sessions().await.unwrap().is_empty());
         assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6558,7 +6562,7 @@ mod tests {
         assert!(prompt.contains("<message>\nFirst follow-up\n</message>\n\n<message>\nSecond follow-up\n</message>"), "{prompt}");
         assert!(!prompt.contains("Previous batch"), "{prompt}");
         assert_eq!(prompt.matches("<message>").count(), 2, "{prompt}");
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6642,7 +6646,7 @@ mod tests {
             let persisted = get_session_index_item(&item.session_id).await.unwrap().unwrap();
             assert_ne!(persisted.status, SessionStatus::InProgress, "{harness:?}");
             assert_eq!(persisted.finished, Some(!complete), "{harness:?}");
-            crate::store::delete_session(&item.session_id).await.unwrap();
+            crate::store::remove_session_fixture(&item.session_id).await.unwrap();
         }
     }
 
@@ -6761,7 +6765,7 @@ mod tests {
         assert_eq!(persisted.finished, Some(true));
         let resume = crate::restart::prompt(&persisted, &cut).await;
         assert!(!resume.contains("dropped message"), "{resume}");
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6800,7 +6804,7 @@ mod tests {
             assert!(!prompt.contains("Canceled batch"), "{harness:?}: {prompt}");
             assert!(!prompt.contains("Later request"), "{harness:?}: {prompt}");
             assert_eq!(prompt.contains("Original request"), harness == Harness::Fx && !previous_closed, "{prompt}");
-            crate::store::delete_session(&item.session_id).await.unwrap();
+            crate::store::remove_session_fixture(&item.session_id).await.unwrap();
         }
     }
 

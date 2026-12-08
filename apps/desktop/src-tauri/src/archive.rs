@@ -279,10 +279,12 @@ async fn collect(item: &SessionIndexItem, homes: &Homes, staging: &Path) -> Resu
         agents.push(part);
     }
 
+    let mut exported = item.clone();
+    exported.clear_worktree_owner();
     let manifest = Manifest {
         format: FORMAT,
         created: now_rfc3339(),
-        session: serde_json::to_value(item)?,
+        session: serde_json::to_value(exported)?,
         attachments_dir: attachments.to_string_lossy().into_owned(),
         repo,
         agents,
@@ -518,6 +520,7 @@ async fn restore_into(
 ) -> Result<(SessionIndexItem, Undo)> {
     let mut item: SessionIndexItem =
         serde_json::from_value(manifest.session.clone()).context("the archived session")?;
+    item.clear_worktree_owner();
     let id = item.session_id.clone();
     if !safe_name(&id) {
         bail!("the archive names an unsafe session id");
@@ -533,6 +536,9 @@ async fn restore_into(
     item.cwd = cwd;
     item.project_path = project;
     item.worktree_removed = false;
+    if let Some(tree) = &undo.checkout_owner {
+        item.bind_worktree(tree);
+    }
     item.status = SessionStatus::Idle;
     Ok((item, undo))
 }
@@ -593,6 +599,7 @@ struct Undo {
     branch: Option<(PathBuf, String)>,
     /// `(project, tree)`, added by this restore.
     worktree: Option<(PathBuf, String)>,
+    checkout_owner: Option<crate::git::DeferredWorktree>,
     /// `(project, branch or commit)` an existing project root was on before
     /// this restore checked the archive out there.
     checkout: Option<(PathBuf, String)>,
@@ -950,6 +957,14 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
             None => git(project_dir, &["worktree", "add", "-q", "--detach", cwd, &repo.head]).await?,
         };
         undo.worktree = Some((project_dir.to_path_buf(), cwd.to_string()));
+        if let Some(name) = target.file_name().and_then(|name| name.to_str())
+            .filter(|name| target == crate::git::worktrees_dir(project_dir).join(name))
+        {
+            match crate::git::DeferredWorktree::capture(&project_dir.to_string_lossy(), name).await {
+                Ok(owner) => undo.checkout_owner = owner,
+                Err(error) => eprintln!("[worktree] could not record ownership for {cwd}: {error:#}"),
+            }
+        }
     }
     git(target, &["read-tree", "-u", "--reset", &format!("{}^{{tree}}", repo.worktree)]).await?;
     git(target, &["read-tree", &format!("{}^{{tree}}", repo.index)]).await?;

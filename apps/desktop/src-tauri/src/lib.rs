@@ -1966,8 +1966,10 @@ mod tests {
             let home = store::get_home_app_dir().await.unwrap();
             let dir = home.to_str().unwrap();
             let above = session_row("bot", dir, None);
-            let parent = session_row("parent", dir, Some("bot"));
+            let middle = session_row("middle", dir, Some("bot"));
+            let parent = session_row("parent", dir, Some("middle"));
             store::append_session_index_item(above.clone()).await.unwrap();
+            store::append_session_index_item(middle.clone()).await.unwrap();
             store::append_session_index_item(parent).await.unwrap();
             let _lifecycle = session_processes::lock("parent").await;
             let tracking = home.join("remote-tasks.json");
@@ -1976,18 +1978,25 @@ mod tests {
             store::commit_delete("parent", &plan).await.unwrap();
             let job = store::delete_cleanups().await.unwrap().pop().unwrap();
             let destination = job.adopt_to.as_ref().unwrap();
-            assert_eq!(*destination, store::ArchiveTarget::from(&above));
+            assert_eq!(*destination, store::ArchiveTarget::from(&middle));
             let flags = |mode| assert!(std::process::Command::new("/usr/bin/chflags").arg(mode).arg(&tracking).status().unwrap().success());
 
             flags("uchg");
-            let failed = remote_reports::adopt_deleted_locked(&job.target, destination).await;
-            flags("nouchg");
+            let failed = remote_reports::adopt_deleted_locked(&job.target).await;
             assert!(failed.is_err());
             assert_eq!(remote_reports::parent_of("remote-child").await.as_deref(), Some("parent"));
             assert!(store::delete_cleanups().await.unwrap().iter().any(|persisted| persisted.adopt_to.as_ref() == Some(destination)));
 
-            remote_reports::adopt_deleted_locked(&job.target, destination).await.unwrap();
-            remote_reports::adopt_deleted_locked(&job.target, destination).await.unwrap();
+            let plan = store::prepare_delete("middle", true, None).await.unwrap().unwrap();
+            store::commit_delete("middle", &plan).await.unwrap();
+            store::complete_delete_cleanup(&store::ArchiveTarget::from(&middle)).await.unwrap();
+            let jobs = store::delete_cleanups().await.unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].adopt_to, Some(store::ArchiveTarget::from(&above)));
+
+            flags("nouchg");
+            remote_reports::adopt_deleted_locked(&job.target).await.unwrap();
+            remote_reports::adopt_deleted_locked(&job.target).await.unwrap();
             assert_eq!(remote_reports::parent_of("remote-child").await.as_deref(), Some("bot"));
         });
     }

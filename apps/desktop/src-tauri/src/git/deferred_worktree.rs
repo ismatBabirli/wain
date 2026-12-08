@@ -27,6 +27,14 @@ struct Generation {
     admin: PathBuf,
     admin_id: FileId,
     backlink: Link,
+    #[serde(default)]
+    quarantine: Option<Quarantine>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Quarantine {
+    checkout: PathBuf,
+    registration: PathBuf,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -96,8 +104,26 @@ impl Link {
 }
 
 impl DeferredWorktree {
-    /// Records both sides of Git's linked checkout before deleting the session row.
+    /// Records both sides of Git's linked checkout at creation.
     pub(crate) async fn capture(project: &str, name: &str) -> Result<Option<Self>> {
+        Self::capture_owned(project, name, None).await
+    }
+
+    /// Accepts a Claude checkout only when its fresh Git lock names our launch.
+    pub(crate) async fn capture_claude(
+        project: &str,
+        name: &str,
+        pid: u32,
+        launched: SystemTime,
+    ) -> Result<Option<Self>> {
+        Self::capture_owned(project, name, Some((pid, launched))).await
+    }
+
+    async fn capture_owned(
+        project: &str,
+        name: &str,
+        claude: Option<(u32, SystemTime)>,
+    ) -> Result<Option<Self>> {
         let tree = super::worktrees_dir(Path::new(project)).join(name);
         if !super::is_managed_worktree(Path::new(project), &tree) {
             return Ok(None);
@@ -116,9 +142,9 @@ impl DeferredWorktree {
         else {
             return Ok(None);
         };
-        if admin.parent()
-            != Some(&super::resolved(&Path::new(project).join(common)).join("worktrees"))
-        {
+        let common = super::resolved(&Path::new(project).join(common));
+        let registrations = super::resolved(&common.join("worktrees"));
+        if admin.parent() != Some(registrations.as_path()) {
             return Ok(None);
         }
         let Some(admin_id) = FileId::directory(&admin).await? else {
@@ -132,19 +158,74 @@ impl DeferredWorktree {
         {
             return Ok(None);
         }
+        let artifacts = [&tree_id, &link.id, &admin_id, &backlink.id];
+        if artifacts.iter().any(|file| file.born.is_none()) {
+            return Ok(None);
+        }
+        if let Some((pid, launched)) = claude {
+            let Some(lock) = Link::read(&admin.join("locked")).await? else {
+                return Ok(None);
+            };
+            let reason = format!("claude session {name} (pid {pid} start ");
+            let fresh = artifacts
+                .into_iter()
+                .chain([&lock.id])
+                .all(|file| file.born.is_some_and(|born| born >= launched));
+            if !lock.contents.starts_with(&reason) || !fresh {
+                return Ok(None);
+            }
+        }
+        if FileId::directory(&tree).await?.as_ref() != Some(&tree_id)
+            || Link::read(&tree.join(".git")).await?.as_ref() != Some(&link)
+            || FileId::directory(&admin).await?.as_ref() != Some(&admin_id)
+            || Link::read(&admin.join("gitdir")).await?.as_ref() != Some(&backlink)
+        {
+            return Ok(None);
+        }
+        let token = Uuid::new_v4().to_string();
+        let checkout_parent = super::resolved(tree.parent().context("the checkout has no parent")?);
+        let Some(checkout_parent_id) = FileId::directory(&checkout_parent).await? else {
+            return Ok(None);
+        };
+        let Some(registrations_id) = FileId::directory(&registrations).await? else {
+            return Ok(None);
+        };
+        if checkout_parent_id.dev != tree_id.dev || registrations_id.dev != admin_id.dev {
+            return Ok(None);
+        }
+        let registration_parent = if FileId::directory(&common)
+            .await?
+            .is_some_and(|id| id.dev == admin_id.dev)
+        {
+            common
+        } else {
+            registrations
+        };
+        let quarantine = Quarantine {
+            checkout: checkout_parent.join(format!(".wain-delete-{token}")),
+            registration: registration_parent.join(format!(".wain-delete-admin-{token}")),
+        };
         let generation = Generation {
-            token: Uuid::new_v4().to_string(),
+            token,
             tree: tree_id,
             link,
             admin,
             admin_id,
             backlink,
+            quarantine: Some(quarantine),
         };
         Ok(Some(Self {
             project: project.into(),
             name: name.into(),
             generation: Some(generation),
         }))
+    }
+
+    pub(crate) fn belongs_to(&self, row: &crate::store::SessionIndexItem) -> bool {
+        !row.worktree_removed
+            && row.worktree_name.as_deref() == Some(&self.name)
+            && row.project_path == self.project
+            && self.generation.is_some()
     }
 
     /// Whether a current session claims this checkout, including aliases to its project path.
@@ -161,9 +242,15 @@ impl DeferredWorktree {
         super::worktrees_dir(Path::new(&self.project)).join(&self.name)
     }
 
-    fn quarantine(&self, generation: &Generation) -> Result<PathBuf> {
+    fn quarantine(&self, generation: &Generation) -> Result<Quarantine> {
         let token = Uuid::parse_str(&generation.token)?;
-        Ok(self.tree().with_file_name(format!(".wain-delete-{token}")))
+        Ok(generation.quarantine.clone().unwrap_or_else(|| {
+            let checkout = self.tree().with_file_name(format!(".wain-delete-{token}"));
+            Quarantine {
+                registration: checkout.clone(),
+                checkout,
+            }
+        }))
     }
 
     /// Moves and verifies candidates before removing either the checkout or its registration.
@@ -173,22 +260,53 @@ impl DeferredWorktree {
         };
         let tree = self.tree();
         let quarantine = self.quarantine(generation)?;
-        if metadata(&quarantine).await?.is_none() {
-            if !may_capture || metadata(&tree).await?.is_none() {
+        if generation.quarantine.is_some() {
+            for (path, expected) in [
+                (&quarantine.checkout, &generation.tree),
+                (&quarantine.registration, &generation.admin_id),
+            ] {
+                let parent = path.parent().context("the quarantine has no parent")?;
+                if FileId::directory(parent)
+                    .await?
+                    .is_none_or(|id| id.dev != expected.dev)
+                {
+                    bail!(
+                        "the worktree filesystem is unavailable at {}",
+                        parent.display()
+                    );
+                }
+            }
+        }
+        if metadata(&quarantine.checkout).await?.is_none() {
+            if !may_capture
+                || FileId::directory(&tree).await?.as_ref() != Some(&generation.tree)
+                || Link::read(&tree.join(".git")).await?.as_ref() != Some(&generation.link)
+                || FileId::directory(&generation.admin).await?.as_ref()
+                    != Some(&generation.admin_id)
+                || Link::read(&generation.admin.join("gitdir")).await?.as_ref()
+                    != Some(&generation.backlink)
+            {
                 return Ok(());
             }
             if let Some(reason) = super::live_lock(&tree.to_string_lossy(), &self.project).await {
                 bail!("that worktree is in use by another session ({reason})");
             }
-            create_private_dir(&quarantine)?;
+            create_private_dir(&quarantine.checkout)?;
         }
-        check_private_dir(&quarantine).await?;
-        let captured = quarantine.join("checkout");
-        let admin = quarantine.join("registration");
-        if marker(&quarantine, "restore", &generation.token).await? {
+        check_private_dir(&quarantine.checkout).await?;
+        let captured = quarantine.checkout.join("checkout");
+        let admin = quarantine.registration.join("registration");
+        if metadata(&quarantine.registration).await?.is_some() {
+            check_private_dir(&quarantine.registration).await?;
+        }
+        if marker(&quarantine.checkout, "restore", &generation.token).await? {
             return restore(&captured, &tree, &admin, &generation.admin).await;
         }
-        if !marker(&quarantine, "verified", &generation.token).await? {
+        if marker(&quarantine.checkout, "retry", &generation.token).await? {
+            restore(&captured, &tree, &admin, &generation.admin).await?;
+            fs::remove_file(quarantine.checkout.join("retry")).await?;
+        }
+        if !marker(&quarantine.checkout, "verified", &generation.token).await? {
             let verified = async {
                 if !may_capture || !capture(&tree, &captured).await? {
                     return Ok(false);
@@ -197,6 +315,15 @@ impl DeferredWorktree {
                     || Link::read(&captured.join(".git")).await?.as_ref() != Some(&generation.link)
                 {
                     return Ok(false);
+                }
+                if metadata(&quarantine.registration).await?.is_none() {
+                    create_private_dir(&quarantine.registration)?;
+                }
+                if quarantine.registration.parent() == generation.admin.parent()
+                    && !marker(&quarantine.registration, "locked", &generation.token).await?
+                {
+                    // Git prune must leave a quarantine inside its worktrees directory alone.
+                    write_marker(&quarantine.registration, "locked", &generation.token)?;
                 }
                 if !capture(&generation.admin, &admin).await?
                     || FileId::directory(&admin).await?.as_ref() != Some(&generation.admin_id)
@@ -219,11 +346,16 @@ impl DeferredWorktree {
             }
             .await;
             if !matches!(verified, Ok(true)) {
-                write_marker(&quarantine, "restore", &generation.token)?;
+                let next = if verified.is_err() {
+                    "retry"
+                } else {
+                    "restore"
+                };
+                write_marker(&quarantine.checkout, next, &generation.token)?;
                 restore(&captured, &tree, &admin, &generation.admin).await?;
                 return verified.map(|_| ());
             }
-            write_marker(&quarantine, "verified", &generation.token)?;
+            write_marker(&quarantine.checkout, "verified", &generation.token)?;
         }
         remove_verified(&captured, &generation.tree).await?;
         remove_verified(&admin, &generation.admin_id).await
@@ -235,16 +367,27 @@ impl DeferredWorktree {
             return Ok(());
         };
         let quarantine = self.quarantine(generation)?;
-        if metadata(&quarantine).await?.is_none() {
+        if quarantine.checkout != quarantine.registration
+            && metadata(&quarantine.registration).await?.is_some()
+        {
+            check_private_dir(&quarantine.registration).await?;
+            if quarantine.registration.parent() == generation.admin.parent()
+                && marker(&quarantine.registration, "locked", &generation.token).await?
+            {
+                fs::remove_file(quarantine.registration.join("locked")).await?;
+            }
+            fs::remove_dir(&quarantine.registration).await?;
+        }
+        if metadata(&quarantine.checkout).await?.is_none() {
             return Ok(());
         }
-        check_private_dir(&quarantine).await?;
+        check_private_dir(&quarantine.checkout).await?;
         for name in ["verified", "restore"] {
-            if marker(&quarantine, name, &generation.token).await? {
-                fs::remove_file(quarantine.join(name)).await?;
+            if marker(&quarantine.checkout, name, &generation.token).await? {
+                fs::remove_file(quarantine.checkout.join(name)).await?;
             }
         }
-        fs::remove_dir(quarantine).await?;
+        fs::remove_dir(quarantine.checkout).await?;
         Ok(())
     }
 }
@@ -299,26 +442,87 @@ mod tests {
     }
 
     #[test]
-    fn deferred_worktree_restores_a_replacement_and_its_registration() {
-        crate::tests::in_disposable_home("git::deferred_worktree::tests::deferred_worktree_restores_a_replacement_and_its_registration", async {
-            let (project, tree, plan) = fixture().await;
-            super::super::run(&project, &["worktree", "remove", "--force", tree.to_str().unwrap()]).await.unwrap();
-            super::super::run(&project, &["worktree", "add", "--quiet", "-b", "replacement", tree.to_str().unwrap()]).await.unwrap();
-            let dirty = tree.join("uncommitted.txt");
-            fs::write(&dirty, "replacement work").await.unwrap();
-            let registration = fs::read_to_string(tree.join(".git")).await.unwrap();
+    fn a_replacement_before_delete_never_becomes_owned() {
+        crate::tests::in_disposable_home(
+            "git::deferred_worktree::tests::a_replacement_before_delete_never_becomes_owned",
+            async {
+                let (project, tree, owned) = fixture().await;
+                let mut row = crate::tests::session_row("owned", tree.to_str().unwrap(), None);
+                row.project_path.clone_from(&project);
+                row.worktree_name = Some("fixture".into());
+                row.bind_worktree(&owned);
+                crate::store::append_session_index_item(row.clone())
+                    .await
+                    .unwrap();
+                let mut legacy = row;
+                legacy.session_id = "legacy".into();
+                legacy.clear_worktree_owner();
 
-            plan.sweep(true).await.unwrap();
-            // A failed cleanup acknowledgement runs the same intent again after restart.
-            let replay: DeferredWorktree = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
-            replay.sweep(true).await.unwrap();
-            replay.acknowledge().await.unwrap();
+                super::super::run(
+                    &project,
+                    &["worktree", "remove", "--force", tree.to_str().unwrap()],
+                )
+                .await
+                .unwrap();
+                super::super::run(
+                    &project,
+                    &[
+                        "worktree",
+                        "add",
+                        "--quiet",
+                        "-b",
+                        "replacement",
+                        tree.to_str().unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+                let dirty = tree.join("uncommitted.txt");
+                fs::write(&dirty, "replacement work").await.unwrap();
+                let registration = fs::read_to_string(tree.join(".git")).await.unwrap();
 
-            assert_eq!(fs::read_to_string(dirty).await.unwrap(), "replacement work");
-            assert_eq!(fs::read_to_string(tree.join(".git")).await.unwrap(), registration);
-            let status = super::super::git(tree.to_str().unwrap(), &["status", "--porcelain"]).await.unwrap();
-            assert!(status.contains("uncommitted.txt"));
-        });
+                let plan = crate::store::prepare_delete("owned", false, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                crate::store::commit_delete("owned", &plan).await.unwrap();
+                let job = crate::store::delete_cleanups()
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let replay = job.worktree.unwrap();
+                assert_eq!(
+                    replay.generation.as_ref().unwrap().tree.ino,
+                    owned.generation.as_ref().unwrap().tree.ino
+                );
+                replay.sweep(true).await.unwrap();
+                replay.acknowledge().await.unwrap();
+
+                assert_eq!(fs::read_to_string(dirty).await.unwrap(), "replacement work");
+                assert_eq!(
+                    fs::read_to_string(tree.join(".git")).await.unwrap(),
+                    registration
+                );
+                let status = super::super::git(tree.to_str().unwrap(), &["status", "--porcelain"])
+                    .await
+                    .unwrap();
+                assert!(status.contains("uncommitted.txt"));
+
+                crate::store::append_session_index_item(legacy)
+                    .await
+                    .unwrap();
+                let plan = crate::store::prepare_delete("legacy", false, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                crate::store::commit_delete("legacy", &plan).await.unwrap();
+                let jobs = crate::store::delete_cleanups().await.unwrap();
+                assert!(jobs
+                    .iter()
+                    .any(|job| job.target.id == "legacy" && job.worktree.is_none()));
+            },
+        );
     }
 
     #[test]
@@ -327,20 +531,23 @@ mod tests {
             let (project, tree, plan) = fixture().await;
             let generation = plan.generation.as_ref().unwrap();
             let quarantine = plan.quarantine(generation).unwrap();
-            create_private_dir(&quarantine).unwrap();
-            assert!(capture(&tree, &quarantine.join("checkout")).await.unwrap());
-            assert!(capture(&generation.admin, &quarantine.join("registration")).await.unwrap());
+            create_private_dir(&quarantine.checkout).unwrap();
+            create_private_dir(&quarantine.registration).unwrap();
+            assert!(capture(&tree, &quarantine.checkout.join("checkout")).await.unwrap());
+            assert!(capture(&generation.admin, &quarantine.registration.join("registration")).await.unwrap());
             super::super::run(&project, &["worktree", "add", "--quiet", "-b", "replacement", tree.to_str().unwrap()]).await.unwrap();
             let dirty = tree.join("uncommitted.txt");
             fs::write(&dirty, "replacement work").await.unwrap();
 
             let replay: DeferredWorktree = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
             replay.sweep(true).await.unwrap();
-            assert!(metadata(&quarantine.join("checkout")).await.unwrap().is_none());
-            assert!(metadata(&quarantine.join("registration")).await.unwrap().is_none());
-            assert!(marker(&quarantine, "verified", &generation.token).await.unwrap());
+            assert!(metadata(&quarantine.checkout.join("checkout")).await.unwrap().is_none());
+            assert!(metadata(&quarantine.registration.join("registration")).await.unwrap().is_none());
+            assert!(marker(&quarantine.checkout, "verified", &generation.token).await.unwrap());
             replay.sweep(true).await.unwrap();
             replay.acknowledge().await.unwrap();
+            assert!(metadata(&quarantine.checkout).await.unwrap().is_none());
+            assert!(metadata(&quarantine.registration).await.unwrap().is_none());
             assert_eq!(fs::read_to_string(dirty).await.unwrap(), "replacement work");
             assert!(super::super::git(tree.to_str().unwrap(), &["status", "--porcelain"]).await.unwrap().contains("uncommitted.txt"));
         });

@@ -1192,6 +1192,50 @@ pub async fn append_session_index_item(session: SessionIndexItem) -> Result<()> 
     write_session_index(sessions).await
 }
 
+const WORKTREE_OWNER: &str = "worktreeOwner";
+
+impl SessionIndexItem {
+    /// Keeps checkout ownership local to the row that acquired it.
+    pub(crate) fn clear_worktree_owner(&mut self) {
+        self.unknown.remove(WORKTREE_OWNER);
+    }
+
+    /// Records a checkout just created by Wain, preserving it if proof is unavailable.
+    pub(crate) async fn bind_created_worktree(&mut self) {
+        let Some(name) = self.worktree_name.as_deref() else { return };
+        match crate::git::DeferredWorktree::capture(&self.project_path, name).await {
+            Ok(Some(tree)) => self.bind_worktree(&tree),
+            Ok(None) => {},
+            Err(error) => eprintln!("[worktree] could not record ownership for {}: {error:#}", self.session_id),
+        }
+    }
+
+    /// Stores the proof without giving it to sessions that only share the checkout path.
+    pub(crate) fn bind_worktree(&mut self, tree: &crate::git::DeferredWorktree) {
+        if let Ok(value) = serde_json::to_value(tree) {
+            self.unknown.insert(WORKTREE_OWNER.into(), value);
+        }
+    }
+
+    pub(crate) fn owned_worktree(&self) -> Option<crate::git::DeferredWorktree> {
+        let tree: crate::git::DeferredWorktree = serde_json::from_value(self.unknown.get(WORKTREE_OWNER)?.clone()).ok()?;
+        tree.belongs_to(self).then_some(tree)
+    }
+}
+
+/// Persists launch-time proof only while the row still names that session and checkout.
+pub(crate) async fn record_worktree_owner(item: &SessionIndexItem) -> Result<()> {
+    let Some(tree) = item.owned_worktree() else { return Ok(()) };
+    edit_item(&item.session_id, |row| {
+        let changed = row.created == item.created && tree.belongs_to(row) && !row.unknown.contains_key(WORKTREE_OWNER);
+        if changed {
+            row.bind_worktree(&tree);
+        }
+        ((), changed)
+    }).await?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "events.ts")]
@@ -2141,6 +2185,36 @@ pub(crate) async fn delete_cleanups() -> Result<Vec<DeleteCleanup>> {
     Ok(jobs.into_values().collect())
 }
 
+/// Pins the report destination until the caller commits its tracking update.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) async fn with_deleted_report_route<F>(from: &ArchiveTarget, adopt: impl FnOnce(String) -> F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    publish_delete_cleanup(&dir.join("index.json")).await?;
+    let jobs: HashMap<String, DeleteCleanup> = read_json(&dir.join("delete-cleanup.json")).await?;
+    let items = read_index().await?;
+    if items.iter().any(|row| row.session_id == from.id) {
+        bail!("the deleted report parent has been replaced");
+    }
+
+    let mut current = from;
+    let mut visited = HashSet::new();
+    while let Some(job) = jobs.get(&current.id).filter(|job| job.target == *current) {
+        let Some(next) = &job.adopt_to else { return Ok(()) };
+        if !visited.insert(&current.id) {
+            break;
+        }
+        if items.iter().any(|row| row.session_id == next.id && row.created == next.created) {
+            return adopt(next.id.clone()).await;
+        }
+        current = next;
+    }
+    bail!("the recorded report destination is unavailable")
+}
+
 /// Removes only the completed record, never a newer deletion of the same id.
 pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()> {
     let _guard = INDEX_LOCK.lock().await;
@@ -2148,8 +2222,11 @@ pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()
     publish_delete_cleanup(&dir.join("index.json")).await?;
     let path = dir.join("delete-cleanup.json");
     let mut jobs: HashMap<String, DeleteCleanup> = read_json(&path).await?;
-    if jobs.get(&target.id).is_some_and(|job| job.target == *target) {
+    if let Some(completed) = jobs.get(&target.id).filter(|job| job.target == *target).cloned() {
         jobs.remove(&target.id);
+        for job in jobs.values_mut().filter(|job| job.adopt_to.as_ref() == Some(target)) {
+            job.adopt_to.clone_from(&completed.adopt_to);
+        }
         write_private_atomic(&path, &serde_json::to_vec(&jobs)?)?;
     }
     Ok(())
@@ -2191,10 +2268,7 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan) -> Result<Delet
     let root = plan.targets[0].session.clone();
     let mut cleanup = Vec::new();
     for item in &rows {
-        let worktree = match item.worktree_name.as_deref().filter(|_| !item.worktree_removed) {
-            Some(name) => crate::git::DeferredWorktree::capture(&item.project_path, name).await?,
-            None => None,
-        };
+        let worktree = item.owned_worktree();
         let target = ArchiveTarget::from(item);
         let adopt_to = if target == root { adopt_to.clone() } else { None };
         cleanup.push(DeleteCleanup { root: root.clone(), target, worktree, adopt_to });
@@ -2211,6 +2285,15 @@ pub(crate) async fn delete_session_log(session_id: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).context("failed to delete session log"),
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn remove_session_fixture(session_id: &str) -> Result<()> {
+    let _guard = INDEX_LOCK.lock().await;
+    let mut rows = read_index().await?;
+    rows.retain(|row| row.session_id != session_id);
+    write_session_index(rows).await?;
+    delete_session_log(session_id).await
 }
 
 /// Sets one entry's status. Returns the entry as written, or `None` if the id
@@ -2343,6 +2426,7 @@ pub async fn relocate_session_to_project(
         item.cwd = root;
         item.worktree_name = None;
         item.worktree_removed = true;
+        item.clear_worktree_owner();
         item.clone()
     })
     .await
