@@ -1490,11 +1490,8 @@ fn check_ancestry_in<'a>(
             return (true, Vec::new());
         }
         at = tree_parent_in(items, item);
-        if at.map(|parent| parent.session_id.as_str()) != parent_id {
-            unresolved.extend(parent_id);
-        }
         if at.is_none() {
-            unresolved.extend(item.adopted_by.as_deref());
+            unresolved.extend(item.adopted_by.as_deref().or(parent_id));
         }
     }
     (from == target, unresolved)
@@ -3712,13 +3709,14 @@ mod tests {
     }
 
     #[test]
-    fn settle_ancestry_follows_adoption_and_remembers_a_missing_parent() {
+    fn settle_ancestry_uses_an_adopter_and_reports_an_unbridged_parent() {
         let mut caller = tree_item("caller", Some("missing"));
         caller.adopted_by = Some("root".into());
-        let items = [caller, tree_item("root", None), tree_item("sibling", Some("root"))];
+        let items = [caller, tree_item("root", None), tree_item("sibling", Some("root")), tree_item("orphan", Some("missing"))];
         assert_eq!(check_ancestry_in(&items, "caller", "root"), (true, vec![]));
         assert_eq!(check_ancestry_in(&items, "caller", "missing"), (true, vec![]));
-        assert_eq!(check_ancestry_in(&items, "caller", "sibling"), (false, vec!["missing"]));
+        assert_eq!(check_ancestry_in(&items, "caller", "sibling"), (false, vec![]));
+        assert_eq!(check_ancestry_in(&items, "orphan", "sibling"), (false, vec!["missing"]));
         assert_eq!(check_ancestry_in(&items, "unknown", "root"), (false, vec![]));
     }
 
