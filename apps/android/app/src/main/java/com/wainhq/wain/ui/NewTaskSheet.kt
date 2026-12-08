@@ -224,7 +224,7 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
             if (denied) announce("${ProjectText.PUSH_TITLE}. ${ProjectText.PUSH_MESSAGE}")
         }
         val focused = LocalWindowInfo.current.isWindowFocused
-        LaunchedEffect(decisionScope, page == TaskPage.Main, focused) {
+        LaunchedEffect(decisionScope, page == TaskPage.Main, focused, checkingAccess) {
             if (page == TaskPage.Main && !checkingAccess && decisionScope != null) refreshDecision(decisionScope)
         }
         val back = {
@@ -235,7 +235,10 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         val pickCloud = {
             task.pickCloud()
             // Two orgs hold the repo: who pays is asked as its own step.
-            if (store.cloud.state?.repo?.orgIds.orEmpty().size > 1) { thenStart = false; page = TaskPage.Payer }
+            if (task.cloudStateForRepo?.repo?.orgIds.orEmpty().size > 1) {
+                thenStart = false
+                page = TaskPage.Payer
+            }
         }
         BackHandler(page != TaskPage.Main) { back() }
         when (page) {
@@ -849,16 +852,25 @@ private fun CloudProjectPage(task: NewTask, back: () -> Unit) {
 /** "Which organization pays?": asked once where two of the reader's orgs hold the repo. The server remembers the pick. */
 @Composable
 private fun PayerPage(task: NewTask, back: () -> Unit, picked: () -> Unit) {
-    val store = LocalStore.current
-    val state = store.cloud.state
+    val state = task.cloudStateForRepo
     val held = state?.repo?.orgIds.orEmpty()
     val orgs = state?.orgs.orEmpty().filter { it.id in held }
     PageColumn {
         PageHead("Which organization pays?", back)
+        if (state == null) {
+            CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).size(24.dp), color = Wain.secondary)
+            return@PageColumn
+        }
         for (org in orgs) {
             val on = task.payer?.id == org.id
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 72.dp).selectable(on, role = Role.RadioButton) { task.cloudOrg = org.id; picked() }
+                Modifier.fillMaxWidth().heightIn(min = 72.dp)
+                    .selectable(on, role = Role.RadioButton) {
+                        if (org.id in task.cloudStateForRepo?.repo?.orgIds.orEmpty()) {
+                            task.cloudOrg = org.id
+                            picked()
+                        }
+                    }
                     .padding(start = 24.dp, end = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp),

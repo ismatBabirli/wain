@@ -194,12 +194,11 @@ struct CloudProjects: View {
 /// "Which organization pays?": asked once where two of the reader's orgs hold the repo,
 /// each with its plan and balance. The server remembers the pick for the repo.
 struct PayerPage: View {
-    @Environment(Store.self) private var store
     @Bindable var task: NewTask
     let picked: () -> Void
 
     var body: some View {
-        let state = store.cloud.state
+        let state = task.cloudStateForRepo
         let held = state?.repo?.orgIds ?? []
         let orgs = (state?.orgs ?? []).filter { held.contains($0.id) }
         ScrollView {
@@ -208,15 +207,19 @@ struct PayerPage: View {
                     .font(Theme.Font.title).foregroundStyle(Theme.text)
                     .padding(.horizontal, Theme.Space.l)
                     .padding(.bottom, Theme.Space.xs)
-                PickCard {
-                    ForEach(Array(orgs.enumerated()), id: \.element.id) { i, org in
-                        if i > 0 { PickDivider() }
-                        row(org)
+                if state == nil {
+                    ProgressView().frame(maxWidth: .infinity, minHeight: 44)
+                } else {
+                    PickCard {
+                        ForEach(Array(orgs.enumerated()), id: \.element.id) { i, org in
+                            if i > 0 { PickDivider() }
+                            row(org)
+                        }
                     }
+                    Text("You're in \(CloudText.count(orgs.count)) organizations with Cloud. The task's time comes out of the one you pick.")
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                        .padding(.horizontal, Theme.Space.l)
                 }
-                Text("You're in \(CloudText.count(orgs.count)) organizations with Cloud. The task's time comes out of the one you pick.")
-                    .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
-                    .padding(.horizontal, Theme.Space.l)
             }
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, Theme.Space.m)
@@ -230,6 +233,7 @@ struct PayerPage: View {
     private func row(_ org: CloudOrg) -> some View {
         let on = task.payer?.id == org.id
         return Button {
+            guard task.cloudStateForRepo?.repo?.orgIds?.contains(org.id) == true else { return }
             task.cloudOrg = org.id
             Haptic.select()
             picked()

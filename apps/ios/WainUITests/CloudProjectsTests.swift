@@ -165,17 +165,22 @@ final class CloudProjectsTests: XCTestCase {
         XCTAssertTrue(app.buttons["Choose another project"].waitForExistence(timeout: 15))
         XCTAssertEqual(field.value as? String, draft)
 
-        scenario(["noBase": true, "recordStart": true, "place": "busy"])
+        scenario(["noBase": true, "recordStart": true, "place": "busy", "holds": ["plorigo/site": ["o1", "o2"]]])
         reveal(app, app.buttons["Choose another project"])
         app.buttons["Choose another project"].tap()
+        wain.tap()
+        app.buttons["row.Project"].tap()
         app.buttons["cloudRepo.plorigo/site"].tap()
         XCTAssertTrue(app.buttons["baseSetUp"].waitForExistence(timeout: 15))
         app.buttons["startTask"].tap()
+        let chatale = app.buttons["payer.Chatale AI"]
+        XCTAssertTrue(chatale.waitForExistence(timeout: 15), "The new repo did not offer its own payer")
+        chatale.tap()
         XCTAssertTrue(app.buttons["Retry"].waitForExistence(timeout: 20), "Start did not reach the disposable fixture")
         if let proof = env["PROOF"] {
             let data = try Data(contentsOf: URL(fileURLWithPath: proof).appendingPathComponent("start-request.json"))
             XCTAssertEqual(try JSONSerialization.jsonObject(with: data) as? [String: String],
-                           ["repo": "plorigo/site", "org": "org_plorigo3", "task": draft])
+                           ["repo": "plorigo/site", "org": "org_chatale4", "task": draft])
         }
     }
 

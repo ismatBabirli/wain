@@ -145,14 +145,18 @@ def notice():
     tap("Start without a base", exact=True)
     scroll_to("Choose another project")
     check("Push access required", "stale start permission did not show the denial")
-    scenario({"noBase": True, "recordStart": True, "place": "busy"})
+    scenario({"noBase": True, "recordStart": True, "place": "busy", "holds": {"plorigo/site": ["o1", "o2"]}})
     tap("Choose another project", exact=True)
+    tap("plorigo/wain", exact=True)
+    tap("Project", exact=True)
     tap("plorigo/site", exact=True)
     scroll_to("Start without a base")
     tap("Start without a base", exact=True)
+    check("Which organization pays?", "The new repo did not offer its own payer")
+    tap("Chatale AI", exact=True)
     check("Retry", "Start did not reach the disposable fixture")
     with open(f"{R}/start-request.json") as request:
-        if json.load(request) != {"repo": "plorigo/site", "org": "org_plorigo3", "task": draft}:
+        if json.load(request) != {"repo": "plorigo/site", "org": "org_chatale4", "task": draft}:
             fail("Start did not use the original prompt, project and payer")
 
 

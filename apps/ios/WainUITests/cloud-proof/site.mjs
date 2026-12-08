@@ -407,7 +407,7 @@ function answer(req, body) {
   if (path === "/api/app/cloud/projects") {
     const repo = (url.searchParams.get("repo") ?? "").toLowerCase();
     const held = repoState(s, repo)?.orgIds ?? [];
-    const canPush = url.searchParams.get("checkPush") === "1" ? !s.readOnly : undefined;
+    const canPush = url.searchParams.get("checkPush") === "1" && !s.pushLookupUnavailable ? !s.readOnly : undefined;
     return [200, { repo, canPush, orgs: held.map((id) => {
       const p = Object.values(PROJECTS).find((x) => ID[x.org] === id && x.repo === repo);
       const state = p && stateOf(p, s);

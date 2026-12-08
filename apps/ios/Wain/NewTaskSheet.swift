@@ -370,7 +370,7 @@ struct NewTaskSheet: View {
     private func pickCloud() {
         task.pickCloud()
         Haptic.select()
-        if (store.cloud.state?.repo?.orgIds?.count ?? 0) > 1 {
+        if (task.cloudStateForRepo?.repo?.orgIds?.count ?? 0) > 1 {
             thenStart = false
             paying = true
         }

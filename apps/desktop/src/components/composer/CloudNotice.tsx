@@ -130,7 +130,7 @@ export const SETUP_HINT = "Opens Cloud project setup.";
 
 /// Tracks the repo's current decision across the notice and the regular composer send.
 export function useCloudBaseDecision(repo: string | undefined, key: string | null, refreshPaused: boolean) {
-  const active = useRef<{ key: string | null; request?: Promise<RepoProjects | null> } | null>(null);
+  const active = useRef<{ key: string | null; request?: Promise<RepoProjects | null>; answer?: RepoProjects } | null>(null);
   const [result, setResult] = useState<{ key: string; answer: RepoProjects } | null>(null);
   useLayoutEffect(() => {
     active.current = { key };
@@ -148,9 +148,12 @@ export function useCloudBaseDecision(repo: string | undefined, key: string | nul
     if (active.current !== scope) return "stale" as const;
     if (scope.request === request) {
       scope.request = undefined;
-      if (answer) setResult({ key, answer });
+      if (answer) {
+        scope.answer = { ...answer, canPush: answer.canPush ?? scope.answer?.canPush };
+        setResult({ key, answer: scope.answer });
+      }
     }
-    return answer;
+    return scope.answer ?? null;
   }, [repo, key]);
 
   useEffect(() => {
