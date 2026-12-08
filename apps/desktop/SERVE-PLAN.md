@@ -256,6 +256,12 @@ Recovery treats an uncanceled handoff as interrupted and gives the agent the
 original messages in order. The resume prompt asks the agent to check what
 already happened before repeating any work.
 
+If stdout closes while the write is blocked, the reader stops the write and
+waits for the reservation to settle. A fully written request still belongs
+to the new turn. On an abrupt restart, recovery captures the end of the
+log before appending new events. An explicit shutdown uses its recorded
+cut time.
+
 ## What stays desktop-only
 
 CEF browser, Chromium download, recording, dictation, notification banners,

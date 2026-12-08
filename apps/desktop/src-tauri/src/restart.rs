@@ -182,16 +182,16 @@ async fn sweep_in(reset: Vec<String>, sink: &Sink) -> Result<HashSet<String>> {
             (None, Some((_, subagents))) => subagents.clone(),
             (None, None) => logged_subagents(id).await,
         };
-        let at = match (earlier, &exit) {
-            (Some(cut), _) => cut.at.clone(),
-            (None, Some(exit)) => exit.at.clone(),
-            (None, None) => log_touched(id).await.unwrap_or_else(|| now.to_rfc3339()),
+        let (at, log_end) = match (earlier, &exit) {
+            (Some(cut), _) => (cut.at.clone(), cut.log_end),
+            (None, Some(exit)) => (exit.at.clone(), None),
+            (None, None) => abrupt_boundary(id, now).await,
         };
         let cause = stopped
             .or(earlier.map(|c| c.cause))
             .or(exit.as_ref().map(|e| e.cause))
             .unwrap_or(CutCause::Crash);
-        let cut = Cut { cause, subagents, at };
+        let cut = Cut { cause, subagents, at, log_end };
         let outcome = judge(&cut, item.resumed_at.as_deref(), stopped.is_some(), looping, now);
         track(item, kind, outcome_name(outcome), Some(cause));
         if outcome == CutOutcome::Resumed {
@@ -391,24 +391,28 @@ fn words(harness: Harness, cut: &Cut, turn: &CutTurn) -> String {
 
 /// What the newest turn was doing when it was cut.
 async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> CutTurn {
-    let at = parse(&cut.at);
+    let at = cut.log_end.is_none().then(|| parse(&cut.at)).flatten();
     if matches!(item.harness, Harness::Fx | Harness::OpenCode) {
-        match queued_turn_at_cut(item, at).await {
+        match queued_turn_at_cut(item, at, cut.log_end).await {
             Ok(Some(turn)) => return turn,
             Ok(None) => {}
             Err(err) => eprintln!("[restart] {}: {err:#}", item.session_id),
         }
     }
-    let found = store::find_newest(&item.session_id, |events| cut_turn(events, &item.cwd, at));
+    let found = store::find_newest_before(&item.session_id, cut.log_end, |events| cut_turn(events, &item.cwd, at));
     found.await.ok().flatten().unwrap_or_default()
 }
 
 /// Reconstructs the interrupted RPC batch and any later activity without borrowing prompts from older sends.
-async fn queued_turn_at_cut(item: &SessionIndexItem, cut: Option<DateTime<Utc>>) -> Result<Option<CutTurn>> {
+async fn queued_turn_at_cut(
+    item: &SessionIndexItem,
+    cut: Option<DateTime<Utc>>,
+    log_end: Option<u64>,
+) -> Result<Option<CutTurn>> {
     use AgentEventPayload as P;
     let mut failed = HashSet::new();
     let mut after = Vec::new();
-    let found = store::find_newest(&item.session_id, |events| {
+    let found = store::find_newest_before(&item.session_id, log_end, |events| {
         for e in events.iter().rev().filter(|e| e.subagent.is_none()) {
             if let P::QueuedTurnHandoffFailed { handoff_id } = &e.payload {
                 failed.insert(handoff_id.clone());
@@ -433,7 +437,7 @@ async fn queued_turn_at_cut(item: &SessionIndexItem, cut: Option<DateTime<Utc>>)
 
     let mut remaining: HashSet<_> = ids.iter().map(String::as_str).collect();
     let mut prompts = HashMap::new();
-    store::find_newest(&item.session_id, |events| {
+    store::find_newest_before(&item.session_id, log_end, |events| {
         for e in events {
             if let P::UserMessage { text, kickoff, queued: true, .. } = &e.payload {
                 if e.subagent.is_none() && remaining.remove(e.id.as_str()) && !kickoff {
@@ -540,12 +544,14 @@ async fn logged_subagents(session_id: &str) -> Vec<String> {
     found.await.ok().flatten().unwrap_or_default()
 }
 
-/// When the session's log last moved: as near to a crash as the next start
-/// can get.
-async fn log_touched(session_id: &str) -> Option<String> {
-    let path = store::get_session_path(session_id).await.ok()?;
-    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
-    Some(DateTime::<Utc>::from(modified).to_rfc3339())
+/// Captures log order for crash recovery. Modification time is only an estimate for display and retry age.
+pub(crate) async fn abrupt_boundary(session_id: &str, now: DateTime<Utc>) -> (String, Option<u64>) {
+    let metadata = match store::get_session_path(session_id).await {
+        Ok(path) => tokio::fs::metadata(path).await.ok(),
+        Err(_) => None,
+    };
+    let at = metadata.as_ref().and_then(|m| m.modified().ok()).map(DateTime::<Utc>::from).unwrap_or(now);
+    (at.to_rfc3339(), Some(metadata.map_or(0, |m| m.len())))
 }
 
 /// One event per cut session: what it was and what became of it. Never its
@@ -672,7 +678,7 @@ mod tests {
     use super::*;
 
     fn cut(at: DateTime<Utc>) -> Cut {
-        Cut { cause: CutCause::Crash, subagents: vec![], at: at.to_rfc3339() }
+        Cut { cause: CutCause::Crash, subagents: vec![], at: at.to_rfc3339(), log_end: None }
     }
 
     #[test]
@@ -819,7 +825,7 @@ mod tests {
         assert_eq!(turn.call.as_deref(), Some("ran ls"));
         assert_eq!(turn.unread, ["second"]);
 
-        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now() };
+        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now(), log_end: None };
         let text = words(Harness::ClaudeCode, &plain, &turn);
         assert!(text.contains("so you never read them:\n\n<message>\nsecond\n</message>"));
         assert!(!words(Harness::Fx, &plain, &turn).contains("never read"), "fx's wait in Wain's queue");
@@ -827,7 +833,7 @@ mod tests {
 
     #[test]
     fn the_resume_names_the_call_the_subagents_and_restates_for_fx() {
-        let cut = Cut { cause: CutCause::Update, subagents: vec!["Review the diff".into()], at: now() };
+        let cut = Cut { cause: CutCause::Update, subagents: vec!["Review the diff".into()], at: now(), log_end: None };
         let turn = CutTurn { call: Some("ran git push".into()), asked: Some("ship it".into()), ..Default::default() };
         let text = words(Harness::Fx, &cut, &turn);
         assert!(text.starts_with("[Wain: Wain's server restarted for an update and cut your last turn off."));
@@ -836,7 +842,7 @@ mod tests {
         assert!(text.contains("<message>\nship it\n</message>"));
         assert!(text.contains("Restart the subagents you still need."));
 
-        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now() };
+        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now(), log_end: None };
         let text = words(Harness::ClaudeCode, &plain, &CutTurn { asked: Some("ship it".into()), ..Default::default() });
         assert!(!text.contains("<message>"), "only fx is told its prompt again");
         assert!(!text.contains("subagents"));

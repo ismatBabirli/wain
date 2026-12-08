@@ -18,10 +18,10 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::process::ChildStdin;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Duration;
 
-use crate::harness::rpc::{spawn_writer, WriteJournal, Outbound, Pending};
+use crate::harness::rpc::{spawn_writer_with_output, Outbound, Pending, WriteJournal};
 
 
 /// How long any request may go unanswered before it is given up on.
@@ -88,6 +88,8 @@ pub struct RpcClient {
     tx: mpsc::UnboundedSender<Outbound>,
     next_id: Arc<AtomicI64>,
     pending: Pending<i64, RpcError>,
+    output_closed: watch::Sender<bool>,
+    handoff: Arc<AsyncMutex<()>>,
 }
 
 struct DetachedRequest {
@@ -98,17 +100,37 @@ struct DetachedRequest {
 impl RpcClient {
     /// Takes the child's stdin and spawns the one task allowed to write to it.
     pub fn new(stdin: ChildStdin) -> Self {
-        Self::over(spawn_writer(stdin))
+        let (output_closed, closed) = watch::channel(false);
+        Self::with_output(spawn_writer_with_output(stdin, Some(closed)), output_closed)
     }
 
     /// A client over a writer that already exists. `pub(crate)` for tests
     /// elsewhere that want a client with no child behind it.
+    #[cfg(test)]
     pub(crate) fn over(tx: mpsc::UnboundedSender<Outbound>) -> Self {
+        Self::with_output(tx, watch::channel(false).0)
+    }
+
+    fn with_output(tx: mpsc::UnboundedSender<Outbound>, output_closed: watch::Sender<bool>) -> Self {
         Self {
             tx,
             next_id: Arc::new(AtomicI64::new(1)),
             pending: Pending::new(),
+            output_closed,
+            handoff: Arc::default(),
         }
+    }
+
+    /// Holds the queued reservation through its write and any status rollback.
+    pub(crate) async fn hold_handoff(&self) -> OwnedMutexGuard<()> {
+        self.handoff.clone().lock_owned().await
+    }
+
+    /// Unblocks a stalled write and waits for the queued reservation to settle before EOF cleanup.
+    pub(crate) async fn end_output(&self) {
+        self.output_closed.send_replace(true);
+        self.fail_pending();
+        drop(self.hold_handoff().await);
     }
 
     /// Sends a request and registers **no** waiter, answering the id it went
@@ -288,6 +310,8 @@ impl RpcClient {
     }
 
     fn send_outbound(&self, outbound: Outbound) -> Result<()> {
+        let closed = self.output_closed.borrow();
+        anyhow::ensure!(!*closed, "the agent's output pipe is closed");
         self.tx
             .send(outbound)
             .map_err(|_| anyhow::anyhow!("the agent's input pipe is closed"))

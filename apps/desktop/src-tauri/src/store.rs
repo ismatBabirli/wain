@@ -297,6 +297,10 @@ pub struct Cut {
     pub subagents: Vec<String>,
     /// RFC3339, when the turn was cut, as near as the next start can tell.
     pub at: String,
+    /// The end of the log at an abrupt restart. An explicit shutdown uses its recorded time.
+    #[serde(default, rename = "logEnd", skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub log_end: Option<u64>,
 }
 
 impl SessionIndexItem {
@@ -2667,8 +2671,16 @@ fn unlinked(text: &str) -> String {
 
 /// What `find` picks out of a session's log, read back from the end a few
 /// turns at a time, so a long log is parsed only as far back as the answer.
-pub async fn find_newest<T>(session_id: &str, mut find: impl FnMut(&[AgentEvent]) -> Option<T>) -> Result<Option<T>> {
-    let mut end = None;
+pub async fn find_newest<T>(session_id: &str, find: impl FnMut(&[AgentEvent]) -> Option<T>) -> Result<Option<T>> {
+    find_newest_before(session_id, None, find).await
+}
+
+/// Scans from a captured end of the log so later appends cannot change the answer.
+pub async fn find_newest_before<T>(
+    session_id: &str,
+    mut end: Option<u64>,
+    mut find: impl FnMut(&[AgentEvent]) -> Option<T>,
+) -> Result<Option<T>> {
     loop {
         let page = read_session_page(session_id, end, 8).await?;
         if let Some(found) = find(&page.events) {
@@ -4257,7 +4269,7 @@ mod tests {
     /// stays as the reader's Resume, where a usage limit's is dropped.
     #[test]
     fn a_cancelled_restart_resume_waits_for_the_reader() {
-        let cut = Cut { cause: crate::events::CutCause::Crash, subagents: vec!["x".into()], at: "t".into() };
+        let cut = Cut { cause: crate::events::CutCause::Crash, subagents: vec!["x".into()], at: "t".into(), log_end: None };
         let scheduled = |off: bool, cut: Option<Cut>| {
             let mut item = item_on(None);
             item.continue_at = Some("at".into());

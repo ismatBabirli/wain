@@ -199,6 +199,29 @@ impl FxSession {
         session
     }
 
+    /// Drives the production reader against the fixture's stdout pipe.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn read_test_stdout(
+        self,
+        stdout: ChildStdout,
+        item: &crate::store::SessionIndexItem,
+        status: Arc<Mutex<StatusTracker>>,
+        queued: QueuedMessages,
+        seq: Arc<AtomicU64>,
+        app: Sink,
+    ) -> Result<()> {
+        let handles = ReaderHandles {
+            client: self.client.clone(),
+            session_id: item.session_id.clone(),
+            session_cwd: item.cwd.clone(),
+            pending: Default::default(),
+            app,
+        };
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let _ = ready.send(self);
+        read_stdout(BufReader::new(stdout).lines(), handles, rx, status, queued, seq).await
+    }
+
     /// Holds a mid-turn send's settings for the flush; the newest send wins.
     pub fn defer_controls(&self, controls: DeferredControls) {
         *self.deferred.lock().expect("fx deferred poisoned") = Some(controls);
@@ -1314,9 +1337,7 @@ async fn read_stdout(
         }
     }
 
-    // Whatever still waits on an answer learns the child exited, rather than
-    // waiting out its timeout.
-    handles.client.fail_pending();
+    handles.client.end_output().await;
 
     // The child's stdout has ended. If a prompt was still in flight its answer
     // will never arrive, so close the turn as a failure — without which the

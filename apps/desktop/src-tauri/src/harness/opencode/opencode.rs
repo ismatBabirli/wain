@@ -85,6 +85,28 @@ impl OpenCodeSession {
             steers: false,
         }
     }
+
+    /// Drives the production reader against the fixture's stdout pipe.
+    pub(crate) async fn read_test_stdout(
+        self,
+        stdout: tokio::process::ChildStdout,
+        item: &crate::store::SessionIndexItem,
+        status: Arc<Mutex<StatusTracker>>,
+        queued: QueuedMessages,
+        seq: Arc<AtomicU64>,
+        app: Sink,
+    ) -> Result<()> {
+        let handles = ReaderHandles {
+            client: self.client.clone(),
+            session_id: item.session_id.clone(),
+            session_cwd: item.cwd.clone(),
+            pending: Default::default(),
+            app,
+        };
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let _ = ready.send(self);
+        read_stdout(stdout, handles, rx, status, queued, seq).await
+    }
 }
 
 /// Spawns a session's `opencode acp`, handshakes it, opens or resumes its
@@ -840,7 +862,7 @@ async fn read_stdout(
         }
     }
 
-    handles.client.fail_pending();
+    handles.client.end_output().await;
 
     // A prompt still in flight will never be answered, so its turn is closed
     // as a failure — after the queue is stranded, so the closing turn's flush

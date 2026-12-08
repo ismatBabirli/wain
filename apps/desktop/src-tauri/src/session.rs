@@ -2538,6 +2538,7 @@ impl SessionManager {
         let behind = !restored.is_empty() && !resuming;
         *session.queued.lock().await = restored;
         let sent = if behind {
+            let _handoff = session.stdin.hold_handoff().await;
             session.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
             // The reservation `ingest` makes for a one-prompt-per-turn flush.
             if session.stdin.one_prompt_per_turn() {
@@ -3275,6 +3276,16 @@ impl Transport {
     /// and 1 has no interject. 2's `_session/steering` is [`Self::steers`].
     pub fn one_prompt_per_turn(&self) -> bool {
         matches!(self, Transport::Fx(_) | Transport::OpenCode(_))
+    }
+
+    /// Keeps the reader's EOF cleanup behind an ACP queue reservation.
+    async fn hold_handoff(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let client = match self {
+            Transport::Fx(session) => &session.client,
+            Transport::OpenCode(session) => &session.client,
+            _ => return None,
+        };
+        Some(client.hold_handoff().await)
     }
 
     /// Whether a prompt sent mid-turn goes into the running turn rather than
@@ -5191,6 +5202,11 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
     //
     // Order is status→queued, matching every other holder of both, so no
     // deadlock: nothing holds `queued` while awaiting `status`.
+    let handoff = if matches!(agent_event.payload, AgentEventPayload::TurnCompleted { .. }) {
+        ctx.flush_transport.hold_handoff().await
+    } else {
+        None
+    };
     let (next_status, reserved, limit_reset, moves) = if let IngestTracking::AlreadyClosed(next) = tracking {
         (next, false, None, None)
     } else {
@@ -5360,6 +5376,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         let app = app.clone();
 
         tokio::spawn(async move {
+            let _handoff = handoff;
             flush_queued(
                 &session_id, harness, &queued, &seq, &transport, &status, None, finished, &app,
             )
@@ -6238,6 +6255,7 @@ mod tests {
             for harness in [Harness::Fx, Harness::OpenCode] {
                 a_broken_acp_pipe_cancels_the_handoff(harness).await;
                 the_acp_batch_is_recovered_before_the_first_update(harness).await;
+                acp_eof_distinguishes_partial_and_complete_writes(harness).await;
             }
             return;
         }
@@ -6299,7 +6317,7 @@ mod tests {
         transport: &Transport,
         sink: &Sink,
         messages: &[&str],
-    ) {
+    ) -> (QueuedMessages, Arc<AtomicU64>) {
         let queued = Arc::new(Mutex::new(messages.iter().map(|text| QueuedMessage {
             id: Uuid::now_v7().to_string(),
             session_id: item.session_id.clone(),
@@ -6318,6 +6336,7 @@ mod tests {
         };
         let completed = AgentEvent::mint(item.session_id.clone(), item.harness, completed_seq, None, None, turn_completed());
         ingest(&ctx, completed, sink).await;
+        (queued, seq)
     }
 
     #[cfg(unix)]
@@ -6436,15 +6455,72 @@ mod tests {
         let recovered = get_session_index_item(&item.session_id).await.unwrap().unwrap();
         assert_eq!(recovered.status, SessionStatus::Idle);
         assert_eq!(recovered.finished, Some(false));
-        let cut = crate::store::Cut {
-            cause: crate::events::CutCause::Crash, subagents: vec![],
-            at: (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
-        };
-        let prompt = crate::restart::prompt(&recovered, &cut).await;
+        let handoff_time = chrono::DateTime::parse_from_rfc3339(&handoff.ts).unwrap();
+        let log = crate::store::get_session_path(&item.session_id).await.unwrap();
+        std::fs::File::open(log).unwrap().set_modified(handoff_time.into()).unwrap();
+        let (at, log_end) = crate::restart::abrupt_boundary(&item.session_id, chrono::Utc::now()).await;
+        assert_eq!(chrono::DateTime::parse_from_rfc3339(&at).unwrap(), handoff_time);
+        let cut = crate::store::Cut { cause: crate::events::CutCause::Crash, subagents: vec![], at, log_end };
+        let explicit = crate::store::Cut { cause: crate::events::CutCause::Update, log_end: None, ..cut.clone() };
+        assert!(!crate::restart::prompt(&recovered, &explicit).await.contains("First follow-up"));
+        crate::store::set_cut(&item.session_id, &cut.at, false, cut.clone(), None).await.unwrap();
+        let later = AgentEvent::mint(item.session_id.clone(), harness, handoff.seq + 1, None, None, turn_completed());
+        append_session_event(&item.session_id, later).await.unwrap();
+        let reopened = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(reopened.cut.as_ref(), Some(&cut));
+        let prompt = crate::restart::prompt(&reopened, reopened.cut.as_ref().unwrap()).await;
         assert!(prompt.contains("<message>\nFirst follow-up\n</message>\n\n<message>\nSecond follow-up\n</message>"), "{prompt}");
         assert!(!prompt.contains("Previous batch"), "{prompt}");
         assert_eq!(prompt.matches("<message>").count(), 2, "{prompt}");
         crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn acp_eof_distinguishes_partial_and_complete_writes(harness: Harness) {
+        use std::process::Stdio;
+
+        for complete in [false, true] {
+            let (item, status) = running_finish_fixture(harness).await;
+            let read = if complete { "IFS= read -r line" } else { "dd bs=1 count=1 of=/dev/null 2>/dev/null" };
+            let script = format!(
+                "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}}'; {read} || exit 1; exec 1>&-; exec sleep 30",
+            );
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn().unwrap();
+            let transport = acp_test_transport(harness, child.stdin.take().unwrap());
+            let stdout = child.stdout.take().unwrap();
+            let sink = Sink::new(|_, _| {});
+            // One byte reaches the child before EOF, but this request cannot fit in the pipe.
+            let message = if complete { "Fully sent".into() } else { "x".repeat(2 * 1024 * 1024) };
+            let (queued, seq) = finish_with_queued_follow_ups(&item, &status, &transport, &sink, &[&message]).await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                match transport {
+                    Transport::Fx(session) => session.read_test_stdout(stdout, &item, status, queued, seq, sink).await,
+                    Transport::OpenCode(session) => session.read_test_stdout(stdout, &item, status, queued, seq, sink).await,
+                    _ => unreachable!(),
+                }
+            }).await.unwrap().unwrap();
+            assert!(child.try_wait().unwrap().is_none(), "stdin must remain open when stdout closes");
+
+            let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+            let results: Vec<_> = events.iter().filter_map(|event| crate::store::completed_turn(&event.payload)).collect();
+            if complete {
+                assert_eq!(results, [true, false], "{harness:?}");
+                assert!(!events.iter().any(|e| matches!(e.payload, AgentEventPayload::QueuedTurnHandoffFailed { .. })));
+            } else {
+                assert_eq!(results, [true], "{harness:?}");
+                let handoff = events.iter().find(|e| matches!(e.payload, AgentEventPayload::QueuedTurnHandoff { .. })).unwrap();
+                assert!(events.iter().any(|e| matches!(&e.payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id } if handoff_id == &handoff.id)));
+            }
+            let persisted = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+            assert_ne!(persisted.status, SessionStatus::InProgress, "{harness:?}");
+            assert_eq!(persisted.finished, Some(!complete), "{harness:?}");
+            crate::store::delete_session(&item.session_id).await.unwrap();
+        }
     }
 
     /// A live child over `cat`, its tracker as given.

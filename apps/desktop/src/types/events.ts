@@ -1219,7 +1219,11 @@ subagents?: Array<string>,
 /**
  * RFC3339, when the turn was cut, as near as the next start can tell.
  */
-at: string, };
+at: string,
+/**
+ * The end of the log at an abrupt restart. An explicit shutdown uses its recorded time.
+ */
+logEnd?: number, };
 
 /**
  * Why the server went down, as far as the next start can tell.

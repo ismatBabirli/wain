@@ -20,7 +20,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     process::ChildStdin,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::Duration,
 };
 
@@ -54,14 +54,28 @@ pub enum Outbound {
 /// prompt arriving from the composer would wait behind it; worse, the reader
 /// could block on a write while the thing unblocking that write is a line it
 /// has not read yet.
-pub fn spawn_writer(mut stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
+pub fn spawn_writer(stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
+    spawn_writer_with_output(stdin, None)
+}
+
+/// Stops the writer when its peer's reader reaches EOF, even if stdin is still open.
+pub(crate) fn spawn_writer_with_output(
+    mut stdin: ChildStdin,
+    mut output_closed: Option<watch::Receiver<bool>>,
+) -> mpsc::UnboundedSender<Outbound> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
 
     tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = output_ended(&mut output_closed) => break,
+                message = rx.recv() => message,
+            };
+            let Some(message) = message else { break };
             match message {
                 Outbound::Line(line) => {
-                    if write_line(&mut stdin, &line).await.is_err() {
+                    if write_line(&mut stdin, &line, &mut output_closed).await.is_err() {
                         break;
                     }
                 }
@@ -70,7 +84,7 @@ pub fn spawn_writer(mut stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
                         let _ = written.send(Err(error));
                         continue;
                     }
-                    if let Err(error) = write_line(&mut stdin, &line).await {
+                    if let Err(error) = write_line(&mut stdin, &line, &mut output_closed).await {
                         let error = anyhow::Error::new(error).context("writing to the agent's input pipe failed");
                         let error = match journal.cancel.await {
                             Ok(()) => error,
@@ -89,10 +103,30 @@ pub fn spawn_writer(mut stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
     tx
 }
 
-async fn write_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.write_all(b"\n").await?;
-    stdin.flush().await
+async fn output_ended(closed: &mut Option<watch::Receiver<bool>>) {
+    match closed {
+        Some(closed) => { let _ = closed.wait_for(|closed| *closed).await; }
+        None => std::future::pending().await,
+    }
+}
+
+async fn write_line(
+    stdin: &mut ChildStdin,
+    line: &str,
+    output_closed: &mut Option<watch::Receiver<bool>>,
+) -> std::io::Result<()> {
+    // Give a completed write priority if EOF and the pipe are both ready.
+    tokio::select! {
+        biased;
+        result = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        } => result,
+        _ = output_ended(output_closed) => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe, "the agent closed its output before the write completed",
+        )),
+    }
 }
 
 /// The requests waiting on an answer, keyed by whatever id the harness mints.
