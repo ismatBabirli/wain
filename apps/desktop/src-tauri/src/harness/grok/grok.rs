@@ -664,16 +664,12 @@ pub async fn start_turn(session: &GrokSession, text: &str, images: &[PreparedIma
     let mut prompt = vec![json!({"type": "text", "text": text})];
     prompt.extend(image_blocks(images));
 
-    // Held across the send, which only hands the line to the writer task: an
-    // outright refusal can answer before this returns, and `prompt_answer`
-    // takes this same lock, so it cannot read the id before it is written.
-    let mut running = session.prompt_id.lock().expect("grok prompt id poisoned");
-    let id = session.client.request_detached(
+    session.client.request_tracked(
         "session/prompt",
         json!({"sessionId": session.id, "prompt": prompt}),
-    )?;
-    *running = Some(id);
-    Ok(())
+        &session.prompt_id,
+        None,
+    ).await
 }
 
 /// Hands a prompt to the turn already running, which the model reads at its

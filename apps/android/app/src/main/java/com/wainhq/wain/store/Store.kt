@@ -192,7 +192,7 @@ class Store(private val context: Context) {
                 continue
             }
             if (receipt["queued"] is kotlinx.serialization.json.JsonObject || queuedCloudReplies(key).none { it.id == reply.id }) continue
-            val delivered = receipt != kotlinx.serialization.json.JsonNull
+            val delivered = receipt != JsonNull && receipt["uncertain"] != JsonPrimitive(true)
             val free = cloud.replies[key]?.phase.let { it == null || it == CloudReplyPhase.Sent }
             if (!delivered && !free) continue
             if (!delivered || (free && reply.didWake)) {
@@ -1100,6 +1100,7 @@ class Store(private val context: Context) {
                 try {
                     val receipt = c.call("cloud_task_message_status", jsonOf("sessionId" to key.id, "messageId" to messageId)).ok
                     if (receipt != kotlinx.serialization.json.JsonNull) {
+                        if (receipt["uncertain"] == JsonPrimitive(true)) throw WainError("Couldn’t send your message")
                         if (receipt["queued"] is kotlinx.serialization.json.JsonObject) {
                             cloud.replies[key]?.let { check(updateQueuedCloudReply(key, messageId, it)) { "Couldn’t save your draft." } }
                         }

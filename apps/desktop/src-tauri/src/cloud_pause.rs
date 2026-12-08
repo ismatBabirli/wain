@@ -30,6 +30,8 @@ static DRAINING: SyncMutex<BTreeMap<(String, String), QueuedMessage>> =
 const PREPARED: &[u8] = b"pending\n";
 const WRITING: &[u8] = b"writing\n";
 const ACCEPTED: &[u8] = b"accepted\n";
+const UNCONFIRMED: &str =
+    "The Cloud machine could not confirm this message's delivery. Your draft is still here.";
 tokio::task_local! {
     static MESSAGE: Delivery;
     static CLIENT_SEND: ();
@@ -369,10 +371,38 @@ fn spawn(id: Uuid, sink: Sink) {
     });
 }
 
-/// Reconciles a lost acknowledgement before a client retries any upload or send.
-pub(crate) async fn receipt(session: &str, id: Uuid) -> Result<Option<SendOutcome>> {
+#[derive(Serialize)]
+pub(crate) struct MessageStatus {
+    #[serde(flatten)]
+    outcome: SendOutcome,
+    uncertain: bool,
+}
+
+#[derive(Debug)]
+struct Unconfirmed;
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNCONFIRMED)
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+/// Lets a client's recovery surface distinguish uncertain delivery from an accepted reply.
+pub(crate) async fn receipt(session: &str, id: Uuid) -> Result<Option<MessageStatus>> {
     let recent = DELIVERY.lock().await;
-    lookup(&recent, session, id, &receipt_path(session, id).await?).await
+    match lookup(&recent, session, id, &receipt_path(session, id).await?).await {
+        Ok(outcome) => Ok(outcome.map(|outcome| MessageStatus {
+            outcome,
+            uncertain: false,
+        })),
+        Err(error) if error.is::<Unconfirmed>() => Ok(Some(MessageStatus {
+            outcome: SendOutcome::default(),
+            uncertain: true,
+        })),
+        Err(error) => Err(error),
+    }
 }
 
 async fn lookup(
@@ -436,7 +466,7 @@ async fn lookup(
                 .await
                 .map(Some);
         }
-        bail!("The Cloud machine could not confirm this message's delivery. Your draft is still here.");
+        return Err(Unconfirmed.into());
     }
     Ok(None)
 }
@@ -527,7 +557,7 @@ pub(crate) async fn deliver(
         return Ok(outcome);
     }
     if !accepted {
-        bail!("The Cloud machine could not confirm this message's delivery. Your draft is still here.");
+        return Err(Unconfirmed.into());
     }
     let value = serde_json::to_value(&outcome)?;
     if let Err(error) = store::write_atomic(&path, serde_json::to_vec(&value)?).await {

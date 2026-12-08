@@ -218,7 +218,7 @@ import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { queuedCloudReplies, readCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, type CloudReplyPhase } from "@/lib/cloudPause";
+import { queuedCloudReplies, readCloudReply, reconcileQueuedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, type CloudMessageStatus, type CloudReplyPhase } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -244,7 +244,7 @@ import { useAgentUpdates, useAutoUpdateAgents } from "@/hooks/useAgentUpdates";
 import { overwritesInPlace, turnRunningOn } from "@/lib/agentUpdates";
 import LoginExpiredNotice from "@/components/composer/LoginExpiredNotice";
 import AutoContinueNotice from "@/components/composer/AutoContinueNotice";
-import type { Attachment, Bot, BotPreview, CloneProgress, Harness, IssueRef, MergeMethod, PrMark, Project, SendOutcome, SessionIndexItem, SessionSnapshot, WorktreeDisposition } from "@/types/events";
+import type { Attachment, Bot, BotPreview, CloneProgress, Harness, IssueRef, MergeMethod, PrMark, Project, SessionIndexItem, SessionSnapshot, WorktreeDisposition } from "@/types/events";
 import { useSlashCommands } from "@/hooks/useSlashCommands";
 import { useRecorder } from "@/hooks/useTranscription";
 import { useUpdater } from "@/hooks/useUpdater";
@@ -2714,21 +2714,13 @@ function App() {
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       for (const reply of queuedCloudReplies(activeServer, selectedSessionId)) {
-        const outcome = await invoke<SendOutcome | null>("cloud_task_message_status", {
+        const outcome = await invoke<CloudMessageStatus | null>("cloud_task_message_status", {
           sessionId: selectedSessionId, messageId: reply.id,
         }, activeServer).catch(() => undefined);
         if (!live) return;
-        if (outcome === undefined || outcome?.queued) continue;
-        // Cancel can remove the local record while the read is out.
-        if (!queuedCloudReplies(activeServer, selectedSessionId).some((item) => item.id === reply.id)) continue;
-        const active = readCloudReply(activeServer, selectedSessionId);
-        const free = !active || active.phase === "sent";
-        if (!outcome && !free) continue;
-        if (!outcome || (free && reply.phase === "wake_failed")) {
-          writeCloudReply(activeServer, selectedSessionId, { ...reply, phase: outcome ? "sent" : "send_failed" });
+        if (outcome !== undefined && reconcileQueuedCloudReply(activeServer, selectedSessionId, reply, outcome)) {
+          cloudReplyChanged((n) => n + 1);
         }
-        updateQueuedCloudReply(activeServer, selectedSessionId, reply.id);
-        cloudReplyChanged((n) => n + 1);
       }
       if (live && queuedCloudReplies(activeServer, selectedSessionId).length) timer = setTimeout(poll, 2500);
     };

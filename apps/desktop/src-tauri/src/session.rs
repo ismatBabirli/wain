@@ -4571,6 +4571,7 @@ fn lead_in_around(hidden: Option<&str>, text: &str, after: bool) -> String {
 
 struct PromptDelivery {
     text: String,
+    images: Vec<attachments::PreparedImage>,
     runs: bool,
     event_id: String,
     pending_event: Option<AgentEvent>,
@@ -4645,6 +4646,9 @@ async fn deliver_prompt(
     #[cfg(not(any(feature = "serve", feature = "desktop")))]
     let identified_send = false;
     let prepared = attachments::prepare(session_id, prompt, attachment_paths, harness, identified_send).await?;
+    if identified_send && matches!(transport, Transport::Fx(_)) && !prepared.images.is_empty() {
+        bail!("fx cannot send the image attachments in this reply");
+    }
     let text = prepared.text;
     // A bot chat taking over from another agent: the conversation so far goes
     // ahead of the first prompt, sent and never logged, so the chat draws only
@@ -4778,7 +4782,7 @@ async fn deliver_prompt(
     }
 
     let mut delivery_result = PromptDelivery {
-        text: given, runs: true, event_id, pending_event: None,
+        text: given, images: Vec::new(), runs: true, event_id, pending_event: None,
         #[cfg(any(feature = "serve", feature = "desktop"))]
         handoff,
     };
@@ -4787,6 +4791,7 @@ async fn deliver_prompt(
     // Logged, not sent: the caller holds the text and opens the turn itself.
     if !send {
         handover.sent();
+        delivery_result.images = prepared.images;
         if identified_send {
             delivery_result.pending_event = Some(agent_event);
         }
@@ -5960,7 +5965,8 @@ async fn flush_one_per_turn(
         let message_ids = ready.iter().filter(|delivery| delivery.pending_event.is_none())
             .map(|delivery| delivery.event_id.clone()).collect();
         let journal = queued_handoff_journal(session_id, harness, message_ids, seq);
-        if let Some(sent) = transport.open_turn(&given, &[], Some(journal)).await {
+        let images = ready.iter_mut().flat_map(|delivery| std::mem::take(&mut delivery.images)).collect::<Vec<_>>();
+        if let Some(sent) = transport.open_turn(&given, &images, Some(journal)).await {
             #[cfg(any(feature = "serve", feature = "desktop"))]
             for delivery in &ready {
                 if let Some(handoff) = &delivery.handoff {
@@ -6564,6 +6570,104 @@ mod tests {
             Harness::Fx => Transport::Fx(crate::harness::fx::FxSession::with_test_writer(stdin)),
             Harness::OpenCode => Transport::OpenCode(crate::harness::opencode::OpenCodeSession::with_test_writer(stdin)),
             _ => panic!("expected an ACP harness"),
+        }
+    }
+
+    #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
+    #[tokio::test]
+    async fn cloud_opencode_send_waits_for_its_pipe_write() {
+        use crate::harness::{codex::rpc::RpcClient, opencode::OpenCodeSession, rpc::Outbound};
+
+        let (item, _) = running_finish_fixture(Harness::OpenCode).await;
+        let session = &item.session_id;
+        let retry_id = Uuid::new_v4();
+        let uncertain_id = Uuid::new_v4();
+        let counter = Arc::new(AtomicU64::new(0));
+        let sink = Sink::new(|_, _| {});
+        for (id, start, acknowledge) in [(retry_id, false, false), (retry_id, true, true), (uncertain_id, true, false)] {
+            let (tx, mut writer) = tokio::sync::mpsc::unbounded_channel();
+            let transport = Transport::OpenCode(OpenCodeSession::with_test_client(RpcClient::over(tx)));
+            let send = crate::cloud_pause::deliver(session, id, async {
+                deliver_prompt(session, item.harness, "Read the attached evidence", &[], &[], None, false,
+                    Some(id.to_string()), crate::harness::pi::Delivery::WhenIdle, true, None, None, &counter, &transport, &sink).await?;
+                Ok(SendOutcome::default())
+            });
+            let writer = async {
+                let Some(Outbound::PreparedLine { line, prepare, written }) = writer.recv().await else {
+                    panic!("the direct prompt must wait for a tracked write");
+                };
+                assert!(line.contains("session/prompt"));
+                if start { prepare.await.unwrap(); }
+                if acknowledge { assert!(written.send(Ok(())).is_ok()); }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, writer) }).await.unwrap();
+            assert_eq!(result.is_ok(), acknowledge);
+            let receipt = crate::cloud_pause::receipt(session, id).await.unwrap();
+            if !start {
+                assert!(receipt.is_none());
+            } else {
+                assert_eq!(serde_json::to_value(receipt.unwrap()).unwrap()["uncertain"], !acknowledge);
+            }
+        }
+        let transcript = crate::store::list_session_events(session).await.unwrap();
+        assert_eq!(transcript.iter().filter(|event| event.id == retry_id.to_string()).count(), 1);
+        assert!(!transcript.iter().any(|event| event.id == uncertain_id.to_string()));
+        crate::store::delete_session(session).await.unwrap();
+    }
+
+    #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
+    #[tokio::test]
+    async fn cloud_acp_queue_only_receipts_attachments_the_transport_can_send() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        for harness in [Harness::OpenCode, Harness::Fx] {
+            let (item, status) = running_finish_fixture(harness).await;
+            let session = &item.session_id;
+            let image = std::env::temp_dir().join(format!("{session}.png"));
+            let text = std::env::temp_dir().join(format!("{session}.txt"));
+            tokio::fs::write(&image, b"queued image").await.unwrap();
+            tokio::fs::write(&text, b"queued text").await.unwrap();
+            let attachment_id = Uuid::new_v4();
+            let plain_id = Uuid::new_v4();
+            let mut batch = Vec::new();
+            for (id, prompt, paths) in [
+                (attachment_id, "With attachments", vec![image.to_string_lossy().into_owned(), text.to_string_lossy().into_owned()]),
+                (plain_id, "Plain follow-up", vec![]),
+            ] {
+                let queued = QueuedMessage { id: id.to_string(), session_id: session.clone(), text: prompt.into(),
+                    attachment_paths: paths, issues: vec![], from: None, hidden: false, origin: None };
+                crate::cloud_pause::deliver(session, id, async {
+                    Ok(SendOutcome { queued: Some(queued.clone()), ..Default::default() })
+                }).await.unwrap();
+                batch.push(queued);
+            }
+
+            let mut child = tokio::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let transport = acp_test_transport(harness, child.stdin.take().unwrap());
+            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+            let sink = Sink::new(|_, _| {});
+            let queued = Arc::new(Mutex::new(batch));
+            let counter = Arc::new(AtomicU64::new(0));
+            let flush = flush_one_per_turn(session, harness, &queued, &counter, &transport, &status, None, None, &sink);
+            let ((), line) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(flush, stdout.next_line()) }).await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+            let blocks = request["params"]["prompt"].as_array().unwrap();
+            assert!(blocks[0]["text"].as_str().unwrap().contains("Plain follow-up"));
+            let receipt = crate::cloud_pause::receipt(session, attachment_id).await.unwrap();
+            if harness == Harness::OpenCode {
+                assert!(blocks[0]["text"].as_str().unwrap().contains(&*text.to_string_lossy()));
+                assert_eq!(blocks[1], json!({"type": "image", "mimeType": "image/png", "data": "cXVldWVkIGltYWdl"}));
+                assert_eq!(serde_json::to_value(receipt.unwrap()).unwrap()["uncertain"], false);
+            } else {
+                assert_eq!(blocks.len(), 1);
+                assert!(!blocks[0]["text"].as_str().unwrap().contains("With attachments"));
+                assert!(receipt.is_none());
+            }
+            assert!(crate::cloud_pause::receipt(session, plain_id).await.unwrap().is_some());
+            tokio::fs::remove_file(image).await.unwrap();
+            tokio::fs::remove_file(text).await.unwrap();
+            crate::store::delete_session(session).await.unwrap();
         }
     }
 

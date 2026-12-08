@@ -1560,10 +1560,11 @@ final class Store {
             guard let c = connections[key.server] else { throw WainError("Not connected") }
             if let messageId {
                 do {
-                    let receipt: SendOutcome? = try await c.call("cloud_task_message_status", [
+                    let receipt: CloudMessageStatus? = try await c.call("cloud_task_message_status", [
                         "sessionId": .string(key.id), "messageId": .string(messageId),
                     ])
                     if let receipt {
+                        if receipt.uncertain == true { throw WainError("Couldn’t send your message") }
                         if receipt.queued != nil, let reply = cloud.replies[key] {
                             cloud.updateQueuedReply(key, id: messageId, reply: reply)
                         }
@@ -1667,17 +1668,18 @@ final class Store {
     func reconcileCloudReplies(_ key: SessionKey) async {
         for var reply in cloud.queuedReplies(key) {
             do {
-                let outcome: SendOutcome? = try await call(key.server, "cloud_task_message_status", [
+                let outcome: CloudMessageStatus? = try await call(key.server, "cloud_task_message_status", [
                     "sessionId": .string(key.id), "messageId": .string(reply.id),
                 ])
                 guard !Task.isCancelled, outcome?.queued == nil,
                       cloud.queuedReplies(key).contains(where: { $0.id == reply.id }) else { continue }
                 let free = cloud.replies[key] == nil || cloud.replies[key]?.phase == .sent
-                if outcome == nil && !free { continue }
-                if outcome == nil || (free && reply.didWake) {
-                    reply.phase = outcome == nil ? .sendFailed : .sent
+                let delivered = outcome != nil && outcome?.uncertain != true
+                if !delivered && !free { continue }
+                if !delivered || (free && reply.didWake) {
+                    reply.phase = delivered ? .sent : .sendFailed
                     cloud.saveReply(key, reply)
-                    if outcome == nil && drafts[key]?.isEmpty != false { drafts[key] = reply.text }
+                    if !delivered && drafts[key]?.isEmpty != false { drafts[key] = reply.text }
                 }
                 cloud.updateQueuedReply(key, id: reply.id)
             } catch { continue }

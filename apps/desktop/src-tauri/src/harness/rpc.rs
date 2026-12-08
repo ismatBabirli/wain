@@ -97,7 +97,7 @@ pub(crate) fn spawn_writer_with_output(
                         continue;
                     }
                     if let Err(error) = write_line(&mut stdin, line, &mut output_closed).await {
-                        let error = anyhow::Error::new(error).context("writing to the agent's input pipe failed");
+                        let error = error.context("writing to the agent's input pipe failed");
                         let _ = written.send(Err(error));
                         break;
                     }
@@ -122,7 +122,7 @@ async fn write_line(
     stdin: &mut ChildStdin,
     mut line: String,
     output_closed: &mut Option<watch::Receiver<bool>>,
-) -> std::io::Result<()> {
+) -> Result<()> {
     line.push('\n');
     let observed_eof = output_closed.clone();
     tokio::select! {
@@ -147,7 +147,8 @@ async fn write_line(
         } => result,
         _ = output_ended(output_closed) => Err(output_closed_error()),
     }?;
-    stdin.flush().await
+    // The full frame may already have reached the child if flushing fails.
+    stdin.flush().await.map_err(|error| anyhow::Error::new(ReplyMissing).context(error))
 }
 
 fn output_closed_error() -> std::io::Error {

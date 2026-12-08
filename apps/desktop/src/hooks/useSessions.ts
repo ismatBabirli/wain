@@ -27,7 +27,7 @@ import {
   unpushedWork,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
-import type { CloudReplyPhase } from "@/lib/cloudPause";
+import type { CloudMessageStatus, CloudReplyPhase } from "@/lib/cloudPause";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
@@ -1293,11 +1293,12 @@ const handleSendMsg = async (
       cloudReply.stage("sending");
     }
     const receipt = cloudReply
-      ? await invoke<SendOutcome | null>("cloud_task_message_status", { sessionId, messageId: cloudReply.id }, server).catch((error) => {
+      ? await invoke<CloudMessageStatus | null>("cloud_task_message_status", { sessionId, messageId: cloudReply.id }, server).catch((error) => {
         if (String(error).includes("unknown command")) return null;
         throw error;
       })
       : null;
+    if (receipt?.uncertain) throw new Error("Couldn’t send your message");
     if (!receipt && (remote || ahead || (asleep && !cloudReply))) {
       if (remote) waitFor(provisional, server, attachmentPaths);
       const gate = (async () => {

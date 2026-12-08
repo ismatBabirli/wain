@@ -12,16 +12,16 @@
 //! responses. The writer and the pending map are shared with pi through
 //! [`crate::harness::rpc`]; the JSON-RPC framing is what stays here.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Duration;
 
-use crate::harness::rpc::{spawn_writer_with_output, Outbound, Pending, WriteJournal, WriteLog};
+use crate::harness::rpc::{spawn_writer_with_output, Outbound, Pending, ReplyMissing, WriteJournal};
 
 
 /// How long any request may go unanswered before it is given up on.
@@ -92,11 +92,6 @@ pub struct RpcClient {
     handoff: Arc<AsyncMutex<()>>,
 }
 
-struct DetachedRequest {
-    id: i64,
-    written: Option<oneshot::Receiver<Result<()>>>,
-}
-
 impl RpcClient {
     /// Takes the child's stdin and spawns the one task allowed to write to it.
     pub fn new(stdin: ChildStdin) -> Self {
@@ -139,19 +134,7 @@ impl RpcClient {
         self.output_closed.subscribe().wait_for(|closed| *closed).await.unwrap();
     }
 
-    /// Sends a request and registers **no** waiter, answering the id it went
-    /// out under.
-    ///
-    /// For the one request whose answer is not an acknowledgement: fx's
-    /// `session/prompt` blocks for the whole turn, minutes rather than the
-    /// [`REQUEST_TIMEOUT`] every other request is bounded by. Its caller reads
-    /// the response off the line itself, by this id, ahead of [`Self::accept`]
-    /// — which would otherwise file it as a stray.
-    pub fn request_detached(&self, method: &str, params: Value) -> Result<i64> {
-        Ok(self.request_detached_preparing(method, params, None)?.id)
-    }
-
-    /// Registers a detached prompt's id before the reader can handle its answer.
+    /// Waits for the pipe write. The read loop handles the response at the end of the turn.
     pub(crate) async fn request_tracked(
         &self,
         method: &str,
@@ -160,18 +143,37 @@ impl RpcClient {
         journal: Option<WriteJournal>,
     ) -> Result<()> {
         let (prepare, cancel) = journal.map(|journal| (Some(journal.prepare), Some(journal.cancel))).unwrap_or_default();
+        let writing = Arc::new(AtomicBool::new(false));
+        let started = writing.clone();
+        let prepare = Box::pin(async move {
+            if let Some(prepare) = prepare { prepare.await?; }
+            started.store(true, Release);
+            Ok(())
+        });
+        let id = self.next_id.fetch_add(1, Relaxed);
+        let value = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let (send_written, written) = oneshot::channel();
         let request = {
             let mut running = prompt_id.lock().expect("prompt id poisoned");
-            let request = self.request_detached_preparing(method, params, prepare);
-            if let Ok(request) = &request {
-                *running = Some(request.id);
+            let request = self.send_outbound(Outbound::PreparedLine {
+                line: serde_json::to_string(&value)?, prepare, written: send_written,
+            });
+            if request.is_ok() {
+                *running = Some(id);
             }
             request
         };
         let result = match request {
-            Ok(DetachedRequest { id, written: Some(written) }) => {
-                let result = written.await.context("the agent's input pipe is closed").and_then(|result| result);
-                if result.is_err() {
+            Ok(()) => {
+                let result = written.await.map_err(|_| {
+                    if writing.load(Acquire) {
+                        anyhow::Error::new(ReplyMissing).context("the agent's input pipe closed before confirming the write")
+                    } else {
+                        anyhow::anyhow!("the agent's input pipe is closed")
+                    }
+                })
+                    .and_then(|result| result);
+                if result.as_ref().err().is_some_and(|error| !error.is::<ReplyMissing>()) {
                     let mut running = prompt_id.lock().expect("prompt id poisoned");
                     if *running == Some(id) {
                         *running = None;
@@ -179,41 +181,16 @@ impl RpcClient {
                 }
                 result
             }
-            Ok(_) => Ok(()),
             Err(error) => Err(error),
         };
         // The requester keeps the cancellation even if the writer drops the line before preparation.
         match (result, cancel) {
-            (Err(error), Some(cancel)) => match cancel.await {
+            (Err(error), Some(cancel)) if !error.is::<ReplyMissing>() => match cancel.await {
                 Ok(()) => Err(error),
                 Err(cancel) => Err(error.context(format!("could not cancel the queued handoff in the log: {cancel:#}"))),
             },
             (result, _) => result,
         }
-    }
-
-    /// Prepares a detached line only once the writer can hand it to the child.
-    fn request_detached_preparing(
-        &self,
-        method: &str,
-        params: Value,
-        prepare: Option<WriteLog>,
-    ) -> Result<DetachedRequest> {
-        let id = self.next_id.fetch_add(1, Relaxed);
-        let value = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let written = if let Some(prepare) = prepare {
-            let (send_written, written) = oneshot::channel();
-            self.send_outbound(Outbound::PreparedLine {
-                line: serde_json::to_string(&value)?,
-                prepare,
-                written: send_written,
-            })?;
-            Some(written)
-        } else {
-            self.send(&value)?;
-            None
-        };
-        Ok(DetachedRequest { id, written })
     }
 
     /// Hands the child an EOF. Every later write is refused by the writer

@@ -78,8 +78,13 @@ pub struct OpenCodeSession {
 impl OpenCodeSession {
     /// Puts an OpenCode fixture behind the real RPC writer.
     pub(crate) fn with_test_writer(stdin: tokio::process::ChildStdin) -> Self {
+        Self::with_test_client(RpcClient::new(stdin))
+    }
+
+    /// Lets a test pause the RPC writer before or after it starts a write.
+    pub(crate) fn with_test_client(client: RpcClient) -> Self {
         Self {
-            client: RpcClient::new(stdin),
+            client,
             id: "agent-session".into(),
             prompt_id: Default::default(),
             steers: false,

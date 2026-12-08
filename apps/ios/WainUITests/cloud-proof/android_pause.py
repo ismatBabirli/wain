@@ -1,5 +1,6 @@
 """Verifies the Cloud pause sheet, frozen meter, draft, and retry on a disposable emulator."""
 from droid import *  # noqa: F403
+from pathlib import Path
 
 pair()
 tab("Tasks")
@@ -34,5 +35,42 @@ check("Check the expired token case", "draft disappeared after restart")
 tap("Retry sending message")
 check("Sent", "retry was not acknowledged")
 check("Check the expired token case", "reply didn't reach the transcript")
+
+def compose(words):
+    field = next(n for n in nodes() if n.get("class") == "android.widget.EditText")
+    adb("shell", "input", "tap", *map(str, center(field)))
+    type_text(words)
+    back()
+    tap("Send", exact=True)
+
+
+hold = "Hold the current reply"
+compose(hold)
+check(hold, "the held reply didn't start")
+uncertain = "Keep this uncertain draft"
+compose(uncertain)
+proof = Path(R)
+home = proof / "homes/m1"
+session = json.loads((home / "sessions/index.json").read_text())[0]["sessionId"]
+queue = home / "queued" / f"{session}.json"
+message = None
+for _ in range(50):
+    if queue.exists():
+        message = next((item["id"] for item in json.loads(queue.read_text()) if item["text"] == uncertain), None)
+        if message:
+            break
+    time.sleep(.2)
+if not message:
+    fail("the pending reply didn't enter the queue")
+    sys.exit(1)
+(home / "cloud-delivery" / session / f"{message}.intent").write_text("writing\n")
+(proof / "pause-reply-go").touch()
+check("Couldn’t send your message", "the uncertain draft didn't surface for recovery")
+check(uncertain, "the uncertain text disappeared")
+tap("Retry sending message")
+check("Couldn’t send your message", "retry hid the unresolved status")
+check(uncertain, "retry cleared the uncertain draft")
+if uncertain in (proof / "pause-prompts.txt").read_text():
+    fail("the uncertain message reached the agent")
 print("FAILS", len(fails))
 sys.exit(1 if fails else 0)

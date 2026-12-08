@@ -35,6 +35,11 @@ test("a relaunched composer retries the original Cloud message in its own task",
   const afterAcknowledgement = await import("./cloudPause");
   expect(afterAcknowledgement.readCloudReply("server-a", "session-a")).toBeUndefined();
   expect(afterAcknowledgement.queuedCloudReplies("server-a", "session-a")[0]?.text).toBe(followup.text);
-  afterAcknowledgement.updateQueuedCloudReply("server-a", "session-a", followup.id);
+  expect(afterAcknowledgement.reconcileQueuedCloudReply("server-a", "session-a", followup, {
+    snapshot: null, queued: null, issues: [], uncertain: true,
+  })).toBe(true);
+  expect(afterAcknowledgement.readCloudReply("server-a", "session-a")).toMatchObject({
+    id: followup.id, text: followup.text, phase: "send_failed",
+  });
   expect(afterAcknowledgement.queuedCloudReplies("server-a", "session-a")).toEqual([]);
 });

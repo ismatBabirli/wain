@@ -51,6 +51,41 @@ final class CloudTasksTests: XCTestCase, CloudProof {
         XCTAssertTrue(app.staticTexts[reply].exists)
         XCTAssertNotEqual(app.composer.value as? String, reply)
         snap(app, "manual-pause-sent")
+
+        let hold = "Hold the current reply"
+        type(app, hold)
+        XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: 15))
+        app.buttons["Send"].tap()
+        XCTAssertTrue(app.staticTexts[hold].waitForExistence(timeout: 15))
+        let uncertain = "Keep this uncertain draft"
+        type(app, uncertain)
+        XCTAssertTrue(app.buttons["Queue"].waitForExistence(timeout: 15))
+        app.buttons["Queue"].tap()
+        let proof = URL(fileURLWithPath: try XCTUnwrap(env["PROOF"]))
+        let home = proof.appendingPathComponent("homes/m1")
+        let indexBytes = try Data(contentsOf: home.appendingPathComponent("sessions/index.json"))
+        let index = try JSONSerialization.jsonObject(with: indexBytes) as? [[String: Any]]
+        let session = try XCTUnwrap(index?.first?["sessionId"] as? String)
+        let queue = home.appendingPathComponent("queued/\(session).json")
+        var id: String?
+        for _ in 0..<50 {
+            if let bytes = try? Data(contentsOf: queue), let json = try? JSONSerialization.jsonObject(with: bytes),
+               let held = json as? [[String: Any]] {
+                id = held.first { $0["text"] as? String == uncertain }?["id"] as? String
+                if id != nil { break }
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        let message = try XCTUnwrap(id)
+        try Data("writing\n".utf8).write(to: home.appendingPathComponent("cloud-delivery/\(session)/\(message).intent"), options: .atomic)
+        try Data().write(to: proof.appendingPathComponent("pause-reply-go"))
+        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].waitForExistence(timeout: 20))
+        XCTAssertEqual(app.composer.value as? String, uncertain)
+        app.buttons["Retry sending message"].tap()
+        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].waitForExistence(timeout: 15))
+        XCTAssertEqual(app.composer.value as? String, uncertain)
+        let prompts = try String(contentsOf: proof.appendingPathComponent("pause-prompts.txt"), encoding: .utf8)
+        XCTAssertFalse(prompts.contains(uncertain))
     }
 
     func testCloudTasks() throws {

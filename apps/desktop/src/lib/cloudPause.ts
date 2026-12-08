@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import type { Attachment } from "@/types/events";
+import type { Attachment, SendOutcome } from "@/types/events";
 import { channel } from "@/lib/channel";
 import { invoke, LOCAL, type ServerId } from "@/lib/transport";
 
@@ -8,6 +8,7 @@ export type PausePhase = "scheduled" | "pausing" | "failed" | null;
 export type PauseAction = "now" | "after_reply" | "stop" | "cancel" | "retry";
 export type CloudReplyPhase = "waking" | "sending" | "wake_failed" | "send_failed" | "sent";
 export type PendingCloudReply = { id: string; text: string; attachments: Attachment[]; phase: CloudReplyPhase };
+export type CloudMessageStatus = SendOutcome & { uncertain?: boolean };
 
 const cloudReplies = new Map<string, PendingCloudReply>();
 
@@ -56,6 +57,21 @@ export function updateQueuedCloudReply(server: ServerId, session: string, id: st
   if (reply) all.push({ ...reply, attachments: reply.attachments.map((file) => ({ ...file, preview: null })) });
   if (all.length) localStorage.setItem(key, JSON.stringify(all));
   else localStorage.removeItem(key);
+}
+
+/// Keeps an uncertain or failed handoff on the existing retry surface under its original ID.
+export function reconcileQueuedCloudReply(server: ServerId, session: string, reply: PendingCloudReply, status: CloudMessageStatus | null) {
+  // Cancel can remove the local record while the status read is out.
+  if (status?.queued || !queuedCloudReplies(server, session).some((item) => item.id === reply.id)) return false;
+  const active = readCloudReply(server, session);
+  const free = !active || active.phase === "sent";
+  const delivered = status !== null && !status.uncertain;
+  if (!delivered && !free) return false;
+  if (!delivered || (free && reply.phase === "wake_failed")) {
+    writeCloudReply(server, session, { ...reply, phase: delivered ? "sent" : "send_failed" });
+  }
+  updateQueuedCloudReply(server, session, reply.id);
+  return true;
 }
 
 const pauseChanged = channel<{ server: ServerId; phase: PausePhase }>();
