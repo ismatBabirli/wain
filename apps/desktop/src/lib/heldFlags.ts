@@ -15,6 +15,7 @@ import type { SessionIndexItem } from "@/types/events";
 export type HeldFlag = {
   machine: ServerId;
   sessionId: string;
+  created?: string;
   /// Absent on a held settle.
   aside?: boolean;
   pinned?: boolean;
@@ -143,23 +144,30 @@ export function onHeldEndRefused(listener: (error: string) => void): () => void 
   return refusedEnds.subscribe(listener);
 }
 
-export const heldFlagFor = (sessionId: string): HeldFlag | undefined =>
-  held.find((h) => h.sessionId === sessionId);
+const generationOf = (flag: HeldFlag): string | undefined => flag.end?.created ?? flag.created;
+
+export function heldFlagFor(sessionId: string, created?: string): HeldFlag | undefined {
+  const server = serverOfSession(sessionId);
+  const matches = (flag: HeldFlag) => flag.sessionId === sessionId && flag.machine === server;
+  return held.find((flag) => matches(flag) && generationOf(flag) === created)
+    ?? held.find((flag) => matches(flag) && generationOf(flag) === undefined);
+}
 
 /// Holds `aside` (and `pinned`) for a session on `server`, which is down.
 export async function holdFlags(
   server: ServerId,
   sessionId: string,
+  created: string | undefined,
   flags: { aside: boolean; pinned?: boolean },
 ): Promise<void> {
-  await invoke("hold_session_flags", { machine: server, sessionId, aside: flags.aside, pinned: flags.pinned ?? null }, LOCAL);
+  await invoke("hold_session_flags", { machine: server, sessionId, created, aside: flags.aside, pinned: flags.pinned ?? null }, LOCAL);
 }
 
 /// Holds a settle for a bot task on `server`, which is down, after its PR was
 /// merged through GitHub from here: the work has landed, and only that server
 /// can stop the task's child and remove its worktree.
-export async function holdSettle(server: ServerId, sessionId: string, removeWorktree: boolean): Promise<void> {
-  await invoke("hold_session_settle", { machine: server, sessionId, removeWorktree }, LOCAL);
+export async function holdSettle(server: ServerId, sessionId: string, created: string, removeWorktree: boolean): Promise<void> {
+  await invoke("hold_session_settle_generation", { machine: server, sessionId, created, removeWorktree }, LOCAL);
 }
 
 /// Keeps the end request on This Mac until the paired host can check its row.
@@ -193,9 +201,10 @@ export async function finishSessionEnd(
 
 /// Drops a held flag before a newer write goes to its server. Answers once
 /// any flush writing it has finished, so that write lands after it.
-export async function unholdFlags(sessionId: string): Promise<void> {
-  if (!heldFlagFor(sessionId)) return;
-  await invoke("unhold_session_flags", { sessionId }, LOCAL);
+export async function unholdFlags(sessionId: string, created?: string): Promise<void> {
+  const flag = heldFlagFor(sessionId, created);
+  if (!flag) return;
+  await invoke("unhold_session_flags", { sessionId, created: generationOf(flag), machine: flag.machine }, LOCAL);
 }
 
 /// Each session's flags written last from here, so a send's undo below never
@@ -211,9 +220,14 @@ type Released = "held" | "landed" | "newer" | "gone";
 /// meanwhile may have landed after the message, so it is undone there —
 /// unless the reader has set flags on the session since.
 export async function settleAfterSend(was: HeldFlag, sentAt: number): Promise<void> {
-  const released = await invoke<Released>("release_held_flag", { sessionId: was.sessionId, at: was.at }, LOCAL);
+  const created = generationOf(was);
+  const released = await invoke<Released>("release_held_flag", {
+    sessionId: was.sessionId, at: was.at, created, machine: was.machine,
+  }, LOCAL);
   if (released !== "landed" || !was.aside || (lastWrite.get(was.sessionId) ?? 0) > sentAt) return;
-  await invoke("set_session_flags", { sessionId: was.sessionId, aside: false }, serverOfSession(was.sessionId));
+  await invoke(created ? "set_held_session_aside" : "set_session_flags", {
+    sessionId: was.sessionId, created, aside: false,
+  }, was.machine);
 }
 
 /// `server` just connected: its held flags go now rather than on the timer.
@@ -227,10 +241,11 @@ export function flushHeld(server: ServerId): void {
 /// the held time stands in for it until the flag lands.
 export function overlayHeld(items: SessionIndexItem[], flags: HeldFlag[]): SessionIndexItem[] {
   if (!flags.length) return items;
-  const bySession = new Map(flags.map((h) => [h.sessionId, h]));
+  const key = (sessionId: string, created?: string) => JSON.stringify([sessionId, created]);
+  const byTarget = new Map(flags.map((h) => [key(h.sessionId, generationOf(h)), h]));
   return items.flatMap((item) => {
-    const h = bySession.get(item.sessionId);
-    if (!h || (h.end && h.end.created !== item.created)) return [item];
+    const h = byTarget.get(key(item.sessionId, item.created)) ?? byTarget.get(key(item.sessionId));
+    if (!h || (!generationOf(h) && (h.archived !== undefined || h.removeWorktree))) return [item];
     if (h.end?.delete) return [];
     return [{
       ...item,

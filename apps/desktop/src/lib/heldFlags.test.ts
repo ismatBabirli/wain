@@ -40,8 +40,11 @@ describe("overlayHeld", () => {
   });
 
   it("draws a held settle as settled and leaves set aside and the time alone", () => {
-    const out = overlayHeld([row("a", { aside: true })], [held("a", { aside: undefined, archived: true })]);
+    const created = "2026-11-10T00:00:00Z";
+    const item = row("a", { aside: true, created });
+    const out = overlayHeld([item], [held("a", { aside: undefined, archived: true, end: { created, delete: false } })]);
     expect(out[0]).toMatchObject({ archived: true, aside: true, modified: "2026-11-10T00:00:00Z" });
+    expect(overlayHeld([item], [held("a", { aside: undefined, archived: true })])[0]).toBe(item);
   });
 
   it("draws queued Archive and Delete only over the generation they target", () => {
@@ -55,6 +58,8 @@ describe("overlayHeld", () => {
     expect(overlayHeld([original], [deletion])).toEqual([]);
     expect(overlayHeld([restored], [archive])[0]).toBe(restored);
     expect(overlayHeld([restored], [deletion])[0]).toBe(restored);
+    const aside = held("task", { created: restored.created, aside: true });
+    expect(overlayHeld([restored], [aside, deletion])[0]).toMatchObject({ aside: true, archived: false });
   });
 
   it("is the same list with nothing held", () => {

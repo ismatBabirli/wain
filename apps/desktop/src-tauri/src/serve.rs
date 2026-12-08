@@ -2482,11 +2482,13 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         held_session_flags() => ok(crate::held_flags::list().await);
         held_cleanup_warnings() => crate::held_flags::pending_cleanup_warnings().await.map_err(crate::Fail::from);
         ack_held_cleanup_warnings(ids: Vec<String>) => crate::held_flags::ack_cleanup_warnings(ids).await.map_err(crate::Fail::from);
-        hold_session_flags(machine: String, session_id: String, aside: bool, pinned: Option<bool>) =>
-            crate::held_flags::hold_and_announce(machine, session_id, aside, pinned, sink).await;
+        hold_session_flags(machine: String, session_id: String, created: Option<String>, aside: bool, pinned: Option<bool>) =>
+            crate::held_flags::hold_and_announce(machine, session_id, created, aside, pinned, sink).await;
         // A bot task's PR merged from here while its server is down (#1178).
         hold_session_settle(machine: String, session_id: String, remove_worktree: bool) =>
-            crate::held_flags::hold_settle_and_announce(machine, session_id, remove_worktree, sink).await;
+            crate::held_flags::hold_settle_and_announce(machine, session_id, None, remove_worktree, sink).await;
+        hold_session_settle_generation(machine: String, session_id: String, created: String, remove_worktree: bool) =>
+            crate::held_flags::hold_settle_and_announce(machine, session_id, Some(created), remove_worktree, sink).await;
         hold_session_end(machine: String, session_id: String, created: String, delete: bool, request: Option<String>) =>
             crate::held_flags::hold_end(machine, session_id, created, delete, request, sink).await;
         finish_held_session(session_id: String, created: String, delete: bool, request: String, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, report_receipt_pending: Option<bool>) =>
@@ -2498,9 +2500,14 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
                     result => result,
                 }
             }).await;
-        unhold_session_flags(session_id: String) => crate::held_flags::unhold_and_announce(session_id, sink).await;
-        release_held_flag(session_id: String, at: String) =>
-            crate::held_flags::release_and_announce(session_id, at, sink).await;
+        set_held_session_aside(session_id: String, created: String, pinned: Option<bool>, aside: Option<bool>) =>
+            crate::set_held_session_aside(&session_id, &created, pinned, aside, sink).await;
+        remove_held_session_worktree(session_id: String, created: String) =>
+            crate::remove_held_session_worktree(&session_id, &created).await;
+        unhold_session_flags(session_id: String, created: Option<String>, machine: Option<String>) =>
+            crate::held_flags::unhold_and_announce(session_id, created, machine, sink).await;
+        release_held_flag(session_id: String, at: String, created: Option<String>, machine: Option<String>) =>
+            crate::held_flags::release_and_announce(session_id, at, created, machine, sink).await;
         flush_held_flags(machine: String) => ok(crate::held_flags::flush_now(machine, sink).await);
         rename_session(session_id: String, title: String) => crate::rename_session(session_id, title, sink).await;
         delete_session(session_id: String) => Box::pin(crate::bots::reader_did(

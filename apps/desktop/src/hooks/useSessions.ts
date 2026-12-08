@@ -1042,14 +1042,15 @@ const handleSendMsg = async (
   // The unsent pick this send carries. A later edit made while it is out
   // replaces the map entry, and must survive this send landing.
   const sentPick = sessionId ? unsentPicks.current.get(sessionId) : undefined;
+  const heldCreated = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
   // Kept until the send lands: one that fails before reaching the server —
   // a sandbox that will not resume — leaves the reader's pick standing.
-  let heldAtSend = sessionId ? heldFlagFor(sessionId) : undefined;
+  let heldAtSend = sessionId ? heldFlagFor(sessionId, heldCreated) : undefined;
   // A settle held behind a merge goes before the message, never after it:
   // landing later, it would stop the turn the message starts. Not put back on
   // a failed send, since a lost reply can hide a message that arrived.
   if (sessionId && heldAtSend?.archived) {
-    await unholdFlags(sessionId).catch((e) => console.error("could not drop a held settle", e));
+    await unholdFlags(sessionId, heldCreated).catch((e) => console.error("could not drop a held settle", e));
     heldAtSend = undefined;
   }
   const sentAt = Date.now();
@@ -2058,12 +2059,13 @@ const setSessionFlags = async (
 ): Promise<boolean> => {
   const fail = failUnlessLeft();
   const server = serverOfSession(sessionId);
+  const created = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
   let end = flags.archived ? pairedEnd(server, sessionId, false) : undefined;
   noteFlagWrite(sessionId);
   // A paired host applies the held action once it answers.
   const holdable = flags.aside !== undefined && flags.archived === undefined && flags.hidden === undefined;
   const hold = async () => {
-    await holdFlags(server, sessionId, { aside: flags.aside!, pinned: flags.pinned });
+    await holdFlags(server, sessionId, created, { aside: flags.aside!, pinned: flags.pinned });
     return true;
   };
   if (holdable && server !== LOCAL && !serverConnected(server)) {
@@ -2100,7 +2102,7 @@ const setSessionFlags = async (
   try {
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.
-    if (flags.aside !== undefined || flags.archived !== undefined) await unholdFlags(sessionId);
+    if (flags.aside !== undefined || flags.archived !== undefined) await unholdFlags(sessionId, created);
     // Before the write, while the parent's server can still say what it keeps.
     const away = flags.archived !== undefined ? await childrenElsewhere(sessionId) : [];
     countFlagWrite(machine, 1);
@@ -2439,7 +2441,7 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
       held = await holdEndIfOffline(server, end);
       try {
         if (!held) {
-          await unholdFlags(sessionId);
+          await unholdFlags(sessionId, end?.created);
           await invoke<boolean>("delete_session", { sessionId });
         }
       } catch (e) {

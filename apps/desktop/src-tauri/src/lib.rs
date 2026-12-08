@@ -920,7 +920,19 @@ async fn worktree_disposition(session_id: &str) -> Result<git::WorktreeDispositi
 async fn remove_session_worktree(
     session_id: &str,
 ) -> Result<SessionIndexItem, Fail> {
-    Ok(manager().remove_worktree(session_id).await?)
+    Ok(manager().remove_worktree(session_id, true).await?)
+}
+
+/// A queued merge can remove only the archived generation it settled.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn remove_held_session_worktree(session_id: &str, created: &str) -> Result<Option<SessionIndexItem>, Fail> {
+    let _lifecycle = session_processes::lock(session_id).await;
+    let item = store::get_session_index_item(session_id).await?;
+    if !item.is_some_and(|item| item.created == created && item.archived && !item.worktree_removed) {
+        return Ok(None);
+    }
+    // The held request does not establish ownership of any descendant checkout.
+    Ok(Some(manager().remove_worktree(session_id, false).await?))
 }
 
 /// The reader's rename: written, locked against later generated titles, and
@@ -955,6 +967,16 @@ async fn set_session_flags(
         None => None,
     };
     write_session_flags(session_id, archived, pinned, hidden, aside, sink, locks, None).await
+}
+
+/// Applies a generation-scoped held flag under the owner lifecycle lock.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn set_held_session_aside(session_id: &str, created: &str, pinned: Option<bool>, aside: Option<bool>, sink: Sink) -> Result<Option<SessionIndexItem>, Fail> {
+    let _lifecycle = session_processes::lock(session_id).await;
+    if !store::get_session_index_item(session_id).await?.is_some_and(|item| item.created == created) {
+        return Ok(None);
+    }
+    set_session_flags(session_id, None, pinned, None, aside, sink).await
 }
 
 // Hold the root and cascade locks until the index replacement commits.

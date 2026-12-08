@@ -25,6 +25,8 @@ pub struct Held {
     /// The machine's id in `servers.json`, the app's server id too.
     pub machine: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
     /// Absent on a held settle, which sets nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aside: Option<bool>,
@@ -53,6 +55,17 @@ pub struct End {
     pub created: String,
     pub delete: bool,
     pub request: String,
+}
+
+impl Held {
+    /// The owner generation this action can change, when the caller knew it.
+    pub(crate) fn generation(&self) -> Option<&str> {
+        self.end.as_ref().map(|end| end.created.as_str()).or(self.created.as_deref())
+    }
+
+    fn targets(&self, session_id: &str, created: Option<&str>, machine: Option<&str>) -> bool {
+        self.session_id == session_id && self.generation() == created && machine.is_none_or(|machine| self.machine == machine)
+    }
 }
 
 /// A host acknowledges the action or refuses it. RPC errors leave it queued.
@@ -109,10 +122,11 @@ async fn edit(change: impl FnOnce(&mut Vec<Held>)) -> anyhow::Result<bool> {
 
 /// Holds `aside` (and `pinned`) for `session_id` on `machine`, replacing what
 /// was held for it: the newest press is the one the reader means.
-pub async fn hold(machine: &str, session_id: &str, aside: bool, pinned: Option<bool>) -> anyhow::Result<Held> {
+pub async fn hold(machine: &str, session_id: &str, created: Option<&str>, aside: bool, pinned: Option<bool>) -> anyhow::Result<Held> {
     put(Held {
         machine: machine.into(),
         session_id: session_id.into(),
+        created: created.map(str::to_owned),
         aside: Some(aside),
         pinned,
         archived: None,
@@ -126,32 +140,28 @@ pub async fn hold(machine: &str, session_id: &str, aside: bool, pinned: Option<b
 
 /// Holds a settle for `session_id` on `machine`, whose PR was merged from here
 /// while it was down.
-pub async fn hold_settle(machine: &str, session_id: &str, remove_worktree: bool) -> anyhow::Result<Held> {
-    hold_settle_on(machine, session_id, remove_worktree, None).await
-}
-
-/// [`hold_settle`] checked against `head` when it lands.
-pub async fn hold_settle_on(machine: &str, session_id: &str, remove_worktree: bool, head: Option<&str>) -> anyhow::Result<Held> {
+pub async fn hold_settle(machine: &str, session_id: &str, created: Option<String>, remove_worktree: bool) -> anyhow::Result<Held> {
+    let lock = machine_lock(machine);
+    let _writing = lock.lock().await;
     put(Held {
         machine: machine.into(),
         session_id: session_id.into(),
+        created: None,
         aside: None,
         pinned: None,
         archived: Some(true),
         remove_worktree,
-        head: head.map(str::to_string),
-        end: None,
+        head: None,
+        end: created.map(|created| End { created, delete: false, request: uuid::Uuid::new_v4().to_string() }),
         at: now_rfc3339(),
     })
     .await
 }
 
 async fn put(held: Held) -> anyhow::Result<Held> {
-    let session_id = held.session_id.clone();
-    let entry = held.clone();
     edit(|list| {
-        list.retain(|h| h.session_id != session_id);
-        list.push(entry);
+        list.retain(|h| !h.targets(&held.session_id, held.generation(), Some(&held.machine)));
+        list.push(held.clone());
     })
     .await?;
     Ok(held)
@@ -169,11 +179,11 @@ fn machine_lock(machine: &str) -> Arc<tokio::sync::Mutex<()>> {
 /// finished, so the caller's own write to that server lands last. Answers
 /// what was held, landed meanwhile or not: a flag that did land may need
 /// undoing by the caller.
-pub async fn unhold(session_id: &str) -> anyhow::Result<Option<Held>> {
-    let Some(held) = list().await.into_iter().find(|h| h.session_id == session_id) else { return Ok(None) };
+pub async fn unhold(session_id: &str, created: Option<&str>, machine: Option<&str>) -> anyhow::Result<Option<Held>> {
+    let Some(held) = list().await.into_iter().find(|h| h.targets(session_id, created, machine)) else { return Ok(None) };
     let lock = machine_lock(&held.machine);
     let _writing = lock.lock().await;
-    edit(|list| list.retain(|h| h.session_id != session_id)).await?;
+    edit(|list| list.retain(|h| !h.targets(session_id, created, Some(&held.machine)))).await?;
     Ok(Some(held))
 }
 
@@ -181,15 +191,15 @@ pub async fn unhold(session_id: &str) -> anyhow::Result<Option<Held>> {
 /// [`release`] reads to tell a flag that landed during a send from one that
 /// was dropped or replaced. Kept by age, never by count, so a burst of other
 /// flags cannot push out one a send still in flight will ask about.
-static LANDED: Mutex<Vec<(String, String, std::time::Instant)>> = Mutex::new(Vec::new());
+static LANDED: Mutex<Vec<(Held, std::time::Instant)>> = Mutex::new(Vec::new());
 
 /// Outlasts any send, a sandbox's 6-minute resume included.
 const LANDED_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 fn note_landed(held: &Held) {
     let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
-    landed.retain(|(_, _, when)| when.elapsed() < LANDED_FOR);
-    landed.push((held.session_id.clone(), held.at.clone(), std::time::Instant::now()));
+    landed.retain(|(_, when)| when.elapsed() < LANDED_FOR);
+    landed.push((held.clone(), std::time::Instant::now()));
 }
 
 /// What became of a flag held when a send went out.
@@ -208,23 +218,26 @@ pub enum Released {
 
 /// Settles the flag held at `at` once a message has reached its session,
 /// behind any flush writing it.
-pub async fn release(session_id: &str, at: &str) -> anyhow::Result<Released> {
-    let Some(machine) = machine_of(session_id).await else { return Ok(took_landed(session_id, at)) };
-    let lock = machine_lock(&machine);
+pub async fn release(session_id: &str, at: &str, created: Option<&str>, machine: Option<&str>) -> anyhow::Result<Released> {
+    let Some(held) = list().await.into_iter().find(|h| h.targets(session_id, created, machine)) else {
+        return Ok(took_landed(session_id, at, created, machine));
+    };
+    let lock = machine_lock(&held.machine);
     let _writing = lock.lock().await;
-    match list().await.into_iter().find(|h| h.session_id == session_id) {
+    let machine = Some(held.machine.as_str());
+    match list().await.into_iter().find(|h| h.targets(session_id, created, machine)) {
         Some(held) if held.at == at => {
-            edit(|list| list.retain(|h| h.session_id != session_id)).await?;
+            edit(|list| list.retain(|h| h != &held)).await?;
             Ok(Released::Held)
         }
         Some(_) => Ok(Released::Newer),
-        None => Ok(took_landed(session_id, at)),
+        None => Ok(took_landed(session_id, at, created, machine)),
     }
 }
 
-fn took_landed(session_id: &str, at: &str) -> Released {
+fn took_landed(session_id: &str, at: &str, created: Option<&str>, machine: Option<&str>) -> Released {
     let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
-    match landed.iter().position(|(s, a, _)| s == session_id && a == at) {
+    match landed.iter().position(|(held, _)| held.at == at && held.targets(session_id, created, machine)) {
         Some(i) => {
             landed.remove(i);
             Released::Landed
@@ -333,6 +346,35 @@ mod flush {
 
     #[cfg(test)]
     #[test]
+    fn superseding_or_unholding_a_restored_row_keeps_the_old_delete() {
+        const TEST: &str = "held_flags::flush::superseding_or_unholding_a_restored_row_keeps_the_old_delete";
+        const ORIGINAL: &str = "2026-12-01T00:00:00Z";
+        const RESTORED: &str = "2026-12-02T00:00:00Z";
+        crate::tests::in_disposable_home(TEST, async {
+            let old = put(Held {
+                machine: "fixture-host".into(),
+                session_id: "restored".into(),
+                created: None,
+                aside: None,
+                pinned: None,
+                archived: None,
+                remove_worktree: false,
+                head: None,
+                end: Some(End { created: ORIGINAL.into(), delete: true, request: uuid::Uuid::new_v4().to_string() }),
+                at: ORIGINAL.into(),
+            }).await.unwrap();
+            hold("fixture-host", "restored", Some(RESTORED), true, None).await.unwrap();
+            let new = hold_settle("fixture-host", "restored", Some(RESTORED.into()), true).await.unwrap();
+            assert_eq!(list().await, vec![old.clone(), new.clone()]);
+            assert!(unhold("restored", None, None).await.unwrap().is_none());
+            assert_eq!(release("restored", &old.at, Some(RESTORED), Some("fixture-host")).await.unwrap(), Released::Newer);
+            unhold("restored", Some(RESTORED), Some("fixture-host")).await.unwrap();
+            assert_eq!(list().await, vec![old]);
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
     fn a_saved_warning_survives_restart_before_the_held_request_clears() {
         const TEST: &str = "held_flags::flush::a_saved_warning_survives_restart_before_the_held_request_clears";
         const SAVE_ONLY: &str = "WAIN_TEST_SAVE_HELD_WARNING";
@@ -341,7 +383,7 @@ mod flush {
                 let end = End { created: "2026-12-01T00:00:00Z".into(), delete: true, request: uuid::Uuid::new_v4().to_string() };
                 let held = put(Held {
                     machine: "fixture-host".into(), session_id: "fixture-session".into(), end: Some(end.clone()),
-                    aside: None, pinned: None, archived: None, remove_worktree: false, head: None, at: now_rfc3339(),
+                    created: None, aside: None, pinned: None, archived: None, remove_worktree: false, head: None, at: now_rfc3339(),
                 }).await.unwrap();
                 let path = warnings_path().await.unwrap();
                 std::fs::create_dir(&path).unwrap();
@@ -388,11 +430,12 @@ mod flush {
     pub async fn hold_and_announce(
         machine: String,
         session_id: String,
+        created: Option<String>,
         aside: bool,
         pinned: Option<bool>,
         sink: Sink,
     ) -> Result<Held, String> {
-        let held = hold(&machine, &session_id, aside, pinned).await.map_err(|e| format!("{e:#}"))?;
+        let held = hold(&machine, &session_id, created.as_deref(), aside, pinned).await.map_err(|e| format!("{e:#}"))?;
         announce(&sink, Vec::new()).await;
         Ok(held)
     }
@@ -402,10 +445,11 @@ mod flush {
     pub async fn hold_settle_and_announce(
         machine: String,
         session_id: String,
+        created: Option<String>,
         remove_worktree: bool,
         sink: Sink,
     ) -> Result<Held, String> {
-        let held = hold_settle(&machine, &session_id, remove_worktree).await.map_err(|e| format!("{e:#}"))?;
+        let held = hold_settle(&machine, &session_id, created, remove_worktree).await.map_err(|e| format!("{e:#}"))?;
         announce(&sink, Vec::new()).await;
         Ok(held)
     }
@@ -435,6 +479,7 @@ mod flush {
         let held = put(Held {
             machine,
             session_id,
+            created: None,
             aside: None,
             pinned: None,
             archived: (!delete).then_some(true),
@@ -448,8 +493,8 @@ mod flush {
     }
 
     /// The serve command `unhold_session_flags`.
-    pub async fn unhold_and_announce(session_id: String, sink: Sink) -> Result<Option<Held>, String> {
-        let dropped = unhold(&session_id).await.map_err(|e| format!("{e:#}"))?;
+    pub async fn unhold_and_announce(session_id: String, created: Option<String>, machine: Option<String>, sink: Sink) -> Result<Option<Held>, String> {
+        let dropped = unhold(&session_id, created.as_deref(), machine.as_deref()).await.map_err(|e| format!("{e:#}"))?;
         if dropped.is_some() {
             announce(&sink, Vec::new()).await;
         }
@@ -457,8 +502,8 @@ mod flush {
     }
 
     /// The serve command `release_held_flag`.
-    pub async fn release_and_announce(session_id: String, at: String, sink: Sink) -> Result<Released, String> {
-        let released = release(&session_id, &at).await.map_err(|e| format!("{e:#}"))?;
+    pub async fn release_and_announce(session_id: String, at: String, created: Option<String>, machine: Option<String>, sink: Sink) -> Result<Released, String> {
+        let released = release(&session_id, &at, created.as_deref(), machine.as_deref()).await.map_err(|e| format!("{e:#}"))?;
         if released == Released::Held {
             announce(&sink, Vec::new()).await;
         }
@@ -485,7 +530,7 @@ mod flush {
 
     /// Whether `session_id` on `saved` is still idle and unsettled on `head`,
     /// the branch its PR merged from. `None` where the machine does not answer.
-    async fn still_on(saved: &machines::Saved, session_id: &str, head: &str) -> Option<bool> {
+    async fn still_on(saved: &machines::Saved, session_id: &str, created: &str, head: &str) -> Option<bool> {
         let ask = |cmd: &'static str, args: Value| async move {
             tokio::time::timeout(machines::SWEEP, machines::call(saved, cmd, args)).await.ok()?.ok()
         };
@@ -493,7 +538,7 @@ mod flush {
         let Ok(Some(item)) = serde_json::from_value::<Option<crate::store::SessionIndexItem>>(row) else {
             return Some(false);
         };
-        if item.archived || item.status == crate::store::SessionStatus::InProgress {
+        if item.created != created || item.archived || item.status == crate::store::SessionStatus::InProgress {
             return Some(false);
         }
         let observed = if item.worktree_removed {
@@ -545,9 +590,14 @@ mod flush {
                             // Only the owner-checked end can pass a pending receipt.
                             break;
                         }
+                        if held.end.is_none() && (held.archived.is_some() || held.head.is_some() || held.remove_worktree) {
+                            // A legacy settle carries no generation for either effect.
+                            done.push(held);
+                            continue;
+                        }
                         // A card merge's settle lands only on the task as it was merged.
-                        if let Some(head) = &held.head {
-                            match still_on(saved, &held.session_id, head).await {
+                        if let (Some(head), Some(end)) = (&held.head, &held.end) {
+                            match still_on(saved, &held.session_id, &end.created, head).await {
                                 Some(true) => {}
                                 Some(false) => {
                                     done.push(held);
@@ -570,6 +620,13 @@ mod flush {
                                 "delete": end.delete,
                                 "request": end.request,
                                 "reportReceiptPending": end.delete,
+                            }))
+                        } else if let Some(created) = &held.created {
+                            ("set_held_session_aside", json!({
+                                "sessionId": held.session_id,
+                                "created": created,
+                                "aside": held.aside,
+                                "pinned": held.pinned,
                             }))
                         } else { ("set_session_flags", json!({
                             "sessionId": held.session_id,
@@ -633,8 +690,8 @@ mod flush {
                                 // removal is no reason to settle again. The
                                 // app says it failed, as it does for its own.
                                 let mut worktree_error = None;
-                                if held.remove_worktree && !item.is_null() {
-                                    match call("remove_session_worktree", json!({ "sessionId": held.session_id })).await {
+                                if let Some(end) = held.end.as_ref().filter(|end| !end.delete && held.remove_worktree && !item.is_null()) {
+                                    match call("remove_held_session_worktree", json!({ "sessionId": held.session_id, "created": end.created })).await {
                                         Ok(moved) => item = moved,
                                         Err(e) => worktree_error = Some(e.message()),
                                     }
@@ -695,6 +752,7 @@ mod tests {
         Held {
             machine: "m".into(),
             session_id: session_id.into(),
+            created: None,
             aside: Some(true),
             pinned: None,
             archived: None,
@@ -737,8 +795,8 @@ mod tests {
     fn only_the_flag_a_flush_wrote_reads_as_landed() {
         let held = aside("landed-test");
         note_landed(&held);
-        assert_eq!(took_landed("landed-test", "2026-11-14T00:00:01Z"), Released::Gone);
-        assert_eq!(took_landed("landed-test", &held.at), Released::Landed);
-        assert_eq!(took_landed("landed-test", &held.at), Released::Gone);
+        assert_eq!(took_landed("landed-test", "2026-11-14T00:00:01Z", None, Some("m")), Released::Gone);
+        assert_eq!(took_landed("landed-test", &held.at, None, Some("m")), Released::Landed);
+        assert_eq!(took_landed("landed-test", &held.at, None, Some("m")), Released::Gone);
     }
 }

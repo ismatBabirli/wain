@@ -676,7 +676,8 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     }
     // Read before the send, since a flush landing during it empties the file.
     let held_at_send = match &request {
-        Request::SendMessage(send) => crate::held_flags::list().await.into_iter().find(|h| h.session_id == send.session_id),
+        Request::SendMessage(send) => crate::held_flags::list().await.into_iter()
+            .find(|h| h.session_id == send.session_id && h.generation().is_none()),
         _ => None,
     };
     // A settle held behind a merge goes before the message, never after it:
@@ -685,7 +686,7 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     // a task left unsettled is the cheaper mistake.
     let held_at_send = match held_at_send {
         Some(held) if held.archived == Some(true) => {
-            if crate::held_flags::unhold(&held.session_id).await?.is_some() {
+            if crate::held_flags::unhold(&held.session_id, None, Some(&held.machine)).await?.is_some() {
                 crate::held_flags::announce(app, Vec::new()).await;
             }
             None
@@ -762,7 +763,7 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     // it must not stay put away. Dropped behind any flush writing it, and
     // undone there where that flush may have landed after the message.
     if let (Some(held), Response::Sent { .. }) = (held_at_send, &response) {
-        let released = crate::held_flags::release(&held.session_id, &held.at).await?;
+        let released = crate::held_flags::release(&held.session_id, &held.at, None, Some(&held.machine)).await?;
         if released == crate::held_flags::Released::Held {
             crate::held_flags::announce(app, Vec::new()).await;
         }
@@ -1288,7 +1289,7 @@ pub(crate) mod elsewhere {
         let saved = machines::find(&machines::load().await, machine).map_err(anyhow::Error::msg)?;
         // An older flag held here is superseded either way. Dropped first, and
         // behind any flush writing it, so this write lands after it.
-        if crate::held_flags::unhold(&aside.session_id).await?.is_some() {
+        if crate::held_flags::unhold(&aside.session_id, None, Some(&saved.id)).await?.is_some() {
             crate::held_flags::announce(app, Vec::new()).await;
         }
         if !saved.off {
@@ -1301,7 +1302,7 @@ pub(crate) mod elsewhere {
                 Err(_) => eprintln!("[set aside] holding for {}: no answer", saved.name),
             }
         }
-        let held = crate::held_flags::hold(&saved.id, &aside.session_id, aside.aside, None).await?;
+        let held = crate::held_flags::hold(&saved.id, &aside.session_id, None, aside.aside, None).await?;
         crate::held_flags::announce(app, Vec::new()).await;
         Ok(Response::Session {
             session: SessionSummary {
@@ -2097,7 +2098,7 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
     }
     crate::set_session_flags(id, Some(settle.settled), None, None, None, app.clone()).await?;
     if settle.settled && settle.delete_worktree {
-        let removed = manager().remove_worktree(id).await;
+        let removed = manager().remove_worktree(id, true).await;
         // Removal moves `cwd` out of each tree, hidden children's first, so even
         // a refusal partway has entries past what the settle announced.
         let mut moved = vec![id.to_string()];
@@ -2292,16 +2293,8 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
         #[cfg(any(feature = "serve", feature = "desktop"))]
         None => match elsewhere::session_row(id).await {
             Some(((machine, _), row)) => (row, Some(machine)),
-            None => {
-                // A bot's task whose machine is down, merged from its card: the
-                // settle waits there for the machine to come back (#1178).
-                if let Some(machine) = crate::remote_reports::machine_of(id).await {
-                    let tree = crate::stalls::last_known(id).await.is_some_and(|i| i.worktree_name.is_some() && !i.worktree_removed);
-                    crate::held_flags::hold_settle_on(&machine, id, tree, Some(head)).await?;
-                    crate::held_flags::announce(app, Vec::new()).await;
-                }
-                return Ok(());
-            }
+            // The merge card's task ID and branch cannot establish the offline generation.
+            None => return Ok(()),
         },
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         None => return Ok(()),

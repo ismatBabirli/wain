@@ -4360,7 +4360,7 @@ function App() {
     // Its machine is down, so the settle waits for it there and lands on reconnect.
     const server = serverOfPath(item.cwd);
     if (shownOffline(server)) {
-      await holdSettle(server, item.sessionId, removeTree).catch((e) => console.error("[held settle]", e));
+      await holdSettle(server, item.sessionId, item.created, removeTree).catch((e) => console.error("[held settle]", e));
       return;
     }
     if (!(await setSessionFlags(item.sessionId, { archived: true }))) return;
