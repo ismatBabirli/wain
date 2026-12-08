@@ -2031,17 +2031,24 @@ body.session-drag * {
   background: var(--term-bg);
 }
 
-.bot-strip-working {
-  top: calc(50% - 21px);
-  left: calc(50% - 5px);
-  width: 10px;
-  height: 2px;
-  border-radius: 1px;
-  transform-origin: center 21px;
-  background: #414952;
+.bot-working-orb {
+  pointer-events: none;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 52px;
+  height: 52px;
+  translate: -50% -50%;
+  mask-image: radial-gradient(circle, transparent 17px, black 17.75px, black 21.5px, transparent 22px);
   opacity: 0;
+  transition: opacity 120ms ease-in;
 }
 
-[data-mode="dark"] .bot-strip-working {
-  background: #d0d7de;
+.bot-working-orb[data-working="true"] {
+  opacity: 1;
+  transition-timing-function: ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-working-orb { transition: none; }
 }

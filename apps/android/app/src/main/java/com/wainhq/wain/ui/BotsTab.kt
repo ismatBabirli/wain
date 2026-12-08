@@ -9,9 +9,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -72,12 +69,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.botChat
@@ -208,20 +202,22 @@ private fun BotIconStrip(bots: List<Pair<String, Bot>>, active: Boolean, motion:
                         }
                         val fill = Wain.mark.copy(alpha = 0.16f)
                         val opacity = if (store.offline(server)) 0.5f else 1f
-                        Box(
-                            Modifier.size(slot)
-                                .workingBar(attention.working, motion, active, opacity)
-                                .clip(RoundedCornerShape(Wain.Radius.md))
-                                .stripButton(active, motion) { open(server, bot) }
-                                .drawBehind { if (motion) drawRect(fill, alpha = tint.value) }
-                                .semantics {
-                                    contentDescription = bot.name
-                                    if (attention.statusText.isNotEmpty()) stateDescription = attention.statusText
-                                }
-                                .alpha(opacity),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(Modifier.clearAndSetSemantics {}) { BotAttentionFace(bot, attention) }
+                        Box(Modifier.size(slot), contentAlignment = Alignment.Center) {
+                            if (active) BotWorkingOrb(attention.working, motion, opacity)
+                            Box(
+                                Modifier.matchParentSize()
+                                    .clip(RoundedCornerShape(Wain.Radius.md))
+                                    .stripButton(active, motion) { open(server, bot) }
+                                    .drawBehind { if (motion) drawRect(fill, alpha = tint.value) }
+                                    .semantics {
+                                        contentDescription = bot.name
+                                        if (attention.statusText.isNotEmpty()) stateDescription = attention.statusText
+                                    }
+                                    .alpha(opacity),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(Modifier.clearAndSetSemantics {}) { BotAttentionFace(bot, attention) }
+                            }
                         }
                     }
                 }
@@ -295,41 +291,6 @@ private fun Modifier.stripButton(enabled: Boolean, motion: Boolean, onClick: () 
     val fill = if (enabled && pressed && !motion) Wain.mark.copy(alpha = 0.16f) else Color.Transparent
     return background(fill)
         .clickable(interactions, if (motion) ripple() else null, enabled = enabled, role = Role.Button, onClick = onClick)
-}
-
-/** Draw outside the touch target's clip so the bar clears the avatar at every font scale. */
-@Composable
-internal fun Modifier.workingBar(working: Boolean, motion: Boolean, active: Boolean, opacity: Float = 1f): Modifier {
-    if (!active) return this
-    val alpha = remember { Animatable(if (working && !motion) 1f else 0f) }
-    val angle = remember { Animatable(0f) }
-    LaunchedEffect(working, motion) {
-        if (!motion) {
-            alpha.snapTo(if (working) 1f else 0f)
-            angle.snapTo(0f)
-        } else if (working) {
-            alpha.animateTo(0.78f, tween(120, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)))
-            val start = angle.value % 360f
-            angle.snapTo(start)
-            angle.animateTo(start + 360f, infiniteRepeatable(tween(4000, easing = LinearEasing)))
-        } else {
-            if (alpha.value > 0f) {
-                alpha.animateTo(0f, tween(120, easing = CubicBezierEasing(0.42f, 0f, 1f, 1f)))
-            }
-            angle.snapTo(0f)
-        }
-    }
-    val color = if (Wain.dark) Color(0xFFD0D7DE) else Color(0xFF414952)
-    return drawBehind {
-        val barOpacity = if (motion) alpha.value else if (working) 1f else 0f
-        if (barOpacity == 0f) return@drawBehind
-        rotate(if (motion) angle.value else 0f) {
-            drawRoundRect(
-                color, topLeft = Offset(center.x - 5.dp.toPx(), center.y - 26.dp.toPx()),
-                size = Size(10.dp.toPx(), 2.dp.toPx()), cornerRadius = CornerRadius(1.dp.toPx()), alpha = barOpacity * opacity,
-            )
-        }
-    }
 }
 
 /** Keep the zero-duration press feedback in sync with the system animator setting. */

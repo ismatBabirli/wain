@@ -20,9 +20,9 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
-import Orb from "@/components/Orb";
+import Orb, { BotWorkingOrb } from "@/components/Orb";
 import BotAvatar from "@/components/BotAvatar";
-import { BotWorkingBar, CollapsedBotStrip, fadeBotRoster } from "@/components/CollapsedBotStrip";
+import { CollapsedBotStrip, fadeBotRoster } from "@/components/CollapsedBotStrip";
 import ChatNotifyMark from "@/components/ChatNotifyMark";
 import { MoveToSpace } from "@/components/BotSpacePicker";
 import { TypingDots } from "@/components/chat/BotTranscript";
@@ -2415,7 +2415,7 @@ function BotRow({
         >
           {compact && <span ref={tint} aria-hidden className="pointer-events-none absolute inset-0 rounded-md bg-sidebar-accent/60 opacity-0 motion-reduce:hidden" />}
           <span className="relative shrink-0">
-            <BotWorkingBar working={working} />
+            <BotWorkingOrb working={working} />
             <span
               className="relative block size-8"
               style={

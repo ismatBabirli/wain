@@ -104,7 +104,7 @@ export function CollapsedBotStrip({ strip, disclosure, children }: {
 /// Animates a visual copy of the outgoing rows while the real rows commit their final layout.
 export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, duration: number) {
   const copy = current.cloneNode(true) as HTMLElement;
-  for (const marker of copy.querySelectorAll(".bot-strip-working")) marker.remove();
+  for (const indicator of copy.querySelectorAll(".bot-working-orb")) indicator.remove();
   for (const element of copy.querySelectorAll("[id], [data-bot-slot]")) {
     element.removeAttribute("id");
     element.removeAttribute("data-bot-slot");
@@ -115,46 +115,4 @@ export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, durati
   leaving.addEventListener("finish", () => copy.remove(), { once: true });
   for (const animation of current.getAnimations()) animation.cancel();
   current.animate([{ opacity: 0 }, { opacity: 1 }], { duration });
-}
-
-/// Only the marker rotates so the face and its badge stay easy to recognize.
-export function BotWorkingBar({ working }: { working: boolean }) {
-  const bar = useRef<HTMLSpanElement>(null);
-
-  useLayoutEffect(() => {
-    const element = bar.current!;
-    return () => {
-      for (const animation of element.getAnimations()) animation.cancel();
-    };
-  }, []);
-  useLayoutEffect(() => {
-    const element = bar.current!;
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-    const update = () => {
-      const style = getComputedStyle(element);
-      const opacity = Number(style.opacity);
-      const matrix = opacity !== 0 && style.transform !== "none" ? new DOMMatrixReadOnly(style.transform) : null;
-      const angle = matrix ? Math.atan2(matrix.b, matrix.a) * 180 / Math.PI : 0;
-      for (const animation of element.getAnimations()) animation.cancel();
-      element.style.transform = reduced.matches ? "" : `rotate(${angle}deg)`;
-      element.style.opacity = reduced.matches && working ? "1" : "0";
-      if (reduced.matches || (!working && opacity === 0)) return;
-
-      element.animate([{ opacity }, { opacity: working ? 0.78 : 0 }], {
-        duration: 120,
-        easing: working ? "ease-out" : "ease-in",
-        fill: working ? "forwards" : "none",
-      });
-      if (working) element.animate(
-        [{ transform: `rotate(${angle}deg)` }, { transform: `rotate(${angle + 360}deg)` }],
-        { delay: 120, duration: 4000, iterations: Infinity },
-      );
-    };
-
-    update();
-    reduced.addEventListener("change", update);
-    return () => reduced.removeEventListener("change", update);
-  }, [working]);
-
-  return <span ref={bar} aria-hidden className="bot-strip-working pointer-events-none absolute" />;
 }

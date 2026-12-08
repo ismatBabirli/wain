@@ -168,7 +168,7 @@ fun BotListRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        BotAttentionFace(bot, attention, Modifier.workingBar(attention.working, motion, enabled))
+        BotAttentionFace(bot, attention, showsWork = enabled, motion = motion)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 BellTitle(
@@ -229,8 +229,11 @@ internal fun botAttention(server: String, bot: Bot, chat: SessionKey?, forStrip:
 
 /** The existing count and face, shared by the row and the collapse preview. */
 @Composable
-internal fun BotAttentionFace(bot: Bot, attention: BotAttention, modifier: Modifier = Modifier) {
-    Box(modifier) {
+internal fun BotAttentionFace(bot: Bot, attention: BotAttention, showsWork: Boolean = false, motion: Boolean = true) {
+    Box {
+        if (showsWork) Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+            BotWorkingOrb(attention.working, motion)
+        }
         BotFace(bot, 44.dp)
         Box(Modifier.align(Alignment.BottomEnd)) { Badge(attention.asking, attention.unread, attention.replies) }
     }
