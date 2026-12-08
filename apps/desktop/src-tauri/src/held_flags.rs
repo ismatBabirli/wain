@@ -419,15 +419,18 @@ mod flush {
     }
 
     /// Coordinates a remote CLI send with the flag held for the destination row.
-    pub(crate) async fn before_send(saved: &machines::Saved, session_id: &str, sink: &Sink) -> anyhow::Result<Option<Held>> {
+    pub(crate) async fn send_with_held(
+        saved: &machines::Saved, session_id: &str, sink: &Sink,
+        send: impl std::future::Future<Output = anyhow::Result<wain_proto::Response>>,
+    ) -> anyhow::Result<(wain_proto::Response, Option<Held>)> {
         let targeted = |held: &Held| {
             held.machine == saved.id && held.session_id == session_id && !held.end.as_ref().is_some_and(|end| end.delete)
         };
         if !list().await.iter().any(targeted) {
-            return Ok(None);
+            return Ok((send.await?, None));
         }
         let lock = machine_lock(&saved.id);
-        let _writing = lock.lock().await;
+        let writing = lock.lock().await;
         let candidates: Vec<_> = list().await.into_iter().filter(targeted).collect();
         let created = if candidates.iter().any(|held| held.generation().is_some()) {
             let row = tokio::time::timeout(machines::SWEEP, machines::call(saved, "session_index_item", json!({ "sessionId": session_id })))
@@ -441,12 +444,19 @@ mod flush {
             .or_else(|| candidates.iter().find(|held| held.generation().is_none()));
         match held {
             Some(held) if held.archived == Some(true) => {
-                // A lost Send reply can hide a message that reached the owner.
-                edit(|list| list.retain(|entry| entry != held)).await?;
-                announce(sink, Vec::new()).await;
-                Ok(None)
+                // Keep a committed checkout phase if the owner refuses the send.
+                let response = send.await?;
+                if matches!(response, wain_proto::Response::Sent { .. })
+                    && edit(|list| list.retain(|entry| entry != held)).await?
+                {
+                    announce(sink, Vec::new()).await;
+                }
+                Ok((response, None))
             }
-            held => Ok(held.cloned()),
+            held => {
+                drop(writing);
+                Ok((send.await?, held.cloned()))
+            }
         }
     }
 
@@ -697,6 +707,12 @@ mod flush {
                                         }
                                         Some(warning) => {
                                             host_refusals.push(format!("{}: {warning}", saved.name));
+                                            if held.remove_worktree {
+                                                let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+                                                let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
+                                                backoff.insert(id.clone(), (now + wait, wait));
+                                                break;
+                                            }
                                             Ok((json!(item), None))
                                         }
                                         None if !end.delete && held.remove_worktree => {
@@ -771,6 +787,7 @@ mod flush {
                 }
             }
             if done.is_empty() {
+                refused.extend(host_refusals);
                 continue;
             }
             // Only the flag as it was sent: one pressed again meanwhile is
@@ -783,7 +800,7 @@ mod flush {
                 Err(e) => eprintln!("[held flags err] {e:#}"),
             }
         }
-        if moved {
+        if moved || !refused.is_empty() {
             announce_results(sink, landed, refused).await;
         }
     }
@@ -796,7 +813,7 @@ pub use flush::{
 };
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub(crate) use flush::before_send;
+pub(crate) use flush::send_with_held;
 
 #[cfg(test)]
 mod tests {

@@ -921,7 +921,7 @@ async fn detached_push_line(project_path: &str, branch: &str) -> String {
 /// so its `Ok` means "the tree is gone" and not "a tree was deleted". The
 /// difference is the whole of it for anything counting the action — tidying up
 /// after a tree somebody already removed by hand is not somebody deleting one.
-async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
+pub(crate) async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
     let Some(name) = item.worktree_name.as_deref() else {
         return Ok(false);
     };
@@ -2890,15 +2890,11 @@ impl SessionManager {
     /// relocated before a removal that then failed would describe a session as
     /// living at the project root while its files sat in a directory nothing
     /// pointed at any more.
-    pub async fn remove_worktree(&self, session_id: &str, with_descendants: bool) -> Result<SessionIndexItem> {
+    pub async fn remove_worktree(&self, session_id: &str) -> Result<SessionIndexItem> {
         // A bot's task's sub-tasks outlive it, worktrees and all.
-        let with_children = if with_descendants {
-            match get_session_index_item(session_id).await? {
-                Some(item) => !crate::bots::keeps_children(&item).await,
-                None => true,
-            }
-        } else {
-            false
+        let with_children = match get_session_index_item(session_id).await? {
+            Some(item) => !crate::bots::keeps_children(&item).await,
+            None => true,
         };
         let (relocated, existed) = self.remove_tree(session_id, with_children).await?;
 

@@ -1787,10 +1787,61 @@ pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> Result
     Ok(Some(serde_json::from_value(receipt.clone())?))
 }
 
-/// Only the archive that still owns the settled row may remove its checkout.
-pub(crate) fn current_held_archive(item: &SessionIndexItem, request: &str) -> Result<bool> {
-    Ok(item.archived && item.unknown.get(CURRENT_HELD_ARCHIVE).and_then(Value::as_str) == Some(request)
-        && matches!(recorded_archive(item, request)?, Some(ArchiveReceipt::Complete(_))))
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum HeldMergeCheckout {
+    Ready,
+    Started,
+    Removed,
+}
+
+/// A checkout phase belongs to the archive that still owns the settled row.
+pub(crate) fn held_merge_checkout(item: &SessionIndexItem, request: &str) -> Result<Option<HeldMergeCheckout>> {
+    if !item.archived || !matches!(recorded_archive(item, request)?, Some(ArchiveReceipt::Complete(_))) {
+        return Ok(None);
+    }
+    let Some(archive) = item.unknown.get(CURRENT_HELD_ARCHIVE) else { return Ok(None) };
+    if archive.as_str() == Some(request) {
+        Ok(Some(HeldMergeCheckout::Ready))
+    } else if archive["request"].as_str() == Some(request) {
+        Ok(Some(serde_json::from_value(archive["checkout"].clone())?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Records an attempt before Git and its observed outcome before relocation.
+pub(crate) async fn advance_held_merge_checkout(
+    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, next: HeldMergeCheckout,
+) -> Result<Option<SessionIndexItem>> {
+    edit_held_merge_checkout(row, request, phase, |item| {
+        item.unknown.insert(CURRENT_HELD_ARCHIVE.into(), serde_json::json!({ "request": request, "checkout": next }));
+    }).await
+}
+
+/// Relocation retries only the index write for the verified checkout removal.
+pub(crate) async fn relocate_held_merge_checkout(row: &SessionIndexItem, request: &str) -> Result<Option<SessionIndexItem>> {
+    edit_held_merge_checkout(row, request, HeldMergeCheckout::Removed, relocate_to_project).await
+}
+
+async fn edit_held_merge_checkout(
+    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, edit: impl FnOnce(&mut SessionIndexItem),
+) -> Result<Option<SessionIndexItem>> {
+    edit_item(&row.session_id, |item| {
+        if item.created != row.created || item.worktree_removed || item.worktree_name != row.worktree_name
+            || item.project_path != row.project_path || item.cwd != row.cwd
+        {
+            return (Ok(None), false);
+        }
+        match held_merge_checkout(item, request) {
+            Ok(Some(current)) if current == phase => {
+                edit(item);
+                (Ok(Some(item.clone())), true)
+            }
+            Ok(_) => (Ok(None), false),
+            Err(error) => (Err(error), false),
+        }
+    }).await?.transpose().map(Option::flatten)
 }
 
 /// Acknowledge the cascade without rewriting the current flags or a replacement entry.
@@ -2503,14 +2554,18 @@ pub async fn relocate_session_to_project(
     session_id: &str,
 ) -> Result<Option<SessionIndexItem>> {
     update_item(session_id, |item| {
-        let root = project_root_of(&item.project_path).to_string();
-        item.project_path = root.clone();
-        item.cwd = root;
-        item.worktree_name = None;
-        item.worktree_removed = true;
+        relocate_to_project(item);
         item.clone()
     })
     .await
+}
+
+fn relocate_to_project(item: &mut SessionIndexItem) {
+    let root = project_root_of(&item.project_path).to_string();
+    item.project_path = root.clone();
+    item.cwd = root;
+    item.worktree_name = None;
+    item.worktree_removed = true;
 }
 
 /// Marks the sessions whose worktree was deleted before the index recorded it.

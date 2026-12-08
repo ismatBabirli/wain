@@ -712,8 +712,10 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     let (response, held_at_send) = match send_to {
         Some(session_id) => {
             let saved = crate::machines::on(machine).await.map_err(anyhow::Error::msg)?;
-            let held = crate::held_flags::before_send(&saved, &session_id, app).await?;
-            (elsewhere::forward_to(&saved, &forward).await, held)
+            let (response, held) = crate::held_flags::send_with_held(
+                &saved, &session_id, app, elsewhere::forward_to(&saved, &forward),
+            ).await?;
+            (Ok(response), held)
         }
         None => (elsewhere::forward(machine, &forward).await, None),
     };
@@ -2103,7 +2105,7 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
     }
     crate::set_session_flags(id, Some(settle.settled), None, None, None, app.clone()).await?;
     if settle.settled && settle.delete_worktree {
-        let removed = manager().remove_worktree(id, true).await;
+        let removed = manager().remove_worktree(id).await;
         // Removal moves `cwd` out of each tree, hidden children's first, so even
         // a refusal partway has entries past what the settle announced.
         let mut moved = vec![id.to_string()];

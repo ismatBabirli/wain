@@ -920,29 +920,55 @@ async fn worktree_disposition(session_id: &str) -> Result<git::WorktreeDispositi
 async fn remove_session_worktree(
     session_id: &str,
 ) -> Result<SessionIndexItem, Fail> {
-    Ok(manager().remove_worktree(session_id, true).await?)
+    Ok(manager().remove_worktree(session_id).await?)
 }
 
 /// A replay can remove only the checkout still held by its completed archive.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &str) -> Result<held_flags::EndOutcome, Fail> {
     use held_flags::EndOutcome;
+    use store::HeldMergeCheckout::{Ready, Removed, Started};
     let _lifecycle = session_processes::lock(session_id).await;
     let Some(item) = store::get_session_index_item(session_id).await?.filter(|item| item.created == created) else {
         return Ok(EndOutcome::applied(None));
     };
-    if !store::current_held_archive(&item, request)? {
+    let Some(phase) = store::held_merge_checkout(&item, request)? else {
         return Ok(EndOutcome::applied(None));
-    }
+    };
     if item.worktree_removed {
         return Ok(EndOutcome::applied(Some(item)));
     }
-    manager().verify_shutdown_locked(session_id).await?;
-    // The held request does not establish ownership of any descendant checkout.
-    match manager().remove_worktree(session_id, false).await {
-        Ok(item) => Ok(EndOutcome::applied(Some(item))),
-        Err(error) => Ok(EndOutcome::Applied { item: Some(Box::new(item)), cleanup_warning: Some(format!("{error:#}")) }),
+    let kept = |message| EndOutcome::Applied { item: Some(Box::new(item.clone())), cleanup_warning: Some(message) };
+    let Some(name) = item.worktree_name.as_deref() else {
+        return Ok(kept("That session has no checkout to remove.".into()));
+    };
+    if phase == Ready {
+        manager().verify_shutdown_locked(session_id).await?;
+        let Some(target) = store::advance_held_merge_checkout(&item, request, Ready, Started).await? else {
+            return Ok(EndOutcome::applied(None));
+        };
+        // The receipt authorizes only this checkout, never its descendants.
+        match session::remove_session_worktree(&target).await {
+            Ok(true) => analytics::feature_used("worktree_deleted"),
+            Ok(false) => {}
+            Err(error) => return Ok(kept(format!("{error:#}"))),
+        }
     }
+    if phase != Removed {
+        let path = store::worktree_path(&item.project_path, name);
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(_) => return Ok(kept("The checkout was kept because its removal could not be verified.".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // An unavailable project must not count as a removed checkout.
+                tokio::fs::metadata(&item.project_path).await.map_err(anyhow::Error::from)?;
+            }
+            Err(error) => return Err(anyhow::Error::from(error).into()),
+        }
+        if store::advance_held_merge_checkout(&item, request, Started, Removed).await?.is_none() {
+            return Ok(EndOutcome::applied(None));
+        }
+    }
+    Ok(EndOutcome::applied(store::relocate_held_merge_checkout(&item, request).await?))
 }
 
 /// The reader's rename: written, locked against later generated titles, and
@@ -1780,7 +1806,7 @@ mod tests {
             let request = uuid::Uuid::new_v4().to_string();
             finish_held_session("root", &created, false, &request, None, None, None, sink.clone()).await.unwrap();
             let row = store::get_session_index_item("root").await.unwrap().unwrap();
-            assert!(store::current_held_archive(&row, &request).unwrap());
+            assert!(matches!(store::held_merge_checkout(&row, &request).unwrap(), Some(store::HeldMergeCheckout::Ready)));
 
             set_session_flags("root", Some(false), None, None, None, sink.clone()).await.unwrap();
             set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
@@ -1789,9 +1815,38 @@ mod tests {
             let row = store::get_session_index_item("root").await.unwrap().unwrap();
             assert!(row.archived);
             assert_eq!(row.created, created);
-            assert!(!store::current_held_archive(&row, &request).unwrap());
+            assert!(store::held_merge_checkout(&row, &request).unwrap().is_none());
             let removal = finish_held_merge_checkout("root", &created, &request).await.unwrap();
             assert!(matches!(removal, held_flags::EndOutcome::Applied { item: None, cleanup_warning: None }));
+        });
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn queued_checkout_relocation_does_not_repeat_git() {
+        use super::*;
+        use store::HeldMergeCheckout::{Ready, Removed, Started};
+        in_disposable_home("tests::queued_checkout_relocation_does_not_repeat_git", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let project = home.to_str().unwrap();
+            let tree = store::worktree_path(project, "queued");
+            let mut row = session_row("root", project, None);
+            row.cwd = tree.clone();
+            row.worktree_name = Some("queued".into());
+            let created = row.created.clone();
+            store::append_session_index_item(row).await.unwrap();
+            let request = uuid::Uuid::new_v4().to_string();
+            finish_held_session("root", &created, false, &request, None, None, None, Sink::new(|_, _| {})).await.unwrap();
+            let row = store::get_session_index_item("root").await.unwrap().unwrap();
+            store::advance_held_merge_checkout(&row, &request, Ready, Started).await.unwrap().unwrap();
+            store::advance_held_merge_checkout(&row, &request, Started, Removed).await.unwrap().unwrap();
+            std::fs::create_dir_all(&tree).unwrap();
+            let replacement = std::path::Path::new(&tree).join("replacement.txt");
+            std::fs::write(&replacement, "keep replacement data").unwrap();
+
+            let result = finish_held_merge_checkout("root", &created, &request).await.unwrap();
+            assert!(matches!(result, held_flags::EndOutcome::Applied { item: Some(row), cleanup_warning: None } if row.cwd == project && row.worktree_removed));
+            assert_eq!(std::fs::read_to_string(replacement).unwrap(), "keep replacement data");
         });
     }
 
