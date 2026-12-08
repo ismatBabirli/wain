@@ -4,12 +4,17 @@ beforeEach(() => {
   vi.resetModules();
   const disk = new Map<string, string>();
   vi.stubGlobal("localStorage", {
+    get length() { return disk.size; },
+    key: (index: number) => [...disk.keys()][index] ?? null,
     getItem: (key: string) => disk.get(key) ?? null,
     setItem: (key: string, data: string) => disk.set(key, data),
     removeItem: (key: string) => disk.delete(key),
   });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 test("a relaunched composer retries the original Cloud message in its own task", async () => {
   const { writeCloudReply, updateQueuedCloudReply } = await import("./cloudPause");
@@ -100,4 +105,54 @@ test("a confirmed queue admission clears the duplicate recovery left by a restar
   expect(restored.readCloudReply("server-a", "session-a")).toBeUndefined();
   expect(restored.queuedCloudReplies("server-a", "session-a")).toEqual([]);
   expect(restored.failedCloudReplies("server-a", "session-a")).toEqual([later]);
+});
+
+test("release follows durable draft and queue references on both attachment owners", async () => {
+  const first = await import("./cloudPause");
+  const transport = await import("./transport");
+  const rpc = vi.spyOn(transport, "invoke").mockImplementation(
+    async (cmd, args) => cmd === "snapshot_cloud_attachment" ? `/snapshots/${args?.snapshotId}/evidence.txt` as never : undefined as never,
+  );
+  const scope = { server: "machine", session: "task", replyId: "pending" };
+  const attachments = [{ path: "/tmp/evidence.txt", name: "evidence.txt", mimeType: null, size: 6, isImage: false, preview: null }];
+  const reply = { id: scope.replyId, text: "Use the saved bytes", attachments, phase: "sending" as const };
+  first.writeCloudReply(scope.server, scope.session, reply);
+  const sources = await first.bindCloudReplyAttachments(scope, attachments);
+  const deliveryAttachments = await first.bindCloudReplyDelivery(scope, scope.server, ["/uploaded/evidence.txt"], [sources[0]!]);
+  const queued = { ...reply, attachmentPayload: sources, deliveryAttachments };
+  first.updateQueuedCloudReply(scope.server, scope.session, reply.id, queued);
+  first.writeCloudReply(scope.server, scope.session);
+  const unrelated = { ...scope, session: "other-task", replyId: "other-reply" };
+  first.writeCloudReply(unrelated.server, unrelated.session, { ...reply, id: unrelated.replyId });
+  await first.bindCloudReplyAttachments(unrelated, attachments);
+  const [localId, remoteId, otherId] = rpc.mock.calls.map(([, args]) => args?.snapshotId);
+
+  first.discardCloudReplies(unrelated.server, unrelated.session);
+  await vi.waitFor(() => expect(rpc).toHaveBeenLastCalledWith("release_cloud_attachments", { snapshotIds: [otherId] }, transport.LOCAL));
+  rpc.mockClear();
+
+  vi.resetModules();
+  const cold = await import("./cloudPause");
+  const coldTransport = await import("./transport");
+  let remoteConnected = false;
+  const release = vi.spyOn(coldTransport, "invoke").mockImplementation(async (_cmd, _args, owner) => {
+    if (owner === scope.server && !remoteConnected) throw new Error("Disconnected");
+    return undefined as never;
+  });
+  cold.scheduleCloudAttachmentReclaim();
+  await Promise.resolve();
+  expect(release).not.toHaveBeenCalled();
+
+  cold.reconcileQueuedCloudReply(scope.server, scope.session, queued, { snapshot: null, queued: null, issues: [], uncertain: true });
+  await Promise.resolve();
+  expect(release).not.toHaveBeenCalled();
+  cold.updateFailedCloudReply(scope.server, scope.session, reply.id);
+  await vi.waitFor(() => {
+    expect(release).toHaveBeenCalledWith("release_cloud_attachments", { snapshotIds: [localId] }, transport.LOCAL);
+    expect(release).toHaveBeenCalledWith("release_cloud_attachments", { snapshotIds: [remoteId] }, scope.server);
+  });
+  release.mockClear();
+  remoteConnected = true;
+  cold.scheduleCloudAttachmentReclaim();
+  await vi.waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith("release_cloud_attachments", { snapshotIds: [remoteId] }, scope.server));
 });

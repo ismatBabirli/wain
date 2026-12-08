@@ -27,7 +27,7 @@ import {
   unpushedWork,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
-import type { CloudMessageStatus, CloudReplyPhase } from "@/lib/cloudPause";
+import { discardCloudReplies, type CloudMessageStatus, type CloudReplyPhase } from "@/lib/cloudPause";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
@@ -1014,7 +1014,13 @@ const handleSendMsg = async (
   // its prompt already exist here, and only the start runs again.
   retryOf: string | null = null,
   warmId?: string,
-  cloudReply?: { id: string; stage: (phase: CloudReplyPhase) => void; queued: () => void; payload: (server: ServerId) => Promise<string[]> },
+  cloudReply?: {
+    id: string;
+    stage: (phase: CloudReplyPhase) => void;
+    queued: () => void;
+    payload: (server: ServerId) => Promise<string[]>;
+    pinDelivery: (server: ServerId, paths: string[], sources: string[]) => Promise<string[]>;
+  },
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -1319,6 +1325,7 @@ const handleSendMsg = async (
       uploadsAhead.set(sessionId, settled);
       try {
         sentPaths = await gate;
+        if (remote && cloudReply) sentPaths = await cloudReply.pinDelivery(server, sentPaths, payloadPaths);
         if (remote) forget(server, payloadPaths);
       } finally {
         stopWaiting(provisional);
@@ -2461,11 +2468,12 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
 /// Lets go of everything held for a deleted session: its row, transcript and
 /// live state. Run by this app's own delete and by `session_deleted`, which
 /// says another client deleted it.
-const forgetDeleted = (sessionId: string) => {
+const forgetDeleted = (sessionId: string, server = homeOf(sessionId)) => {
   // Its child dying is the last thing a deleted session says.
   deletedRef.current.add(sessionId);
   endStart(sessionId);
   startingRows.delete(sessionId);
+  discardCloudReplies(server, sessionId);
   setSessionIndexItems((prev) => prev.filter((i) => i.sessionId !== sessionId));
   setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
   retireStreamingBlock(sessionId);
@@ -4246,8 +4254,8 @@ useEffect(() => {
 const forgetDeletedRef = useRef(forgetDeleted);
 forgetDeletedRef.current = forgetDeleted;
 useEffect(() => {
-  const listenerPromise = listen<SessionDeletedEvent>("session_deleted", ({ payload }) => {
-    forgetDeletedRef.current(payload.sessionId);
+  const listenerPromise = listen<SessionDeletedEvent>("session_deleted", ({ payload, server }) => {
+    forgetDeletedRef.current(payload.sessionId, server);
   });
   return () => {
     listenerPromise.then((unlisten) => unlisten());

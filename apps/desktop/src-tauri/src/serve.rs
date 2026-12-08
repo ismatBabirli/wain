@@ -2633,7 +2633,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         stop_share(session_id: String, port: u16) => ok(crate::share::stop_share(session_id, port));
         share_ready() => ok(crate::share::share_ready().await);
         read_attachments(paths: Vec<String>) => ok(crate::attachments::read_attachments(paths).await);
-        snapshot_cloud_attachment(path: String) => crate::attachments::snapshot_cloud_attachment(path).await;
+        snapshot_cloud_attachment(path: String, snapshot_id: uuid::Uuid) => crate::attachments::snapshot_cloud_attachment(path, snapshot_id).await;
+        release_cloud_attachments(snapshot_ids: Vec<uuid::Uuid>) => crate::attachments::release_cloud_attachments(snapshot_ids).await;
         list_drafts() => crate::drafts::list_drafts().await;
         save_draft(draft: Value) => crate::drafts::save_draft(draft).await;
         // The island's ⌘S. Unlike `save_draft`, which the app's own autosave

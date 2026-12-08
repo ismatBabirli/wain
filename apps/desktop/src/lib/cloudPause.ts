@@ -12,14 +12,80 @@ export type PendingCloudReply = {
   text: string;
   attachments: Attachment[];
   attachmentPayload?: (string | null)[];
+  deliveryAttachments?: string[];
   phase: CloudReplyPhase;
 };
 export type CloudMessageStatus = SendOutcome & { uncertain?: boolean };
 
 const cloudReplies = new Map<string, PendingCloudReply>();
 
+type CloudReplyScope = { server: ServerId; session: string; replyId: string };
+type CloudSnapshot = CloudReplyScope & { owner: ServerId; snapshotId: string };
+const snapshotPrefix = "wain.cloudReplySnapshot.";
+const releasingSnapshots = new Set<string>();
+let reclaimScheduled = false;
+
 function replyKey(server: ServerId, session: string) {
   return `wain.cloudReply.${JSON.stringify([server, session])}`;
+}
+
+function cloudSnapshots(): CloudSnapshot[] {
+  const snapshots: CloudSnapshot[] = [];
+  for (let index = 0; index < localStorage.length; index++) {
+    const key = localStorage.key(index);
+    if (!key?.startsWith(snapshotPrefix)) continue;
+    const saved = localStorage.getItem(key);
+    if (saved) snapshots.push(JSON.parse(saved));
+  }
+  return snapshots;
+}
+
+/// Retry releases after restart or reconnect without waking a paused machine.
+export function scheduleCloudAttachmentReclaim() {
+  if (reclaimScheduled) return;
+  reclaimScheduled = true;
+  queueMicrotask(() => {
+    reclaimScheduled = false;
+    void reclaimCloudAttachments();
+  });
+}
+
+async function reclaimCloudAttachments() {
+  const eligible = new Map<ServerId, string[]>();
+  for (const { server, session, replyId, owner, snapshotId } of cloudSnapshots()) {
+    if (releasingSnapshots.has(snapshotId)) continue;
+    const key = replyKey(server, session);
+    const active = localStorage.getItem(key);
+    const failed = localStorage.getItem(`${key}.failed`);
+    const referenced = (active && (JSON.parse(active) as PendingCloudReply).id === replyId) ||
+      queuedCloudReplies(server, session).some((reply) => reply.id === replyId) ||
+      (failed && (JSON.parse(failed) as PendingCloudReply[]).some((reply) => reply.id === replyId));
+    if (referenced) continue;
+    let ids = eligible.get(owner);
+    if (!ids) eligible.set(owner, ids = []);
+    ids.push(snapshotId);
+    releasingSnapshots.add(snapshotId);
+  }
+  await Promise.all([...eligible].map(async ([owner, snapshotIds]) => {
+    try {
+      await invoke("release_cloud_attachments", { snapshotIds }, owner);
+      for (const id of snapshotIds) localStorage.removeItem(snapshotPrefix + id);
+    } catch {
+      // A disconnected owner can release the snapshots the next time it connects.
+    } finally {
+      for (const id of snapshotIds) releasingSnapshots.delete(id);
+    }
+  }));
+}
+
+/// Clears recovery when the task is deleted, including a deletion from another client.
+export function discardCloudReplies(server: ServerId, session: string) {
+  const key = replyKey(server, session);
+  cloudReplies.delete(key);
+  localStorage.removeItem(key);
+  localStorage.removeItem(`${key}.queued`);
+  localStorage.removeItem(`${key}.failed`);
+  scheduleCloudAttachmentReclaim();
 }
 
 /// A restart leaves an interrupted reply ready to reconcile with the same message ID.
@@ -54,6 +120,7 @@ export function writeCloudReply(server: ServerId, session: string, reply?: Pendi
   }
   if (reply) cloudReplies.set(key, reply);
   else cloudReplies.delete(key);
+  scheduleCloudAttachmentReclaim();
 }
 
 /// Queue admission keeps the payload until the matching handoff has finished.
@@ -68,6 +135,7 @@ export function updateQueuedCloudReply(server: ServerId, session: string, id: st
   if (reply) all.push({ ...reply, attachments: reply.attachments.map((file) => ({ ...file, preview: null })) });
   if (all.length) localStorage.setItem(key, JSON.stringify(all));
   else localStorage.removeItem(key);
+  scheduleCloudAttachmentReclaim();
 }
 
 export function failedCloudReplies(server: ServerId, session: string): PendingCloudReply[] {
@@ -98,6 +166,7 @@ export function updateFailedCloudReply(server: ServerId, session: string, id: st
   const key = `${replyKey(server, session)}.failed`;
   if (failed.length) localStorage.setItem(key, JSON.stringify(failed));
   else localStorage.removeItem(key);
+  scheduleCloudAttachmentReclaim();
 }
 
 export function matchesCloudReply(reply: PendingCloudReply, text: string, attachments: Attachment[]) {
@@ -109,27 +178,38 @@ export function isCloudReplyInFlight(phase?: CloudReplyPhase) {
   return phase === "waking" || phase === "sending" || phase === "dispatching";
 }
 
-async function snapshotAttachment(path: string, server: ServerId) {
-  return qualify(await invoke<string>("snapshot_cloud_attachment", { path }, server), server);
+async function snapshotAttachment(path: string, owner: ServerId, scope: CloudReplyScope) {
+  const snapshotId = crypto.randomUUID();
+  // Register before the request so a lost response cannot leave an untracked snapshot.
+  localStorage.setItem(snapshotPrefix + snapshotId, JSON.stringify({ ...scope, owner, snapshotId }));
+  return qualify(await invoke<string>("snapshot_cloud_attachment", { path, snapshotId }, owner), owner);
 }
 
 /// Bind local bytes before waking. A server-owned source can only be copied once it is awake.
-export async function bindCloudReplyAttachments(attachments: Attachment[]) {
+export async function bindCloudReplyAttachments(scope: CloudReplyScope, attachments: Attachment[]) {
   return Promise.all(attachments.map(({ path }) =>
-    splitPath(path).server === LOCAL ? snapshotAttachment(path, LOCAL) : null));
+    splitPath(path).server === LOCAL ? snapshotAttachment(path, LOCAL, scope) : null));
 }
 
 /// A saved ID without a known attachment payload can only reconcile a server receipt.
-export async function finishCloudReplyAttachments(reply: PendingCloudReply, server: ServerId, firstAttempt = false) {
+export async function finishCloudReplyAttachments(reply: PendingCloudReply, server: ServerId, firstAttempt?: CloudReplyScope) {
   if (!reply.attachments.length) return [];
+  if (reply.deliveryAttachments) return reply.deliveryAttachments;
   if (reply.attachmentPayload?.length !== reply.attachments.length) throw new Error("Couldn’t send your message");
   return Promise.all(reply.attachmentPayload.map((snapshot, index) => {
     if (snapshot !== null) return snapshot;
     if (!firstAttempt) throw new Error("Couldn’t send your message");
     const { path } = reply.attachments[index];
     if (splitPath(path).server !== server) throw new Error("This file is on another server.");
-    return snapshotAttachment(path, server);
+    return snapshotAttachment(path, server, firstAttempt);
   }));
+}
+
+/// A queued reply on the task server must outlive that server's upload cache too.
+export async function bindCloudReplyDelivery(scope: CloudReplyScope, server: ServerId, paths: string[], sources: string[]) {
+  return Promise.all(paths.map((path, index) => splitPath(sources[index]).server === server
+    ? sources[index]
+    : snapshotAttachment(path, server, scope)));
 }
 
 /// Keeps an uncertain or failed handoff on the existing retry surface under its original ID.

@@ -218,7 +218,7 @@ import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { bindCloudReplyAttachments, failedCloudReplies, finishCloudReplyAttachments, isCloudReplyInFlight, matchesCloudReply, queuedCloudReplies, readCloudReply, reconcileQueuedCloudReply, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, type CloudMessageStatus, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
+import { bindCloudReplyAttachments, bindCloudReplyDelivery, failedCloudReplies, finishCloudReplyAttachments, isCloudReplyInFlight, matchesCloudReply, queuedCloudReplies, readCloudReply, reconcileQueuedCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, type CloudMessageStatus, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -568,8 +568,12 @@ function App() {
       const oldest = failedCloudReplies(activeServer, session)[0];
       const original = retry ?? (oldest && matchesCloudReply(oldest, message, attachments) ? oldest : undefined);
       let reply: PendingCloudReply = original ?? { id: crypto.randomUUID(), text: message, attachments, phase: "sending" };
+      const scope = { server: activeServer, session, replyId: reply.id };
+      const ownsActive = () => readCloudReply(activeServer, session)?.id === reply.id;
+      let staged = false;
       let wentToWake = original?.phase === "wake_failed";
       const stage = (phase: CloudReplyPhase) => {
+        if (staged && !ownsActive()) return;
         if (phase === "waking") wentToWake = true;
         if (phase === "wake_failed" || phase === "send_failed") {
           updateFailedCloudReply(activeServer, session, reply.id, { ...reply, phase });
@@ -577,6 +581,7 @@ function App() {
         } else {
           writeCloudReply(activeServer, session, { ...reply, phase });
         }
+        staged = true;
         cloudReplyChanged((n) => n + 1);
       };
       try {
@@ -591,7 +596,7 @@ function App() {
       }
       if (!original && attachments.length) {
         try {
-          reply = { ...reply, attachmentPayload: await bindCloudReplyAttachments(attachments) };
+          reply = { ...reply, attachmentPayload: await bindCloudReplyAttachments(scope, attachments) };
           stage("sending");
         } catch {
           stage("send_failed");
@@ -600,18 +605,32 @@ function App() {
       }
       let held = false;
       const queued = () => {
+        if (!ownsActive()) return;
         updateQueuedCloudReply(activeServer, session, reply.id, { ...reply, phase: wentToWake ? "wake_failed" : "send_failed" });
         held = true;
       };
       const payload = async (server: ServerId) => {
-        const paths = await finishCloudReplyAttachments(reply, server, !original);
+        if (!ownsActive()) throw new Error("Cloud draft was discarded");
+        const paths = await finishCloudReplyAttachments(reply, server, original ? undefined : scope);
+        if (!ownsActive()) throw new Error("Cloud draft was discarded");
         if (reply.attachmentPayload?.some((path) => path === null)) {
           reply = { ...reply, attachmentPayload: paths };
           stage("sending");
         }
         return paths;
       };
-      if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage, queued, payload })) {
+      const pinDelivery = async (server: ServerId, paths: string[], sources: string[]) => {
+        if (!ownsActive()) throw new Error("Cloud draft was discarded");
+        if (reply.deliveryAttachments) return paths;
+        const deliveryAttachments = await bindCloudReplyDelivery(scope, server, paths, sources);
+        if (!ownsActive()) throw new Error("Cloud draft was discarded");
+        reply = { ...reply, deliveryAttachments };
+        stage("sending");
+        return deliveryAttachments;
+      };
+      if (!ownsActive()) return;
+      if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage, queued, payload, pinDelivery })) {
+        if (!held && !ownsActive()) return;
         if (matchesCloudReply(reply, readDraft(session).trim(), readAttachments(tray))) {
           writeDraft(session, "");
           for (const file of reply.attachments) removeAttachment(tray, file.path);
@@ -4501,6 +4520,7 @@ function App() {
     readLogin(LOCAL);
     for (const id of connectedKey ? connectedKey.split("\n") : []) readLogin(id);
   }, [connectedKey]);
+  useEffect(scheduleCloudAttachmentReclaim, [connectedKey]);
   /// Why Merge is not offered for a task on `server` whose PR is at `url`,
   /// merged through `via`: only a task whose machine is down merges as another
   /// machine's `gh` — This Mac's from a row, the chat's server's from a card.

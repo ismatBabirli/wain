@@ -1462,6 +1462,7 @@ pub fn run() {
             servers::cloud_transcript,
             attachments::paste_attachments,
             attachments::snapshot_cloud_attachment,
+            attachments::release_cloud_attachments,
             file_picker::pick_paths,
             // Here and not on the server: a video plays through this
             // webview's asset protocol, which only this process can widen.

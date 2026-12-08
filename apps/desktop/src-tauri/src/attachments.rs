@@ -13,6 +13,7 @@ use crate::harness::Harness;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 use ts_rs::TS;
@@ -430,7 +431,7 @@ mod gtk_clipboard {
 /// How long a pasted image or an uploaded file outlives its arrival. The send
 /// archives its own copy of an image, so this only has to cover a draft left
 /// unsent — and, for an uploaded file, the turn that reads it.
-const PASTE_RETAIN: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+const PASTE_RETAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Writes a pasted image where it can sit until the send copies it into the
 /// session's own directory. A directory per paste, so the tray names every one
@@ -440,7 +441,7 @@ const PASTE_RETAIN: std::time::Duration = std::time::Duration::from_secs(7 * 24 
 /// send, a removed tile and a deleted session all leave the source behind.
 async fn write_pasted_image(png: &[u8]) -> Result<String> {
     let root = std::env::temp_dir().join("wain-paste");
-    sweep_stale(&root).await;
+    sweep_stale(&root, None, SystemTime::now()).await;
 
     let dir = root.join(Uuid::new_v4().to_string());
     fs::create_dir_all(&dir)
@@ -468,17 +469,19 @@ async fn attachments_dir(session_id: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Removes every entry of `root` older than [`PASTE_RETAIN`].
-async fn sweep_stale(root: &Path) {
+/// Removes old entries, starting the retention clock at release for Cloud reply snapshots.
+async fn sweep_stale(root: &Path, release_marker: Option<&str>, now: SystemTime) {
     let Ok(mut entries) = fs::read_dir(root).await else {
         return;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let stale = entry
-            .metadata()
-            .await
+        let metadata = match release_marker {
+            Some(marker) => fs::metadata(entry.path().join(marker)).await,
+            None => entry.metadata().await,
+        };
+        let stale = metadata
             .and_then(|m| m.modified())
-            .map(|t| t.elapsed().unwrap_or_default() > PASTE_RETAIN)
+            .map(|t| now.duration_since(t).unwrap_or_default() > PASTE_RETAIN)
             .unwrap_or(false);
         if stale {
             let _ = fs::remove_dir_all(entry.path()).await;
@@ -499,23 +502,38 @@ pub const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 pub async fn upload_path(name: &str) -> Result<PathBuf> {
     let name = Path::new(name).file_name().context("not a file name")?;
     let root = uploads_dir().await?;
-    sweep_stale(&root).await;
+    let now = SystemTime::now();
+    sweep_stale(&root, None, now).await;
+    sweep_stale(&cloud_snapshots_dir().await?, Some(CLOUD_SNAPSHOT_RELEASED), now).await;
     let dir = root.join(Uuid::now_v7().to_string());
     fs::create_dir_all(&dir).await?;
     Ok(dir.join(name))
 }
 
+const CLOUD_SNAPSHOT_RELEASED: &str = "released";
+
+async fn cloud_snapshots_dir() -> Result<PathBuf> {
+    Ok(get_home_app_dir().await?.join("attachments").join("cloud-reply-uploads"))
+}
+
 /// Gives a Cloud reply its own attachment bytes before any handoff can occur.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn snapshot_cloud_attachment(path: String) -> Result<String, String> {
+pub async fn snapshot_cloud_attachment(path: String, snapshot_id: Uuid) -> Result<String, String> {
     async {
         let path = Path::new(&path);
         let name = path.file_name().and_then(|name| name.to_str()).context("not a file name")?;
         let metadata = fs::metadata(path).await?;
         anyhow::ensure!(metadata.is_file() && metadata.len() <= MAX_UPLOAD_BYTES, "not an uploadable file");
         let source = fs::File::open(path).await?;
-        let snapshot = upload_path(name).await?;
+        let root = cloud_snapshots_dir().await?;
+        sweep_stale(&root, Some(CLOUD_SNAPSHOT_RELEASED), SystemTime::now()).await;
+        fs::create_dir_all(&root).await?;
+        let pending = root.join(snapshot_id.to_string());
+        fs::create_dir(&pending).await?;
+        let files = pending.join("files");
+        let snapshot = files.join(name);
         let copied = async {
+            fs::create_dir(&files).await?;
             let mut target = fs::File::create(&snapshot).await?;
             let size = tokio::io::copy(&mut source.take(MAX_UPLOAD_BYTES + 1), &mut target).await?;
             anyhow::ensure!(size <= MAX_UPLOAD_BYTES, "attachment exceeds the upload limit");
@@ -524,10 +542,32 @@ pub async fn snapshot_cloud_attachment(path: String) -> Result<String, String> {
         }
         .await;
         if copied.is_err() {
-            let _ = fs::remove_file(&snapshot).await;
+            let _ = fs::remove_dir_all(&files).await;
         }
         copied?;
         Ok(snapshot.to_string_lossy().into_owned())
+    }
+    .await
+    .map_err(|err: anyhow::Error| err.to_string())
+}
+
+/// Returns snapshots to the ordinary retention window after the last draft reference is gone.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn release_cloud_attachments(snapshot_ids: Vec<Uuid>) -> Result<(), String> {
+    async {
+        let root = cloud_snapshots_dir().await?;
+        for id in snapshot_ids {
+            let snapshot = root.join(id.to_string());
+            // Reserving an absent ID also fences a late snapshot request after a discard.
+            fs::create_dir_all(&snapshot).await?;
+            let marker = snapshot.join(CLOUD_SNAPSHOT_RELEASED);
+            match fs::OpenOptions::new().write(true).create_new(true).open(marker).await {
+                Ok(file) => file.sync_all().await?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
     .await
     .map_err(|err: anyhow::Error| err.to_string())
@@ -755,15 +795,62 @@ mod tests {
         fs::create_dir(&dir).await.unwrap();
         let source = dir.join("evidence.txt");
         fs::write(&source, b"before").await.unwrap();
-        let snapshot = PathBuf::from(snapshot_cloud_attachment(source.to_str().unwrap().into()).await.unwrap());
+        let id = Uuid::new_v4();
+        let snapshot = PathBuf::from(snapshot_cloud_attachment(source.to_str().unwrap().into(), id).await.unwrap());
         let replacement = dir.join("replacement.txt");
         fs::write(&replacement, b"edited").await.unwrap();
         fs::rename(replacement, source).await.unwrap();
 
         assert_eq!(snapshot.file_name().unwrap(), "evidence.txt");
         assert_eq!(fs::read(&snapshot).await.unwrap(), b"before");
-        fs::remove_dir_all(snapshot.parent().unwrap()).await.unwrap();
+        fs::remove_dir_all(cloud_snapshots_dir().await.unwrap().join(id.to_string())).await.unwrap();
         fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_snapshot_outlives_the_upload_cache_until_released() {
+        const CHILD: &str = "WAIN_CLOUD_SNAPSHOT_RETENTION_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("wain-snapshot-retention-{}", Uuid::new_v4()));
+            let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "attachments::tests::cloud_snapshot_outlives_the_upload_cache_until_released"])
+                .env(CHILD, "1")
+                .env("WAIN_HOME", &home)
+                .output()
+                .await
+                .unwrap();
+            let _ = fs::remove_dir_all(home).await;
+            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        let upload = upload_path("ordinary.txt").await.unwrap();
+        fs::write(&upload, b"ordinary upload").await.unwrap();
+        let pending_id = Uuid::new_v4();
+        let unrelated_id = Uuid::new_v4();
+        let pending = snapshot_cloud_attachment(upload.to_str().unwrap().into(), pending_id).await.unwrap();
+        let unrelated = snapshot_cloud_attachment(upload.to_str().unwrap().into(), unrelated_id).await.unwrap();
+        let root = cloud_snapshots_dir().await.unwrap();
+        let pending_dir = root.join(pending_id.to_string());
+        let after_cache_age = SystemTime::now() + PASTE_RETAIN + Duration::from_secs(60);
+        sweep_stale(&uploads_dir().await.unwrap(), None, after_cache_age).await;
+        sweep_stale(&root, Some(CLOUD_SNAPSHOT_RELEASED), after_cache_age).await;
+        assert!(!upload.exists());
+        assert_eq!(fs::read(&pending).await.unwrap(), b"ordinary upload");
+        assert!(Path::new(&unrelated).exists());
+
+        release_cloud_attachments(vec![pending_id]).await.unwrap();
+        let marker = std::fs::OpenOptions::new().write(true).open(pending_dir.join(CLOUD_SNAPSHOT_RELEASED)).unwrap();
+        marker.set_modified(after_cache_age).unwrap();
+        sweep_stale(&root, Some(CLOUD_SNAPSHOT_RELEASED), after_cache_age).await;
+        assert!(Path::new(&pending).exists(), "release starts the retention window");
+        drop(marker);
+        release_cloud_attachments(vec![pending_id]).await.unwrap();
+        sweep_stale(&root, Some(CLOUD_SNAPSHOT_RELEASED), after_cache_age + PASTE_RETAIN + Duration::from_secs(60)).await;
+        assert!(!Path::new(&pending).exists());
+        assert!(Path::new(&unrelated).exists());
+        let discarded_id = Uuid::new_v4();
+        release_cloud_attachments(vec![discarded_id]).await.unwrap();
+        assert!(snapshot_cloud_attachment(unrelated, discarded_id).await.is_err());
     }
 
     /// Files outrank text, text outranks an image, and TIFF comes back as PNG.

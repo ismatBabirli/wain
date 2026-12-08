@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 
@@ -69,6 +69,14 @@ const args = (prompt, messageId) => ({
 const attachment = `${root}/late-attachment.png`;
 const attachmentBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH+0AAAAASUVORK5CYII=", "base64");
 await writeFile(attachment, attachmentBytes);
+const token = (await readFile(`${machine}/serve-token`, "utf8")).trim();
+async function uploadOrdinaryAttachment() {
+  const response = await fetch(`http://127.0.0.1:${47303 + offset}/upload?name=ordinary.txt`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}` }, body: "Ordinary cache entry",
+  });
+  assert.ok(response.ok);
+  return response.text();
+}
 const phone = await connect("m1", 47303);
 const desktop = await connect("m1", 47303);
 const owner = await connect("acct", 47301);
@@ -94,7 +102,16 @@ try {
   const archive = `${machine}/attachments/${sessionId}`;
   await mkdir(`${machine}/attachments`, { recursive: true });
   await writeFile(archive, "The test blocks the attachment archive until the retry.\n");
-  const frozenAttachment = await desktop.call("snapshot_cloud_attachment", { path: attachment });
+  const snapshotId = randomUUID();
+  const frozenAttachment = await desktop.call("snapshot_cloud_attachment", { path: attachment, snapshotId });
+  const snapshotDir = dirname(dirname(frozenAttachment));
+  const ordinaryAttachment = await uploadOrdinaryAttachment();
+  const expired = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  await utimes(snapshotDir, expired, expired);
+  await utimes(dirname(ordinaryAttachment), expired, expired);
+  await uploadOrdinaryAttachment();
+  await assert.rejects(readFile(ordinaryAttachment), { code: "ENOENT" });
+  assert.deepEqual(await readFile(frozenAttachment), attachmentBytes);
   const reply = { ...wake, attachmentPaths: [frozenAttachment] };
   await assert.rejects(desktop.call("send_msg", reply), /couldn.t send this message/);
   assert.equal(await phone.call("cloud_task_message_status", { sessionId, messageId: wake.messageId }), null);
@@ -111,6 +128,12 @@ try {
   const archivedFiles = await readdir(archive);
   assert.equal(archivedFiles.length, 1);
   assert.deepEqual(await readFile(join(archive, archivedFiles[0])), attachmentBytes);
+  await desktop.call("release_cloud_attachments", { snapshotIds: [snapshotId] });
+  await uploadOrdinaryAttachment();
+  assert.deepEqual(await readFile(frozenAttachment), attachmentBytes);
+  await utimes(join(snapshotDir, "released"), expired, expired);
+  await uploadOrdinaryAttachment();
+  await assert.rejects(readFile(frozenAttachment), { code: "ENOENT" });
   await writeFile(attachment, attachmentBytes);
   await phone.call("send_msg", queuedAttachment);
   phone.close();
