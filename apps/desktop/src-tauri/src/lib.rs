@@ -953,36 +953,31 @@ async fn set_session_flags(
     aside: Option<bool>,
     sink: Sink,
 ) -> Result<Option<SessionIndexItem>, Fail> {
-    set_session_flags_with_receipt(session_id, archived, pinned, hidden, aside, sink, None).await
+    let lifecycle = match archived {
+        Some(_) => Some(session_processes::lock(session_id).await),
+        None => None,
+    };
+    write_session_flags(session_id, archived, pinned, hidden, aside, sink, lifecycle, None).await
 }
 
-async fn set_session_flags_with_receipt(
+// The lifecycle guard spans the row check, flag write, and any local cleanup.
+async fn write_session_flags(
     session_id: &str,
     archived: Option<bool>,
     pinned: Option<bool>,
     hidden: Option<bool>,
     aside: Option<bool>,
     sink: Sink,
-    receipt: Option<(&str, &str)>,
+    lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
+    request: Option<&str>,
 ) -> Result<Option<SessionIndexItem>, Fail> {
-    let lifecycle = match archived {
-        Some(_) => Some(session_processes::lock(session_id).await),
-        None => None,
-    };
-    if let Some((created, request)) = receipt {
-        if store::get_session_index_item(session_id).await?.is_none_or(|row| {
-            row.created != created || store::recorded_archive(&row, request)
-        }) {
-            return Ok(None);
-        }
-    }
     #[cfg(unix)]
     if archived == Some(false) && store::get_session_index_item(session_id).await?.is_some_and(|item| item.archived) {
         if let Err(e) = session_processes::mark_pending(session_id).await {
             eprintln!("[session processes] could not persist cleanup for {session_id}: {e:#}");
         }
     }
-    let Some(item) = store::write_session_flags(session_id, archived, pinned, hidden, aside, receipt.map(|(_, request)| request)).await? else {
+    let Some(item) = store::write_session_flags(session_id, archived, pinned, hidden, aside, request).await? else {
         return Ok(None);
     };
     // A hidden child settles and unsettles with its parent, since nothing on
@@ -1065,6 +1060,14 @@ async fn delete_session(
     session_id: &str,
     sink: Sink,
 ) -> Result<bool, Fail> {
+    let _lifecycle = session_processes::lock(session_id).await;
+    delete_session_locked(session_id, sink).await
+}
+
+async fn delete_session_locked(
+    session_id: &str,
+    sink: Sink,
+) -> Result<bool, Fail> {
     // A bot's task leaves its sub-tasks running, adopted by what is live above
     // it. Adopted first, while the parent's title is still there to name.
     let keeps = match store::get_session_index_item(session_id).await? {
@@ -1087,7 +1090,7 @@ async fn delete_session(
         },
         false => Vec::new(),
     };
-    let deleted = manager().delete(session_id, !keeps, &sink).await;
+    let deleted = manager().delete_locked(session_id, !keeps, &sink).await;
     // A delete that failed before the entry went leaves the parent live, and
     // its children back under it. One that failed after keeps the adoption.
     let survived = deleted.is_err() && store::get_session_index_item(session_id).await.ok().flatten().is_some();
@@ -1115,24 +1118,37 @@ async fn finish_held_session(
     created: &str,
     delete: bool,
     request: &str,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    aside: Option<bool>,
     sink: Sink,
-) -> Result<Option<SessionIndexItem>, Fail> {
+) -> Result<held_flags::EndOutcome, Fail> {
+    use held_flags::EndOutcome;
     if uuid::Uuid::parse_str(request).is_err() {
-        return Err(anyhow::anyhow!("Invalid held action identifier").into());
+        return Ok(EndOutcome::Refused { message: "Invalid held action identifier".into() });
     }
-    if store::get_session_index_item(session_id).await?.is_none_or(|row| row.created != created) {
-        return Ok(None);
+    let lifecycle = session_processes::lock(session_id).await;
+    if store::get_session_index_item(session_id).await?.is_none_or(|row| {
+        row.created != created || (!delete && store::recorded_archive(&row, request))
+    }) {
+        return Ok(EndOutcome::Applied { item: None });
     }
     if delete {
         bots::reader_did(
-            session_id, Some(bots::Act::Deleted), &sink.clone(), delete_session(session_id, sink),
+            session_id, Some(bots::Act::Deleted), &sink.clone(), delete_session_locked(session_id, sink),
         ).await?;
-        Ok(None)
+        Ok(EndOutcome::Applied { item: None })
     } else {
-        bots::reader_did(
+        match bots::reader_did(
             session_id, Some(bots::Act::Settled), &sink.clone(),
-            set_session_flags_with_receipt(session_id, Some(true), None, None, None, sink, Some((created, request))),
-        ).await
+            write_session_flags(session_id, Some(true), pinned, hidden, aside, sink, Some(lifecycle), Some(request)),
+        ).await {
+            Ok(item) => Ok(EndOutcome::Applied { item: item.map(Box::new) }),
+            Err(error) if error.0.is::<store::BotChatArchiveRefused>() => {
+                Ok(EndOutcome::Refused { message: error.0.to_string() })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

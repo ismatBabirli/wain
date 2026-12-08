@@ -1,6 +1,9 @@
 use super::MARKER;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 pub(super) struct Identity {
@@ -11,7 +14,81 @@ pub(super) struct Identity {
 pub(super) struct Process {
     pub(super) identity: Identity,
     pub(super) sid: u32,
+    parent: u32,
+    tty: bool,
     zombie: bool,
+}
+
+/// Caches the host's process metadata for one ownership walk.
+pub(super) fn snapshot() -> io::Result<HashMap<u32, Process>> {
+    Ok(os::pids()?
+        .into_iter()
+        .filter_map(|pid| Some((pid, read(pid)?)))
+        .collect())
+}
+
+/// Finds nested PTY leaders still joined by a verified parent chain.
+pub(super) fn nested_ptys(
+    table: &HashMap<u32, Process>,
+    owned: &[Identity],
+    sid: u32,
+) -> Vec<Identity> {
+    let roots: HashSet<_> = owned.iter().copied().collect();
+    table
+        .values()
+        .filter(|p| p.tty && !p.zombie && p.sid != sid && p.sid == p.identity.pid)
+        .filter(|p| descends_from(p, table, &roots, sid))
+        .map(|p| p.identity)
+        .collect()
+}
+
+/// Captures birth identities while the nested PTY still has its verified leader.
+pub(super) fn nested_members(
+    table: &HashMap<u32, Process>,
+    root: Identity,
+) -> Option<Vec<Identity>> {
+    let members = table
+        .values()
+        .filter(|p| {
+            p.sid == root.pid && p.identity.born >= root.born && matches(p.identity, root.pid)
+        })
+        .map(|p| p.identity)
+        .collect();
+    matches(root, root.pid).then_some(members)
+}
+
+fn descends_from<'a>(
+    mut child: &'a Process,
+    table: &'a HashMap<u32, Process>,
+    roots: &HashSet<Identity>,
+    sid: u32,
+) -> bool {
+    for _ in 0..128 {
+        let Some(parent) = table.get(&child.parent) else {
+            return false;
+        };
+        if parent.zombie || parent.identity.born > child.identity.born {
+            return false;
+        }
+        if !read(child.identity.pid)
+            .is_some_and(|p| p.identity == child.identity && p.parent == parent.identity.pid)
+            || !matches(parent.identity, parent.sid)
+        {
+            return false;
+        }
+        if roots.contains(&parent.identity) {
+            return true;
+        }
+        if parent.sid != sid
+            && !table.get(&parent.sid).is_some_and(|leader| {
+                leader.sid == parent.sid && leader.tty && matches(leader.identity, parent.sid)
+            })
+        {
+            return false;
+        }
+        child = parent;
+    }
+    false
 }
 
 pub(super) struct Members {
@@ -73,11 +150,11 @@ fn matches(p: Identity, sid: u32) -> bool {
         .is_some_and(|current| current.identity == p && current.sid == sid && !current.zombie)
 }
 
-pub(super) fn signal(p: Identity, sid: u32, how: i32) {
+pub(super) fn signal(p: Identity, sid: u32, how: i32) -> bool {
     if p.pid == 0 || p.pid == std::process::id() {
-        return;
+        return false;
     }
-    os::signal(p, sid, how);
+    os::signal(p, sid, how)
 }
 
 #[cfg(target_os = "macos")]
@@ -87,6 +164,15 @@ mod os {
 
     unsafe extern "C" {
         fn proc_listallpids(buffer: *mut libc::c_void, bytes: libc::c_int) -> libc::c_int;
+        fn task_name_for_pid(
+            task: libc::mach_port_t,
+            pid: libc::pid_t,
+            port: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            port: libc::mach_port_t,
+        ) -> libc::kern_return_t;
     }
 
     pub(super) fn boot() -> io::Result<String> {
@@ -170,7 +256,9 @@ mod os {
                 born: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
             },
             sid: sid as u32,
-            zombie: info.pbi_status == 5, // SZOMB in sys/proc.h
+            parent: info.pbi_ppid,
+            tty: info.pbi_flags & 0x80 != 0, // PROC_FLAG_CONTROLT
+            zombie: info.pbi_status == 5,    // SZOMB in sys/proc.h
         })
     }
 
@@ -231,10 +319,65 @@ mod os {
                 .any(|entry| entry == expected)
     }
 
-    pub(super) fn signal(p: Identity, sid: u32, how: i32) {
-        if matches(p, sid) {
-            // SAFETY: immediately revalidated the PID and limited the signal to it.
-            unsafe { libc::kill(p.pid as i32, how) };
+    // Darwin's audit token carries the kernel's PID generation across exec/exit races.
+    type AuditToken = [u32; 8];
+    type SignalWithToken = unsafe extern "C" fn(*mut AuditToken, libc::c_int) -> libc::c_int;
+
+    fn audit_token(pid: u32) -> Option<AuditToken> {
+        let mut port = 0;
+        let mut token = [0; 8];
+        let mut size = token.len() as u32;
+        // SAFETY: the returned name port grants metadata access. Release it after the query.
+        #[allow(deprecated)]
+        unsafe {
+            let task = libc::mach_task_self();
+            if task_name_for_pid(task, pid as libc::pid_t, &mut port) != 0 || port == 0 {
+                return None;
+            }
+            let result = libc::task_info(port, 15, token.as_mut_ptr().cast(), &mut size); // TASK_AUDIT_TOKEN
+            mach_port_deallocate(task, port);
+            (result == 0 && size as usize == token.len() && token[5] == pid).then_some(token)
+        }
+    }
+
+    fn signal_with_token(token: &mut AuditToken, how: i32) -> bool {
+        static SIGNAL: std::sync::OnceLock<Option<SignalWithToken>> = std::sync::OnceLock::new();
+        let signal = SIGNAL.get_or_init(|| {
+            // SAFETY: declared by libproc.h. An absent symbol means this OS cannot bind the signal.
+            let symbol =
+                unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) };
+            (!symbol.is_null()).then(|| unsafe {
+                std::mem::transmute::<*mut libc::c_void, SignalWithToken>(symbol)
+            })
+        });
+        // SAFETY: the kernel checks the token's PID generation before delivering the signal.
+        signal.is_some_and(|send| unsafe { send(token, how) == 0 })
+    }
+
+    pub(super) fn signal(p: Identity, sid: u32, how: i32) -> bool {
+        let Some(mut token) = audit_token(p.pid) else {
+            return false;
+        };
+        matches(p, sid) && signal_with_token(&mut token, how)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{os::unix::process::ExitStatusExt, process::Command};
+
+        #[test]
+        fn stale_audit_token_cannot_signal_a_live_pid() {
+            let mut child = Command::new("/bin/sleep").arg("2").spawn().unwrap();
+            let mut token = audit_token(child.id()).unwrap();
+            let mut stale = token;
+            stale[7] = stale[7].wrapping_add(1);
+            let rejected = !signal_with_token(&mut stale, libc::SIGTERM);
+            let alive = child.try_wait().unwrap().is_none();
+            let delivered = signal_with_token(&mut token, libc::SIGTERM);
+            let status = child.wait().unwrap();
+            assert!(rejected && alive && delivered);
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
         }
     }
 }
@@ -267,11 +410,15 @@ mod os {
         let (_, fields) = stat.rsplit_once(')')?;
         let mut fields = fields.split_whitespace();
         let zombie = matches!(fields.next()?, "Z" | "X");
-        let sid = fields.nth(2)?.parse().ok()?;
-        let born = fields.nth(15)?.parse().ok()?;
+        let parent = fields.next()?.parse().ok()?;
+        let sid = fields.nth(1)?.parse().ok()?;
+        let tty = fields.next()?.parse::<i32>().ok()? != 0;
+        let born = fields.nth(14)?.parse().ok()?;
         Some(Process {
             identity: Identity { pid, born },
             sid,
+            parent,
+            tty,
             zombie,
         })
     }
@@ -281,19 +428,19 @@ mod os {
             .is_ok_and(|data| data.split(|&b| b == 0).any(|entry| entry == expected))
     }
 
-    pub(super) fn signal(p: Identity, sid: u32, how: i32) {
+    pub(super) fn signal(p: Identity, sid: u32, how: i32) -> bool {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
         // SAFETY: pidfd_open receives a scalar PID and no flags.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid as libc::pid_t, 0u32) };
         if fd < 0 {
-            return;
+            return false;
         }
         // SAFETY: successful pidfd_open transfers ownership of the descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        if matches(p, sid) {
+        matches(p, sid) && {
             // SAFETY: send to this particular process, even if its PID is reused.
-            unsafe {
+            (unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
                     fd.as_raw_fd(),
@@ -301,7 +448,7 @@ mod os {
                     std::ptr::null::<libc::siginfo_t>(),
                     0u32,
                 )
-            };
+            }) == 0
         }
     }
 }

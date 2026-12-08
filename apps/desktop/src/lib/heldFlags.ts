@@ -119,8 +119,30 @@ export async function holdSettle(server: ServerId, sessionId: string, removeWork
 }
 
 /// Keeps the end request on This Mac until the paired host can check its row.
-export async function holdSessionEnd(server: ServerId, item: SessionIndexItem, remove: boolean): Promise<void> {
-  await invoke("hold_session_end", { machine: server, sessionId: item.sessionId, created: item.created, delete: remove }, LOCAL);
+export async function holdSessionEnd(server: ServerId, end: SessionEnd): Promise<void> {
+  await invoke("hold_session_end", { machine: server, ...end }, LOCAL);
+}
+
+export type SessionEnd = { sessionId: string; created: string; delete: boolean; request: string };
+
+type SessionEndOutcome = { status: "applied"; item: SessionIndexItem | null } | { status: "refused"; message: string };
+
+/// Uses the same receipt on the first write and each held retry.
+export async function finishSessionEnd(
+  server: ServerId,
+  end: SessionEnd,
+  flags: { pinned?: boolean; hidden?: boolean; aside?: boolean },
+): Promise<SessionEndOutcome | undefined> {
+  let outcome: SessionEndOutcome;
+  try {
+    outcome = await invoke("finish_held_session", { ...end, ...flags }, server);
+  } catch (error) {
+    if (String(error) === "unknown command finish_held_session") return undefined;
+    throw error;
+  }
+  if (outcome?.status === "refused") return outcome;
+  if (outcome?.status !== "applied") throw new Error("Invalid response to the session archive request.");
+  return { ...outcome, item: outcome.item === null ? null : qualifyRecord(outcome.item, server) as SessionIndexItem };
 }
 
 /// Drops a held flag before a newer write goes to its server. Answers once

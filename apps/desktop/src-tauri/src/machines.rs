@@ -628,13 +628,14 @@ pub async fn call_private(saved: &Saved, cmd: &str, args: Value) -> Result<Value
 pub(crate) enum CallError {
     Connection(String),
     Refused(String),
+    Unsupported(String),
 }
 
 impl CallError {
     /// The original failure message for callers that only display it.
     pub(crate) fn message(self) -> String {
         match self {
-            Self::Connection(message) | Self::Refused(message) => message,
+            Self::Connection(message) | Self::Refused(message) | Self::Unsupported(message) => message,
         }
     }
 }
@@ -676,7 +677,14 @@ async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result
                 continue;
             }
             return match frame.get("err") {
-                Some(err) => Err(CallError::Refused(err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string()))),
+                Some(err) => {
+                    let message = err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
+                    if message == format!("unknown command {cmd}") {
+                        Err(CallError::Unsupported(message))
+                    } else {
+                        Err(CallError::Refused(message))
+                    }
+                }
                 None => Ok(frame.get("ok").cloned().unwrap_or(Value::Null)),
             };
         }

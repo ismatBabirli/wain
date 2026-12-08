@@ -47,7 +47,7 @@ import {
 import { hiddenChildren, leftToParent } from "@/lib/crew";
 import { repoChanged } from "@/lib/prSync";
 import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/earlyEvents";
-import { flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags } from "@/lib/heldFlags";
+import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type SessionEnd } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
 import { setShownChats, viewedElsewhere } from "@/lib/presence";
@@ -2028,13 +2028,16 @@ const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
   if (deferredChecks.current.delete(machine)) void retireIfDone(machine);
 };
 
-/// An offline end needs the exact row last read from that paired host.
-const holdEndIfOffline = async (sessionId: string, remove: boolean): Promise<boolean> => {
-  const server = serverOfSession(sessionId);
-  if (server === LOCAL || serverConnected(server) || isCloud(server)) return false;
+/// Captures the paired row and request before the first write.
+const pairedEnd = (server: ServerId, sessionId: string, remove: boolean): SessionEnd | undefined => {
+  if (server === LOCAL || isCloud(server)) return;
   const item = sessionIndexItems.find((row) => row.sessionId === sessionId);
-  if (!item) return false;
-  await holdSessionEnd(server, item, remove);
+  if (item) return { sessionId, created: item.created, delete: remove, request: crypto.randomUUID() };
+};
+
+const holdEndIfOffline = async (server: ServerId, end: SessionEnd | undefined): Promise<boolean> => {
+  if (!end || serverConnected(server)) return false;
+  await holdSessionEnd(server, end);
   return true;
 };
 
@@ -2055,6 +2058,7 @@ const setSessionFlags = async (
 ): Promise<boolean> => {
   const fail = failUnlessLeft();
   const server = serverOfSession(sessionId);
+  let end = flags.archived ? pairedEnd(server, sessionId, false) : undefined;
   noteFlagWrite(sessionId);
   // A paired host applies the held action once it answers.
   const holdable = flags.aside !== undefined && flags.archived === undefined && flags.hidden === undefined;
@@ -2072,7 +2076,7 @@ const setSessionFlags = async (
   }
   if (flags.archived) {
     try {
-      if (await holdEndIfOffline(sessionId, false)) return true;
+      if (await holdEndIfOffline(server, end)) return true;
     } catch (e) {
       fail(e);
       return false;
@@ -2100,13 +2104,23 @@ const setSessionFlags = async (
     // Before the write, while the parent's server can still say what it keeps.
     const away = flags.archived !== undefined ? await childrenElsewhere(sessionId) : [];
     countFlagWrite(machine, 1);
-    const updated = await invoke<SessionIndexItem | null>("set_session_flags", {
-      sessionId,
-      archived: flags.archived ?? null,
-      pinned: flags.pinned ?? null,
-      hidden: flags.hidden ?? null,
-      aside: flags.aside ?? null,
-    }).finally(() => countFlagWrite(machine, -1));
+    const write = async () => {
+      if (end) {
+        const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside });
+        if (outcome?.status === "applied") return outcome.item;
+        // This host cannot remember the archive if its reply is lost.
+        end = undefined;
+        if (outcome?.status === "refused") throw new Error(outcome.message);
+      }
+      return invoke<SessionIndexItem | null>("set_session_flags", {
+        sessionId,
+        archived: flags.archived ?? null,
+        pinned: flags.pinned ?? null,
+        hidden: flags.hidden ?? null,
+        aside: flags.aside ?? null,
+      });
+    };
+    const updated = await write().finally(() => countFlagWrite(machine, -1));
     // Null is the backend finding no such session, which is a write that did
     // not happen like any other.
     if (!updated) return false;
@@ -2130,7 +2144,7 @@ const setSessionFlags = async (
     }
     if (flags.archived) {
       try {
-        if (await holdEndIfOffline(sessionId, false)) return true;
+        if (await holdEndIfOffline(server, end)) return true;
       } catch (err) {
         e = err;
       }
@@ -2409,6 +2423,8 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   // awaiting its answer — where it announced "Done" for a session on its way
   // out and left its status behind for good.
   deletedRef.current.add(sessionId);
+  const server = serverOfSession(sessionId);
+  const end = pairedEnd(server, sessionId, true);
   const machine = cloudMachineOf(sessionId);
   // A stopped machine with nothing else on it is deleted whole, so it is not
   // woken to delete one log first.
@@ -2417,14 +2433,14 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   try {
     let held = false;
     if (!whole) {
-      held = await holdEndIfOffline(sessionId, true);
+      held = await holdEndIfOffline(server, end);
       try {
         if (!held) {
           await unholdFlags(sessionId);
           await invoke<boolean>("delete_session", { sessionId });
         }
       } catch (e) {
-        held = await holdEndIfOffline(sessionId, true);
+        held = await holdEndIfOffline(server, end);
         if (!held) throw e;
       }
     }

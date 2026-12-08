@@ -2599,6 +2599,10 @@ impl SessionManager {
         fork_id: &str,
         worktree: bool,
     ) -> Result<SessionSnapshot> {
+        let _lifecycle = crate::session_processes::lock(fork_id).await;
+        if get_session_index_item(fork_id).await?.is_some() {
+            bail!("this machine already has session {fork_id}");
+        }
         let parent = get_session_index_item(session_id)
             .await?
             .with_context(|| format!("unknown session {session_id}"))?;
@@ -3130,7 +3134,7 @@ impl SessionManager {
     ///
     /// `with_children` false leaves its hidden children be: a bot's task's
     /// sub-tasks outlive it ([`crate::bots::keeps_children`]).
-    pub async fn delete(&self, session_id: &str, with_children: bool, sink: &Sink) -> Result<bool> {
+    pub(crate) async fn delete_locked(&self, session_id: &str, with_children: bool, sink: &Sink) -> Result<bool> {
         // A hidden child is listed nowhere on screen, so it goes with
         // it. Here rather than in the frontend, which holds one side of the
         // settled split and can miss a child sitting on the other.
@@ -3139,10 +3143,12 @@ impl SessionManager {
             false => Vec::new(),
         };
         for child in children {
-            Box::pin(self.delete(&child.session_id, true, sink)).await?;
+            let _lifecycle = crate::session_processes::lock(&child.session_id).await;
+            if get_session_index_item(&child.session_id).await?.is_some_and(|row| row.created == child.created) {
+                Box::pin(self.delete_locked(&child.session_id, true, sink)).await?;
+            }
         }
 
-        let _lifecycle = crate::session_processes::lock(session_id).await;
         self.settle_locked(session_id).await?;
 
         let item = get_session_index_item(session_id).await?;
@@ -3166,6 +3172,10 @@ static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// served no longer exists to fail.
 async fn sweep_deleted(session_id: &str, item: Option<SessionIndexItem>) {
     let _one_at_a_time = SWEEPS.lock().await;
+    let _lifecycle = crate::session_processes::lock(session_id).await;
+    if !matches!(get_session_index_item(session_id).await, Ok(None)) {
+        return;
+    }
     // Best-effort for the same reason the attachments below are, and with
     // one cost worth naming: a removal that fails here orphans the tree
     // with no UI left to retry from, since the row it hung off has gone.

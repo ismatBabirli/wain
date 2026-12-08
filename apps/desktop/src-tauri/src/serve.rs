@@ -2481,10 +2481,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // A bot task's PR merged from here while its server is down (#1178).
         hold_session_settle(machine: String, session_id: String, remove_worktree: bool) =>
             crate::held_flags::hold_settle_and_announce(machine, session_id, remove_worktree, sink).await;
-        hold_session_end(machine: String, session_id: String, created: String, delete: bool) =>
-            crate::held_flags::hold_end(machine, session_id, created, delete, sink).await;
-        finish_held_session(session_id: String, created: String, delete: bool, request: String) =>
-            Box::pin(crate::finish_held_session(&session_id, &created, delete, &request, sink)).await;
+        hold_session_end(machine: String, session_id: String, created: String, delete: bool, request: Option<String>) =>
+            crate::held_flags::hold_end(machine, session_id, created, delete, request, sink).await;
+        finish_held_session(session_id: String, created: String, delete: bool, request: String, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::finish_held_session(&session_id, &created, delete, &request, pinned, hidden, aside, sink)).await;
         unhold_session_flags(session_id: String) => crate::held_flags::unhold_and_announce(session_id, sink).await;
         release_held_flag(session_id: String, at: String) =>
             crate::held_flags::release_and_announce(session_id, at, sink).await;

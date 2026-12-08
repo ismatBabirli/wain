@@ -1676,6 +1676,20 @@ pub async fn set_session_flags(
 
 const HELD_ARCHIVES: &str = "heldArchiveRequests";
 
+#[derive(Debug)]
+pub(crate) struct BotChatArchiveRefused {
+    session_id: String,
+    bot: String,
+}
+
+impl std::fmt::Display for BotChatArchiveRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session {} is {}'s chat, and a bot's chat is never settled. Settle its tasks instead, or delete the bot", self.session_id, self.bot)
+    }
+}
+
+impl std::error::Error for BotChatArchiveRefused {}
+
 /// Remembers a dispatched archive after a lost reply or a later unsettle.
 pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> bool {
     item.unknown.get(HELD_ARCHIVES).and_then(Value::as_array)
@@ -1694,7 +1708,7 @@ pub(crate) async fn write_session_flags(
     if archived == Some(true) {
         if let Some(item) = get_session_index_item(session_id).await?.filter(|i| !i.archived) {
             if let Some(bot) = crate::bots::chat_bot(&item).await {
-                bail!("session {session_id} is {}'s chat, and a bot's chat is never settled. Settle its tasks instead, or delete the bot", bot.name);
+                return Err(BotChatArchiveRefused { session_id: session_id.into(), bot: bot.name }.into());
             }
         }
     }

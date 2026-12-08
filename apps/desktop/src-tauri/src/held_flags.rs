@@ -55,6 +55,14 @@ pub struct End {
     pub request: String,
 }
 
+/// A host acknowledges the action or refuses it. RPC errors leave it queued.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(crate) enum EndOutcome {
+    Applied { item: Option<Box<store::SessionIndexItem>> },
+    Refused { message: String },
+}
+
 /// The file is rewritten whole by the app's calls, the CLI's and the flush.
 static FILE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -295,6 +303,7 @@ mod flush {
         session_id: String,
         created: String,
         delete: bool,
+        request: Option<String>,
         sink: Sink,
     ) -> Result<Held, String> {
         if !machines::load().await.iter().any(|saved| saved.id == machine)
@@ -303,6 +312,11 @@ mod flush {
         {
             return Err("Could not identify the session on its paired machine.".into());
         }
+        let request = match request {
+            Some(request) if uuid::Uuid::parse_str(&request).is_ok() => request,
+            Some(_) => return Err("Invalid held action identifier".into()),
+            None => uuid::Uuid::new_v4().to_string(),
+        };
         let lock = machine_lock(&machine);
         let _writing = lock.lock().await;
         let held = put(Held {
@@ -313,7 +327,7 @@ mod flush {
             archived: (!delete).then_some(true),
             remove_worktree: false,
             head: None,
-            end: Some(End { created, delete, request: uuid::Uuid::new_v4().to_string() }),
+            end: Some(End { created, delete, request }),
             at: now_rfc3339(),
         }).await.map_err(|e| format!("{e:#}"))?;
         announce(&sink, Vec::new()).await;
@@ -447,7 +461,31 @@ mod flush {
                                 .await
                                 .unwrap_or_else(|_| Err(machines::CallError::Connection(format!("{} did not answer in time", saved.name))))
                         };
-                        match call(command, args).await {
+                        let result = call(command, args).await;
+                        let result = if let Some(end) = &held.end {
+                            let outcome = match result {
+                                Ok(value) => serde_json::from_value::<EndOutcome>(value).map_err(|e| {
+                                    machines::CallError::Refused(format!("Invalid held action response: {e}"))
+                                }),
+                                Err(machines::CallError::Unsupported(_)) => Ok(EndOutcome::Refused {
+                                    message: "Update Wain on that host and try again.".into(),
+                                }),
+                                Err(e) => Err(e),
+                            };
+                            match outcome {
+                                Ok(EndOutcome::Applied { item }) => Ok(json!(item)),
+                                Ok(EndOutcome::Refused { message }) => {
+                                    let verb = if end.delete { "delete" } else { "archive" };
+                                    host_refusals.push(format!("Could not {verb} the task on {}. {message}", saved.name));
+                                    done.push(held);
+                                    continue;
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            result
+                        };
+                        match result {
                             Ok(mut item) => {
                                 // Tried once: the settle landed, and a refused
                                 // removal is no reason to settle again. The
@@ -466,16 +504,6 @@ mod flush {
                                     landed.push(Landed { server: id.clone(), item, worktree_error });
                                 }
                                 note_landed(&held);
-                                done.push(held);
-                            }
-                            Err(machines::CallError::Refused(error)) if held.end.is_some() => {
-                                let verb = if held.end.as_ref().is_some_and(|end| end.delete) { "delete" } else { "archive" };
-                                let reason = if error.starts_with("unknown command") {
-                                    "Update Wain on that host and try again.".to_string()
-                                } else {
-                                    error
-                                };
-                                host_refusals.push(format!("Could not {verb} the task on {}. {reason}", saved.name));
                                 done.push(held);
                             }
                             Err(e) => {

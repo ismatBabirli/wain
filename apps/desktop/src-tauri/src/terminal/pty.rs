@@ -165,22 +165,70 @@ async fn start(
     rows: u16,
     #[cfg(unix)] launch: Option<crate::session_processes::Launch>,
 ) -> Result<Spawned> {
+    start_with(cmd, cols, rows, move |_pid| {
+        #[cfg(unix)]
+        if let Some(launch) = launch {
+            launch.record(_pid)?;
+        }
+        Ok(())
+    }).await
+}
+
+async fn start_with(
+    cmd: CommandBuilder,
+    cols: u16,
+    rows: u16,
+    record: impl FnOnce(Option<u32>) -> Result<()> + Send + 'static,
+) -> Result<Spawned> {
     let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
     tokio::task::spawn_blocking(move || {
         let pair = NativePtySystem::default().openpty(size).context("could not open a pty")?;
+        let reader = pair.master.try_clone_reader().context("could not read the pty")?;
+        let writer = pair.master.take_writer().context("could not write the pty")?;
         let child = pair.slave.spawn_command(cmd).context("could not start the program")?;
         // The slave stays open only in the child, so the shell's exit reads as EOF.
         drop(pair.slave);
-        let reader = pair.master.try_clone_reader().context("could not read the pty")?;
-        let writer = pair.master.take_writer().context("could not write the pty")?;
         let pid = child.process_id();
-        #[cfg(unix)]
-        if let Some(launch) = launch {
-            launch.record(pid)?;
+        if let Err(error) = record(pid) {
+            drop((reader, writer, pair.master));
+            abort_spawn(child);
+            return Err(error);
         }
         Ok(Spawned { master: pair.master, reader, writer, child, pid })
     })
     .await?
+}
+
+fn abort_spawn(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+    // No waiter has the child yet, so its unreaped PID still belongs to this handle.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if let Err(e) = child.kill() {
+        eprintln!("[terminal] could not stop an incomplete launch: {e}");
+    }
+    for _ in 0..20 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(wait_loop(child));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn failed_registration_stops_and_reaps_the_pty_child() {
+    let pid = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let captured = pid.clone();
+    let mut command = CommandBuilder::new("/bin/sleep");
+    command.arg("2");
+    let error = start_with(command, 80, 24, move |child_id| {
+        *captured.lock().unwrap() = child_id;
+        anyhow::bail!("test journal write failure");
+    }).await.err().unwrap();
+    assert_eq!(error.to_string(), "test journal write failure");
+    assert!(!crate::platform::pid_alive(pid.lock().unwrap().unwrap()));
 }
 
 pub(super) fn write_loop(mut writer: Box<dyn Write + Send>, inputs: std::sync::mpsc::Receiver<Vec<u8>>) {

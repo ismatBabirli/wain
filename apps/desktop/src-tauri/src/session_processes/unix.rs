@@ -18,7 +18,7 @@ const VERIFY_GRACE: Duration = Duration::from_secs(1);
 const UNINDEXED_GRACE: Duration = Duration::from_secs(120);
 
 /// A random marker inherited only by this launch, corroborated by its OS
-/// session. A process that deliberately leaves that session is outside it.
+/// session. A nested PTY needs a verified parent chain to enter the record.
 pub(crate) struct Launch {
     dir: PathBuf,
     id: String,
@@ -56,6 +56,7 @@ impl Launch {
             token: self.token,
             boot: self.boot,
             terminal: self.terminal,
+            nested: false,
             pending: false,
             observed: Vec::new(),
         }
@@ -74,6 +75,8 @@ struct Scope {
     token: String,
     boot: String,
     terminal: bool,
+    #[serde(default)]
+    nested: bool,
     pending: bool,
     observed: Vec<Identity>,
 }
@@ -116,7 +119,7 @@ impl Scope {
         if scan.identities.iter().any(|p| {
             self.root.as_ref() == Some(p)
                 || self.observed.contains(p)
-                || process::has_marker(*p, self.sid, &self.token)
+                || (!self.nested && process::has_marker(*p, self.sid, &self.token))
         }) {
             Ok(Some(scan.identities))
         } else {
@@ -165,12 +168,13 @@ impl Scope {
                 }
                 match asked.entry(p) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(Instant::now());
-                        signal(
+                        if signal(
                             p,
                             self.sid,
                             if shell { libc::SIGHUP } else { libc::SIGTERM },
-                        );
+                        ) {
+                            entry.insert(Instant::now());
+                        }
                     }
                     std::collections::hash_map::Entry::Occupied(entry)
                         if entry.get().elapsed() >= TERM_GRACE =>
@@ -287,19 +291,79 @@ fn old_enough(path: &Path) -> bool {
         .is_some_and(|age| age >= UNINDEXED_GRACE)
 }
 
+fn record_nested(
+    dir: &Path,
+    records: &[Scope],
+    scope: &Scope,
+    table: &HashMap<u32, process::Process>,
+) -> Result<()> {
+    let Some(owned) = scope.owned()? else {
+        return Ok(());
+    };
+    let mut failure = None;
+    for root in process::nested_ptys(table, &owned, scope.sid) {
+        if records
+            .iter()
+            .any(|record| record.root == Some(root) && record.boot == scope.boot)
+        {
+            continue;
+        }
+        // Live members share the PTY leader's OS session. Snapshot their births
+        // before it exits so a known member can anchor a subsequent retry.
+        let Some(observed) = process::nested_members(table, root) else {
+            continue;
+        };
+        let nested = Scope {
+            id: scope.id.clone(),
+            root: Some(root),
+            sid: root.pid,
+            token: uuid::Uuid::new_v4().to_string(),
+            boot: scope.boot.clone(),
+            terminal: true,
+            nested: true,
+            pending: true,
+            observed,
+        };
+        if let Err(e) = nested.save(dir) {
+            failure.get_or_insert(e);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 async fn mark(id: &str, unindexed: bool) -> Result<()> {
     let dir = journal().await?;
     let id = id.to_string();
     tokio::task::spawn_blocking(move || {
+        let records = scopes(&dir);
+        let candidates = records
+            .iter()
+            .filter(|s| s.id == id && !s.pending && (!unindexed || old_enough(&s.path(&dir))));
+        let mut candidates = candidates.peekable();
+        if candidates.peek().is_none() {
+            return Ok(());
+        }
+        let table = process::snapshot();
+        let boot = boot();
         let mut failure = None;
-        for mut scope in scopes(&dir)
-            .into_iter()
-            .filter(|s| s.id == id && !s.pending && (!unindexed || old_enough(&s.path(&dir))))
-        {
+        for mut scope in candidates.cloned() {
+            if let (Ok(table), Ok(boot)) = (&table, &boot) {
+                if scope.boot == *boot {
+                    if let Err(e) = record_nested(&dir, &records, &scope, table) {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
             scope.pending = true;
             if let Err(e) = scope.save(&dir) {
                 failure.get_or_insert(e);
             }
+        }
+        if let Err(error) = table {
+            failure.get_or_insert(error.into());
+        }
+        if let Err(error) = boot {
+            failure.get_or_insert(error.into());
         }
         failure.map_or(Ok(()), Err)
     })
@@ -424,6 +488,29 @@ mod tests {
             child("listen", &dir).spawn().unwrap();
             return;
         }
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        if mode == "nested" {
+            use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+            let pair = NativePtySystem::default()
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+            command.args(["--exact", FIXTURE_TEST]);
+            command.env(FIXTURE, "nested-wrapper");
+            let mut shell = pair.slave.spawn_command(command).unwrap();
+            drop(pair.slave);
+            shell.wait().unwrap();
+            return;
+        }
+        if mode == "nested-wrapper" {
+            child("listen", &dir).spawn().unwrap().wait().unwrap();
+            return;
+        }
         static ENDED: AtomicBool = AtomicBool::new(false);
         extern "C" fn terminate(_: i32) {
             ENDED.store(true, Ordering::Relaxed);
@@ -490,6 +577,7 @@ mod tests {
             token: uuid::Uuid::new_v4().to_string(),
             boot: boot().unwrap(),
             terminal: false,
+            nested: false,
             pending: true,
             observed: Vec::new(),
         };
@@ -539,12 +627,57 @@ mod tests {
             token,
             boot: boot().unwrap(),
             terminal: false,
+            nested: false,
             pending: false,
             observed: Vec::new(),
         };
         scope.save(&dir).unwrap();
         assert!(live_scopes(&dir).is_empty());
         assert!(!scope.path(&dir).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn a_live_nested_pty_can_be_cleaned_after_ownership_is_recorded() {
+        use std::os::unix::process::CommandExt;
+
+        let token = uuid::Uuid::new_v4().to_string();
+        let dir = std::env::temp_dir().join(format!("wain-process-scope-{token}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut command = child("nested", &dir);
+        // SAFETY: setsid is async-signal-safe and only changes the disposable child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let mut parent = command.spawn().unwrap();
+        let listening = port(&dir);
+        let scope = Scope {
+            id: "disposable".into(),
+            root: Some(read(parent.id()).unwrap().identity),
+            sid: parent.id(),
+            token,
+            boot: boot().unwrap(),
+            terminal: false,
+            nested: false,
+            pending: false,
+            observed: Vec::new(),
+        };
+        record_nested(&dir, &[], &scope, &process::snapshot().unwrap()).unwrap();
+        let mut recorded = scopes(&dir);
+        assert_eq!(recorded.len(), 1);
+        let nested = recorded.first_mut().unwrap();
+        assert_ne!(nested.sid, scope.sid);
+        assert!(nested.clean(&dir, None).unwrap());
+        assert!(parent.wait().unwrap().success());
+        assert!(dir.join("term").exists());
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, listening)).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

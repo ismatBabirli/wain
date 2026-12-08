@@ -216,6 +216,7 @@ pub async fn restore_from(input: impl Read + Send + 'static, project_path: Optio
     static RESTORING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _restoring = RESTORING.lock().await;
     let id = manifest.session["sessionId"].as_str().unwrap_or_default();
+    let _lifecycle = crate::session_processes::lock(id).await;
     if crate::store::get_session_index_item(id).await?.is_some() {
         bail!("this machine already has session {id}");
     }
@@ -231,7 +232,9 @@ pub async fn restore_from(input: impl Read + Send + 'static, project_path: Optio
         }
     }
     let homes = Homes::here().await?;
-    let (item, undo) = restore_into(manifest, &staging.0, &homes, Some(project)).await?;
+    let (mut item, undo) = restore_into(manifest, &staging.0, &homes, Some(project)).await?;
+    // A restored ID starts a new lifetime for pending actions aimed at that row.
+    item.created = crate::events::now_rfc3339();
     if let Err(e) = crate::store::append_session_index_item(item.clone()).await {
         undo.run().await;
         return Err(e);

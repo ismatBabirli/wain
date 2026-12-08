@@ -1,7 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { overlayHeld, type HeldFlag } from "@/lib/heldFlags";
+import { finishSessionEnd, holdSessionEnd, overlayHeld, type HeldFlag, type SessionEnd } from "@/lib/heldFlags";
+import { invoke } from "@/lib/transport";
 import type { SessionIndexItem } from "@/types/events";
+
+vi.mock("./transport", () => ({
+  LOCAL: "local",
+  invoke: vi.fn(),
+}));
 
 const row = (sessionId: string, over: Partial<SessionIndexItem> = {}) =>
   ({ sessionId, aside: false, pinned: false, modified: "2026-11-10T00:00:00Z", ...over }) as SessionIndexItem;
@@ -41,4 +47,20 @@ describe("overlayHeld", () => {
     const items = [row("a")];
     expect(overlayHeld(items, [])).toBe(items);
   });
+});
+
+it("queues the original archive receipt after a lost connected reply", async () => {
+  const end: SessionEnd = {
+    sessionId: "session",
+    created: "2026-12-08T00:00:00Z",
+    delete: false,
+    request: "12345678-1234-4321-8765-123456789abc",
+  };
+  vi.mocked(invoke).mockRejectedValueOnce("connection lost after archive").mockResolvedValueOnce(null);
+
+  await expect(finishSessionEnd("paired", end, {})).rejects.toBe("connection lost after archive");
+  await holdSessionEnd("paired", end);
+
+  expect(invoke).toHaveBeenNthCalledWith(1, "finish_held_session", end, "paired");
+  expect(invoke).toHaveBeenNthCalledWith(2, "hold_session_end", { machine: "paired", ...end }, "local");
 });
