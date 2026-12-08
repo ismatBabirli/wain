@@ -1137,6 +1137,8 @@
   /* Chrome outside the transcript — sidebar, headers, panel. */
   --text-ui: 0.8125rem;
   --text-ui--line-height: 1.4;
+  --text-session-title: 0.9375rem;
+  --text-session-title--line-height: 1.3;
   /* **Not `--text-composer`, and not `--text-input` before it.** A font-size
      token and a colour token share one utility name, and the colour wins it —
      `--color-input` is shadcn's and `--color-composer` is the composer card's

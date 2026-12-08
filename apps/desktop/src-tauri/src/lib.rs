@@ -1198,8 +1198,7 @@ async fn answer_questions(
 }
 
 /// Moves a session's unread mark. The frontend calls this with `read` when the
-/// user views the session — a `completed` badge is "finished and unread", so
-/// reading is what retires it — and without it when they ask for the mark back
+/// user views the session, and without it when they ask for the mark back
 /// from the row's menu. Returns the status as written, `None` when nothing
 /// changed: the session was not in the state that moves, or the id is unknown.
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -1220,6 +1219,7 @@ async fn mark_session_read(
             session_id: session_id.to_string(),
             status: SessionStatus::Idle,
             modified: None,
+            finished: None,
         };
         if let Err(e) = sink.emit("session_status", &event) {
             eprintln!("[status emit err] {e}");

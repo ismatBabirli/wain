@@ -4118,7 +4118,7 @@ useEffect(() => {
 
 useEffect(() => {
   const listenerPromise = listen<SessionStatusEvent>("session_status", (event) => {
-    const { sessionId, status, modified } = event.payload;
+    const { sessionId, status, modified, finished } = event.payload;
     // Its child dying is the last thing a deleted session says.
     if (deletedRef.current.has(sessionId)) return;
 
@@ -4126,9 +4126,11 @@ useEffect(() => {
     // finishing in the background rises to the top the moment it does, rather
     // than sitting wherever its last send left it until the next refetch.
     // Applied before the read branch below, which returns.
-    if (modified) {
+    if (modified || finished !== undefined) {
       setSessionIndexItems((prev) =>
-        prev.map((i) => (i.sessionId === sessionId ? { ...i, modified } : i)),
+        prev.map((i) => i.sessionId === sessionId
+          ? { ...i, modified: modified ?? i.modified, finished: finished ?? i.finished }
+          : i),
       );
     }
 

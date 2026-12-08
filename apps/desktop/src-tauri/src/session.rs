@@ -12,6 +12,7 @@ use crate::{
             permissions::{answer_response, decision_response, PendingPermissions, Reply},
         },
         fx::DeferredControls,
+        rpc::WriteJournal,
         FastMode,
     },
     issues::{self, IssueRef},
@@ -60,6 +61,10 @@ pub struct SessionStatusEvent {
     /// and the sidebar orders by it, so a session finishing has to move to the
     /// top without a refetch. `None` only when the id is no longer indexed.
     pub modified: Option<String>,
+    /// The last turn's result when known; a read leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub finished: Option<bool>,
 }
 
 /// Emitted as `session_serving` when the serving sweep's verdict on a session
@@ -942,12 +947,18 @@ static UNREAD_BEFORE: std::sync::LazyLock<std::sync::Mutex<std::collections::Has
 /// propagated: status is derived state, and losing one update must not take
 /// down the stdout loop that noticed it.
 pub async fn publish_status(session_id: &str, status: SessionStatus, app: &Sink) {
-    publish_status_moving(session_id, status, None, app).await
+    publish_status_moving(session_id, status, None, None, app).await
 }
 
 /// [`publish_status`], with `moves` saying whether the row's time moves where
 /// the default would not do: a quiet turn's end leaves the row where it was.
-pub async fn publish_status_moving(session_id: &str, status: SessionStatus, moves: Option<bool>, app: &Sink) {
+async fn publish_status_moving(
+    session_id: &str,
+    status: SessionStatus,
+    moves: Option<bool>,
+    finished: Option<bool>,
+    app: &Sink,
+) {
     // A turn only the reader's own prompt opened moves the row up as it starts;
     // anyone else's waits to see whether it ends with anything for them (#224).
     let moves = moves.unwrap_or(match status {
@@ -955,7 +966,7 @@ pub async fn publish_status_moving(session_id: &str, status: SessionStatus, move
         SessionStatus::InProgress => crate::notify::starter_now(session_id) == Some(crate::notify::Starter::User),
         _ => true,
     });
-    let modified = match crate::store::set_session_status_moving(session_id, status, moves).await {
+    let (modified, finished) = match crate::store::set_session_status_moving(session_id, status, moves, finished).await {
         Ok(Some((item, was))) => {
             if status == SessionStatus::InProgress && was != SessionStatus::InProgress {
                 let mut unread = UNREAD_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -965,12 +976,12 @@ pub async fn publish_status_moving(session_id: &str, status: SessionStatus, move
                     unread.remove(session_id);
                 }
             }
-            Some(item.modified)
+            (Some(item.modified), item.finished)
         }
-        Ok(None) => None,
+        Ok(None) => (None, None),
         Err(e) => {
             eprintln!("[status write err] {e}");
-            None
+            (None, None)
         }
     };
 
@@ -978,6 +989,7 @@ pub async fn publish_status_moving(session_id: &str, status: SessionStatus, move
         session_id: session_id.to_string(),
         status,
         modified,
+        finished,
     };
     if let Err(e) = app.emit("session_status", &event) {
         eprintln!("[status emit err] {e}");
@@ -1063,10 +1075,6 @@ async fn close_turn_unmoved(turn: &OpenTurn<'_>, epoch: u64, payload: AgentEvent
         let next = tracker.on_event(&closed.payload);
         (closed, next)
     };
-    if let Some(next) = next {
-        publish_status(turn.session_id, next, app).await;
-    }
-
     let ctx = Ingest {
         session_id: turn.session_id,
         harness: turn.harness,
@@ -1076,7 +1084,7 @@ async fn close_turn_unmoved(turn: &OpenTurn<'_>, epoch: u64, payload: AgentEvent
         flush_seq: turn.seq,
         flush_transport: turn.transport,
     };
-    ingest_event(&ctx, closed, app, false).await;
+    ingest_event(&ctx, closed, app, IngestTracking::AlreadyClosed(next)).await;
 }
 
 /// Runs pi's compaction, which answers only once the summary is written and
@@ -2530,6 +2538,7 @@ impl SessionManager {
         let behind = !restored.is_empty() && !resuming;
         *session.queued.lock().await = restored;
         let sent = if behind {
+            let _handoff = session.stdin.hold_handoff().await;
             session.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
             // The reservation `ingest` makes for a one-prompt-per-turn flush.
             if session.stdin.one_prompt_per_turn() {
@@ -2539,7 +2548,7 @@ impl SessionManager {
             }
             // A fresh turn on a new child, so its first prompt takes the send's baseline.
             let (queued, seq, stdin, status) = (&session.queued, &session.seq, &session.stdin, &session.status);
-            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, app).await;
+            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
             Ok(())
         } else {
             session.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app).await
@@ -3269,6 +3278,16 @@ impl Transport {
         matches!(self, Transport::Fx(_) | Transport::OpenCode(_))
     }
 
+    /// Keeps the reader's EOF cleanup behind an ACP queue reservation.
+    async fn hold_handoff(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let client = match self {
+            Transport::Fx(session) => &session.client,
+            Transport::OpenCode(session) => &session.client,
+            _ => return None,
+        };
+        Some(client.hold_handoff().await)
+    }
+
     /// Whether a prompt sent mid-turn goes into the running turn rather than
     /// Wain's queue: pi and grok always, OpenCode from 2.
     pub fn steers(&self) -> bool {
@@ -3290,14 +3309,19 @@ impl Transport {
     /// both — the same trap `title_command`'s one match exists to close.
     ///
     /// fx drops `images`: its Codex provider answered `refused` to one on capture.
-    pub async fn open_turn(&self, text: &str, images: &[attachments::PreparedImage]) -> Option<Result<()>> {
+    pub async fn open_turn(
+        &self,
+        text: &str,
+        images: &[attachments::PreparedImage],
+        journal: Option<WriteJournal>,
+    ) -> Option<Result<()>> {
         match self {
-            Transport::Fx(session) => Some(crate::harness::fx::start_turn(session, text).await),
+            Transport::Fx(session) => Some(crate::harness::fx::start_turn(session, text, journal).await),
             Transport::Grok(session) => {
                 Some(crate::harness::grok::start_turn(session, text, images).await)
             }
             Transport::OpenCode(session) => {
-                Some(crate::harness::opencode::start_turn(session, text, images).await)
+                Some(crate::harness::opencode::start_turn(session, text, images, journal).await)
             }
             _ => None,
         }
@@ -3550,7 +3574,7 @@ impl Session {
         origin: Option<Origin>,
         app: &Sink,
     ) -> Result<()> {
-        let (_, runs) = deliver_prompt(
+        let delivery = deliver_prompt(
             &self.id,
             self.harness,
             prompt,
@@ -3572,25 +3596,13 @@ impl Session {
         // nothing, and the command's error is what the frontend acts on.
         let mut next = self.status.lock().await.on_send();
 
-        // pi's compaction runs as the turn `on_send` just opened, started
-        // here rather than in `deliver_prompt` since closing it takes the
-        // tracker. Its answer can only land once this send lets the slot go.
-        if let Transport::Pi(client) = &self.stdin {
-            if crate::bots::compact::is_compact(prompt, attachment_paths) {
+        let compacting = match &self.stdin {
+            Transport::Pi(client) if crate::bots::compact::is_compact(prompt, attachment_paths) => {
                 client.set_compacting(true);
-                let epoch = self.status.lock().await.epoch();
-                tokio::spawn(run_pi_compaction(
-                    self.id.clone(),
-                    client.clone(),
-                    epoch,
-                    self.seq.clone(),
-                    self.status.clone(),
-                    self.queued.clone(),
-                    self.stdin.clone(),
-                    app.clone(),
-                ));
+                Some(client.clone())
             }
-        }
+            _ => None,
+        };
 
         // A prompt pi handled itself starts no run, so nothing will ever close
         // the turn the send just opened — and the composer, already busy
@@ -3598,7 +3610,7 @@ impl Session {
         // `on_send`, since doing it before would be reopened by it. The head is
         // the baseline: nothing ran, so the changes panel reads the turn as
         // having changed nothing rather than diffing it against "now".
-        if !runs {
+        if !delivery.runs {
             let closed = AgentEvent::mint(
                 self.id.clone(),
                 self.harness,
@@ -3623,7 +3635,21 @@ impl Session {
         }
 
         if let Some(next) = next {
-            publish_status(&self.id, next, app).await;
+            publish_status_moving(&self.id, next, None, (!delivery.runs).then_some(true), app).await;
+        }
+        // Even an immediate compaction result has to follow the running status.
+        if let Some(client) = compacting {
+            let epoch = self.status.lock().await.epoch();
+            tokio::spawn(run_pi_compaction(
+                self.id.clone(),
+                client,
+                epoch,
+                self.seq.clone(),
+                self.status.clone(),
+                self.queued.clone(),
+                self.stdin.clone(),
+                app.clone(),
+            ));
         }
 
         Ok(())
@@ -3797,6 +3823,7 @@ impl Session {
             &self.seq,
             &self.stdin,
             &self.status,
+            None,
             None,
             app,
         )
@@ -4487,6 +4514,12 @@ fn lead_in_around(hidden: Option<&str>, text: &str, after: bool) -> String {
     }
 }
 
+struct PromptDelivery {
+    text: String,
+    runs: bool,
+    event_id: String,
+}
+
 /// Persists the user's own prompt event, emits it, then writes it to the
 /// child's stdin — the CLI never echoes a prompt back, so this is the only
 /// place it enters the transcript.
@@ -4520,7 +4553,7 @@ async fn deliver_prompt(
     seq: &Arc<AtomicU64>,
     transport: &Transport,
     app: &Sink,
-) -> Result<(String, bool)> {
+) -> Result<PromptDelivery> {
     // Ahead of the event, because it is what decides the event's own text:
     // a non-image attachment becomes an `@path` mention on the prompt, and
     // the transcript has to show what the model was actually given.
@@ -4637,6 +4670,8 @@ async fn deliver_prompt(
     // Nothing tracks turns yet; Claude Code opens one per `init`.
     let agent_event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
 
+    let event_id = agent_event.id.clone();
+
     // The frontend clears aside and any scheduled continue on the event below,
     // so the index has to agree —
     // and first, so a Set aside the reader makes after seeing the event lands
@@ -4661,10 +4696,13 @@ async fn deliver_prompt(
         append_session_event(session_id, event).await?;
     }
 
+    let mut delivery_result = PromptDelivery { text: given, runs: true, event_id };
+    let given = &delivery_result.text;
+
     // Logged, not sent: the caller holds the text and opens the turn itself.
     if !send {
         handover.sent();
-        return Ok((given, true));
+        return Ok(delivery_result);
     }
 
     // Codex's and fx's compactions open a turn of their own, closed as any
@@ -4675,17 +4713,17 @@ async fn deliver_prompt(
             Transport::Rpc(thread) => {
                 crate::harness::codex::compact(thread).await?;
                 handover.sent();
-                return Ok((given, true));
+                return Ok(delivery_result);
             }
             Transport::Pi(_) => {
                 handover.sent();
-                return Ok((given, true));
+                return Ok(delivery_result);
             }
             Transport::Fx(session) => {
                 let before = crate::bots::compact::occupancy(session_id).await;
                 crate::harness::fx::compact(session, before).await?;
                 handover.sent();
-                return Ok((given, true));
+                return Ok(delivery_result);
             }
             _ => {}
         }
@@ -4697,26 +4735,27 @@ async fn deliver_prompt(
     if let Some((thread, input)) = codex {
         crate::harness::codex::start_turn(thread, input).await?;
         handover.sent();
-        return Ok((given, true));
+        return Ok(delivery_result);
     }
     // pi takes a prompt as a command whose answer says it was accepted, so the
     // write is the send rather than a line the child picks up on its own
     // schedule.
     if let Transport::Pi(client) = transport {
-        let runs = crate::harness::pi::send_prompt(client, &given, delivery, &prepared.images)
+        let runs = crate::harness::pi::send_prompt(client, given, delivery, &prepared.images)
             .await
             .context(Undelivered)?;
         handover.sent();
-        return Ok((given, runs));
+        delivery_result.runs = runs;
+        return Ok(delivery_result);
     }
     // grok takes a prompt into the running turn through a method of its own;
     // a second `session/prompt` would take over the id the turn settles on.
     if let (Transport::Grok(session), crate::harness::pi::Delivery::Steer) = (transport, delivery) {
-        crate::harness::grok::interject(session, &given, &prepared.images)
+        crate::harness::grok::interject(session, given, &prepared.images)
             .await
             .context(Undelivered)?;
         handover.sent();
-        return Ok((given, true));
+        return Ok(delivery_result);
     }
     // OpenCode 2 takes a prompt into the running turn through
     // `_session/steering`. A turn that ended under the caller's check answers
@@ -4724,23 +4763,23 @@ async fn deliver_prompt(
     // before the last turn's answer was read, it takes over the id that
     // closes the turn, so the two read as one.
     if let (Transport::OpenCode(session), crate::harness::pi::Delivery::Steer) = (transport, delivery) {
-        let injected = crate::harness::opencode::steer(session, &given, &prepared.images)
+        let injected = crate::harness::opencode::steer(session, given, &prepared.images)
             .await
             .context(Undelivered)?;
         if !injected {
-            crate::harness::opencode::start_turn(session, &given, &prepared.images)
+            crate::harness::opencode::start_turn(session, given, &prepared.images, None)
                 .await
                 .context(Undelivered)?;
         }
         handover.sent();
-        return Ok((given, true));
+        return Ok(delivery_result);
     }
     // fx and grok take a prompt as a request that blocks for the turn, so the
     // write is the send and the reader settles the answer.
-    if let Some(sent) = transport.open_turn(&given, &prepared.images).await {
+    if let Some(sent) = transport.open_turn(given, &prepared.images, None).await {
         sent?;
         handover.sent();
-        return Ok((given, true));
+        return Ok(delivery_result);
     }
     let stdin = transport.lines()?;
 
@@ -4770,7 +4809,7 @@ async fn deliver_prompt(
     let line = json!({"type":"user","message":{"role":"user","content": content}});
     write_line(stdin, &line).await?;
     handover.sent();
-    Ok((given, true))
+    Ok(delivery_result)
 }
 
 /// The handles a read loop needs once its harness has stopped being relevant.
@@ -4800,12 +4839,15 @@ pub struct Ingest<'a> {
 /// drift, and the drift would be silent — a second harness whose deltas were
 /// persisted looks exactly like one whose logs are simply larger.
 pub async fn ingest(ctx: &Ingest<'_>, agent_event: AgentEvent, app: &Sink) {
-    ingest_event(ctx, agent_event, app, true).await
+    ingest_event(ctx, agent_event, app, IngestTracking::Live).await
 }
 
-/// [`ingest`], with `tracked` false for an event whose status change the
-/// caller already made under its own lock — Stop's close, which has to check
-/// and close the turn in one step.
+enum IngestTracking {
+    Live,
+    /// Stop and compaction already checked the epoch and closed the tracker under one lock.
+    AlreadyClosed(Option<SessionStatus>),
+}
+
 /// Each session's last main-thread reply this turn. Only Claude Code fills
 /// `TurnCompleted.final_text`; Codex, fx, grok and pi say their answer in
 /// `AssistantText` alone, so a report reading the closing event found nothing.
@@ -5007,7 +5049,7 @@ fn report_text(status: TurnStatus, stop_reason: Option<&str>, final_text: Option
     }
 }
 
-async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink, tracked: bool) {
+async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink, tracking: IngestTracking) {
     crate::idle::touch(crate::idle::Kind::Agent);
     // Never logged or drawn: the `block_stop` behind it retires its preview.
     if agent_event.subagent.is_none() && drops_echo(ctx.session_id, &mut agent_event.payload) {
@@ -5160,8 +5202,13 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
     //
     // Order is status→queued, matching every other holder of both, so no
     // deadlock: nothing holds `queued` while awaiting `status`.
-    let (next_status, reserved, limit_reset) = if !tracked {
-        (None, false, None)
+    let handoff = if matches!(agent_event.payload, AgentEventPayload::TurnCompleted { .. }) {
+        ctx.flush_transport.hold_handoff().await
+    } else {
+        None
+    };
+    let (next_status, reserved, limit_reset, moves) = if let IngestTracking::AlreadyClosed(next) = tracking {
+        (next, false, None, None)
     } else {
         let mut tracker = ctx.status.lock().await;
         let before = tracker.status();
@@ -5182,10 +5229,34 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
             tracker.on_send();
         }
         let after = tracker.status();
-        ((after != before).then_some(after), reserve, limit_reset)
+        ((after != before).then_some(after), reserve, limit_reset, quiet_turn.then_some(false))
+    };
+    let main_thread = agent_event.subagent.is_none();
+    let completion = main_thread.then(|| crate::store::completed_turn(&agent_event.payload)).flatten();
+    let boundary = completion.is_some()
+        || (main_thread && matches!(agent_event.payload, AgentEventPayload::TurnStarted(_)));
+    let finished = if boundary {
+        // Recovery reads the log's last boundary when a status write did not land.
+        match append_session_event(ctx.session_id, agent_event.clone()).await {
+            Ok(()) => completion,
+            Err(err) => {
+                eprintln!("[write err] {err}");
+                completion.map(|_| false)
+            }
+        }
+    } else {
+        None
     };
     if let Some(next) = next_status {
-        publish_status_moving(ctx.session_id, next, quiet_turn.then_some(false), app).await;
+        publish_status_moving(ctx.session_id, next, moves, finished, app).await;
+    } else if !reserved {
+        if let Some(finished) = finished {
+            match crate::store::set_session_finished(ctx.session_id, finished).await {
+                Ok(Some(item)) => { app.emit(crate::orchestration::SESSION_CHANGED, &item).ok(); }
+                Ok(None) => {}
+                Err(err) => eprintln!("[finish write err] {err}"),
+            }
+        }
     }
     if let Some(at) = limit_reset {
         crate::auto_continue::schedule(ctx.session_id, &at, app).await;
@@ -5244,8 +5315,10 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         }
     }
 
-    if let Err(err) = append_session_event(ctx.session_id, agent_event).await {
-        eprintln!("[write err] {err}");
+    if !boundary {
+        if let Err(err) = append_session_event(ctx.session_id, agent_event).await {
+            eprintln!("[write err] {err}");
+        }
     }
 
     // A new bot's greeting, then Wain's question for the user's name as a
@@ -5291,9 +5364,9 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
     // Spawned rather than made fire-and-forget so the send still reports its own
     // failure. Ordering is unaffected — the queue was drained under one lock, and
     // `flush_queued` already logs rather than propagates.
-    // fx for the same reason: its deferred settings are requests too, applied
-    // at the flush before the queued prompt opens.
-    if matches!(ctx.flush_transport, Transport::Rpc(_) | Transport::Fx(_)) {
+    // fx applies deferred settings here too. Both ACP writers can wait for a
+    // pipe the child will read only after we drain its stdout.
+    if matches!(ctx.flush_transport, Transport::Rpc(_) | Transport::Fx(_) | Transport::OpenCode(_)) {
         let session_id = ctx.session_id.to_string();
         let harness = ctx.harness;
         let queued = ctx.queued.clone();
@@ -5303,8 +5376,9 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         let app = app.clone();
 
         tokio::spawn(async move {
+            let _handoff = handoff;
             flush_queued(
-                &session_id, harness, &queued, &seq, &transport, &status, None, &app,
+                &session_id, harness, &queued, &seq, &transport, &status, None, finished, &app,
             )
             .await;
         });
@@ -5319,6 +5393,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         ctx.flush_transport,
         ctx.status,
         None,
+        finished,
         app,
     )
     .await;
@@ -5542,6 +5617,7 @@ pub async fn flush_queued(
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
     baseline: Option<String>,
+    previous_finished: Option<bool>,
     app: &Sink,
 ) {
     // A server on its way out hands nothing to a child it is about to stop:
@@ -5554,7 +5630,7 @@ pub async fn flush_queued(
     // release is a two-lock affair the batch model has no answer to. Its own
     // path.
     if transport.one_prompt_per_turn() {
-        flush_one_per_turn(session_id, harness, queued, seq, transport, status, baseline, app).await;
+        flush_one_per_turn(session_id, harness, queued, seq, transport, status, baseline, previous_finished, app).await;
         return;
     }
 
@@ -5628,6 +5704,7 @@ async fn flush_one_per_turn(
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
     mut baseline: Option<String>,
+    previous_finished: Option<bool>,
     app: &Sink,
 ) {
     loop {
@@ -5643,9 +5720,8 @@ async fn flush_one_per_turn(
             if batch.is_empty() {
                 let released = tracker.release_reserved_turn();
                 drop(held);
-                drop(tracker);
                 if let Some(next) = released {
-                    publish_status(session_id, next, app).await;
+                    publish_status_moving(session_id, next, None, previous_finished, app).await;
                 }
                 return;
             }
@@ -5670,6 +5746,7 @@ async fn flush_one_per_turn(
         // The text comes back prepared — a non-image attachment is an `@path` on
         // it by now — which is what may be joined.
         let mut texts = Vec::new();
+        let mut message_ids = Vec::new();
         for message in batch {
             match deliver_prompt(
                 session_id,
@@ -5690,7 +5767,10 @@ async fn flush_one_per_turn(
             )
             .await
             {
-                Ok((text, _)) => texts.push(text),
+                Ok(delivery) => {
+                    texts.push(delivery.text);
+                    message_ids.push(delivery.event_id);
+                }
                 Err(err) => {
                     eprintln!("[queued flush err] {err}");
                     report_send_failure(session_id, harness, &err.to_string(), seq, app)
@@ -5700,17 +5780,19 @@ async fn flush_one_per_turn(
         }
         publish_queue(session_id, queued, app).await;
 
+        if texts.is_empty() {
+            continue;
+        }
+
         // One prompt, blank-line separated, because one is all fx takes. On
         // success the reservation stands as `InProgress` and the turn is this
         // batch's; on failure every message is already on screen and in the log,
         // so the sentence saying why is the only thing still owing.
-        let mut handover = HandoverGuard { session_id, text: None, ask: false };
-        if !texts.is_empty() {
-            handover.text = take_hidden(session_id).await;
-        }
+        let mut handover = HandoverGuard { session_id, text: take_hidden(session_id).await, ask: false };
         let joined = texts.join("\n\n");
         let given = lead_in_around(handover.text.as_deref(), &joined, joined.starts_with('/'));
-        if let (false, Some(sent)) = (texts.is_empty(), transport.open_turn(&given, &[]).await) {
+        let journal = queued_handoff_journal(session_id, harness, message_ids, seq);
+        if let Some(sent) = transport.open_turn(&given, &[], Some(journal)).await {
             match sent {
                 Ok(()) => {
                     handover.sent();
@@ -5730,6 +5812,33 @@ async fn flush_one_per_turn(
         // Nothing reached the child, so nothing will flush whatever queued
         // behind this. Round again: the reservation is only given back where the
         // queue is empty under both locks.
+    }
+}
+
+/// A pipe write and a log append cannot commit together, so an uncanceled intent survives as interrupted work.
+fn queued_handoff_journal(
+    id: &str,
+    harness: Harness,
+    message_ids: Vec<String>,
+    seq: &Arc<AtomicU64>,
+) -> WriteJournal {
+    let event = AgentEvent::mint(
+        id.to_string(), harness, seq.fetch_add(1, Relaxed), None, None,
+        AgentEventPayload::QueuedTurnHandoff { message_ids: message_ids.clone() },
+    );
+    let handoff_id = event.id.clone();
+    let id = event.session_id.clone();
+    let cancel_id = id.clone();
+    let cancel_seq = Arc::clone(seq);
+    WriteJournal {
+        prepare: Box::pin(async move { append_session_event(&id, event).await }),
+        cancel: Box::pin(async move {
+            let event = AgentEvent::mint(
+                cancel_id.clone(), harness, cancel_seq.fetch_add(1, Relaxed), None, None,
+                AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, message_ids: Some(message_ids) },
+            );
+            append_session_event(&cancel_id, event).await
+        }),
     }
 }
 
@@ -6128,6 +6237,499 @@ mod tests {
         assert!(same.is_err(), "ran over its own session's send");
     }
 
+    #[cfg(unix)]
+    async fn running_finish_fixture(harness: Harness) -> (SessionIndexItem, Arc<Mutex<StatusTracker>>) {
+        let id = Uuid::now_v7().to_string();
+        let dir = std::env::temp_dir();
+        let cwd = dir.to_str().unwrap();
+        let mut item = SessionIndexItem::new(
+            &id, harness, cwd, cwd, None, None, "Finish fixture",
+            ModelId::new(""), None, ApprovalPolicy::default(), false, None,
+        );
+        item.status = SessionStatus::InProgress;
+        crate::store::append_session_index_item(item.clone()).await.unwrap();
+        let mut tracker = StatusTracker::default();
+        tracker.on_send();
+        (item, Arc::new(Mutex::new(tracker)))
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn finish_outcomes_are_published_from_isolated_fixtures() {
+        const CHILD: &str = "WAIN_FINISHED_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            a_successful_pi_compaction_publishes_the_persisted_finish().await;
+            an_fx_follow_up_that_never_reaches_the_child_keeps_the_previous_finish().await;
+            for harness in [Harness::Fx, Harness::OpenCode] {
+                a_broken_acp_pipe_cancels_the_handoff(harness).await;
+                the_acp_batch_is_recovered_before_the_first_update(harness).await;
+                acp_eof_distinguishes_partial_and_complete_writes(harness).await;
+                for blocked_writer in [false, true] {
+                    acp_eof_before_handoff(harness, blocked_writer).await;
+                }
+                an_explicit_cut_does_not_resume_a_canceled_handoff(harness).await;
+            }
+            return;
+        }
+        // The store caches its home for the life of the process.
+        let home = std::env::temp_dir().join(format!("wain-finish-{}", Uuid::now_v7()));
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::finish_outcomes_are_published_from_isolated_fixtures"])
+            .env(CHILD, "1")
+            .env("WAIN_HOME", &home)
+            .output()
+            .await
+            .unwrap();
+        let _ = tokio::fs::remove_dir_all(home).await;
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    }
+
+    #[cfg(unix)]
+    async fn a_successful_pi_compaction_publishes_the_persisted_finish() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (item, status) = running_finish_fixture(Harness::Pi).await;
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let client = crate::harness::pi::rpc::PiClient::new(child.stdin.take().unwrap());
+        let mut requests = BufReader::new(child.stdout.take().unwrap()).lines();
+        let (sent, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Sink::new(move |event, payload| {
+            if event == "session_status" {
+                sent.send(payload).unwrap();
+            }
+        });
+        let epoch = status.lock().await.epoch();
+        let compact = run_pi_compaction(
+            item.session_id.clone(), client.clone(), epoch, Default::default(), status,
+            Default::default(), Transport::Pi(client.clone()), sink,
+        );
+        let answer = async {
+            let request: serde_json::Value = serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], "compact");
+            let response = json!({"type":"response","id":request["id"],"command":"compact","success":true});
+            client.accept(&response.to_string()).await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(compact, answer) }).await.unwrap();
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        assert_eq!(crate::store::completed_turn(&events.last().unwrap().payload), Some(true));
+        assert_eq!(updates.try_recv().unwrap()["finished"], true);
+        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn finish_with_queued_follow_ups(
+        item: &SessionIndexItem,
+        status: &Arc<Mutex<StatusTracker>>,
+        transport: &Transport,
+        sink: &Sink,
+        messages: &[&str],
+    ) -> (QueuedMessages, Arc<AtomicU64>) {
+        let queued = Arc::new(Mutex::new(messages.iter().map(|text| QueuedMessage {
+            id: Uuid::now_v7().to_string(),
+            session_id: item.session_id.clone(),
+            text: (*text).into(),
+            attachment_paths: vec![],
+            from: None,
+            issues: vec![],
+            hidden: false,
+            origin: None,
+        }).collect()));
+        let completed_seq = crate::store::next_seq_by_session_id(&item.session_id).await.unwrap();
+        let seq = Arc::new(AtomicU64::new(completed_seq + 1));
+        let ctx = Ingest {
+            session_id: &item.session_id, harness: item.harness, session_cwd: &item.cwd,
+            status, queued: &queued, flush_seq: &seq, flush_transport: transport,
+        };
+        let completed = AgentEvent::mint(item.session_id.clone(), item.harness, completed_seq, None, None, turn_completed());
+        ingest(&ctx, completed, sink).await;
+        (queued, seq)
+    }
+
+    #[cfg(unix)]
+    async fn an_fx_follow_up_that_never_reaches_the_child_keeps_the_previous_finish() {
+        let (item, status) = running_finish_fixture(Harness::Fx).await;
+        let transport = Transport::Fx(crate::harness::fx::FxSession::without_writer());
+        let (sent, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Sink::new(move |event, payload| {
+            if event == "session_status" {
+                sent.send(payload).unwrap();
+            }
+        });
+        finish_with_queued_follow_ups(&item, &status, &transport, &sink, &["Follow up"]).await;
+        let update = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await.unwrap().unwrap();
+        assert_eq!(update["status"], "completed");
+        assert_eq!(update["finished"], true);
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        assert!(matches!(&events.last().unwrap().payload, AgentEventPayload::Error { message, .. } if message.contains("could not be sent")));
+        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
+
+        // Model a crash before the rejected reservation could return to Completed.
+        set_session_status(&item.session_id, SessionStatus::InProgress).await.unwrap();
+        assert!(crate::store::reset_in_progress_sessions().await.unwrap().is_empty());
+        let recovered = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(recovered.status, SessionStatus::Idle);
+        assert_eq!(recovered.finished, Some(true));
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn acp_test_transport(harness: Harness, stdin: ChildStdin) -> Transport {
+        match harness {
+            Harness::Fx => Transport::Fx(crate::harness::fx::FxSession::with_test_writer(stdin)),
+            Harness::OpenCode => Transport::OpenCode(crate::harness::opencode::OpenCodeSession::with_test_writer(stdin)),
+            _ => panic!("expected an ACP harness"),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn a_broken_acp_pipe_cancels_the_handoff(harness: Harness) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (item, status) = running_finish_fixture(harness).await;
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exec 0<&-; printf 'stdin closed\n'; exec sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), stdout.next_line()).await.unwrap().unwrap().as_deref(),
+            Some("stdin closed"),
+        );
+        let transport = acp_test_transport(harness, child.stdin.take().unwrap());
+        let (sent, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Sink::new(move |event, payload| {
+            if event == "session_status" {
+                sent.send(payload).unwrap();
+            }
+        });
+        finish_with_queued_follow_ups(&item, &status, &transport, &sink, &["Undelivered follow-up"]).await;
+        let update = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await.unwrap().unwrap();
+        assert_eq!(update["status"], "completed");
+        assert_eq!(update["finished"], true);
+        assert!(child.try_wait().unwrap().is_none(), "stdout must remain open");
+
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        let [_, _, handoff, canceled, error] = events.as_slice() else { panic!("unexpected log: {events:?}") };
+        assert!(matches!(&handoff.payload, AgentEventPayload::QueuedTurnHandoff { .. }));
+        assert!(matches!(&canceled.payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, .. } if handoff_id == &handoff.id));
+        assert!(matches!(&error.payload, AgentEventPayload::Error { message, .. } if message.contains("writing to the agent's input pipe failed")));
+        set_session_status(&item.session_id, SessionStatus::InProgress).await.unwrap();
+        assert!(crate::store::reset_in_progress_sessions().await.unwrap().is_empty());
+        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn the_acp_batch_is_recovered_before_the_first_update(harness: Harness) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (item, status) = running_finish_fixture(harness).await;
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let transport = acp_test_transport(harness, child.stdin.take().unwrap());
+        let mut requests = BufReader::new(child.stdout.take().unwrap()).lines();
+        let sink = Sink::new(|_, _| {});
+        let previous_prompt = serde_json::from_value(json!({
+            "type": "user_message", "text": "Previous batch", "queued": true,
+        })).unwrap();
+        append_session_event(
+            &item.session_id,
+            AgentEvent::mint(item.session_id.clone(), harness, 0, None, None, previous_prompt),
+        ).await.unwrap();
+        finish_with_queued_follow_ups(&item, &status, &transport, &sink, &["First follow-up", "Second follow-up"]).await;
+
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.next_line()).await.unwrap().unwrap().unwrap();
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["method"], "session/prompt");
+        assert_eq!(request["params"]["prompt"][0]["text"], "First follow-up\n\nSecond follow-up");
+
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        let [_, result, first, second, handoff] = events.as_slice() else { panic!("unexpected log: {events:?}") };
+        assert_eq!(crate::store::completed_turn(&result.payload), Some(true));
+        assert!(matches!(&handoff.payload, AgentEventPayload::QueuedTurnHandoff { message_ids }
+            if message_ids == &[first.id.clone(), second.id.clone()]));
+        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().status, SessionStatus::InProgress);
+
+        let cuts = crate::store::reset_in_progress_sessions().await.unwrap();
+        assert_eq!(cuts, [item.session_id.clone()]);
+        let recovered = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(recovered.status, SessionStatus::Idle);
+        assert_eq!(recovered.finished, Some(false));
+        let handoff_time = chrono::DateTime::parse_from_rfc3339(&handoff.ts).unwrap();
+        let log = crate::store::get_session_path(&item.session_id).await.unwrap();
+        std::fs::File::open(log).unwrap().set_modified(handoff_time.into()).unwrap();
+        let (at, log_end) = crate::restart::abrupt_boundary(&item.session_id, chrono::Utc::now()).await;
+        assert_eq!(chrono::DateTime::parse_from_rfc3339(&at).unwrap(), handoff_time);
+        let cut = crate::store::Cut { cause: crate::events::CutCause::Crash, subagents: vec![], at, log_end };
+        let explicit = crate::store::Cut { cause: crate::events::CutCause::Update, log_end: None, ..cut.clone() };
+        assert!(!crate::restart::prompt(&recovered, &explicit).await.contains("First follow-up"));
+        crate::store::set_cut(&item.session_id, &cut.at, false, cut.clone(), None).await.unwrap();
+        let later = AgentEvent::mint(item.session_id.clone(), harness, handoff.seq + 1, None, None, turn_completed());
+        append_session_event(&item.session_id, later).await.unwrap();
+        let reopened = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(reopened.cut.as_ref(), Some(&cut));
+        let prompt = crate::restart::prompt(&reopened, reopened.cut.as_ref().unwrap()).await;
+        assert!(prompt.contains("<message>\nFirst follow-up\n</message>\n\n<message>\nSecond follow-up\n</message>"), "{prompt}");
+        assert!(!prompt.contains("Previous batch"), "{prompt}");
+        assert_eq!(prompt.matches("<message>").count(), 2, "{prompt}");
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn acp_eof_distinguishes_partial_and_complete_writes(harness: Harness) {
+        use std::process::Stdio;
+
+        for (complete, reopen) in [(false, false), (false, true), (true, false)] {
+            let (item, status) = running_finish_fixture(harness).await;
+            let read = if complete { "IFS= read -r line" } else { "dd bs=1 count=1 of=/dev/null 2>/dev/null" };
+            let after_eof = if reopen {
+                r#"while [ ! -f "$1-start" ]; do sleep 0.01; done
+                    dd bs=2097152 count=1 of="$1-buffered" 2>/dev/null || exit 1
+                    : > "$1-drained"
+                    exec cat > "$1-extra""#
+            } else {
+                "exec sleep 30"
+            };
+            let script = format!(
+                "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}}'; {read} || exit 1; exec 1>&-; {after_eof}",
+            );
+            let root = crate::store::get_home_app_dir().await.unwrap();
+            let capture = format!("pipe-{}", item.session_id);
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &script, "sh"])
+                .arg(root.join(&capture))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn().unwrap();
+            let transport = acp_test_transport(harness, child.stdin.take().unwrap());
+            let client = acp_test_client(&transport);
+            let stdout = child.stdout.take().unwrap();
+            let sink = Sink::new(|_, _| {});
+            // One byte reaches the child before EOF, but this request cannot fit in the pipe.
+            let message = if complete { "Fully sent".into() } else { "x".repeat(2 * 1024 * 1024) };
+            let (queued, seq) = finish_with_queued_follow_ups(&item, &status, &transport, &sink, &[&message]).await;
+            let read = async {
+                match transport {
+                    Transport::Fx(session) => session.read_test_stdout(stdout, &item, status, queued, seq, sink).await,
+                    Transport::OpenCode(session) => session.read_test_stdout(stdout, &item, status, queued, seq, sink).await,
+                    _ => unreachable!(),
+                }
+            };
+            let drain = async {
+                if reopen {
+                    client.wait_for_output_end().await;
+                    std::fs::write(root.join(format!("{capture}-start")), []).unwrap();
+                    // Keep the current-thread writer off the reactor until the child frees pipe space.
+                    let ready = root.join(format!("{capture}-drained"));
+                    for _ in 0..500 {
+                        if ready.exists() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    panic!("the child did not drain the partial frame");
+                }
+            };
+            let (reader, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(read, drain)
+            }).await.unwrap();
+            reader.unwrap();
+            if reopen {
+                assert!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap().success());
+                assert!(tokio::fs::metadata(root.join(format!("{capture}-buffered"))).await.unwrap().len() > 0);
+                assert_eq!(tokio::fs::metadata(root.join(format!("{capture}-extra"))).await.unwrap().len(), 0);
+            } else {
+                assert!(child.try_wait().unwrap().is_none(), "stdin must remain open when stdout closes");
+            }
+
+            let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+            let results: Vec<_> = events.iter().filter_map(|event| crate::store::completed_turn(&event.payload)).collect();
+            if complete {
+                assert_eq!(results, [true, false], "{harness:?}");
+                assert!(!events.iter().any(|e| matches!(e.payload, AgentEventPayload::QueuedTurnHandoffFailed { .. })));
+            } else {
+                assert_eq!(results, [true], "{harness:?}");
+                let handoff = events.iter().find(|e| matches!(e.payload, AgentEventPayload::QueuedTurnHandoff { .. })).unwrap();
+                assert!(events.iter().any(|e| matches!(&e.payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, .. } if handoff_id == &handoff.id)));
+            }
+            let persisted = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+            assert_ne!(persisted.status, SessionStatus::InProgress, "{harness:?}");
+            assert_eq!(persisted.finished, Some(!complete), "{harness:?}");
+            crate::store::delete_session(&item.session_id).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn acp_test_client(transport: &Transport) -> crate::harness::codex::rpc::RpcClient {
+        match transport {
+            Transport::Fx(session) => session.client.clone(),
+            Transport::OpenCode(session) => session.client.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn acp_eof_before_handoff(harness: Harness, blocked_writer: bool) {
+        use std::process::Stdio;
+        use tokio::sync::oneshot;
+
+        let (item, status) = running_finish_fixture(harness).await;
+        let completed = turn_completed();
+        status.lock().await.on_event(&completed);
+        crate::store::set_session_status_moving(&item.session_id, SessionStatus::Completed, false, Some(true))
+            .await.unwrap();
+        append_session_event(
+            &item.session_id,
+            AgentEvent::mint(item.session_id.clone(), harness, 0, None, None, completed),
+        ).await.unwrap();
+        let mut message_ids = Vec::new();
+        for (i, text) in ["First dropped message", "Second dropped message"].into_iter().enumerate() {
+            let payload = serde_json::from_value(json!({
+                "type": "user_message", "text": text, "queued": true,
+            })).unwrap();
+            let event = AgentEvent::mint(item.session_id.clone(), harness, i as u64 + 1, None, None, payload);
+            message_ids.push(event.id.clone());
+            append_session_event(&item.session_id, event).await.unwrap();
+        }
+        let cut = crate::store::Cut {
+            cause: crate::events::CutCause::Update,
+            subagents: vec![],
+            at: chrono::Utc::now().to_rfc3339(),
+            log_end: None,
+        };
+
+        let capture = crate::store::get_home_app_dir().await.unwrap().join(format!("stdin-{}", item.session_id));
+        let script = if blocked_writer {
+            "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}'; dd bs=1 count=1 of=/dev/null 2>/dev/null || exit 1; exec 1>&-; exec sleep 30"
+        } else {
+            "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}'; exec 1>&-; exec cat > \"$1\""
+        };
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .arg(&capture)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn().unwrap();
+        let transport = acp_test_transport(harness, child.stdin.take().unwrap());
+        let stdout = child.stdout.take().unwrap();
+        let client = acp_test_client(&transport);
+        if blocked_writer {
+            client.notify("fixture/block", json!({"text": "x".repeat(2 * 1024 * 1024)})).unwrap();
+        }
+        let seq = Arc::new(AtomicU64::new(3));
+        let mut journal = queued_handoff_journal(&item.session_id, harness, message_ids.clone(), &seq);
+        let (prepared, wait_prepared) = oneshot::channel();
+        let (release, wait_release) = oneshot::channel();
+        let prepare = journal.prepare;
+        journal.prepare = Box::pin(async move {
+            prepare.await?;
+            let _ = prepared.send(());
+            wait_release.await?;
+            Ok(())
+        });
+
+        let guard = transport.hold_handoff().await;
+        let deliver = async {
+            let result = transport.open_turn("Must not reach stdin", &[], Some(journal)).await.unwrap();
+            drop(guard);
+            result
+        };
+        let read = async {
+            if !blocked_writer {
+                wait_prepared.await.unwrap();
+            }
+            let queued = Default::default();
+            let sink = Sink::new(|_, _| {});
+            match transport.clone() {
+                Transport::Fx(session) => session.read_test_stdout(stdout, &item, status, queued, seq.clone(), sink).await,
+                Transport::OpenCode(session) => session.read_test_stdout(stdout, &item, status, queued, seq.clone(), sink).await,
+                _ => unreachable!(),
+            }
+        };
+        let unblock = async {
+            client.wait_for_output_end().await;
+            if !blocked_writer {
+                release.send(()).unwrap();
+            }
+        };
+        let (delivered, reader, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(deliver, read, unblock)
+        }).await.unwrap();
+        assert!(delivered.is_err(), "{harness:?} wrote after EOF");
+        reader.unwrap();
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        let AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, message_ids: Some(canceled) } =
+            &events.last().unwrap().payload else { panic!("missing batch cancellation") };
+        assert_eq!(canceled, &message_ids);
+        let prepared = events.iter().any(|e| &e.id == handoff_id && matches!(e.payload, AgentEventPayload::QueuedTurnHandoff { .. }));
+        assert_eq!(prepared, !blocked_writer);
+        if blocked_writer {
+            assert!(child.try_wait().unwrap().is_none());
+        } else {
+            assert!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap().success());
+            assert!(tokio::fs::read(capture).await.unwrap().is_empty());
+        }
+        let persisted = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(persisted.finished, Some(true));
+        let resume = crate::restart::prompt(&persisted, &cut).await;
+        assert!(!resume.contains("dropped message"), "{resume}");
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn an_explicit_cut_does_not_resume_a_canceled_handoff(harness: Harness) {
+        for previous_closed in [false, true] {
+            let (item, _) = running_finish_fixture(harness).await;
+            let event = |seq, second, payload| {
+                let mut event = AgentEvent::mint(item.session_id.clone(), harness, seq, None, None, payload);
+                event.ts = format!("2026-12-08T00:00:{second:02}Z");
+                event
+            };
+            let user = |text: &str, queued| serde_json::from_value(json!({
+                "type": "user_message", "text": text, "queued": queued,
+            })).unwrap();
+            let original = event(0, 0, user("Original request", false));
+            let canceled = event(2, 2, user("Canceled batch", true));
+            let marked = event(3, 3, AgentEventPayload::QueuedTurnHandoff { message_ids: vec![canceled.id.clone()] });
+            let failed = event(5, 5, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id: marked.id.clone(), message_ids: None });
+            append_session_event(&item.session_id, original).await.unwrap();
+            if previous_closed {
+                append_session_event(&item.session_id, event(1, 1, turn_completed())).await.unwrap();
+            }
+            for entry in [canceled, marked, event(4, 4, user("Later request", false)), failed] {
+                append_session_event(&item.session_id, entry).await.unwrap();
+            }
+
+            let cut = crate::store::Cut {
+                cause: crate::events::CutCause::Update,
+                subagents: vec![],
+                at: "2026-12-08T00:00:04Z".into(),
+                log_end: None,
+            };
+            crate::store::set_cut(&item.session_id, &cut.at, false, cut.clone(), None).await.unwrap();
+            let reopened = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+            let prompt = crate::restart::prompt(&reopened, reopened.cut.as_ref().unwrap()).await;
+            assert!(!prompt.contains("Canceled batch"), "{harness:?}: {prompt}");
+            assert!(!prompt.contains("Later request"), "{harness:?}: {prompt}");
+            assert_eq!(prompt.contains("Original request"), harness == Harness::Fx && !previous_closed, "{prompt}");
+            crate::store::delete_session(&item.session_id).await.unwrap();
+        }
+    }
+
     /// A live child over `cat`, its tracker as given.
     #[cfg(unix)]
     async fn child_with(manager: &SessionManager, id: &str, tracker: StatusTracker) -> Slot {
@@ -6386,7 +6988,7 @@ mod tests {
         let queued: QueuedMessages = Arc::new(Mutex::new(restored));
         let status = Arc::new(Mutex::new(StatusTracker::default()));
         let seq = Arc::new(AtomicU64::new(0));
-        flush_queued(&id, Harness::ClaudeCode, &queued, &seq, &transport, &status, Some("tree".into()), &sink).await;
+        flush_queued(&id, Harness::ClaudeCode, &queued, &seq, &transport, &status, Some("tree".into()), None, &sink).await;
         assert!(!file(&id).exists());
         for text in ["first", "asked", "[Wain: x]"] {
             let line: serde_json::Value = serde_json::from_str(&echoed.next_line().await.unwrap().unwrap()).unwrap();

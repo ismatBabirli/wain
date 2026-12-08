@@ -182,16 +182,16 @@ async fn sweep_in(reset: Vec<String>, sink: &Sink) -> Result<HashSet<String>> {
             (None, Some((_, subagents))) => subagents.clone(),
             (None, None) => logged_subagents(id).await,
         };
-        let at = match (earlier, &exit) {
-            (Some(cut), _) => cut.at.clone(),
-            (None, Some(exit)) => exit.at.clone(),
-            (None, None) => log_touched(id).await.unwrap_or_else(|| now.to_rfc3339()),
+        let (at, log_end) = match (earlier, &exit) {
+            (Some(cut), _) => (cut.at.clone(), cut.log_end),
+            (None, Some(exit)) => (exit.at.clone(), None),
+            (None, None) => abrupt_boundary(id, now).await,
         };
         let cause = stopped
             .or(earlier.map(|c| c.cause))
             .or(exit.as_ref().map(|e| e.cause))
             .unwrap_or(CutCause::Crash);
-        let cut = Cut { cause, subagents, at };
+        let cut = Cut { cause, subagents, at, log_end };
         let outcome = judge(&cut, item.resumed_at.as_deref(), stopped.is_some(), looping, now);
         track(item, kind, outcome_name(outcome), Some(cause));
         if outcome == CutOutcome::Resumed {
@@ -341,6 +341,8 @@ struct CutTurn {
     call: Option<String>,
     /// The newest prompt, where the reader or a relay wrote it.
     asked: Option<String>,
+    /// The messages joined into the request that opened this turn, oldest first.
+    queued_batch: Vec<String>,
     /// Prompts it was handed mid-turn and never read (#165).
     unread: Vec<String>,
 }
@@ -365,7 +367,12 @@ fn words(harness: Harness, cut: &Cut, turn: &CutTurn) -> String {
     }
     // fx killed outright may not have written the prompt it was working on to
     // its own history (harness/fx/fixtures/README.md), so it is said again.
-    if let (Harness::Fx, Some(asked)) = (harness, asked) {
+    if !turn.queued_batch.is_empty() {
+        text += "In case your history lost it, these are the messages you were working on, in order:\n\n";
+        for message in &turn.queued_batch {
+            text += &format!("<message>\n{message}\n</message>\n\n");
+        }
+    } else if let (Harness::Fx, Some(asked)) = (harness, asked) {
         text += &format!("In case your history lost it, the message you were working on was:\n\n<message>\n{asked}\n</message>\n\n");
     }
     // fx takes none mid-turn: its prompts wait in Wain's queue for the turn's end.
@@ -384,9 +391,85 @@ fn words(harness: Harness, cut: &Cut, turn: &CutTurn) -> String {
 
 /// What the newest turn was doing when it was cut.
 async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> CutTurn {
-    let at = parse(&cut.at);
-    let found = store::find_newest(&item.session_id, |events| cut_turn(events, &item.cwd, at));
+    let at = cut.log_end.is_none().then(|| parse(&cut.at)).flatten();
+    let mut excluded_prompts = HashSet::new();
+    if matches!(item.harness, Harness::Fx | Harness::OpenCode) {
+        match queued_turn_at_cut(item, at, cut.log_end, &mut excluded_prompts).await {
+            Ok(Some(turn)) => return turn,
+            Ok(None) => {}
+            Err(err) => eprintln!("[restart] {}: {err:#}", item.session_id),
+        }
+    }
+    let found = store::find_newest_before(&item.session_id, cut.log_end, |events| {
+        cut_turn(events, &item.cwd, at, &excluded_prompts)
+    });
     found.await.ok().flatten().unwrap_or_default()
+}
+
+/// Reconstructs the interrupted RPC batch and any later activity without borrowing prompts from older sends.
+async fn queued_turn_at_cut(
+    item: &SessionIndexItem,
+    cut: Option<DateTime<Utc>>,
+    log_end: Option<u64>,
+    excluded_prompts: &mut HashSet<String>,
+) -> Result<Option<CutTurn>> {
+    use AgentEventPayload as P;
+    let mut failed = HashSet::new();
+    let mut after = Vec::new();
+    let found = store::find_newest_before(&item.session_id, log_end, |events| {
+        for e in events.iter().rev().filter(|e| e.subagent.is_none()) {
+            let before = before_cut(e, cut);
+            match &e.payload {
+                // A shutdown can record the write failure after it records the cut.
+                P::QueuedTurnHandoffFailed { handoff_id, message_ids } => {
+                    failed.insert(handoff_id.clone());
+                    if let Some(ids) = message_ids {
+                        excluded_prompts.extend(ids.iter().cloned());
+                    }
+                }
+                P::QueuedTurnHandoff { message_ids } if !before || failed.contains(&e.id) => {
+                    excluded_prompts.extend(message_ids.iter().cloned());
+                }
+                _ if !before => continue,
+                P::TurnCompleted { .. } | P::RestartCut { .. } => return Some(None),
+                P::QueuedTurnHandoff { message_ids } => {
+                    return Some((!message_ids.is_empty()).then(|| message_ids.clone()));
+                }
+                P::ToolCallStarted { .. } | P::ToolCallCompleted { .. } | P::UserMessage { queued: false, .. } => {
+                    after.push(e.clone());
+                }
+                _ => {}
+            }
+        }
+        None
+    }).await?.flatten();
+    let Some(ids) = found else { return Ok(None) };
+
+    let mut remaining: HashSet<_> = ids.iter().map(String::as_str).collect();
+    let mut prompts = HashMap::new();
+    store::find_newest_before(&item.session_id, log_end, |events| {
+        for e in events {
+            if let P::UserMessage { text, kickoff, queued: true, .. } = &e.payload {
+                if e.subagent.is_none() && before_cut(e, cut) && remaining.remove(e.id.as_str()) && !kickoff {
+                    prompts.insert(e.id.clone(), text.clone());
+                }
+            }
+        }
+        remaining.is_empty().then_some(())
+    }).await?;
+
+    after.reverse();
+    let (call, unread) = cut_activity(&after, &item.cwd, cut, None, excluded_prompts);
+    Ok(Some(CutTurn {
+        call,
+        asked: None,
+        queued_batch: ids.into_iter().filter_map(|id| prompts.remove(&id)).collect(),
+        unread,
+    }))
+}
+
+fn before_cut(event: &AgentEvent, cut: Option<DateTime<Utc>>) -> bool {
+    cut.zip(parse(&event.ts)).is_none_or(|(cut, ts)| ts < cut)
 }
 
 /// [`last_turn`] over one page of the log, oldest first; `None` where the page
@@ -395,23 +478,50 @@ async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> CutTurn {
 /// later: a prompt sent mid-turn opens nothing, and a call an earlier turn left
 /// open was not cut. A result or turn end logged from `cut` on is the exit's
 /// own doing: a graceful one kills the running call before its agent goes.
-fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Option<CutTurn> {
+fn cut_turn(
+    events: &[AgentEvent],
+    cwd: &str,
+    cut: Option<DateTime<Utc>>,
+    excluded_prompts: &HashSet<String>,
+) -> Option<CutTurn> {
     use AgentEventPayload as P;
-    let main = |e: &&AgentEvent| e.subagent.is_none();
-    let before = |e: &AgentEvent| cut.zip(parse(&e.ts)).is_none_or(|(cut, ts)| ts < cut);
-    let prompt = |e: &AgentEvent| e.subagent.is_none() && matches!(e.payload, P::UserMessage { .. });
-    let newest = events.iter().rposition(prompt)?;
+    let prompt = |e: &AgentEvent| {
+        e.subagent.is_none()
+            && matches!(e.payload, P::UserMessage { .. })
+            && before_cut(e, cut)
+            && !excluded_prompts.contains(&e.id)
+    };
+    let newest = events.iter().rposition(prompt);
     // A page holding mid-turn prompts alone starts its turn at its first.
     let at = events
         .iter()
         .rposition(|e| prompt(e) && matches!(e.payload, P::UserMessage { queued: false, .. }))
-        .or_else(|| events.iter().position(prompt))?;
-    let from = events
+        .or_else(|| events.iter().position(prompt));
+    let completed = events
         .iter()
-        .rposition(|e| e.subagent.is_none() && before(e) && matches!(e.payload, P::TurnCompleted { .. }))
-        .filter(|&end| end > at)
-        .unwrap_or(at);
+        .rposition(|e| e.subagent.is_none() && before_cut(e, cut) && matches!(e.payload, P::TurnCompleted { .. }));
+    let from = at.max(completed)?;
     let after = &events[from + 1..];
+    let asked = newest.filter(|&i| i >= from).and_then(|i| match &events[i].payload {
+        P::UserMessage { text, kickoff: false, .. } => Some(text.clone()),
+        _ => None,
+    });
+    let opener = (Some(from) != at).then(|| after.iter().position(prompt)).flatten();
+    let (call, unread) = cut_activity(after, cwd, cut, opener, excluded_prompts);
+    Some(CutTurn { call, asked, unread, ..Default::default() })
+}
+
+/// The tool a restart cut and the later prompts still waiting to be read.
+fn cut_activity(
+    after: &[AgentEvent],
+    cwd: &str,
+    cut: Option<DateTime<Utc>>,
+    opener: Option<usize>,
+    excluded_prompts: &HashSet<String>,
+) -> (Option<String>, Vec<String>) {
+    use AgentEventPayload as P;
+    let main = |e: &&AgentEvent| e.subagent.is_none();
+    let before = |e: &AgentEvent| before_cut(e, cut);
     let done: HashSet<&str> = after
         .iter()
         .filter(|e| before(e))
@@ -420,32 +530,28 @@ fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Opt
             _ => None,
         })
         .collect();
-    let call = after.iter().rev().filter(main).find_map(|e| match &e.payload {
+    let call = after.iter().rev().filter(main).filter(|e| before(e)).find_map(|e| match &e.payload {
         P::ToolCallStarted { call_id, name, tool_type, input, title, .. } if !done.contains(call_id.as_str()) => {
             let line = crate::bots::tool_line(name, *tool_type, input, title.as_deref(), cwd);
             Some(line.trim_start_matches("- ").to_string())
         }
         _ => None,
     });
-    let asked = match &events[newest].payload {
-        P::UserMessage { text, kickoff: false, .. } => Some(text.clone()),
-        _ => None,
-    };
     // An agent takes a prompt sent mid-turn in at its next tool result, so one
-    // sent after the last result the cut let through was never read. A turn
-    // the flush opened after a turn end was opened by the first it sent.
+    // sent after the last result the cut let through was never read.
     let read = after.iter().rposition(|e| main(&e) && before(e) && matches!(e.payload, P::ToolCallCompleted { .. }));
-    let opener = (from != at).then(|| after.iter().position(prompt)).flatten();
     let unread = after
         .iter()
         .enumerate()
         .filter(|(i, e)| read.is_none_or(|r| *i > r) && opener != Some(*i) && before(e))
         .filter_map(|(_, e)| match &e.payload {
-            P::UserMessage { text, kickoff: false, .. } if e.subagent.is_none() => Some(text.clone()),
+            P::UserMessage { text, kickoff: false, .. } if e.subagent.is_none() && !excluded_prompts.contains(&e.id) => {
+                Some(text.clone())
+            }
             _ => None,
         })
         .collect();
-    Some(CutTurn { call, asked, unread })
+    (call, unread)
 }
 
 /// The subagents a crash left out, off the newest task set the log holds:
@@ -460,12 +566,14 @@ async fn logged_subagents(session_id: &str) -> Vec<String> {
     found.await.ok().flatten().unwrap_or_default()
 }
 
-/// When the session's log last moved: as near to a crash as the next start
-/// can get.
-async fn log_touched(session_id: &str) -> Option<String> {
-    let path = store::get_session_path(session_id).await.ok()?;
-    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
-    Some(DateTime::<Utc>::from(modified).to_rfc3339())
+/// Captures log order for crash recovery. Modification time is only an estimate for display and retry age.
+pub(crate) async fn abrupt_boundary(session_id: &str, now: DateTime<Utc>) -> (String, Option<u64>) {
+    let metadata = match store::get_session_path(session_id).await {
+        Ok(path) => tokio::fs::metadata(path).await.ok(),
+        Err(_) => None,
+    };
+    let at = metadata.as_ref().and_then(|m| m.modified().ok()).map(DateTime::<Utc>::from).unwrap_or(now);
+    (at.to_rfc3339(), Some(metadata.map_or(0, |m| m.len())))
 }
 
 /// One event per cut session: what it was and what became of it. Never its
@@ -592,7 +700,7 @@ mod tests {
     use super::*;
 
     fn cut(at: DateTime<Utc>) -> Cut {
-        Cut { cause: CutCause::Crash, subagents: vec![], at: at.to_rfc3339() }
+        Cut { cause: CutCause::Crash, subagents: vec![], at: at.to_rfc3339(), log_end: None }
     }
 
     #[test]
@@ -678,22 +786,22 @@ mod tests {
             done(2, "a"),
             started(3, "b", "git push origin main"),
         ];
-        let turn = cut_turn(&events, "/p", None).unwrap();
+        let turn = cut_turn(&events, "/p", None, &HashSet::new()).unwrap();
         assert_eq!(turn.call.as_deref(), Some("ran git push origin main"));
         assert_eq!(turn.asked.as_deref(), Some("ship it"));
         assert!(turn.unread.is_empty());
 
         let mut ended = events.to_vec();
         ended.push(turn_end(4));
-        assert_eq!(call_of(cut_turn(&ended, "/p", None)), None, "a call left open before the turn ended was not cut");
+        assert_eq!(call_of(cut_turn(&ended, "/p", None, &HashSet::new())), None, "a call left open before the turn ended was not cut");
 
         let resumed = [prompt_event(0, "[Wain: …]", true), started(1, "c", "ls")];
         assert_eq!(
-            cut_turn(&resumed, "/p", None).unwrap(),
+            cut_turn(&resumed, "/p", None, &HashSet::new()).unwrap(),
             CutTurn { call: Some("ran ls".into()), ..Default::default() },
             "Wain's own prompt is not restated",
         );
-        assert_eq!(cut_turn(&[started(0, "d", "ls")], "/p", None), None, "no prompt on the page: read further back");
+        assert_eq!(cut_turn(&[started(0, "d", "ls")], "/p", None, &HashSet::new()), None, "no prompt on the page: read further back");
 
         let mut killed = ended.clone();
         killed.insert(4, done(4, "b"));
@@ -701,9 +809,9 @@ mod tests {
             e.ts = format!("2026-12-02T{ts}.000Z");
         }
         let exit = parse("2026-12-02T12:00:05+00:00");
-        assert_eq!(call_of(cut_turn(&killed, "/p", None)), None);
+        assert_eq!(call_of(cut_turn(&killed, "/p", None, &HashSet::new())), None);
         assert_eq!(
-            call_of(cut_turn(&killed, "/p", exit)).as_deref(),
+            call_of(cut_turn(&killed, "/p", exit, &HashSet::new())).as_deref(),
             Some("ran git push origin main"),
             "a result and a turn end the exit's own kill logged leave the call cut",
         );
@@ -722,7 +830,7 @@ mod tests {
             started(4, "b", "git push origin main"),
             queued_event(5, "and tag it"),
         ];
-        let turn = cut_turn(&events, "/p", None).unwrap();
+        let turn = cut_turn(&events, "/p", None, &HashSet::new()).unwrap();
         assert_eq!(turn.call.as_deref(), Some("ran git push origin main"));
         assert_eq!(turn.asked.as_deref(), Some("and tag it"));
         assert_eq!(turn.unread, ["and tag it"], "the first was read at cargo test's result");
@@ -735,11 +843,11 @@ mod tests {
             queued_event(3, "second"),
             started(4, "c", "ls"),
         ];
-        let turn = cut_turn(&flushed, "/p", None).unwrap();
+        let turn = cut_turn(&flushed, "/p", None, &HashSet::new()).unwrap();
         assert_eq!(turn.call.as_deref(), Some("ran ls"));
         assert_eq!(turn.unread, ["second"]);
 
-        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now() };
+        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now(), log_end: None };
         let text = words(Harness::ClaudeCode, &plain, &turn);
         assert!(text.contains("so you never read them:\n\n<message>\nsecond\n</message>"));
         assert!(!words(Harness::Fx, &plain, &turn).contains("never read"), "fx's wait in Wain's queue");
@@ -747,8 +855,8 @@ mod tests {
 
     #[test]
     fn the_resume_names_the_call_the_subagents_and_restates_for_fx() {
-        let cut = Cut { cause: CutCause::Update, subagents: vec!["Review the diff".into()], at: now() };
-        let turn = CutTurn { call: Some("ran git push".into()), asked: Some("ship it".into()), unread: vec![] };
+        let cut = Cut { cause: CutCause::Update, subagents: vec!["Review the diff".into()], at: now(), log_end: None };
+        let turn = CutTurn { call: Some("ran git push".into()), asked: Some("ship it".into()), ..Default::default() };
         let text = words(Harness::Fx, &cut, &turn);
         assert!(text.starts_with("[Wain: Wain's server restarted for an update and cut your last turn off."));
         assert!(text.contains("The call running at the cut was `ran git push`, and the restart stopped it."));
@@ -756,7 +864,7 @@ mod tests {
         assert!(text.contains("<message>\nship it\n</message>"));
         assert!(text.contains("Restart the subagents you still need."));
 
-        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now() };
+        let plain = Cut { cause: CutCause::Crash, subagents: vec![], at: now(), log_end: None };
         let text = words(Harness::ClaudeCode, &plain, &CutTurn { asked: Some("ship it".into()), ..Default::default() });
         assert!(!text.contains("<message>"), "only fx is told its prompt again");
         assert!(!text.contains("subagents"));

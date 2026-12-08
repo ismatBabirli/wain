@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  CircleCheck,
   CircleDashed,
   Ellipsis,
   GitBranchPlus,
@@ -3611,8 +3612,16 @@ function SessionRow({
   // A restart's resume is due (#165): marked, so the reader does not type
   // "continue" over it.
   const resuming = !!item.cut && !!item.continueAt && !item.continueOff && status !== "in_progress";
+  const working = status === "in_progress" && !asking;
+  const finished = !!item.finished && status !== "in_progress" && !resuming;
+  const unread = status === "completed";
   const live =
-    !!offline || (marksLive && pr?.checksState === "RUNNING") || status === "in_progress" || resuming;
+    !!offline || (marksLive && pr?.checksState === "RUNNING") || working || resuming;
+  // Fade the row's ordinary content and keep its status marks readable.
+  const rowFade = !active && (aside || faded) && cn(
+    "transition-opacity row-reached:opacity-100 group-focus-visible:opacity-100",
+    aside ? "opacity-30" : "opacity-50",
+  );
   // While the jump modifier is held, this row's digit takes the slot.
   const digit = useJumpDigit(item.sessionId);
 
@@ -3637,6 +3646,15 @@ function SessionRow({
         ref={ref}
         role="button"
         tabIndex={0}
+        aria-label={[
+          item.title,
+          asking && "Needs attention",
+          working && !offline && "Running",
+          finished && "Finished",
+          unread && "unread replies",
+          offline,
+          resuming && !offline && "Resumes after a restart",
+        ].filter(Boolean).join(", ")}
         onClick={() => void onSelect(item.sessionId)}
         onPointerEnter={prefetch.onPointerEnter}
         onPointerLeave={prefetch.onPointerLeave}
@@ -3664,19 +3682,7 @@ function SessionRow({
           // it always did and the rail can still touch the row's edge. The one
           // gap that remains — title to hover controls — is `pl-2` on that slot.
           "group relative flex min-h-7 w-full cursor-pointer items-center rounded-md pl-0 pr-0.5",
-          // Opacity is in the transition list for the faded rows below. It has
-          // to ride the same declaration: `transition-colors` and
-          // `transition-opacity` both set `transition-property`, so `cn` would
-          // merge one away and the row would lose its hover fill animation.
-          "transition-[color,background-color,opacity]",
-          // Held back rather than hidden, and brought back to full strength the
-          // moment the row is reached for — the fade sorts the list at a glance
-          // and must not make an old row harder to read once it's the one being
-          // used.
-          (faded || aside) &&
-            !active &&
-            "hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100",
-          !active && (aside ? "opacity-30" : faded && "opacity-50"),
+          "transition-colors",
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
           // `data-state` is the trigger's, set on this element by
           // `ContextMenuTrigger asChild` — an open menu holds the row lit, since
@@ -3684,36 +3690,13 @@ function SessionRow({
           // inactive branch only: the selected row's fill is already stronger.
           active
             ? "bg-sidebar-accent text-sidebar-accent-foreground"
-            : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 data-[state=open]:bg-sidebar-accent/50",
+            : "text-sidebar-foreground hover:bg-sidebar-accent/50 data-[state=open]:bg-sidebar-accent/50",
         )}
       >
-        {/* Two things put a mark here, and both are the reader's to clear: the
-            session finished and hasn't been read, or it has stopped and is
-            waiting on an answer. Working is shown on the right instead, in place
-            of the timestamp — this rail is the "over to you" mark alone, so it
-            keeps the left edge it can be scanned down.
-
-            Waiting wins where both could apply, and it is the command yellow
-            against the finished green: one is news that will keep, the other is
-            an agent standing still until it is dealt with. `--accent-command`
-            rather than a fresh amber, so the app keeps to one yellow — it
-            already means "this is for you" wherever a slash command is drawn.
-
-            The slot is always here and the rail inside it is what comes and
-            goes: a mark that reflows the title would shift the text of a row
-            just because its agent finished. A fixed height rather than the row's
-            own, so the rail reads the same length whatever the row grows to. */}
-        <span className="flex w-2 shrink-0 items-center self-stretch">
-          {(asking || status === "completed") && (
-            <span
-              role="img"
-              aria-label={asking ? "Waiting for you" : "Unread"}
-              className={cn(
-                "h-1.5 w-0.5 rounded-[1px]",
-                asking ? "bg-accent-command" : "bg-accent-add",
-              )}
-            />
-          )}
+        {/* Both marks share a slot so they can change without moving the title. */}
+        <span aria-hidden className="flex w-2 shrink-0 flex-col items-center justify-center gap-0.5 self-stretch">
+          {asking && <span className="h-2.5 w-0.5 rounded-[1px] bg-accent-command" />}
+          {unread && <span className="size-1.5 rounded-full bg-accent-add" />}
         </span>
 
         {/* The lineage, drawn as rails: this row elbows onto its parent's, and
@@ -3734,7 +3717,7 @@ function SessionRow({
               <span
                 key={level}
                 aria-hidden
-                className="pointer-events-none absolute top-0 -bottom-px w-px bg-sidebar-border"
+                className={cn("pointer-events-none absolute top-0 -bottom-px w-px bg-sidebar-border", rowFade)}
                 style={{ left: RAIL_X + level * STEP }}
               />
             ),
@@ -3748,7 +3731,7 @@ function SessionRow({
                 reach 1px past its own bottom edge or the rail reads dashed. */}
             <span
               aria-hidden
-              className="pointer-events-none absolute top-0 w-px bg-sidebar-border"
+              className={cn("pointer-events-none absolute top-0 w-px bg-sidebar-border", rowFade)}
               style={{
                 left: ownRail,
                 height: parentCarriesOn ? "calc(100% + 1px)" : "50%",
@@ -3758,7 +3741,7 @@ function SessionRow({
                 column. */}
             <span
               aria-hidden
-              className="pointer-events-none absolute h-px bg-sidebar-border"
+              className={cn("pointer-events-none absolute h-px bg-sidebar-border", rowFade)}
               style={{ left: ownRail + 1, top: "50%", width: ELBOW - 5 }}
             />
           </>
@@ -3769,7 +3752,7 @@ function SessionRow({
         {opens && (
           <span
             aria-hidden
-            className="pointer-events-none absolute -bottom-px w-px bg-sidebar-border"
+            className={cn("pointer-events-none absolute -bottom-px w-px bg-sidebar-border", rowFade)}
             style={{ left: RAIL_X + depth * STEP, top: "50%" }}
           />
         )}
@@ -3808,7 +3791,7 @@ function SessionRow({
             the state is a clause now that a failure can extend it. */}
         {pr && (
           <span
-            className="mr-1 flex shrink-0 items-center"
+            className={cn("mr-1 flex shrink-0 items-center", rowFade)}
             title={`Pull request #${pr.number} · ${prStateLabel(pr).toLowerCase()}`}
           >
             <PrStateIcon pr={pr} strokeWidth={1.5} />
@@ -3821,10 +3804,11 @@ function SessionRow({
             buttons sit left of the orb and cover more. */}
         <span
           className={cn(
-            "flex min-w-0 flex-1 items-center gap-1 text-ui",
-            live
+            "flex min-w-0 flex-1 items-center gap-1 text-session-title",
+            rowFade,
+            !finished && (live
               ? "row-reached:[mask-image:linear-gradient(to_left,transparent_48px,black_64px)]"
-              : "row-reached:[mask-image:linear-gradient(to_left,transparent_24px,black_40px)]",
+              : "row-reached:[mask-image:linear-gradient(to_left,transparent_24px,black_40px)]"),
           )}
         >
           <span className="min-w-0 truncate">{item.title}</span>
@@ -3842,13 +3826,14 @@ function SessionRow({
         {/* The slot is the timestamp's alone; the hover buttons float over it
             and the title's tail. Sharing a cell sized it to the buttons on
             every row, cutting each title for controls only one row shows. */}
-        <div className="flex shrink-0 items-center self-stretch pl-2 text-ui">
+        <div className="flex shrink-0 items-center gap-1 self-stretch pl-2 text-ui">
+          {finished && <CircleCheck aria-hidden className="size-4 text-muted-foreground" strokeWidth={1.8} />}
           <span
             className={cn(
               "pointer-events-none relative flex items-center whitespace-nowrap text-ui text-muted-foreground transition-opacity duration-150",
               // Only the timestamp gives way to the buttons. Something in
               // flight is still in flight under the cursor.
-              !live && !digit && "row-reached:opacity-0",
+              !live && !digit && (finished ? "row-reached:hidden" : "row-reached:opacity-0"),
             )}
           >
             {/* The orb takes the timestamp's place rather than a slot of its
@@ -3874,7 +3859,7 @@ function SessionRow({
                 `mr-[3px]` sits it on the orb's centre line: the glyph is 14px
                 against the orb's 20px box, and both are flush right, so without
                 it the mark shifts sideways row to row. */}
-            <span className={cn("flex items-center", digit && "invisible")}>
+            <span className={cn("flex items-center", rowFade, digit && "invisible")}>
               {offline ? (
                 // Ahead of the orb and the checks, which would animate a claim
                 // nobody can currently make. Hovered for the reason, since the
@@ -3884,7 +3869,7 @@ function SessionRow({
                 </span>
               ) : marksLive && pr?.checksState === "RUNNING" ? (
                 <ChecksRunningIcon className="mr-[3px]" />
-              ) : status === "in_progress" ? (
+              ) : working ? (
                 <Orb state="working" label="Working" />
               ) : resuming ? (
                 <Tooltip>
@@ -3908,9 +3893,11 @@ function SessionRow({
           {/* `pointer-events-none` keeps the invisible buttons unclickable. */}
           <div
             className={cn(
-              "pointer-events-none absolute inset-y-0 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 row-reached:pointer-events-auto row-reached:opacity-100",
-              // Beside the orb's 20px box rather than over it.
-              live ? "right-6.5" : "right-0.5",
+              "items-center gap-0.5",
+              finished
+                ? "hidden row-reached:flex"
+                : "pointer-events-none absolute inset-y-0 flex opacity-0 transition-opacity duration-150 row-reached:pointer-events-auto row-reached:opacity-100",
+              !finished && (live ? "right-6.5" : "right-0.5"),
             )}
           >
             {/* Opens the right-click menu under the button: a synthetic

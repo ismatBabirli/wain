@@ -37,6 +37,7 @@ use crate::events::{AgentEventPayload, ApprovalPolicy, PermissionBehavior};
 use crate::harness::acp::{self, PermissionChoice};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions, PendingRequest, Reply};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
+use crate::harness::rpc::WriteJournal;
 use crate::harness::{read_stderr, record_failure, Harness::OpenCode};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
@@ -71,6 +72,41 @@ pub struct OpenCodeSession {
     /// `_session/steering`, which OpenCode 2 advertises on `initialize`. 1
     /// does not, and queues to the turn's end.
     pub steers: bool,
+}
+
+#[cfg(all(test, unix))]
+impl OpenCodeSession {
+    /// Puts an OpenCode fixture behind the real RPC writer.
+    pub(crate) fn with_test_writer(stdin: tokio::process::ChildStdin) -> Self {
+        Self {
+            client: RpcClient::new(stdin),
+            id: "agent-session".into(),
+            prompt_id: Default::default(),
+            steers: false,
+        }
+    }
+
+    /// Drives the production reader against the fixture's stdout pipe.
+    pub(crate) async fn read_test_stdout(
+        self,
+        stdout: tokio::process::ChildStdout,
+        item: &crate::store::SessionIndexItem,
+        status: Arc<Mutex<StatusTracker>>,
+        queued: QueuedMessages,
+        seq: Arc<AtomicU64>,
+        app: Sink,
+    ) -> Result<()> {
+        let handles = ReaderHandles {
+            client: self.client.clone(),
+            session_id: item.session_id.clone(),
+            session_cwd: item.cwd.clone(),
+            pending: Default::default(),
+            app,
+        };
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let _ = ready.send(self);
+        read_stdout(stdout, handles, rx, status, queued, seq).await
+    }
 }
 
 /// Spawns a session's `opencode acp`, handshakes it, opens or resumes its
@@ -577,17 +613,20 @@ pub async fn set_effort(session: &OpenCodeSession, effort: Effort) -> Result<()>
 
 /// Opens a turn with one prompt. Sent with no waiter: the answer is the turn's
 /// end, and the read loop settles it on the id kept here.
-pub async fn start_turn(session: &OpenCodeSession, text: &str, images: &[PreparedImage]) -> Result<()> {
+pub async fn start_turn(
+    session: &OpenCodeSession,
+    text: &str,
+    images: &[PreparedImage],
+    journal: Option<WriteJournal>,
+) -> Result<()> {
     let prompt = prompt_blocks(text, images);
 
-    // Held across the send: a refusal can answer before this returns, and the
-    // reader takes this same lock.
-    let mut running = session.prompt_id.lock().expect("opencode prompt id poisoned");
-    let id = session
-        .client
-        .request_detached("session/prompt", json!({"sessionId": session.id, "prompt": prompt}))?;
-    *running = Some(id);
-    Ok(())
+    session.client.request_tracked(
+        "session/prompt",
+        json!({"sessionId": session.id, "prompt": prompt}),
+        &session.prompt_id,
+        journal,
+    ).await
 }
 
 fn prompt_blocks(text: &str, images: &[PreparedImage]) -> Vec<Value> {
@@ -823,7 +862,7 @@ async fn read_stdout(
         }
     }
 
-    handles.client.fail_pending();
+    handles.client.end_output().await;
 
     // A prompt still in flight will never be answered, so its turn is closed
     // as a failure — after the queue is stranded, so the closing turn's flush

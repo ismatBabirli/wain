@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -41,6 +42,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.RadioButtonChecked
@@ -79,6 +81,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.runtime.mutableFloatStateOf
 import com.wainhq.wain.model.ListRow
 import com.wainhq.wain.model.SessionKey
@@ -248,8 +252,8 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                         item(row.key.toString()) {
                             var rowMenu by remember { mutableStateOf(false) }
                             Box {
-                                Box(Modifier.alpha(if (run.stage == Stage.Aside) 0.3f else 1f)) {
-                                    SessionRow(rowsHere, i, longPress = { rowMenu = true }) { openSession(row.key) }
+                                SessionRow(rowsHere, i, muted = run.stage == Stage.Aside, longPress = { rowMenu = true }) {
+                                    openSession(row.key)
                                 }
                                 RowMenu(
                                     rowMenu, { rowMenu = false }, row,
@@ -291,69 +295,117 @@ private fun ProjectStrip(names: List<String>, picked: String?, pick: (String?) -
 /** One task: its rail mark, the elbows hanging it under its parent, its PR glyph, title and what it is doing. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onClick: () -> Unit) {
+private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: () -> Unit, onClick: () -> Unit) {
     val store = LocalStore.current
     val haptics = LocalHapticFeedback.current
     val row = rows[i]
     val item = row.item
     val mark = store.prMark(row.key, item)
-    Row(
+    val asking = store.isAsking(row.key)
+    val unread = item.status == "completed"
+    val finished = item.finished == true && !item.busy
+    val offline = store.offline(row.key.server)
+    val running = item.busy && !asking && !offline
+    val expanded = LocalDensity.current.fontScale >= 1.3f
+    val contentAlpha = if (muted) 0.3f else 1f
+    val state = listOfNotNull(
+        "Needs attention".takeIf { asking },
+        "Running".takeIf { running },
+        "Finished".takeIf { finished },
+        "unread replies".takeIf { unread },
+    ).joinToString(", ")
+    val status = if (state.isEmpty()) Modifier else Modifier.semantics { stateDescription = state }
+    val title: @Composable (Modifier) -> Unit = { modifier ->
+        Row(modifier.alpha(contentAlpha), verticalAlignment = Alignment.CenterVertically) {
+            BellTitle(
+                item.title.ifEmpty { "Untitled" }, store.chatSetting(row.key.server, row.key.id),
+                Wain.Font.sessionTitle, Modifier.weight(1f, fill = false), maxLines = if (expanded) 2 else 1,
+            )
+            if (store.cloudMachine(row.key.server) != null) {
+                Icon(Icons.Outlined.Cloud, "Cloud", Modifier.padding(start = 5.dp).size(14.dp), tint = Wain.tertiary)
+            }
+        }
+    }
+    val details: @Composable () -> Unit = {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (finished) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = Wain.secondary)
+            Box(Modifier.widthIn(min = if (expanded) 0.dp else 36.dp).alpha(contentAlpha), contentAlignment = Alignment.CenterEnd) {
+                when {
+                    offline -> Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(15.dp), tint = Wain.tertiary)
+                    mark?.state == "OPEN" && mark.checksState == "RUNNING" -> ChecksSpinner()
+                    running -> Orb(OrbKind.Working)
+                    else -> parseDate(item.modified)?.let {
+                        Text(shortAge(it), style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+    Box(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp)
             .clip(RoundedCornerShape(Wain.Radius.md))
+            .then(status)
             .combinedClickable(onClick = onClick, onLongClick = {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 longPress()
-            })
-            .height(44.dp)
-            .padding(end = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            }),
     ) {
-        Box(Modifier.width(14.dp), contentAlignment = Alignment.Center) {
-            val rail = when {
-                store.isAsking(row.key) -> Wain.mark
-                item.status == "completed" -> Wain.add
-                else -> null
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(end = 12.dp),
+            verticalAlignment = if (expanded) Alignment.Top else Alignment.CenterVertically,
+        ) {
+            Column(
+                Modifier.padding(top = if (expanded) 12.dp else 0.dp).size(14.dp, 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+            ) {
+                if (asking) Box(Modifier.size(2.5.dp, 12.dp).clip(CircleShape).background(Wain.mark))
+                if (unread) Box(Modifier.size(6.dp).clip(CircleShape).background(Wain.add))
             }
-            rail?.let { Box(Modifier.size(2.5.dp, 12.dp).clip(RoundedCornerShape(1.5.dp)).background(it)) }
-        }
-        for (level in 0 until row.depth) Elbow(own = level == row.depth - 1, runsOn = runsOn(rows, i, level))
-        mark?.let { Box(Modifier.padding(end = 6.dp)) { PrGlyph(it) } }
-        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-            BellTitle(
-                item.title.ifEmpty { "Untitled" }, store.chatSetting(row.key.server, row.key.id),
-                Wain.Font.body.copy(color = Wain.text.copy(alpha = 0.88f)), Modifier.weight(1f, fill = false),
-            )
-            // It runs on a Wain Cloud machine of its own.
-            if (store.cloudMachine(row.key.server) != null) Icon(Icons.Outlined.Cloud, "Cloud", Modifier.padding(start = 5.dp).size(14.dp), tint = Wain.tertiary)
-        }
-        Box(Modifier.widthIn(min = 36.dp), contentAlignment = Alignment.CenterEnd) {
-            when {
-                store.offline(row.key.server) -> Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(15.dp), tint = Wain.tertiary)
-                mark?.state == "OPEN" && mark.checksState == "RUNNING" -> ChecksSpinner()
-                item.busy -> Orb(OrbKind.Working, label = "Working")
-                else -> parseDate(item.modified)?.let { Text(shortAge(it), style = Wain.Font.footnote.copy(color = Wain.tertiary)) }
+            Spacer(Modifier.width(24.dp * row.depth))
+            mark?.let {
+                Box(Modifier.padding(top = if (expanded) 16.dp else 0.dp, end = 6.dp).alpha(contentAlpha)) { PrGlyph(it) }
             }
+            if (expanded) {
+                Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    title(Modifier.fillMaxWidth())
+                    details()
+                }
+            } else {
+                title(Modifier.weight(1f))
+                Spacer(Modifier.width(4.dp))
+                details()
+            }
+        }
+        if (row.depth > 0) {
+            Elbows(rows, i, expanded, Modifier.matchParentSize().alpha(contentAlpha))
         }
     }
 }
 
-/** One level of a child's hang: a rail where a sibling still follows, and the curve into the row on its own level. */
+/** Rails span the measured row, including when a larger title wraps. */
 @Composable
-private fun Elbow(own: Boolean, runsOn: Boolean) {
-    Canvas(Modifier.size(24.dp, 44.dp)) {
-        val s = density
-        val stroke = Stroke(1.2f * s, cap = StrokeCap.Round)
-        if (runsOn) drawLine(Wain.connector, Offset(6 * s, 0f), Offset(6 * s, size.height), 1.2f * s, StrokeCap.Round)
-        if (own) {
-            val p = Path().apply {
-                moveTo(6 * s, if (runsOn) 12 * s else 0f)
-                lineTo(6 * s, 12 * s)
-                quadraticTo(6 * s, 22 * s, 16 * s, 22 * s)
-                lineTo(20 * s, 22 * s)
+private fun Elbows(rows: List<ListRow>, i: Int, expanded: Boolean, modifier: Modifier) {
+    val depth = rows[i].depth
+    Canvas(modifier) {
+        val center = if (expanded) 24.dp.toPx() else size.height / 2
+        val bend = center - 10.dp.toPx()
+        val stroke = Stroke(1.2.dp.toPx(), cap = StrokeCap.Round)
+        for (level in 0 until depth) {
+            val x = (20 + 24 * level).dp.toPx()
+            val continues = runsOn(rows, i, level)
+            if (continues) drawLine(Wain.connector, Offset(x, 0f), Offset(x, size.height), stroke.width, StrokeCap.Round)
+            if (level == depth - 1) {
+                val path = Path().apply {
+                    moveTo(x, if (continues) bend else 0f)
+                    lineTo(x, bend)
+                    quadraticTo(x, center, x + 10.dp.toPx(), center)
+                    lineTo(x + 14.dp.toPx(), center)
+                }
+                drawPath(path, Wain.connector, style = stroke)
             }
-            drawPath(p, Wain.connector, style = stroke)
         }
     }
 }
