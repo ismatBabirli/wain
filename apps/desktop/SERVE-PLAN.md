@@ -256,11 +256,11 @@ Recovery treats an uncanceled handoff as interrupted and gives the agent the
 original messages in order. The resume prompt asks the agent to check what
 already happened before repeating any work.
 
-If stdout closes while the write is blocked, the reader stops the write and
-waits for the reservation to settle. A fully written request still belongs
-to the new turn. On an abrupt restart, recovery captures the end of the
-log before appending new events. An explicit shutdown uses its recorded
-cut time.
+If stdout closes before the first write or while the write is blocked, the
+reader waits for the writer to cancel the handoff. A fully written request
+still belongs to the new turn. On an abrupt restart, recovery captures the
+end of the log before appending new events. An explicit shutdown uses its
+recorded cut time and also checks for cancellations logged during shutdown.
 
 ## What stays desktop-only
 

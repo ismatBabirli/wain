@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     process::ChildStdin,
     sync::{mpsc, oneshot, watch},
     time::Duration,
@@ -75,7 +75,7 @@ pub(crate) fn spawn_writer_with_output(
             let Some(message) = message else { break };
             match message {
                 Outbound::Line(line) => {
-                    if write_line(&mut stdin, &line, &mut output_closed).await.is_err() {
+                    if write_line(&mut stdin, line, &mut output_closed).await.is_err() {
                         break;
                     }
                 }
@@ -84,7 +84,7 @@ pub(crate) fn spawn_writer_with_output(
                         let _ = written.send(Err(error));
                         continue;
                     }
-                    if let Err(error) = write_line(&mut stdin, &line, &mut output_closed).await {
+                    if let Err(error) = write_line(&mut stdin, line, &mut output_closed).await {
                         let error = anyhow::Error::new(error).context("writing to the agent's input pipe failed");
                         let error = match journal.cancel.await {
                             Ok(()) => error,
@@ -112,21 +112,35 @@ async fn output_ended(closed: &mut Option<watch::Receiver<bool>>) {
 
 async fn write_line(
     stdin: &mut ChildStdin,
-    line: &str,
+    mut line: String,
     output_closed: &mut Option<watch::Receiver<bool>>,
 ) -> std::io::Result<()> {
+    line.push('\n');
+    let first_write = output_closed.clone();
     // Give a completed write priority if EOF and the pipe are both ready.
     tokio::select! {
         biased;
         result = async {
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.write_all(b"\n").await?;
+            let written = std::future::poll_fn(|cx| {
+                // Lock the EOF observation to the first pipe attempt, including after journal preparation.
+                let closed = first_write.as_ref().map(watch::Receiver::borrow);
+                if closed.as_ref().is_some_and(|closed| **closed) {
+                    return std::task::Poll::Ready(Err(output_closed_error()));
+                }
+                Pin::new(&mut *stdin).poll_write(cx, line.as_bytes())
+            }).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            stdin.write_all(&line.as_bytes()[written..]).await?;
             stdin.flush().await
         } => result,
-        _ = output_ended(output_closed) => Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe, "the agent closed its output before the write completed",
-        )),
+        _ = output_ended(output_closed) => Err(output_closed_error()),
     }
+}
+
+fn output_closed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the agent closed its output before the write completed")
 }
 
 /// The requests waiting on an answer, keyed by whatever id the harness mints.

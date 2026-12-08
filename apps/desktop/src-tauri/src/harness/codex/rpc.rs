@@ -133,6 +133,12 @@ impl RpcClient {
         drop(self.hold_handoff().await);
     }
 
+    /// Lets a pipe fixture resume its paused journal after the real reader sees EOF.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wait_for_output_end(&self) {
+        self.output_closed.subscribe().wait_for(|closed| *closed).await.unwrap();
+    }
+
     /// Sends a request and registers **no** waiter, answering the id it went
     /// out under.
     ///
