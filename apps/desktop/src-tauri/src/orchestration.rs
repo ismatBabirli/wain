@@ -674,25 +674,6 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     if let Request::SetAside(aside) = request {
         return elsewhere::set_aside(machine, aside, app).await;
     }
-    // Read before the send, since a flush landing during it empties the file.
-    let held_at_send = match &request {
-        Request::SendMessage(send) => crate::held_flags::list().await.into_iter()
-            .find(|h| h.session_id == send.session_id && h.generation().is_none()),
-        _ => None,
-    };
-    // A settle held behind a merge goes before the message, never after it:
-    // landing later, it would stop the turn the message starts. Not put back
-    // on a failed send, since a lost reply can hide a message that arrived;
-    // a task left unsettled is the cheaper mistake.
-    let held_at_send = match held_at_send {
-        Some(held) if held.archived == Some(true) => {
-            if crate::held_flags::unhold(&held.session_id, None, Some(&held.machine)).await?.is_some() {
-                crate::held_flags::announce(app, Vec::new()).await;
-            }
-            None
-        }
-        other => other,
-    };
     if machine == elsewhere::CLOUD {
         if let Request::CreateBot(create) = request {
             return elsewhere::create_cloud_bot(create, cloud).await;
@@ -713,6 +694,10 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         Request::SendToBot(send) if send.ask => Some(send.bot.clone()),
         _ => None,
     };
+    let send_to = match &request {
+        Request::SendMessage(send) => Some(send.session_id.clone()),
+        _ => None,
+    };
     let mut forward = elsewhere::prepare(request).await?;
     // Named, so the answer the bot's server keeps for it is collected here
     // (#1463). With no sender the far side refuses it, as a local ask is.
@@ -724,7 +709,14 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         false => None,
     };
     let machine = placed.as_deref().unwrap_or(machine);
-    let response = elsewhere::forward(machine, &forward).await;
+    let (response, held_at_send) = match send_to {
+        Some(session_id) => {
+            let saved = crate::machines::on(machine).await.map_err(anyhow::Error::msg)?;
+            let held = crate::held_flags::before_send(&saved, &session_id, app).await?;
+            (elsewhere::forward_to(&saved, &forward).await, held)
+        }
+        None => (elsewhere::forward(machine, &forward).await, None),
+    };
     // Its machine is the task's alone, so one that never got the task goes.
     // A lost reply proves nothing, so the machine is asked before it goes.
     if let Some(id) = &placed {
@@ -763,15 +755,14 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     // it must not stay put away. Dropped behind any flush writing it, and
     // undone there where that flush may have landed after the message.
     if let (Some(held), Response::Sent { .. }) = (held_at_send, &response) {
-        let released = crate::held_flags::release(&held.session_id, &held.at, None, Some(&held.machine)).await?;
+        let released = crate::held_flags::release(&held.session_id, &held.at, held.generation(), Some(&held.machine)).await?;
         if released == crate::held_flags::Released::Held {
             crate::held_flags::announce(app, Vec::new()).await;
         }
         // Only a flag the flush wrote: a newer choice, held or written
         // directly, is the reader's and stands.
         if held.aside == Some(true) && released == crate::held_flags::Released::Landed {
-            let back = elsewhere::prepare(Request::SetAside(SetAside { session_id: held.session_id, aside: false })).await?;
-            if let Err(e) = elsewhere::forward(machine, &back).await {
+            if let Err(e) = elsewhere::undo_held_aside(&held).await {
                 eprintln!("[held flags] could not bring back after a send: {e:#}");
             }
         }
@@ -1261,7 +1252,7 @@ pub(crate) mod elsewhere {
         forward_to(&machines::on(machine).await.map_err(anyhow::Error::msg)?, forward).await
     }
 
-    async fn forward_to(saved: &machines::Saved, forward: &Forward) -> Result<Response> {
+    pub(super) async fn forward_to(saved: &machines::Saved, forward: &Forward) -> Result<Response> {
         let answer = machines::call(&saved, "orchestrate", serde_json::to_value(forward)?).await.map_err(|e| {
             match e.starts_with("unknown command") {
                 true => anyhow!("{}'s Wain server is too old to take wain requests — update it", saved.name),
@@ -1280,6 +1271,20 @@ pub(crate) mod elsewhere {
             row.machine = Some(saved.name.clone());
         }
         Ok(response)
+    }
+
+    /// Brings back the exact row changed by a flush during Send.
+    pub(super) async fn undo_held_aside(held: &crate::held_flags::Held) -> Result<()> {
+        let saved = machines::on(&held.machine).await.map_err(anyhow::Error::msg)?;
+        if let Some(created) = held.generation() {
+            machines::call(&saved, "set_held_session_aside", json!({
+                "sessionId": held.session_id, "created": created, "aside": false,
+            })).await.map_err(anyhow::Error::msg)?;
+        } else {
+            let back = prepare(Request::SetAside(SetAside { session_id: held.session_id.clone(), aside: false })).await?;
+            forward_to(&saved, &back).await?;
+        }
+        Ok(())
     }
 
     /// `wain session set-aside` for a session on `machine`, a name or an id:

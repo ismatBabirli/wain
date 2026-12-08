@@ -923,16 +923,26 @@ async fn remove_session_worktree(
     Ok(manager().remove_worktree(session_id, true).await?)
 }
 
-/// A queued merge can remove only the archived generation it settled.
+/// A replay can remove only the checkout still held by its completed archive.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-async fn remove_held_session_worktree(session_id: &str, created: &str) -> Result<Option<SessionIndexItem>, Fail> {
+async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &str) -> Result<held_flags::EndOutcome, Fail> {
+    use held_flags::EndOutcome;
     let _lifecycle = session_processes::lock(session_id).await;
-    let item = store::get_session_index_item(session_id).await?;
-    if !item.is_some_and(|item| item.created == created && item.archived && !item.worktree_removed) {
-        return Ok(None);
+    let Some(item) = store::get_session_index_item(session_id).await?.filter(|item| item.created == created) else {
+        return Ok(EndOutcome::applied(None));
+    };
+    if !store::current_held_archive(&item, request)? {
+        return Ok(EndOutcome::applied(None));
     }
+    if item.worktree_removed {
+        return Ok(EndOutcome::applied(Some(item)));
+    }
+    manager().verify_shutdown_locked(session_id).await?;
     // The held request does not establish ownership of any descendant checkout.
-    Ok(Some(manager().remove_worktree(session_id, false).await?))
+    match manager().remove_worktree(session_id, false).await {
+        Ok(item) => Ok(EndOutcome::applied(Some(item))),
+        Err(error) => Ok(EndOutcome::Applied { item: Some(Box::new(item)), cleanup_warning: Some(format!("{error:#}")) }),
+    }
 }
 
 /// The reader's rename: written, locked against later generated titles, and
@@ -1142,8 +1152,8 @@ async fn delete_session_locked(
     drop(cascade);
     store::check_delete(&plan).await?;
 
-    manager().stop_for_delete_locked(session_id).await?;
-    for result in futures_util::future::join_all(plan.ids().skip(1).map(|id| manager().stop_for_delete_locked(id))).await {
+    manager().verify_shutdown_locked(session_id).await?;
+    for result in futures_util::future::join_all(plan.ids().skip(1).map(|id| manager().verify_shutdown_locked(id))).await {
         result?;
     }
 
@@ -1755,6 +1765,34 @@ mod tests {
         );
         row.hidden = parent.is_some();
         row
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn queued_checkout_replay_loses_authority_when_the_session_reopens() {
+        use super::*;
+        in_disposable_home("tests::queued_checkout_replay_loses_authority_when_the_session_reopens", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let row = session_row("root", home.to_str().unwrap(), None);
+            let created = row.created.clone();
+            store::append_session_index_item(row).await.unwrap();
+            let sink = Sink::new(|_, _| {});
+            let request = uuid::Uuid::new_v4().to_string();
+            finish_held_session("root", &created, false, &request, None, None, None, sink.clone()).await.unwrap();
+            let row = store::get_session_index_item("root").await.unwrap().unwrap();
+            assert!(store::current_held_archive(&row, &request).unwrap());
+
+            set_session_flags("root", Some(false), None, None, None, sink.clone()).await.unwrap();
+            set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
+            let replay = finish_held_session("root", &created, false, &request, None, None, None, sink).await.unwrap();
+            assert!(matches!(replay, held_flags::EndOutcome::Applied { item: None, cleanup_warning: None }));
+            let row = store::get_session_index_item("root").await.unwrap().unwrap();
+            assert!(row.archived);
+            assert_eq!(row.created, created);
+            assert!(!store::current_held_archive(&row, &request).unwrap());
+            let removal = finish_held_merge_checkout("root", &created, &request).await.unwrap();
+            assert!(matches!(removal, held_flags::EndOutcome::Applied { item: None, cleanup_warning: None }));
+        });
     }
 
     #[cfg(any(feature = "serve", feature = "desktop"))]

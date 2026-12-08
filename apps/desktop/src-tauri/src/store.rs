@@ -1736,6 +1736,7 @@ pub async fn set_session_flags(
 }
 
 const HELD_ARCHIVES: &str = "heldArchiveRequests";
+const CURRENT_HELD_ARCHIVE: &str = "currentHeldArchiveRequest";
 const HELD_DELETES: &str = "heldDeleteRequests";
 const REOPEN_GENERATION: &str = "reopenGeneration";
 
@@ -1784,6 +1785,12 @@ pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> Result
         return Ok(None);
     };
     Ok(Some(serde_json::from_value(receipt.clone())?))
+}
+
+/// Only the archive that still owns the settled row may remove its checkout.
+pub(crate) fn current_held_archive(item: &SessionIndexItem, request: &str) -> Result<bool> {
+    Ok(item.archived && item.unknown.get(CURRENT_HELD_ARCHIVE).and_then(Value::as_str) == Some(request)
+        && matches!(recorded_archive(item, request)?, Some(ArchiveReceipt::Complete(_))))
 }
 
 /// Acknowledge the cascade without rewriting the current flags or a replacement entry.
@@ -1903,6 +1910,7 @@ pub(crate) async fn write_session_flags(
             Some(receipts) => receipts.push(receipt),
             None => *receipts = Value::Array(vec![receipt]),
         }
+        sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), Value::String(request.to_owned()));
     }
     let item = sessions[root].clone();
     write_session_index(sessions).await?;
@@ -1914,6 +1922,7 @@ pub(crate) async fn write_session_flags(
 }
 
 fn set_archived_in(item: &mut SessionIndexItem, archived: bool) {
+    item.unknown.remove(CURRENT_HELD_ARCHIVE);
     if item.archived && !archived {
         item.unknown.insert(REOPEN_GENERATION.into(), Value::String(Uuid::new_v4().to_string()));
     }

@@ -3062,8 +3062,8 @@ impl SessionManager {
         stopped
     }
 
-    /// A delete must verify shutdown before removing session or terminal data.
-    pub(crate) async fn stop_for_delete_locked(&self, session_id: &str) -> Result<()> {
+    /// Verify shutdown before a lifecycle action can remove session data.
+    pub(crate) async fn verify_shutdown_locked(&self, session_id: &str) -> Result<()> {
         self.stop_processes_locked(session_id, true).await
     }
 

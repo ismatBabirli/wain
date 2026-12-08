@@ -418,6 +418,38 @@ mod flush {
         announce_results(sink, landed, Vec::new()).await;
     }
 
+    /// Coordinates a remote CLI send with the flag held for the destination row.
+    pub(crate) async fn before_send(saved: &machines::Saved, session_id: &str, sink: &Sink) -> anyhow::Result<Option<Held>> {
+        let targeted = |held: &Held| {
+            held.machine == saved.id && held.session_id == session_id && !held.end.as_ref().is_some_and(|end| end.delete)
+        };
+        if !list().await.iter().any(targeted) {
+            return Ok(None);
+        }
+        let lock = machine_lock(&saved.id);
+        let _writing = lock.lock().await;
+        let candidates: Vec<_> = list().await.into_iter().filter(targeted).collect();
+        let created = if candidates.iter().any(|held| held.generation().is_some()) {
+            let row = tokio::time::timeout(machines::SWEEP, machines::call(saved, "session_index_item", json!({ "sessionId": session_id })))
+                .await.map_err(|_| anyhow::anyhow!("{} did not answer in time", saved.name))?
+                .map_err(anyhow::Error::msg)?;
+            serde_json::from_value::<Option<store::SessionIndexItem>>(row)?.map(|row| row.created)
+        } else {
+            None
+        };
+        let held = created.as_deref().and_then(|created| candidates.iter().find(|held| held.generation() == Some(created)))
+            .or_else(|| candidates.iter().find(|held| held.generation().is_none()));
+        match held {
+            Some(held) if held.archived == Some(true) => {
+                // A lost Send reply can hide a message that reached the owner.
+                edit(|list| list.retain(|entry| entry != held)).await?;
+                announce(sink, Vec::new()).await;
+                Ok(None)
+            }
+            held => Ok(held.cloned()),
+        }
+    }
+
     async fn announce_results(sink: &Sink, landed: Vec<Landed>, refused: Vec<String>) {
         let changed = Changed { held: list().await, landed, refused };
         if let Err(e) = sink.emit("held_flags_changed", &changed) {
@@ -530,7 +562,7 @@ mod flush {
 
     /// Whether `session_id` on `saved` is still idle and unsettled on `head`,
     /// the branch its PR merged from. `None` where the machine does not answer.
-    async fn still_on(saved: &machines::Saved, session_id: &str, created: &str, head: &str) -> Option<bool> {
+    async fn still_on(saved: &machines::Saved, session_id: &str, end: &End, head: &str) -> Option<bool> {
         let ask = |cmd: &'static str, args: Value| async move {
             tokio::time::timeout(machines::SWEEP, machines::call(saved, cmd, args)).await.ok()?.ok()
         };
@@ -538,7 +570,13 @@ mod flush {
         let Ok(Some(item)) = serde_json::from_value::<Option<crate::store::SessionIndexItem>>(row) else {
             return Some(false);
         };
-        if item.created != created || item.archived || item.status == crate::store::SessionStatus::InProgress {
+        if item.created != end.created {
+            return Some(false);
+        }
+        if item.archived {
+            return Some(store::recorded_archive(&item, &end.request).ok()?.is_some());
+        }
+        if item.status == crate::store::SessionStatus::InProgress {
             return Some(false);
         }
         let observed = if item.worktree_removed {
@@ -597,7 +635,7 @@ mod flush {
                         }
                         // A card merge's settle lands only on the task as it was merged.
                         if let (Some(head), Some(end)) = (&held.head, &held.end) {
-                            match still_on(saved, &held.session_id, &end.created, head).await {
+                            match still_on(saved, &held.session_id, end, head).await {
                                 Some(true) => {}
                                 Some(false) => {
                                     done.push(held);
@@ -655,13 +693,29 @@ mod flush {
                                     match cleanup_warning {
                                         Some(warning) if end.delete => {
                                             save_cleanup_warning(&held, end, format!("{}: {warning}", saved.name)).await
-                                                .map(|()| json!(item)).map_err(|e| machines::CallError::Refused(format!("{e:#}")))
+                                                .map(|()| (json!(item), None)).map_err(|e| machines::CallError::Refused(format!("{e:#}")))
                                         }
                                         Some(warning) => {
                                             host_refusals.push(format!("{}: {warning}", saved.name));
-                                            Ok(json!(item))
+                                            Ok((json!(item), None))
                                         }
-                                        None => Ok(json!(item)),
+                                        None if !end.delete && held.remove_worktree => {
+                                            // A replay acknowledgement may carry no row, but the checkout can still be pending.
+                                            match call("finish_held_merge_checkout", json!({
+                                                "sessionId": held.session_id, "created": end.created, "request": end.request,
+                                            })).await {
+                                                Ok(value) => match serde_json::from_value::<EndOutcome>(value) {
+                                                    Ok(EndOutcome::Applied { item, cleanup_warning }) => Ok((json!(item), cleanup_warning)),
+                                                    _ => Err(machines::CallError::Refused("Invalid checkout cleanup response".into())),
+                                                },
+                                                Err(machines::CallError::Unsupported(_)) => {
+                                                    host_refusals.push(format!("Could not remove the checkout on {}. Update Wain on that host and try again.", saved.name));
+                                                    Ok((json!(item), None))
+                                                }
+                                                Err(error) => Err(error),
+                                            }
+                                        }
+                                        None => Ok((json!(item), None)),
                                     }
                                 }
                                 Ok(EndOutcome::Refused { message }) => {
@@ -682,20 +736,17 @@ mod flush {
                                 Err(e) => Err(e),
                             }
                         } else {
-                            result
+                            match result {
+                                Err(machines::CallError::Unsupported(_)) => {
+                                    host_refusals.push(format!("Could not change Set Aside on {}. Update Wain on that host and try again.", saved.name));
+                                    done.push(held);
+                                    continue;
+                                }
+                                result => result.map(|item| (item, None)),
+                            }
                         };
                         match result {
-                            Ok(mut item) => {
-                                // Tried once: the settle landed, and a refused
-                                // removal is no reason to settle again. The
-                                // app says it failed, as it does for its own.
-                                let mut worktree_error = None;
-                                if let Some(end) = held.end.as_ref().filter(|end| !end.delete && held.remove_worktree && !item.is_null()) {
-                                    match call("remove_held_session_worktree", json!({ "sessionId": held.session_id, "created": end.created })).await {
-                                        Ok(moved) => item = moved,
-                                        Err(e) => worktree_error = Some(e.message()),
-                                    }
-                                }
+                            Ok((item, worktree_error)) => {
                                 BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                                 // Null is a session that server no longer has:
                                 // nothing left to write it to.
@@ -743,6 +794,9 @@ pub use flush::{
     ack_cleanup_warnings, announce, flush_now, hold_and_announce, hold_end, hold_settle_and_announce, pending_cleanup_warnings,
     release_and_announce, run, unhold_and_announce,
 };
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) use flush::before_send;
 
 #[cfg(test)]
 mod tests {
