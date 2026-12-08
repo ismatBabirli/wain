@@ -1124,12 +1124,6 @@ async fn delete_session_locked(
     }
 
     let deleted = store::commit_delete(session_id, &plan).await?;
-    #[cfg(any(feature = "serve", feature = "desktop"))]
-    if let Some(above) = deleted.adopted_by {
-        if let Err(error) = remote_reports::retarget(session_id, &above).await {
-            eprintln!("could not retarget {session_id}'s remote tasks: {error:#}");
-        }
-    }
     orchestration::announce_change(&deleted.adopted, &sink).await;
     let root = deleted.rows.iter().find(|row| row.session_id == session_id).map(store::ArchiveTarget::from);
     for item in &deleted.rows {
@@ -1924,6 +1918,77 @@ mod tests {
             assert!(!parent_log.exists());
             assert_eq!(std::fs::read_to_string(child_log).unwrap(), "replacement transcript");
             assert_eq!(store::get_session_index_item("child").await.unwrap().unwrap().created, replacement.created);
+        });
+    }
+
+    #[cfg(all(target_os = "macos", any(feature = "serve", feature = "desktop")))]
+    #[test]
+    fn failed_recording_removal_keeps_the_delete_job() {
+        use super::*;
+        in_disposable_home("tests::failed_recording_removal_keeps_the_delete_job", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let item = session_row(&id, home.to_str().unwrap(), None);
+            store::append_session_index_item(item.clone()).await.unwrap();
+            let folder = headless::browser_dir().join("recordings").join(&id);
+            std::fs::create_dir_all(&folder).unwrap();
+            let recording = folder.join("fixture.mp4");
+            std::fs::write(&recording, "recording fixture").unwrap();
+            let flags = |mode| assert!(std::process::Command::new("/usr/bin/chflags").arg(mode).arg(&recording).status().unwrap().success());
+
+            let sink = Sink::new(|_, _| {});
+            flags("uchg");
+            let first = finish_held_session(&id, &item.created, true, &uuid::Uuid::new_v4().to_string(), None, None, None, sink.clone()).await;
+            let removal = headless::automation::delete_recordings(&id);
+            let jobs = store::delete_cleanups().await.unwrap();
+            let kept = recording.exists();
+            flags("nouchg");
+            assert!(matches!(first.unwrap(), held_flags::EndOutcome::Applied { .. }));
+            assert!(removal.is_err());
+            assert!(jobs.iter().any(|job| job.target.id == id));
+            assert!(kept);
+
+            session::resume_delete_cleanup(store::ArchiveTarget::from(&item), sink);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !store::delete_cleanups().await.unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert!(!folder.exists());
+        });
+    }
+
+    #[cfg(all(target_os = "macos", any(feature = "serve", feature = "desktop")))]
+    #[test]
+    fn delete_adoption_survives_a_failed_tracking_write() {
+        use super::*;
+        in_disposable_home("tests::delete_adoption_survives_a_failed_tracking_write", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let dir = home.to_str().unwrap();
+            let above = session_row("bot", dir, None);
+            let parent = session_row("parent", dir, Some("bot"));
+            store::append_session_index_item(above.clone()).await.unwrap();
+            store::append_session_index_item(parent).await.unwrap();
+            let _lifecycle = session_processes::lock("parent").await;
+            let tracking = home.join("remote-tasks.json");
+            std::fs::write(&tracking, r#"[{"machine":"paired","child":"remote-child","parent":"parent"}]"#).unwrap();
+            let plan = store::prepare_delete("parent", true, None).await.unwrap().unwrap();
+            store::commit_delete("parent", &plan).await.unwrap();
+            let job = store::delete_cleanups().await.unwrap().pop().unwrap();
+            let destination = job.adopt_to.as_ref().unwrap();
+            assert_eq!(*destination, store::ArchiveTarget::from(&above));
+            let flags = |mode| assert!(std::process::Command::new("/usr/bin/chflags").arg(mode).arg(&tracking).status().unwrap().success());
+
+            flags("uchg");
+            let failed = remote_reports::adopt_deleted_locked(&job.target, destination).await;
+            flags("nouchg");
+            assert!(failed.is_err());
+            assert_eq!(remote_reports::parent_of("remote-child").await.as_deref(), Some("parent"));
+            assert!(store::delete_cleanups().await.unwrap().iter().any(|persisted| persisted.adopt_to.as_ref() == Some(destination)));
+
+            remote_reports::adopt_deleted_locked(&job.target, destination).await.unwrap();
+            remote_reports::adopt_deleted_locked(&job.target, destination).await.unwrap();
+            assert_eq!(remote_reports::parent_of("remote-child").await.as_deref(), Some("bot"));
         });
     }
 

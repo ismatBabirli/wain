@@ -448,19 +448,30 @@ mod collect {
         Ok(())
     }
 
-    /// Keeps remote tasks reporting to the live ancestor of their deleted parent.
-    pub async fn retarget(from: &str, to: &str) -> anyhow::Result<()> {
+    /// Commits the new report destination under the deleted parent's lifecycle lock.
+    pub(crate) async fn adopt_deleted_locked(from: &store::ArchiveTarget, to: &store::ArchiveTarget) -> anyhow::Result<()> {
         let _guard = TRACKED.lock().await;
-        let mut list = load().await;
-        let mut changed = false;
-        for r in list.iter_mut().filter(|r| r.parent == from) {
-            r.parent = to.to_string();
-            changed = true;
+        let path = tracked_path().await?;
+        let mut list: Vec<Remote> = store::read_json(&path).await?;
+        if !list.iter().any(|r| r.parent == from.id) {
+            return Ok(());
         }
-        if changed {
-            store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await?;
+        if store::get_session_index_item(&from.id).await?.is_some() {
+            anyhow::bail!("the deleted report parent has been replaced");
         }
-        Ok(())
+        let pending = store::delete_cleanups().await?;
+        let mut destination = to;
+        for _ in 0..8 {
+            if store::get_session_index_item(&destination.id).await?.is_some_and(|item| item.created == destination.created) {
+                for remote in list.iter_mut().filter(|r| r.parent == from.id) {
+                    remote.parent.clone_from(&destination.id);
+                }
+                return store::write_atomic(&path, serde_json::to_string_pretty(&list)?).await;
+            }
+            let Some(above) = pending.iter().find(|job| job.target == *destination).and_then(|job| job.adopt_to.as_ref()) else { break };
+            destination = above;
+        }
+        anyhow::bail!("the recorded report destination is unavailable")
     }
 
     /// Every machine a task here is tracked on, by id.
@@ -561,7 +572,15 @@ mod collect {
         let (mut open, mut closed) = (Vec::new(), Vec::new());
         for remote in mine {
             let _lifecycle = crate::session_processes::lock(&remote.parent).await;
-            let Ok(parent) = store::get_session_index_item(&remote.parent).await else { continue };
+            let pending = store::delete_cleanups().await.map_err(|e| format!("{e:#}"))?;
+            if let Some(job) = pending.iter().find(|job| job.target.id == remote.parent) {
+                if let Some(above) = &job.adopt_to {
+                    adopt_deleted_locked(&job.target, above).await.map_err(|e| format!("{e:#}"))?;
+                    // The next round reads the link just committed by adoption.
+                    continue;
+                }
+            }
+            let parent = store::get_session_index_item(&remote.parent).await.map_err(|e| format!("{e:#}"))?;
             // This round may have read the old link before a delete retargeted it.
             if parent.is_none() && !load().await.iter().any(|current| {
                 (current.machine.as_str(), current.child.as_str(), current.parent.as_str())
@@ -570,7 +589,7 @@ mod collect {
                 continue;
             }
             let to = match parent {
-                Some(p) => store::live_from(&p).await.ok().flatten(),
+                Some(p) => store::live_from(&p).await.map_err(|e| format!("{e:#}"))?,
                 None => None,
             };
             match to {
@@ -857,7 +876,9 @@ mod collect {
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub use collect::{machine_of, parent_of, retarget, run, track, tracked_machines};
+pub use collect::{machine_of, parent_of, run, track, tracked_machines};
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) use collect::adopt_deleted_locked;
 
 #[cfg(test)]
 mod tests {

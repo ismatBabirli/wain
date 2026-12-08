@@ -391,12 +391,20 @@ fn digest(data: &str) -> u64 {
     h.finish()
 }
 
-/// Removes a session's recordings, for session delete. Best effort, like the
-/// attachments beside it. The id names a directory, so only a uuid's
-/// characters are let through.
-pub fn delete_recordings(session: &str) {
-    if !session.is_empty() && session.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        let _ = std::fs::remove_dir_all(recordings_dir(session));
+/// Keeps a delete pending when an existing recording directory cannot be removed.
+pub fn delete_recordings(session: &str) -> std::io::Result<()> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Ok(());
+    }
+    let dir = recordings_dir(session);
+    match std::fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&dir) {
+                Err(check) if check.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            }
+        }
+        result => result,
     }
 }
 

@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use crate::Fail;
 
+mod deferred_worktree;
+pub(crate) use deferred_worktree::DeferredWorktree;
+
 /// What the composer's branch picker needs to render and guard itself.
 #[derive(Debug, Clone, Default, Serialize, TS)]
 #[ts(export, export_to = "events.ts")]

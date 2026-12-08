@@ -3210,22 +3210,29 @@ async fn run_delete_cleanup_round(root: Option<&crate::store::ArchiveTarget>, si
 async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result<()> {
     let id = &job.target.id;
     let _lifecycle = crate::session_processes::lock(id).await;
-    let Some(worktree) = job.disposition().await? else {
-        return crate::store::complete_delete_cleanup(&job.target).await;
-    };
-    manager().finish_delete_state(id, sink).await;
-    delete_session_log(id).await?;
-    attachments::delete_session_attachments(id).await?;
-    #[cfg(feature = "cef")]
-    crate::cef::automation::delete_recordings(id);
+    let Some(disposition) = job.disposition().await? else { return Ok(()) };
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    crate::headless::automation::delete_recordings(id);
-    crate::store::delete_pi_session_file(id).await?;
-    if let Some((project, name)) = worktree {
-        let path = worktree_path(project, name);
-        git::remove_worktree(project, &path, Some(&git::worktree_branch(name))).await?;
+    if let Some(above) = &job.adopt_to {
+        crate::remote_reports::adopt_deleted_locked(&job.target, above).await?;
     }
-    crate::store::complete_delete_cleanup(&job.target).await
+    if disposition.session_absent {
+        manager().finish_delete_state(id, sink).await;
+        delete_session_log(id).await?;
+        attachments::delete_session_attachments(id).await?;
+        #[cfg(feature = "cef")]
+        crate::cef::automation::delete_recordings(id).context("could not remove browser recordings")?;
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        crate::headless::automation::delete_recordings(id).context("could not remove headless browser recordings")?;
+        crate::store::delete_pi_session_file(id).await?;
+    }
+    if let Some(worktree) = &job.worktree {
+        worktree.sweep(disposition.may_capture_worktree).await?;
+    }
+    crate::store::complete_delete_cleanup(&job.target).await?;
+    if let Some(worktree) = &job.worktree {
+        worktree.acknowledge().await?;
+    }
+    Ok(())
 }
 
 impl SessionManager {

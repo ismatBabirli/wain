@@ -2081,30 +2081,20 @@ pub(crate) async fn check_delete(plan: &DeletePlan) -> Result<()> {
 pub(crate) struct DeletedRows {
     pub(crate) rows: Vec<SessionIndexItem>,
     pub(crate) adopted: Vec<String>,
-    pub(crate) adopted_by: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct DeleteCleanup {
     pub(crate) root: ArchiveTarget,
     pub(crate) target: ArchiveTarget,
-    worktree: Option<DeletedWorktree>,
+    pub(crate) worktree: Option<crate::git::DeferredWorktree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adopt_to: Option<ArchiveTarget>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct DeletedWorktree {
-    project: String,
-    name: String,
-    registration: IndexStamp,
-}
-
-async fn worktree_registration(project: &str, name: &str) -> Result<Option<IndexStamp>> {
-    let path = Path::new(&worktree_path(project, name)).join(".git");
-    match fs::metadata(&path).await {
-        Ok(_) => Ok(Some(IndexStamp::at(&path).await.context("could not identify the worktree registration")?)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
-    }
+pub(crate) struct DeleteDisposition {
+    pub(crate) session_absent: bool,
+    pub(crate) may_capture_worktree: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2158,7 +2148,7 @@ pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()
 
 impl DeleteCleanup {
     /// Checks indexed ownership again before removing any artifact keyed by id.
-    pub(crate) async fn disposition(&self) -> Result<Option<Option<(&str, &str)>>> {
+    pub(crate) async fn disposition(&self) -> Result<Option<DeleteDisposition>> {
         let _guard = INDEX_LOCK.lock().await;
         let dir = get_sessions_dir().await?;
         let path = dir.join("index.json");
@@ -2168,17 +2158,9 @@ impl DeleteCleanup {
             return Ok(None);
         }
         let items: Vec<SessionIndexItem> = serde_json::from_slice(&fs::read(path).await?)?;
-        if items.iter().any(|item| item.session_id == self.target.id) {
-            return Ok(None);
-        }
-        let Some(tree) = &self.worktree else { return Ok(Some(None)) };
-        let claimed = items.iter().any(|item| {
-            !item.worktree_removed && item.project_path == tree.project && item.worktree_name.as_ref() == Some(&tree.name)
-        });
-        if claimed || worktree_registration(&tree.project, &tree.name).await? != Some(tree.registration) {
-            return Ok(Some(None));
-        }
-        Ok(Some(Some((&tree.project, &tree.name))))
+        let session_absent = !items.iter().any(|item| item.session_id == self.target.id);
+        let may_capture_worktree = session_absent && self.worktree.as_ref().is_some_and(|tree| !tree.claimed(&items));
+        Ok(Some(DeleteDisposition { session_absent, may_capture_worktree }))
     }
 }
 
@@ -2187,10 +2169,10 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan) -> Result<Delet
     let _guard = INDEX_LOCK.lock().await;
     let mut sessions = read_index().await?;
     plan.check(&sessions)?;
-    let (adopted, adopted_by) = if plan.keeps_children {
+    let (adopted, adopt_to) = if plan.keeps_children {
         let root_item = sessions.iter().find(|item| item.session_id == root).unwrap();
         let above = tree_parent_in(&sessions, root_item).and_then(|item| live_from_in(&sessions, item, Some(root)))
-            .map(|item| item.session_id.clone());
+            .map(ArchiveTarget::from);
         (readopt_in(&mut sessions, root, Some(root)), above)
     } else {
         (Vec::new(), None)
@@ -2201,17 +2183,15 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan) -> Result<Delet
     let mut cleanup = Vec::new();
     for item in &rows {
         let worktree = match item.worktree_name.as_deref().filter(|_| !item.worktree_removed) {
-            Some(name) => {
-                worktree_registration(&item.project_path, name).await?.map(|registration| DeletedWorktree {
-                    project: item.project_path.clone(), name: name.to_owned(), registration,
-                })
-            }
+            Some(name) => crate::git::DeferredWorktree::capture(&item.project_path, name).await?,
             None => None,
         };
-        cleanup.push(DeleteCleanup { root: root.clone(), target: ArchiveTarget::from(item), worktree });
+        let target = ArchiveTarget::from(item);
+        let adopt_to = if target == root { adopt_to.clone() } else { None };
+        cleanup.push(DeleteCleanup { root: root.clone(), target, worktree, adopt_to });
     }
     write_index_with_cleanup(remaining, Some(cleanup)).await?;
-    Ok(DeletedRows { rows, adopted, adopted_by })
+    Ok(DeletedRows { rows, adopted })
 }
 
 /// Drops a deleted generation's event log under its lifecycle lock.

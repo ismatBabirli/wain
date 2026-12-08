@@ -199,11 +199,12 @@ pub fn image_of(pid: u32) -> Option<std::path::PathBuf> {
 pub fn file_id(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS};
 
     // No access asked and every sharing mode granted: a stamp must never
     // refuse, or be refused by, the writer.
-    let file = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(path).ok()?;
+    let file = std::fs::OpenOptions::new().access_mode(0).share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
     // SAFETY: the handle lives as long as `file`; the out struct is a local.
     unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
