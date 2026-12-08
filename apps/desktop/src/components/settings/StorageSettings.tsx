@@ -139,6 +139,7 @@ function Machine({ server, machines, onPick }: { server: ServerId; machines: Ser
       </SettingsHeaderAction>
 
       {error && <p className="px-1 text-ui text-destructive">{error}</p>}
+      {preview?.note && <p className="px-1 text-ui text-accent-command">{preview.note}</p>}
 
       <SettingsSection title="Cleanup policy" detail={`Applies to ${serverName(server)}`}>
         <SettingsCard>

@@ -132,6 +132,10 @@ struct StorageSettings: View {
     @State private var error: String?
     @State private var days = "30"
     @State private var confirming = false
+    /// The server and ids the confirmation was opened for. Remove sends these,
+    /// never the picker's current state, which may have moved on.
+    @State private var pendingServer: UUID?
+    @State private var pendingIds: [String] = []
 
     private var machines: [Server] { store.live.filter { store.serverState[$0.id] == .connected } }
     /// A machine that went away takes the pick back to the first.
@@ -162,7 +166,7 @@ struct StorageSettings: View {
         .task(id: server) { await read() }
         .confirmationDialog("Clean up \(selected.count) item\(selected.count == 1 ? "" : "s")?",
                             isPresented: $confirming, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { Task { await clean() } }
+            Button("Remove", role: .destructive) { Task { await clean(pendingServer, pendingIds) } }
         } message: {
             Text("This deletes Wain worktrees and rebuildable caches on this machine. Uncommitted or unpushed work is never among them. It cannot be undone.")
         }
@@ -198,8 +202,11 @@ struct StorageSettings: View {
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 48)
-                        .onSubmit { commitDays() }
                     Text("days").font(Theme.Font.body).foregroundStyle(Theme.secondary)
+                    // The number pad has no Return, so saving needs a control.
+                    Button("Save") { commitDays() }
+                        .font(Theme.Font.footnote)
+                        .disabled(days == String(settings.retentionDays))
                 }
                 .padding(.horizontal, Theme.Space.l)
                 .frame(minHeight: 52)
@@ -231,9 +238,13 @@ struct StorageSettings: View {
                 HStack {
                     Text("\(selected.count) selected").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
                     Spacer()
-                    Button("Clean up") { confirming = true }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(selected.isEmpty)
+                    Button("Clean up") {
+                        pendingServer = server
+                        pendingIds = selected
+                        confirming = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selected.isEmpty)
                 }
                 .padding(.horizontal, Theme.Space.m)
             }
@@ -241,14 +252,17 @@ struct StorageSettings: View {
     }
 
     private func row(_ item: CleanupItem) -> some View {
-        Button {
-            guard item.removable else { return }
+        // The same rule the server enforces: a worktree needs age and safety,
+        // a cache only safety.
+        let canPick = item.isWorktree ? item.expired : item.removable
+        return Button {
+            guard canPick else { return }
             Haptic.select()
             if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
         } label: {
             HStack(spacing: Theme.Space.m) {
                 Image(systemName: selected.contains(item.id) ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(item.removable ? Theme.text : Theme.tertiary)
+                    .foregroundStyle(canPick ? Theme.text : Theme.tertiary)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("\(item.kind == "worktree" ? "Worktree" : "Cache") · \(item.name)")
@@ -264,10 +278,10 @@ struct StorageSettings: View {
             }
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, Theme.Space.s)
-            .opacity(item.removable ? 1 : 0.6)
+            .opacity(canPick ? 1 : 0.6)
         }
         .buttonStyle(.plain)
-        .disabled(!item.removable)
+        .disabled(!canPick)
     }
 
     private func lastReport(_ report: CleanupReport) -> some View {
@@ -288,14 +302,20 @@ struct StorageSettings: View {
 
     private func read() async {
         guard let server else { return }
+        // Nothing from the old machine may stay selectable while this one
+        // answers: the ids are path-based and two machines can share a path.
+        preview = nil
+        selected = []
+        report = nil
         do {
             let scanned = try await store.call(server, "scan_cleanup", as: CleanupPreview.self)
+            guard server == self.server else { return }
             preview = scanned
             settings = scanned.settings
             days = String(scanned.settings.retentionDays)
-            selected = []
             error = nil
         } catch let e {
+            guard server == self.server else { return }
             error = sentence(e.localizedDescription)
         }
     }
@@ -324,14 +344,16 @@ struct StorageSettings: View {
         Task { await save(auto: settings.auto, days: n) }
     }
 
-    private func clean() async {
-        guard let server else { return }
-        let ids = preview?.items.filter { selected.contains($0.id) }.map(\.id) ?? []
-        guard !ids.isEmpty else { return }
+    /// Removes exactly what the confirmation named, on the machine it named.
+    private func clean(_ target: UUID?, _ ids: [String]) async {
+        guard let target, !ids.isEmpty else { return }
         do {
-            report = try await store.call(server, "clean_cleanup", ["ids": .array(ids.map { .string($0) })],
-                                          as: CleanupReport.self)
-            await read()
+            let result = try await store.call(target, "clean_cleanup",
+                                             ["ids": .array(ids.map { .string($0) })],
+                                             as: CleanupReport.self)
+            // A report from a machine no longer shown would read as this one's.
+            if target == server { report = result }
+            if target == server { await read() }
         } catch let e {
             error = sentence(e.localizedDescription)
         }

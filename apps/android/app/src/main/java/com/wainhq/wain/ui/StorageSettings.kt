@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -118,6 +119,17 @@ fun StorageSettings(back: () -> Unit) {
         }.onFailure { error = it.message }.onSuccess { read() }
     }
 
+    /// The field is text until it is committed; the number pad has no Done of
+    /// its own on every keyboard, so Save is a real control too.
+    fun commitDays(p: CleanupPreview) {
+        val n = days.toIntOrNull()
+        if (n == null || n < 1) {
+            days = p.settings.retentionDays.toString()
+            return
+        }
+        if (n != p.settings.retentionDays) save(p.settings.auto, n)
+    }
+
     SettingsPage("Storage", back) {
         RowGroup {
             Box {
@@ -155,8 +167,10 @@ fun StorageSettings(back: () -> Unit) {
                         modifier = Modifier.width(48.dp).background(Wain.well, Wain.Radius.sm).padding(8.dp),
                         textStyle = Wain.Font.body.copy(color = Wain.text),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { commitDays(p) }),
                     )
                     Text(" days", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    TextButton({ commitDays(p) }, enabled = days != p.settings.retentionDays.toString()) { Text("Save") }
                 }
             }
         }
@@ -173,9 +187,12 @@ fun StorageSettings(back: () -> Unit) {
                 RowGroup {
                     p.items.forEachIndexed { i, item ->
                         if (i > 0) RowDivider(48.dp)
+                        // The server's own rule: a worktree needs age and safety,
+                        // a cache only safety.
+                        val canPick = item.removable && (item.kind != "worktree" || item.expired)
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 60.dp)
-                                .then(if (item.removable) Modifier.clickable {
+                                .then(if (canPick) Modifier.clickable {
                                     selected = if (item.id in selected) selected - item.id else selected + item.id
                                 } else Modifier)
                                 .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -184,7 +201,7 @@ fun StorageSettings(back: () -> Unit) {
                         ) {
                             Icon(
                                 if (item.id in selected) Icons.Filled.Check else Icons.Outlined.Storage, null,
-                                Modifier.size(20.dp), tint = if (item.removable) Wain.text else Wain.tertiary,
+                                Modifier.size(20.dp), tint = if (canPick) Wain.text else Wain.tertiary,
                             )
                             Column(Modifier.weight(1f)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

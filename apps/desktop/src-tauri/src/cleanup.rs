@@ -9,7 +9,7 @@
 //! the tree. Age alone never makes anything eligible.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -116,10 +116,13 @@ pub struct CleanupPreview {
     pub scanned_at: String,
     pub settings: CleanupSettings,
     pub items: Vec<CleanupItem>,
-    /// Sum of every removable row.
+    /// Sum of every row cleanup would really take now.
     pub reclaimable_bytes: u64,
     /// Sum of every row, kept or not.
     pub total_bytes: u64,
+    /// Why nothing is offered, where the scan could not judge the machine
+    /// (an unreadable session index). `None` on an ordinary scan.
+    pub note: Option<String>,
 }
 
 /// One thing that really went.
@@ -238,8 +241,21 @@ async fn scan_with(policy: CleanupSettings, now: SystemTime) -> CleanupPreview {
     // Both sides of the settled split: an archived session is still resumable.
     let mut sessions: Vec<SessionIndexItem> = Vec::new();
     for archived in [false, true] {
-        if let Ok(mut items) = store::list_session_index_items(archived).await {
-            sessions.append(&mut items);
+        match store::list_session_index_items(archived).await {
+            Ok(mut items) => sessions.append(&mut items),
+            // No index means every tree could belong to a resumable session.
+            // Offer nothing rather than guess, and say so.
+            Err(_) => {
+                return CleanupPreview {
+                    machine,
+                    scanned_at: chrono::Local::now().to_rfc3339(),
+                    settings: policy,
+                    items: Vec::new(),
+                    reclaimable_bytes: 0,
+                    total_bytes: 0,
+                    note: Some("The session list could not be read, so cleanup is paused on this machine".to_string()),
+                };
+            }
         }
     }
 
@@ -254,13 +270,14 @@ async fn scan_with(policy: CleanupSettings, now: SystemTime) -> CleanupPreview {
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path().to_string_lossy().into_owned();
-            let tree = scan_tree(&project.path, &name, &path, &sessions, policy, now).await;
+            // The index read above returned early on failure, so it is known here.
+            let tree = scan_tree(&project.path, &name, &path, &sessions, true, policy, now).await;
             items.extend(tree);
         }
     }
 
     items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
-    let reclaimable_bytes = items.iter().filter(|i| i.removable).map(|i| i.size_bytes).sum();
+    let reclaimable_bytes = items.iter().filter(|i| taken_now(i)).map(|i| i.size_bytes).sum();
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
     CleanupPreview {
@@ -270,7 +287,118 @@ async fn scan_with(policy: CleanupSettings, now: SystemTime) -> CleanupPreview {
         items,
         reclaimable_bytes,
         total_bytes,
+        note: None,
     }
+}
+
+/// The one eligibility rule, shared by the preview's total and the cleanup
+/// itself: a worktree needs both age and safety, a cache only safety.
+fn taken_now(item: &CleanupItem) -> bool {
+    match item.kind {
+        CleanupKind::Worktree => item.expired,
+        CleanupKind::BuildCache => item.removable,
+    }
+}
+
+/// What git says about one worktree, read with commands that are allowed to
+/// fail. A failure leaves `readable` false, which keeps the tree: every probe
+/// below used to collapse into zero, and zero is the answer "clean".
+struct Reading {
+    exists: bool,
+    registered: bool,
+    /// A lock that keeps the tree: live, foreign, or one whose owner cannot be
+    /// identified. A stale Wain session lock is not here, since it may clear.
+    blocked_by: Option<String>,
+    changed: u32,
+    unpushed: u32,
+    readable: bool,
+}
+
+/// One `git` call that reports failure instead of swallowing it.
+async fn git_out(cwd: &Path, args: &[&str]) -> Result<String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await?;
+    if !out.status.success() {
+        anyhow::bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The `worktree` records of `worktree list --porcelain`, as (path, lock).
+fn worktree_records(porcelain: &str) -> Vec<(PathBuf, Option<String>)> {
+    let mut out = Vec::new();
+    let mut current: Option<(PathBuf, Option<String>)> = None;
+    for line in porcelain.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(done) = current.take() {
+                out.push(done);
+            }
+            current = Some((git::resolved(Path::new(path.trim())), None));
+        } else if let Some((_, lock)) = current.as_mut() {
+            if line == "locked" || line.starts_with("locked ") {
+                *lock = Some(line["locked".len()..].trim().to_string());
+            }
+        }
+    }
+    if let Some(done) = current {
+        out.push(done);
+    }
+    out
+}
+
+/// The pid a Wain session lock names, and nothing else.
+fn lock_pid(reason: &str) -> Option<u32> {
+    let (_, rest) = reason.split_once("(pid ")?;
+    rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+}
+
+/// Whether a lock is one Wain may clear: a Claude session's lock whose process
+/// is gone. Any other lock is kept, named or not: an explicit
+/// `git worktree lock` for an external drive carries no pid, and unlocking it
+/// is how a tree gets pulled out from under the reader.
+fn stale_wain_lock(reason: &str) -> bool {
+    reason.starts_with("claude session") && lock_pid(reason).is_some_and(|pid| !crate::platform::pid_alive(pid))
+}
+
+async fn read_tree(project: &Path, path: &Path) -> Reading {
+    let mut reading = Reading {
+        exists: path.is_dir(),
+        registered: false,
+        blocked_by: None,
+        changed: 0,
+        unpushed: 0,
+        readable: false,
+    };
+    let Ok(porcelain) = git_out(project, &["worktree", "list", "--porcelain"]).await else { return reading };
+    let records = worktree_records(&porcelain);
+    let here = git::resolved(path);
+    reading.registered = records.iter().any(|(p, _)| *p == here);
+    if let Some((_, Some(lock))) = records.iter().find(|(p, _)| *p == here) {
+        if !stale_wain_lock(lock) {
+            reading.blocked_by = Some(if lock.is_empty() { "locked".to_string() } else { lock.clone() });
+        }
+    }
+    // Explicit, since a repo can set `status.showUntrackedFiles=no` and then a
+    // tree full of the reader's files reads as spotless.
+    let Ok(status) = git_out(path, &["status", "--porcelain", "--untracked-files=normal"]).await else { return reading };
+    reading.changed = status.lines().count() as u32;
+
+    let branch = git_out(path, &["symbolic-ref", "--short", "-q", "HEAD"]).await.ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let exclude = branch.map(|b| format!("--exclude={b}"));
+    let mut args = vec!["rev-list", "--count", "HEAD", "--not"];
+    if let Some(ex) = exclude.as_deref() {
+        args.push(ex);
+    }
+    args.extend(["--branches", "--remotes", "--tags", "--"]);
+    let Ok(count) = git_out(path, &args).await else { return reading };
+    reading.unpushed = count.trim().parse().unwrap_or(0);
+    reading.readable = true;
+    reading
 }
 
 /// One worktree and the caches inside it.
@@ -279,45 +407,56 @@ async fn scan_tree(
     name: &str,
     path: &str,
     sessions: &[SessionIndexItem],
+    index_known: bool,
     policy: CleanupSettings,
     now: SystemTime,
 ) -> Vec<CleanupItem> {
     let ours: Vec<&SessionIndexItem> = sessions.iter().filter(|i| belongs_to(i, project, name, path)).collect();
-    let last_used = dir_modified(Path::new(path));
+    let tree = Path::new(path);
+    let reading = read_tree(Path::new(project), tree).await;
+    let (size, newest) = dir_stats(tree);
+    // Activity anywhere in the tree, not the root's own mtime: a write into an
+    // existing subdirectory leaves the root untouched.
+    let last_used = newest.or_else(|| ours.iter().filter_map(|s| session_modified(s)).max());
     let age = last_used.map(|t| now.duration_since(t).unwrap_or_default());
 
-    // The tree's reading, plus what no git command can say.
-    let disposition = git::worktree_disposition(path, project).await;
-    // A directory that exists but is not a readable checkout is the case this
-    // guard exists for: every git check would quietly answer zero.
-    let readable = !Path::new(path).is_dir() || git::head_tree(path).await.is_some();
+    let caches: Vec<(PathBuf, u64)> = cache_paths(tree).into_iter().map(|p| { let (n, _) = dir_stats(&p); (p, n) }).collect();
+    let cache_bytes: u64 = caches.iter().map(|(_, n)| n).sum();
+    let building = caches
+        .iter()
+        .any(|(p, _)| p.file_name().is_some_and(|n| n == "target") && cargo_lock_held(p));
 
-    let (removable, reason) = if !disposition.exists {
+    let (removable, reason) = if !reading.exists {
         (true, "The worktree is already gone; only its registration is left".to_string())
-    } else if let Some(reason) = &disposition.locked_by {
-        (false, format!("In use by another session ({reason})"))
-    } else if !readable {
-        (false, "Could not read this worktree, so its safety is unknown".to_string())
+    } else if let Some(lock) = &reading.blocked_by {
+        (false, format!("Kept: the worktree is locked or in use ({lock})"))
+    } else if !reading.readable {
+        (false, "Kept: its git state could not be read, so its safety cannot be established".to_string())
+    } else if !reading.registered {
+        (false, "Kept: it is not a registered worktree of this project".to_string())
     } else if !ours.is_empty() {
         let open = ours.iter().any(|i| !i.archived);
         (
             false,
             if open {
-                "A session still uses this worktree".to_string()
+                "Kept: a session still uses this worktree".to_string()
             } else {
-                "A settled session can still be resumed from it".to_string()
+                "Kept: a settled session can still be resumed from it".to_string()
             },
         )
-    } else if disposition.changed_files > 0 {
-        (false, format!("{} changed or untracked files would be lost", disposition.changed_files))
-    } else if disposition.unpushed_commits > 0 {
-        (false, format!("{} commits exist only on this branch", disposition.unpushed_commits))
+    } else if reading.changed > 0 {
+        (false, format!("Kept: {} local changes or untracked files", reading.changed))
+    } else if reading.unpushed > 0 {
+        (false, format!("Kept: {} commits exist only on this branch", reading.unpushed))
+    } else if building {
+        (false, "Kept: a cargo build is running in it".to_string())
+    } else if last_used.is_none() {
+        (false, "Kept: last use is unknown, so its age cannot be established".to_string())
     } else {
         (true, "No session, no local changes, no unpushed commits".to_string())
     };
 
     let expired = removable && age.is_some_and(|a| a >= days(policy.retention_days));
-    let size = dir_size(Path::new(path));
     let reason = if removable && !expired {
         match age {
             Some(a) => format!("{reason}. Used {} days ago; keeps until {} days", a.as_secs() / 86_400, policy.retention_days),
@@ -333,29 +472,28 @@ async fn scan_tree(
         project: project.to_string(),
         name: name.to_string(),
         path: path.to_string(),
-        size_bytes: size,
+        // The caches are their own rows, so the tree's size leaves them out
+        // and the preview never counts one byte twice.
+        size_bytes: size.saturating_sub(cache_bytes),
         last_used: last_used.map(rfc3339),
         removable,
         expired,
         reason,
     }];
 
-    for cache in CACHE_DIRS {
-        let cache_path = Path::new(path).join(cache);
-        if !cache_path.is_dir() {
-            continue;
-        }
-        let (cache_removable, cache_reason) = cache_safety(&cache_path, &ours, &disposition).await;
+    for (cache_path, cache_size) in caches {
+        let cache_name = cache_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (cache_removable, cache_reason) = cache_safety(&cache_path, tree, &ours, &reading).await;
         items.push(CleanupItem {
             id: format!("cache:{}", cache_path.to_string_lossy()),
             kind: CleanupKind::BuildCache,
             project: project.to_string(),
-            name: cache.to_string(),
+            name: cache_name,
             path: cache_path.to_string_lossy().into_owned(),
-            size_bytes: dir_size(&cache_path),
-            last_used: dir_modified(&cache_path).map(rfc3339),
+            size_bytes: cache_size,
+            last_used: None,
             removable: cache_removable,
-            expired: cache_removable && age.is_some_and(|a| a >= days(policy.retention_days)),
+            expired: cache_removable,
             reason: cache_reason,
         });
     }
@@ -363,52 +501,69 @@ async fn scan_tree(
     items
 }
 
-/// Whether a cache inside `tree` is safe to remove right now. A cache is not
-/// kept for the session the way the tree is: it can be rebuilt. But a build
-/// holding it open loses its output, so a busy session or a held cargo lock
-/// keeps it.
-async fn cache_safety(
-    cache: &Path,
-    sessions: &[&SessionIndexItem],
-    tree: &git::WorktreeDisposition,
-) -> (bool, String) {
-    if tree.locked_by.is_some() {
-        return (false, "Protected: the worktree is in use by another session".to_string());
+fn cache_paths(tree: &Path) -> Vec<PathBuf> {
+    CACHE_DIRS.iter().map(|n| tree.join(n)).filter(|p| p.is_dir()).collect()
+}
+
+/// Whether a cache inside `tree` is safe to remove right now. A cache can be
+/// rebuilt, but only if it really is generated output: tracked files inside it
+/// (a committed `dist/config.json`) or the reader's own untracked files keep it.
+async fn cache_safety(cache: &Path, tree: &Path, sessions: &[&SessionIndexItem], reading: &Reading) -> (bool, String) {
+    let name = cache.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if reading.blocked_by.is_some() {
+        return (false, "Protected: the worktree is in use or locked".to_string());
     }
     if sessions.iter().any(|s| s.status == SessionStatus::InProgress) {
         return (false, "Protected: a session in this worktree is running".to_string());
     }
-    if cache.file_name().is_some_and(|n| n == "target") && cargo_lock_held(cache).await {
+    if name == "target" && cargo_lock_held(cache) {
         return (false, "Protected: a cargo build is running".to_string());
+    }
+    match git_out(tree, &["ls-files", "--", &name]).await {
+        Ok(out) if out.trim().is_empty() => {}
+        Ok(_) => return (false, "Protected: it holds tracked files".to_string()),
+        Err(_) => return (false, "Protected: could not check what it holds".to_string()),
+    }
+    match git_out(tree, &["status", "--porcelain", "--untracked-files=normal", "--", &name]).await {
+        Ok(out) if out.trim().is_empty() => {}
+        Ok(_) => return (false, "Protected: it holds files you changed".to_string()),
+        Err(_) => return (false, "Protected: could not check what it holds".to_string()),
     }
     (true, "Rebuildable, and no build is running".to_string())
 }
 
-/// Whether cargo holds its lock under this `target/`. Cargo takes an OS lock on
-/// `<target>/<profile>/.cargo-lock` for the life of a build, so a non-blocking
-/// try is an honest answer; a directory with no lock file has no build.
-async fn cargo_lock_held(target: &Path) -> bool {
-    for profile in ["debug", "release"] {
-        let lock = target.join(profile).join(".cargo-lock");
-        if !lock.exists() {
-            continue;
-        }
-        if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&lock) {
-            #[cfg(unix)]
-            {
-                use std::os::fd::AsRawFd;
-                // SAFETY: `file` owns a valid descriptor for this call, and
-                // flock neither reads nor frees it.
-                let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
-                if held {
-                    return true;
-                }
-                // Give it straight back; the lock was only a question.
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+/// Whether cargo holds a lock under this `target/`. Every profile directory is
+/// checked, not just debug and release: `cargo build --profile serve` locks
+/// `target/serve/.cargo-lock`, and a scan that knew two names would delete the
+/// output of a running build.
+fn cargo_lock_held(target: &Path) -> bool {
+    let mut locks = vec![target.join(".cargo-lock")];
+    if let Ok(read) = std::fs::read_dir(target) {
+        for entry in read.flatten() {
+            if entry.path().is_dir() {
+                locks.push(entry.path().join(".cargo-lock"));
             }
         }
     }
-    false
+    locks.iter().any(|lock| {
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(lock) else { return false };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `file` owns a valid descriptor for this call, and flock
+            // neither reads nor frees it.
+            let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
+            if !held {
+                // Give it straight back; the lock was only a question.
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            }
+            held
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    })
 }
 
 /// Removes the picked rows, checking each one again first.
@@ -426,11 +581,7 @@ async fn clean_items(items: &[CleanupItem], ids: &[String]) -> CleanupReport {
         // A manual pass takes a worktree only when it is past retention too,
         // by the design's decision: the same age and safety checks as
         // automatic. Caches are the exception, rebuildable and on demand.
-        let allowed = match item.kind {
-            CleanupKind::Worktree => item.expired,
-            CleanupKind::BuildCache => item.removable,
-        };
-        if !allowed {
+        if !taken_now(item) {
             report.skipped.push(CleanupSkipped {
                 id: item.id.clone(),
                 name: item.name.clone(),
@@ -457,21 +608,52 @@ async fn clean_items(items: &[CleanupItem], ids: &[String]) -> CleanupReport {
     report
 }
 
-/// One removal, re-establishing the tree's safety at the last moment: a scan
-/// a minute ago is not a promise about now.
+/// One removal, re-establishing every check at the last moment: a scan a
+/// minute ago is not a promise about now, and this is the only place that
+/// deletes anything.
 async fn remove(item: &CleanupItem) -> Result<()> {
     match item.kind {
         CleanupKind::Worktree => {
-            if Path::new(&item.path).is_dir() {
-                let disposition = git::worktree_disposition(&item.path, &item.project).await;
-                if disposition.locked_by.is_some()
-                    || disposition.changed_files > 0
-                    || disposition.unpushed_commits > 0
-                {
-                    anyhow::bail!("It changed since the scan, so it was kept");
-                }
+            // Sessions first: the index is the only record that a tree can be
+            // resumed. A read failure keeps it, exactly as in the scan.
+            let mut sessions = Vec::new();
+            for archived in [false, true] {
+                let mut items = store::list_session_index_items(archived)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("could not read the session list: {e:?}"))?;
+                sessions.append(&mut items);
             }
-            let branch = git::current_branch(&item.path).await;
+            if sessions.iter().any(|s| belongs_to(s, &item.project, &item.name, &item.path)) {
+                anyhow::bail!("A session started using it, so it was kept");
+            }
+
+            let tree = Path::new(&item.path);
+            let mut branch = None;
+            if tree.is_dir() {
+                let reading = read_tree(Path::new(&item.project), tree).await;
+                if let Some(lock) = &reading.blocked_by {
+                    anyhow::bail!("It is locked or in use ({lock}), so it was kept");
+                }
+                if !reading.readable {
+                    anyhow::bail!("Its git state could not be read, so it was kept");
+                }
+                if !reading.registered {
+                    anyhow::bail!("It is not a registered worktree of this project, so it was kept");
+                }
+                if reading.changed > 0 {
+                    anyhow::bail!("It has local changes now, so it was kept");
+                }
+                if reading.unpushed > 0 {
+                    anyhow::bail!("It has commits only it holds now, so it was kept");
+                }
+                if cache_paths(tree).iter().any(|c| c.file_name().is_some_and(|n| n == "target") && cargo_lock_held(c)) {
+                    anyhow::bail!("A cargo build is running in it, so it was kept");
+                }
+                branch = git::current_branch(&item.path).await;
+            }
+            // A tree git no longer knows still gets pruned, but with no branch
+            // named: deleting a branch is only right when the registered tree
+            // it belonged to is what went.
             git::remove_worktree(&item.project, &item.path, branch.as_deref()).await?;
         }
         CleanupKind::BuildCache => {
@@ -479,8 +661,19 @@ async fn remove(item: &CleanupItem) -> Result<()> {
             if !path.is_dir() {
                 return Ok(());
             }
-            if item.name == "target" && cargo_lock_held(path).await {
+            let tree = path.parent().unwrap_or(path);
+            if item.name == "target" && cargo_lock_held(path) {
                 anyhow::bail!("A cargo build started in it, so it was kept");
+            }
+            match git_out(tree, &["ls-files", "--", &item.name]).await {
+                Ok(out) if out.trim().is_empty() => {}
+                Ok(_) => anyhow::bail!("It holds tracked files, so it was kept"),
+                Err(e) => anyhow::bail!("Could not check what it holds: {e:#}"),
+            }
+            match git_out(tree, &["status", "--porcelain", "--untracked-files=normal", "--", &item.name]).await {
+                Ok(out) if out.trim().is_empty() => {}
+                Ok(_) => anyhow::bail!("It holds files you changed, so it was kept"),
+                Err(e) => anyhow::bail!("Could not check what it holds: {e:#}"),
             }
             tokio::fs::remove_dir_all(path).await?;
         }
@@ -498,23 +691,34 @@ fn belongs_to(item: &SessionIndexItem, project: &str, name: &str, path: &str) ->
     item.worktree_name.as_deref() == Some(name) && git::resolved(Path::new(&item.project_path)) == git::resolved(Path::new(project))
 }
 
+/// The index's modified stamp, the only record of when a session last ran.
+fn session_modified(session: &SessionIndexItem) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc3339(&session.modified)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc).into())
+}
+
 fn days(n: u32) -> Duration {
     Duration::from_secs(u64::from(n) * 86_400)
 }
 
-fn dir_modified(path: &Path) -> Option<SystemTime> {
-    std::fs::symlink_metadata(path).ok()?.modified().ok()
-}
+
 
 fn rfc3339(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(t).with_timezone(&chrono::Local).to_rfc3339()
 }
 
-/// A directory's apparent size, following no symlink, capped so a huge tree
-/// cannot stall the scan. Errors count what was read: an estimate, never a
-/// reason to call something unsafe.
-fn dir_size(path: &Path) -> u64 {
+
+/// A directory's apparent size and the newest modification under it, following
+/// no symlink, capped so a huge tree cannot stall the scan.
+///
+/// The newest time, not the root's own: writing into an existing subdirectory
+/// leaves the root untouched, and reading the root alone made a busy worktree
+/// look abandoned. Errors count what was read: the size is an estimate, and an
+/// unreadable tree answers `None` for the time, which keeps it.
+fn dir_stats(path: &Path) -> (u64, Option<SystemTime>) {
     let mut total = 0u64;
+    let mut newest: Option<SystemTime> = None;
     let mut seen = 0usize;
     let mut stack = vec![path.to_path_buf()];
     while let Some(next) = stack.pop() {
@@ -522,9 +726,12 @@ fn dir_size(path: &Path) -> u64 {
         for entry in entries.flatten() {
             seen += 1;
             if seen > MAX_WALK_ENTRIES {
-                return total;
+                return (total, newest);
             }
             let Ok(meta) = entry.metadata() else { continue };
+            if let Ok(t) = meta.modified() {
+                newest = Some(newest.map_or(t, |n| n.max(t)));
+            }
             if meta.is_dir() {
                 stack.push(entry.path());
             } else if meta.is_file() {
@@ -532,7 +739,11 @@ fn dir_size(path: &Path) -> u64 {
             }
         }
     }
-    total
+    (total, newest)
+}
+
+fn dir_size(path: &Path) -> u64 {
+    dir_stats(path).0
 }
 
 /// The machine's name, as a phone will show it. No hostname library is in the
@@ -648,23 +859,23 @@ mod tests {
         let policy = CleanupSettings { auto: false, retention_days: 1 };
         let long_ago = SystemTime::now() + Duration::from_secs(365 * 86_400);
         let with_session = vec![item(&at, false, SessionStatus::Idle)];
-        let rows = scan_tree(&project, "one", &at, &with_session, policy, long_ago).await;
+        let rows = scan_tree(&project, "one", &at, &with_session, true, policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
         assert!(!tree_row.removable, "a session kept it: {}", tree_row.reason);
         assert!(!tree_row.expired);
 
         // No session at all: clean, old and therefore removable.
-        let rows = scan_tree(&project, "one", &at, &[], policy, long_ago).await;
+        let rows = scan_tree(&project, "one", &at, &[], true, policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
         assert!(tree_row.removable, "{}", tree_row.reason);
         assert!(tree_row.expired);
 
         // A dirty file protects it again, however old.
         std::fs::write(tree.join("new.txt"), "mine").unwrap();
-        let rows = scan_tree(&project, "one", &at, &[], policy, long_ago).await;
+        let rows = scan_tree(&project, "one", &at, &[], true, policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
         assert!(!tree_row.removable);
-        assert!(tree_row.reason.contains("changed or untracked"));
+        assert!(tree_row.reason.contains("local changes or untracked"), "{}", tree_row.reason);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1040,13 +1040,18 @@ export type CleanupPreview = {
  */
 machine: string, scannedAt: string, settings: CleanupSettings, items: Array<CleanupItem>, 
 /**
- * Sum of every removable row.
+ * Sum of every row cleanup would really take now.
  */
 reclaimableBytes: number, 
 /**
  * Sum of every row, kept or not.
  */
-totalBytes: number, };
+totalBytes: number, 
+/**
+ * Why nothing is offered, where the scan could not judge the machine
+ * (an unreadable session index). `None` on an ordinary scan.
+ */
+note: string | null, };
 
 /**
  * One thing that really went.
