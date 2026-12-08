@@ -63,9 +63,10 @@ async fn save(path: &Path, marks: &Marks) -> Result<()> {
 /// session the chat moved to. A mark never moves backwards.
 fn ahead(held: &ReadMark, next: &ReadMark) -> bool {
     match held.session_id == next.session_id {
-        // A client that cannot read seq (a phone's event model drops it) writes
-        // 0 and the event's time, so time is the fallback that keeps it moving.
-        true => next.seq > held.seq || next.ts > held.ts,
+        // seq orders the main thread exactly; time is used only by a client
+        // that cannot read it and writes 0. Subagent events share the counter's
+        // range but restart it, so a later time must never beat a higher seq.
+        true => next.seq > held.seq || (next.seq == 0 && next.ts > held.ts),
         // Another session is the chat's own later one, or a stale writer from an
         // older client; the time is the only order both share.
         false => next.ts >= held.ts,

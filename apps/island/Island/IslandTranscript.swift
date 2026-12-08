@@ -186,7 +186,7 @@ func botTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
         case .assistantText: return shown.contains(e.id) ? e : nil
         case .userMessage(let text, let title, let from, let queued, let images, _, let bot) where !shown.contains(e.id):
             // Made Wain's own prompt rather than dropped, so turns still split where they did.
-            return AgentEvent(id: e.id, sessionId: e.sessionId, ts: e.ts, harness: e.harness, subagent: e.subagent,
+            return AgentEvent(id: e.id, sessionId: e.sessionId, seq: e.seq, ts: e.ts, harness: e.harness, subagent: e.subagent,
                               payload: .userMessage(text: text, fromTitle: title, fromId: from, queued: queued,
                                                     images: images, kickoff: true, fromBot: bot))
         default: return e
