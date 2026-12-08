@@ -342,7 +342,8 @@ wain session attach <id> --bot <name>       # hand it to a bot: the bot's task f
 
 These are the user's sidebar buttons, so act on sessions the user named, or
 ones you started yourself. A rename sticks: no generated title replaces it.
-Settling is refused while a turn runs — stop it first, or wait.
+Wait for a running turn to finish or stop it before settling. A session
+cannot settle itself or any of its ancestors.
 
 `detach` is the sidebar's Detach from parent. The session stops nesting under
 the one that started it, a hidden one shows in the sidebar, and it no longer

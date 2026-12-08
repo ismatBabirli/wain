@@ -138,7 +138,7 @@ const SETTLE_MS = 150;
 /// since a grammar's state only runs forward.
 export function streamingCodePlugin(plugin: CodeHighlighterPlugin): CodeHighlighterPlugin {
   // Newest first, and few: only the blocks streaming right now read these.
-  const settled: { lang: string; code: string; result: HighlightResult }[] = [];
+  const settled: { lang: string; code: string; result: HighlightResult; tailStart: number | null }[] = [];
   type Callback = (result: HighlightResult) => void;
   const pending: {
     lang: string;
@@ -146,7 +146,7 @@ export function streamingCodePlugin(plugin: CodeHighlighterPlugin): CodeHighligh
     timer?: ReturnType<typeof setTimeout>;
     callback?: Callback;
     /// Earlier requests this one took over, each owed a result for its own text.
-    superseded: { code: string; callback?: Callback }[];
+    superseded: { code: string; callback: Callback }[];
   }[] = [];
 
   const plainLine = (content: string) => [
@@ -156,10 +156,11 @@ export function streamingCodePlugin(plugin: CodeHighlighterPlugin): CodeHighligh
   const partial = (code: string, lang: string): HighlightResult => {
     const base = settled.find((s) => s.lang === lang && code.startsWith(s.code));
     const keep = base ? Math.max(0, base.result.tokens.length - 1) : 0;
-    const plain = code.split("\n").slice(keep).map(plainLine);
+    const tailStart = base ? base.tailStart : 0;
+    const lines = tailStart === null ? code.split("\n").slice(keep) : code.slice(tailStart).split("\n");
     return {
       ...(base?.result ?? { bg: "transparent", fg: "inherit" }),
-      tokens: [...(base?.result.tokens.slice(0, keep) ?? []), ...plain],
+      tokens: [...(base?.result.tokens.slice(0, keep) ?? []), ...lines.map(plainLine)],
     } as HighlightResult;
   };
 
@@ -194,16 +195,27 @@ export function streamingCodePlugin(plugin: CodeHighlighterPlugin): CodeHighligh
       if (earlier >= 0) {
         const [prev] = pending.splice(earlier, 1);
         clearTimeout(prev.timer);
-        wait.superseded = [...prev.superseded, { code: prev.code, callback: prev.callback }];
+        wait.superseded = prev.superseded;
+        if (prev.callback) wait.superseded.push({ code: prev.code, callback: prev.callback });
       }
       wait.callback = callback;
 
       wait.timer = setTimeout(() => {
         pending.splice(pending.indexOf(wait), 1);
         const deliver = (result: HighlightResult) => {
-          settled.unshift({ lang, code, result });
+          // Cache the start of the last highlighted line so growth splits only the plain tail.
+          let tailStart: number | null = 0;
+          for (let i = 1; i < result.tokens.length; i++) {
+            const next = code.indexOf("\n", tailStart);
+            if (next < 0) {
+              tailStart = null;
+              break;
+            }
+            tailStart = next + 1;
+          }
+          settled.unshift({ lang, code, result, tailStart });
           settled.length = Math.min(settled.length, 8);
-          for (const s of wait.superseded) s.callback?.(cut(result, s.code));
+          for (const s of wait.superseded) s.callback(cut(result, s.code));
           callback?.(result);
         };
         const result = plugin.highlight(options, deliver);

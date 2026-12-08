@@ -803,6 +803,17 @@ pub struct Forward {
     /// the bot's answer by (#1463).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<String>,
+    /// Ancestor IDs the forwarding server could not verify.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settle_ancestors: Vec<SettleAncestor>,
+}
+
+/// A lineage link the recipient may be able to check through its own pairs.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettleAncestor {
+    id: String,
+    unavailable: bool,
 }
 
 /// The calling session's row, carried whole with its depth, since the
@@ -874,6 +885,7 @@ pub async fn answer_forward(forward: Forward, app: Sink) -> Response {
             Request::StartDraft(start) => start_draft(start, caller, &app).await,
             Request::SendMessage(send) => send_message(send, forward.sender, &app).await,
             Request::SendToBot(send) => send_to_bot(send, forward.sender, forward.ask, &app).await,
+            Request::SettleSession(settle) => settle_session(settle, forward.settle_ancestors, &app).await,
             // A bot's machine handing it a task that runs here (`attach_from_afar`).
             Request::AttachSession(attach) if caller.is_some_and(|c| c.bot_tree) => {
                 let chat = &caller.expect("matched above").session;
@@ -1190,17 +1202,32 @@ pub(crate) mod elsewhere {
     /// Session `id`'s row on the machine holding it, with that machine's id and
     /// name. Asked the way [`locate`] asks.
     pub async fn session_row(id: &str) -> Option<((String, String), SessionIndexItem)> {
+        find_session_row(id).await.ok().flatten()
+    }
+
+    /// An error means a paired server may still hold the row.
+    pub async fn find_session_row(id: &str) -> Result<Option<((String, String), SessionIndexItem)>, ()> {
         let list: Vec<_> = machines::load().await.into_iter().filter(|m| !m.off).collect();
         let asks = list.iter().map(|m| async move {
             let row = tokio::time::timeout(
                 machines::SWEEP,
                 machines::call(m, "session_index_item", json!({ "sessionId": id })),
             )
-            .await;
-            let row: SessionIndexItem = serde_json::from_value(row.ok()?.ok()?).ok()?;
-            Some(((m.id.clone(), m.name.clone()), row))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+            let row: Option<SessionIndexItem> = serde_json::from_value(row).map_err(|_| ())?;
+            Ok(row.map(|row| ((m.id.clone(), m.name.clone()), row)))
         });
-        futures_util::future::join_all(asks).await.into_iter().flatten().next()
+        let mut unavailable = false;
+        for answer in futures_util::future::join_all(asks).await {
+            match answer {
+                Ok(Some(row)) => return Ok(Some(row)),
+                Ok(None) => {}
+                Err(()) => unavailable = true,
+            }
+        }
+        if unavailable { Err(()) } else { Ok(None) }
     }
 
     /// The branch checked out at `cwd` on machine `id`, or `None` where it
@@ -1301,6 +1328,10 @@ pub(crate) mod elsewhere {
         let mut forward = Forward::default();
         let mut project = None;
         match &mut request {
+            Request::SettleSession(settle) => {
+                let unresolved = check_settle_caller(settle).await?;
+                forward.settle_ancestors = check_paired_settle_ancestors(unresolved, &[], &settle.session_id).await?;
+            }
             Request::CreateSession(create) => {
                 let parent = parent_of(create.parent_session_id.as_deref()).await?;
                 forward.caller = caller(parent.as_ref()).await?;
@@ -1516,7 +1547,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             crate::interrupt_session(&stop.session_id, app.clone()).await?;
             answer_session(&stop.session_id).await
         }
-        Request::SettleSession(settle) => settle_session(settle, app).await,
+        Request::SettleSession(settle) => settle_session(settle, Vec::new(), app).await,
         Request::DetachSession(detach) => detach_session(&detach.session_id, app).await,
         Request::AttachSession(attach) => match attach_to_bot(&attach.session_id, &attach.bot, app).await? {
             Attached::Here(item) => Ok(Response::Session { session: summarize(item) }),
@@ -1993,11 +2024,71 @@ async fn list_shares(list: ListSessions) -> Result<Response> {
     Ok(Response::Shared { shares })
 }
 
+/// Refuses self-settles and checks the caller's ancestry before routing or writing flags.
+async fn check_settle_caller(settle: &wain_proto::SettleSession) -> Result<Vec<String>> {
+    let Some(caller) = settle.from_session_id.as_deref().filter(|_| settle.settled) else { return Ok(Vec::new()) };
+    let id = &settle.session_id;
+    if caller == id {
+        bail!("a session cannot settle itself ({id})");
+    }
+    let (above, unresolved) = store::check_ancestry(caller, id).await?;
+    if above {
+        bail!("a session cannot settle its ancestor ({id})");
+    }
+    Ok(unresolved)
+}
+
+/// Continues lineage through paired indexes and returns each link still unverified.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn check_paired_settle_ancestors(
+    mut pending: Vec<String>,
+    forwarded: &[SettleAncestor],
+    target: &str,
+) -> Result<Vec<SettleAncestor>> {
+    pending.extend(forwarded.iter().map(|link| link.id.clone()));
+    let unavailable_here = |id: &str| forwarded.iter().any(|link| link.id == id && link.unavailable);
+    let mut seen = std::collections::HashSet::new();
+    let mut unverified = Vec::new();
+    for _ in 0..8 {
+        let Some(id) = pending.pop() else { break };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let (above, unresolved) = store::check_ancestry(&id, target).await?;
+        if above {
+            bail!("a session cannot settle its ancestor ({target})");
+        }
+        if store::get_session_index_item(&id).await?.is_some() {
+            pending.extend(unresolved);
+            continue;
+        }
+        match elsewhere::find_session_row(&id).await {
+            Ok(Some((_, row))) => {
+                pending.extend(row.adopted_by);
+                pending.extend(row.parent_session_id);
+            }
+            Ok(None) => unverified.push(SettleAncestor { unavailable: unavailable_here(&id), id }),
+            Err(()) => unverified.push(SettleAncestor { id, unavailable: true }),
+        }
+    }
+    unverified.extend(pending.into_iter().filter(|id| !seen.contains(id))
+        .map(|id| SettleAncestor { id, unavailable: true }));
+    Ok(unverified)
+}
+
 /// Settles or unsettles through the sidebar's own command, which also stops
 /// a settled session's processes and carries its hidden children along.
-async fn settle_session(settle: wain_proto::SettleSession, app: &Sink) -> Result<Response> {
+async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<SettleAncestor>, app: &Sink) -> Result<Response> {
     let id = settle.session_id.as_str();
+    let _unresolved = check_settle_caller(&settle).await?;
     let item = store::get_session_index_item(id).await?.with_context(|| format!("no session {id}"))?;
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if settle.settled && settle.from_session_id.is_some() {
+        let unverified = check_paired_settle_ancestors(_unresolved, &ancestors, id).await?;
+        if unverified.iter().any(|link| link.unavailable) {
+            bail!("cannot settle session {id}: cannot verify caller lineage. Try again when the ancestor's server is reachable");
+        }
+    }
     if settle.settled && manager().turn_in_flight(id).await {
         bail!("session {id} is mid-turn — settle it once the turn finishes, or stop it first");
     }
@@ -2247,9 +2338,10 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
         session_id: id.to_string(),
         settled: true,
         delete_worktree: row.worktree_name.is_some() && !row.worktree_removed,
+        from_session_id: None,
     };
     let response = match machine {
-        None => settle_session(settle, app).await?,
+        None => settle_session(settle, Vec::new(), app).await?,
         #[cfg(any(feature = "serve", feature = "desktop"))]
         Some(machine) => on_machine(&machine, None, Request::SettleSession(settle), app).await?,
         #[cfg(not(any(feature = "serve", feature = "desktop")))]

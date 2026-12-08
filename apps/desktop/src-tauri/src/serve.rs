@@ -2508,8 +2508,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         orchestrate(
             line: String, origin: Option<String>, caller: Option<crate::orchestration::Caller>,
             sender: Option<crate::events::MessageSender>, ask: Option<String>,
+            settle_ancestors: Option<Vec<crate::orchestration::SettleAncestor>>,
         ) => ok(crate::orchestration::answer_forward(
-            crate::orchestration::Forward { line, origin, caller, sender, ask }, sink,
+            crate::orchestration::Forward { line, origin, caller, sender, ask, settle_ancestors: settle_ancestors.unwrap_or_default() }, sink,
         ).await);
         // A bot's server collecting what its tasks here said (#958).
         parent_reports(

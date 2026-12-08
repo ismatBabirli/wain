@@ -6,7 +6,7 @@ import com.wainhq.wain.model.ToolState
 import com.wainhq.wain.model.buildRuns
 import com.wainhq.wain.model.outputPath
 import com.wainhq.wain.model.runItems
-import com.wainhq.wain.ui.Releases
+import com.wainhq.wain.model.Releases
 import com.wainhq.wain.wire.AgentEvent
 import com.wainhq.wain.wire.wireJson
 import org.junit.Assert.assertEquals

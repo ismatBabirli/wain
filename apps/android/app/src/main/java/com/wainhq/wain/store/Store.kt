@@ -121,6 +121,7 @@ fun samePath(a: String, b: String) = a.trim('/') == b.trim('/')
  */
 class Store(private val context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val serverUpdates = ServerUpdates(this)
     private val prefs = context.getSharedPreferences("store", Context.MODE_PRIVATE)
     private val secrets = Secrets(context)
     private val cache = Cache(File(context.cacheDir, "wain"))
@@ -419,6 +420,7 @@ class Store(private val context: Context) {
 
     private fun forget(id: String) {
         val gone = setOf(id) + servers.filter { it.via?.parent == id }.map { it.id }
+        gone.forEach(serverUpdates::forget)
         drop(id)
         transcripts.keys.filter { it.server in gone }.forEach { transcripts.remove(it) }
         servers = servers.filter { it.id != id }

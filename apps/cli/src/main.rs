@@ -684,11 +684,12 @@ fn session(command: SessionCommand) -> Result<(), String> {
                 session_id: args.session_id,
                 settled: true,
                 delete_worktree: args.delete_worktree,
+                from_session_id: parent_session_id(),
             }),
             if args.delete_worktree { "Settled, worktree deleted:" } else { "Settled" },
         ),
         SessionCommand::Unsettle(args) => (
-            Request::SettleSession(SettleSession { session_id: args.session_id, settled: false, delete_worktree: false }),
+            Request::SettleSession(SettleSession { session_id: args.session_id, ..Default::default() }),
             "Unsettled",
         ),
         SessionCommand::SetAside(args) => {

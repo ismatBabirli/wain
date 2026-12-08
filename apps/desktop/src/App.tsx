@@ -206,6 +206,7 @@ import { useIntegrations } from "@/hooks/useIntegrations";
 import { readIssueDetail, useSessionIssues } from "@/hooks/useIssues";
 import { IssueComposer, IssueStartContext, IssueTasks, type IssueStarter } from "@/components/IssueStart";
 import { sessionsAnswered, useSessions } from "@/hooks/useSessions";
+import { StreamingVisibilityContext } from "@/hooks/useStreamingBlock";
 import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailability";
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
@@ -4607,7 +4608,11 @@ function App() {
     }
     if (key.startsWith("task:")) {
       // Read here; the composer sends to the main view's session.
-      return <Chat {...paneState(key.slice("task:".length))} {...paneChat} active={false} />;
+      return (
+        <StreamingVisibilityContext value={shown && !pageOpen && !(settingsOpen && settingsReady)}>
+          <Chat {...paneState(key.slice("task:".length))} {...paneChat} active={false} />
+        </StreamingVisibilityContext>
+      );
     }
     const pick = strip && pickTabs[strip.bot]?.find((t) => `pick:${t.id}` === key);
     // Its own watcher, since the lit pick in the main view holds `"pick"`.
@@ -5643,6 +5648,7 @@ function App() {
           make: the transcript keeps its scroll position and its highlighted
           diffs, and the repo view keeps its selection and its reads. */}
       <TabBody active={!pageOpen && viewTab === "chat"}>
+      <StreamingVisibilityContext value={!pageOpen && viewTab === "chat" && !(settingsOpen && settingsReady)}>
       {mainGroup ? (
         <SplitView
           columns={paneColumns}
@@ -5708,6 +5714,7 @@ function App() {
       {singleDrop && <DropZone region={singleDrop.region} label={singleDrop.label} />}
       </div>
       )}
+      </StreamingVisibilityContext>
       </TabBody>
 
       {selectedSession && (

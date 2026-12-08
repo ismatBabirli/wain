@@ -78,8 +78,9 @@ pub mod login;
 /// app ignores it and posts a card for the first name alone, which answers
 /// like success. v43 added `tailscale` on `set_remote_access`: an older app
 /// ignores it and turns the relay on, a public address where a tailnet-only
-/// one was asked for.
-pub const PROTOCOL_VERSION: u32 = 43;
+/// one was asked for. v44 added caller identity on a settle: an older app
+/// ignores it and can settle the very session that asked.
+pub const PROTOCOL_VERSION: u32 = 44;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -134,6 +135,7 @@ impl Request {
             Request::CreateBot(create) if create.group.is_some() => 34,
             Request::SendToBot(send) if send.ask => 24,
             Request::SetModel(set) if set.harness.is_some() => 36,
+            Request::SettleSession(settle) if settle.settled && settle.from_session_id.is_some() => 44,
             Request::CreateSession(create) if create.permission_mode.is_some() => 32,
             Request::CreateDraft(draft) if draft.permission_mode.is_some() => 32,
             Request::CreateSession(create) if create.base.is_some() => 10,
@@ -870,6 +872,9 @@ pub struct SettleSession {
     pub settled: bool,
     #[serde(default)]
     pub delete_worktree: bool,
+    /// The calling session, from `WAIN_SESSION_ID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1944,6 +1949,15 @@ mod tests {
         assert_eq!(create.title, None);
     }
 
+    #[test]
+    fn older_settle_requests_have_no_caller() {
+        let line = r#"{"v":10,"cmd":"settle_session","sessionId":"target","settled":true}"#;
+        let envelope: Envelope = serde_json::from_str(line).unwrap();
+        let Request::SettleSession(settle) = envelope.request else { panic!("wrong variant") };
+        assert_eq!(settle.from_session_id, None);
+        assert_eq!(Request::SettleSession(settle).version(), 10);
+    }
+
     /// A v9 CLI still names the base `from`, and an app that read it as
     /// nothing would start that session at `origin/<default>` unremarked.
     #[test]
@@ -2175,6 +2189,19 @@ mod tests {
         }
         let terminal = Request::Terminal(TerminalRequest { session_id: "s".into(), action: TerminalAction::List });
         assert_eq!(Envelope::new(terminal.clone()).v, 41);
+        let agent_settle = Request::SettleSession(SettleSession {
+            session_id: "target".into(),
+            settled: true,
+            from_session_id: Some("caller".into()),
+            ..Default::default()
+        });
+        assert_eq!(agent_settle.version(), 44);
+        let paired_settle = Request::OnMachine(OnMachine {
+            machine: "vps".into(),
+            request: Box::new(agent_settle),
+            cloud: None,
+        });
+        assert_eq!(paired_settle.version(), 44);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -2199,7 +2226,7 @@ mod tests {
             .chain(&notify)
             .chain([&sized, &terminal])
             .chain(&cloud)
-            .chain([&several, &tailnet])
+            .chain([&several, &tailnet, &paired_settle])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));
