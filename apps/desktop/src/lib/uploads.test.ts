@@ -64,6 +64,40 @@ describe("upload", () => {
     }
   });
 
+  it.each(["completed", "still settling"])("retries both frozen files when the first upload is %s and the second fails", async (firstUpload) => {
+    invoke.mockReset();
+    const dir = firstUpload === "completed" ? "completed-batch" : "settling-batch";
+    const files = [
+      { path: `/draft-snapshots/${dir}/first.txt`, size: 10 },
+      { path: `/draft-snapshots/${dir}/second.txt`, size: 20 },
+    ];
+    let finishOldUpload!: (path: string) => void;
+    const oldUpload = new Promise<string>((resolve) => { finishOldUpload = resolve; });
+    const expired = "/srv/expired/first.txt";
+    const fresh = ["/srv/fresh/first.txt", "/srv/fresh/second.txt"];
+    invoke
+      .mockReturnValueOnce(oldUpload)
+      .mockRejectedValueOnce(new Error("The second upload disconnected"))
+      .mockResolvedValueOnce(fresh[0])
+      .mockResolvedValueOnce(fresh[1]);
+    const pin = vi.fn(async (paths: string[]) => {
+      if (paths.includes(expired)) throw new Error("The first upload expired");
+      return paths;
+    });
+
+    if (firstUpload === "completed") finishOldUpload(expired);
+    await expect(uploadCloudReply("vps", files, pin)).rejects.toThrow("disconnected");
+    expect(pin).not.toHaveBeenCalled();
+
+    const retry = uploadCloudReply("vps", files, pin);
+    if (firstUpload === "still settling") finishOldUpload(expired);
+    await expect(retry).resolves.toEqual(fresh);
+    expect(pin).toHaveBeenCalledExactlyOnceWith(fresh);
+    expect(invoke.mock.calls.map(([, args]) => args.path)).toEqual([
+      files[0].path, files[1].path, files[0].path, files[1].path,
+    ]);
+  });
+
   it("lets a forgotten transfer's late failure say nothing about its replacement", async () => {
     invoke.mockReset();
     let failFirst!: (e: string) => void;

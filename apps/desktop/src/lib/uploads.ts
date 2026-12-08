@@ -90,14 +90,14 @@ export function upload(server: ServerId, path: string, size: number): Promise<st
   return settled;
 }
 
-/// A Cloud handoff keeps the frozen source and uses a fresh transfer if pinning fails.
+/// A failed Cloud upload or pin leaves the frozen sources available for a fresh transfer.
 export async function uploadCloudReply(
   server: ServerId,
   files: { path: string; size: number }[],
   pin: (uploaded: string[]) => Promise<string[]>,
 ): Promise<string[]> {
-  const uploaded = await Promise.all(files.map(({ path, size }) => upload(server, path, size)));
   try {
+    const uploaded = await Promise.all(files.map(({ path, size }) => upload(server, path, size)));
     return await pin(uploaded);
   } finally {
     forget(server, files.map(({ path }) => path));
