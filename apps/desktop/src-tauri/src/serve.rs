@@ -2504,6 +2504,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::set_held_session_aside(&session_id, &created, pinned, aside, sink).await;
         finish_held_merge_checkout(session_id: String, created: String, request: String) =>
             crate::finish_held_merge_checkout(&session_id, &created, &request).await;
+        supersede_held_archive(session_id: String, created: String, request: String) =>
+            crate::supersede_held_archive(&session_id, &created, &request).await;
         unhold_session_flags(session_id: String, created: Option<String>, machine: Option<String>) =>
             crate::held_flags::unhold_and_announce(session_id, created, machine, sink).await;
         release_held_flag(session_id: String, at: String, created: Option<String>, machine: Option<String>) =>

@@ -928,6 +928,8 @@ async fn remove_session_worktree(
 async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &str) -> Result<held_flags::EndOutcome, Fail> {
     use held_flags::EndOutcome;
     use store::HeldMergeCheckout::{Ready, Removed, Started};
+    // A parent reopen can change this row without taking its lifecycle lock.
+    let _cascade = session_processes::CASCADE.lock().await;
     let _lifecycle = session_processes::lock(session_id).await;
     let Some(item) = store::get_session_index_item(session_id).await?.filter(|item| item.created == created) else {
         return Ok(EndOutcome::applied(None));
@@ -939,10 +941,10 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
         return Ok(EndOutcome::applied(Some(item)));
     }
     let kept = |message| EndOutcome::Applied { item: Some(Box::new(item.clone())), cleanup_warning: Some(message) };
-    let Some(name) = item.worktree_name.as_deref() else {
+    if item.worktree_name.is_none() {
         return Ok(kept("That session has no checkout to remove.".into()));
-    };
-    if phase == Ready {
+    }
+    let target = if phase == Ready {
         manager().verify_shutdown_locked(session_id).await?;
         let Some(target) = store::advance_held_merge_checkout(&item, request, Ready, Started).await? else {
             return Ok(EndOutcome::applied(None));
@@ -953,22 +955,19 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
             Ok(false) => {}
             Err(error) => return Ok(kept(format!("{error:#}"))),
         }
-    }
+        target
+    } else {
+        item.clone()
+    };
     if phase != Removed {
-        let path = store::worktree_path(&item.project_path, name);
-        match tokio::fs::symlink_metadata(path).await {
-            Ok(_) => return Ok(kept("The checkout was kept because its removal could not be verified.".into())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // An unavailable project must not count as a removed checkout.
-                tokio::fs::metadata(&item.project_path).await.map_err(anyhow::Error::from)?;
-            }
-            Err(error) => return Err(anyhow::Error::from(error).into()),
+        if !store::held_merge_checkout_needs_relocation(&target).await? {
+            return Ok(kept("The checkout was kept because its removal could not be verified.".into()));
         }
-        if store::advance_held_merge_checkout(&item, request, Started, Removed).await?.is_none() {
+        if store::advance_held_merge_checkout(&target, request, Started, Removed).await?.is_none() {
             return Ok(EndOutcome::applied(None));
         }
     }
-    Ok(EndOutcome::applied(store::relocate_held_merge_checkout(&item, request).await?))
+    Ok(EndOutcome::applied(store::relocate_held_merge_checkout(&target, request).await?))
 }
 
 /// The reader's rename: written, locked against later generated titles, and
@@ -1013,6 +1012,13 @@ async fn set_held_session_aside(session_id: &str, created: &str, pinned: Option<
         return Ok(None);
     }
     set_session_flags(session_id, None, pinned, None, aside, sink).await
+}
+
+/// Reserves the owner lifecycle for Send ahead of an uncommitted queued archive.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn supersede_held_archive(session_id: &str, created: &str, request: &str) -> Result<(), Fail> {
+    let _lifecycle = session_processes::lock(session_id).await;
+    Ok(store::supersede_held_archive(session_id, created, request).await?)
 }
 
 // Hold the root and cascade locks until the index replacement commits.
@@ -1818,6 +1824,29 @@ mod tests {
             assert!(store::held_merge_checkout(&row, &request).unwrap().is_none());
             let removal = finish_held_merge_checkout("root", &created, &request).await.unwrap();
             assert!(matches!(removal, held_flags::EndOutcome::Applied { item: None, cleanup_warning: None }));
+        });
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn a_send_fence_cancels_only_the_uncommitted_archive() {
+        use super::*;
+        in_disposable_home("tests::a_send_fence_cancels_only_the_uncommitted_archive", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let row = session_row("root", home.to_str().unwrap(), None);
+            let created = row.created.clone();
+            store::append_session_index_item(row).await.unwrap();
+            let sink = Sink::new(|_, _| {});
+            let cancelled = uuid::Uuid::new_v4().to_string();
+            supersede_held_archive("root", &created, &cancelled).await.unwrap();
+            finish_held_session("root", &created, false, &cancelled, None, None, None, sink.clone()).await.unwrap();
+            assert!(!store::get_session_index_item("root").await.unwrap().unwrap().archived);
+
+            let committed = uuid::Uuid::new_v4().to_string();
+            finish_held_session("root", &created, false, &committed, None, None, None, sink).await.unwrap();
+            assert!(supersede_held_archive("root", &created, &committed).await.is_err());
+            let row = store::get_session_index_item("root").await.unwrap().unwrap();
+            assert!(matches!(store::held_merge_checkout(&row, &committed).unwrap(), Some(store::HeldMergeCheckout::Ready)));
         });
     }
 

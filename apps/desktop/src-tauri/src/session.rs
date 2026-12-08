@@ -925,6 +925,9 @@ pub(crate) async fn remove_session_worktree(item: &SessionIndexItem) -> Result<b
     let Some(name) = item.worktree_name.as_deref() else {
         return Ok(false);
     };
+    if crate::store::held_merge_checkout_needs_relocation(item).await? {
+        return Ok(false);
+    }
 
     let path = worktree_path(&item.project_path, name);
     // Claude Code's own naming, minted at creation and never written to the

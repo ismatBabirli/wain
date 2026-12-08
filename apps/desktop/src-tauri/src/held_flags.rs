@@ -444,7 +444,15 @@ mod flush {
             .or_else(|| candidates.iter().find(|held| held.generation().is_none()));
         match held {
             Some(held) if held.archived == Some(true) => {
-                // Keep a committed checkout phase if the owner refuses the send.
+                if let Some(end) = &held.end {
+                    // Fence the exact archive before sending, even if the Send reply will be lost.
+                    machines::call_checked(saved, "supersede_held_archive", json!({
+                        "sessionId": session_id, "created": end.created, "request": end.request,
+                    })).await.map_err(|error| match error {
+                        machines::CallError::Unsupported(_) => anyhow::anyhow!("Update Wain on that host before sending to a task with a queued Archive."),
+                        error => anyhow::Error::msg(error.message()),
+                    })?;
+                }
                 let response = send.await?;
                 if matches!(response, wain_proto::Response::Sent { .. })
                     && edit(|list| list.retain(|entry| entry != held)).await?

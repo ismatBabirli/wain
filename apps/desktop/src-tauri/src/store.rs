@@ -1787,12 +1787,88 @@ pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> Result
     Ok(Some(serde_json::from_value(receipt.clone())?))
 }
 
+/// Records a no-op for this archive before the owner accepts a competing Send.
+pub(crate) async fn supersede_held_archive(session_id: &str, created: &str, request: &str) -> Result<()> {
+    Uuid::parse_str(request).context("Invalid held action identifier")?;
+    edit_item(session_id, |item| {
+        let result = (|| -> Result<bool> {
+            if item.created != created {
+                anyhow::bail!("The session changed before the message could be sent.");
+            }
+            if item.archived {
+                anyhow::bail!("This session is settled. Unsettle it to send a message.");
+            }
+            if recorded_archive(item, request)?.is_some() {
+                return Ok(false);
+            }
+            push_archive_receipt(item, Value::String(request.to_owned()));
+            Ok(true)
+        })();
+        match result {
+            Ok(changed) => (Ok(()), changed),
+            Err(error) => (Err(error), false),
+        }
+    }).await?.context("Session not found")?
+}
+
+fn push_archive_receipt(item: &mut SessionIndexItem, receipt: Value) {
+    let receipts = item.unknown.entry(HELD_ARCHIVES).or_insert_with(|| Value::Array(Vec::new()));
+    match receipts.as_array_mut() {
+        Some(receipts) => receipts.push(receipt),
+        None => *receipts = Value::Array(vec![receipt]),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum HeldMergeCheckout {
     Ready,
     Started,
     Removed,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct CheckoutIdentity {
+    directory: CheckoutFileIdentity,
+    git_link: CheckoutFileIdentity,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct CheckoutFileIdentity {
+    device: u64,
+    inode: u64,
+    birth: Option<std::time::SystemTime>,
+}
+
+impl CheckoutIdentity {
+    async fn read(item: &SessionIndexItem) -> Result<Option<Self>> {
+        let Some(name) = item.worktree_name.as_deref() else { return Ok(None) };
+        let path = PathBuf::from(worktree_path(&item.project_path, name));
+        let Some(directory) = Self::file_identity(&path, true).await? else {
+            // A missing checkout is only meaningful on a reachable project.
+            fs::metadata(&item.project_path).await?;
+            return Ok(None);
+        };
+        let Some(git_link) = Self::file_identity(&path.join(".git"), false).await? else { return Ok(None) };
+        Ok(Some(Self { directory, git_link }))
+    }
+
+    async fn file_identity(path: &Path, directory: bool) -> Result<Option<CheckoutFileIdentity>> {
+        let metadata = match fs::symlink_metadata(path).await {
+            Ok(metadata) if (directory && metadata.is_dir()) || (!directory && metadata.is_file()) => metadata,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let Some((dev, ino)) = crate::platform::file_id(path) else { return Ok(None) };
+        Ok(Some(CheckoutFileIdentity { device: dev, inode: ino, birth: metadata.created().ok() }))
+    }
 }
 
 /// A checkout phase belongs to the archive that still owns the settled row.
@@ -1814,9 +1890,35 @@ pub(crate) fn held_merge_checkout(item: &SessionIndexItem, request: &str) -> Res
 pub(crate) async fn advance_held_merge_checkout(
     row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, next: HeldMergeCheckout,
 ) -> Result<Option<SessionIndexItem>> {
+    let mut state = serde_json::json!({ "request": request, "checkout": next });
+    if next == HeldMergeCheckout::Started {
+        if let Some(original) = CheckoutIdentity::read(row).await? {
+            state["original"] = serde_json::to_value(original)?;
+        }
+    }
     edit_held_merge_checkout(row, request, phase, |item| {
-        item.unknown.insert(CURRENT_HELD_ARCHIVE.into(), serde_json::json!({ "request": request, "checkout": next }));
+        item.unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
     }).await
+}
+
+/// An attempted removal never grants authority over a replacement checkout.
+pub(crate) async fn held_merge_checkout_needs_relocation(item: &SessionIndexItem) -> Result<bool> {
+    if item.worktree_removed || item.worktree_name.is_none() {
+        return Ok(false);
+    }
+    let Some(archive) = item.unknown.get(CURRENT_HELD_ARCHIVE) else { return Ok(false) };
+    let Some(request) = archive["request"].as_str() else { return Ok(false) };
+    match held_merge_checkout(item, request)? {
+        Some(HeldMergeCheckout::Removed) => Ok(true),
+        Some(HeldMergeCheckout::Started) => {
+            let original = serde_json::from_value::<Option<CheckoutIdentity>>(archive["original"].clone())?;
+            Ok(match original {
+                Some(original) => CheckoutIdentity::read(item).await?.as_ref() != Some(&original),
+                None => true,
+            })
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Relocation retries only the index write for the verified checkout removal.
@@ -1907,7 +2009,7 @@ pub(crate) async fn write_session_flags(
         if item.archived != v {
             actions.push(if v { "settle" } else { "unsettle" });
         }
-        set_archived_in(item, v);
+        set_archived_in(item, v).await?;
     }
     if let Some(v) = pinned {
         if item.pinned != v {
@@ -1944,7 +2046,7 @@ pub(crate) async fn write_session_flags(
             }
             let ids: HashSet<_> = hidden_descendants_in(&sessions, session_id).into_iter().collect();
             for child in sessions.iter_mut().filter(|item| ids.contains(&item.session_id)) {
-                set_archived_in(child, archived);
+                set_archived_in(child, archived).await?;
                 targets.push(ArchiveTarget::from(&*child));
             }
             Vec::new()
@@ -1956,11 +2058,7 @@ pub(crate) async fn write_session_flags(
         let receipt = serde_json::to_value(ArchiveReceipt::Pending {
             request: request.to_owned(), targets: targets.clone(), detached: detached.clone(),
         })?;
-        let receipts = sessions[root].unknown.entry(HELD_ARCHIVES).or_insert_with(|| Value::Array(Vec::new()));
-        match receipts.as_array_mut() {
-            Some(receipts) => receipts.push(receipt),
-            None => *receipts = Value::Array(vec![receipt]),
-        }
+        push_archive_receipt(&mut sessions[root], receipt);
         sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), Value::String(request.to_owned()));
     }
     let item = sessions[root].clone();
@@ -1972,12 +2070,16 @@ pub(crate) async fn write_session_flags(
     Ok(Some(FlagWrite { item, targets, adopted, detached }))
 }
 
-fn set_archived_in(item: &mut SessionIndexItem, archived: bool) {
+async fn set_archived_in(item: &mut SessionIndexItem, archived: bool) -> Result<()> {
+    if held_merge_checkout_needs_relocation(item).await? {
+        relocate_to_project(item);
+    }
     item.unknown.remove(CURRENT_HELD_ARCHIVE);
     if item.archived && !archived {
         item.unknown.insert(REOPEN_GENERATION.into(), Value::String(Uuid::new_v4().to_string()));
     }
     item.archived = archived;
+    Ok(())
 }
 
 /// Records an issue against a session, answering with the list as written.
