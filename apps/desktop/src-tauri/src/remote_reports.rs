@@ -127,6 +127,9 @@ pub async fn owed(child: &str) -> bool {
 
 /// Whether `child`'s bot's server collects its secret asks.
 pub async fn collects_secrets(child: &str) -> bool {
+    if !report_parent_exists(child).await {
+        return false;
+    }
     let Ok(path) = outbox_path().await else { return false };
     let outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
     outbox.collects_secrets.iter().any(|c| c == child)
@@ -134,6 +137,9 @@ pub async fn collects_secrets(child: &str) -> bool {
 
 /// Whether `child`'s bot's server collects its login asks.
 pub async fn collects_logins(child: &str) -> bool {
+    if !report_parent_exists(child).await {
+        return false;
+    }
     let Ok(path) = outbox_path().await else { return false };
     let outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
     outbox.collects_logins.iter().any(|c| c == child)
@@ -142,8 +148,16 @@ pub async fn collects_logins(child: &str) -> bool {
 /// Every task here that reports to a bot on another machine.
 pub async fn owed_tasks() -> Vec<String> {
     let Ok(path) = outbox_path().await else { return Vec::new() };
-    let outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
+    let mut outbox: Outbox = store::read_json(&path).await.unwrap_or_default();
+    if !outbox.owed.is_empty() {
+        let Ok(items) = store::read_index().await else { return Vec::new() };
+        outbox.owed.retain(|id| items.iter().find(|row| row.session_id == *id).is_none_or(store::has_report_parent));
+    }
     outbox.owed
+}
+
+async fn report_parent_exists(child: &str) -> bool {
+    store::get_session_index_item(child).await.ok().flatten().is_some_and(|row| store::has_report_parent(&row))
 }
 
 /// Stops `child` reporting to its bot, for a detach: its waiting reports and
@@ -164,6 +178,11 @@ const KEEP_FOR: u64 = 7 * 24 * 60 * 60;
 /// Holds a report until the bot's server collects it.
 pub async fn keep(child: &str, parent: &str, title: &str, text: String) -> anyhow::Result<()> {
     let _guard = OUTBOX.lock().await;
+    if store::get_session_index_item(child).await?.is_none_or(|row| {
+        row.archived || !store::has_report_parent(&row) || row.parent_session_id.as_deref() != Some(parent)
+    }) {
+        return Ok(());
+    }
     let mut outbox: Outbox = store::read_json(&outbox_path().await?).await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     outbox.expire(now);
@@ -181,6 +200,9 @@ pub async fn keep(child: &str, parent: &str, title: &str, text: String) -> anyho
 /// Answers its id, for [`drop_act`].
 pub async fn keep_act(child: &str, task: &str, title: &str, text: String, merged: Option<u64>) -> anyhow::Result<String> {
     let _guard = OUTBOX.lock().await;
+    if store::get_session_index_item(child).await?.is_some_and(|row| !store::has_report_parent(&row)) {
+        anyhow::bail!("the task's reporting link was detached");
+    }
     let mut outbox: Outbox = store::read_json(&outbox_path().await?).await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     outbox.expire(now);
@@ -224,31 +246,34 @@ pub async fn take(
     let _guard = OUTBOX.lock().await;
     let path = outbox_path().await.map_err(|e| format!("{e:#}"))?;
     let mut outbox: Outbox = store::read_json(&path).await.map_err(|e| format!("{e:#}"))?;
-    let mut live = Vec::new();
-    for child in &children {
-        if store::get_session_index_item(child).await.ok().flatten().is_some_and(|c| !c.archived) {
-            live.push(child.clone());
-        }
-    }
+    let index = store::read_index().await.map_err(|e| format!("{e:#}"))?;
+    let rows: std::collections::HashMap<_, _> = index.iter().map(|row| (row.session_id.as_str(), row)).collect();
+    let blocked = |child: &str| rows.get(child).is_some_and(|row| !store::has_report_parent(row));
+    let (gone, children): (Vec<_>, Vec<_>) = children.into_iter().partition(|id| blocked(id));
+    let live: Vec<_> = children.iter().filter(|id| rows.get(id.as_str()).is_some_and(|row| !row.archived)).cloned().collect();
     let counts = |o: &Outbox| (o.owed.len(), o.pending.len(), o.acts.len(), o.collects_secrets.len(), o.collects_logins.len());
     let before = counts(&outbox);
     // An ack means the report is in the bot's chat: the bot took it up there.
-    for report in outbox.pending.iter().filter(|r| ack.contains(&r.id)) {
+    for report in outbox.pending.iter().filter(|r| ack.contains(&r.id) && !blocked(&r.child)) {
         crate::notify::taken_up_task(&report.child);
     }
     let mut taken = outbox.take(&children, &ack, &forget, &live);
+    taken.gone.extend(gone);
+    taken.reports.retain(|report| rows.get(report.child.as_str()).is_some_and(|row| {
+        row.parent_session_id.as_deref() == Some(report.parent.as_str())
+    }));
     outbox.note_collectors(&live, secrets, logins);
     if counts(&outbox) != before {
         save_outbox(&outbox).await.map_err(|e| format!("{e:#}"))?;
     }
     drop(_guard);
-    taken.secrets = crate::secrets::asks_for(&children).await;
-    (taken.logins, taken.logins_answered) = crate::browser_ask::asks_for(&children).await;
-    taken.sign_ins = crate::cloud_held::asks_for(&children).await;
+    let available: Vec<_> = live.into_iter().filter(|c| !taken.gone.contains(c)).collect();
+    taken.secrets = crate::secrets::asks_for(&available).await;
+    (taken.logins, taken.logins_answered) = crate::browser_ask::asks_for(&available).await;
+    taken.sign_ins = crate::cloud_held::asks_for(&available).await;
     #[cfg(any(feature = "serve", feature = "desktop"))]
     if !children.is_empty() {
-        let owed: Vec<String> = live.into_iter().filter(|c| !taken.gone.contains(c)).collect();
-        let facts = crate::stalls::facts_for(&owed).await;
+        let facts = crate::stalls::facts_for(&available).await;
         taken.facts = Some(facts.iter().filter_map(|f| serde_json::to_value(f).ok()).collect());
     }
     Ok(taken)
@@ -293,13 +318,13 @@ impl Outbox {
 
     /// Answers whether anything went.
     fn disown(&mut self, child: &str) -> bool {
-        let before = (self.owed.len(), self.pending.len(), self.acts.len());
+        let before = self.owed.len() + self.pending.len() + self.acts.len() + self.collects_secrets.len() + self.collects_logins.len();
         self.collects_secrets.retain(|c| c != child);
         self.collects_logins.retain(|c| c != child);
         self.owed.retain(|c| c != child);
         self.pending.retain(|r| r.child != child);
         self.acts.retain(|a| a.child != child);
-        (self.owed.len(), self.pending.len(), self.acts.len()) != before
+        self.owed.len() + self.pending.len() + self.acts.len() + self.collects_secrets.len() + self.collects_logins.len() != before
     }
 
     /// Drops reports older than [`KEEP_FOR`], read off their v7 ids.

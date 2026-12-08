@@ -231,7 +231,12 @@ async fn journal() -> Result<PathBuf> {
         .join("process-scopes"))
 }
 
-fn scopes(dir: &Path) -> Vec<Scope> {
+struct Inventory {
+    scopes: Vec<Scope>,
+    incomplete: Option<anyhow::Error>,
+}
+
+fn scopes(dir: &Path) -> Inventory {
     let mut records: HashMap<_, _> = RECORDED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -239,20 +244,21 @@ fn scopes(dir: &Path) -> Vec<Scope> {
         .filter(|(path, _)| path.parent() == Some(dir))
         .map(|(path, scope)| (path.clone(), scope.clone()))
         .collect();
+    let mut incomplete = None;
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             if e.kind() != io::ErrorKind::NotFound {
-                eprintln!("[session processes] could not read the journal: {e}");
+                incomplete = Some(anyhow::Error::from(e).context("could not read the process scope journal"));
             }
-            return records.into_values().collect();
+            return Inventory { scopes: records.into_values().collect(), incomplete };
         }
     };
     for entry in entries {
         let path = match entry {
             Ok(entry) => entry.path(),
             Err(e) => {
-                eprintln!("[session processes] could not read a journal entry: {e}");
+                incomplete.get_or_insert_with(|| anyhow::Error::from(e).context("could not list the process scope journal"));
                 continue;
             }
         };
@@ -263,15 +269,17 @@ fn scopes(dir: &Path) -> Vec<Scope> {
         let scope: Scope = match read_scope(&path) {
             Ok(scope) => scope,
             Err(e) => {
-                eprintln!("[session processes] could not read a launch record: {e}");
+                incomplete.get_or_insert_with(|| e.context(format!("could not read process scope {}", path.display())));
                 continue;
             }
         };
         if uuid::Uuid::parse_str(&scope.token).is_ok() && path == scope.path(dir) {
             records.insert(path, scope);
+        } else {
+            incomplete.get_or_insert_with(|| anyhow::anyhow!("invalid process scope record {}", path.display()));
         }
     }
-    records.into_values().collect()
+    Inventory { scopes: records.into_values().collect(), incomplete }
 }
 
 fn read_scope(path: &Path) -> Result<Scope> {
@@ -280,7 +288,10 @@ fn read_scope(path: &Path) -> Result<Scope> {
 
 // Check twice because a scope's last visible parent can fork during a scan.
 fn live_scopes(dir: &Path) -> Vec<Scope> {
-    let mut scopes = scopes(dir);
+    let Inventory { mut scopes, incomplete } = scopes(dir);
+    if let Some(error) = incomplete {
+        eprintln!("[session processes] {error:#}");
+    }
     if !scopes.is_empty() {
         if let Err(e) = prune(dir, &mut scopes) {
             eprintln!("[session processes] could not check ended scopes: {e:#}");
@@ -371,17 +382,17 @@ async fn mark(id: &str, unindexed: bool) -> Result<()> {
     let dir = journal().await?;
     let id = id.to_string();
     tokio::task::spawn_blocking(move || {
-        let records = scopes(&dir);
+        let Inventory { scopes: records, incomplete } = scopes(&dir);
         let candidates = records
             .iter()
             .filter(|s| s.id == id && !s.pending && (!unindexed || old_enough(&s.path(&dir))));
         let mut candidates = candidates.peekable();
         if candidates.peek().is_none() {
-            return Ok(());
+            return incomplete.map_or(Ok(()), Err);
         }
         let table = process::snapshot();
         let boot = boot();
-        let mut failure = None;
+        let mut failure = incomplete;
         for mut scope in candidates.cloned() {
             if let (Ok(table), Ok(boot)) = (&table, &boot) {
                 if scope.boot == *boot {
@@ -411,16 +422,18 @@ async fn mark(id: &str, unindexed: bool) -> Result<()> {
 pub(crate) async fn clean_pending(id: &str, live_agent: Option<u32>) -> Result<bool> {
     let dir = journal().await?;
     let id = id.to_string();
-    let (scopes, agent) = tokio::task::spawn_blocking({
+    let (scopes, agent, incomplete) = tokio::task::spawn_blocking({
         let dir = dir.clone();
         move || {
             let agent = live_agent.and_then(read).map(|p| p.identity);
+            let inventory = scopes(&dir);
             (
-                scopes(&dir)
+                inventory.scopes
                     .into_iter()
                     .filter(|s| s.id == id && s.pending)
                     .collect::<Vec<_>>(),
                 agent,
+                inventory.incomplete,
             )
         }
     })
@@ -438,7 +451,7 @@ pub(crate) async fn clean_pending(id: &str, live_agent: Option<u32>) -> Result<b
             Err(e) => { error.get_or_insert(e); }
         }
     }
-    error.map_or(Ok(complete), Err)
+    incomplete.or(error).map_or(Ok(complete), Err)
 }
 
 /// Redrives interrupted cleanup on this host, including a restart between
@@ -580,6 +593,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("fixture never bound a port");
+    }
+
+    #[test]
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    fn strict_delete_waits_for_an_incomplete_journal() {
+        use crate::{finish_held_session, held_flags::EndOutcome, sink::Sink, store, tests};
+
+        tests::in_disposable_home("session_processes::unix::tests::strict_delete_waits_for_an_incomplete_journal", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let root = tests::session_row("parent", home.to_str().unwrap(), None);
+            store::append_session_index_item(root.clone()).await.unwrap();
+            let transcript = store::get_session_path("parent").await.unwrap();
+            std::fs::write(&transcript, "fixture transcript").unwrap();
+            let journal = journal().await.unwrap();
+            std::fs::create_dir_all(&journal).unwrap();
+            let corrupt = journal.join(format!("{}.json", uuid::Uuid::new_v4()));
+            std::fs::write(&corrupt, "[incomplete scope").unwrap();
+            let sink = Sink::new(|_, _| {});
+            let request = uuid::Uuid::new_v4().to_string();
+            let result = finish_held_session("parent", &root.created, true, &request, None, None, None, sink.clone()).await;
+            assert!(matches!(result, Err(error) if error.0.to_string().contains("Could not verify session cleanup")));
+            assert_eq!(std::fs::read_to_string(&transcript).unwrap(), "fixture transcript");
+            assert!(store::get_session_index_item("parent").await.unwrap().is_some());
+            std::fs::remove_file(corrupt).unwrap();
+            let retry = finish_held_session("parent", &root.created, true, &request, None, None, None, sink).await.unwrap();
+            assert!(matches!(retry, EndOutcome::Applied { item: None, .. }));
+            assert!(!transcript.exists());
+        });
     }
 
     #[test]
@@ -820,7 +861,7 @@ mod tests {
             observed: Vec::new(),
         };
         record_nested(&dir, &[], &scope, &process::snapshot().unwrap()).unwrap();
-        let mut recorded = scopes(&dir);
+        let mut recorded = scopes(&dir).scopes;
         assert_eq!(recorded.len(), 1);
         let nested = recorded.first_mut().unwrap();
         assert_ne!(nested.sid, scope.sid);

@@ -536,7 +536,7 @@ pub async fn read_index() -> Result<Vec<SessionIndexItem>> {
 
 /// One version of `index.json`. Every write lands by rename, so each is a new
 /// inode; mtime and length also catch the file edited in place.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct IndexStamp {
     dev: u64,
     ino: u64,
@@ -669,19 +669,28 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()>
 /// sees a torn file: the index parses as one `Vec`, and a half-written one
 /// reads as no sessions at all.
 pub async fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
-    write_atomic_stamped(path, contents).await.map(|_| ())
+    write_atomic_stamped(path, contents, None).await.map(|_| ())
 }
 
 /// [`write_atomic`], answering with the stamp of the file it put in place. Read
 /// off the temp file before the rename, which keeps inode and mtime: stamping
 /// the path afterwards could stamp another build's write that landed between.
-async fn write_atomic_stamped(path: &Path, contents: impl AsRef<[u8]>) -> Result<Option<IndexStamp>> {
+async fn write_atomic_stamped(
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+    cleanup: Option<Vec<DeleteCleanup>>,
+) -> Result<Option<IndexStamp>> {
     let tmp = path.with_extension("json.tmp");
 
     fs::write(&tmp, contents)
         .await
         .with_context(|| format!("could not write {}", tmp.display()))?;
     let stamp = IndexStamp::at(&tmp).await;
+    if let Some(cleanup) = cleanup {
+        let index = stamp.context("could not identify the prepared session index")?;
+        let prepared = PreparedDelete { index, cleanup };
+        write_private_atomic(&path.with_file_name("delete-prepared.json"), &serde_json::to_vec(&prepared)?)?;
+    }
 
     if let Err(e) = fs::rename(&tmp, path).await {
         // Or the next write inherits a stale temp file it never wrote.
@@ -1382,6 +1391,38 @@ fn detach_in(item: &mut SessionIndexItem) {
     item.hidden = false;
 }
 
+const PENDING_REPORT_DETACH: &str = "pendingReportDetach";
+
+/// The committed relationship takes precedence over an older reporting outbox.
+pub(crate) fn has_report_parent(item: &SessionIndexItem) -> bool {
+    item.parent_session_id.is_some() && !item.unknown.contains_key(PENDING_REPORT_DETACH)
+}
+
+/// Detachments whose outbox and handover state still need to be cleared.
+pub(crate) async fn pending_report_detachments() -> Result<Vec<ArchiveTarget>> {
+    Ok(cached_index().await?.iter().filter(|row| row.unknown.contains_key(PENDING_REPORT_DETACH))
+        .map(ArchiveTarget::from).collect())
+}
+
+/// Finishes a committed detachment under the child's lifecycle lock.
+pub(crate) async fn finish_report_detachment(target: &ArchiveTarget) -> Result<()> {
+    let _guard = crate::session_processes::lock(&target.id).await;
+    let Some(item) = get_session_index_item(&target.id).await? else { return Ok(()) };
+    if item.created == target.created && !item.hidden && item.parent_session_id.is_none() && item.adopted_by.is_none() {
+        finish_report_detachment_locked(&item).await?;
+    }
+    Ok(())
+}
+
+async fn finish_report_detachment_locked(item: &SessionIndexItem) -> Result<()> {
+    finish_detach(&item.session_id).await?;
+    edit_item(&item.session_id, |row| {
+        let cleared = row.created == item.created && row.unknown.remove(PENDING_REPORT_DETACH).is_some();
+        ((), cleared)
+    }).await?;
+    Ok(())
+}
+
 /// Clears reporting and handover state after the detached row commits.
 pub(crate) async fn finish_detach(session_id: &str) -> Result<()> {
     crate::remote_reports::disown(session_id).await?;
@@ -1398,6 +1439,30 @@ pub(crate) async fn finish_detach(session_id: &str) -> Result<()> {
 /// stands then, and a nudge for a week it already heard of says nothing new.
 pub async fn attach_session(session_id: &str, chat: &str) -> Result<Option<Vec<String>>> {
     let _lifecycle = crate::session_processes::lock(session_id).await;
+    clear_pending_report_detach(session_id).await?;
+    attach_session_locked(session_id, chat).await
+}
+
+/// Clears the old route before a remote handover registers a new reporting link.
+pub(crate) async fn attach_remote_session(session_id: &str, chat: &str) -> Result<Option<Vec<String>>> {
+    let _lifecycle = crate::session_processes::lock(session_id).await;
+    clear_pending_report_detach(session_id).await?;
+    crate::remote_reports::owe(session_id).await?;
+    let changed = attach_session_locked(session_id, chat).await;
+    if !matches!(changed, Ok(Some(_))) {
+        crate::remote_reports::disown(session_id).await.ok();
+    }
+    changed
+}
+
+async fn clear_pending_report_detach(session_id: &str) -> Result<()> {
+    if let Some(item) = get_session_index_item(session_id).await?.filter(|row| row.unknown.contains_key(PENDING_REPORT_DETACH)) {
+        finish_report_detachment_locked(&item).await?;
+    }
+    Ok(())
+}
+
+async fn attach_session_locked(session_id: &str, chat: &str) -> Result<Option<Vec<String>>> {
     let _guard = INDEX_LOCK.lock().await;
     let mut sessions = read_index().await?;
     let Some(changed) = attach_in(&mut sessions, session_id, chat, now_rfc3339()) else {
@@ -1807,6 +1872,7 @@ pub(crate) async fn write_session_flags(
             }).into_iter().collect();
             for child in sessions.iter_mut().filter(|item| leaving.contains(&item.session_id)) {
                 detach_in(child);
+                child.unknown.insert(PENDING_REPORT_DETACH.into(), Value::Bool(true));
                 detached.push(ArchiveTarget::from(&*child));
             }
             let ids: HashSet<_> = hidden_descendants_in(&sessions, session_id).into_iter().collect();
@@ -2018,6 +2084,104 @@ pub(crate) struct DeletedRows {
     pub(crate) adopted_by: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct DeleteCleanup {
+    pub(crate) root: ArchiveTarget,
+    pub(crate) target: ArchiveTarget,
+    worktree: Option<DeletedWorktree>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DeletedWorktree {
+    project: String,
+    name: String,
+    registration: IndexStamp,
+}
+
+async fn worktree_registration(project: &str, name: &str) -> Result<Option<IndexStamp>> {
+    let path = Path::new(&worktree_path(project, name)).join(".git");
+    match fs::metadata(&path).await {
+        Ok(_) => Ok(Some(IndexStamp::at(&path).await.context("could not identify the worktree registration")?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PreparedDelete {
+    index: IndexStamp,
+    cleanup: Vec<DeleteCleanup>,
+}
+
+/// Publish intents only if the prepared index actually replaced the index file.
+async fn publish_delete_cleanup(index: &Path) -> Result<()> {
+    let path = index.with_file_name("delete-prepared.json");
+    let bytes = match fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let prepared: PreparedDelete = serde_json::from_slice(&bytes)?;
+    let stamp = IndexStamp::at(index).await.context("could not verify the session index for delete recovery")?;
+    if stamp == prepared.index {
+        let committed = index.with_file_name("delete-cleanup.json");
+        let mut jobs: HashMap<String, DeleteCleanup> = read_json(&committed).await?;
+        jobs.extend(prepared.cleanup.into_iter().map(|job| (job.target.id.clone(), job)));
+        write_private_atomic(&committed, &serde_json::to_vec(&jobs)?)?;
+    }
+    fs::remove_file(&path).await?;
+    Ok(())
+}
+
+/// Loads the committed cleanup records, including the last index rename after a restart.
+pub(crate) async fn delete_cleanups() -> Result<Vec<DeleteCleanup>> {
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    publish_delete_cleanup(&dir.join("index.json")).await?;
+    let jobs: HashMap<String, DeleteCleanup> = read_json(&dir.join("delete-cleanup.json")).await?;
+    Ok(jobs.into_values().collect())
+}
+
+/// Removes only the completed record, never a newer deletion of the same id.
+pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()> {
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    publish_delete_cleanup(&dir.join("index.json")).await?;
+    let path = dir.join("delete-cleanup.json");
+    let mut jobs: HashMap<String, DeleteCleanup> = read_json(&path).await?;
+    if jobs.get(&target.id).is_some_and(|job| job.target == *target) {
+        jobs.remove(&target.id);
+        write_private_atomic(&path, &serde_json::to_vec(&jobs)?)?;
+    }
+    Ok(())
+}
+
+impl DeleteCleanup {
+    /// Checks indexed ownership again before removing any artifact keyed by id.
+    pub(crate) async fn disposition(&self) -> Result<Option<Option<(&str, &str)>>> {
+        let _guard = INDEX_LOCK.lock().await;
+        let dir = get_sessions_dir().await?;
+        let path = dir.join("index.json");
+        publish_delete_cleanup(&path).await?;
+        let jobs: HashMap<String, DeleteCleanup> = read_json(&dir.join("delete-cleanup.json")).await?;
+        if jobs.get(&self.target.id).is_none_or(|job| job.target != self.target) {
+            return Ok(None);
+        }
+        let items: Vec<SessionIndexItem> = serde_json::from_slice(&fs::read(path).await?)?;
+        if items.iter().any(|item| item.session_id == self.target.id) {
+            return Ok(None);
+        }
+        let Some(tree) = &self.worktree else { return Ok(Some(None)) };
+        let claimed = items.iter().any(|item| {
+            !item.worktree_removed && item.project_path == tree.project && item.worktree_name.as_ref() == Some(&tree.name)
+        });
+        if claimed || worktree_registration(&tree.project, &tree.name).await? != Some(tree.registration) {
+            return Ok(Some(None));
+        }
+        Ok(Some(Some((&tree.project, &tree.name))))
+    }
+}
+
 /// Removes every verified row and adopts surviving tasks in one index write.
 pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan) -> Result<DeletedRows> {
     let _guard = INDEX_LOCK.lock().await;
@@ -2032,8 +2196,21 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan) -> Result<Delet
         (Vec::new(), None)
     };
     let ids: HashSet<_> = plan.ids().collect();
-    let (rows, remaining) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
-    write_session_index(remaining).await?;
+    let (rows, remaining): (Vec<_>, _) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
+    let root = plan.targets[0].session.clone();
+    let mut cleanup = Vec::new();
+    for item in &rows {
+        let worktree = match item.worktree_name.as_deref().filter(|_| !item.worktree_removed) {
+            Some(name) => {
+                worktree_registration(&item.project_path, name).await?.map(|registration| DeletedWorktree {
+                    project: item.project_path.clone(), name: name.to_owned(), registration,
+                })
+            }
+            None => None,
+        };
+        cleanup.push(DeleteCleanup { root: root.clone(), target: ArchiveTarget::from(item), worktree });
+    }
+    write_index_with_cleanup(remaining, Some(cleanup)).await?;
     Ok(DeletedRows { rows, adopted, adopted_by })
 }
 
@@ -2416,9 +2593,14 @@ fn decode_effort(item: &mut SessionIndexItem) {
 /// Caller must hold `INDEX_LOCK`: this rewrites the whole file, so a concurrent
 /// writer would drop the other's entry.
 async fn write_session_index(sessions: Vec<SessionIndexItem>) -> Result<()> {
+    write_index_with_cleanup(sessions, None).await
+}
+
+async fn write_index_with_cleanup(sessions: Vec<SessionIndexItem>, cleanup: Option<Vec<DeleteCleanup>>) -> Result<()> {
     let path = get_sessions_dir().await?.join("index.json");
+    publish_delete_cleanup(&path).await?;
     let encoded: Vec<SessionIndexItem> = sessions.iter().map(encode_effort).collect();
-    let stamp = write_atomic_stamped(&path, serde_json::to_string(&encoded)?).await?;
+    let stamp = write_atomic_stamped(&path, serde_json::to_string(&encoded)?, cleanup).await?;
     // What was just written is what the next read would parse back.
     *INDEX_CACHE.lock().unwrap() = stamp.map(|stamp| (stamp, Arc::new(sessions)));
     Ok(())

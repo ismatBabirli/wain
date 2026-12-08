@@ -2235,17 +2235,8 @@ async fn attach_for_bot_elsewhere(id: &str, chat: &SessionIndexItem, app: &Sink)
         bail!("session {id} is settled — unsettle it first");
     }
     let working = manager().turn_in_flight(id).await;
-    // Before the row moves, so a child spawned from here on reads the task
-    // prompt that says its replies are relayed.
-    crate::remote_reports::owe(id).await?;
-    let changed = match store::attach_session(id, &chat.session_id).await {
-        Ok(Some(changed)) => changed,
-        failed => {
-            crate::remote_reports::disown(id).await.ok();
-            failed?;
-            bail!("no session {id}");
-        }
-    };
+    let changed = store::attach_remote_session(id, &chat.session_id).await?
+        .with_context(|| format!("no session {id}"))?;
     announce_change(&changed, app).await;
     tell_running_child(id, &chat.title).await;
     // Kept as a stall nudge for a task here is: the bot's server delivers it

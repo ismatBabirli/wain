@@ -1069,12 +1069,7 @@ async fn unlanded_work(parent: &str) -> Result<Vec<store::ArchiveTarget>, Fail> 
 /// Applies a committed detachment only while the same row is still detached.
 async fn finish_archive_detachments(targets: &[store::ArchiveTarget]) -> Result<(), Fail> {
     for target in targets {
-        let _lifecycle = session_processes::lock(&target.id).await;
-        if store::get_session_index_item(&target.id).await?.is_some_and(|item| {
-            item.created == target.created && !item.hidden && item.parent_session_id.is_none() && item.adopted_by.is_none()
-        }) {
-            store::finish_detach(&target.id).await?;
-        }
+        store::finish_report_detachment(target).await?;
     }
     Ok(())
 }
@@ -1114,9 +1109,6 @@ async fn delete_session_locked(
         None => false,
     };
     let Some(plan) = store::prepare_delete(session_id, keeps, request).await? else {
-        drop(cascade);
-        manager().stop_for_delete_locked(session_id).await?;
-        manager().finish_delete_locked(session_id, None, &sink).await;
         return Ok(false);
     };
     let mut guards = Vec::new();
@@ -1139,11 +1131,14 @@ async fn delete_session_locked(
         }
     }
     orchestration::announce_change(&deleted.adopted, &sink).await;
-    for item in deleted.rows {
-        let id = item.session_id.clone();
-        manager().finish_delete_locked(&id, Some(item), &sink).await;
+    let root = deleted.rows.iter().find(|row| row.session_id == session_id).map(store::ArchiveTarget::from);
+    for item in &deleted.rows {
+        manager().finish_delete_locked(&item.session_id, &sink).await;
     }
     drop(guards);
+    if let Some(root) = root {
+        session::resume_delete_cleanup(root, sink);
+    }
     Ok(true)
 }
 
@@ -1166,6 +1161,9 @@ async fn finish_held_session(
     let cascade = session_processes::CASCADE.lock().await;
     let lifecycle = session_processes::lock(session_id).await;
     let Some(row) = store::get_session_index_item(session_id).await?.filter(|row| row.created == created) else {
+        if delete {
+            session::resume_delete_cleanup(store::ArchiveTarget { id: session_id.into(), created: created.into() }, sink);
+        }
         return Ok(EndOutcome::applied(None));
     };
     if delete {
@@ -1881,6 +1879,87 @@ mod tests {
                 let child = store::get_session_index_item(child_id).await.unwrap().unwrap();
                 assert!(child.archived && child.hidden && child.parent_session_id.as_deref() == Some(root_id));
                 assert_eq!(std::fs::read_to_string(log).unwrap(), "newer transcript");
+            }
+        });
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn committed_delete_cleanup_skips_a_replacement_after_an_index_write() {
+        use super::*;
+        const TEST: &str = "tests::committed_delete_cleanup_skips_a_replacement_after_an_index_write";
+        const COMMIT_ONLY: &str = "WAIN_TEST_DELETE_COMMIT_ONLY";
+        in_disposable_home(TEST, async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let dir = home.to_str().unwrap();
+            let parent_log = store::get_session_path("parent").await.unwrap();
+            let child_log = store::get_session_path("child").await.unwrap();
+            let root = store::ArchiveTarget { id: "parent".into(), created: "2000-01-01T00:00:00Z".into() };
+            if std::env::var_os(COMMIT_ONLY).is_some() {
+                let mut parent = session_row("parent", dir, None);
+                parent.created = root.created;
+                store::append_session_index_item(parent).await.unwrap();
+                store::append_session_index_item(session_row("child", dir, Some("parent"))).await.unwrap();
+                std::fs::write(&parent_log, "old parent").unwrap();
+                std::fs::write(&child_log, "old child").unwrap();
+                let plan = store::prepare_delete("parent", false, None).await.unwrap().unwrap();
+                store::commit_delete("parent", &plan).await.unwrap();
+                // Leave the boundary exactly as a server exit would, before scheduling cleanup.
+                std::process::exit(42);
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST]).env(COMMIT_ONLY, "1").status().unwrap();
+            assert_eq!(status.code(), Some(42));
+            assert!(home.join("sessions/delete-prepared.json").exists());
+            let mut replacement = session_row("child", dir, None);
+            replacement.created = "2001-01-01T00:00:00Z".into();
+            store::append_session_index_item(replacement.clone()).await.unwrap();
+            std::fs::write(&child_log, "replacement transcript").unwrap();
+            session::resume_delete_cleanup(root, Sink::new(|_, _| {}));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !store::delete_cleanups().await.unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert!(!parent_log.exists());
+            assert_eq!(std::fs::read_to_string(child_log).unwrap(), "replacement transcript");
+            assert_eq!(store::get_session_index_item("child").await.unwrap().unwrap().created, replacement.created);
+        });
+    }
+
+    #[cfg(all(target_os = "macos", any(feature = "serve", feature = "desktop")))]
+    #[test]
+    fn stale_outbox_cannot_send_a_report_after_an_archive_detachment() {
+        use super::*;
+        in_disposable_home("tests::stale_outbox_cannot_send_a_report_after_an_archive_detachment", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let dir = home.to_str().unwrap();
+            let outbox = home.join("parent-reports.json");
+            for (parent, child, held) in [("local", "local-child", false), ("held", "held-child", true)] {
+                let root = session_row(parent, dir, None);
+                let row = session_row(child, dir, Some(parent));
+                store::append_session_index_item(root).await.unwrap();
+                store::append_session_index_item(row.clone()).await.unwrap();
+                remote_reports::owe(child).await.unwrap();
+                remote_reports::keep(child, parent, "Fixture", "queued report".into()).await.unwrap();
+                let flags = |mode| assert!(std::process::Command::new("/usr/bin/chflags").arg(mode).arg(&outbox).status().unwrap().success());
+                let request = held.then(|| uuid::Uuid::new_v4().to_string());
+                let target = store::ArchiveTarget::from(&row);
+                flags("uchg");
+                let write = store::write_session_flags(parent, Some(true), None, None, None,
+                    store::FlagCascade::Hidden(vec![target.clone()]), request.as_deref()).await.unwrap().unwrap();
+                let failed = finish_archive_detachments(&write.detached).await;
+                let response = remote_reports::take(vec![child.into()], vec![], vec![], false, false).await;
+                flags("nouchg");
+                assert!(failed.is_err());
+                let response = response.unwrap();
+                assert!(response.reports.is_empty());
+                assert_eq!(response.gone, [child]);
+                assert!(std::fs::read_to_string(&outbox).unwrap().contains("queued report"));
+                assert_eq!(store::pending_report_detachments().await.unwrap(), [target.clone()]);
+                store::finish_report_detachment(&target).await.unwrap();
+                assert!(store::pending_report_detachments().await.unwrap().is_empty());
+                assert!(!std::fs::read_to_string(&outbox).unwrap().contains("queued report"));
             }
         });
     }

@@ -3146,11 +3146,9 @@ impl SessionManager {
         crate::headless::automation::delete_profile(session_id);
     }
 
-    /// Releases artifacts after the entire delete has committed.
-    pub(crate) async fn finish_delete_locked(&self, session_id: &str, item: Option<SessionIndexItem>, sink: &Sink) {
-        self.finish_end_locked(session_id).await;
-        forget_queue(session_id);
-        crate::notify::forget_chat(session_id, sink).await;
+    /// Updates clients and removes the transcript when the delete commits.
+    pub(crate) async fn finish_delete_locked(&self, session_id: &str, sink: &Sink) {
+        self.finish_delete_state(session_id, sink).await;
         if let Err(error) = delete_session_log(session_id).await {
             eprintln!("could not remove the transcript for {session_id}: {error:#}");
         }
@@ -3158,69 +3156,76 @@ impl SessionManager {
         if let Err(e) = sink.emit(crate::orchestration::SESSION_DELETED, &event) {
             eprintln!("[delete emit err] {e}");
         }
-        let id = session_id.to_string();
-        tokio::spawn(async move { sweep_deleted(&id, item).await });
+    }
+
+    async fn finish_delete_state(&self, session_id: &str, sink: &Sink) {
+        self.finish_end_locked(session_id).await;
+        forget_queue(session_id);
+        crate::notify::forget_chat(session_id, sink).await;
     }
 }
 
-/// One deleted session's leftovers at a time: two `git worktree remove`s in one
-/// repo race on its worktree list, and a parent's delete sweeps its children's.
+/// Serializes Git cleanup in case deleted worktrees share a repository.
 static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// What a delete leaves on disk once its entry is gone: worktree, attachments,
-/// recordings, pi's own transcript. Each best-effort, since the session they
-/// served no longer exists to fail.
-async fn sweep_deleted(session_id: &str, item: Option<SessionIndexItem>) {
+/// Recovers committed artifact and reporting cleanup after startup.
+pub(crate) async fn run_cleanup(sink: Sink) {
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        match crate::store::pending_report_detachments().await {
+            Ok(targets) => for target in targets {
+                if let Err(error) = crate::store::finish_report_detachment(&target).await {
+                    eprintln!("[session archive] reporting detachment for {} is pending: {error:#}", target.id);
+                }
+            },
+            Err(error) => eprintln!("[session archive] could not read pending detachments: {error:#}"),
+        }
+        run_delete_cleanup_round(None, &sink).await;
+    }
+}
+
+/// Schedules cleanup for one deleted generation without holding the RPC open for Git.
+pub(crate) fn resume_delete_cleanup(root: crate::store::ArchiveTarget, sink: Sink) {
+    tokio::spawn(async move { run_delete_cleanup_round(Some(&root), &sink).await });
+}
+
+async fn run_delete_cleanup_round(root: Option<&crate::store::ArchiveTarget>, sink: &Sink) {
     let _one_at_a_time = SWEEPS.lock().await;
-    let _lifecycle = crate::session_processes::lock(session_id).await;
-    if !matches!(get_session_index_item(session_id).await, Ok(None)) {
-        return;
-    }
-    if let Err(error) = delete_session_log(session_id).await {
-        eprintln!("could not remove the transcript for {session_id}: {error:#}");
-    }
-    // Best-effort for the same reason the attachments below are, and with
-    // one cost worth naming: a removal that fails here orphans the tree
-    // with no UI left to retry from, since the row it hung off has gone.
-    // `git worktree remove` by hand is the recovery. Failing the
-    // delete instead would be worse — the session the user asked to be rid
-    // of would still be there.
-    //
-    // Deliberately *not* covered by the card the frontend raises when
-    // [`remove_worktree`] above is refused. That card corrects a "Deleted"
-    // the reader was shown and sends them back to the session to try again;
-    // here they were shown nothing to correct, and the session it would be
-    // keyed to is the one being deleted — so it would be a card about a row
-    // that is gone, whose button leads nowhere. Saying this properly means
-    // naming the orphaned path with no session behind it, which is a
-    // channel of its own and not this one.
-    if let Some(item) = item {
-        if let Err(e) = remove_session_worktree(&item).await {
-            eprintln!("could not remove worktree for {session_id}: {e}");
+    let jobs = match crate::store::delete_cleanups().await {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            eprintln!("[session delete] could not read cleanup records: {error:#}");
+            return;
+        }
+    };
+    for job in jobs.iter().filter(|job| root.is_none_or(|root| job.root == *root)) {
+        if let Err(error) = sweep_deleted(job, sink).await {
+            eprintln!("[session delete] cleanup for {} is pending: {error:#}", job.target.id);
         }
     }
+}
 
-    // Best-effort: the images are a convenience for the transcript that is
-    // about to stop existing, so failing to remove them must not fail the
-    // delete the user asked for.
-    if let Err(e) = attachments::delete_session_attachments(session_id).await {
-        eprintln!("could not delete attachments for {session_id}: {e}");
-    }
-    // Files on this disk whichever browser made them, so both are swept
-    // whether or not the app that filmed one is open.
+async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result<()> {
+    let id = &job.target.id;
+    let _lifecycle = crate::session_processes::lock(id).await;
+    let Some(worktree) = job.disposition().await? else {
+        return crate::store::complete_delete_cleanup(&job.target).await;
+    };
+    manager().finish_delete_state(id, sink).await;
+    delete_session_log(id).await?;
+    attachments::delete_session_attachments(id).await?;
     #[cfg(feature = "cef")]
-    crate::cef::automation::delete_recordings(session_id);
+    crate::cef::automation::delete_recordings(id);
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    crate::headless::automation::delete_recordings(session_id);
-
-    // pi keeps its own transcript beside Wain's, because the *file* is its
-    // resume handle. Left behind it is a whole conversation on disk that
-    // nothing can ever reach again, the index entry naming it having just
-    // gone. Best-effort and unconditional: a non-pi session has no such
-    // file, and a missing one reads as done.
-    if let Err(e) = crate::store::delete_pi_session_file(session_id).await {
-        eprintln!("could not delete pi's session file for {session_id}: {e}");
+    crate::headless::automation::delete_recordings(id);
+    crate::store::delete_pi_session_file(id).await?;
+    if let Some((project, name)) = worktree {
+        let path = worktree_path(project, name);
+        git::remove_worktree(project, &path, Some(&git::worktree_branch(name))).await?;
     }
+    crate::store::complete_delete_cleanup(&job.target).await
 }
 
 impl SessionManager {

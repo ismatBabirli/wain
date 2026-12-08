@@ -707,6 +707,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::terminal::start(sink.clone()).await;
     #[cfg(unix)]
     tokio::spawn(crate::session_processes::run());
+    tokio::spawn(crate::session::run_cleanup(sink.clone()));
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
