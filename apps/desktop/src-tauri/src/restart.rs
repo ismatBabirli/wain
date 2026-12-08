@@ -421,7 +421,12 @@ async fn queued_turn_at_cut(
             let before = before_cut(e, cut);
             match &e.payload {
                 // A shutdown can record the write failure after it records the cut.
-                P::QueuedTurnHandoffFailed { handoff_id } => { failed.insert(handoff_id.clone()); }
+                P::QueuedTurnHandoffFailed { handoff_id, message_ids } => {
+                    failed.insert(handoff_id.clone());
+                    if let Some(ids) = message_ids {
+                        excluded_prompts.extend(ids.iter().cloned());
+                    }
+                }
                 P::QueuedTurnHandoff { message_ids } if !before || failed.contains(&e.id) => {
                     excluded_prompts.extend(message_ids.iter().cloned());
                 }

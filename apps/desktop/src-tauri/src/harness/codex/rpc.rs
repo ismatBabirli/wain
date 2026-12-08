@@ -21,7 +21,7 @@ use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Duration;
 
-use crate::harness::rpc::{spawn_writer_with_output, Outbound, Pending, WriteJournal};
+use crate::harness::rpc::{spawn_writer_with_output, Outbound, Pending, WriteJournal, WriteLog};
 
 
 /// How long any request may go unanswered before it is given up on.
@@ -159,21 +159,37 @@ impl RpcClient {
         prompt_id: &Mutex<Option<i64>>,
         journal: Option<WriteJournal>,
     ) -> Result<()> {
-        let DetachedRequest { id, written } = {
+        let (prepare, cancel) = journal.map(|journal| (Some(journal.prepare), Some(journal.cancel))).unwrap_or_default();
+        let request = {
             let mut running = prompt_id.lock().expect("prompt id poisoned");
-            let request = self.request_detached_preparing(method, params, journal)?;
-            *running = Some(request.id);
+            let request = self.request_detached_preparing(method, params, prepare);
+            if let Ok(request) = &request {
+                *running = Some(request.id);
+            }
             request
         };
-        let Some(written) = written else { return Ok(()) };
-        let result = written.await.context("the agent's input pipe is closed").and_then(|result| result);
-        if result.is_err() {
-            let mut running = prompt_id.lock().expect("prompt id poisoned");
-            if *running == Some(id) {
-                *running = None;
+        let result = match request {
+            Ok(DetachedRequest { id, written: Some(written) }) => {
+                let result = written.await.context("the agent's input pipe is closed").and_then(|result| result);
+                if result.is_err() {
+                    let mut running = prompt_id.lock().expect("prompt id poisoned");
+                    if *running == Some(id) {
+                        *running = None;
+                    }
+                }
+                result
             }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        // The requester keeps the cancellation even if the writer drops the line before preparation.
+        match (result, cancel) {
+            (Err(error), Some(cancel)) => match cancel.await {
+                Ok(()) => Err(error),
+                Err(cancel) => Err(error.context(format!("could not cancel the queued handoff in the log: {cancel:#}"))),
+            },
+            (result, _) => result,
         }
-        result
     }
 
     /// Prepares a detached line only once the writer can hand it to the child.
@@ -181,15 +197,15 @@ impl RpcClient {
         &self,
         method: &str,
         params: Value,
-        journal: Option<WriteJournal>,
+        prepare: Option<WriteLog>,
     ) -> Result<DetachedRequest> {
         let id = self.next_id.fetch_add(1, Relaxed);
         let value = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let written = if let Some(journal) = journal {
+        let written = if let Some(prepare) = prepare {
             let (send_written, written) = oneshot::channel();
             self.send_outbound(Outbound::PreparedLine {
                 line: serde_json::to_string(&value)?,
-                journal,
+                prepare,
                 written: send_written,
             })?;
             Some(written)

@@ -249,16 +249,17 @@ from inside its agents reach it (`WAIN_ENDPOINT` is already injected).
 
 For queued fx and OpenCode turns, the RPC writer logs a handoff with the ordered
 message IDs before writing to stdin. It reports success after the write and
-flush. If either fails, it records a cancellation before releasing the reserved
-turn, so recovery falls back to the prior result. If the process crashes after
-the handoff and before a failed write can be canceled, delivery is ambiguous.
+flush. A failed or dropped request logs the canceled message IDs before
+releasing the reserved turn, even if its handoff never reached the log. If the
+process crashes after the handoff and before a failed write can be canceled,
+delivery is ambiguous.
 Recovery treats an uncanceled handoff as interrupted and gives the agent the
 original messages in order. The resume prompt asks the agent to check what
 already happened before repeating any work.
 
-If stdout closes before the first write or while the write is blocked, the
-reader waits for the writer to cancel the handoff. A fully written request
-still belongs to the new turn. On an abrupt restart, recovery captures the
+If the reader sees stdout EOF before the frame is complete, it waits for
+the request to be canceled. A fully written request belongs to the new
+turn. On an abrupt restart, recovery captures the
 end of the log before appending new events. An explicit shutdown uses its
 recorded cut time and also checks for cancellations logged during shutdown.
 

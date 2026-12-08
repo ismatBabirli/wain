@@ -5791,11 +5791,7 @@ async fn flush_one_per_turn(
         let mut handover = HandoverGuard { session_id, text: take_hidden(session_id).await, ask: false };
         let joined = texts.join("\n\n");
         let given = lead_in_around(handover.text.as_deref(), &joined, joined.starts_with('/'));
-        let event = AgentEvent::mint(
-            session_id.to_string(), harness, seq.fetch_add(1, Relaxed), None, None,
-            AgentEventPayload::QueuedTurnHandoff { message_ids },
-        );
-        let journal = queued_handoff_journal(event, seq);
+        let journal = queued_handoff_journal(session_id, harness, message_ids, seq);
         if let Some(sent) = transport.open_turn(&given, &[], Some(journal)).await {
             match sent {
                 Ok(()) => {
@@ -5820,18 +5816,26 @@ async fn flush_one_per_turn(
 }
 
 /// A pipe write and a log append cannot commit together, so an uncanceled intent survives as interrupted work.
-fn queued_handoff_journal(event: AgentEvent, seq: &Arc<AtomicU64>) -> WriteJournal {
+fn queued_handoff_journal(
+    id: &str,
+    harness: Harness,
+    message_ids: Vec<String>,
+    seq: &Arc<AtomicU64>,
+) -> WriteJournal {
+    let event = AgentEvent::mint(
+        id.to_string(), harness, seq.fetch_add(1, Relaxed), None, None,
+        AgentEventPayload::QueuedTurnHandoff { message_ids: message_ids.clone() },
+    );
     let handoff_id = event.id.clone();
     let id = event.session_id.clone();
     let cancel_id = id.clone();
-    let harness = event.harness;
     let cancel_seq = Arc::clone(seq);
     WriteJournal {
         prepare: Box::pin(async move { append_session_event(&id, event).await }),
         cancel: Box::pin(async move {
             let event = AgentEvent::mint(
                 cancel_id.clone(), harness, cancel_seq.fetch_add(1, Relaxed), None, None,
-                AgentEventPayload::QueuedTurnHandoffFailed { handoff_id },
+                AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, message_ids: Some(message_ids) },
             );
             append_session_event(&cancel_id, event).await
         }),
@@ -6260,7 +6264,9 @@ mod tests {
                 a_broken_acp_pipe_cancels_the_handoff(harness).await;
                 the_acp_batch_is_recovered_before_the_first_update(harness).await;
                 acp_eof_distinguishes_partial_and_complete_writes(harness).await;
-                acp_eof_during_journal_preparation_keeps_stdin_empty(harness).await;
+                for blocked_writer in [false, true] {
+                    acp_eof_before_handoff(harness, blocked_writer).await;
+                }
                 an_explicit_cut_does_not_resume_a_canceled_handoff(harness).await;
             }
             return;
@@ -6413,7 +6419,7 @@ mod tests {
         let events = crate::store::list_session_events(&item.session_id).await.unwrap();
         let [_, _, handoff, canceled, error] = events.as_slice() else { panic!("unexpected log: {events:?}") };
         assert!(matches!(&handoff.payload, AgentEventPayload::QueuedTurnHandoff { .. }));
-        assert!(matches!(&canceled.payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id } if handoff_id == &handoff.id));
+        assert!(matches!(&canceled.payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, .. } if handoff_id == &handoff.id));
         assert!(matches!(&error.payload, AgentEventPayload::Error { message, .. } if message.contains("writing to the agent's input pipe failed")));
         set_session_status(&item.session_id, SessionStatus::InProgress).await.unwrap();
         assert!(crate::store::reset_in_progress_sessions().await.unwrap().is_empty());
@@ -6485,32 +6491,69 @@ mod tests {
     async fn acp_eof_distinguishes_partial_and_complete_writes(harness: Harness) {
         use std::process::Stdio;
 
-        for complete in [false, true] {
+        for (complete, reopen) in [(false, false), (false, true), (true, false)] {
             let (item, status) = running_finish_fixture(harness).await;
             let read = if complete { "IFS= read -r line" } else { "dd bs=1 count=1 of=/dev/null 2>/dev/null" };
+            let after_eof = if reopen {
+                r#"while [ ! -f "$1-start" ]; do sleep 0.01; done
+                    dd bs=2097152 count=1 of="$1-buffered" 2>/dev/null || exit 1
+                    : > "$1-drained"
+                    exec cat > "$1-extra""#
+            } else {
+                "exec sleep 30"
+            };
             let script = format!(
-                "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}}'; {read} || exit 1; exec 1>&-; exec sleep 30",
+                "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}}'; {read} || exit 1; exec 1>&-; {after_eof}",
             );
+            let root = crate::store::get_home_app_dir().await.unwrap();
+            let capture = format!("pipe-{}", item.session_id);
             let mut child = tokio::process::Command::new("/bin/sh")
-                .args(["-c", &script])
+                .args(["-c", &script, "sh"])
+                .arg(root.join(&capture))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn().unwrap();
             let transport = acp_test_transport(harness, child.stdin.take().unwrap());
+            let client = acp_test_client(&transport);
             let stdout = child.stdout.take().unwrap();
             let sink = Sink::new(|_, _| {});
             // One byte reaches the child before EOF, but this request cannot fit in the pipe.
             let message = if complete { "Fully sent".into() } else { "x".repeat(2 * 1024 * 1024) };
             let (queued, seq) = finish_with_queued_follow_ups(&item, &status, &transport, &sink, &[&message]).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
+            let read = async {
                 match transport {
                     Transport::Fx(session) => session.read_test_stdout(stdout, &item, status, queued, seq, sink).await,
                     Transport::OpenCode(session) => session.read_test_stdout(stdout, &item, status, queued, seq, sink).await,
                     _ => unreachable!(),
                 }
-            }).await.unwrap().unwrap();
-            assert!(child.try_wait().unwrap().is_none(), "stdin must remain open when stdout closes");
+            };
+            let drain = async {
+                if reopen {
+                    client.wait_for_output_end().await;
+                    std::fs::write(root.join(format!("{capture}-start")), []).unwrap();
+                    // Keep the current-thread writer off the reactor until the child frees pipe space.
+                    let ready = root.join(format!("{capture}-drained"));
+                    for _ in 0..500 {
+                        if ready.exists() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    panic!("the child did not drain the partial frame");
+                }
+            };
+            let (reader, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(read, drain)
+            }).await.unwrap();
+            reader.unwrap();
+            if reopen {
+                assert!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap().success());
+                assert!(tokio::fs::metadata(root.join(format!("{capture}-buffered"))).await.unwrap().len() > 0);
+                assert_eq!(tokio::fs::metadata(root.join(format!("{capture}-extra"))).await.unwrap().len(), 0);
+            } else {
+                assert!(child.try_wait().unwrap().is_none(), "stdin must remain open when stdout closes");
+            }
 
             let events = crate::store::list_session_events(&item.session_id).await.unwrap();
             let results: Vec<_> = events.iter().filter_map(|event| crate::store::completed_turn(&event.payload)).collect();
@@ -6520,7 +6563,7 @@ mod tests {
             } else {
                 assert_eq!(results, [true], "{harness:?}");
                 let handoff = events.iter().find(|e| matches!(e.payload, AgentEventPayload::QueuedTurnHandoff { .. })).unwrap();
-                assert!(events.iter().any(|e| matches!(&e.payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id } if handoff_id == &handoff.id)));
+                assert!(events.iter().any(|e| matches!(&e.payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, .. } if handoff_id == &handoff.id)));
             }
             let persisted = get_session_index_item(&item.session_id).await.unwrap().unwrap();
             assert_ne!(persisted.status, SessionStatus::InProgress, "{harness:?}");
@@ -6530,7 +6573,16 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn acp_eof_during_journal_preparation_keeps_stdin_empty(harness: Harness) {
+    fn acp_test_client(transport: &Transport) -> crate::harness::codex::rpc::RpcClient {
+        match transport {
+            Transport::Fx(session) => session.client.clone(),
+            Transport::OpenCode(session) => session.client.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn acp_eof_before_handoff(harness: Harness, blocked_writer: bool) {
         use std::process::Stdio;
         use tokio::sync::oneshot;
 
@@ -6543,14 +6595,30 @@ mod tests {
             &item.session_id,
             AgentEvent::mint(item.session_id.clone(), harness, 0, None, None, completed),
         ).await.unwrap();
+        let mut message_ids = Vec::new();
+        for (i, text) in ["First dropped message", "Second dropped message"].into_iter().enumerate() {
+            let payload = serde_json::from_value(json!({
+                "type": "user_message", "text": text, "queued": true,
+            })).unwrap();
+            let event = AgentEvent::mint(item.session_id.clone(), harness, i as u64 + 1, None, None, payload);
+            message_ids.push(event.id.clone());
+            append_session_event(&item.session_id, event).await.unwrap();
+        }
+        let cut = crate::store::Cut {
+            cause: crate::events::CutCause::Update,
+            subagents: vec![],
+            at: chrono::Utc::now().to_rfc3339(),
+            log_end: None,
+        };
 
         let capture = crate::store::get_home_app_dir().await.unwrap().join(format!("stdin-{}", item.session_id));
+        let script = if blocked_writer {
+            "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}'; dd bs=1 count=1 of=/dev/null 2>/dev/null || exit 1; exec 1>&-; exec sleep 30"
+        } else {
+            "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}'; exec 1>&-; exec cat > \"$1\""
+        };
         let mut child = tokio::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"method\":\"fixture/ready\"}'; exec 1>&-; exec cat > \"$1\"",
-                "sh",
-            ])
+            .args(["-c", script, "sh"])
             .arg(&capture)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -6558,18 +6626,12 @@ mod tests {
             .spawn().unwrap();
         let transport = acp_test_transport(harness, child.stdin.take().unwrap());
         let stdout = child.stdout.take().unwrap();
-        let client = match &transport {
-            Transport::Fx(session) => session.client.clone(),
-            Transport::OpenCode(session) => session.client.clone(),
-            _ => unreachable!(),
-        };
-        let seq = Arc::new(AtomicU64::new(2));
-        let event = AgentEvent::mint(
-            item.session_id.clone(), harness, 1, None, None,
-            AgentEventPayload::QueuedTurnHandoff { message_ids: vec![] },
-        );
-        let handoff_id = event.id.clone();
-        let mut journal = queued_handoff_journal(event, &seq);
+        let client = acp_test_client(&transport);
+        if blocked_writer {
+            client.notify("fixture/block", json!({"text": "x".repeat(2 * 1024 * 1024)})).unwrap();
+        }
+        let seq = Arc::new(AtomicU64::new(3));
+        let mut journal = queued_handoff_journal(&item.session_id, harness, message_ids.clone(), &seq);
         let (prepared, wait_prepared) = oneshot::channel();
         let (release, wait_release) = oneshot::channel();
         let prepare = journal.prepare;
@@ -6587,7 +6649,9 @@ mod tests {
             result
         };
         let read = async {
-            wait_prepared.await.unwrap();
+            if !blocked_writer {
+                wait_prepared.await.unwrap();
+            }
             let queued = Default::default();
             let sink = Sink::new(|_, _| {});
             match transport.clone() {
@@ -6598,18 +6662,31 @@ mod tests {
         };
         let unblock = async {
             client.wait_for_output_end().await;
-            release.send(()).unwrap();
+            if !blocked_writer {
+                release.send(()).unwrap();
+            }
         };
         let (delivered, reader, ()) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(deliver, read, unblock)
         }).await.unwrap();
         assert!(delivered.is_err(), "{harness:?} wrote after EOF");
         reader.unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap().success());
-        assert!(tokio::fs::read(capture).await.unwrap().is_empty());
         let events = crate::store::list_session_events(&item.session_id).await.unwrap();
-        assert!(matches!(&events.last().unwrap().payload, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id: canceled } if canceled == &handoff_id));
-        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
+        let AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, message_ids: Some(canceled) } =
+            &events.last().unwrap().payload else { panic!("missing batch cancellation") };
+        assert_eq!(canceled, &message_ids);
+        let prepared = events.iter().any(|e| &e.id == handoff_id && matches!(e.payload, AgentEventPayload::QueuedTurnHandoff { .. }));
+        assert_eq!(prepared, !blocked_writer);
+        if blocked_writer {
+            assert!(child.try_wait().unwrap().is_none());
+        } else {
+            assert!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap().success());
+            assert!(tokio::fs::read(capture).await.unwrap().is_empty());
+        }
+        let persisted = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(persisted.finished, Some(true));
+        let resume = crate::restart::prompt(&persisted, &cut).await;
+        assert!(!resume.contains("dropped message"), "{resume}");
         crate::store::delete_session(&item.session_id).await.unwrap();
     }
 
@@ -6628,7 +6705,7 @@ mod tests {
             let original = event(0, 0, user("Original request", false));
             let canceled = event(2, 2, user("Canceled batch", true));
             let marked = event(3, 3, AgentEventPayload::QueuedTurnHandoff { message_ids: vec![canceled.id.clone()] });
-            let failed = event(5, 5, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id: marked.id.clone() });
+            let failed = event(5, 5, AgentEventPayload::QueuedTurnHandoffFailed { handoff_id: marked.id.clone(), message_ids: None });
             append_session_event(&item.session_id, original).await.unwrap();
             if previous_closed {
                 append_session_event(&item.session_id, event(1, 1, turn_completed())).await.unwrap();

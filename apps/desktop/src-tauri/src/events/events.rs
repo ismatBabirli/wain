@@ -85,8 +85,13 @@ pub enum AgentEventPayload {
         #[serde(default)]
         message_ids: Vec<String>,
     },
-    /// A known pipe failure canceled the writer's intent to send this batch.
-    QueuedTurnHandoffFailed { handoff_id: String },
+    /// A queued batch never reached the child, possibly before the writer logged its handoff.
+    QueuedTurnHandoffFailed {
+        handoff_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        message_ids: Option<Vec<String>>,
+    },
     /// Not a session terminator — one arrives per completed turn.
     TurnCompleted {
         status: TurnStatus,

@@ -24,7 +24,7 @@ use tokio::{
     time::Duration,
 };
 
-type WriteLog = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+pub(crate) type WriteLog = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
 /// A recoverable send records its intent before writing and cancels it on a known failure.
 pub struct WriteJournal {
@@ -41,7 +41,7 @@ pub enum Outbound {
     Line(String),
     PreparedLine {
         line: String,
-        journal: WriteJournal,
+        prepare: WriteLog,
         written: oneshot::Sender<Result<()>>,
     },
     Close,
@@ -79,17 +79,13 @@ pub(crate) fn spawn_writer_with_output(
                         break;
                     }
                 }
-                Outbound::PreparedLine { line, journal, written } => {
-                    if let Err(error) = journal.prepare.await {
+                Outbound::PreparedLine { line, prepare, written } => {
+                    if let Err(error) = prepare.await {
                         let _ = written.send(Err(error));
                         continue;
                     }
                     if let Err(error) = write_line(&mut stdin, line, &mut output_closed).await {
                         let error = anyhow::Error::new(error).context("writing to the agent's input pipe failed");
-                        let error = match journal.cancel.await {
-                            Ok(()) => error,
-                            Err(cancel) => error.context(format!("could not cancel the queued handoff in the log: {cancel:#}")),
-                        };
                         let _ = written.send(Err(error));
                         break;
                     }
@@ -116,27 +112,30 @@ async fn write_line(
     output_closed: &mut Option<watch::Receiver<bool>>,
 ) -> std::io::Result<()> {
     line.push('\n');
-    let first_write = output_closed.clone();
-    // Give a completed write priority if EOF and the pipe are both ready.
+    let observed_eof = output_closed.clone();
     tokio::select! {
         biased;
         result = async {
-            let written = std::future::poll_fn(|cx| {
-                // Lock the EOF observation to the first pipe attempt, including after journal preparation.
-                let closed = first_write.as_ref().map(watch::Receiver::borrow);
-                if closed.as_ref().is_some_and(|closed| **closed) {
-                    return std::task::Poll::Ready(Err(output_closed_error()));
+            let mut remaining = line.as_bytes();
+            while !remaining.is_empty() {
+                let written = std::future::poll_fn(|cx| {
+                    // A pipe that became writable again must not extend a partial frame after EOF.
+                    let closed = observed_eof.as_ref().map(watch::Receiver::borrow);
+                    if closed.as_ref().is_some_and(|closed| **closed) {
+                        return std::task::Poll::Ready(Err(output_closed_error()));
+                    }
+                    Pin::new(&mut *stdin).poll_write(cx, remaining)
+                }).await?;
+                if written == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
                 }
-                Pin::new(&mut *stdin).poll_write(cx, line.as_bytes())
-            }).await?;
-            if written == 0 {
-                return Err(std::io::ErrorKind::WriteZero.into());
+                remaining = &remaining[written..];
             }
-            stdin.write_all(&line.as_bytes()[written..]).await?;
-            stdin.flush().await
+            Ok(())
         } => result,
         _ = output_ended(output_closed) => Err(output_closed_error()),
-    }
+    }?;
+    stdin.flush().await
 }
 
 fn output_closed_error() -> std::io::Error {

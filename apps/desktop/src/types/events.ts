@@ -151,7 +151,7 @@ subagent: Subagent | null, payload: AgentEventPayload, };
 /**
  * What happened.
  */
-export type AgentEventPayload = { "type": "turn_started" } & SessionInfo | { "type": "queued_turn_handoff", messageIds: Array<string>, } | { "type": "queued_turn_handoff_failed", handoffId: string, } | { "type": "turn_completed", status: TurnStatus, stopReason: string | null, finalText: string | null, usage: Usage | null, durationMs: number | null,
+export type AgentEventPayload = { "type": "turn_started" } & SessionInfo | { "type": "queued_turn_handoff", messageIds: Array<string>, } | { "type": "queued_turn_handoff_failed", handoffId: string, messageIds?: Array<string>, } | { "type": "turn_completed", status: TurnStatus, stopReason: string | null, finalText: string | null, usage: Usage | null, durationMs: number | null,
 /**
  * The working tree as this turn finished, as a git tree id — the
  * "after" side the changes panel diffs against once the turn is over.

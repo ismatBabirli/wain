@@ -2151,7 +2151,7 @@ fn turn_boundary(line: &[u8], failed: &mut HashSet<String>) -> Option<TurnBounda
     }
     let event = parse_line::<AgentEvent>(line).filter(|e| e.subagent.is_none())?;
     match event.payload {
-        AgentEventPayload::QueuedTurnHandoffFailed { handoff_id } => {
+        AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, .. } => {
             failed.insert(handoff_id);
             None
         }
