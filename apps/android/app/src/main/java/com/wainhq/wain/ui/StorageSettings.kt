@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -40,7 +41,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.net.ConnState
-import com.wainhq.wain.store.LocalStore
 import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.wire.wireJson
 import kotlinx.coroutines.launch
@@ -164,7 +164,7 @@ fun StorageSettings(back: () -> Unit) {
                     BasicTextField(
                         value = days,
                         onValueChange = { days = it.filter(Char::isDigit) },
-                        modifier = Modifier.width(48.dp).background(Wain.well, Wain.Radius.sm).padding(8.dp),
+                        modifier = Modifier.width(48.dp).background(Wain.well, RoundedCornerShape(Wain.Radius.sm)).padding(8.dp),
                         textStyle = Wain.Font.body.copy(color = Wain.text),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { commitDays(p) }),
