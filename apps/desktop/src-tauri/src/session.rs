@@ -1756,6 +1756,13 @@ impl SessionManager {
         if !is_new_session && crate::cloud_held::holds(session_id) {
             bail!("This task hasn't started: it waits for the user to sign its agent in on its Cloud machine, or add an API key.");
         }
+        let _lifecycle = crate::session_processes::lock(session_id).await;
+        if !is_new_session {
+            let item = get_session_index_item(session_id).await?.context("Session not found")?;
+            if item.archived {
+                bail!("This session is settled. Unsettle it to send a message.");
+            }
+        }
         if is_new_session {
             // Refused before anything is written, and that ordering is the
             // whole of it. The index entry lands before spawn on purpose, so a
@@ -3048,15 +3055,40 @@ impl SessionManager {
     /// and a child left running behind a settled row was a dev server and a
     /// page nobody could see.
     pub async fn settle(&self, session_id: &str) -> Result<()> {
+        let _lifecycle = crate::session_processes::lock(session_id).await;
+        self.settle_locked(session_id).await
+    }
+
+    /// Ends work under the lifecycle lock shared by sends and terminal opens.
+    pub(crate) async fn settle_locked(&self, session_id: &str) -> Result<()> {
         crate::secrets::forget(session_id).await;
         crate::browser_ask::forget(session_id).await;
         crate::cloud_held::forget(session_id).await;
-        // Before the worktree goes: a shell in it would hold the folder.
+        #[cfg(unix)]
+        crate::session_processes::mark_pending(session_id).await?;
+        let running = self.take(session_id).await;
+        #[cfg(unix)]
+        let killed = {
+            let agent = running.as_ref().and_then(|s| s.child.id());
+            let (killed, cleaned) = tokio::join!(
+                async {
+                    match running {
+                        Some(session) => session.stop_for_settle().await,
+                        None => Ok(()),
+                    }
+                },
+                crate::session_processes::clean_pending(session_id, agent),
+            );
+            match cleaned {
+                Ok(true) => {}
+                Ok(false) => eprintln!("[session processes] cleanup remains pending for {session_id}"),
+                Err(e) => eprintln!("[session processes] cleanup remains pending for {session_id}: {e:#}"),
+            }
+            killed
+        };
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::end_session(session_id).await;
-        let running = self.take(session_id).await;
-        // The tabs close whatever the kill answered: the session is already
-        // out of the map, so nothing would come back to close them.
+        #[cfg(not(unix))]
         let killed = match running {
             Some(session) => session.kill_tree().await,
             None => Ok(()),
@@ -3108,7 +3140,8 @@ impl SessionManager {
             Box::pin(self.delete(&child.session_id, true, sink)).await?;
         }
 
-        self.settle(session_id).await?;
+        let _lifecycle = crate::session_processes::lock(session_id).await;
+        self.settle_locked(session_id).await?;
 
         let item = get_session_index_item(session_id).await?;
         let existed = delete_session(session_id).await?;
@@ -3350,6 +3383,20 @@ pub struct Session {
 }
 
 impl Session {
+    /// Closes the harness protocol before a session ends. The owning scopes
+    /// handle descendants separately, including children of older launches.
+    #[cfg(unix)]
+    async fn stop_for_settle(self) -> Result<()> {
+        match &self.stdin {
+            Transport::Rpc(thread) => thread.client.close(),
+            Transport::Grok(session) => session.client.close(),
+            Transport::OpenCode(session) => session.client.close(),
+            _ => return self.kill().await,
+        }
+        crate::harness::wind_down::wind_down(self.child, crate::harness::wind_down::EXIT_GRACE).await;
+        Ok(())
+    }
+
     /// Spawns the child process for the given harness.
     ///
     /// `model` is optional because pi's is: it is multi-provider, so Wain names

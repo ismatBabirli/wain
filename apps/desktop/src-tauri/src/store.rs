@@ -1643,6 +1643,26 @@ pub async fn set_session_flags(
     hidden: Option<bool>,
     aside: Option<bool>,
 ) -> Result<Option<SessionIndexItem>> {
+    write_session_flags(session_id, archived, pinned, hidden, aside, None).await
+}
+
+const HELD_ARCHIVES: &str = "heldArchiveRequests";
+
+/// Remembers a dispatched archive after a lost reply or a later unsettle.
+pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> bool {
+    item.unknown.get(HELD_ARCHIVES).and_then(Value::as_array)
+        .is_some_and(|requests| requests.iter().any(|value| value.as_str() == Some(request)))
+}
+
+/// Writes the flag and its replay receipt in the same index update.
+pub(crate) async fn write_session_flags(
+    session_id: &str,
+    archived: Option<bool>,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    aside: Option<bool>,
+    archive_request: Option<&str>,
+) -> Result<Option<SessionIndexItem>> {
     if archived == Some(true) {
         if let Some(item) = get_session_index_item(session_id).await?.filter(|i| !i.archived) {
             if let Some(bot) = crate::bots::chat_bot(&item).await {
@@ -1662,6 +1682,13 @@ pub async fn set_session_flags(
                 actions.push(if v { "settle" } else { "unsettle" });
             }
             item.archived = v;
+        }
+        if let Some(request) = archive_request {
+            let requests = item.unknown.entry(HELD_ARCHIVES).or_insert_with(|| Value::Array(Vec::new()));
+            match requests.as_array_mut() {
+                Some(requests) => requests.push(Value::String(request.to_string())),
+                None => *requests = serde_json::json!([request]),
+            }
         }
         if let Some(v) = pinned {
             if item.pinned != v {

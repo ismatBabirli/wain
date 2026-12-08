@@ -275,7 +275,7 @@ struct AcpProcess {
 }
 
 impl AcpProcess {
-    fn spawn(
+    async fn spawn(
         bin: &std::path::Path,
         cwd: &str,
         session_id: &str,
@@ -293,14 +293,15 @@ impl AcpProcess {
         if let Some(arg) = model {
             command.args(["--model", arg]);
         }
-        let mut child = command
+        command
             .current_dir(cwd)
             .env("WAIN_SESSION_ID", session_id)
             .env("PATH", crate::harness::agent_path(bin))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = crate::session_processes::spawn_agent(session_id, &mut command)
+            .await
             .context("couldn't start fx")?;
         let stdin = child.stdin.take().context("failed to take stdin")?;
         let stdout = child.stdout.take().context("failed to take stdout")?;
@@ -353,7 +354,7 @@ pub async fn init(
     };
     let (process, hello) = match warm {
         Some((process, hello)) => (process, Some(hello)),
-        None => (AcpProcess::spawn(&bin, cwd, session_id, model_arg, compacts)?, None),
+        None => (AcpProcess::spawn(&bin, cwd, session_id, model_arg, compacts).await?, None),
     };
     let AcpProcess { mut child, client, stdout, stderr } = process;
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();

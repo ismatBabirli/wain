@@ -65,6 +65,7 @@ pub mod recording;
 #[cfg_attr(not(any(feature = "cef", feature = "serve")), allow(dead_code))]
 pub mod ffmpeg;
 mod local_servers;
+mod session_processes;
 pub mod platform;
 pub mod docs;
 pub mod download;
@@ -952,7 +953,34 @@ async fn set_session_flags(
     aside: Option<bool>,
     sink: Sink,
 ) -> Result<Option<SessionIndexItem>, Fail> {
-    let Some(item) = store::set_session_flags(session_id, archived, pinned, hidden, aside).await? else {
+    set_session_flags_with_receipt(session_id, archived, pinned, hidden, aside, sink, None).await
+}
+
+async fn set_session_flags_with_receipt(
+    session_id: &str,
+    archived: Option<bool>,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    aside: Option<bool>,
+    sink: Sink,
+    receipt: Option<(&str, &str)>,
+) -> Result<Option<SessionIndexItem>, Fail> {
+    let lifecycle = match archived {
+        Some(_) => Some(session_processes::lock(session_id).await),
+        None => None,
+    };
+    if let Some((created, request)) = receipt {
+        if store::get_session_index_item(session_id).await?.is_none_or(|row| {
+            row.created != created || store::recorded_archive(&row, request)
+        }) {
+            return Ok(None);
+        }
+    }
+    #[cfg(unix)]
+    if archived == Some(false) && store::get_session_index_item(session_id).await?.is_some_and(|item| item.archived) {
+        session_processes::mark_pending(session_id).await?;
+    }
+    let Some(item) = store::write_session_flags(session_id, archived, pinned, hidden, aside, receipt.map(|(_, request)| request)).await? else {
         return Ok(None);
     };
     // A hidden child settles and unsettles with its parent, since nothing on
@@ -975,10 +1003,19 @@ async fn set_session_flags(
     // Ahead of the stop, which can take seconds.
     orchestration::announce_change(&[settling.as_slice(), adopted.as_slice()].concat(), &sink).await;
     if archived == Some(true) {
-        for id in &settling {
+        notify::forget_chat(session_id, &sink).await;
+        if let Err(e) = manager().settle_locked(session_id).await {
+            eprintln!("could not stop settled session {session_id}: {e}");
+        }
+        drop(lifecycle);
+        for id in &settling[1..] {
+            let _lifecycle = session_processes::lock(id).await;
+            if store::get_session_index_item(id).await?.is_some_and(|row| !row.archived) {
+                continue;
+            }
             // A task's own notification setting ends with it (#224).
             notify::forget_chat(id, &sink).await;
-            if let Err(e) = manager().settle(id).await {
+            if let Err(e) = manager().settle_locked(id).await {
                 eprintln!("could not stop settled session {id}: {e}");
             }
         }
@@ -1067,6 +1104,34 @@ async fn delete_session(
         notify::forget_chat(session_id, &sink).await;
     }
     Ok(deleted?)
+}
+
+/// A queued end goes only to the row the client saw before losing its host.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn finish_held_session(
+    session_id: &str,
+    created: &str,
+    delete: bool,
+    request: &str,
+    sink: Sink,
+) -> Result<Option<SessionIndexItem>, Fail> {
+    if uuid::Uuid::parse_str(request).is_err() {
+        return Err(anyhow::anyhow!("Invalid held action identifier").into());
+    }
+    if store::get_session_index_item(session_id).await?.is_none_or(|row| row.created != created) {
+        return Ok(None);
+    }
+    if delete {
+        bots::reader_did(
+            session_id, Some(bots::Act::Deleted), &sink.clone(), delete_session(session_id, sink),
+        ).await?;
+        Ok(None)
+    } else {
+        bots::reader_did(
+            session_id, Some(bots::Act::Settled), &sink.clone(),
+            set_session_flags_with_receipt(session_id, Some(true), None, None, None, sink, Some((created, request))),
+        ).await
+    }
 }
 
 /// Copies a session onto `fork_id`, to be carried on separately from the one it

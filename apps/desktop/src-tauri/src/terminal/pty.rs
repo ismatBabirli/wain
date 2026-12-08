@@ -133,6 +133,15 @@ pub(super) async fn spawn(cwd: &str, cols: u16, rows: u16, session_id: &str) -> 
     for key in ["TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "ITERM_SESSION_ID", "VSCODE_INJECTION", "VSCODE_SHELL_INTEGRATION"] {
         cmd.env_remove(key);
     }
+    #[cfg(unix)]
+    let launch = {
+        let launch = crate::session_processes::Launch::new(session_id, true).await?;
+        cmd.env(crate::session_processes::MARKER, launch.token());
+        launch
+    };
+    #[cfg(unix)]
+    return start(cmd, cols, rows, Some(launch)).await;
+    #[cfg(not(unix))]
     start(cmd, cols, rows).await
 }
 
@@ -147,10 +156,15 @@ pub(super) async fn spawn_program(mut cmd: CommandBuilder, cwd: &str, cols: u16,
     for key in ["WAIN_SESSION_ID", "WAIN_ENDPOINT", "WAIN_TOKEN"] {
         cmd.env_remove(key);
     }
-    start(cmd, cols, rows).await
+    start(cmd, cols, rows, #[cfg(unix)] None).await
 }
 
-async fn start(cmd: CommandBuilder, cols: u16, rows: u16) -> Result<Spawned> {
+async fn start(
+    cmd: CommandBuilder,
+    cols: u16,
+    rows: u16,
+    #[cfg(unix)] launch: Option<crate::session_processes::Launch>,
+) -> Result<Spawned> {
     let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
     tokio::task::spawn_blocking(move || {
         let pair = NativePtySystem::default().openpty(size).context("could not open a pty")?;
@@ -160,6 +174,10 @@ async fn start(cmd: CommandBuilder, cols: u16, rows: u16) -> Result<Spawned> {
         let reader = pair.master.try_clone_reader().context("could not read the pty")?;
         let writer = pair.master.take_writer().context("could not write the pty")?;
         let pid = child.process_id();
+        #[cfg(unix)]
+        if let Some(launch) = launch {
+            launch.record(pid)?;
+        }
         Ok(Spawned { master: pair.master, reader, writer, child, pid })
     })
     .await?

@@ -7,11 +7,8 @@
 //! that answers. The app asks for that write at once when it sees the server
 //! reconnect (`flush_held_flags`), so the row never waits out a backoff.
 //!
-//! Mostly `aside`, with the `pinned` that rides along with it. A settle is
-//! held only behind a merge (#1178): a bot task's PR merged through GitHub from
-//! here while its machine slept. The work has landed, so the settle — which
-//! stops the child, and only that server can — waits for the machine, and its
-//! worktree goes with it.
+//! Ending a task can also wait for its host. Only that host can verify and
+//! stop the processes it launched.
 
 use crate::{events::now_rfc3339, store};
 use serde::{Deserialize, Serialize};
@@ -43,9 +40,19 @@ pub struct Held {
     /// one that moved on while its machine was down keeps its work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Archive or delete requested against a row the client already saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<End>,
     /// When it was held. Bringing one back restarts the sidebar's three-day
     /// clock, so the app reads this as the row's `modified` until it lands.
     pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct End {
+    pub created: String,
+    pub delete: bool,
+    pub request: String,
 }
 
 /// The file is rewritten whole by the app's calls, the CLI's and the flush.
@@ -91,6 +98,7 @@ pub async fn hold(machine: &str, session_id: &str, aside: bool, pinned: Option<b
         archived: None,
         remove_worktree: false,
         head: None,
+        end: None,
         at: now_rfc3339(),
     })
     .await
@@ -112,6 +120,7 @@ pub async fn hold_settle_on(machine: &str, session_id: &str, remove_worktree: bo
         archived: Some(true),
         remove_worktree,
         head: head.map(str::to_string),
+        end: None,
         at: now_rfc3339(),
     })
     .await
@@ -274,6 +283,37 @@ mod flush {
         Ok(held)
     }
 
+    /// Holds an end against a known paired machine and a specific session row.
+    pub async fn hold_end(
+        machine: String,
+        session_id: String,
+        created: String,
+        delete: bool,
+        sink: Sink,
+    ) -> Result<Held, String> {
+        if !machines::load().await.iter().any(|saved| saved.id == machine)
+            || session_id.is_empty()
+            || chrono::DateTime::parse_from_rfc3339(&created).is_err()
+        {
+            return Err("Could not identify the session on its paired machine.".into());
+        }
+        let lock = machine_lock(&machine);
+        let _writing = lock.lock().await;
+        let held = put(Held {
+            machine,
+            session_id,
+            aside: None,
+            pinned: None,
+            archived: (!delete).then_some(true),
+            remove_worktree: false,
+            head: None,
+            end: Some(End { created, delete, request: uuid::Uuid::new_v4().to_string() }),
+            at: now_rfc3339(),
+        }).await.map_err(|e| format!("{e:#}"))?;
+        announce(&sink, Vec::new()).await;
+        Ok(held)
+    }
+
     /// The serve command `unhold_session_flags`.
     pub async fn unhold_and_announce(session_id: String, sink: Sink) -> Result<Option<Held>, String> {
         let dropped = unhold(&session_id).await.map_err(|e| format!("{e:#}"))?;
@@ -355,7 +395,7 @@ mod flush {
             let mut done: Vec<Held> = Vec::new();
             match machines.iter().find(|m| m.id == id) {
                 // Removed, token and all: nothing will ever reach it again.
-                None => done = mine,
+                None => done.extend(mine.into_iter().filter(|held| held.end.is_none())),
                 Some(saved) => {
                     let now = Instant::now();
                     let waiting = BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|(at, _)| now < *at);
@@ -381,18 +421,25 @@ mod flush {
                                 }
                             }
                         }
-                        let args = json!({
+                        let (command, args) = if let Some(end) = &held.end {
+                            ("finish_held_session", json!({
+                                "sessionId": held.session_id,
+                                "created": end.created,
+                                "delete": end.delete,
+                                "request": end.request,
+                            }))
+                        } else { ("set_session_flags", json!({
                             "sessionId": held.session_id,
                             "aside": held.aside,
                             "pinned": held.pinned,
                             "archived": held.archived,
-                        });
+                        })) };
                         let call = |cmd: &'static str, args: Value| async move {
                             tokio::time::timeout(machines::SWEEP, machines::call(saved, cmd, args))
                                 .await
                                 .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)))
                         };
-                        match call("set_session_flags", args).await {
+                        match call(command, args).await {
                             Ok(mut item) => {
                                 // Tried once: the settle landed, and a refused
                                 // removal is no reason to settle again. The
@@ -442,7 +489,7 @@ mod flush {
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub use flush::{
-    announce, flush_now, hold_and_announce, hold_settle_and_announce, release_and_announce, run, unhold_and_announce,
+    announce, flush_now, hold_and_announce, hold_end, hold_settle_and_announce, release_and_announce, run, unhold_and_announce,
 };
 
 #[cfg(test)]
@@ -458,6 +505,7 @@ mod tests {
             archived: None,
             remove_worktree: false,
             head: None,
+            end: None,
             at: "2026-11-14T00:00:00Z".into(),
         }
     }

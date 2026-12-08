@@ -1103,6 +1103,7 @@ impl Term {
 
 /// Opens a terminal in the session's folder, on this machine.
 pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<(u16, u16)>) -> Result<Arc<Term>> {
+    let _lifecycle = crate::session_processes::lock(session_id).await;
     let item = store::get_session_index_item(session_id).await?.with_context(|| format!("no session {session_id}"))?;
     if item.archived {
         bail!("This session is settled. Unsettle it to open a terminal.");
@@ -1262,6 +1263,14 @@ async fn remove(term: &Arc<Term>) {
 /// Settling or deleting a session ends its terminals and what they started.
 pub async fn end_session(session_id: &str) {
     for term in of_session(session_id) {
+        // Shared terminals already went through verified scope cleanup.
+        #[cfg(unix)]
+        if !lock(&term.inner).meta.private {
+            lock(&term.inner).ending = true;
+            finish(&term, EndReason::Exit, None);
+            remove(&term).await;
+            continue;
+        }
         let _ = end(&term.id).await;
     }
     lock(&LAST_USED).remove(session_id);

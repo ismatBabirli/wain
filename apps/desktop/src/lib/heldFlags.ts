@@ -21,6 +21,7 @@ export type HeldFlag = {
   archived?: boolean;
   /// The worktree goes too, once the settle lands.
   removeWorktree?: boolean;
+  end?: { created: string; delete: boolean };
   at: string;
 };
 
@@ -110,6 +111,11 @@ export async function holdSettle(server: ServerId, sessionId: string, removeWork
   await invoke("hold_session_settle", { machine: server, sessionId, removeWorktree }, LOCAL);
 }
 
+/// Keeps the end request on This Mac until the paired host can check its row.
+export async function holdSessionEnd(server: ServerId, item: SessionIndexItem, remove: boolean): Promise<void> {
+  await invoke("hold_session_end", { machine: server, sessionId: item.sessionId, created: item.created, delete: remove }, LOCAL);
+}
+
 /// Drops a held flag before a newer write goes to its server. Answers once
 /// any flush writing it has finished, so that write lands after it.
 export async function unholdFlags(sessionId: string): Promise<void> {
@@ -147,15 +153,16 @@ export function flushHeld(server: ServerId): void {
 export function overlayHeld(items: SessionIndexItem[], flags: HeldFlag[]): SessionIndexItem[] {
   if (!flags.length) return items;
   const bySession = new Map(flags.map((h) => [h.sessionId, h]));
-  return items.map((item) => {
+  return items.flatMap((item) => {
     const h = bySession.get(item.sessionId);
-    if (!h) return item;
-    return {
+    if (!h) return [item];
+    if (h.end?.delete) return [];
+    return [{
       ...item,
       aside: h.aside ?? item.aside,
       pinned: h.pinned ?? item.pinned,
       archived: h.archived ?? item.archived,
       modified: h.aside === false && Date.parse(h.at) > Date.parse(item.modified) ? h.at : item.modified,
-    };
+    }];
   });
 }

@@ -4,11 +4,11 @@ Every session can open terminals: real shells on the session's machine, in its f
 
 ## Where a terminal lives
 
-**The server holds every terminal, never a window.** Closing a tab, quitting Wain or losing the connection leaves the shell running; a client that attaches later is replayed its scrollback, then streamed what follows. Several clients can watch one terminal at once. Only the server ending ends it.
+**The server holds every terminal, never a window.** Closing a tab, quitting Wain or losing the connection leaves the shell running; a client that attaches later is replayed its scrollback, then streamed what follows. Several clients can watch one terminal at once. Ending the terminal or its session stops it.
 
 - **A pty per terminal** (`portable-pty`, ConPTY on Windows) running the reader's login shell (`getpwuid`, PowerShell on Windows; no picker, #270 decision 6) in the session's `cwd`, with the agent's own environment: `WAIN_SESSION_ID` and `WAIN_ENDPOINT`, so `wain` typed there is the session.
 - **Output is kept twice**: a 2 MB ring in memory, and `<home>/terminals/<id>.log` on disk, rewritten down to the ring once it doubles. `<id>.json` holds the rest (name, number, marks, last command, size). Owner-only, since output holds anything a command printed.
-- **A restart ends every terminal**, and its output stays: the next start loads each as ended (`EndReason::Restart`), read-only, until its tab is closed. A terminal of a settled or deleted session is dropped. Settling ends a session's terminals before its worktree goes.
+- **A restart marks terminal tabs ended** (`EndReason::Restart`). Their saved output stays read-only until the tab is closed. On macOS and Linux, the host can still find jobs in a recorded terminal's process session after the shell has gone. Settle and delete clean them up before dropping the terminal tab.
 - **A private terminal is the reader's alone** (`open_private`, `TerminalInfo.private`): one program and no shell, opened by the server for Wain Cloud's agent sign-in (#257, [cloud.md](cloud.md)). Its output lives in the ring and nowhere else — no `.log`, no `.json`, gone with a restart — and the agent's paths (`shared`: `wain terminal ls`, `find`, Run's fallback, a stopped turn) never see it. The reader's tab, typing and size work as on any other; the server reads Claude Code's output only up to its sign-in link.
 
 ## The wire

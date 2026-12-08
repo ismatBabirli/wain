@@ -705,6 +705,8 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::cloud_held::start().await;
     // Awaited, so a client connecting next is sent the terminals it left.
     crate::terminal::start(sink.clone()).await;
+    #[cfg(unix)]
+    tokio::spawn(crate::session_processes::run());
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
@@ -2466,12 +2468,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         read_mark(session_id: String, bot_id: Option<String>) => crate::reads::read_mark(session_id, bot_id).await;
         set_read_mark(session_id: String, seq: u64, ts: String, bot_id: Option<String>) => crate::reads::set_read_mark(session_id, seq, ts, bot_id).await;
         set_session_flags(session_id: String, archived: Option<bool>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
-            crate::bots::reader_did(
+            Box::pin(crate::bots::reader_did(
                 &session_id,
                 (archived == Some(true)).then_some(crate::bots::Act::Settled),
                 &sink.clone(),
                 crate::set_session_flags(&session_id, archived, pinned, hidden, aside, sink),
-            ).await;
+            )).await;
         // Set aside on a row whose own server is down (#1050).
         held_session_flags() => ok(crate::held_flags::list().await);
         hold_session_flags(machine: String, session_id: String, aside: bool, pinned: Option<bool>) =>
@@ -2479,14 +2481,18 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // A bot task's PR merged from here while its server is down (#1178).
         hold_session_settle(machine: String, session_id: String, remove_worktree: bool) =>
             crate::held_flags::hold_settle_and_announce(machine, session_id, remove_worktree, sink).await;
+        hold_session_end(machine: String, session_id: String, created: String, delete: bool) =>
+            crate::held_flags::hold_end(machine, session_id, created, delete, sink).await;
+        finish_held_session(session_id: String, created: String, delete: bool, request: String) =>
+            Box::pin(crate::finish_held_session(&session_id, &created, delete, &request, sink)).await;
         unhold_session_flags(session_id: String) => crate::held_flags::unhold_and_announce(session_id, sink).await;
         release_held_flag(session_id: String, at: String) =>
             crate::held_flags::release_and_announce(session_id, at, sink).await;
         flush_held_flags(machine: String) => ok(crate::held_flags::flush_now(machine, sink).await);
         rename_session(session_id: String, title: String) => crate::rename_session(session_id, title, sink).await;
-        delete_session(session_id: String) => crate::bots::reader_did(
+        delete_session(session_id: String) => Box::pin(crate::bots::reader_did(
             &session_id, Some(crate::bots::Act::Deleted), &sink.clone(), crate::delete_session(&session_id, sink),
-        ).await;
+        )).await;
         fork_session(session_id: String, fork_id: String, worktree: bool) =>
             crate::fork_session(&session_id, &fork_id, worktree, sink).await;
         session_index_item(session_id: String) => crate::session_index_item(&session_id).await;

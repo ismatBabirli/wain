@@ -47,7 +47,7 @@ import {
 import { hiddenChildren, leftToParent } from "@/lib/crew";
 import { repoChanged } from "@/lib/prSync";
 import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/earlyEvents";
-import { flushHeld, heldFlagFor, holdFlags, noteFlagWrite, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags } from "@/lib/heldFlags";
+import { flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
 import { setShownChats, viewedElsewhere } from "@/lib/presence";
@@ -2028,6 +2028,16 @@ const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
   if (deferredChecks.current.delete(machine)) void retireIfDone(machine);
 };
 
+/// An offline end needs the exact row last read from that paired host.
+const holdEndIfOffline = async (sessionId: string, remove: boolean): Promise<boolean> => {
+  const server = serverOfSession(sessionId);
+  if (server === LOCAL || serverConnected(server) || isCloud(server)) return false;
+  const item = sessionIndexItems.find((row) => row.sessionId === sessionId);
+  if (!item) return false;
+  await holdSessionEnd(server, item, remove);
+  return true;
+};
+
 /// Writes a session's flags — settled, pinned, hidden, set aside — and answers
 /// whether it landed.
 ///
@@ -2046,9 +2056,7 @@ const setSessionFlags = async (
   const fail = failUnlessLeft();
   const server = serverOfSession(sessionId);
   noteFlagWrite(sessionId);
-  // Set aside or brought back while the session's server is down: held on
-  // this Mac and written there once it answers (#1050). Settle is never held,
-  // since it stops a child only that server can reach.
+  // A paired host applies the held action once it answers.
   const holdable = flags.aside !== undefined && flags.archived === undefined && flags.hidden === undefined;
   const hold = async () => {
     await holdFlags(server, sessionId, { aside: flags.aside!, pinned: flags.pinned });
@@ -2062,12 +2070,13 @@ const setSessionFlags = async (
       return false;
     }
   }
-  // Only its own server can stop the child, so a stopped one leaves the task
-  // stuck; removing that machine is what clears it from here (#1114).
-  if (flags.archived && server !== LOCAL && !serverConnected(server) && !isCloud(server)) {
-    const name = serverName(server);
-    fail(`${name} isn't connected, so this task can't be settled there. To clear its tasks from here, remove ${name} in Settings → Servers.`);
-    return false;
+  if (flags.archived) {
+    try {
+      if (await holdEndIfOffline(sessionId, false)) return true;
+    } catch (e) {
+      fail(e);
+      return false;
+    }
   }
   const machine = cloudMachineOf(sessionId);
   // Settling deletes a Cloud task's machine and anything on it GitHub lacks,
@@ -2087,7 +2096,7 @@ const setSessionFlags = async (
   try {
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.
-    if (flags.aside !== undefined) await unholdFlags(sessionId);
+    if (flags.aside !== undefined || flags.archived !== undefined) await unholdFlags(sessionId);
     // Before the write, while the parent's server can still say what it keeps.
     const away = flags.archived !== undefined ? await childrenElsewhere(sessionId) : [];
     countFlagWrite(machine, 1);
@@ -2118,6 +2127,13 @@ const setSessionFlags = async (
       try {
         return await hold();
       } catch {}
+    }
+    if (flags.archived) {
+      try {
+        if (await holdEndIfOffline(sessionId, false)) return true;
+      } catch (err) {
+        e = err;
+      }
     }
     fail(e);
     return false;
@@ -2399,7 +2415,14 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   const whole = !!machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false;
   const away = await childrenElsewhere(sessionId);
   try {
-    if (!whole) await invoke<boolean>("delete_session", { sessionId });
+    if (!whole && !(await holdEndIfOffline(sessionId, true))) {
+      try {
+        await unholdFlags(sessionId);
+        await invoke<boolean>("delete_session", { sessionId });
+      } catch (e) {
+        if (!(await holdEndIfOffline(sessionId, true))) throw e;
+      }
+    }
     if (machine) void (whole ? retireCloudMachine(machine) : retireIfDone(machine));
   } catch (e) {
     deletedRef.current.delete(sessionId);
@@ -2477,7 +2500,9 @@ const childrenElsewhere = async (parentId: string): Promise<SessionIndexItem[]> 
   const home = homeOf(parentId);
   const away = hiddenChildren(sessionIndexItems, parentId).filter((c) => homeOf(c.sessionId) !== home);
   if (away.length === 0) return [];
-  const keeps = await invoke<boolean>("session_keeps_children", { sessionId: parentId }).catch(() => false);
+  const keeps = await invoke<boolean>("session_keeps_children", { sessionId: parentId }).catch(
+    (error) => !String(error).includes("unknown command"),
+  );
   return keeps ? [] : away;
 };
 
