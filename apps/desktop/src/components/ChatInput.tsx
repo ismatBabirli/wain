@@ -163,8 +163,7 @@ type ChatInputProps = {
   /// Beside the new-task composer's send hint: how to save the text as a
   /// draft, or that the draft on screen saves itself.
   draftHint?: ReactNode;
-  /// Why sending is held, or `null`. Blocks like `notice` but is no failure:
-  /// the agent's CLI is updating, and a session should start on the new one.
+  /// Holds send. An empty reason leaves the explanation to the notice above.
   held?: string | null;
   /// Whether the picked model can be handed an image at all.
   ///
@@ -801,7 +800,7 @@ export default function ChatInput({
   // A notice does gate it. Backend refuses the same send anyway, so this is not
   // the guard — it is what stops the reader finding that out by writing a
   // prompt and pressing a button that was never going to work.
-  const canSend = !notice && !held && (message.trim().length > 0 || attachments.length > 0);
+  const canSend = !notice && held === null && (message.trim().length > 0 || attachments.length > 0);
 
   /// Dictation and Send, drawn in exactly one of two places.
   ///
@@ -843,7 +842,7 @@ export default function ChatInput({
     // Enter has its own path into here, so the disabled button is not the
     // guard — without this, the one route that never touches the button still
     // sends.
-    if (notice || held) return;
+    if (notice || held !== null) return;
 
     const trimmed = message.trim();
     // An attachment on its own is a real prompt — dropping a screenshot and

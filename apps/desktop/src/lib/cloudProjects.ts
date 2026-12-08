@@ -64,6 +64,7 @@ export type Detected = { changes: DetectChange[]; kept?: Part[]; branch: string;
 /// `cloud_repo_projects`: each of the reader's orgs holding the repo's owner.
 export type RepoProjects = {
   repo: string;
+  canPush?: boolean;
   orgs: { id: string; name: string; project: { id: string; state: ProjectState; hasBase: boolean } | null }[];
 };
 
@@ -286,6 +287,8 @@ export const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 // ── the composer's no-base notice ───────────────────────────────────────────
 
+export const BASE_BENEFIT = "Set up once so future Cloud sessions start with dependencies installed.";
+
 const SKIPPED = "wain.cloudBaseNoticeSkipped";
 
 function skippedList(): string[] {
@@ -305,7 +308,7 @@ export function skipBaseNotice(repo: string) {
 
 export const baseNoticeSkipped = (repo: string) => skippedList().includes(repo.toLowerCase());
 
-/// Where the notice's Set up goes, or null where no notice is due: a Cloud
+/// Where the notice's Build base goes, or null where no notice is due: a Cloud
 /// task of `answer.repo` would start bare in every org that could run it.
 /// `org`, where the composer knows who pays, picks that org alone. No org
 /// holding the repo's owner means Cloud can't run it at all, which isn't this
@@ -322,7 +325,7 @@ export function baseNotice(answer: RepoProjects, org?: string | null): { org: st
 let pendingOpen: { org: string; project: string } | null = null;
 
 /// Asks Settings → Cloud to open on this project the next time it mounts:
-/// the notice's Set up, which opens Settings itself.
+/// the notice's Build base, which opens Settings itself.
 export function requestCloudProject(org: string, project: string) {
   pendingOpen = { org, project };
 }

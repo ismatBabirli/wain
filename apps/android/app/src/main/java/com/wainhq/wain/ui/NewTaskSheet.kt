@@ -61,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +73,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -99,6 +102,7 @@ import com.wainhq.wain.voice.Dictations
 import com.wainhq.wain.voice.typesOnly
 import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.jsonOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** The app's one new task, so its picks and its bot aim outlive the sheet. */
@@ -131,19 +135,36 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
     LaunchedEffect(task.cloudAsk) { store.refreshCloud(task.cloudAsk) }
     // "Which organization pays?" opened by Start goes on to start once answered.
     var thenStart by remember { mutableStateOf(false) }
-    // The no-base notice's target while one is due (#259), and the project Set up opened.
     val context = LocalContext.current
+    val view = LocalView.current
     val prefs = remember { context.getSharedPreferences("cloud", Context.MODE_PRIVATE) }
-    var notice by remember { mutableStateOf<BaseNoticeTarget?>(null) }
+    fun scopeOf(): BaseNoticeScope? {
+        if (!task.onCloud || task.onBoat) return null
+        val host = task.server ?: return null
+        val repo = task.cloudRepo ?: return null
+        return BaseNoticeScope(host, repo, task.payer?.id)
+    }
+    val decisionScope = scopeOf()
+    val currentScope by rememberUpdatedState(decisionScope)
+    var answer by remember(decisionScope) { mutableStateOf<CloudRepoProjects?>(null) }
+    var skippedRepo by remember { mutableStateOf<String?>(null) }
     var setting by remember { mutableStateOf<CloudProjectRef?>(null) }
-    // Asked again on coming back from Set up, and whenever the repo or who pays moves.
-    LaunchedEffect(task.onCloud, task.onBoat, task.cloudRepo, task.payer?.id, page == TaskPage.Setup) {
-        if (page != TaskPage.Setup) {
-            // The old repo's target must not sit behind the new repo's name while this is asked.
-            notice = null
-            // Bases are Wain Cloud's: a task on the reader's Boat (#260) starts bare either way.
-            notice = if (task.onCloud && !task.onBoat) BaseNotice.due(store, prefs, store.cloud.server, task.cloudRepo, task.payer?.id) else null
-        }
+    var checkingAccess by remember { mutableStateOf(false) }
+    val denied = answer?.canPush == false
+    val notice = answer?.takeIf { !ProjectText.skipped(prefs, it.repo) && skippedRepo != it.repo }
+        ?.let { ProjectText.baseNotice(it, decisionScope?.org) }
+
+    suspend fun refreshDecision(scope: BaseNoticeScope): CloudRepoProjects? {
+        val read = BaseNotice.read(store, scope)
+        if (read != null && currentScope == scope) answer = read
+        return read
+    }
+
+    @Suppress("DEPRECATION")
+    fun announce(message: String) = view.announceForAccessibility(message)
+
+    LaunchedEffect(denied) {
+        if (denied) announce("${ProjectText.PUSH_TITLE}. ${ProjectText.PUSH_MESSAGE}")
     }
     // The checkout the branch row speaks for; read again whenever the place moves.
     LaunchedEffect(server, cwd, task.bot, task.clone) {
@@ -162,11 +183,25 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
                 page = TaskPage.Payer
                 return
             }
-            store.scope.launch {
-                val id = task.startCloud() ?: return@launch
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                dismiss()
-                cloudStarted(id)
+            if (checkingAccess || denied) return
+            scope.launch {
+                val picked = scopeOf()
+                if (picked != null) {
+                    checkingAccess = true
+                    val latest = try {
+                        refreshDecision(picked)
+                    } finally {
+                        checkingAccess = false
+                    }
+                    if (scopeOf() != picked || page != TaskPage.Main || latest?.canPush == false ||
+                        (latest?.canPush == null && currentScope == picked && answer?.canPush == false)) return@launch
+                }
+                store.scope.launch startTask@{
+                    val id = task.startCloud() ?: return@startTask
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    dismiss()
+                    cloudStarted(id)
+                }
             }
             return
         }
@@ -184,6 +219,10 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
         // A page takes Back for itself, to step out to the picks.
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = page == TaskPage.Main),
     ) {
+        val focused = LocalWindowInfo.current.isWindowFocused
+        LaunchedEffect(decisionScope, page == TaskPage.Main, focused) {
+            if (page == TaskPage.Main && decisionScope != null) refreshDecision(decisionScope)
+        }
         val back = {
             // Leaving who pays without a pick must not start the task on a later pick.
             if (page == TaskPage.Payer) thenStart = false
@@ -202,21 +241,40 @@ fun NewTaskSheet(started: (SessionKey) -> Unit, cloudStarted: (String) -> Unit, 
                     if (notice != null && task.onCloud) Analytics.feature("cloud_base_notice_start")
                     start()
                 }, fixBoat, dismiss,
-                notice = notice.takeIf { task.onCloud && !task.onBoat },
+                notice = notice, denied = denied, checkingAccess = checkingAccess,
                 setUp = {
-                    Analytics.feature("cloud_base_notice_setup")
-                    val s = store.cloud.server
-                    val repo = task.cloudRepo
-                    val target = notice
-                    if (s != null && repo != null && target != null) scope.launch {
-                        val ref = BaseNotice.open(store, s, repo, target)
-                        if (ref != null) { setting = ref; page = TaskPage.Setup } else task.failure = "Couldn't add $repo to Cloud projects."
+                    if (decisionScope != null && notice != null && !checkingAccess) scope.launch {
+                        checkingAccess = true
+                        Analytics.feature("cloud_base_notice_setup")
+                        try {
+                            val latest = refreshDecision(decisionScope)
+                            if (currentScope != decisionScope || answer?.canPush == false) return@launch
+                            val target = if (latest == null) notice else ProjectText.baseNotice(latest, decisionScope.org)
+                            if (target == null) return@launch
+                            val ref = BaseNotice.open(store, decisionScope, target)
+                            if (currentScope == decisionScope && page == TaskPage.Main) {
+                                setting = ref
+                                page = TaskPage.Setup
+                                announce(ProjectText.SETUP_HINT)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            refreshDecision(decisionScope)
+                            if (currentScope == decisionScope && answer?.canPush != false) {
+                                task.failure = "Couldn't set up the project. " + sentence(error.message ?: "The server didn't answer.")
+                            }
+                        } finally {
+                            checkingAccess = false
+                        }
                     }
                 },
                 skip = {
                     Analytics.feature("cloud_base_notice_skip")
-                    task.cloudRepo?.let { ProjectText.skip(prefs, it) }
-                    notice = null
+                    task.cloudRepo?.let {
+                        ProjectText.skip(prefs, it)
+                        skippedRepo = it
+                    }
                 })
             TaskPage.Project -> if (task.onCloud) CloudProjectPage(task, back) else ProjectPage(task, back) { page = it }
             TaskPage.CloudProject -> CloudProjectPage(task, back)
@@ -257,7 +315,7 @@ private fun Pane(content: @Composable () -> Unit) {
 private fun Picks(
     task: NewTask, branches: BranchList?, branchError: String?, setBranches: (BranchList) -> Unit, setError: (String?) -> Unit,
     open: (TaskPage) -> Unit, pickCloud: () -> Unit, start: () -> Unit, fixBoat: () -> Unit, dismiss: () -> Unit,
-    notice: BaseNoticeTarget?, setUp: () -> Unit, skip: () -> Unit,
+    notice: BaseNoticeTarget?, denied: Boolean, checkingAccess: Boolean, setUp: () -> Unit, skip: () -> Unit,
 ) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
@@ -440,25 +498,25 @@ private fun Picks(
             listOfNotNull(task.model?.label ?: task.modelId.ifEmpty { Picks.agentLabels[task.harness] ?: task.harness }, task.effort?.let { Picks.effortLabels[it] ?: it })
                 .joinToString(" · ")) { open(TaskPage.Agent) }
         val noticeRepo = task.cloudRepo
-        if (notice != null && noticeRepo != null) Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
-            BaseNoticeCard(noticeRepo, !task.sending, setUp, skip)
+        if ((denied || notice != null) && noticeRepo != null) Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
+            BaseNoticeCard(noticeRepo, denied, !task.sending && !checkingAccess, setUp, skip) { open(TaskPage.CloudProject) }
         }
 
         task.failure?.let {
             Text(it,
                 Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = Wain.Font.footnote.copy(color = Wain.destructive))
         }
-        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 16.dp, top = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!denied) Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 16.dp, top = 24.dp), verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.weight(1f))
             // A draft names a folder the machine holds, which a project still to clone is not.
             if (task.hasText && task.clone == null && !onCloud) Text("Save draft", Modifier.clip(CircleShape).clickable(enabled = !task.sending) {
                 scope.launch { if (task.saveDraft()) dismiss() }
             }.padding(horizontal = 16.dp, vertical = 12.dp), style = Wain.Font.footnote.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium))
             // Faded through its colours rather than `alpha`, whose layer dropped the fill here beside Save draft.
-            val dim = if (task.ready) 1f else 0.4f
+            val dim = if (task.ready && !checkingAccess) 1f else 0.4f
             Row(
-                Modifier.height(44.dp).widthIn(max = 260.dp).clip(CircleShape).background(Wain.primary.copy(alpha = dim))
-                    .clickable(enabled = task.ready, onClick = start).padding(horizontal = 24.dp),
+                Modifier.heightIn(min = 48.dp).widthIn(max = 288.dp).clip(CircleShape).background(Wain.primary.copy(alpha = dim))
+                    .clickable(enabled = task.ready && !checkingAccess, role = Role.Button, onClick = start).padding(horizontal = 24.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -469,7 +527,7 @@ private fun Picks(
                     task.cloneLine?.takeIf { task.clone != null }?.let { Text(it, style = ink, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 } else Text(when {
                     task.clone != null && !onCloud -> "Clone and start"
-                    notice != null -> "Start anyway"
+                    notice != null -> "Start without a base"
                     else -> "Start task"
                 }, style = ink)
             }

@@ -101,7 +101,10 @@ async function projectOf(userId: string, orgId: string, projectId: string): Prom
 /// list of names could stop anyone else (#259). Asked of a reveal too: a
 /// value is what those tasks run with, so it goes to whoever can change it.
 async function pushAccess(userId: string, p: ProjectRow) {
-  const access = await repoAccess(userId, p.slug);
+  const access = await repoAccess(userId, p.slug).catch((error) => {
+    if (error instanceof RepoRefused) editable.delete(`${userId}:${p.id}`);
+    throw error;
+  });
   if (access.repo.id !== Number(p.repoId)) {
     throw new Refused(409, "repo_replaced", `${p.slug} on GitHub isn't the repo this project was added for. Remove the project and add it again.`);
   }
@@ -800,7 +803,7 @@ export async function taskEnv(vault: Vault, orgId: string, repoId: string | null
 /// repo's GitHub owner, with its project of the repo, if any, and whether a
 /// task would start from a base. Set up opens the project, adding it first
 /// where there is none yet.
-export async function repoProjects(userId: string, slug: unknown) {
+export async function repoProjects(userId: string, slug: unknown, checkPush = false) {
   if (!isSlug(slug)) throw bad("invalid_repo", "That isn't a GitHub repo.");
   const owner = (await installationFor(slug))?.account.id;
   if (owner === undefined) return { repo: slug, orgs: [] };
@@ -811,9 +814,16 @@ export async function repoProjects(userId: string, slug: unknown) {
       order by o.name`,
     [userId, owner, slug],
   );
-  const builds = await buildsOf(rows.flatMap((r) => (r.projectId ? [r.projectId] : [])));
+  const [builds, canPush] = await Promise.all([
+    buildsOf(rows.flatMap((r) => (r.projectId ? [r.projectId] : []))),
+    checkPush && rows.length ? repoAccess(userId, slug).then(
+      () => true,
+      (error) => error instanceof RepoRefused && error.reason === "no_push" ? false : undefined,
+    ) : undefined,
+  ]);
   return {
     repo: slug,
+    canPush,
     orgs: rows.map((r) => ({
       id: r.id,
       name: r.name,

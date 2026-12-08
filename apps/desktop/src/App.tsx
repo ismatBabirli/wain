@@ -211,7 +211,7 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
+import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice, SETUP_HINT, useCloudBaseDecision } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
@@ -550,12 +550,23 @@ function App() {
   /// and that clear would otherwise be saved as the draft's prompt. It goes
   /// once a session exists, and comes back open if none was made.
   const sendFromComposer = async (message: string, attachments: Attachment[], warmId?: string) => {
+    const savedPrompt = openDraftRef.current ? getDraft(openDraftRef.current)?.prompt : undefined;
     // A bot on Cloud still starting keeps the text for its chat. Its pictures
     // wait in the tray, since nothing is sent yet to carry them.
     if (startShownRef.current) {
       if (message.trim()) holdBotMessage(startShownRef.current, message);
       if (attachments.length) restoreAttachments(attachmentKey(composerKey, composerCwd), attachments);
       return;
+    }
+    if (cloudDecisionKey) {
+      const nav = navGen.current;
+      const trayKey = attachmentKey(composerKey, composerCwd);
+      const permission = await cloudDecision.refresh();
+      if (nav !== navGen.current || permission === "stale" || permission?.canPush === false) {
+        if (!readDraft(composerKey)) writeDraft(composerKey, message);
+        restoreAttachments(trayKey, attachments);
+        return;
+      }
     }
     // A new task in a project other than the filtered one would land outside
     // the list it was started from, so the filter follows it. All Projects
@@ -584,7 +595,7 @@ function App() {
       }
       return;
     }
-    const prompt = getDraft(id)?.prompt ?? message;
+    const prompt = savedPrompt ?? message;
     const base = getDraft(id)?.base ?? null;
     openDraftRef.current = null;
     // A send is not leaving: an attachment-only prompt has no text, and the
@@ -608,10 +619,9 @@ function App() {
 
 
   /// Sends what the composer holds, as Enter would: the no-base notice's
-  /// Start anyway. Hands over before clearing, as the composer's own submit
-  /// does, so an open draft is closed before the clear could autosave over it.
+  /// Start without a base. A refused start restores the draft and attachments.
   const sendComposer = (): "empty" | void => {
-    if (sendHeld) return;
+    if (sendHeld !== null) return;
     const trayKey = attachmentKey(composerKey, composerCwd);
     const text = readDraft(composerKey).trim();
     const attachments = readAttachments(trayKey);
@@ -688,6 +698,15 @@ function App() {
   // missing from the picked checkout's machine says nothing about it.
   const cloudTask = !selectedSessionId && onCloud(projects, projectPath);
   const cloudPick = useCloudPick(projects.find((p) => p.path === projectPath)?.remote);
+  // Settings covers the composer without changing its draft.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [setupAnnouncement, setSetupAnnouncement] = useState(false);
+  useEffect(() => { if (!settingsOpen) setSetupAnnouncement(false); }, [settingsOpen]);
+  const cloudDecisionKey = cloudTask && cloudPick && cloudPick.host !== "boat"
+    ? JSON.stringify([composerKey, projectPath, cloudPick.repo, cloudPick.org.id])
+    : null;
+  const cloudDecision = useCloudBaseDecision(cloudPick?.repo, cloudDecisionKey, settingsOpen || projectPickerOpen);
   useEffect(restoreHeld, []);
   // A turn or a background task on that server, which auto-extend keeps alive.
   // Read off the live maps, which hold every session whatever the sidebar
@@ -722,7 +741,7 @@ function App() {
   const confirmedPermission = permissionMode === "auto"
     ? codexApproval?.effective ?? (!codexItem && newCodexReview ? hostApproval?.effective : null) ?? permissionMode
     : permissionMode;
-  const sendHeld =
+  const sendHeld = cloudDecision.answer?.canPush === false ? "" :
     agentUpdates.running === harness &&
     activeServer === LOCAL &&
     overwritesInPlace(harness)
@@ -957,10 +976,6 @@ function App() {
   // `gh` signed in has issues to read.
   const issuesConnected = integrations.connected.linear || integrations.connected.github;
 
-  // Not persisted: settings are opened to change something and closed again, so
-  // reopening the app into them would be the app remembering the wrong half of
-  // a session.
-  const [settingsOpen, setSettingsOpen] = useState(false);
   // The shell hides only once the lazy page has committed (`SettingsReady`
   // shares its Suspense boundary), or a first open drew a frame of bare window.
   // Mounted closed on idle, it is already resolved when wanted, so the open is
@@ -4643,6 +4658,7 @@ function App() {
     <MergeCardHostContext value={mergeCardHost}>
     <IssueStartContext value={issueStarter}>
     <DiffWorkerPool pair={codeThemePair}>
+    <div role="status" className="sr-only">{setupAnnouncement ? SETUP_HINT : ""}</div>
     {/* Hidden, not unmounted, while settings take the window: transcripts,
         scroll pins and drafts wait here. `display: none` is also what takes
         the browser's native view down, its pane measuring zero. */}
@@ -5471,13 +5487,17 @@ function App() {
             ) : !settingsOpen && cloudTask && cloudPick ? (
               // Recheck the project after Settings, where it may have been removed.
               <CloudBaseNotice
-                key={JSON.stringify([composerKey, projectPath, cloudPick.repo, cloudPick.org.id])}
+                key={cloudDecisionKey}
                 repo={cloudPick.repo}
                 org={cloudPick.org.id}
                 composerKey={composerKey}
                 trayKey={attachmentKey(composerKey, composerCwd)}
+                answer={cloudDecision.answer}
+                refresh={cloudDecision.refresh}
                 onStart={sendComposer}
+                onChooseProject={() => setProjectPickerOpen(true)}
                 onOpenSettings={() => {
+                  setSetupAnnouncement(true);
                   setSettingsTab("cloud");
                   setSettingsOpen(true);
                 }}
@@ -5550,6 +5570,8 @@ function App() {
               onPermissionModeChange={setPermissionMode}
               projects={spaceProjects}
               projectPath={projectPath}
+              projectPickerOpen={projectPickerOpen}
+              onProjectPickerOpenChange={setProjectPickerOpen}
               onSelectProject={handleSelectProject}
               onAttachProject={handleAttachProject}
               branches={branches}

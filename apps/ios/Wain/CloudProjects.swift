@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Settings → Cloud → Projects on the iPhone (#259): an org's Cloud projects, each a repo with its
 // setup and its base, and New task's no-base notice. The phone holds no Wain account, so it asks a
@@ -77,6 +78,7 @@ struct CloudRepoProjects: Decodable {
     struct Org: Decodable { let id: String; let name: String; var project: Project? }
     let repo: String
     let orgs: [Org]
+    var canPush: Bool?
 }
 
 /// One project, as a page opens it: through which server, for which org.
@@ -312,7 +314,12 @@ enum ProjectText {
     // MARK: The no-base notice
 
     static func noticeTitle(_ repo: String) -> String { "\(repo) has no base yet." }
-    static let noticeLine = "Cloud tasks start from a bare machine and install as they go."
+    static let noticeLine = "Set up once so future Cloud sessions start with dependencies installed."
+    static let optionalBase = "A base is optional. Without one, the task installs dependencies as it runs."
+    static let pushTitle = "Push access required"
+    static let pushMessage = "You need push access to build a base or start a Cloud task for this project."
+    static let setupHint = "Opens Cloud project setup."
+    static let askMaintainer = "Ask a repository maintainer for push access."
 
     /// Where Set up goes, or nil where no notice is due: a Cloud task of the repo would start bare in
     /// every org that could run it. `org`, where New task knows who pays, picks that org alone.
@@ -660,7 +667,12 @@ struct CloudProjectPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let project {
-                    if !canEdit { footnote(ProjectText.readOnly(project.repo), tone: Theme.secondary) }
+                    if !canEdit {
+                        VStack(alignment: .leading, spacing: 4) {
+                            footnote(ProjectText.readOnly(project.repo), tone: Theme.secondary)
+                            footnote(ProjectText.askMaintainer, tone: Theme.secondary)
+                        }
+                    }
                     if let error { footnote(error, tone: Theme.destructive) }
                     base(project)
                     env(project)
@@ -691,6 +703,12 @@ struct CloudProjectPage: View {
         .foregroundStyle(Theme.text)
         .navigationTitle(project?.repo ?? ref.repo)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: project?.canEdit) { _, allowed in
+            if allowed == false, let project {
+                UIAccessibility.post(notification: .announcement,
+                                     argument: ProjectText.readOnly(project.repo) + " " + ProjectText.askMaintainer)
+            }
+        }
         .task(id: project?.state == "building") {
             await load()
             while project?.state == "building", !Task.isCancelled {
@@ -781,6 +799,10 @@ struct CloudProjectPage: View {
         }
         .padding(.leading, Theme.Space.l).padding(.trailing, 14).padding(.vertical, 10)
         .frame(minHeight: 60)
+        if canEdit && p.state == "not_built" {
+            Text(ProjectText.noticeLine).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, Theme.Space.l).padding(.bottom, Theme.Space.m)
+        }
     }
 
     /// Cancel while it builds; else Build base or Rebuild, for a reader who can push.
@@ -794,7 +816,11 @@ struct CloudProjectPage: View {
                 Task {
                     // A blur's save goes first, or the base is built from the setup before it.
                     await saving?.value
-                    await act("cloud_project_build", stale: { queued > 0 })
+                    if await act("cloud_project_build", stale: { queued > 0 }) == false {
+                        let failure = error
+                        await load()
+                        if canEdit { error = failure }
+                    }
                 }
             }
             .buttonStyle(SoftPillStyle())
@@ -1497,53 +1523,86 @@ private struct DetectSheet: View {
 
 // MARK: New task's notice
 
-/// A Cloud task for a repo with no base would start on a bare machine and install as it goes. Asked
-/// once per repo and payer while Cloud is picked; says nothing where any org that could run the
-/// repo has a base, where Cloud can't run it at all, or once told not to ask.
+/// The compact Cloud decision below the task's picks.
 struct BaseNoticeCard: View {
     let repo: String
+    let denied: Bool
     let setUp: () -> Void
     let skip: () -> Void
+    let choose: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "cube").font(.system(size: 16)).foregroundStyle(Theme.secondary).padding(.top, 1).accessibilityHidden(true)
-                (Text(ProjectText.noticeTitle(repo) + " ").foregroundStyle(Theme.text) + Text(ProjectText.noticeLine).foregroundStyle(Theme.secondary))
-                    .font(Theme.Font.subhead)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            HStack(alignment: .top, spacing: Theme.Space.s) {
+                Image(systemName: denied ? "lock" : "cube")
+                    .font(.system(size: 17)).foregroundStyle(Theme.secondary)
+                    .frame(width: 20).accessibilityHidden(true)
+                Text(denied ? ProjectText.pushTitle : ProjectText.noticeTitle(repo))
+                    .font(Theme.Font.headline).foregroundStyle(Theme.text)
+                    .accessibilityAddTraits(.isHeader)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: Theme.Space.l) {
-                Button("Set up", action: setUp).buttonStyle(SoftPillStyle()).accessibilityIdentifier("baseSetUp")
-                Button(action: skip) { Text("Don't ask for this project").font(Theme.Font.subhead).foregroundStyle(Theme.secondary) }
-                    .buttonStyle(RowButtonStyle())
-                    .accessibilityIdentifier("baseSkip")
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                if denied {
+                    Text(ProjectText.pushMessage).font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                    Button("Choose another project", action: choose).buttonStyle(CapsuleButtonStyle())
+                } else {
+                    Text(ProjectText.noticeLine).font(Theme.Font.subhead).foregroundStyle(Theme.text)
+                    Text(ProjectText.optionalBase).font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                    ViewThatFits(in: .horizontal) {
+                        if !typeSize.isAccessibilitySize {
+                            HStack(spacing: 6) { actions(wide: false) }
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        VStack(spacing: 4) { actions(wide: true) }
+                    }
+                }
             }
-            .padding(.leading, 30)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, typeSize.isAccessibilitySize ? 0 : 28)
         }
-        .padding(.horizontal, Theme.Space.l)
-        .padding(.vertical, 14)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .background(Theme.page, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg).strokeBorder(Theme.raised))
+    }
+
+    @ViewBuilder private func actions(wide: Bool) -> some View {
+        Button(action: setUp) {
+            Text("Build base").frame(maxWidth: wide ? .infinity : nil, minHeight: 32)
+        }
+        .buttonStyle(SoftPillStyle(fill: Theme.raised))
+        .accessibilityHint(ProjectText.setupHint)
+        .accessibilityIdentifier("baseSetUp")
+        Button(action: skip) {
+            Text("Don't ask for this project").font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                .frame(maxWidth: wide ? .infinity : nil, minHeight: 44)
+                .contentShape(.rect)
+        }
+        .buttonStyle(RowButtonStyle())
+        .accessibilityIdentifier("baseSkip")
     }
 }
 
-/// What New task reads for the notice, apart from the sheet: the target, and Set up's work.
+/// The repo and payer whose decision the sheet can display or act on.
+struct BaseNoticeScope: Hashable {
+    let server: UUID
+    let repo: String
+    let org: String?
+}
+
+/// Reads the decision and opens its settings without starting a build.
 enum BaseNotice {
-    /// The notice's target for `repo`, or nil where none is due or the site can't be asked: the
-    /// task still runs.
-    @MainActor static func due(_ store: Store, server: UUID?, repo: String?, org: String?) async -> BaseNoticeTarget? {
-        guard let server, let repo, !ProjectText.skipped(repo) else { return nil }
-        guard let answer = try? await store.call(server, "cloud_repo_projects", ["repo": .string(repo)], as: CloudRepoProjects.self) else { return nil }
-        return ProjectText.baseNotice(answer, org: org)
+    @MainActor static func read(_ store: Store, scope: BaseNoticeScope) async -> CloudRepoProjects? {
+        try? await store.call(scope.server, "cloud_repo_projects", ["repo": .string(scope.repo), "checkPush": .bool(true)],
+                              as: CloudRepoProjects.self)
     }
 
-    /// Set up: the repo's project in that org, added first where it has none. Nil where the add
-    /// failed, which the reader then sees on the Cloud page.
-    @MainActor static func open(_ store: Store, server: UUID, repo: String, target: BaseNoticeTarget) async -> CloudProjectRef? {
-        if let id = target.project { return CloudProjectRef(server: server, org: target.org, id: id, repo: repo) }
-        guard let got = try? await store.call(server, "cloud_project_add", ["org": .string(target.org), "repo": .string(repo)],
-                                              as: CloudProjectAnswer.self, timeout: .seconds(90)) else { return nil }
-        return CloudProjectRef(server: server, org: target.org, id: got.project.id, repo: got.project.repo)
+    @MainActor static func open(_ store: Store, scope: BaseNoticeScope, target: BaseNoticeTarget) async throws -> CloudProjectRef {
+        if let id = target.project { return CloudProjectRef(server: scope.server, org: target.org, id: id, repo: scope.repo) }
+        let got = try await store.call(scope.server, "cloud_project_add", ["org": .string(target.org), "repo": .string(scope.repo)],
+                                       as: CloudProjectAnswer.self, timeout: .seconds(90))
+        return CloudProjectRef(server: scope.server, org: target.org, id: got.project.id, repo: got.project.repo)
     }
 }

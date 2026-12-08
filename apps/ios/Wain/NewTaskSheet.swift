@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// A new task, opened from the compose button on Home and Tasks: the words, by
 /// typing or the mic, then who runs it, where, and on what. "Run by" a bot sends
@@ -18,9 +19,25 @@ struct NewTaskSheet: View {
     @State private var connecting: [CloudOrg]?
     /// Settings → Cloud over the sheet, from Your Boat's Fix (#260).
     @State private var fixing = false
-    /// The no-base notice's target while one is due (#259), and the project Set up opened.
-    @State private var notice: BaseNoticeTarget?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var decision: (BaseNoticeScope, CloudRepoProjects)?
+    @State private var pickingProject = false
+    @State private var checkingAccess = false
+    @State private var visible = false
+    @State private var skippedRepo: String?
     @State private var settingUp: CloudProjectRef?
+
+    private var decisionScope: BaseNoticeScope? {
+        guard task.onCloud, !task.onBoat, let repo = task.cloudRepo, let server = store.cloud.server else { return nil }
+        return BaseNoticeScope(server: server, repo: repo, org: task.payer?.id)
+    }
+
+    private var answer: CloudRepoProjects? { decision?.0 == decisionScope ? decision?.1 : nil }
+    private var denied: Bool { answer?.canPush == false }
+    private var notice: BaseNoticeTarget? {
+        guard let answer, let scope = decisionScope, skippedRepo != scope.repo, !ProjectText.skipped(scope.repo) else { return nil }
+        return ProjectText.baseNotice(answer, org: scope.org)
+    }
 
     private var idle: Bool { Dictations.shared.state(.newSession) == .idle }
 
@@ -52,9 +69,10 @@ struct NewTaskSheet: View {
                         }
                         if task.bot == nil {
                             PickDivider()
-                            NavigationLink { ProjectPage(task: task) } label: {
+                            Button(action: chooseProject) {
                                 ValueRow("Project", value: projectValue, wide: task.onCloud ? task.cloudRepo : nil)
                             }
+                            .buttonStyle(.plain)
                             .disabled(task.server == nil)
                             .accessibilityIdentifier("row.Project")
                             // A Cloud task always runs in a worktree on a new branch.
@@ -70,17 +88,20 @@ struct NewTaskSheet: View {
                         }
                         .accessibilityIdentifier("row.Agent")
                     }
-                    .disabled(task.sending)
-                    if let notice, task.onCloud, let repo = task.cloudRepo {
-                        BaseNoticeCard(repo: repo) {
+                    .disabled(task.sending || checkingAccess)
+                    if let scope = decisionScope, denied || notice != nil {
+                        BaseNoticeCard(repo: scope.repo, denied: denied) {
+                            guard let notice else { return }
                             Analytics.send("feature_used", ["feature": "cloud_base_notice_setup"])
-                            Task { await setUp(repo, notice) }
+                            Task { await setUp(scope, notice) }
                         } skip: {
                             Analytics.send("feature_used", ["feature": "cloud_base_notice_skip"])
-                            ProjectText.skip(repo)
-                            self.notice = nil
+                            ProjectText.skip(scope.repo)
+                            skippedRepo = scope.repo
+                        } choose: {
+                            chooseProject()
                         }
-                        .disabled(task.sending)
+                        .disabled(task.sending || checkingAccess)
                     }
                     if let offer = task.cloning, let server = task.server {
                         Label {
@@ -98,23 +119,26 @@ struct NewTaskSheet: View {
             // Read inside Start's inset, so the form's picker stops above the button.
             .assistBand()
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                Button {
-                    if notice != nil && task.onCloud { Analytics.send("feature_used", ["feature": "cloud_base_notice_start"]) }
-                    if task.onCloud && task.asksPayer {
-                        thenStart = true
-                        paying = true
-                    } else {
-                        Task { await start() }
-                    }
-                } label: { startLabel }
-                .buttonStyle(CapsuleButtonStyle(height: 52))
-                .disabled(!task.ready || !idle)
-                .padding(.horizontal, Theme.Space.l)
-                .padding(.vertical, Theme.Space.s)
-                .accessibilityIdentifier("startTask")
+                if !denied {
+                    Button {
+                        if notice != nil && task.onCloud { Analytics.send("feature_used", ["feature": "cloud_base_notice_start"]) }
+                        if task.onCloud && task.asksPayer {
+                            thenStart = true
+                            paying = true
+                        } else {
+                            Task { await start() }
+                        }
+                    } label: { startLabel }
+                    .buttonStyle(CapsuleButtonStyle(height: 52))
+                    .disabled(!task.ready || !idle || checkingAccess)
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.vertical, Theme.Space.s)
+                    .accessibilityIdentifier("startTask")
+                }
             }
             .navigationTitle("New task")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $pickingProject) { ProjectPage(task: task) }
             .navigationDestination(item: $settingUp) { CloudProjectPage(ref: $0) }
             .navigationDestination(isPresented: $paying) {
                 PayerPage(task: task) {
@@ -159,22 +183,21 @@ struct NewTaskSheet: View {
         .task(id: "\(task.server?.uuidString ?? "")|\(task.harness)") { await task.load() }
         // The Cloud row speaks for the repo picked, so it is asked again whenever that moves.
         .task(id: task.cloudAsk ?? "") { await store.cloud.refresh(store, repo: task.cloudAsk) }
-        // Asked again on coming back from Set up, and whenever the repo or who pays moves.
-        .task(id: "\(task.onCloud)|\(task.onBoat)|\(task.cloudRepo ?? "")|\(task.payer?.id ?? "")|\(settingUp == nil)") {
-            guard settingUp == nil else { return }
-            // The old repo's target must not sit behind the new repo's name while this is asked.
-            notice = nil
-            // Bases are Wain Cloud's: a task on the reader's Boat (#260) starts bare either way.
-            let due = task.onCloud && !task.onBoat ? await BaseNotice.due(store, server: store.cloud.server, repo: task.cloudRepo, org: task.payer?.id) : nil
-            // A repo picked meanwhile cancelled this one; its answer is stale.
-            if !Task.isCancelled { notice = due }
+        .task(id: decisionScope) { await refreshDecision() }
+        .onChange(of: settingUp) { _, value in if value == nil { Task { await refreshDecision() } } }
+        .onChange(of: pickingProject) { _, open in if !open { Task { await refreshDecision() } } }
+        .onChange(of: scenePhase) { _, phase in if phase == .active { Task { await refreshDecision() } } }
+        .onChange(of: denied) { _, denied in
+            if denied { announce("\(ProjectText.pushTitle). \(ProjectText.pushMessage)") }
         }
+        .onAppear { visible = true }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.card)
         .interactiveDismissDisabled(task.sending)
         // A recording left running would have no Done once the sheet goes: stopped and kept, its words here next time.
         .onDisappear {
+            visible = false
             if Dictations.shared.state(.newSession) == .recording { Task { await Dictations.shared.stop(store, draft: .newSession) } }
         }
     }
@@ -187,20 +210,54 @@ struct NewTaskSheet: View {
         return AssistScope(server: server, cwd: cwd, harness: task.harness, files: task.bot == nil)
     }
 
-    /// Set up: the repo's project, added first where the org has none, opened in the sheet.
-    private func setUp(_ repo: String, _ target: BaseNoticeTarget) async {
-        guard let server = store.cloud.server else { return }
-        if let ref = await BaseNotice.open(store, server: server, repo: repo, target: target) {
+    @discardableResult private func refreshDecision() async -> CloudRepoProjects? {
+        guard let scope = decisionScope, let read = await BaseNotice.read(store, scope: scope),
+              !Task.isCancelled, decisionScope == scope else { return nil }
+        decision = (scope, read)
+        return read
+    }
+
+    private func setUp(_ scope: BaseNoticeScope, _ target: BaseNoticeTarget) async {
+        guard !checkingAccess else { return }
+        checkingAccess = true
+        defer { checkingAccess = false }
+        let latest = await refreshDecision()
+        guard visible, decisionScope == scope, !denied else { return }
+        let picked = latest.map { ProjectText.baseNotice($0, org: scope.org) } ?? target
+        guard let picked else { return }
+        do {
+            let ref = try await BaseNotice.open(store, scope: scope, target: picked)
+            guard visible, decisionScope == scope else { return }
             settingUp = ref
-        } else {
-            task.failure = "Couldn't add \(repo) to Cloud projects."
+            announce(ProjectText.setupHint)
+        } catch {
+            await refreshDecision()
+            guard visible, decisionScope == scope, !denied else { return }
+            task.failure = "Couldn't set up the project. \(error.localizedDescription)"
         }
     }
 
     private func start() async {
+        guard !checkingAccess else { return }
+        if let scope = decisionScope {
+            checkingAccess = true
+            await refreshDecision()
+            checkingAccess = false
+            guard visible, decisionScope == scope, !denied else { return }
+        }
         guard let route = await task.start() else { return }
         dismiss()
         started(route)
+    }
+
+    private func chooseProject() {
+        // Returning to the sheet should reveal the new repo's decision below the picks.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        pickingProject = true
+    }
+
+    private func announce(_ text: String) {
+        UIAccessibility.post(notification: .announcement, argument: text)
     }
 
     private var projectValue: String {
@@ -343,7 +400,7 @@ struct NewTaskSheet: View {
         } else if let bot = task.bot {
             Text("Send to \(bot.bot.name)")
         } else if notice != nil && task.onCloud {
-            Text("Start anyway")
+            Text("Start without a base")
         } else {
             Text(task.cloning == nil || task.onCloud ? "Start task" : "Clone and start")
         }

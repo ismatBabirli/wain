@@ -2,7 +2,7 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import React, { useState } from "react";
 import ReactDOM from "react-dom/client";
 
-import { CloudBaseNotice } from "@/components/composer/CloudNotice";
+import { CloudBaseNotice, useCloudBaseDecision } from "@/components/composer/CloudNotice";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { takeCloudProject } from "@/lib/cloudProjects";
@@ -28,6 +28,7 @@ function answer(cmd: string, args: Record<string, unknown>) {
     case "cloud_repo_projects":
       return {
         repo: args.repo,
+        canPush: !params.has("denied"),
         orgs: [{ id: "plorigo", name: "Plorigo", project: params.get("base") ? { id: "p-wain", state: "ready", hasBase: true } : null }],
       };
     case "cloud_project_add":
@@ -43,6 +44,7 @@ function answer(cmd: string, args: Record<string, unknown>) {
 let log: (line: string) => void = () => {};
 
 function Composer({ width, onLog }: { width: number; onLog: (line: string) => void }) {
+  const { answer, refresh } = useCloudBaseDecision(REPO, REPO, false);
   return (
     <div style={{ width }}>
       <CloudBaseNotice
@@ -50,8 +52,11 @@ function Composer({ width, onLog }: { width: number; onLog: (line: string) => vo
         org="plorigo"
         composerKey={null}
         trayKey={null}
-        onStart={() => onLog("Start anyway: the composer's text is sent")}
-        onOpenSettings={() => onLog(`Set up: Settings → Cloud opens on ${JSON.stringify(takeCloudProject())}`)}
+        answer={answer}
+        refresh={refresh}
+        onChooseProject={() => onLog("Choose another project")}
+        onStart={() => onLog("Start without a base: the composer's text is sent")}
+        onOpenSettings={() => onLog(`Build base: Settings → Cloud opens on ${JSON.stringify(takeCloudProject())}`)}
       />
       <div className="flex h-[92px] flex-col justify-between rounded-2xl border bg-(--surface-card) p-3 text-ui">
         <span>Fix the login redirect loop and open a PR.</span>

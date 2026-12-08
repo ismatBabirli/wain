@@ -709,7 +709,19 @@ esac
 
   test("the no-base notice reads, for each org holding the repo's owner, its project and whether it has a base", async () => {
     const seen = await projects.repoProjects(USER, REPO);
+    assert.equal(seen.canPush, undefined);
+    assert.equal((await projects.repoProjects(USER, REPO, true)).canPush, true);
     assert.deepEqual(seen.orgs, [{ id: ORG, name: "Plorigo", project: { id: projectId, state: "stopped", hasBase: true } }]);
+    const writer = gh.users.get(OCTO);
+    writer.push.delete(REPO_ID);
+    try {
+      const refused = await projects.repoProjects(USER, REPO, true);
+      assert.equal(refused.canPush, false);
+      assert.deepEqual(refused.orgs, seen.orgs);
+    } finally {
+      writer.push.add(REPO_ID);
+    }
+    assert.equal((await projects.repoProjects(USER, REPO, true)).canPush, true);
     const fresh = await projects.repoProjects(USER, `${OWNER}/empty`);
     assert.deepEqual(fresh.orgs, [{ id: ORG, name: "Plorigo", project: null }]);
     assert.deepEqual((await projects.repoProjects(OUTSIDER, REPO)).orgs, []);
