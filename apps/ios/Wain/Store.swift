@@ -1213,6 +1213,23 @@ final class Store {
         }
     }
 
+    /// Where one conversation was last read, kept on its server: its newest seen
+    /// session and event. `bot` names a bot chat, whose conversation spans every
+    /// session it switched agent through; nil is a task's own session.
+    func readMark(_ key: SessionKey, bot: String?) async -> ReadMark? {
+        let args: [String: JSON] = ["sessionId": .string(key.id), "botId": bot.map { .string($0) } ?? .null]
+        return try? await call(key.server, "read_mark", args, as: ReadMark?.self)
+    }
+
+    /// Moves a conversation's mark forward to one event the reader reached.
+    func saveReadMark(_ key: SessionKey, bot: String?, sessionId: String, seq: Int, ts: String) {
+        let args: [String: JSON] = [
+            "sessionId": .string(sessionId), "seq": .number(Double(seq)), "ts": .string(ts),
+            "botId": bot.map { .string($0) } ?? .null,
+        ]
+        Task { _ = try? await call(key.server, "set_read_mark", args, as: JSON.self) }
+    }
+
     // MARK: Row menu — the desktop sidebar's `RowMenu`, through the same commands
 
     /// A dismissal write's answer, kept on the row: a reopened sheet reads the

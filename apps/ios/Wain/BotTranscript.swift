@@ -425,3 +425,22 @@ private func wainWords(_ cmd: String, _ start: Int) -> [String]? {
     }
     return words
 }
+
+/// The first drawn row past a saved time, where a conversation's unread begins.
+func firstUnread(_ items: [BotItem], after ts: String) -> String? {
+    for item in items {
+        if let at = item.ts, at > ts { return item.id }
+    }
+    return nil
+}
+
+/// The first turn holding an event past a saved time, for a task's transcript.
+func firstUnreadTurn(_ events: [AgentEvent], _ turns: [Turn], after ts: String) -> String? {
+    let order = Dictionary(events.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
+    guard let at = events.firstIndex(where: { ($0.ts ?? "") > ts && $0.subagent == nil }) else { return nil }
+    for turn in turns {
+        let ids = [turn.id] + turn.work.map(\.id) + turn.secrets.map(\.id) + turn.lead.map(\.id)
+        if ids.contains(where: { (order[$0] ?? -1) >= at }) { return turn.id }
+    }
+    return nil
+}

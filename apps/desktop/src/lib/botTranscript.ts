@@ -282,32 +282,6 @@ function command(input: JsonValue): string | null {
   return null;
 }
 
-/// Where unread replies begin: the first of the bot's replies after the
-/// reader's own last message, the point they had read up to.
-export function firstUnread(items: readonly BotItem[]): string | null {
-  let mark: string | null = null;
-  for (const item of items) {
-    if (item.kind === "user") {
-      mark = null;
-    } else if (item.kind === "assistant" && mark === null) {
-      mark = item.event.id;
-    }
-  }
-  return mark;
-}
-
-/// Where unread replies begin among the items the chat held when it opened,
-/// `upTo` being the last of them. `undefined` while not yet known: the reader's
-/// last message may sit above what is loaded, so it is settled once one of
-/// theirs is loaded or the whole chat is (`complete`).
-export function unreadStart(items: readonly BotItem[], upTo: string | null, complete: boolean): string | null | undefined {
-  if (upTo === null) return null;
-  const end = items.findIndex((i) => itemKey(i) === upTo);
-  const seen = end < 0 ? items : items.slice(0, end + 1);
-  if (!complete && !seen.some((i) => i.kind === "user")) return undefined;
-  return firstUnread(seen);
-}
-
 /// Messages between the bot and its tasks, one way or the other.
 export type TalkItem = Extract<BotItem, { kind: "report" | "sent" }>;
 /// What a bot's chat draws: its items, with each run of messages between the

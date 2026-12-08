@@ -2460,6 +2460,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         send_issue_to_bot(bot_id: String, issue: crate::issues::IssueRef, note: Option<String>) =>
             crate::issues::card::send_issue_to_bot(bot_id, issue, note, sink).await;
         mark_session_read(session_id: String, read: bool) => crate::mark_session_read(&session_id, read, sink).await;
+        // Where each conversation was last read, shared by every client.
+        read_mark(session_id: String, bot_id: Option<String>) => crate::reads::read_mark(session_id, bot_id).await;
+        set_read_mark(session_id: String, seq: u64, ts: String, bot_id: Option<String>) => crate::reads::set_read_mark(session_id, seq, ts, bot_id).await;
         set_session_flags(session_id: String, archived: Option<bool>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
             crate::bots::reader_did(
                 &session_id,

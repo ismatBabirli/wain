@@ -4,6 +4,7 @@ import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import AssistantMessage from "@/components/chat/AssistantMessage";
 import DiffView from "@/components/chat/DiffView";
 import EventRow from "@/components/chat/EventRow";
+import { NewDivider } from "@/components/chat/NewDivider";
 import { PartyChip, type Party } from "@/components/chat/PartyChip";
 import { Reactable } from "@/components/chat/Reactions";
 import { Button } from "@/components/ui/button";
@@ -22,11 +23,11 @@ import {
   lessonKind,
   startsTimeRun,
   taskContext,
-  unreadStart,
   type BotRow,
   type BotSegment,
   type TalkItem,
 } from "@/lib/botTranscript";
+import { botPlaces, firstUnreadRow } from "@/lib/readMark";
 import { isModClick } from "@/lib/platform";
 import { stripSenderPrefix } from "@/lib/relay";
 import { streamingCall } from "@/lib/streaming";
@@ -34,7 +35,7 @@ import { streamingLabel, toolArgument, toolLabel } from "@/lib/tools";
 import { rowId } from "@/lib/provisional";
 import { invoke } from "@/lib/transport";
 import { cn } from "@/lib/utils";
-import type { AgentEvent, Bot, LearnedDiff, LearnedFile, ToolResult } from "@/types/events";
+import type { AgentEvent, Bot, LearnedDiff, LearnedFile, ReadMark, ToolResult } from "@/types/events";
 
 /// A task a bot started, as its card names it.
 /// A task as its chat draws it. `sessionId` is the full id, since the bot may
@@ -48,22 +49,20 @@ const NO_RESULTS = new Map<string, ToolResult>();
 /// one line naming what it is doing — the only place its tool calls show.
 export default function BotTranscript({
   segments,
-  more = false,
   busy,
   preview,
-  unread,
+  mark,
   taskOf,
   onOpenSession,
   onOpenBot,
   focus,
 }: {
-  /// The chat had unread replies when opened. Read once: opening it clears
-  /// the state, and the divider has to stay where it was.
-  unread: boolean;
+  /// The saved read position when the chat opened, frozen for the visit so the
+  /// divider stays where the reader found it. `undefined` while it is asked
+  /// for, `null` where the chat was never read: no divider.
+  mark?: ReadMark | null;
   /// Every session of the chat, oldest first; the last is the one running.
   segments: readonly BotSegment[];
-  /// Older messages exist above the loaded ones.
-  more?: boolean;
   busy: boolean;
   /// The open streaming block. Drawn only while it is reply text.
   preview?: ReactNode;
@@ -85,15 +84,11 @@ export default function BotTranscript({
   const rows = useMemo(() => botRows(items.filter((i) => i.kind !== "report")), [items]);
   const context = useMemo(() => (focus ? taskContext(items, focus.sessionId) : null), [items, focus]);
   const [lit, setLit] = useState(false);
-  // Read where the chat stood on opening, and settled once the messages above
-  // it say where unread begins — see `unreadStart`.
-  const [upTo] = useState(() => (unread && items.length ? itemKey(items[items.length - 1]) : null));
-  const [unreadFrom, setUnreadFrom] = useState<string | null | undefined>(undefined);
-  if (unreadFrom === undefined) {
-    const at = unreadStart(items, upTo, !more);
-    if (at !== undefined) setUnreadFrom(at);
-  }
-  const newFrom = unreadFrom ?? null;
+  // The divider sits above the first row past the saved mark, and the mark never
+  // moves during the visit: reading the chat must not erase where it began.
+  const places = useMemo(() => botPlaces(segments), [segments]);
+  const order = useMemo(() => segments.map((s) => s.sessionId), [segments]);
+  const newFrom = useMemo(() => firstUnreadRow(rows, places, mark ?? null, order), [rows, places, mark, order]);
   const doing = useMemo(() => (busy && events ? currentTool(events) : null), [busy, events]);
   // Only reply text becomes a bubble. A tool call or a thought the model is
   // still composing would read as a message, so the orb line names it instead.
@@ -113,7 +108,7 @@ export default function BotTranscript({
         // Replies in a row sit close, as a messenger stacks them; a new turn
         // after the reader's message keeps the full gap.
         tight={!time && item.kind === "assistant" && rows[i - 1]?.kind === "assistant"}
-        isNew={"event" in item && item.event.id === newFrom}
+        isNew={rowKey(item) === newFrom}
         bots={bots}
         taskOf={taskOf}
         onOpenSession={onOpenSession}
@@ -223,7 +218,7 @@ function sameItem(x: BotRow, y: BotRow): boolean {
 /// One row of the chat, with the time label and NEW divider above it.
 const ChatRow = memo(function ChatRow({ item, time, tight, isNew, bots, taskOf, onOpenSession, onOpenBot }: ChatRowProps) {
   return (
-    <>
+    <div data-read-row className="flex flex-col gap-4">
       {isNew && <NewDivider />}
       {time && <TimeLabel at={time} />}
       {item.kind === "learned" ? (
@@ -287,7 +282,7 @@ const ChatRow = memo(function ChatRow({ item, time, tight, isNew, bots, taskOf, 
       ) : (
         <EventRow event={item.event} resultByCallId={NO_RESULTS} onOpenSession={onOpenSession} onOpenBot={onOpenBot} />
       )}
-    </>
+    </div>
   );
 }, sameRow);
 
@@ -423,17 +418,6 @@ export function BotBubble({
       )}
     >
       {children}
-    </div>
-  );
-}
-
-/// Where the replies the reader has not seen begin, as a messenger marks it.
-function NewDivider() {
-  return (
-    <div role="separator" aria-label="New messages" data-bot-passing className="flex items-center gap-3">
-      <span className="h-px flex-1 bg-border" />
-      <span className="text-[11px] font-medium tracking-wide text-muted-foreground">NEW</span>
-      <span className="h-px flex-1 bg-border" />
     </div>
   );
 }

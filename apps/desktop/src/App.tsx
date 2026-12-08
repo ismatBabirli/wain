@@ -1575,18 +1575,12 @@ function App() {
   // A template's picks from its start's toolbar, by bot path, for its first
   // chat whenever that opens: the start may end with the reader elsewhere.
   const firstPicks = useRef(new Map<string, BotAgent>());
-  const openBot = (bot: Bot) => {
-    if (archivedShown) {
+  const openBot = (bot: Bot) => {    if (archivedShown) {
       setShowArchived(false);
       setBotWaiting(bot);
       return;
     }
     const chat = botList.find((b) => b.bot.id === bot.id)?.session;
-    // Read before the select: opening the chat marks it read, and the NEW
-    // divider has to know it was not.
-    setOpenedUnread(
-      chat && (statusBySession[chat.sessionId] ?? chat.status) === "completed" ? chat.sessionId : null,
-    );
     goToSession(() =>
       // A template bot starts on Auto, whatever stance the reader's own default.
       chat
@@ -1594,7 +1588,6 @@ function App() {
         : handleNewBotSession(bot.path, bot.template ? "auto" : undefined, firstPicks.current.get(bot.path)),
     );
   };
-  const [openedUnread, setOpenedUnread] = useState<string | null>(null);
 
   // Bots on Cloud being made (#258): each start draws its own chat until the
   // bot's real one exists, and `openStart` is the one on screen.
@@ -5691,6 +5684,7 @@ function App() {
             {...paneState(selectedSessionId ?? "")}
             {...paneChat}
             bot={!!selectedBot}
+            botId={selectedBot?.id}
             earlier={earlier}
             earlierLoading={earlier.length < earlierIds.length}
             taskOf={taskOf}
@@ -5706,7 +5700,6 @@ function App() {
                 mergeBlock={(row, pr, stall) => (stall.via ? null : taskMergeBlock(serverOfPath(row.item.cwd), pr.url))}
               />
             }
-            unread={!!selectedSessionId && openedUnread === selectedSessionId}
             // Its own chords only while the chat tab is on screen.
             active={!pageOpen && viewTab === "chat"}
           />

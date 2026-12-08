@@ -2446,6 +2446,14 @@ issues: Array<IssueRef>,
 hidden?: boolean, };
 
 /**
+ * A place in one conversation: the session an event belongs to, and its seq.
+ *
+ * `ts` is the event's time, carried for a client meeting a mark from a session
+ * it no longer draws: seq only orders events inside one session.
+ */
+export type ReadMark = { sessionId: string, seq: number, ts: string, };
+
+/**
  * What the This Mac row draws. No token: it is asked for on Copy, and never
  * stored in the webview.
  */

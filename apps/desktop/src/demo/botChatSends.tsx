@@ -83,7 +83,6 @@ function Demo() {
         </div>
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 rounded-xl border border-border px-6 py-6">
           <BotTranscript
-            unread={false}
             segments={[{ sessionId: SESSION, harness: "claude_code", created: EVENTS[0].ts, events: EVENTS }]}
             busy={false}
             taskOf={taskOf}

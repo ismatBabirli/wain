@@ -7,7 +7,6 @@ import {
   chatTime,
   drawnSegments,
   earlierTurns,
-  firstUnread,
   hasText,
   inReviewTurn,
   itemKey,
@@ -16,7 +15,6 @@ import {
   sentMessages,
   startsTimeRun,
   taskContext,
-  unreadStart,
 } from "@/lib/botTranscript";
 import type { AgentEvent, AgentEventPayload } from "@/types/events";
 
@@ -89,13 +87,6 @@ describe("botItems", () => {
     expect(hasText("\u200d👍")).toBe(true);
   });
 
-  it("marks unread from the first reply after the reader's last message", () => {
-    const first = said("one");
-    const items = botItems([user("hi"), said("old"), user("next"), first, said("two")]);
-    expect(firstUnread(items)).toBe(first.id);
-    expect(firstUnread(botItems([said("x"), user("read it")]))).toBeNull();
-  });
-
   it("names a task's report-back without its text, and keeps the bot's reply", () => {
     const report = ev({
       type: "user_message", text: "done", images: [], issues: [], baseline: null, queued: false,
@@ -106,7 +97,6 @@ describe("botItems", () => {
     const items = botItems([user("ship it"), onIt, report, reply]);
     expect(items.map((i) => i.kind)).toEqual(["user", "assistant", "report", "assistant"]);
     expect(items[2]).toMatchObject({ sessionId: ID, title: "Pricing page" });
-    expect(firstUnread(items)).toBe(onIt.id);
   });
 
   it("draws a routine's prompt once per run, and above the notice that skipped one", () => {
@@ -459,27 +449,5 @@ describe("lastTurns", () => {
     expect(earlierTurns(events, 7, 1)).toBe(3);
     expect(earlierTurns(events, 3, 1)).toBe(1);
     expect(earlierTurns(events, 1, 1)).toBe(0);
-  });
-});
-
-describe("unreadStart", () => {
-  it("marks the first reply after the reader's last message, among what was there on opening", () => {
-    const [hi, first, two] = [user("hi"), said("one"), said("two")];
-    const opened = botItems([hi, first, two]);
-    const later = botItems([hi, first, two, user("thanks"), said("welcome")]);
-    // A reply that came in after opening is not where unread began.
-    expect(unreadStart(later, itemKey(opened.at(-1)!), false)).toBe(first.id);
-  });
-
-  it("waits while the reader's last message may sit above what is loaded", () => {
-    const old = said("old");
-    const items = botItems([old, said("new")]);
-    expect(unreadStart(items, itemKey(items.at(-1)!), false)).toBeUndefined();
-    // The whole chat loaded and no message of theirs: every reply is unread.
-    expect(unreadStart(items, itemKey(items.at(-1)!), true)).toBe(old.id);
-  });
-
-  it("marks nothing for a chat opened read", () => {
-    expect(unreadStart(botItems([said("x")]), null, false)).toBeNull();
   });
 });
