@@ -1125,28 +1125,25 @@ async fn delete_session_locked(
         result?;
     }
 
-    let deleted = store::commit_delete(session_id, &plan).await?;
+    let deleted = store::commit_delete(session_id, &plan, request).await?;
     orchestration::announce_change(&deleted.adopted, &sink).await;
     let root = deleted.rows.iter().find(|row| row.session_id == session_id).map(store::ArchiveTarget::from);
     for item in &deleted.rows {
         manager().finish_delete_locked(&item.session_id, &sink).await;
     }
     let has_worktrees = deleted.rows.iter().any(|item| !item.worktree_removed && item.worktree_name.is_some());
-    let mut cleanup_warning = None;
     if has_worktrees && request.is_none() {
         session::remove_worktrees_after_live_delete(deleted.rows, guards);
     } else {
         drop(guards);
-        if has_worktrees {
-            let warning = "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.";
+        if let Some(warning) = &deleted.cleanup_warning {
             eprintln!("[session delete] {session_id}: {warning}");
-            cleanup_warning = Some(warning.into());
         }
     }
     if let Some(root) = root {
         session::resume_delete_cleanup(root, sink);
     }
-    Ok((true, cleanup_warning))
+    Ok((true, deleted.cleanup_warning))
 }
 
 /// A queued end goes only to the row the client saw before losing its host.
@@ -1167,10 +1164,16 @@ async fn finish_held_session(
     }
     let cascade = session_processes::CASCADE.lock().await;
     let lifecycle = session_processes::lock(session_id).await;
-    let Some(row) = store::get_session_index_item(session_id).await?.filter(|row| row.created == created) else {
-        if delete {
-            session::resume_delete_cleanup(store::ArchiveTarget { id: session_id.into(), created: created.into() }, sink);
+    let row = store::get_session_index_item(session_id).await?.filter(|row| row.created == created);
+    if delete {
+        let target = store::ArchiveTarget { id: session_id.into(), created: created.into() };
+        let cleanup_warning = store::recorded_delete_warning(&target, request).await?;
+        if row.is_none() || cleanup_warning.is_some() {
+            session::resume_delete_cleanup(target, sink);
+            return Ok(EndOutcome::Applied { item: None, cleanup_warning });
         }
+    }
+    let Some(row) = row else {
         return Ok(EndOutcome::applied(None));
     };
     if delete {
@@ -1896,6 +1899,7 @@ mod tests {
         use super::*;
         const TEST: &str = "tests::committed_delete_cleanup_skips_a_replacement_after_an_index_write";
         const COMMIT_ONLY: &str = "WAIN_TEST_DELETE_COMMIT_ONLY";
+        const REQUEST: &str = "019a0000-0000-7000-8000-000000000001";
         in_disposable_home(TEST, async {
             let home = store::get_home_app_dir().await.unwrap();
             let dir = home.to_str().unwrap();
@@ -1905,13 +1909,14 @@ mod tests {
             if std::env::var_os(COMMIT_ONLY).is_some() {
                 let mut parent = session_row("parent", dir, None);
                 parent.created = root.created;
+                parent.worktree_name = Some("fixture".into());
                 store::append_session_index_item(parent).await.unwrap();
                 store::append_session_index_item(session_row("child", dir, Some("parent"))).await.unwrap();
                 std::fs::write(&parent_log, "old parent").unwrap();
                 std::fs::write(&child_log, "old child").unwrap();
-                let plan = store::prepare_delete("parent", false, None).await.unwrap().unwrap();
-                store::commit_delete("parent", &plan).await.unwrap();
-                // Leave the boundary exactly as a server exit would, before scheduling cleanup.
+                let plan = store::prepare_delete("parent", false, Some(REQUEST)).await.unwrap().unwrap();
+                store::commit_delete("parent", &plan, Some(REQUEST)).await.unwrap();
+                // The owner loses the reply and exits before scheduling cleanup.
                 std::process::exit(42);
             }
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1922,13 +1927,27 @@ mod tests {
             replacement.created = "2001-01-01T00:00:00Z".into();
             store::append_session_index_item(replacement.clone()).await.unwrap();
             std::fs::write(&child_log, "replacement transcript").unwrap();
-            session::resume_delete_cleanup(root, Sink::new(|_, _| {}));
+            let sink = Sink::new(|_, _| {});
+            session::resume_delete_cleanup(root.clone(), sink.clone());
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !store::delete_cleanups().await.unwrap().is_empty() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
             assert!(!parent_log.exists());
+            let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
+            let replay = serde_json::to_value(repeated).unwrap();
+            assert_eq!(replay["status"], "applied");
+            assert!(replay["cleanupWarning"].as_str().unwrap().contains("checkout ownership could not be verified"));
+            let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
+            assert_eq!(serde_json::to_value(repeated).unwrap(), replay);
+            for (created, request) in [
+                (root.created.as_str(), "019a0000-0000-7000-8000-000000000002"),
+                ("2002-01-01T00:00:00Z", REQUEST),
+            ] {
+                let wrong = finish_held_session("parent", created, true, request, None, None, None, sink.clone()).await.unwrap();
+                assert!(matches!(wrong, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
+            }
             assert_eq!(std::fs::read_to_string(child_log).unwrap(), "replacement transcript");
             assert_eq!(store::get_session_index_item("child").await.unwrap().unwrap().created, replacement.created);
         });
@@ -1966,7 +1985,7 @@ mod tests {
             let transcript = store::get_session_path(&target.id).await.unwrap();
             std::fs::write(&transcript, "disposable transcript").unwrap();
             let plan = store::prepare_delete(&target.id, false, None).await.unwrap().unwrap();
-            store::commit_delete(&target.id, &plan).await.unwrap();
+            store::commit_delete(&target.id, &plan, None).await.unwrap();
             store::delete_cleanups().await.unwrap();
             let path = home.join("sessions/delete-cleanup.json");
             std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"disposable": {
@@ -2041,7 +2060,7 @@ mod tests {
             let tracking = home.join("remote-tasks.json");
             std::fs::write(&tracking, r#"[{"machine":"paired","child":"remote-child","parent":"parent"}]"#).unwrap();
             let plan = store::prepare_delete("parent", true, None).await.unwrap().unwrap();
-            store::commit_delete("parent", &plan).await.unwrap();
+            store::commit_delete("parent", &plan, None).await.unwrap();
             let job = store::delete_cleanups().await.unwrap().pop().unwrap();
             let destination = job.adopt_to.as_ref().unwrap();
             assert_eq!(*destination, store::ArchiveTarget::from(&middle));
@@ -2054,13 +2073,13 @@ mod tests {
             assert!(store::delete_cleanups().await.unwrap().iter().any(|persisted| persisted.adopt_to.as_ref() == Some(destination)));
 
             let plan = store::prepare_delete("middle", true, None).await.unwrap().unwrap();
-            store::commit_delete("middle", &plan).await.unwrap();
+            store::commit_delete("middle", &plan, None).await.unwrap();
             let mut restored = middle.clone();
             restored.created = "2026-12-08T00:00:00.123Z".into();
             restored.parent_session_id = None;
             store::append_session_index_item(restored.clone()).await.unwrap();
             let plan = store::prepare_delete("middle", true, None).await.unwrap().unwrap();
-            store::commit_delete("middle", &plan).await.unwrap();
+            store::commit_delete("middle", &plan, None).await.unwrap();
             let jobs = store::delete_cleanups().await.unwrap();
             assert!(jobs.iter().any(|job| job.target == store::ArchiveTarget::from(&restored) && job.adopt_to.is_none()));
             assert!(jobs.iter().any(|job| job.target == store::ArchiveTarget::from(&middle) && job.adopt_to == Some(store::ArchiveTarget::from(&above))));
@@ -2091,7 +2110,7 @@ mod tests {
             store::append_session_index_item(original.clone()).await.unwrap();
             let _lifecycle = session_processes::lock("parent").await;
             let plan = store::prepare_delete("parent", true, None).await.unwrap().unwrap();
-            store::commit_delete("parent", &plan).await.unwrap();
+            store::commit_delete("parent", &plan, None).await.unwrap();
             let mut replacement = original.clone();
             replacement.created = "2026-12-08T00:00:00.123Z".into();
             store::append_session_index_item(replacement.clone()).await.unwrap();
