@@ -12,16 +12,16 @@
 //! responses. The writer and the pending map are shared with pi through
 //! [`crate::harness::rpc`]; the JSON-RPC framing is what stays here.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::process::ChildStdin;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Duration;
 
-use crate::harness::rpc::{spawn_writer, Outbound, Pending};
+use crate::harness::rpc::{spawn_writer, BeforeWrite, Outbound, Pending};
 
 
 /// How long any request may go unanswered before it is given up on.
@@ -90,6 +90,11 @@ pub struct RpcClient {
     pending: Pending<i64, RpcError>,
 }
 
+struct DetachedRequest {
+    id: i64,
+    ready: Option<oneshot::Receiver<Result<()>>>,
+}
+
 impl RpcClient {
     /// Takes the child's stdin and spawns the one task allowed to write to it.
     pub fn new(stdin: ChildStdin) -> Self {
@@ -115,9 +120,56 @@ impl RpcClient {
     /// the response off the line itself, by this id, ahead of [`Self::accept`]
     /// — which would otherwise file it as a stray.
     pub fn request_detached(&self, method: &str, params: Value) -> Result<i64> {
+        Ok(self.request_detached_preparing(method, params, None)?.id)
+    }
+
+    /// Registers a detached prompt's id before the reader can handle its answer.
+    pub(crate) async fn request_tracked(
+        &self,
+        method: &str,
+        params: Value,
+        prompt_id: &Mutex<Option<i64>>,
+        before_write: Option<BeforeWrite>,
+    ) -> Result<()> {
+        let DetachedRequest { id, ready } = {
+            let mut running = prompt_id.lock().expect("prompt id poisoned");
+            let request = self.request_detached_preparing(method, params, before_write)?;
+            *running = Some(request.id);
+            request
+        };
+        let Some(ready) = ready else { return Ok(()) };
+        let result = ready.await.context("the agent's input pipe is closed").and_then(|result| result);
+        if result.is_err() {
+            let mut running = prompt_id.lock().expect("prompt id poisoned");
+            if *running == Some(id) {
+                *running = None;
+            }
+        }
+        result
+    }
+
+    /// Prepares a detached line only once the writer can hand it to the child.
+    fn request_detached_preparing(
+        &self,
+        method: &str,
+        params: Value,
+        before_write: Option<BeforeWrite>,
+    ) -> Result<DetachedRequest> {
         let id = self.next_id.fetch_add(1, Relaxed);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        Ok(id)
+        let value = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let ready = if let Some(before_write) = before_write {
+            let (send_ready, ready) = oneshot::channel();
+            self.send_outbound(Outbound::PreparedLine {
+                line: serde_json::to_string(&value)?,
+                before_write,
+                ready: send_ready,
+            })?;
+            Some(ready)
+        } else {
+            self.send(&value)?;
+            None
+        };
+        Ok(DetachedRequest { id, ready })
     }
 
     /// Hands the child an EOF. Every later write is refused by the writer
@@ -232,9 +284,12 @@ impl RpcClient {
     }
 
     fn send(&self, value: &impl Serialize) -> Result<()> {
-        let line = serde_json::to_string(value)?;
+        self.send_outbound(Outbound::Line(serde_json::to_string(value)?))
+    }
+
+    fn send_outbound(&self, outbound: Outbound) -> Result<()> {
         self.tx
-            .send(Outbound::Line(line))
+            .send(outbound)
             .map_err(|_| anyhow::anyhow!("the agent's input pipe is closed"))
     }
 }

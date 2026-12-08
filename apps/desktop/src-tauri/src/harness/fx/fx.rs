@@ -24,6 +24,7 @@ pub(crate) mod prewarm;
 use crate::events::{AgentEventPayload, ApprovalPolicy};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
+use crate::harness::rpc::BeforeWrite;
 use crate::harness::{read_stderr, record_failure, Harness::Fx};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
@@ -188,6 +189,14 @@ impl FxSession {
     #[cfg(all(test, unix))]
     pub(crate) fn without_writer() -> Self {
         tests::session_on(None).0
+    }
+
+    /// Puts the fixture behind the real RPC writer.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_test_writer(stdin: tokio::process::ChildStdin) -> Self {
+        let mut session = Self::without_writer();
+        session.client = RpcClient::new(stdin);
+        session
     }
 
     /// Holds a mid-turn send's settings for the flush; the newest send wins.
@@ -1020,20 +1029,16 @@ pub async fn set_fast(session: &FxSession, fast: bool) -> Result<()> {
 /// away, and the read loop settles it on the id kept here. A prompt refused
 /// outright still answers on that id, as an error, which the reader draws as
 /// a failed turn.
-pub async fn start_turn(session: &FxSession, text: &str) -> Result<()> {
-    // Held across the send, which only hands the line to the writer task:
-    // an outright refusal can answer before this returns, and `prompt_answer`
-    // takes this same lock, so it cannot read the id before it is written.
-    let mut running = session.prompt_id.lock().expect("fx prompt id poisoned");
-    let id = session.client.request_detached(
+pub async fn start_turn(session: &FxSession, text: &str, before_write: Option<BeforeWrite>) -> Result<()> {
+    session.client.request_tracked(
         "session/prompt",
         json!({
             "sessionId": session.id,
             "prompt": [{"type": "text", "text": text}],
         }),
-    )?;
-    *running = Some(id);
-    Ok(())
+        &session.prompt_id,
+        before_write,
+    ).await
 }
 
 /// Compacts the conversation, as a turn closing like any other. `before` is the
@@ -1041,7 +1046,7 @@ pub async fn start_turn(session: &FxSession, text: &str) -> Result<()> {
 pub async fn compact(session: &FxSession, before: Option<u64>) -> Result<()> {
     anyhow::ensure!(session.compacts, "this fx child was not started to compact");
     *session.compacting.lock().expect("fx compacting poisoned") = Some(before);
-    let started = start_turn(session, COMPACT_PROMPT).await;
+    let started = start_turn(session, COMPACT_PROMPT, None).await;
     if started.is_err() {
         session.compacting.lock().expect("fx compacting poisoned").take();
     }

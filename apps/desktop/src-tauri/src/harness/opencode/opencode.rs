@@ -37,6 +37,7 @@ use crate::events::{AgentEventPayload, ApprovalPolicy, PermissionBehavior};
 use crate::harness::acp::{self, PermissionChoice};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions, PendingRequest, Reply};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
+use crate::harness::rpc::BeforeWrite;
 use crate::harness::{read_stderr, record_failure, Harness::OpenCode};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
@@ -577,17 +578,20 @@ pub async fn set_effort(session: &OpenCodeSession, effort: Effort) -> Result<()>
 
 /// Opens a turn with one prompt. Sent with no waiter: the answer is the turn's
 /// end, and the read loop settles it on the id kept here.
-pub async fn start_turn(session: &OpenCodeSession, text: &str, images: &[PreparedImage]) -> Result<()> {
+pub async fn start_turn(
+    session: &OpenCodeSession,
+    text: &str,
+    images: &[PreparedImage],
+    before_write: Option<BeforeWrite>,
+) -> Result<()> {
     let prompt = prompt_blocks(text, images);
 
-    // Held across the send: a refusal can answer before this returns, and the
-    // reader takes this same lock.
-    let mut running = session.prompt_id.lock().expect("opencode prompt id poisoned");
-    let id = session
-        .client
-        .request_detached("session/prompt", json!({"sessionId": session.id, "prompt": prompt}))?;
-    *running = Some(id);
-    Ok(())
+    session.client.request_tracked(
+        "session/prompt",
+        json!({"sessionId": session.id, "prompt": prompt}),
+        &session.prompt_id,
+        before_write,
+    ).await
 }
 
 fn prompt_blocks(text: &str, images: &[PreparedImage]) -> Vec<Value> {

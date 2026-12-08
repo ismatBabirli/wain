@@ -12,7 +12,9 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fmt::Display,
+    future::Future,
     hash::Hash,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -22,6 +24,9 @@ use tokio::{
     time::Duration,
 };
 
+/// A check or log write the writer must finish successfully before it sends a line.
+pub type BeforeWrite = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
 /// What the writer task accepts.
 ///
 /// `Close` exists because dropping a client cannot close stdin: every clone
@@ -29,6 +34,11 @@ use tokio::{
 /// the only way to hand the child an EOF is to say so.
 pub enum Outbound {
     Line(String),
+    PreparedLine {
+        line: String,
+        before_write: BeforeWrite,
+        ready: oneshot::Sender<Result<()>>,
+    },
     Close,
 }
 
@@ -44,10 +54,18 @@ pub fn spawn_writer(mut stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
 
     tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
-            let Outbound::Line(line) = message else {
-                // Falling out of the loop drops `stdin`, which closes it — the
-                // EOF pi ends on.
-                break;
+            let line = match message {
+                Outbound::Line(line) => line,
+                Outbound::PreparedLine { line, before_write, ready } => {
+                    let result = before_write.await;
+                    let accepted = result.is_ok();
+                    let _ = ready.send(result);
+                    if !accepted {
+                        continue;
+                    }
+                    line
+                }
+                Outbound::Close => break,
             };
 
             if stdin.write_all(line.as_bytes()).await.is_err()

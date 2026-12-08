@@ -2137,7 +2137,7 @@ fn turn_boundary(line: &[u8]) -> Option<TurnBoundary> {
     if opens_turn(line) {
         return Some(TurnBoundary::Open);
     }
-    if ![b"\"turn_completed\"".as_slice(), b"\"turn_started\"", b"\"restart_cut\""]
+    if ![b"\"turn_completed\"".as_slice(), b"\"turn_started\"", b"\"queued_turn_handoff\"", b"\"restart_cut\""]
         .iter()
         .any(|needle| line.windows(needle.len()).any(|part| part == *needle))
     {
@@ -2145,7 +2145,9 @@ fn turn_boundary(line: &[u8]) -> Option<TurnBoundary> {
     }
     let event = parse_line::<AgentEvent>(line).filter(|e| e.subagent.is_none())?;
     match event.payload {
-        AgentEventPayload::TurnStarted(_) | AgentEventPayload::RestartCut { .. } => Some(TurnBoundary::Open),
+        AgentEventPayload::TurnStarted(_)
+        | AgentEventPayload::QueuedTurnHandoff
+        | AgentEventPayload::RestartCut { .. } => Some(TurnBoundary::Open),
         payload => completed_turn(&payload).map(TurnBoundary::Closed),
     }
 }

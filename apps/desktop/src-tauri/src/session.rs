@@ -12,6 +12,7 @@ use crate::{
             permissions::{answer_response, decision_response, PendingPermissions, Reply},
         },
         fx::DeferredControls,
+        rpc::BeforeWrite,
         FastMode,
     },
     issues::{self, IssueRef},
@@ -3297,14 +3298,19 @@ impl Transport {
     /// both — the same trap `title_command`'s one match exists to close.
     ///
     /// fx drops `images`: its Codex provider answered `refused` to one on capture.
-    pub async fn open_turn(&self, text: &str, images: &[attachments::PreparedImage]) -> Option<Result<()>> {
+    pub async fn open_turn(
+        &self,
+        text: &str,
+        images: &[attachments::PreparedImage],
+        before_write: Option<BeforeWrite>,
+    ) -> Option<Result<()>> {
         match self {
-            Transport::Fx(session) => Some(crate::harness::fx::start_turn(session, text).await),
+            Transport::Fx(session) => Some(crate::harness::fx::start_turn(session, text, before_write).await),
             Transport::Grok(session) => {
                 Some(crate::harness::grok::start_turn(session, text, images).await)
             }
             Transport::OpenCode(session) => {
-                Some(crate::harness::opencode::start_turn(session, text, images).await)
+                Some(crate::harness::opencode::start_turn(session, text, images, before_write).await)
             }
             _ => None,
         }
@@ -4738,7 +4744,7 @@ async fn deliver_prompt(
             .await
             .context(Undelivered)?;
         if !injected {
-            crate::harness::opencode::start_turn(session, &given, &prepared.images)
+            crate::harness::opencode::start_turn(session, &given, &prepared.images, None)
                 .await
                 .context(Undelivered)?;
         }
@@ -4747,7 +4753,7 @@ async fn deliver_prompt(
     }
     // fx and grok take a prompt as a request that blocks for the turn, so the
     // write is the send and the reader settles the answer.
-    if let Some(sent) = transport.open_turn(&given, &prepared.images).await {
+    if let Some(sent) = transport.open_turn(&given, &prepared.images, None).await {
         sent?;
         handover.sent();
         return Ok((given, true));
@@ -5741,17 +5747,28 @@ async fn flush_one_per_turn(
         }
         publish_queue(session_id, queued, app).await;
 
+        if texts.is_empty() {
+            continue;
+        }
+
         // One prompt, blank-line separated, because one is all fx takes. On
         // success the reservation stands as `InProgress` and the turn is this
         // batch's; on failure every message is already on screen and in the log,
         // so the sentence saying why is the only thing still owing.
-        let mut handover = HandoverGuard { session_id, text: None, ask: false };
-        if !texts.is_empty() {
-            handover.text = take_hidden(session_id).await;
-        }
+        let mut handover = HandoverGuard { session_id, text: take_hidden(session_id).await, ask: false };
         let joined = texts.join("\n\n");
         let given = lead_in_around(handover.text.as_deref(), &joined, joined.starts_with('/'));
-        if let (false, Some(sent)) = (texts.is_empty(), transport.open_turn(&given, &[]).await) {
+        let id = session_id.to_string();
+        let seq_for_log = Arc::clone(seq);
+        // A crash can cut the queued turn before the harness sends its first update.
+        let before_write = Box::pin(async move {
+            let event = AgentEvent::mint(
+                id.clone(), harness, seq_for_log.fetch_add(1, Relaxed), None, None,
+                AgentEventPayload::QueuedTurnHandoff,
+            );
+            append_session_event(&id, event).await
+        });
+        if let Some(sent) = transport.open_turn(&given, &[], Some(before_write)).await {
             match sent {
                 Ok(()) => {
                     handover.sent();
@@ -6192,6 +6209,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             a_successful_pi_compaction_publishes_the_persisted_finish().await;
             an_fx_follow_up_that_never_reaches_the_child_keeps_the_previous_finish().await;
+            an_fx_follow_up_reaching_the_child_is_recovered_before_its_first_update().await;
             return;
         }
         // The store caches its home for the life of the process.
@@ -6246,9 +6264,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn an_fx_follow_up_that_never_reaches_the_child_keeps_the_previous_finish() {
-        let (item, status) = running_finish_fixture(Harness::Fx).await;
-        let transport = Transport::Fx(crate::harness::fx::FxSession::without_writer());
+    async fn finish_with_queued_fx_follow_up(
+        item: &SessionIndexItem,
+        status: &Arc<Mutex<StatusTracker>>,
+        transport: &Transport,
+        sink: &Sink,
+    ) {
         let queued = Arc::new(Mutex::new(vec![QueuedMessage {
             id: Uuid::now_v7().to_string(),
             session_id: item.session_id.clone(),
@@ -6260,24 +6281,74 @@ mod tests {
             origin: None,
         }]));
         let seq = Arc::new(AtomicU64::new(1));
+        let ctx = Ingest {
+            session_id: &item.session_id, harness: Harness::Fx, session_cwd: &item.cwd,
+            status, queued: &queued, flush_seq: &seq, flush_transport: transport,
+        };
+        let completed = AgentEvent::mint(item.session_id.clone(), Harness::Fx, 0, None, None, turn_completed());
+        ingest(&ctx, completed, sink).await;
+    }
+
+    #[cfg(unix)]
+    async fn an_fx_follow_up_that_never_reaches_the_child_keeps_the_previous_finish() {
+        let (item, status) = running_finish_fixture(Harness::Fx).await;
+        let transport = Transport::Fx(crate::harness::fx::FxSession::without_writer());
         let (sent, mut updates) = tokio::sync::mpsc::unbounded_channel();
         let sink = Sink::new(move |event, payload| {
             if event == "session_status" {
                 sent.send(payload).unwrap();
             }
         });
-        let ctx = Ingest {
-            session_id: &item.session_id, harness: Harness::Fx, session_cwd: &item.cwd,
-            status: &status, queued: &queued, flush_seq: &seq, flush_transport: &transport,
-        };
-        let completed = AgentEvent::mint(item.session_id.clone(), Harness::Fx, 0, None, None, turn_completed());
-        ingest(&ctx, completed, &sink).await;
+        finish_with_queued_fx_follow_up(&item, &status, &transport, &sink).await;
         let update = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await.unwrap().unwrap();
         assert_eq!(update["status"], "completed");
         assert_eq!(update["finished"], true);
         let events = crate::store::list_session_events(&item.session_id).await.unwrap();
         assert!(matches!(&events.last().unwrap().payload, AgentEventPayload::Error { message, .. } if message.contains("could not be sent")));
         assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
+
+        // Model a crash before the rejected reservation could return to Completed.
+        set_session_status(&item.session_id, SessionStatus::InProgress).await.unwrap();
+        assert!(crate::store::reset_in_progress_sessions().await.unwrap().is_empty());
+        let recovered = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(recovered.status, SessionStatus::Idle);
+        assert_eq!(recovered.finished, Some(true));
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn an_fx_follow_up_reaching_the_child_is_recovered_before_its_first_update() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (item, status) = running_finish_fixture(Harness::Fx).await;
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let transport = Transport::Fx(crate::harness::fx::FxSession::with_test_writer(child.stdin.take().unwrap()));
+        let mut requests = BufReader::new(child.stdout.take().unwrap()).lines();
+        let sink = Sink::new(|_, _| {});
+        finish_with_queued_fx_follow_up(&item, &status, &transport, &sink).await;
+
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.next_line()).await.unwrap().unwrap().unwrap();
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["method"], "session/prompt");
+        assert_eq!(request["params"]["prompt"][0]["text"], "Follow up");
+
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        let [result, follow_up, handoff] = events.as_slice() else { panic!("unexpected log: {events:?}") };
+        assert_eq!(crate::store::completed_turn(&result.payload), Some(true));
+        assert!(matches!(&follow_up.payload, AgentEventPayload::UserMessage { queued: true, .. }));
+        assert!(matches!(&handoff.payload, AgentEventPayload::QueuedTurnHandoff));
+        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().status, SessionStatus::InProgress);
+
+        let cuts = crate::store::reset_in_progress_sessions().await.unwrap();
+        assert_eq!(cuts, [item.session_id.clone()]);
+        let recovered = get_session_index_item(&item.session_id).await.unwrap().unwrap();
+        assert_eq!(recovered.status, SessionStatus::Idle);
+        assert_eq!(recovered.finished, Some(false));
         crate::store::delete_session(&item.session_id).await.unwrap();
     }
 

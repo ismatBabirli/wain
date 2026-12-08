@@ -241,7 +241,7 @@ impl PiClient {
 
         self.tx
             .send(Outbound::Line(line))
-            .context("pi's stdin writer has stopped")
+            .map_err(|_| anyhow::anyhow!("pi's stdin writer has stopped"))
     }
 
     /// Closes pi's stdin, which is how pi is asked to exit.
