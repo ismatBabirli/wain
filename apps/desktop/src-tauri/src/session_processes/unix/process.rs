@@ -157,6 +157,14 @@ pub(super) fn signal(p: Identity, sid: u32, how: i32) -> bool {
     os::signal(p, sid, how)
 }
 
+/// Whether this host can signal a descendant by its kernel identity.
+pub(super) fn scoped_signals_available() -> bool {
+    #[cfg(target_os = "macos")]
+    return os::audit_signal().is_some();
+    #[cfg(target_os = "linux")]
+    true
+}
+
 #[cfg(target_os = "macos")]
 mod os {
     use super::*;
@@ -340,18 +348,21 @@ mod os {
         }
     }
 
-    fn signal_with_token(token: &mut AuditToken, how: i32) -> bool {
+    pub(super) fn audit_signal() -> Option<SignalWithToken> {
         static SIGNAL: std::sync::OnceLock<Option<SignalWithToken>> = std::sync::OnceLock::new();
-        let signal = SIGNAL.get_or_init(|| {
+        *SIGNAL.get_or_init(|| {
             // SAFETY: declared by libproc.h. An absent symbol means this OS cannot bind the signal.
             let symbol =
                 unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) };
             (!symbol.is_null()).then(|| unsafe {
                 std::mem::transmute::<*mut libc::c_void, SignalWithToken>(symbol)
             })
-        });
+        })
+    }
+
+    fn signal_with_token(token: &mut AuditToken, how: i32) -> bool {
         // SAFETY: the kernel checks the token's PID generation before delivering the signal.
-        signal.is_some_and(|send| unsafe { send(token, how) == 0 })
+        audit_signal().is_some_and(|send| unsafe { send(token, how) == 0 })
     }
 
     pub(super) fn signal(p: Identity, sid: u32, how: i32) -> bool {
@@ -368,6 +379,9 @@ mod os {
 
         #[test]
         fn stale_audit_token_cannot_signal_a_live_pid() {
+            if audit_signal().is_none() {
+                return;
+            }
             let mut child = Command::new("/bin/sleep").arg("2").spawn().unwrap();
             let mut token = audit_token(child.id()).unwrap();
             let mut stale = token;

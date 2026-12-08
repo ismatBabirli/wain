@@ -125,7 +125,9 @@ export async function holdSessionEnd(server: ServerId, end: SessionEnd): Promise
 
 export type SessionEnd = { sessionId: string; created: string; delete: boolean; request: string };
 
-type SessionEndOutcome = { status: "applied"; item: SessionIndexItem | null } | { status: "refused"; message: string };
+type SessionEndOutcome =
+  | { status: "applied"; item: SessionIndexItem | null; cleanupWarning?: string }
+  | { status: "refused"; message: string };
 
 /// Uses the same receipt on the first write and each held retry.
 export async function finishSessionEnd(

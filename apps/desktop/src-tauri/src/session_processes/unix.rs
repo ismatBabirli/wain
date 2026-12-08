@@ -17,6 +17,17 @@ const VERIFY_GRACE: Duration = Duration::from_secs(1);
 // Fx can prewarm a child for a composer that has no index row for 60s.
 const UNINDEXED_GRACE: Duration = Duration::from_secs(120);
 
+#[derive(Debug)]
+pub(crate) struct ScopedSignalsUnavailable;
+
+impl std::fmt::Display for ScopedSignalsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This host cannot safely signal the remaining session processes. Their cleanup is still pending.")
+    }
+}
+
+impl std::error::Error for ScopedSignalsUnavailable {}
+
 /// A random marker inherited only by this launch, corroborated by its OS
 /// session. A nested PTY needs a verified parent chain to enter the record.
 pub(crate) struct Launch {
@@ -128,6 +139,21 @@ impl Scope {
     }
 
     fn clean(&mut self, dir: &Path, agent: Option<Identity>) -> Result<bool> {
+        self.clean_until(
+            dir,
+            agent,
+            process::scoped_signals_available(),
+            TERM_GRACE * 2 + VERIFY_GRACE,
+        )
+    }
+
+    fn clean_until(
+        &mut self,
+        dir: &Path,
+        agent: Option<Identity>,
+        can_signal: bool,
+        timeout: Duration,
+    ) -> Result<bool> {
         if self.boot != boot()? {
             self.remove(dir)?;
             return Ok(true);
@@ -140,9 +166,6 @@ impl Scope {
                 return Ok(false);
             };
             let expires = start.elapsed();
-            if expires >= TERM_GRACE * 2 + VERIFY_GRACE {
-                return Ok(false);
-            }
             if owned.is_empty() {
                 if empty {
                     self.remove(dir)?;
@@ -160,6 +183,13 @@ impl Scope {
                 if let Err(e) = self.save(dir) {
                     eprintln!("[session processes] could not persist observed processes: {e:#}");
                 }
+            }
+            if expires >= timeout {
+                return if can_signal { Ok(false) } else { Err(ScopedSignalsUnavailable.into()) };
+            }
+            if !can_signal {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             for p in owned.iter().copied().filter(|p| Some(*p) != agent) {
                 let shell = self.terminal && p.pid == self.sid;
@@ -394,10 +424,15 @@ pub(crate) async fn clean_pending(id: &str, live_agent: Option<u32>) -> Result<b
         tokio::task::spawn_blocking(move || scope.clean(&dir, agent))
     });
     let mut complete = true;
+    let mut error = None;
     for result in futures_util::future::join_all(tasks).await {
-        complete &= result??;
+        match result.map_err(anyhow::Error::from).and_then(|result| result) {
+            Ok(clean) => complete &= clean,
+            Err(e) if e.is::<ScopedSignalsUnavailable>() => error = Some(e),
+            Err(e) => { error.get_or_insert(e); }
+        }
     }
-    Ok(complete)
+    error.map_or(Ok(complete), Err)
 }
 
 /// Redrives interrupted cleanup on this host, including a restart between
@@ -542,8 +577,52 @@ mod tests {
     }
 
     #[test]
+    fn absent_scoped_signal_leaves_an_owned_listener_pending() {
+        use std::os::unix::process::CommandExt;
+
+        let token = uuid::Uuid::new_v4().to_string();
+        let dir = std::env::temp_dir().join(format!("wain-process-scope-{token}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut command = child("listen", &dir);
+        // SAFETY: setsid changes only the disposable child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let listening = port(&dir);
+        let mut scope = Scope {
+            id: "disposable".into(),
+            root: Some(read(child.id()).unwrap().identity),
+            sid: child.id(),
+            token,
+            boot: boot().unwrap(),
+            terminal: false,
+            nested: false,
+            pending: true,
+            observed: Vec::new(),
+        };
+        scope.save(&dir).unwrap();
+        let result = scope.clean_until(&dir, None, false, Duration::from_millis(200));
+        let retained = read_scope(&scope.path(&dir)).unwrap();
+        let alive = TcpListener::bind((Ipv4Addr::LOCALHOST, listening)).is_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        scope.remove(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.unwrap_err().is::<ScopedSignalsUnavailable>());
+        assert!(alive && retained.pending && retained.observed.contains(&scope.root.unwrap()));
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, listening)).is_ok());
+    }
+
+    #[test]
     fn orphan_cleanup_verifies_the_launch_and_releases_its_port() {
         use std::os::unix::process::CommandExt;
+
+        if !process::scoped_signals_available() {
+            return;
+        }
 
         let token = uuid::Uuid::new_v4().to_string();
         let dir = std::env::temp_dir().join(format!("wain-process-scope-{token}"));
@@ -641,6 +720,10 @@ mod tests {
     #[test]
     fn a_live_nested_pty_can_be_cleaned_after_ownership_is_recorded() {
         use std::os::unix::process::CommandExt;
+
+        if !process::scoped_signals_available() {
+            return;
+        }
 
         let token = uuid::Uuid::new_v4().to_string();
         let dir = std::env::temp_dir().join(format!("wain-process-scope-{token}"));

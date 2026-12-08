@@ -3086,11 +3086,17 @@ impl SessionManager {
                 crate::session_processes::clean_pending(session_id, agent),
             );
             match cleaned {
-                Ok(true) => {}
-                Ok(false) => eprintln!("[session processes] cleanup remains pending for {session_id}"),
-                Err(e) => eprintln!("[session processes] cleanup remains pending for {session_id}: {e:#}"),
+                Ok(true) => killed,
+                Ok(false) => {
+                    eprintln!("[session processes] cleanup remains pending for {session_id}");
+                    killed
+                }
+                Err(e) if e.is::<crate::session_processes::ScopedSignalsUnavailable>() => Err(e),
+                Err(e) => {
+                    eprintln!("[session processes] cleanup remains pending for {session_id}: {e:#}");
+                    killed
+                }
             }
-            killed
         };
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::end_session(session_id).await;

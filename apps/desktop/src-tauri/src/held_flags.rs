@@ -59,8 +59,19 @@ pub struct End {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum EndOutcome {
-    Applied { item: Option<Box<store::SessionIndexItem>> },
+    Applied {
+        item: Option<Box<store::SessionIndexItem>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "cleanupWarning")]
+        cleanup_warning: Option<String>,
+    },
     Refused { message: String },
+}
+
+impl EndOutcome {
+    /// Acknowledges the request after the owner has recorded its effects.
+    pub(crate) fn applied(item: Option<store::SessionIndexItem>) -> Self {
+        Self::Applied { item: item.map(Box::new), cleanup_warning: None }
+    }
 }
 
 /// The file is rewritten whole by the app's calls, the CLI's and the flush.
@@ -473,7 +484,12 @@ mod flush {
                                 Err(e) => Err(e),
                             };
                             match outcome {
-                                Ok(EndOutcome::Applied { item }) => Ok(json!(item)),
+                                Ok(EndOutcome::Applied { item, cleanup_warning }) => {
+                                    if let Some(warning) = cleanup_warning {
+                                        host_refusals.push(format!("{}: {warning}", saved.name));
+                                    }
+                                    Ok(json!(item))
+                                }
                                 Ok(EndOutcome::Refused { message }) => {
                                     let verb = if end.delete { "delete" } else { "archive" };
                                     host_refusals.push(format!("Could not {verb} the task on {}. {message}", saved.name));

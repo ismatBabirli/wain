@@ -1602,30 +1602,25 @@ fn readopt_in(sessions: &mut [SessionIndexItem], root: &str, gone: Option<&str>)
     changed
 }
 
-/// Moves every hidden descendant of `parent_id` to `archived`, answering their
-/// ids. Written without [`set_session_flags`]' reporting: one press settles a
-/// parent, however many hidden children follow it.
-pub async fn archive_hidden_descendants(parent_id: &str, archived: bool) -> Result<Vec<String>> {
-    let ids = hidden_descendants(parent_id).await?;
-    for id in &ids {
-        update_item(id, |item| item.archived = archived).await?;
-    }
-    Ok(ids)
-}
-
 /// Every hidden session below `parent_id`, at any depth: the set that settles
 /// and unsettles with it.
 pub async fn hidden_descendants(parent_id: &str) -> Result<Vec<String>> {
-    let mut ids: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut parent = parent_id.to_string();
-    loop {
-        ids.extend(hidden_children(&parent).await?.into_iter().map(|c| c.session_id));
-        let Some(next) = ids.get(i) else { break };
-        parent = next.clone();
-        i += 1;
+    Ok(hidden_descendants_in(&read_index().await?, parent_id))
+}
+
+fn hidden_descendants_in(items: &[SessionIndexItem], parent: &str) -> Vec<String> {
+    let mut seen = HashSet::from([parent]);
+    let mut queue = std::collections::VecDeque::from([parent]);
+    let mut ids = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        for child in items.iter().filter(|item| item.hidden && tree_parent_in(items, item).is_some_and(|p| p.session_id == parent)) {
+            if seen.insert(child.session_id.as_str()) {
+                queue.push_back(&child.session_id);
+                ids.push(child.session_id.clone());
+            }
+        }
     }
-    Ok(ids)
+    ids
 }
 
 /// The hidden sessions below `parent_id` that its settle leaves open, topmost
@@ -1671,7 +1666,9 @@ pub async fn set_session_flags(
     hidden: Option<bool>,
     aside: Option<bool>,
 ) -> Result<Option<SessionIndexItem>> {
-    write_session_flags(session_id, archived, pinned, hidden, aside, None).await
+    check_archive_allowed(session_id, archived).await?;
+    Ok(write_session_flags(session_id, archived, pinned, hidden, aside, FlagCascade::None, None)
+        .await?.map(|write| write.item))
 }
 
 const HELD_ARCHIVES: &str = "heldArchiveRequests";
@@ -1690,21 +1687,63 @@ impl std::fmt::Display for BotChatArchiveRefused {
 
 impl std::error::Error for BotChatArchiveRefused {}
 
-/// Remembers a dispatched archive after a lost reply or a later unsettle.
-pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> bool {
-    item.unknown.get(HELD_ARCHIVES).and_then(Value::as_array)
-        .is_some_and(|requests| requests.iter().any(|value| value.as_str() == Some(request)))
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ArchiveTarget {
+    pub(crate) id: String,
+    pub(crate) created: String,
 }
 
-/// Writes the flag and its replay receipt in the same index update.
-pub(crate) async fn write_session_flags(
-    session_id: &str,
-    archived: Option<bool>,
-    pinned: Option<bool>,
-    hidden: Option<bool>,
-    aside: Option<bool>,
-    archive_request: Option<&str>,
-) -> Result<Option<SessionIndexItem>> {
+impl From<&SessionIndexItem> for ArchiveTarget {
+    fn from(item: &SessionIndexItem) -> Self {
+        Self { id: item.session_id.clone(), created: item.created.clone() }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ArchiveReceipt {
+    Complete(String),
+    Pending { request: String, targets: Vec<ArchiveTarget> },
+}
+
+/// A completed or interrupted archive is never applied to the flags again.
+pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> Result<Option<ArchiveReceipt>> {
+    let Some(receipt) = item.unknown.get(HELD_ARCHIVES).and_then(Value::as_array)
+        .and_then(|receipts| receipts.iter().find(|value| value.as_str() == Some(request) || value["request"].as_str() == Some(request))) else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_value(receipt.clone())?))
+}
+
+/// Acknowledge the cascade without rewriting the current flags or a replacement entry.
+pub(crate) async fn complete_archive(root: &ArchiveTarget, request: &str) -> Result<()> {
+    edit_item(&root.id, |item| {
+        if item.created == root.created {
+            if let Some(receipt) = item.unknown.get_mut(HELD_ARCHIVES).and_then(Value::as_array_mut)
+                .and_then(|receipts| receipts.iter_mut().find(|value| value["request"].as_str() == Some(request))) {
+                *receipt = Value::String(request.to_owned());
+                return ((), true);
+            }
+        }
+        ((), false)
+    }).await?;
+    Ok(())
+}
+
+pub(crate) enum FlagCascade {
+    None,
+    Hidden,
+    Adopt,
+}
+
+pub(crate) struct FlagWrite {
+    pub(crate) item: SessionIndexItem,
+    pub(crate) targets: Vec<ArchiveTarget>,
+    pub(crate) adopted: Vec<String>,
+}
+
+/// Check this before detaching children in preparation for an archive.
+pub(crate) async fn check_archive_allowed(session_id: &str, archived: Option<bool>) -> Result<()> {
     if archived == Some(true) {
         if let Some(item) = get_session_index_item(session_id).await?.filter(|i| !i.archived) {
             if let Some(bot) = crate::bots::chat_bot(&item).await {
@@ -1712,64 +1751,82 @@ pub(crate) async fn write_session_flags(
             }
         }
     }
-    let written = update_item(session_id, |item| {
-        // Collected here and reported after the write, so a failed write reports
-        // nothing. Only a flag that actually *changed* is an action: the frontend
-        // sends the value it wants rather than a toggle, so setting `pinned: true`
-        // on an already-pinned session is a no-op and not somebody pinning it.
-        let mut actions: Vec<&'static str> = Vec::new();
+    Ok(())
+}
 
-        if let Some(v) = archived {
-            if item.archived != v {
-                actions.push(if v { "settle" } else { "unsettle" });
-            }
-            item.archived = v;
-        }
-        if let Some(request) = archive_request {
-            let requests = item.unknown.entry(HELD_ARCHIVES).or_insert_with(|| Value::Array(Vec::new()));
-            match requests.as_array_mut() {
-                Some(requests) => requests.push(Value::String(request.to_string())),
-                None => *requests = serde_json::json!([request]),
-            }
-        }
-        if let Some(v) = pinned {
-            if item.pinned != v {
-                actions.push(if v { "pin" } else { "unpin" });
-            }
-            item.pinned = v;
-        }
-        if let Some(v) = hidden {
-            item.hidden = v;
-        }
-        if let Some(v) = aside {
-            if item.aside != v {
-                actions.push(if v { "set_aside" } else { "unset_aside" });
-            }
-            item.aside = v;
-            // The sidebar also reads three untouched days as set aside, so taking
-            // one back has to restart that clock or it would stay where it was.
-            if !v {
-                item.modified = now_rfc3339();
-            }
-        }
-
-        // `modified` is otherwise left alone: it orders the list, and flipping a
-        // flag would jump the session to the top of it.
-        (actions, item.clone())
-    })
-    .await?;
-    let Some((actions, updated)) = written else {
+/// Commit the flags, the cascade, and its replay plan as one index replacement.
+pub(crate) async fn write_session_flags(
+    session_id: &str,
+    archived: Option<bool>,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    aside: Option<bool>,
+    cascade: FlagCascade,
+    archive_request: Option<&str>,
+) -> Result<Option<FlagWrite>> {
+    let guard = INDEX_LOCK.lock().await;
+    let mut sessions = read_index().await?;
+    let Some(root) = sessions.iter().position(|item| item.session_id == session_id) else {
         return Ok(None);
     };
+    let item = &mut sessions[root];
+    // Report actual flag changes only after the write has landed.
+    let mut actions = Vec::new();
 
-    // The reader's own vocabulary, not the field's: the row says Settle where
-    // the index says `archived`, and the question being asked of this number is
-    // about the button.
+    if let Some(v) = archived {
+        if item.archived != v {
+            actions.push(if v { "settle" } else { "unsettle" });
+        }
+        item.archived = v;
+    }
+    if let Some(v) = pinned {
+        if item.pinned != v {
+            actions.push(if v { "pin" } else { "unpin" });
+        }
+        item.pinned = v;
+    }
+    if let Some(v) = hidden {
+        item.hidden = v;
+    }
+    if let Some(v) = aside {
+        if item.aside != v {
+            actions.push(if v { "set_aside" } else { "unset_aside" });
+        }
+        item.aside = v;
+        // Bringing it back restarts the clock that can set it aside again.
+        if !v {
+            item.modified = now_rfc3339();
+        }
+    }
+
+    let mut targets = vec![ArchiveTarget::from(&*item)];
+    let adopted = match (archived, cascade) {
+        (Some(archived), FlagCascade::Hidden) => {
+            let ids: HashSet<_> = hidden_descendants_in(&sessions, session_id).into_iter().collect();
+            for child in sessions.iter_mut().filter(|item| ids.contains(&item.session_id)) {
+                child.archived = archived;
+                targets.push(ArchiveTarget::from(&*child));
+            }
+            Vec::new()
+        }
+        (Some(_), FlagCascade::Adopt) => readopt_in(&mut sessions, session_id, None),
+        _ => Vec::new(),
+    };
+    if let Some(request) = archive_request {
+        let receipt = serde_json::to_value(ArchiveReceipt::Pending { request: request.to_owned(), targets: targets.clone() })?;
+        let receipts = sessions[root].unknown.entry(HELD_ARCHIVES).or_insert_with(|| Value::Array(Vec::new()));
+        match receipts.as_array_mut() {
+            Some(receipts) => receipts.push(receipt),
+            None => *receipts = Value::Array(vec![receipt]),
+        }
+    }
+    let item = sessions[root].clone();
+    write_session_index(sessions).await?;
+    drop(guard);
     for action in actions {
         crate::analytics::feature_used(action);
     }
-
-    Ok(Some(updated))
+    Ok(Some(FlagWrite { item, targets, adopted }))
 }
 
 /// Records an issue against a session, answering with the list as written.

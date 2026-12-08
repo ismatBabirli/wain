@@ -2107,7 +2107,10 @@ const setSessionFlags = async (
     const write = async () => {
       if (end) {
         const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside });
-        if (outcome?.status === "applied") return outcome.item;
+        if (outcome?.status === "applied") {
+          if (outcome.cleanupWarning) fail(new Error(outcome.cleanupWarning));
+          return outcome.item;
+        }
         // This host cannot remember the archive if its reply is lost.
         end = undefined;
         if (outcome?.status === "refused") throw new Error(outcome.message);
