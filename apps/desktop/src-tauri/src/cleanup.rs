@@ -9,6 +9,7 @@
 //! the tree. Age alone never makes anything eligible.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
@@ -577,6 +578,21 @@ async fn git_out(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Git's configured hooks are independent of its hook directory.
+async fn configured_hook_overrides(cwd: &Path) -> Result<BTreeSet<String>> {
+    let output = storage_git(cwd)?.args(["config", "--includes", "--null", "--name-only", "--get-regexp", r"^hook\..*\.command$"])
+        .kill_on_drop(true).output().await?;
+    if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    anyhow::ensure!(output.status.success(), "Could not check the repository's configured hooks");
+    String::from_utf8(output.stdout)?.split_terminator('\0').map(|key| {
+        let hook = key.strip_suffix(".command").filter(|name| name.starts_with("hook.") && !name.contains('='))
+            .ok_or_else(|| anyhow::anyhow!("Could not disable a configured repository hook"))?;
+        Ok(format!("{hook}.enabled=false"))
+    }).collect()
+}
+
 #[derive(Default)]
 struct WorktreeRecord {
     path: PathBuf,
@@ -1012,13 +1028,19 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
 async fn remove_checked_worktree(project: &Path, worktree: &CleanupItem, reading: &Reading) -> Result<()> {
     let path = worktree.path.as_str();
     let tree = Path::new(path);
+    let (tree_hooks, project_hooks) = tokio::select! {
+        biased;
+        _ = SCANS.removal_cancelled() => anyhow::bail!("Cleanup stopped for Wain shutdown"),
+        hooks = async { tokio::try_join!(configured_hook_overrides(tree), configured_hook_overrides(project)) } => hooks?,
+    };
     let mut remove = storage_git(project)?;
-    remove.args(["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", path])
+    remove.args(tree_hooks.union(&project_hooks).flat_map(|hook| ["-c", hook.as_str()]))
+        .args(["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", path])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     let lock = tokio::select! {
         biased;
         _ = SCANS.removal_cancelled() => anyhow::bail!("Cleanup stopped for Wain shutdown"),
-        lock = HeadLock::acquire(tree, &reading.head) => lock?,
+        lock = HeadLock::acquire(tree, &reading.head, &tree_hooks) => lock?,
     };
     let result = if same_directory(worktree) {
         match remove.spawn() {
@@ -1059,11 +1081,12 @@ struct HeadLock {
 }
 
 impl HeadLock {
-    async fn acquire(tree: &Path, head: &str) -> Result<Self> {
+    async fn acquire(tree: &Path, head: &str, hooks: &BTreeSet<String>) -> Result<Self> {
         anyhow::ensure!(matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Git did not report a valid HEAD");
         // Git locks the active ref backend and releases the transaction when stdin closes.
         let mut child = storage_git(tree)?
+            .args(hooks.iter().flat_map(|hook| ["-c", hook.as_str()]))
             .args(["update-ref", "--no-deref", "--stdin"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn()?;
@@ -1309,7 +1332,7 @@ mod tests {
         let tree = root.join("detached");
         git_out(&root, &["worktree", "add", "--detach", tree.to_str().unwrap()]).await.unwrap();
         let head = git_out(&tree, &["rev-parse", "--verify", "HEAD"]).await.unwrap();
-        let lock = HeadLock::acquire(&tree, head.trim()).await.unwrap();
+        let lock = HeadLock::acquire(&tree, head.trim(), &BTreeSet::new()).await.unwrap();
         assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "blocked"]).await.is_err());
         lock.release().await;
         assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "unlocked"]).await.is_ok());
@@ -1458,11 +1481,15 @@ mod tests {
             std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(run(&["config", "core.hooksPath", hooks.to_str().unwrap()]).status.success());
+            assert!(run(&["config", "hook.storage-test.event", "reference-transaction"]).status.success());
+            assert!(run(&["config", "hook.storage-test.command", hook.to_str().unwrap()]).status.success());
         }
-        let lock = HeadLock::acquire(&tree, head.trim()).await.unwrap();
-        assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "detached"]).await.is_err());
+        let hooks = configured_hook_overrides(&tree).await.unwrap();
+        let lock = HeadLock::acquire(&tree, head.trim(), &hooks).await.unwrap();
+        let commit = ["-c", "hook.storage-test.enabled=false", "commit", "--allow-empty", "-m", "detached"];
+        assert!(git_out(&tree, &commit).await.is_err());
         lock.release().await;
-        assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "detached"]).await.is_ok());
+        assert!(git_out(&tree, &commit).await.is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
