@@ -156,3 +156,130 @@ test("release follows durable draft and queue references on both attachment owne
   cold.scheduleCloudAttachmentReclaim();
   await vi.waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith("release_cloud_attachments", { snapshotIds: [remoteId] }, scope.server));
 });
+
+test("a cold background poll reconciles connected queues in order and releases only confirmed copies", async () => {
+  const first = await import("./cloudPause");
+  const transport = await import("./transport");
+  const attachments = [{ path: "/tmp/draft.txt", name: "draft.txt", mimeType: null, size: 12, isImage: false, preview: null }];
+  const capture = vi.spyOn(transport, "invoke").mockImplementation(
+    async (_cmd, args) => `/snapshots/${args?.snapshotId}/draft.txt` as never,
+  );
+  const storeQueued = async (server: string, session: string, id: string) => {
+    const scope = { server, session, replyId: id };
+    const draft = { id, text: id, attachments, phase: "sending" as const };
+    first.writeCloudReply(server, session, draft);
+    const attachmentPayload = await first.bindCloudReplyAttachments(scope, attachments);
+    const deliveryAttachments = await first.bindCloudReplyDelivery(scope, server, ["/uploaded/draft.txt"], [attachmentPayload[0]!]);
+    const queued = { ...draft, attachmentPayload, deliveryAttachments };
+    first.updateQueuedCloudReply(server, session, id, queued);
+    first.writeCloudReply(server, session);
+    return queued;
+  };
+  await storeQueued("machine", "background-task", "first");
+  const uncertain = await storeQueued("machine", "background-task", "second");
+  const offline = await storeQueued("offline", "another-task", "third");
+  const [localId, remoteId] = capture.mock.calls.map(([, args]) => args?.snapshotId);
+
+  vi.resetModules();
+  const cold = await import("./cloudPause");
+  const coldTransport = await import("./transport");
+  const delivered = { snapshot: null, queued: null, issues: [] };
+  let confirmFirst!: (status: typeof delivered) => void;
+  const confirmation = new Promise<typeof delivered>((resolve) => { confirmFirst = resolve; });
+  const rpc = vi.spyOn(coldTransport, "invoke").mockImplementation(async (cmd, args) => {
+    if (cmd !== "cloud_task_message_status") return undefined as never;
+    return (args?.messageId === "first" ? await confirmation : { ...delivered, uncertain: true }) as never;
+  });
+  const stop = cold.watchCloudReplyQueues(new Set(["machine"]), vi.fn());
+  try {
+    expect(rpc.mock.calls.map(([cmd, args, owner]) => [cmd, args, owner])).toEqual([
+      ["cloud_task_message_status", { sessionId: "background-task", messageId: "first" }, "machine"],
+    ]);
+    expect(cold.queuedCloudReplies("machine", "background-task").map((reply) => reply.id)).toEqual(["first", "second"]);
+    confirmFirst(delivered);
+    await vi.waitFor(() => {
+      expect(cold.failedCloudReplies("machine", "background-task")).toEqual([{ ...uncertain, phase: "send_failed" }]);
+      expect(rpc.mock.calls.filter(([cmd]) => cmd === "release_cloud_attachments")).toEqual([
+        ["release_cloud_attachments", { snapshotIds: [localId] }, "local"],
+        ["release_cloud_attachments", { snapshotIds: [remoteId] }, "machine"],
+      ]);
+    });
+    expect(cold.queuedCloudReplies("offline", "another-task")).toEqual([offline]);
+    expect(rpc.mock.calls.filter(([cmd]) => cmd === "cloud_task_message_status").map(([, args]) => args?.messageId)).toEqual(["first", "second"]);
+  } finally {
+    stop();
+  }
+});
+
+test("queue status waits for the live send to clear its active draft", async () => {
+  const cloud = await import("./cloudPause");
+  const reply = {
+    id: "reply", text: "Keep this until the handoff", attachments: [], phase: "dispatching" as const,
+  };
+  cloud.writeCloudReply("machine", "task", reply);
+  cloud.updateQueuedCloudReply("machine", "task", reply.id, reply);
+  expect(cloud.reconcileQueuedCloudReply("machine", "task", reply, null)).toBe(false);
+  expect(cloud.queuedCloudReplies("machine", "task")).toEqual([reply]);
+
+  cloud.writeCloudReply("machine", "task");
+  expect(cloud.reconcileQueuedCloudReply("machine", "task", reply, null)).toBe(true);
+  expect(cloud.failedCloudReplies("machine", "task")).toEqual([{ ...reply, phase: "send_failed" }]);
+});
+
+test("a stalled status read cannot block later polls for another connected task", async () => {
+  vi.useFakeTimers();
+  const cloud = await import("./cloudPause");
+  const transport = await import("./transport");
+  const reply = { id: "reply", text: "Keep this until the handoff", attachments: [], phase: "sending" as const };
+  const delivered = { snapshot: null, queued: null, issues: [] };
+  let finishSlow!: (status: typeof delivered) => void;
+  const slow = new Promise<typeof delivered>((resolve) => { finishSlow = resolve; });
+  let otherReads = 0;
+  const rpc = vi.spyOn(transport, "invoke").mockImplementation(async (_cmd, _args, owner) => {
+    if (owner === "slow") return await slow as never;
+    if (++otherReads === 1) throw new Error("Connection dropped");
+    return delivered as never;
+  });
+  cloud.updateQueuedCloudReply("slow", "task", reply.id, reply);
+  cloud.updateQueuedCloudReply("ready", "task", reply.id, reply);
+  const stop = cloud.watchCloudReplyQueues(new Set(["slow", "ready"]), vi.fn());
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cloud.queuedCloudReplies("ready", "task")).toEqual([reply]);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(cloud.queuedCloudReplies("ready", "task")).toEqual([]);
+    expect(rpc.mock.calls.filter(([, , owner]) => owner === "slow")).toHaveLength(1);
+  } finally {
+    stop();
+    finishSlow(delivered);
+    await Promise.resolve();
+    vi.useRealTimers();
+  }
+});
+
+test("reconnect remembers a follow-up pass when a release is still in flight", async () => {
+  const cloud = await import("./cloudPause");
+  const transport = await import("./transport");
+  let rejectRelease!: (error: Error) => void;
+  const inFlight = new Promise<never>((_, reject) => { rejectRelease = reject; });
+  const rpc = vi.spyOn(transport, "invoke")
+    .mockResolvedValueOnce("/snapshot/pending.txt")
+    .mockReturnValueOnce(inFlight)
+    .mockResolvedValueOnce(undefined);
+  const scope = { server: "machine", session: "task", replyId: "pending" };
+  cloud.writeCloudReply(scope.server, scope.session, { id: scope.replyId, text: "Pending", attachments: [], phase: "sending" });
+  await cloud.bindCloudReplyDelivery(scope, scope.server, ["/upload/pending.txt"], ["/local/pending.txt"]);
+  const snapshotId = rpc.mock.calls[0][1]?.snapshotId;
+  rpc.mockClear();
+
+  cloud.discardCloudReplies(scope.server, scope.session);
+  await vi.waitFor(() => expect(rpc).toHaveBeenCalledExactlyOnceWith("release_cloud_attachments", { snapshotIds: [snapshotId] }, scope.server));
+  cloud.scheduleCloudAttachmentReclaim();
+  await Promise.resolve();
+  expect(rpc).toHaveBeenCalledTimes(1);
+
+  rejectRelease(new Error("The previous connection closed"));
+  await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(2));
+  expect(rpc).toHaveBeenLastCalledWith("release_cloud_attachments", { snapshotIds: [snapshotId] }, scope.server);
+  expect(localStorage.length).toBe(0);
+});

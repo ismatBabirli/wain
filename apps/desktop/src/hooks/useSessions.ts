@@ -70,7 +70,7 @@ import { forgetTranscript, keepTranscript, takeTranscript } from "@/lib/keptTran
 import { playNotification } from "@/lib/sound";
 import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KEY, SPACE_KEY, SPACE_LIST_KEY, SPACE_MIGRATED_KEY } from "@/lib/space";
 import { FIRST_MOUNT } from "@/lib/turnWindow";
-import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
+import { forget, stopWaiting, upload, uploadCloudReply, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
 import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, DismissedPr, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, PullRequest, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, WorkStatus } from "../types/events";
 
@@ -1316,7 +1316,11 @@ const handleSendMsg = async (
             throw wokenBySend(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
         }
-        return remote ? Promise.all(payloadPaths.map((path, index) => upload(server, path, attachments[index].size))) : payloadPaths;
+        if (!remote) return payloadPaths;
+        const files = payloadPaths.map((path, index) => ({ path, size: attachments[index].size }));
+        return cloudReply
+          ? uploadCloudReply(server, files, (uploaded) => cloudReply.pinDelivery(server, uploaded, payloadPaths))
+          : Promise.all(files.map(({ path, size }) => upload(server, path, size)));
       })();
       const settled = gate.then(
         () => {},
@@ -1325,8 +1329,7 @@ const handleSendMsg = async (
       uploadsAhead.set(sessionId, settled);
       try {
         sentPaths = await gate;
-        if (remote && cloudReply) sentPaths = await cloudReply.pinDelivery(server, sentPaths, payloadPaths);
-        if (remote) forget(server, payloadPaths);
+        if (remote && !cloudReply) forget(server, payloadPaths);
       } finally {
         stopWaiting(provisional);
         if (uploadsAhead.get(sessionId) === settled) uploadsAhead.delete(sessionId);

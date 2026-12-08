@@ -11,7 +11,7 @@ vi.mock("@/lib/transport", () => ({
   listen: () => Promise.resolve(() => {}),
 }));
 
-import { forget, keepUploading, MAX_UPLOAD_BYTES, upload } from "@/lib/uploads";
+import { forget, keepUploading, MAX_UPLOAD_BYTES, upload, uploadCloudReply } from "@/lib/uploads";
 
 describe("upload", () => {
   it("sends a file once, and again only after it failed", async () => {
@@ -43,6 +43,25 @@ describe("upload", () => {
     await expect(upload("vps", "/b.txt", 10)).resolves.toBe("/srv/1/b.txt");
     forget("vps", ["/b.txt"]);
     await expect(upload("vps", "/b.txt", 10)).resolves.toBe("/srv/2/b.txt");
+  });
+
+  it("retries an expired remote pin by uploading the same frozen source", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce("/srv/expired/evidence.txt").mockResolvedValueOnce("/srv/fresh/evidence.txt");
+    const files = [{ path: "/draft-snapshots/message/evidence.txt", size: 10 }];
+    const pin = vi.fn<(paths: string[]) => Promise<string[]>>()
+      .mockRejectedValueOnce(new Error("The temporary upload expired"))
+      .mockResolvedValueOnce(["wain://vps/frozen/message/evidence.txt"]);
+
+    await expect(uploadCloudReply("vps", files, pin)).rejects.toThrow("expired");
+    await expect(uploadCloudReply("vps", files, pin)).resolves.toEqual(["wain://vps/frozen/message/evidence.txt"]);
+    expect(pin.mock.calls).toEqual([[["/srv/expired/evidence.txt"]], [["/srv/fresh/evidence.txt"]]]);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    for (const [command, args, routedTo] of invoke.mock.calls) {
+      expect(command).toBe("upload_attachment");
+      expect(args).toMatchObject({ server: "vps", path: files[0].path });
+      expect(routedTo).toBe("local");
+    }
   });
 
   it("lets a forgotten transfer's late failure say nothing about its replacement", async () => {

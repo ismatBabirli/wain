@@ -218,7 +218,7 @@ import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { bindCloudReplyAttachments, bindCloudReplyDelivery, failedCloudReplies, finishCloudReplyAttachments, isCloudReplyInFlight, matchesCloudReply, queuedCloudReplies, readCloudReply, reconcileQueuedCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, type CloudMessageStatus, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
+import { bindCloudReplyAttachments, bindCloudReplyDelivery, failedCloudReplies, finishCloudReplyAttachments, isCloudReplyInFlight, matchesCloudReply, readCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, watchCloudReplyQueues, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -235,7 +235,7 @@ import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoa
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
 import { checkoutsOf, cloneStandIns, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
-import { pickable, remoteServers, serverConnected, serverName, shownOffline, startServers, useServers } from "@/lib/servers";
+import { pickable, remoteServers, serverConnected, serverName, shownOffline, startServers, useLocalServer, useServers } from "@/lib/servers";
 import { notePrMerged, prMergedNoted } from "@/lib/signInNudge";
 import { canTagFrom } from "@/lib/sessionTag";
 import { useReachableSessions } from "@/hooks/useReachableSessions";
@@ -2749,7 +2749,6 @@ function App() {
   // resolves against the same directory for the same reason, and off the same
   // expression so the two can't answer for different trees.
   const composerCwd = selectedSession?.cwd ?? projectPath;
-  const cloudConnected = allServers.some((server) => server.id === activeServer && server.status === "connected");
   useEffect(() => {
     if (!selectedSessionId) return;
     const pending = failedCloudReplies(activeServer, selectedSessionId)[0];
@@ -2760,25 +2759,6 @@ function App() {
       restoreAttachments(tray, pending.attachments);
     }
   }, [activeServer, selectedSessionId, composerCwd, cloudReplyRevision]);
-  useEffect(() => {
-    if (!selectedSessionId || !cloudConnected || !queuedCloudReplies(activeServer, selectedSessionId).length) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      for (const reply of queuedCloudReplies(activeServer, selectedSessionId)) {
-        const outcome = await invoke<CloudMessageStatus | null>("cloud_task_message_status", {
-          sessionId: selectedSessionId, messageId: reply.id,
-        }, activeServer).catch(() => undefined);
-        if (!live) return;
-        if (outcome !== undefined && reconcileQueuedCloudReply(activeServer, selectedSessionId, reply, outcome)) {
-          cloudReplyChanged((n) => n + 1);
-        }
-      }
-      if (live && queuedCloudReplies(activeServer, selectedSessionId).length) timer = setTimeout(poll, 2500);
-    };
-    void poll();
-    return () => { live = false; clearTimeout(timer); };
-  }, [activeServer, selectedSessionId, cloudConnected, cloudReplyRevision]);
   // What the `&` picker offers: the space's sessions in the repo this composer
   // is aimed at. The **space** is the same outer scope `visibleSessions` takes,
   // and for the same reason — a session another space is running must not be
@@ -4516,11 +4496,17 @@ function App() {
   // down is still known by the account it used.
   useMergeAccess();
   const connectedKey = allServers.flatMap((s) => (s.status === "connected" ? [s.id] : [])).join("\n");
+  const localConnected = useLocalServer()?.status === "connected";
   useEffect(() => {
     readLogin(LOCAL);
     for (const id of connectedKey ? connectedKey.split("\n") : []) readLogin(id);
   }, [connectedKey]);
-  useEffect(scheduleCloudAttachmentReclaim, [connectedKey]);
+  useEffect(scheduleCloudAttachmentReclaim, [connectedKey, localConnected]);
+  useEffect(() => {
+    const connected = new Set(connectedKey ? connectedKey.split("\n") : []);
+    if (localConnected) connected.add(LOCAL);
+    return watchCloudReplyQueues(connected, () => cloudReplyChanged((n) => n + 1));
+  }, [connectedKey, localConnected]);
   /// Why Merge is not offered for a task on `server` whose PR is at `url`,
   /// merged through `via`: only a task whose machine is down merges as another
   /// machine's `gh` — This Mac's from a row, the chat's server's from a card.

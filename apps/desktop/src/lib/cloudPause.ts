@@ -18,15 +18,18 @@ export type PendingCloudReply = {
 export type CloudMessageStatus = SendOutcome & { uncertain?: boolean };
 
 const cloudReplies = new Map<string, PendingCloudReply>();
+const queueChanged = channel<void>();
+const replyPrefix = "wain.cloudReply.";
+const queueSuffix = ".queued";
 
 type CloudReplyScope = { server: ServerId; session: string; replyId: string };
 type CloudSnapshot = CloudReplyScope & { owner: ServerId; snapshotId: string };
 const snapshotPrefix = "wain.cloudReplySnapshot.";
-const releasingSnapshots = new Set<string>();
+const releasePasses = new Map<ServerId, boolean>();
 let reclaimScheduled = false;
 
 function replyKey(server: ServerId, session: string) {
-  return `wain.cloudReply.${JSON.stringify([server, session])}`;
+  return replyPrefix + JSON.stringify([server, session]);
 }
 
 function cloudSnapshots(): CloudSnapshot[] {
@@ -50,10 +53,10 @@ export function scheduleCloudAttachmentReclaim() {
   });
 }
 
-async function reclaimCloudAttachments() {
+async function reclaimCloudAttachments(onlyOwner?: ServerId) {
   const eligible = new Map<ServerId, string[]>();
   for (const { server, session, replyId, owner, snapshotId } of cloudSnapshots()) {
-    if (releasingSnapshots.has(snapshotId)) continue;
+    if (onlyOwner !== undefined && owner !== onlyOwner) continue;
     const key = replyKey(server, session);
     const active = localStorage.getItem(key);
     const failed = localStorage.getItem(`${key}.failed`);
@@ -61,19 +64,25 @@ async function reclaimCloudAttachments() {
       queuedCloudReplies(server, session).some((reply) => reply.id === replyId) ||
       (failed && (JSON.parse(failed) as PendingCloudReply[]).some((reply) => reply.id === replyId));
     if (referenced) continue;
+    if (releasePasses.has(owner)) {
+      releasePasses.set(owner, true);
+      continue;
+    }
     let ids = eligible.get(owner);
     if (!ids) eligible.set(owner, ids = []);
     ids.push(snapshotId);
-    releasingSnapshots.add(snapshotId);
   }
   await Promise.all([...eligible].map(async ([owner, snapshotIds]) => {
+    releasePasses.set(owner, false);
     try {
       await invoke("release_cloud_attachments", { snapshotIds }, owner);
       for (const id of snapshotIds) localStorage.removeItem(snapshotPrefix + id);
     } catch {
       // A disconnected owner can release the snapshots the next time it connects.
     } finally {
-      for (const id of snapshotIds) releasingSnapshots.delete(id);
+      const pendingPass = releasePasses.get(owner);
+      releasePasses.delete(owner);
+      if (pendingPass) void reclaimCloudAttachments(owner);
     }
   }));
 }
@@ -83,9 +92,10 @@ export function discardCloudReplies(server: ServerId, session: string) {
   const key = replyKey(server, session);
   cloudReplies.delete(key);
   localStorage.removeItem(key);
-  localStorage.removeItem(`${key}.queued`);
+  localStorage.removeItem(key + queueSuffix);
   localStorage.removeItem(`${key}.failed`);
   scheduleCloudAttachmentReclaim();
+  queueChanged.emit();
 }
 
 /// A restart leaves an interrupted reply ready to reconcile with the same message ID.
@@ -125,17 +135,18 @@ export function writeCloudReply(server: ServerId, session: string, reply?: Pendi
 
 /// Queue admission keeps the payload until the matching handoff has finished.
 export function queuedCloudReplies(server: ServerId, session: string): PendingCloudReply[] {
-  const stored = localStorage.getItem(`${replyKey(server, session)}.queued`);
+  const stored = localStorage.getItem(replyKey(server, session) + queueSuffix);
   return stored ? JSON.parse(stored) : [];
 }
 
 export function updateQueuedCloudReply(server: ServerId, session: string, id: string, reply?: PendingCloudReply) {
-  const key = `${replyKey(server, session)}.queued`;
+  const key = replyKey(server, session) + queueSuffix;
   const all = queuedCloudReplies(server, session).filter((message) => message.id !== id);
   if (reply) all.push({ ...reply, attachments: reply.attachments.map((file) => ({ ...file, preview: null })) });
   if (all.length) localStorage.setItem(key, JSON.stringify(all));
   else localStorage.removeItem(key);
   scheduleCloudAttachmentReclaim();
+  queueChanged.emit();
 }
 
 export function failedCloudReplies(server: ServerId, session: string): PendingCloudReply[] {
@@ -216,16 +227,67 @@ export async function bindCloudReplyDelivery(scope: CloudReplyScope, server: Ser
 export function reconcileQueuedCloudReply(server: ServerId, session: string, reply: PendingCloudReply, status: CloudMessageStatus | null) {
   // Cancel can remove the local record while the status read is out.
   if (status?.queued || !queuedCloudReplies(server, session).some((item) => item.id === reply.id)) return false;
+  const active = storedCloudReply(server, session);
+  // A live send still has to clear its active draft after it saves queue admission.
+  if (active?.id === reply.id && isCloudReplyInFlight(active.phase)) return false;
   const delivered = status !== null && !status.uncertain;
   if (!delivered) updateFailedCloudReply(server, session, reply.id, { ...reply, phase: "send_failed" });
   else updateFailedCloudReply(server, session, reply.id);
-  const active = storedCloudReply(server, session);
-  if (active?.id === reply.id && !isCloudReplyInFlight(active.phase)) writeCloudReply(server, session);
+  if (active?.id === reply.id) writeCloudReply(server, session);
   if (delivered && !storedCloudReply(server, session) && reply.phase === "wake_failed") {
     writeCloudReply(server, session, { ...reply, phase: "sent" });
   }
   updateQueuedCloudReply(server, session, reply.id);
   return true;
+}
+
+function connectedCloudQueues(connected: ReadonlySet<ServerId>): [ServerId, string][] {
+  const queues: [ServerId, string][] = [];
+  for (let index = 0; index < localStorage.length; index++) {
+    const key = localStorage.key(index);
+    if (!key?.startsWith(replyPrefix) || !key.endsWith(queueSuffix)) continue;
+    const [server, session]: [ServerId, string] = JSON.parse(key.slice(replyPrefix.length, -queueSuffix.length));
+    if (connected.has(server)) queues.push([server, session]);
+  }
+  return queues;
+}
+
+/// Checks saved queues for connected machines, including tasks the reader has not opened.
+export function watchCloudReplyQueues(connected: ReadonlySet<ServerId>, changed: () => void) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const polling = new Set<string>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pollQueue = async (server: ServerId, session: string) => {
+    for (const reply of queuedCloudReplies(server, session)) {
+      if (signal.aborted) return;
+      const status = await invoke<CloudMessageStatus | null>("cloud_task_message_status", {
+        sessionId: session, messageId: reply.id,
+      }, server, signal).catch(() => undefined);
+      if (!signal.aborted && status !== undefined && reconcileQueuedCloudReply(server, session, reply, status)) changed();
+    }
+  };
+  const poll = () => {
+    timer = undefined;
+    const queues = connectedCloudQueues(connected);
+    if (!queues.length) return;
+    timer = setTimeout(poll, 2500);
+    for (const [server, session] of queues) {
+      const key = replyKey(server, session);
+      if (polling.has(key)) continue;
+      polling.add(key);
+      void pollQueue(server, session).finally(() => polling.delete(key));
+    }
+  };
+  const unsubscribe = queueChanged.subscribe(() => {
+    if (timer === undefined) poll();
+  });
+  poll();
+  return () => {
+    unsubscribe();
+    controller.abort();
+    clearTimeout(timer);
+  };
 }
 
 const pauseChanged = channel<{ server: ServerId; phase: PausePhase }>();
