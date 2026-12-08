@@ -711,7 +711,6 @@ private fun StateLine(server: Server) {
 private fun StatusCard(id: String, scan: () -> Unit) {
     val store = LocalStore.current
     val updating = store.serverUpdates.updating(id)
-    val updateError = store.serverUpdates.error(id)
     val health = store.health(id)
     val w = store.connection(id)?.welcome
     val newer = Releases.newer(w)
@@ -729,7 +728,7 @@ private fun StatusCard(id: String, scan: () -> Unit) {
             if (w.macApp) Text("$newer is out. Update Wain on that Mac.")
             else {
                 Text(if (updating) "Updating. It restarts once no turn is running." else "$newer is out. It restarts once no turn is running.")
-                updateError?.let { Text(sentence(it), color = Wain.destructive) }
+                store.serverUpdates.error(id, newer)?.let { Text(sentence(it), color = Wain.destructive) }
             }
         }) {
             if (!w.macApp) Pill("Update", enabled = !updating) { store.serverUpdates.start(id, newer) }

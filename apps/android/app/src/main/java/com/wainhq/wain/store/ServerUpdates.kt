@@ -22,14 +22,15 @@ private const val RESTART_TIMEOUT_MS = 30 * 60_000L
 class ServerUpdates(private val store: Store) {
     private sealed interface State {
         data class Running(val job: Job) : State
-        data class Failed(val message: String) : State
+        data class Failed(val release: String, val message: String) : State
     }
 
     private val states = mutableStateMapOf<String, State>()
 
     fun updating(id: String): Boolean = states[id] is State.Running
 
-    fun error(id: String): String? = (states[id] as? State.Failed)?.message
+    fun error(id: String, offered: String): String? =
+        (states[id] as? State.Failed)?.takeIf { it.release == offered }?.message
 
     fun start(id: String, expected: String) {
         if (updating(id) || store.serverState[id] != ConnState.Connected) return
@@ -64,7 +65,7 @@ class ServerUpdates(private val store: Store) {
                     "${reason.trimEnd('.')}. Try again."
                 }
             }
-            if (error == null) states.remove(id) else states[id] = State.Failed(error)
+            if (error == null) states.remove(id) else states[id] = State.Failed(expected, error)
         }
         states[id] = State.Running(job)
         job.start()
