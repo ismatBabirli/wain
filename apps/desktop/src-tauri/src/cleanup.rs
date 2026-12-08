@@ -581,6 +581,8 @@ async fn git_out(cwd: &Path, args: &[&str]) -> Result<String> {
 /// Git's configured hooks are independent of its hook directory.
 async fn configured_hook_overrides(cwd: &Path) -> Result<BTreeSet<String>> {
     let output = storage_git(cwd)?.args(["config", "--includes", "--null", "--name-only", "--get-regexp", r"^hook\..*\.command$"])
+        // Only the config subcommand honors GIT_CONFIG. Discover the transaction's real config.
+        .env_remove("GIT_CONFIG")
         .kill_on_drop(true).output().await?;
     if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
         return Ok(BTreeSet::new());
@@ -1428,7 +1430,8 @@ mod tests {
     async fn age_alone_never_makes_a_worktree_removable() {
         let dir = std::env::temp_dir().join(format!("wain-cleanup-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap();
+        let run = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&dir)
+            .env_remove("GIT_CONFIG").output().unwrap();
         run(&["init", "-q", "-b", "main"]);
         run(&["config", "user.email", "t@t"]);
         run(&["config", "user.name", "t"]);
@@ -1485,6 +1488,8 @@ mod tests {
             assert!(run(&["config", "hook.storage-test.command", hook.to_str().unwrap()]).status.success());
         }
         let hooks = configured_hook_overrides(&tree).await.unwrap();
+        #[cfg(unix)]
+        assert!(hooks.contains("hook.storage-test.enabled=false"));
         let lock = HeadLock::acquire(&tree, head.trim(), &hooks).await.unwrap();
         let commit = ["-c", "hook.storage-test.enabled=false", "commit", "--allow-empty", "-m", "detached"];
         assert!(git_out(&tree, &commit).await.is_err());
