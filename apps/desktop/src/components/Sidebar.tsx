@@ -21,9 +21,9 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
-import Orb from "@/components/Orb";
+import Orb, { BotWorkingOrb } from "@/components/Orb";
 import BotAvatar from "@/components/BotAvatar";
-import { BotWorkingHalo, CollapsedBotStrip, fadeBotRoster } from "@/components/CollapsedBotStrip";
+import { CollapsedBotStrip, fadeBotRoster } from "@/components/CollapsedBotStrip";
 import ChatNotifyMark from "@/components/ChatNotifyMark";
 import { MoveToSpace } from "@/components/BotSpacePicker";
 import { TypingDots } from "@/components/chat/BotTranscript";
@@ -2148,7 +2148,6 @@ function botState(
     status,
     asking,
     unread: status === "completed" || (!!session && unreadWorking.has(session.sessionId)),
-    working: status === "in_progress" && !asking,
   };
 }
 
@@ -2202,7 +2201,7 @@ function BotList({ bots, spaces, onMoveToSpace, ...props }: BotListProps & {
       modified={session?.modified}
       {...state}
       asking={compact ? props.botStripActivity.waiting.has(bot.path) : state.asking}
-      stripRunning={compact && props.botStripActivity.running.has(bot.path)}
+      working={props.botStripActivity.running.has(bot.path)}
       active={(!!session && session.sessionId === selectedSessionId) || bot.id === newBotId}
       onOpen={() => onOpenBot?.(bot)}
       onDelete={() => onDeleteBot?.(bot)}
@@ -2316,7 +2315,7 @@ function BotRow({
   onMoveToSpace,
   iconOnly = false,
   compact = false,
-  stripRunning = false,
+  working,
   onDragStart,
   transform,
   held = false,
@@ -2328,7 +2327,7 @@ function BotRow({
   /// The rail: the face alone, the name in a tooltip.
   iconOnly?: boolean;
   compact?: boolean;
-  stripRunning?: boolean;
+  working: boolean;
   /// The list's reorder: a press dragged past the dead zone.
   onDragStart?: (e: React.PointerEvent<HTMLElement>) => void;
   transform?: string;
@@ -2397,7 +2396,7 @@ function BotRow({
           }}
           data-bot-slot
           style={transform ? { transform } : undefined}
-          aria-label={iconOnly ? [bot.name, asking ? "Waiting for you" : unread ? `${preview?.replies || 1} unread` : null, stripRunning ? "Working" : null].filter(Boolean).join(", ") : undefined}
+          aria-label={iconOnly ? [bot.name, asking ? "Waiting for you" : unread ? `${preview?.replies || 1} unread` : null, working ? "Working" : null].filter(Boolean).join(", ") : undefined}
           className={cn(
             "group relative flex w-full cursor-pointer touch-none items-center gap-2 rounded-md text-left",
             // One height both ways, so a snap never moves the rows under it.
@@ -2417,9 +2416,9 @@ function BotRow({
         >
           {compact && <span ref={tint} aria-hidden className="pointer-events-none absolute inset-0 rounded-md bg-sidebar-accent/60 opacity-0 motion-reduce:hidden" />}
           <span className="relative shrink-0">
-            {stripRunning && <BotWorkingHalo />}
+            <BotWorkingOrb working={working} />
             <span
-              className="block size-8"
+              className="relative block size-8"
               style={
                 mask
                   ? { maskImage: mask, WebkitMaskImage: mask, maskRepeat: "no-repeat", WebkitMaskRepeat: "no-repeat" }
@@ -2491,6 +2490,7 @@ function BotRow({
               glimpse && <span className="truncate text-ui text-foreground/70">{glimpse}</span>
             )}
           </span>}
+          {!iconOnly && working && <span className="sr-only">Working</span>}
         </button>
         </TooltipTrigger>
       </ContextMenuTrigger>

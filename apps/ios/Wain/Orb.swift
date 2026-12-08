@@ -31,3 +31,34 @@ extension Orb {
         }
     }
 }
+
+/// Exposes the Working orb's outer dots while the bot's face owns the center.
+struct BotWorkingOrb: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var present = false
+    @State private var opacity = 0.0
+    let working: Bool
+
+    var body: some View {
+        Group {
+            if working || present {
+                Orb(state: .working, size: 64, paused: !working, density: 0.55)
+                    .foregroundStyle(Theme.text)
+                    .mask { Circle().strokeBorder(lineWidth: 5).frame(width: 54, height: 54) }
+                    .opacity(reduceMotion ? (working ? 1 : 0) : opacity)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: [working, reduceMotion]) {
+            if working {
+                present = true
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { opacity = 1 }
+            } else if present {
+                withAnimation(reduceMotion ? nil : .easeIn(duration: 0.12)) { opacity = 0 }
+                if !reduceMotion { try? await Task.sleep(for: .milliseconds(120)) }
+                if !Task.isCancelled { present = false }
+            }
+        }
+    }
+}

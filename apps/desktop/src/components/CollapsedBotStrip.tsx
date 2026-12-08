@@ -104,6 +104,7 @@ export function CollapsedBotStrip({ strip, disclosure, children }: {
 /// Animates a visual copy of the outgoing rows while the real rows commit their final layout.
 export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, duration: number) {
   const copy = current.cloneNode(true) as HTMLElement;
+  for (const indicator of copy.querySelectorAll(".bot-working-orb")) indicator.remove();
   for (const element of copy.querySelectorAll("[id], [data-bot-slot]")) {
     element.removeAttribute("id");
     element.removeAttribute("data-bot-slot");
@@ -114,9 +115,4 @@ export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, durati
   leaving.addEventListener("finish", () => copy.remove(), { once: true });
   for (const animation of current.getAnimations()) animation.cancel();
   current.animate([{ opacity: 0 }, { opacity: 1 }], { duration });
-}
-
-/// Pulses behind the avatar, with a steady halo when motion is reduced.
-export function BotWorkingHalo() {
-  return <span aria-hidden className="bot-strip-working pointer-events-none absolute -inset-[3px] rounded-full bg-sidebar-foreground/15" />;
 }

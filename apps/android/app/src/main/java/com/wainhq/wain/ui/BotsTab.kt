@@ -1,6 +1,5 @@
 package com.wainhq.wain.ui
 
-import android.animation.ValueAnimator
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
@@ -10,10 +9,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -76,11 +71,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.botChat
@@ -161,7 +152,7 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
                         Box {
                             BotListRow(
                                 server, bot, store.botChat(server, bot).lastOrNull(),
-                                pressed = menuFor == id, onLongClick = { menuFor = id }, actions = actions, enabled = active,
+                                pressed = menuFor == id, onLongClick = { menuFor = id }, actions = actions, enabled = active, motion = motion,
                             ) { store.openBot(nav, server, bot) }
                             if (active && menuFor == id) BotSpaceMenu(
                                 server, bot, spaces, MenuPlace(above = true, inset = 24.dp),
@@ -192,7 +183,7 @@ private fun BotIconStrip(bots: List<Pair<String, Bot>>, active: Boolean, motion:
             (constraints.maxWidth + gapPx) / (slot.roundToPx() + gapPx)
         }
         val shown = bots.map { (server, bot) ->
-            Triple(server, bot, botAttention(server, bot, store.botChat(server, bot).lastOrNull(), includeWork = true))
+            Triple(server, bot, botAttention(server, bot, store.botChat(server, bot).lastOrNull(), forStrip = true))
         }.sortedBy { it.third.stripPriority }.take(capacity)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
@@ -210,19 +201,23 @@ private fun BotIconStrip(bots: List<Pair<String, Bot>>, active: Boolean, motion:
                             } else tint.snapTo(0f)
                         }
                         val fill = Wain.mark.copy(alpha = 0.16f)
-                        Box(
-                            Modifier.size(slot).clip(RoundedCornerShape(Wain.Radius.md))
-                                .stripButton(active, motion) { open(server, bot) }
-                                .drawBehind { if (motion) drawRect(fill, alpha = tint.value) }
-                                .workingRing(attention.working, motion && active)
-                                .semantics {
-                                    contentDescription = bot.name
-                                    if (attention.statusText.isNotEmpty()) stateDescription = attention.statusText
-                                }
-                                .alpha(if (store.offline(server)) 0.5f else 1f),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(Modifier.clearAndSetSemantics {}) { BotAttentionFace(bot, attention) }
+                        val opacity = if (store.offline(server)) 0.5f else 1f
+                        Box(Modifier.size(slot), contentAlignment = Alignment.Center) {
+                            if (active) BotWorkingOrb(attention.working, motion, opacity)
+                            Box(
+                                Modifier.matchParentSize()
+                                    .clip(RoundedCornerShape(Wain.Radius.md))
+                                    .stripButton(active, motion) { open(server, bot) }
+                                    .drawBehind { if (motion) drawRect(fill, alpha = tint.value) }
+                                    .semantics {
+                                        contentDescription = bot.name
+                                        if (attention.statusText.isNotEmpty()) stateDescription = attention.statusText
+                                    }
+                                    .alpha(opacity),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(Modifier.clearAndSetSemantics {}) { BotAttentionFace(bot, attention) }
+                            }
                         }
                     }
                 }
@@ -298,41 +293,20 @@ private fun Modifier.stripButton(enabled: Boolean, motion: Boolean, onClick: () 
         .clickable(interactions, if (motion) ripple() else null, enabled = enabled, role = Role.Button, onClick = onClick)
 }
 
-/** The outline pulses around the existing avatar and stays visible at zero duration. */
-@Composable
-private fun Modifier.workingRing(working: Boolean, motion: Boolean): Modifier {
-    if (!working) return this
-    val opacity = if (motion) {
-        rememberInfiniteTransition(label = "Working").animateFloat(
-            0.45f, 1f, infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "Ring opacity",
-        )
-    } else null
-    val stroke = Wain.secondary
-    return drawWithContent {
-        drawContent()
-        val inset = 1.5.dp.toPx()
-        val dash = 3.dp.toPx()
-        drawRoundRect(
-            stroke, topLeft = Offset(inset, inset), size = Size(size.width - 2 * inset, size.height - 2 * inset),
-            cornerRadius = CornerRadius(8.dp.toPx()), alpha = opacity?.value ?: 1f,
-            style = Stroke(1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash))),
-        )
-    }
-}
-
 /** Keep the zero-duration press feedback in sync with the system animator setting. */
 @Composable
 private fun botStripMotionEnabled(): Boolean {
     val resolver = LocalContext.current.contentResolver
-    var enabled by remember { mutableStateOf(ValueAnimator.areAnimatorsEnabled()) }
+    val scale = Settings.Global.ANIMATOR_DURATION_SCALE
+    var enabled by remember(resolver) { mutableStateOf(Settings.Global.getFloat(resolver, scale, 1f) != 0f) }
     DisposableEffect(resolver) {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                // Read the setting directly since the framework's animator cache can update later.
-                enabled = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f
+                enabled = Settings.Global.getFloat(resolver, scale, 1f) != 0f
             }
         }
-        resolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer)
+        resolver.registerContentObserver(Settings.Global.getUriFor(scale), false, observer)
+        observer.onChange(false)
         onDispose { resolver.unregisterContentObserver(observer) }
     }
     return enabled
