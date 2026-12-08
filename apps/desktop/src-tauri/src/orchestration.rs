@@ -1207,11 +1207,8 @@ pub(crate) mod elsewhere {
 
     /// An error means a paired server may still hold the row.
     pub async fn find_session_row(id: &str) -> Result<Option<((String, String), SessionIndexItem)>, ()> {
-        let list = machines::load().await;
+        let list: Vec<_> = machines::load().await.into_iter().filter(|m| !m.off).collect();
         let asks = list.iter().map(|m| async move {
-            if m.off {
-                return Err(());
-            }
             let row = tokio::time::timeout(
                 machines::SWEEP,
                 machines::call(m, "session_index_item", json!({ "sessionId": id })),
