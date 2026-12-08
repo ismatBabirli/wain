@@ -47,7 +47,7 @@ import {
 import { hiddenChildren, leftToParent } from "@/lib/crew";
 import { repoChanged } from "@/lib/prSync";
 import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/earlyEvents";
-import { flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags } from "@/lib/heldFlags";
+import { flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
 import { setShownChats, viewedElsewhere } from "@/lib/presence";
@@ -2415,13 +2415,24 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   const whole = !!machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false;
   const away = await childrenElsewhere(sessionId);
   try {
-    if (!whole && !(await holdEndIfOffline(sessionId, true))) {
+    let held = false;
+    if (!whole) {
+      held = await holdEndIfOffline(sessionId, true);
       try {
-        await unholdFlags(sessionId);
-        await invoke<boolean>("delete_session", { sessionId });
+        if (!held) {
+          await unholdFlags(sessionId);
+          await invoke<boolean>("delete_session", { sessionId });
+        }
       } catch (e) {
-        if (!(await holdEndIfOffline(sessionId, true))) throw e;
+        held = await holdEndIfOffline(sessionId, true);
+        if (!held) throw e;
       }
+    }
+    if (held) {
+      // Keep the underlying row so a refusal can restore it from the overlay.
+      deletedRef.current.delete(sessionId);
+      if (selectedSessionIdRef.current === sessionId) handleNewSession();
+      return true;
     }
     if (machine) void (whole ? retireCloudMachine(machine) : retireIfDone(machine));
   } catch (e) {
@@ -4282,9 +4293,11 @@ useEffect(() => {
     applyIndexItemRef.current(item);
     if (worktreeError) reportWorktreeFailureRef.current(item.sessionId, item.title, worktreeError);
   });
+  const unrefused = onHeldEndRefused(setError);
 
   return () => {
     unlanded();
+    unrefused();
     listenerPromise.then((unlisten) => unlisten());
   };
 }, []);

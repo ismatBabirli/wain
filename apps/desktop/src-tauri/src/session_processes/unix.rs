@@ -4,11 +4,12 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
 mod process;
-use process::{boot, members, read, signal, Identity};
+use process::{boot, members, occupied_sessions, read, signal, Identity};
 
 pub(crate) const MARKER: &str = "WAIN_PROCESS_SCOPE";
 const TERM_GRACE: Duration = Duration::from_secs(5);
@@ -62,7 +63,10 @@ impl Launch {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+// Keep the records obtained by this server even if the filesystem fails later.
+static RECORDED: LazyLock<Mutex<HashMap<PathBuf, Scope>>> = LazyLock::new(Default::default);
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Scope {
     id: String,
     root: Option<Identity>,
@@ -80,15 +84,26 @@ impl Scope {
     }
 
     fn save(&self, dir: &Path) -> Result<()> {
-        crate::store::write_private_atomic(&self.path(dir), &serde_json::to_vec(self)?)?;
+        let path = self.path(dir);
+        RECORDED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.clone(), self.clone());
+        crate::store::write_private_atomic(&path, &serde_json::to_vec(self)?)?;
         Ok(())
     }
 
     fn remove(&self, dir: &Path) -> Result<()> {
-        match std::fs::remove_file(self.path(dir)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => Ok(result?),
+        let path = self.path(dir);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
+        RECORDED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path);
+        Ok(())
     }
 
     // An occupied numeric SID can have been reused. A surviving birth ID or
@@ -139,7 +154,9 @@ impl Scope {
             // Save evidence before signalling a parent that may leave orphans.
             if owned.iter().any(|p| !self.observed.contains(p)) {
                 self.observed = owned.clone();
-                self.save(dir)?;
+                if let Err(e) = self.save(dir) {
+                    eprintln!("[session processes] could not persist observed processes: {e:#}");
+                }
             }
             for p in owned.iter().copied().filter(|p| Some(*p) != agent) {
                 let shell = self.terminal && p.pid == self.sid;
@@ -174,22 +191,36 @@ async fn journal() -> Result<PathBuf> {
         .join("process-scopes"))
 }
 
-fn scopes(dir: &Path) -> Result<Vec<Scope>> {
+fn scopes(dir: &Path) -> Vec<Scope> {
+    let mut records: HashMap<_, _> = RECORDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(path, _)| path.parent() == Some(dir))
+        .map(|(path, scope)| (path.clone(), scope.clone()))
+        .collect();
     let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        result => result?,
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("[session processes] could not read the journal: {e}");
+            }
+            return records.into_values().collect();
+        }
     };
-    let mut result = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                eprintln!("[session processes] could not read a journal entry: {e}");
+                continue;
+            }
+        };
+        if path.extension().and_then(|e| e.to_str()) != Some("json") || records.contains_key(&path)
+        {
             continue;
         }
-        let encoded = match std::fs::read(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            result => result?,
-        };
-        let scope: Scope = match serde_json::from_slice(&encoded) {
+        let scope: Scope = match read_scope(&path) {
             Ok(scope) => scope,
             Err(e) => {
                 eprintln!("[session processes] could not read a launch record: {e}");
@@ -197,10 +228,50 @@ fn scopes(dir: &Path) -> Result<Vec<Scope>> {
             }
         };
         if uuid::Uuid::parse_str(&scope.token).is_ok() && path == scope.path(dir) {
-            result.push(scope);
+            records.insert(path, scope);
         }
     }
-    Ok(result)
+    records.into_values().collect()
+}
+
+fn read_scope(path: &Path) -> Result<Scope> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+// Check twice because a scope's last visible parent can fork during a scan.
+fn live_scopes(dir: &Path) -> Vec<Scope> {
+    let mut scopes = scopes(dir);
+    if !scopes.is_empty() {
+        if let Err(e) = prune(dir, &mut scopes) {
+            eprintln!("[session processes] could not check ended scopes: {e:#}");
+        }
+    }
+    scopes
+}
+
+fn prune(dir: &Path, scopes: &mut Vec<Scope>) -> Result<()> {
+    let boot = boot()?;
+    let first = occupied_sessions()?;
+    let needs_confirmation = scopes
+        .iter()
+        .any(|s| !s.pending && s.boot == boot && !first.contains(&s.sid));
+    let second = if needs_confirmation {
+        std::thread::sleep(Duration::from_millis(100));
+        occupied_sessions()?
+    } else {
+        HashSet::new()
+    };
+    scopes.retain(|s| {
+        let ended =
+            s.boot != boot || (!s.pending && !first.contains(&s.sid) && !second.contains(&s.sid));
+        if ended {
+            if let Err(e) = s.remove(dir) {
+                eprintln!("[session processes] could not prune a launch record: {e:#}");
+            }
+        }
+        !ended
+    });
+    Ok(())
 }
 
 /// Marks this generation for cleanup before any process can be reparented.
@@ -220,14 +291,17 @@ async fn mark(id: &str, unindexed: bool) -> Result<()> {
     let dir = journal().await?;
     let id = id.to_string();
     tokio::task::spawn_blocking(move || {
-        for mut scope in scopes(&dir)?
+        let mut failure = None;
+        for mut scope in scopes(&dir)
             .into_iter()
             .filter(|s| s.id == id && !s.pending && (!unindexed || old_enough(&s.path(&dir))))
         {
             scope.pending = true;
-            scope.save(&dir)?;
+            if let Err(e) = scope.save(&dir) {
+                failure.get_or_insert(e);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     })
     .await?
 }
@@ -239,18 +313,18 @@ pub(crate) async fn clean_pending(id: &str, live_agent: Option<u32>) -> Result<b
     let id = id.to_string();
     let (scopes, agent) = tokio::task::spawn_blocking({
         let dir = dir.clone();
-        move || -> Result<_> {
+        move || {
             let agent = live_agent.and_then(read).map(|p| p.identity);
-            Ok((
-                scopes(&dir)?
+            (
+                scopes(&dir)
                     .into_iter()
                     .filter(|s| s.id == id && s.pending)
                     .collect::<Vec<_>>(),
                 agent,
-            ))
+            )
         }
     })
-    .await??;
+    .await?;
     let tasks = scopes.into_iter().map(|mut scope| {
         let dir = dir.clone();
         tokio::task::spawn_blocking(move || scope.clean(&dir, agent))
@@ -279,9 +353,9 @@ async fn retry() -> Result<()> {
     let dir = journal().await?;
     let scopes = tokio::task::spawn_blocking({
         let dir = dir.clone();
-        move || scopes(&dir)
+        move || live_scopes(&dir)
     })
-    .await??;
+    .await?;
     if scopes.is_empty() {
         return Ok(());
     }
@@ -303,12 +377,17 @@ async fn retry() -> Result<()> {
         .collect();
     for id in ids {
         let _guard = super::lock(&id).await;
-        match crate::store::get_session_index_item(&id).await? {
-            Some(item) if item.archived => mark_pending(&id).await?,
-            None => mark(&id, true).await?,
-            _ => {}
+        let marked = match crate::store::get_session_index_item(&id).await? {
+            Some(item) if item.archived => mark_pending(&id).await,
+            None => mark(&id, true).await,
+            _ => Ok(()),
+        };
+        if let Err(e) = marked {
+            eprintln!("[session processes] could not persist pending cleanup: {e:#}");
         }
-        clean_pending(&id, None).await?;
+        if let Err(e) = clean_pending(&id, None).await {
+            eprintln!("[session processes] cleanup retry failed: {e:#}");
+        }
     }
     Ok(())
 }
@@ -429,6 +508,43 @@ mod tests {
         assert!(outside.try_wait().unwrap().is_none());
         outside.kill().unwrap();
         outside.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_launches_are_pruned_without_settling_the_session() {
+        use std::os::unix::process::CommandExt;
+
+        let token = uuid::Uuid::new_v4().to_string();
+        let dir = std::env::temp_dir().join(format!("wain-process-scope-{token}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = Command::new("/usr/bin/true");
+        // SAFETY: setsid is async-signal-safe and touches only the test child.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let mut child = cmd.spawn().unwrap();
+        let sid = child.id();
+        child.wait().unwrap();
+        let scope = Scope {
+            id: "disposable".into(),
+            root: None,
+            sid,
+            token,
+            boot: boot().unwrap(),
+            terminal: false,
+            pending: false,
+            observed: Vec::new(),
+        };
+        scope.save(&dir).unwrap();
+        assert!(live_scopes(&dir).is_empty());
+        assert!(!scope.path(&dir).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

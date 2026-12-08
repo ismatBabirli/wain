@@ -1,6 +1,6 @@
 use super::MARKER;
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{collections::HashSet, io};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 pub(super) struct Identity {
@@ -36,6 +36,23 @@ pub(super) fn members(sid: u32) -> io::Result<Members> {
         }
     }
     Ok(members)
+}
+
+pub(super) fn occupied_sessions() -> io::Result<HashSet<u32>> {
+    let mut occupied = HashSet::new();
+    for pid in os::pids()?.into_iter().filter(|&pid| pid != 0) {
+        // SAFETY: getsid is a read-only query for this PID.
+        let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+        if sid >= 0 {
+            occupied.insert(sid as u32);
+        } else {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(occupied)
 }
 
 pub(super) fn boot() -> io::Result<String> {

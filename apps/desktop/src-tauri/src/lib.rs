@@ -978,7 +978,9 @@ async fn set_session_flags_with_receipt(
     }
     #[cfg(unix)]
     if archived == Some(false) && store::get_session_index_item(session_id).await?.is_some_and(|item| item.archived) {
-        session_processes::mark_pending(session_id).await?;
+        if let Err(e) = session_processes::mark_pending(session_id).await {
+            eprintln!("[session processes] could not persist cleanup for {session_id}: {e:#}");
+        }
     }
     let Some(item) = store::write_session_flags(session_id, archived, pinned, hidden, aside, receipt.map(|(_, request)| request)).await? else {
         return Ok(None);

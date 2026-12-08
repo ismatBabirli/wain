@@ -3065,7 +3065,9 @@ impl SessionManager {
         crate::browser_ask::forget(session_id).await;
         crate::cloud_held::forget(session_id).await;
         #[cfg(unix)]
-        crate::session_processes::mark_pending(session_id).await?;
+        if let Err(e) = crate::session_processes::mark_pending(session_id).await {
+            eprintln!("[session processes] could not persist cleanup for {session_id}: {e:#}");
+        }
         let running = self.take(session_id).await;
         #[cfg(unix)]
         let killed = {

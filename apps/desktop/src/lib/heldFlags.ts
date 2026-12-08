@@ -29,12 +29,13 @@ export type HeldFlag = {
 /// failed after the settle landed.
 type Landed = { item: SessionIndexItem; worktreeError?: string };
 
-type Changed = { held: HeldFlag[]; landed: (Landed & { server: ServerId })[] };
+type Changed = { held: HeldFlag[]; landed: (Landed & { server: ServerId })[]; refused?: string[] };
 
 let held: HeldFlag[] = [];
 let started = false;
 const changed = channel<void>();
 const landedRows = channel<Landed>();
+const refusedEnds = channel<string>();
 
 /// Bumped by every event, so a read outlived by one is dropped rather than
 /// putting back a list the event already replaced.
@@ -66,6 +67,7 @@ function start() {
     for (const { server: from, item, worktreeError } of payload.landed) {
       landedRows.emit({ item: qualifyRecord(item, from) as SessionIndexItem, worktreeError });
     }
+    for (const error of payload.refused ?? []) refusedEnds.emit(error);
   });
   // This Mac's server restarting drops whatever it announced meanwhile, and
   // a stale hold would sit over a row its server has long since written.
@@ -90,6 +92,11 @@ export function useHeldFlags(): HeldFlag[] {
 export function onLanded(listener: (landed: Landed) => void): () => void {
   start();
   return landedRows.subscribe(listener);
+}
+
+export function onHeldEndRefused(listener: (error: string) => void): () => void {
+  start();
+  return refusedEnds.subscribe(listener);
 }
 
 export const heldFlagFor = (sessionId: string): HeldFlag | undefined =>

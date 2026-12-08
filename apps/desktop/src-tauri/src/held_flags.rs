@@ -235,6 +235,8 @@ mod flush {
     pub struct Changed {
         pub held: Vec<Held>,
         pub landed: Vec<Landed>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub refused: Vec<String>,
     }
 
     #[derive(Debug, Serialize)]
@@ -250,7 +252,11 @@ mod flush {
 
     /// Tells every client what is held now.
     pub async fn announce(sink: &Sink, landed: Vec<Landed>) {
-        let changed = Changed { held: list().await, landed };
+        announce_results(sink, landed, Vec::new()).await;
+    }
+
+    async fn announce_results(sink: &Sink, landed: Vec<Landed>, refused: Vec<String>) {
+        let changed = Changed { held: list().await, landed, refused };
         if let Err(e) = sink.emit("held_flags_changed", &changed) {
             eprintln!("[held flags emit err] {e}");
         }
@@ -387,12 +393,14 @@ mod flush {
         }
         let machines = machines::load().await;
         let mut landed = Vec::new();
+        let mut refused = Vec::new();
         let mut moved = false;
         for id in ids {
             let lock = machine_lock(&id);
             let _writing = lock.lock().await;
             let mine: Vec<Held> = list().await.into_iter().filter(|h| h.machine == id).collect();
             let mut done: Vec<Held> = Vec::new();
+            let mut host_refusals = Vec::new();
             match machines.iter().find(|m| m.id == id) {
                 // Removed, token and all: nothing will ever reach it again.
                 None => done.extend(mine.into_iter().filter(|held| held.end.is_none())),
@@ -435,9 +443,9 @@ mod flush {
                             "archived": held.archived,
                         })) };
                         let call = |cmd: &'static str, args: Value| async move {
-                            tokio::time::timeout(machines::SWEEP, machines::call(saved, cmd, args))
+                            tokio::time::timeout(machines::SWEEP, machines::call_checked(saved, cmd, args))
                                 .await
-                                .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)))
+                                .unwrap_or_else(|_| Err(machines::CallError::Connection(format!("{} did not answer in time", saved.name))))
                         };
                         match call(command, args).await {
                             Ok(mut item) => {
@@ -448,7 +456,7 @@ mod flush {
                                 if held.remove_worktree && !item.is_null() {
                                     match call("remove_session_worktree", json!({ "sessionId": held.session_id })).await {
                                         Ok(moved) => item = moved,
-                                        Err(e) => worktree_error = Some(e),
+                                        Err(e) => worktree_error = Some(e.message()),
                                     }
                                 }
                                 BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
@@ -460,11 +468,21 @@ mod flush {
                                 note_landed(&held);
                                 done.push(held);
                             }
+                            Err(machines::CallError::Refused(error)) if held.end.is_some() => {
+                                let verb = if held.end.as_ref().is_some_and(|end| end.delete) { "delete" } else { "archive" };
+                                let reason = if error.starts_with("unknown command") {
+                                    "Update Wain on that host and try again.".to_string()
+                                } else {
+                                    error
+                                };
+                                host_refusals.push(format!("Could not {verb} the task on {}. {reason}", saved.name));
+                                done.push(held);
+                            }
                             Err(e) => {
                                 let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
                                 let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
                                 backoff.insert(id.clone(), (now + wait, wait));
-                                eprintln!("[held flags err] {}: {e}", saved.name);
+                                eprintln!("[held flags err] {}: {}", saved.name, e.message());
                                 break;
                             }
                         }
@@ -477,12 +495,15 @@ mod flush {
             // Only the flag as it was sent: one pressed again meanwhile is
             // newer than what landed, and goes on the next flush.
             match edit(|list| list.retain(|h| !done.contains(h))).await {
-                Ok(_) => moved = true,
+                Ok(_) => {
+                    moved = true;
+                    refused.extend(host_refusals);
+                }
                 Err(e) => eprintln!("[held flags err] {e:#}"),
             }
         }
         if moved {
-            announce(sink, landed).await;
+            announce_results(sink, landed, refused).await;
         }
     }
 }

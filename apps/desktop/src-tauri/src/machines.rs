@@ -615,13 +615,33 @@ fn drop_login(id: &str, url: &str) {
 
 /// Runs serve command `cmd` on `saved`: connect, ask, close.
 pub async fn call(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
-    call_on(saved, cmd, args, false).await
+    call_checked(saved, cmd, args).await.map_err(CallError::message)
 }
 
 /// [`call`], refused where the link would carry `args` in the clear: a
 /// `ws://` address off this host. Loopback covers an SSH login's forward.
 pub async fn call_private(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
-    call_on(saved, cmd, args, true).await
+    call_on(saved, cmd, args, true).await.map_err(CallError::message)
+}
+
+/// An answered command can be rejected even when its host is reachable.
+pub(crate) enum CallError {
+    Connection(String),
+    Refused(String),
+}
+
+impl CallError {
+    /// The original failure message for callers that only display it.
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Connection(message) | Self::Refused(message) => message,
+        }
+    }
+}
+
+/// Runs a command while preserving the difference between a reply and a disconnect.
+pub(crate) async fn call_checked(saved: &Saved, cmd: &str, args: Value) -> Result<Value, CallError> {
+    call_on(saved, cmd, args, false).await
 }
 
 /// `wss://`, or `ws://` to this host alone.
@@ -635,29 +655,36 @@ pub(crate) fn private_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result<Value, String> {
-    let mut ws = connect(saved, private).await.map_err(|e| format!("{}: {e}", saved.name))?;
+async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result<Value, CallError> {
+    let mut ws = connect(saved, private).await.map_err(|error| {
+        let message = format!("{}: {error}", saved.name);
+        if error.starts_with(REFUSED) {
+            CallError::Refused(message)
+        } else {
+            CallError::Connection(message)
+        }
+    })?;
     ws.send(Message::text(json!({ "id": 1, "cmd": cmd, "args": args }).to_string()))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CallError::Connection(e.to_string()))?;
     // Events and the opening `live_state` frame come first and are not ours.
     let answer = async {
         while let Some(message) = ws.next().await {
-            let Some(text) = crate::serve::frame_in(message.map_err(|e| e.to_string())?) else { continue };
+            let Some(text) = crate::serve::frame_in(message.map_err(|e| CallError::Connection(e.to_string()))?) else { continue };
             let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
             if frame.get("id") != Some(&json!(1)) {
                 continue;
             }
             return match frame.get("err") {
-                Some(err) => Err(err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string())),
+                Some(err) => Err(CallError::Refused(err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string()))),
                 None => Ok(frame.get("ok").cloned().unwrap_or(Value::Null)),
             };
         }
-        Err(format!("{} closed the connection before it answered", saved.name))
+        Err(CallError::Connection(format!("{} closed the connection before it answered", saved.name)))
     };
     let answered = tokio::time::timeout(CALL, answer)
         .await
-        .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)));
+        .unwrap_or_else(|_| Err(CallError::Connection(format!("{} did not answer in time", saved.name))));
     ws.close(None).await.ok();
     answered
 }
