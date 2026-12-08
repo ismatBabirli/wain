@@ -132,6 +132,7 @@ struct CleanupReport: Decodable {
 private struct CleanupScanStatus: Decodable {
     var settings: CleanupSettings
     var scanning: Bool
+    var reviewAvailable: Bool?
     var error: String?
     var preview: CleanupPreview?
 }
@@ -154,7 +155,7 @@ private enum CleanupFilter: String, CaseIterable {
 
 private struct CleanupReview {
     let machine: String
-    let generation: String?
+    let generation: String
     let filter: CleanupFilter
     let items: [CleanupItem]
     let rows: [CleanupItem]
@@ -212,6 +213,9 @@ private struct StorageMachine: View {
     private var machine: String { store.name(of: server) }
     private var selectedItems: [CleanupItem] { preview?.items.filter { $0.selectable && selected.contains($0.id) } ?? [] }
     private var hidden: Int { selectedItems.filter { !filter.includes($0) }.count }
+    private var canReview: Bool {
+        connected && !working && status?.reviewAvailable == true && preview?.generation?.isEmpty == false
+    }
     private var scanning: Bool { connected && (status?.scanning ?? true) }
     private var scanTitle: String {
         if let preview { return "Last scan · \(scanTime(preview.scannedAt))" }
@@ -430,22 +434,26 @@ private struct StorageMachine: View {
         .accessibilityAddTraits(choice == filter ? .isSelected : [])
     }
 
-    private func row(_ item: CleanupItem, in items: [CleanupItem]) -> some View {
-        Button {
-            Haptic.select()
-            if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
-        } label: {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: item.selectable ? selected.contains(item.id) ? "checkmark.square.fill" : "square" : "lock")
-                    .foregroundStyle(item.selectable ? Theme.text : Theme.accent).accessibilityHidden(true)
-                itemDetail(item, items: items, subtitle: item.reason, exact: false)
-            }
-            .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
+    @ViewBuilder private func row(_ item: CleanupItem, in items: [CleanupItem]) -> some View {
+        let checked = selected.contains(item.id)
+        let content = HStack(alignment: .top, spacing: 8) {
+            Image(systemName: item.selectable ? checked ? "checkmark.square.fill" : "square" : "lock")
+                .foregroundStyle(item.selectable ? Theme.text : Theme.accent).accessibilityHidden(true)
+            itemDetail(item, items: items, subtitle: item.reason, exact: false)
         }
-        .buttonStyle(.plain).disabled(!item.selectable || !connected || working)
-        .accessibilityAddTraits(selected.contains(item.id) ? .isSelected : [])
+        .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+        if item.selectable && connected && !working {
+            Button {
+                Haptic.select()
+                if checked { selected.remove(item.id) } else { selected.insert(item.id) }
+            } label: { content }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(checked ? .isSelected : [])
+        } else {
+            content.accessibilityElement(children: .combine)
+        }
     }
 
     private func itemDetail(_ item: CleanupItem, items: [CleanupItem], subtitle: String, exact: Bool) -> some View {
@@ -488,14 +496,17 @@ private struct StorageMachine: View {
         VStack(alignment: .leading, spacing: 3) {
             Text("\(selectedItems.count) selected" + (hidden == 0 ? "" : " · \(hidden) hidden")).font(.subheadline.weight(.semibold))
             Text(machine + (selected.isEmpty ? "" : " · About \(storageBytes(bytes))")).font(.footnote).foregroundStyle(Theme.secondary)
+            if legacy {
+                Text("Update Wain on this machine to review cleanup.").font(.footnote).foregroundStyle(Theme.secondary)
+            }
         }
         .accessibilityElement(children: .combine)
     }
 
     private func reviewButton(_ items: [CleanupItem], bytes: Int, wide: Bool = false) -> some View {
         Button {
-            guard let preview else { return }
-            review = CleanupReview(machine: machine, generation: preview.generation, filter: filter,
+            guard let preview, let generation = preview.generation, canReview else { return }
+            review = CleanupReview(machine: machine, generation: generation, filter: filter,
                                    items: items, rows: preview.items, bytes: bytes)
         } label: {
             Text("Review cleanup")
@@ -505,8 +516,8 @@ private struct StorageMachine: View {
                 .background(Theme.primary, in: .rect(cornerRadius: Theme.Radius.md))
         }
         .buttonStyle(.plain)
-        .disabled(items.isEmpty || !connected || working)
-        .opacity(items.isEmpty || !connected || working ? 0.4 : 1)
+        .disabled(items.isEmpty || !canReview)
+        .opacity(items.isEmpty || !canReview ? 0.4 : 1)
     }
 
     private func confirmation(_ target: CleanupReview) -> some View {
@@ -560,7 +571,7 @@ private struct StorageMachine: View {
                 .foregroundStyle(.white).background(Theme.unread, in: .rect(cornerRadius: Theme.Radius.md))
         }
         .buttonStyle(.plain)
-        .disabled(!connected || working)
+        .disabled(!canReview)
     }
 
     private func lastReport(_ report: CleanupReport) -> some View {
@@ -648,12 +659,14 @@ private struct StorageMachine: View {
     }
 
     private func clean(_ target: CleanupReview) {
-        guard connected, !working else { return }
+        guard canReview else { return }
         review = nil
         working = true
         error = nil
-        var args: [String: JSON] = ["ids": .array(target.items.map { .string($0.id) })]
-        if let generation = target.generation, !generation.isEmpty { args["generation"] = .string(generation) }
+        let args: [String: JSON] = [
+            "ids": .array(target.items.map { .string($0.id) }),
+            "generation": .string(target.generation),
+        ]
         Task {
             defer { working = false; reload(start: false) }
             do {

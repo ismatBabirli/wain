@@ -149,6 +149,7 @@ pub struct CleanupPreview {
 pub struct CleanupScanStatus {
     pub settings: CleanupSettings,
     pub scanning: bool,
+    pub review_available: bool,
     pub error: Option<String>,
     pub preview: Option<CleanupPreview>,
 }
@@ -218,30 +219,14 @@ impl Scans {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedScan {
-    preview: CleanupPreview,
-    identities: Vec<Option<DirectoryIdentity>>,
-}
-
 async fn save_snapshot(path: &Path, preview: &CleanupPreview) -> Result<()> {
-    let saved = SavedScan {
-        identities: preview.items.iter().map(|item| item.identity.clone()).collect(),
-        preview: preview.clone(),
-    };
-    store::write_atomic(path, serde_json::to_vec(&saved)?).await
+    store::write_atomic(path, serde_json::to_vec(preview)?).await
 }
 
 async fn load_snapshot(path: &Path) -> Option<CleanupPreview> {
-    let SavedScan { mut preview, identities } = store::read_json(path).await.ok().flatten()?;
-    if preview.items.len() != identities.len() {
-        return None;
-    }
-    // A review opened against the previous process must start again.
-    preview.generation = uuid::Uuid::now_v7().to_string();
-    for (item, identity) in preview.items.iter_mut().zip(identities) {
-        item.identity = identity;
-    }
+    let mut preview: CleanupPreview = store::read_json(path).await.ok().flatten()?;
+    // Only a scan from this process can authorize removal.
+    preview.generation.clear();
     Some(preview)
 }
 
@@ -336,6 +321,7 @@ pub async fn cleanup_scan_status(refresh: Option<bool>) -> CleanupScanStatus {
     CleanupScanStatus {
         settings,
         scanning: state.scanning,
+        review_available: !state.scanning && !state.invalidated && state.preview.is_some(),
         error: state.error.clone(),
         preview: state.preview.as_deref().cloned(),
     }
@@ -365,12 +351,10 @@ pub async fn scan_cleanup() -> CleanupPreview {
 /// Only confirmed IDs in an owner-issued snapshot reach the final safety checks.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn clean_cleanup(ids: Vec<String>, generation: Option<String>) -> Result<CleanupReport, crate::Fail> {
-    // An older client sends only IDs; it still uses the owner's eligible rows.
-    if generation.is_none() {
-        completed(SCANS.request()).await;
-    }
-    let _files = SCANS.files.lock().await;
-    let preview = confirmed_preview(&SCANS.state.borrow(), generation.as_deref())?;
+    let generation = generation.ok_or_else(|| anyhow::anyhow!("Update this Wain app to review cleanup."))?;
+    let _files = SCANS.files.try_lock()
+        .map_err(|_| anyhow::anyhow!("Storage is busy. Review cleanup again after it finishes."))?;
+    let preview = confirmed_preview(&SCANS.state.borrow(), Some(&generation))?;
     let report = clean_items(&preview.items, &ids, false).await;
     rescan_after_cleanup(&report);
     Ok(report)
@@ -378,7 +362,7 @@ pub async fn clean_cleanup(ids: Vec<String>, generation: Option<String>) -> Resu
 
 fn confirmed_preview(state: &ScanState, generation: Option<&str>) -> Result<Arc<CleanupPreview>> {
     state.preview.as_ref().filter(|preview| {
-        !state.invalidated && (match generation {
+        !state.scanning && !state.invalidated && !preview.generation.is_empty() && (match generation {
             Some(generation) => preview.generation == generation,
             None => state.error.is_none(),
         })
@@ -396,7 +380,10 @@ fn rescan_after_cleanup(report: &CleanupReport) {
 pub async fn start(sink: crate::sink::Sink, home: &Path) {
     let path = home.join("storage-scan.json");
     if let Some(preview) = load_snapshot(&path).await {
-        SCANS.state.send_modify(|state| state.preview = Some(Arc::new(preview)));
+        SCANS.state.send_modify(|state| {
+            state.preview = Some(Arc::new(preview));
+            state.invalidated = true;
+        });
     }
     let _ = SCANS.cache.set(path);
     tokio::spawn(schedule_scans(SCAN_EVERY, || { SCANS.request(); }));
@@ -515,8 +502,11 @@ struct Reading {
     /// A lock that keeps the tree: live, foreign, or one whose owner cannot be
     /// identified. A stale Wain session lock is not here, since it may clear.
     blocked_by: Option<String>,
+    stale_lock: bool,
     changed: u32,
     unpushed: u32,
+    head: String,
+    branch: Option<String>,
     readable: bool,
 }
 
@@ -536,19 +526,31 @@ async fn git_out(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The `worktree` records of `worktree list --porcelain`, as (path, lock).
-fn worktree_records(porcelain: &str) -> Vec<(PathBuf, Option<String>)> {
+#[derive(Default)]
+struct WorktreeRecord {
+    path: PathBuf,
+    head: String,
+    branch: Option<String>,
+    lock: Option<String>,
+}
+
+/// Git's checked-out refs and locks from the same worktree listing.
+fn worktree_records(porcelain: &str) -> Vec<WorktreeRecord> {
     let mut out = Vec::new();
-    let mut current: Option<(PathBuf, Option<String>)> = None;
+    let mut current: Option<WorktreeRecord> = None;
     for line in porcelain.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             if let Some(done) = current.take() {
                 out.push(done);
             }
-            current = Some((git::resolved(Path::new(path.trim())), None));
-        } else if let Some((_, lock)) = current.as_mut() {
+            current = Some(WorktreeRecord { path: git::resolved(Path::new(path.trim())), ..Default::default() });
+        } else if let Some(record) = current.as_mut() {
             if line == "locked" || line.starts_with("locked ") {
-                *lock = Some(line["locked".len()..].trim().to_string());
+                record.lock = Some(line["locked".len()..].trim().to_string());
+            } else if let Some(head) = line.strip_prefix("HEAD ") {
+                record.head = head.to_string();
+            } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+                record.branch = Some(branch.to_string());
             }
         }
     }
@@ -577,16 +579,21 @@ async fn read_tree(project: &Path, path: &Path) -> Reading {
         exists: path.is_dir(),
         registered: false,
         blocked_by: None,
+        stale_lock: false,
         changed: 0,
         unpushed: 0,
+        head: String::new(),
+        branch: None,
         readable: false,
     };
     let Ok(porcelain) = git_out(project, &["worktree", "list", "--porcelain"]).await else { return reading };
     let records = worktree_records(&porcelain);
     let here = git::resolved(path);
-    reading.registered = records.iter().any(|(p, _)| *p == here);
-    if let Some((_, Some(lock))) = records.iter().find(|(p, _)| *p == here) {
-        if !stale_wain_lock(lock) {
+    let Some(record) = records.into_iter().find(|record| record.path == here) else { return reading };
+    reading.registered = true;
+    if let Some(lock) = &record.lock {
+        reading.stale_lock = stale_wain_lock(lock);
+        if !reading.stale_lock {
             reading.blocked_by = Some(if lock.is_empty() { "locked".to_string() } else { lock.clone() });
         }
     }
@@ -595,9 +602,13 @@ async fn read_tree(project: &Path, path: &Path) -> Reading {
     let Ok(status) = git_out(path, &["status", "--porcelain", "--untracked-files=normal"]).await else { return reading };
     reading.changed = status.lines().count() as u32;
 
-    let branch = git_out(path, &["symbolic-ref", "--short", "-q", "HEAD"]).await.ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let exclude = branch.map(|b| format!("--exclude={b}"));
-    let mut args = vec!["rev-list", "--count", "HEAD", "--not"];
+    if record.head.is_empty() {
+        return reading;
+    }
+    reading.head = record.head;
+    reading.branch = record.branch;
+    let exclude = reading.branch.as_ref().map(|b| format!("--exclude={b}"));
+    let mut args = vec!["rev-list", "--count", reading.head.as_str(), "--not"];
     if let Some(ex) = exclude.as_deref() {
         args.push(ex);
     }
@@ -750,7 +761,7 @@ fn cache_tool(name: &str, tree: &Path) -> Option<&'static str> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DirectoryIdentity {
     created: Option<SystemTime>,
     #[cfg(unix)]
@@ -798,9 +809,6 @@ async fn cache_safety(cache: &Path, tree: &Path, sessions: &[&SessionIndexItem],
     if sessions.iter().any(|s| s.status == SessionStatus::InProgress) {
         return (false, "Protected: a session in this worktree is running".to_string());
     }
-    if name == "target" && cargo_lock_held(cache) {
-        return (false, "Protected: a cargo build is running".to_string());
-    }
     match git_out(tree, &["ls-files", "--", &name]).await {
         Ok(out) if out.trim().is_empty() => {}
         Ok(_) => return (false, "Protected: it holds tracked files".to_string()),
@@ -810,6 +818,9 @@ async fn cache_safety(cache: &Path, tree: &Path, sessions: &[&SessionIndexItem],
         Ok(out) if out.trim().is_empty() => {}
         Ok(_) => return (false, "Protected: it holds files you changed".to_string()),
         Err(_) => return (false, "Protected: could not check what it holds".to_string()),
+    }
+    if name == "target" && cargo_lock_held(cache) {
+        return (false, "Protected: a cargo build is running".to_string());
     }
     (true, "Rebuildable".to_string())
 }
@@ -912,6 +923,15 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
     anyhow::ensure!(projects.iter().any(|p| p.path == item.project), "The project is no longer attached");
     let project = Path::new(&item.project);
     anyhow::ensure!(tree.parent() == Some(git::worktrees_dir(project).as_path()), "The worktree is outside Wain's managed directory");
+    if item.kind == CleanupKind::Worktree {
+        let dir = tree.to_path_buf();
+        let last_used = tokio::task::spawn_blocking(move || dir_stats(&dir)).await?
+            .and_then(|(_, newest)| newest);
+        let policy = cleanup_settings().await;
+        anyhow::ensure!(!automatic || policy.auto, "Automatic cleanup is off");
+        anyhow::ensure!(last_used.and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age >= days(policy.retention_days)), "Last use is unknown or inside the retention period");
+    }
     let reading = read_tree(project, tree).await;
     anyhow::ensure!(reading.registered && reading.readable, "The worktree's safety could not be established");
     let sessions = cleanup_sessions().await?;
@@ -922,19 +942,13 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
             anyhow::ensure!(reading.blocked_by.is_none(), "The worktree is locked or in use");
             anyhow::ensure!(reading.changed == 0, "It has local changes or untracked files");
             anyhow::ensure!(reading.unpushed == 0, "It has commits only it holds");
-            let dir = tree.to_path_buf();
-            let last_used = tokio::task::spawn_blocking(move || dir_stats(&dir)).await?
-                .and_then(|(_, newest)| newest);
-            let policy = cleanup_settings().await;
-            anyhow::ensure!(!automatic || policy.auto, "Automatic cleanup is off");
-            anyhow::ensure!(last_used.and_then(|time| time.elapsed().ok())
-                .is_some_and(|age| age >= days(policy.retention_days)), "Last use is unknown or inside the retention period");
             anyhow::ensure!(!cache_paths(tree).iter().any(|c| c.file_name().is_some_and(|n| n == "target")
                 && cargo_lock_held(c)), "A cargo build is running");
-            let branch = git::current_branch(&item.path).await;
+            if automatic {
+                anyhow::ensure!(cleanup_settings().await.auto, "Automatic cleanup is off");
+            }
             anyhow::ensure!(same_directory(worktree), "The worktree changed after the scan");
-            git::remove_worktree(&item.project, &item.path, branch.as_deref()).await?;
-            anyhow::ensure!(!tree.exists(), "Git kept the worktree");
+            remove_checked_worktree(project, tree, &reading).await?;
         }
         CleanupKind::BuildCache => {
             anyhow::ensure!(path.file_name().and_then(|n| n.to_str()).is_some_and(|name| CACHE_DIRS.contains(&name)),
@@ -943,6 +957,26 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
             anyhow::ensure!(safe, "{reason}");
             anyhow::ensure!(same_directory(item) && same_directory(worktree), "The cache or its worktree changed after the scan");
             tokio::fs::remove_dir_all(path).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Git gets the last word on dirty files. Branch cleanup can't delete a newer tip.
+async fn remove_checked_worktree(project: &Path, tree: &Path, reading: &Reading) -> Result<()> {
+    let path = tree.to_str().ok_or_else(|| anyhow::anyhow!("The worktree path could not be read"))?;
+    if reading.stale_lock {
+        git_out(project, &["worktree", "unlock", "--", path]).await?;
+    }
+    let head = git_out(tree, &["rev-parse", "--verify", "HEAD"]).await?;
+    anyhow::ensure!(head.trim() == reading.head, "The checkout changed after the final check");
+    git_out(project, &["worktree", "remove", "--", path]).await?;
+    if let Some(branch) = reading.branch.as_deref() {
+        if let Ok(list) = git_out(project, &["worktree", "list", "--porcelain"]).await {
+            if !worktree_records(&list).iter().any(|record| record.branch.as_deref() == Some(branch)) {
+                let reference = format!("refs/heads/{branch}");
+                let _ = git_out(project, &["update-ref", "-d", &reference, &reading.head]).await;
+            }
         }
     }
     Ok(())
@@ -1101,6 +1135,7 @@ mod tests {
 
         let failed = scans.start(async { anyhow::bail!("scan paused") });
         assert!(Arc::ptr_eq(&first, failed.borrow().preview.as_ref().unwrap()));
+        assert!(confirmed_preview(&failed.borrow(), Some("first")).is_err());
         let result = completed(failed).await;
         assert_eq!(result.error.as_deref(), Some("scan paused"));
         assert!(Arc::ptr_eq(&first, result.preview.as_ref().unwrap()));
@@ -1133,7 +1168,10 @@ mod tests {
         save_snapshot(&path, &saved).await.unwrap();
         let recovered = load_snapshot(&path).await.unwrap();
         assert_eq!(recovered.scanned_at, saved.scanned_at);
-        assert_ne!(recovered.generation, saved.generation);
+        assert!(recovered.generation.is_empty());
+        let state = ScanState { preview: Some(Arc::new(recovered)), ..ScanState::default() };
+        assert!(confirmed_preview(&state, Some("original")).is_err());
+        assert!(confirmed_preview(&state, None).is_err());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -1224,12 +1262,20 @@ mod tests {
         assert!(tree_row.removable, "{}", tree_row.reason);
         assert!(tree_row.expired);
 
+        let checked = read_tree(Path::new(&project), &tree).await;
         // A dirty file protects it again, however old.
         std::fs::write(tree.join("new.txt"), "mine").unwrap();
+        assert!(remove_checked_worktree(&dir, &tree, &checked).await.is_err());
+        assert_eq!(std::fs::read_to_string(tree.join("new.txt")).unwrap(), "mine");
         let rows = scan_tree(&project, "one", &at, &[], policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
         assert!(!tree_row.removable);
         assert!(tree_row.reason.contains("local changes or untracked"), "{}", tree_row.reason);
+
+        assert!(git_out(&tree, &["add", "new.txt"]).await.is_ok());
+        assert!(git_out(&tree, &["commit", "-m", "new work"]).await.is_ok());
+        assert!(remove_checked_worktree(&dir, &tree, &checked).await.is_err());
+        assert_eq!(std::fs::read_to_string(tree.join("new.txt")).unwrap(), "mine");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1074,7 +1074,7 @@ export type CleanupReport = { removed: Array<CleanupRemoved>, skipped: Array<Cle
 /**
  * The owner host's current attempt and most recent completed scan.
  */
-export type CleanupScanStatus = { settings: CleanupSettings, scanning: boolean, error: string | null, preview: CleanupPreview | null, };
+export type CleanupScanStatus = { settings: CleanupSettings, scanning: boolean, reviewAvailable: boolean, error: string | null, preview: CleanupPreview | null, };
 
 /**
  * The cleanup policy, stored in `settings.json` because the server acts on it

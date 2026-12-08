@@ -25,6 +25,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.Button
@@ -123,6 +126,7 @@ fun humanBytes(n: Long): String = when {
 @Serializable
 private data class CleanupScanStatus(
     val settings: CleanupSettings, val scanning: Boolean, val error: String? = null, val preview: CleanupPreview? = null,
+    val reviewAvailable: Boolean = false,
 )
 
 private enum class CleanupFilter(val label: String, val emptyTitle: String) {
@@ -134,7 +138,7 @@ private enum class CleanupFilter(val label: String, val emptyTitle: String) {
 }
 
 private data class CleanupReview(
-    val machine: String, val generation: String?, val filter: CleanupFilter,
+    val machine: String, val generation: String, val filter: CleanupFilter,
     val items: List<CleanupItem>, val rows: List<CleanupItem>, val bytes: Long,
 )
 
@@ -279,6 +283,7 @@ private fun StorageMachine(
     val selectedItems = rows.filter { it.selectable && it.id in selected }
     val hidden = selectedItems.count { !filter.includes(it) }
     val bytes = estimate(selectedItems, rows)
+    val canReview = connected && !working && status?.reviewAvailable == true && !preview?.generation.isNullOrEmpty()
     val scanning = connected && (status?.scanning ?: true)
     val scanTitle = when {
         preview != null -> "Last scan · ${scanTime(preview.scannedAt)}"
@@ -305,10 +310,13 @@ private fun StorageMachine(
                 Column(Modifier.align(Alignment.CenterVertically)) {
                     Text("${selectedItems.size} selected" + if (hidden > 0) " · $hidden hidden" else "", style = Wain.Font.footnoteStrong)
                     Text(machine + if (selectedItems.isEmpty()) "" else " · About ${humanBytes(bytes)}", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    if (legacy) Text("Update Wain on this machine to review cleanup.", style = Wain.Font.footnote.copy(color = Wain.secondary))
                 }
                 Button(
-                    onClick = { reviewed = CleanupReview(machine, preview.generation, filter, selectedItems, rows, bytes) },
-                    enabled = connected && !working && selectedItems.isNotEmpty(),
+                    onClick = {
+                        preview.generation?.let { reviewed = CleanupReview(machine, it, filter, selectedItems, rows, bytes) }
+                    },
+                    enabled = canReview && selectedItems.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = Wain.primary, contentColor = Wain.onPrimary),
                     shape = RoundedCornerShape(Wain.Radius.md),
                     modifier = Modifier.heightIn(min = 48.dp).then(if (large) Modifier.fillMaxWidth() else Modifier),
@@ -435,8 +443,12 @@ private fun StorageMachine(
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(if (checked) Icons.Filled.Check else Icons.Outlined.Storage, null,
-                                    Modifier.size(18.dp), tint = if (item.selectable) Wain.text else Wain.mark)
+                                val mark = when {
+                                    !item.selectable -> Icons.Outlined.Lock
+                                    checked -> Icons.Filled.CheckBox
+                                    else -> Icons.Outlined.CheckBoxOutlineBlank
+                                }
+                                Icon(mark, null, Modifier.size(18.dp), tint = if (item.selectable) Wain.text else Wain.mark)
                                 StorageItem(item, rows, item.reason, large)
                             }
                         }
@@ -462,15 +474,14 @@ private fun StorageMachine(
     }
 
     reviewed?.let { target ->
-        StorageConfirmation(target, large, cancel = { reviewed = null }) {
-            if (connected && !working) {
+        StorageConfirmation(target, large, canReview, cancel = { reviewed = null }) {
+            if (canReview) {
                 reviewed = null
                 working = true
                 error = null
                 scope.launch {
                     try {
-                        val args = if (target.generation.isNullOrEmpty()) jsonOf("ids" to target.items.map { it.id })
-                        else jsonOf("ids" to target.items.map { it.id }, "generation" to target.generation)
+                        val args = jsonOf("ids" to target.items.map { it.id }, "generation" to target.generation)
                         report = wireJson.decodeFromJsonElement(CleanupReport.serializer(), store.call(server, "clean_cleanup", args))
                         selected = emptySet()
                     } catch (failure: Exception) {
@@ -517,7 +528,7 @@ private fun StorageItem(item: CleanupItem, rows: List<CleanupItem>, subtitle: St
 }
 
 @Composable
-private fun StorageConfirmation(target: CleanupReview, large: Boolean, cancel: () -> Unit, remove: () -> Unit) {
+private fun StorageConfirmation(target: CleanupReview, large: Boolean, canReview: Boolean, cancel: () -> Unit, remove: () -> Unit) {
     val focus = remember { FocusRequester() }
     Dialog(onDismissRequest = cancel) {
         Column(
@@ -542,7 +553,7 @@ private fun StorageConfirmation(target: CleanupReview, large: Boolean, cancel: (
             }
             Text("This can’t be undone. Items that fail a final safety check are kept.", style = Wain.Font.footnote.copy(color = Wain.secondary))
             val removeButton: @Composable (Modifier) -> Unit = { modifier ->
-                Button(remove, modifier.heightIn(min = 48.dp),
+                Button(remove, modifier.heightIn(min = 48.dp), enabled = canReview,
                     colors = ButtonDefaults.buttonColors(containerColor = Wain.unread, contentColor = Wain.onColor),
                     shape = RoundedCornerShape(Wain.Radius.md)) { Text("Remove ${itemCount(target.items.size)}") }
             }

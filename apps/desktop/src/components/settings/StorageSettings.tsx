@@ -15,7 +15,7 @@ import type { CleanupItem, CleanupPreview, CleanupReport, CleanupScanStatus, Cle
 
 const filters = ["All", "Worktrees", "Build caches"] as const;
 type Filter = typeof filters[number];
-type Review = { machine: string; filter: Filter; items: CleanupItem[]; rows: CleanupItem[]; generation?: string; bytes: number };
+type Review = { machine: string; filter: Filter; items: CleanupItem[]; rows: CleanupItem[]; generation: string; bytes: number };
 
 /// Storage follows the chosen host even when that host temporarily disconnects.
 export default function StorageSettings() {
@@ -98,16 +98,16 @@ function Machine({ server, machines, connected, cache, onPick }: {
         const previous = statusRef.current;
         const settings = await invoke<CleanupSettings>("cleanup_settings", {}, server, controller.signal)
           .catch(() => previous?.settings ?? { auto: false, retentionDays: 30 });
-        apply({ settings, preview: previous?.preview ?? null, scanning: true, error: null });
+        apply({ settings, preview: previous?.preview ?? null, scanning: true, reviewAvailable: false, error: null });
         const preview = await invoke<CleanupPreview>("scan_cleanup", {}, server,
           AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]));
         apply({ settings: preview.settings, preview: preview.note ? previous?.preview ?? null : preview,
-          scanning: false, error: preview.note ?? null });
+          scanning: false, reviewAvailable: false, error: preview.note ?? null });
       } catch (e) {
         if (controller.signal.aborted) return;
         const current = statusRef.current;
-        if (current) apply({ ...current, scanning: false, error: String(e) });
-        else setStatus({ settings: { auto: false, retentionDays: 30 }, preview: null, scanning: false, error: String(e) });
+        if (current) apply({ ...current, scanning: false, reviewAvailable: false, error: String(e) });
+        else setStatus({ settings: { auto: false, retentionDays: 30 }, preview: null, scanning: false, reviewAvailable: false, error: String(e) });
         if (!legacy.current) timer = setTimeout(() => void read(false), 8000);
       }
     };
@@ -128,7 +128,7 @@ function Machine({ server, machines, connected, cache, onPick }: {
   const visibleEligible = visible.filter(selectable);
   const allVisibleSelected = visibleEligible.length > 0 && visibleEligible.every((item) => picked.has(item.id));
   const machine = serverName(server);
-  const canReview = connected && !working && !!selected.length;
+  const canReview = connected && !working && status?.reviewAvailable === true && !!preview?.generation && !!selected.length;
   const previousCount = useRef(selected.length);
 
   useEffect(() => {
@@ -276,6 +276,7 @@ function Machine({ server, machines, connected, cache, onPick }: {
             <div className="min-w-0 flex-1">
               <div className="text-ui font-semibold">{selected.length} selected{hidden > 0 && ` · ${hidden} hidden`}</div>
               <div className="text-xs text-muted-foreground">{machine}{selected.length > 0 && ` · About ${formatBytes(selectedBytes)}`}</div>
+              {legacy.current && <p className="text-xs text-muted-foreground">Update Wain on this machine to review cleanup.</p>}
             </div>
             <Button variant="secondary" size="sm" disabled={!connected || working || !visibleEligible.length}
               onClick={() => setPicked((ids) => {
@@ -287,7 +288,7 @@ function Machine({ server, machines, connected, cache, onPick }: {
                 return next;
               })}>{allVisibleSelected ? "Clear visible" : "Select visible"}</Button>
             <Button size="sm" disabled={!canReview}
-              onClick={() => setReview({ machine, filter, items: selected, rows: preview.items, generation: preview.generation || undefined, bytes: selectedBytes })}>
+              onClick={() => setReview({ machine, filter, items: selected, rows: preview.items, generation: preview.generation, bytes: selectedBytes })}>
               Review cleanup
             </Button>
           </div>
@@ -322,7 +323,7 @@ function Machine({ server, machines, connected, cache, onPick }: {
           <p className="text-xs text-muted-foreground">This can’t be undone. Items that fail a final safety check are kept.</p>
           <div className="flex flex-wrap justify-end gap-2">
             <Button variant="secondary" size="sm" onClick={() => setReview(null)}>Cancel</Button>
-            <Button variant="destructive" size="sm" disabled={!connected || working} onClick={() => void clean(review)}>Remove {itemCount(review.items.length)}</Button>
+            <Button variant="destructive" size="sm" disabled={!canReview} onClick={() => void clean(review)}>Remove {itemCount(review.items.length)}</Button>
           </div>
         </DialogContent>}
       </Dialog>
