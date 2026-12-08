@@ -215,11 +215,15 @@ pub fn spawn_auto(sink: crate::sink::Sink) {
 /// enough. Only expired rows are taken, and `expired` already required every
 /// safety check.
 pub async fn auto_pass() -> Option<CleanupReport> {
+    auto_pass_at(SystemTime::now()).await
+}
+
+async fn auto_pass_at(now: SystemTime) -> Option<CleanupReport> {
     let policy = settings::read().await.cleanup.usable();
     if !policy.auto {
         return None;
     }
-    let preview = scan_with(policy, SystemTime::now()).await;
+    let preview = scan_with(policy, now).await;
     // Worktrees only: a cache is rebuilt when a person asks for it, never by
     // the clock.
     let ids: Vec<String> = preview
@@ -426,7 +430,9 @@ async fn scan_tree(
         .iter()
         .any(|(p, _)| p.file_name().is_some_and(|n| n == "target") && cargo_lock_held(p));
 
-    let (removable, reason) = if !reading.exists {
+    let (removable, reason) = if store::checkout_preserved_for_retention(tree).await.unwrap_or(true) {
+        (false, "Kept: queued merge cleanup preserved this checkout".to_string())
+    } else if !reading.exists {
         (true, "The worktree is already gone; only its registration is left".to_string())
     } else if let Some(lock) = &reading.blocked_by {
         (false, format!("Kept: the worktree is locked or in use ({lock})"))
@@ -654,6 +660,9 @@ async fn remove(item: &CleanupItem) -> Result<()> {
             // A tree git no longer knows still gets pruned, but with no branch
             // named: deleting a branch is only right when the registered tree
             // it belonged to is what went.
+            if store::checkout_preserved_for_retention(tree).await? {
+                anyhow::bail!("Queued merge cleanup preserved this checkout");
+            }
             git::remove_worktree(&item.project, &item.path, branch.as_deref()).await?;
         }
         CleanupKind::BuildCache => {
@@ -878,5 +887,55 @@ mod tests {
         assert!(tree_row.reason.contains("local changes or untracked"), "{}", tree_row.reason);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn retention_preserves_only_the_checkout_left_by_queued_merge() {
+        crate::tests::in_disposable_home("cleanup::tests::retention_preserves_only_the_checkout_left_by_queued_merge", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let project = home.join("repository");
+            std::fs::create_dir(&project).unwrap();
+            let project_path = project.to_str().unwrap();
+            let run = |args: &[&str]| {
+                let out = std::process::Command::new("git").args(args).current_dir(&project).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            };
+            run(&["init", "-q", "-b", "main"]);
+            run(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-qm", "first"]);
+            let tree = store::worktree_path(project_path, "preserved");
+            let unrelated = store::worktree_path(project_path, "unrelated");
+            run(&["worktree", "add", "-qb", "worktree-preserved", &tree]);
+            run(&["worktree", "add", "-qb", "worktree-unrelated", &unrelated]);
+            crate::projects::add_project(project_path).await.unwrap();
+            set_cleanup_settings(true, 1).await.unwrap();
+
+            let mut row = crate::tests::session_row("held-merge", project_path, None);
+            row.cwd = tree.clone();
+            row.worktree_name = Some("preserved".into());
+            let created = row.created.clone();
+            store::append_session_index_item(row).await.unwrap();
+            let request = uuid::Uuid::new_v4().to_string();
+            let sink = crate::Sink::new(|_, _| {});
+            crate::finish_held_session("held-merge", &created, false, &request, None, None, None, true, sink.clone())
+                .await.unwrap();
+            run(&["worktree", "remove", "--force", &tree]);
+            run(&["worktree", "add", "-q", &tree, "worktree-preserved"]);
+            assert!(crate::delete_session("held-merge", sink).await.unwrap());
+            drop(crate::session_processes::lock("held-merge").await);
+            assert!(store::get_session_index_item("held-merge").await.unwrap().is_none());
+
+            let next_year = SystemTime::now() + days(365);
+            let report = auto_pass_at(next_year).await.unwrap();
+            assert!(report.removed.iter().any(|removed| removed.name == "unrelated"));
+            assert!(Path::new(&tree).join(".git").exists());
+            assert!(!Path::new(&unrelated).exists());
+
+            run(&["worktree", "remove", "--force", &tree]);
+            run(&["worktree", "add", "-q", &tree, "worktree-preserved"]);
+            let report = auto_pass_at(next_year).await.unwrap();
+            assert!(report.removed.iter().any(|removed| removed.name == "preserved"));
+            assert!(!Path::new(&tree).exists());
+        });
     }
 }

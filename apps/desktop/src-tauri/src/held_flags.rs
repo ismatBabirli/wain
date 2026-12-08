@@ -728,7 +728,10 @@ mod flush {
                                         None => Ok((json!(item), None)),
                                     }
                                 }
-                                Ok(EndOutcome::CheckoutKept { item, message }) => Ok((json!(item), Some(message))),
+                                Ok(EndOutcome::CheckoutKept { item, message }) => {
+                                    save_cleanup_warning(&held, end, format!("{}: {message}", saved.name)).await
+                                        .map(|()| (json!(item), None)).map_err(|e| machines::CallError::Refused(format!("{e:#}")))
+                                }
                                 Ok(EndOutcome::Refused { message }) => {
                                     let verb = if end.delete { "delete" } else { "archive" };
                                     host_refusals.push(format!("Could not {verb} the task on {}. {message}", saved.name));

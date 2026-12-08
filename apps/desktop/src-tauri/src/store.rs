@@ -1738,19 +1738,51 @@ pub async fn set_session_flags(
 const HELD_ARCHIVES: &str = "heldArchiveRequests";
 const CURRENT_HELD_ARCHIVE: &str = "currentHeldArchiveRequest";
 const PRESERVED_MERGE_CHECKOUT: &str = "preservedMergeCheckout";
+const HELD_MERGE_WARNINGS: &str = "heldMergeCheckoutWarnings";
 const HELD_DELETES: &str = "heldDeleteRequests";
 const REOPEN_GENERATION: &str = "reopenGeneration";
 
 /// Clears source-machine lifecycle metadata before saving a restored generation.
 pub(crate) fn clear_restored_lifecycle(item: &mut SessionIndexItem) {
-    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, PRESERVED_MERGE_CHECKOUT, HELD_DELETES, REOPEN_GENERATION, PENDING_REPORT_DETACH] {
+    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, PRESERVED_MERGE_CHECKOUT, HELD_MERGE_WARNINGS, HELD_DELETES,
+        REOPEN_GENERATION, PENDING_REPORT_DETACH] {
         item.unknown.remove(key);
     }
 }
 
 /// Queued cleanup preserved the checkout for this session generation.
 pub(crate) fn merge_checkout_preserved(item: &SessionIndexItem) -> bool {
-    item.unknown.get(PRESERVED_MERGE_CHECKOUT).and_then(Value::as_bool) == Some(true)
+    match (preserved_merge_path(item), session_worktree_path(item)) {
+        (Some(protected), Some(current)) => protected == current,
+        _ => false,
+    }
+}
+
+fn session_worktree_path(item: &SessionIndexItem) -> Option<String> {
+    item.worktree_name.as_ref().map(|name| worktree_path(&item.project_path, name))
+}
+
+fn preserved_merge_path(item: &SessionIndexItem) -> Option<String> {
+    let saved = item.unknown.get(PRESERVED_MERGE_CHECKOUT)?;
+    saved.as_str().map(str::to_owned).or_else(|| {
+        (saved.as_bool() == Some(true)).then(|| session_worktree_path(item)).flatten()
+    })
+}
+
+fn record_preserved_merge(item: &mut SessionIndexItem, request: &str) {
+    remember_merge_path(item);
+    let warnings = item.unknown.entry(HELD_MERGE_WARNINGS).or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(warnings) = warnings.as_array_mut() {
+        if !warnings.iter().any(|saved| saved.as_str() == Some(request)) {
+            warnings.push(Value::String(request.into()));
+        }
+    }
+}
+
+fn remember_merge_path(item: &mut SessionIndexItem) {
+    if let Some(path) = session_worktree_path(item) {
+        item.unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::String(path));
+    }
 }
 
 #[derive(Debug)]
@@ -1843,7 +1875,7 @@ pub(crate) enum HeldMergeCheckout {
 #[derive(PartialEq, Serialize, Deserialize)]
 struct CheckoutIdentity {
     directory: CheckoutFileIdentity,
-    git_link: CheckoutFileIdentity,
+    git_link: Option<CheckoutFileIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     registration: Option<CheckoutRegistration>,
 }
@@ -1876,13 +1908,18 @@ impl CheckoutIdentity {
     async fn read(item: &SessionIndexItem) -> Result<Option<Self>> {
         let Some(name) = item.worktree_name.as_deref() else { return Ok(None) };
         let path = PathBuf::from(worktree_path(&item.project_path, name));
-        let Some(directory) = Self::file_identity(&path, true).await? else {
+        let identity = Self::read_path(&path).await?;
+        if identity.is_none() {
             // A missing checkout is only meaningful on a reachable project.
             fs::metadata(&item.project_path).await?;
-            return Ok(None);
-        };
-        let Some(git_link) = Self::file_identity(&path.join(".git"), false).await? else { return Ok(None) };
-        let registration = Self::registration(&path).await?;
+        }
+        Ok(identity)
+    }
+
+    async fn read_path(path: &Path) -> Result<Option<Self>> {
+        let Some(directory) = Self::file_identity(path, true).await? else { return Ok(None) };
+        let git_link = Self::file_identity(&path.join(".git"), false).await?;
+        let registration = if git_link.is_some() { Self::registration(path).await? } else { None };
         Ok(Some(Self { directory, git_link, registration }))
     }
 
@@ -1899,10 +1936,13 @@ impl CheckoutIdentity {
     }
 
     async fn matches_current(&self, item: &SessionIndexItem) -> Result<bool> {
-        Ok(Self::read(item).await?.is_some_and(|current| {
-            self.directory == current.directory && self.git_link == current.git_link
-                && (self.registration.is_none() || self.registration == current.registration)
-        }))
+        Ok(Self::read(item).await?.is_some_and(|current| self.matches(&current)))
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        self.directory == current.directory
+            && (self.git_link.is_none() || self.git_link == current.git_link)
+            && (self.registration.is_none() || self.registration == current.registration)
     }
 
     async fn file_identity(path: &Path, directory: bool) -> Result<Option<CheckoutFileIdentity>> {
@@ -1921,6 +1961,89 @@ impl CheckoutIdentity {
         let Some((dev, ino)) = crate::platform::file_id(path) else { return Ok(None) };
         Ok(Some(CheckoutFileIdentity { device: dev, inode: ino, birth: metadata.created().ok() }))
     }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PreservedMerges {
+    warnings: Vec<PreservedMergeWarning>,
+    checkouts: Vec<PreservedCheckout>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct PreservedMergeWarning {
+    target: ArchiveTarget,
+    request: String,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct PreservedCheckout {
+    path: PathBuf,
+    identity: CheckoutIdentity,
+}
+
+async fn preserved_merges_path() -> Result<PathBuf> {
+    Ok(get_sessions_dir().await?.join("preserved-merges.json"))
+}
+
+/// Keeps completed warnings when the exact generation's row is gone.
+pub(crate) async fn recorded_merge_checkout_warning(target: &ArchiveTarget, request: &str) -> Result<bool> {
+    if get_session_index_item(&target.id).await?.is_some_and(|row| {
+        row.created == target.created && merge_warning_requests(&row).any(|saved| saved == request)
+    }) {
+        return Ok(true);
+    }
+    let records: PreservedMerges = read_json(&preserved_merges_path().await?).await?;
+    Ok(records.warnings.iter().any(|saved| saved.target == *target && saved.request == request))
+}
+
+fn merge_warning_requests(item: &SessionIndexItem) -> impl Iterator<Item = &str> {
+    item.unknown.get(HELD_MERGE_WARNINGS).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// Publishes preservation before the index can drop a row or its checkout association.
+/// Callers hold INDEX_LOCK, so the record remains valid even if the next index write fails.
+async fn retain_preserved_merges(rows: &[SessionIndexItem]) -> Result<()> {
+    if !rows.iter().any(|row| preserved_merge_path(row).is_some() || merge_warning_requests(row).next().is_some()) {
+        return Ok(());
+    }
+    let path = preserved_merges_path().await?;
+    let mut records: PreservedMerges = read_json(&path).await?;
+    let count = (records.warnings.len(), records.checkouts.len());
+    for row in rows {
+        for request in merge_warning_requests(row) {
+            let receipt = PreservedMergeWarning { target: ArchiveTarget::from(row), request: request.into() };
+            if !records.warnings.contains(&receipt) {
+                records.warnings.push(receipt);
+            }
+        }
+        if let Some(candidate) = preserved_merge_path(row).filter(|_| merge_checkout_preserved(row)) {
+            let candidate = PathBuf::from(candidate);
+            if let Some(identity) = CheckoutIdentity::read_path(&candidate).await? {
+                let checkout = PreservedCheckout { path: crate::git::resolved(&candidate), identity };
+                if !records.checkouts.contains(&checkout) {
+                    records.checkouts.push(checkout);
+                }
+            }
+        }
+    }
+    if count != (records.warnings.len(), records.checkouts.len()) {
+        write_private_atomic(&path, &serde_json::to_vec(&records)?)?;
+    }
+    Ok(())
+}
+
+/// Rechecks the protected checkout's observed identity before retention can remove it.
+pub(crate) async fn checkout_preserved_for_retention(path: &Path) -> Result<bool> {
+    let records: PreservedMerges = read_json(&preserved_merges_path().await?).await?;
+    if records.checkouts.is_empty() {
+        return Ok(false);
+    }
+    let resolved = crate::git::resolved(path);
+    if !records.checkouts.iter().any(|saved| saved.path == resolved) {
+        return Ok(false);
+    }
+    let Some(identity) = CheckoutIdentity::read_path(path).await? else { return Ok(false) };
+    Ok(records.checkouts.iter().any(|saved| saved.path == resolved && saved.identity.matches(&identity)))
 }
 
 fn held_checkout_origin(item: &SessionIndexItem) -> Result<Option<CheckoutIdentity>> {
@@ -1968,24 +2091,27 @@ pub(crate) async fn held_merge_checkout_needs_relocation(item: &SessionIndexItem
 pub(crate) async fn finish_held_merge_checkout(
     row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, relocate: bool,
 ) -> Result<Option<SessionIndexItem>> {
-    edit_item(&row.session_id, |item| {
-        if item.created != row.created || item.worktree_removed || item.worktree_name != row.worktree_name
-            || item.project_path != row.project_path || item.cwd != row.cwd
-        {
-            return (Ok(None), false);
-        }
-        match held_merge_checkout(item, request) {
-            Ok(Some(current)) if current == phase => {
-                item.unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::Bool(true));
-                if relocate {
-                    relocate_to_project(item);
-                }
-                (Ok(Some(item.clone())), true)
-            }
-            Ok(_) => (Ok(None), false),
-            Err(error) => (Err(error), false),
-        }
-    }).await?.transpose().map(Option::flatten)
+    let _guard = INDEX_LOCK.lock().await;
+    let mut rows = read_index().await?;
+    let Some(item) = rows.iter_mut().find(|item| item.session_id == row.session_id) else { return Ok(None) };
+    if item.created != row.created || item.worktree_removed || item.worktree_name != row.worktree_name
+        || item.project_path != row.project_path || item.cwd != row.cwd
+        || held_merge_checkout(item, request)? != Some(phase)
+    {
+        return Ok(None);
+    }
+    if phase == HeldMergeCheckout::Removed {
+        remember_merge_path(item);
+    } else {
+        record_preserved_merge(item, request);
+    }
+    if relocate {
+        retain_preserved_merges(std::slice::from_ref(item)).await?;
+        relocate_to_project(item);
+    }
+    let result = item.clone();
+    write_session_index(rows).await?;
+    Ok(Some(result))
 }
 
 /// Acknowledge the cascade without rewriting the current flags or a replacement entry.
@@ -2119,7 +2245,7 @@ pub(crate) async fn write_session_flags(
         }
         sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
         if request.remove_worktree && sessions[root].worktree_name.is_some() && !sessions[root].worktree_removed {
-            sessions[root].unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::Bool(true));
+            record_preserved_merge(&mut sessions[root], request.id);
         }
     }
     let item = sessions[root].clone();
@@ -2133,6 +2259,8 @@ pub(crate) async fn write_session_flags(
 
 async fn set_archived_in(item: &mut SessionIndexItem, archived: bool) -> Result<()> {
     if held_merge_checkout_needs_relocation(item).await? {
+        remember_merge_path(item);
+        retain_preserved_merges(std::slice::from_ref(item)).await?;
         relocate_to_project(item);
     }
     item.unknown.remove(CURRENT_HELD_ARCHIVE);
@@ -2551,7 +2679,13 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan, request: Option
         (Vec::new(), None)
     };
     let ids: HashSet<_> = plan.ids().collect();
-    let (rows, remaining): (Vec<_>, _) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
+    let (mut rows, remaining): (Vec<_>, _) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
+    for row in &mut rows {
+        if preserved_merge_path(row).is_none() && held_merge_checkout_needs_relocation(row).await? {
+            remember_merge_path(row);
+        }
+    }
+    retain_preserved_merges(&rows).await?;
     let root = plan.targets[0].session.clone();
     let cleanup_warning = (request.is_some() && rows.iter().any(|row| !row.worktree_removed && row.worktree_name.is_some()))
         .then(|| "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.".into());

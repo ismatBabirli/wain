@@ -927,11 +927,22 @@ async fn remove_session_worktree(
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn finish_held_merge(session_id: &str, created: &str, request: &str, sink: Sink) -> Result<held_flags::EndOutcome, Fail> {
     let outcome = finish_held_session(session_id, created, false, request, None, None, None, true, sink).await?;
-    match outcome {
-        held_flags::EndOutcome::Applied { cleanup_warning: None, .. } => finish_held_merge_checkout(session_id, created, request).await,
-        outcome => Ok(outcome),
+    if !matches!(outcome, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }) {
+        return Ok(outcome);
     }
+    let outcome = finish_held_merge_checkout(session_id, created, request).await?;
+    if let held_flags::EndOutcome::Applied { item, cleanup_warning: None } = outcome {
+        let target = store::ArchiveTarget { id: session_id.into(), created: created.into() };
+        if store::recorded_merge_checkout_warning(&target, request).await? {
+            return Ok(held_flags::EndOutcome::CheckoutKept { item, message: MERGE_CHECKOUT_KEPT.into() });
+        }
+        return Ok(held_flags::EndOutcome::Applied { item, cleanup_warning: None });
+    }
+    Ok(outcome)
 }
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+const MERGE_CHECKOUT_KEPT: &str = "The checkout was kept because queued cleanup could not safely remove it.";
 
 /// Preserves queued checkouts and completes any index-only recovery from older receipts.
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -964,7 +975,7 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
     }
     Ok(EndOutcome::CheckoutKept {
         item: item.map(Box::new),
-        message: "The checkout was kept because queued cleanup could not safely remove it.".into(),
+        message: MERGE_CHECKOUT_KEPT.into(),
     })
 }
 
