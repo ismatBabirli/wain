@@ -2491,9 +2491,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::held_flags::hold_settle_and_announce(machine, session_id, Some(created), remove_worktree, sink).await;
         hold_session_end(machine: String, session_id: String, created: String, delete: bool, request: Option<String>) =>
             crate::held_flags::hold_end(machine, session_id, created, delete, request, sink).await;
-        finish_held_session(session_id: String, created: String, delete: bool, request: String, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, report_receipt_pending: Option<bool>) =>
+        finish_held_session(session_id: String, created: String, delete: bool, request: String, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, report_receipt_pending: Option<bool>, remove_worktree: Option<bool>) =>
             Box::pin(async {
-                let result = crate::finish_held_session(&session_id, &created, delete, &request, pinned, hidden, aside, sink).await;
+                let result = crate::finish_held_session(&session_id, &created, delete, &request, pinned, hidden, aside, remove_worktree.unwrap_or_default(), sink).await;
                 match result {
                     Err(error) if report_receipt_pending == Some(true) && error.0.is::<crate::store::CommittedDeleteReceiptPending>() =>
                         Ok(crate::held_flags::EndOutcome::ReceiptPending { message: error.0.to_string() }),
@@ -2502,7 +2502,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             }).await;
         set_held_session_aside(session_id: String, created: String, pinned: Option<bool>, aside: Option<bool>) =>
             crate::set_held_session_aside(&session_id, &created, pinned, aside, sink).await;
-        finish_held_merge_checkout(session_id: String, created: String, request: String) =>
+        finish_verified_merge_checkout(session_id: String, created: String, request: String) =>
             crate::finish_held_merge_checkout(&session_id, &created, &request).await;
         supersede_held_archive(session_id: String, created: String, request: String) =>
             crate::supersede_held_archive(&session_id, &created, &request).await;

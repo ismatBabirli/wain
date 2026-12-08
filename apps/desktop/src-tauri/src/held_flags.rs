@@ -676,6 +676,7 @@ mod flush {
                                 "delete": end.delete,
                                 "request": end.request,
                                 "reportReceiptPending": end.delete,
+                                "removeWorktree": held.remove_worktree,
                             }))
                         } else if let Some(created) = &held.created {
                             ("set_held_session_aside", json!({
@@ -725,7 +726,7 @@ mod flush {
                                         }
                                         None if !end.delete && held.remove_worktree => {
                                             // A replay acknowledgement may carry no row, but the checkout can still be pending.
-                                            match call("finish_held_merge_checkout", json!({
+                                            match call("finish_verified_merge_checkout", json!({
                                                 "sessionId": held.session_id, "created": end.created, "request": end.request,
                                             })).await {
                                                 Ok(value) => match serde_json::from_value::<EndOutcome>(value) {

@@ -946,6 +946,20 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
     }
     let target = if phase == Ready {
         manager().verify_shutdown_locked(session_id).await?;
+        if !store::held_merge_checkout_was_verified(&item)? {
+            return Ok(kept("The checkout was kept because its identity was not verified during Archive.".into()));
+        }
+        match store::held_merge_checkout_needs_relocation(&item).await {
+            Ok(false) => {}
+            Ok(true) => {
+                let moved = store::relocate_held_merge_checkout(&item, request, Ready).await?;
+                return Ok(EndOutcome::Applied {
+                    item: moved.map(Box::new),
+                    cleanup_warning: Some("The checkout was kept because it changed after Archive.".into()),
+                });
+            }
+            Err(_) => return Ok(kept("The checkout was kept because its identity could not be reverified.".into())),
+        }
         let Some(target) = store::advance_held_merge_checkout(&item, request, Ready, Started).await? else {
             return Ok(EndOutcome::applied(None));
         };
@@ -967,7 +981,7 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
             return Ok(EndOutcome::applied(None));
         }
     }
-    Ok(EndOutcome::applied(store::relocate_held_merge_checkout(&target, request).await?))
+    Ok(EndOutcome::applied(store::relocate_held_merge_checkout(&target, request, Removed).await?))
 }
 
 /// The reader's rename: written, locked against later generated titles, and
@@ -1030,7 +1044,7 @@ async fn write_session_flags(
     aside: Option<bool>,
     sink: Sink,
     locks: Option<(tokio::sync::MutexGuard<'static, ()>, tokio::sync::OwnedMutexGuard<()>)>,
-    request: Option<&str>,
+    request: Option<store::ArchiveRequest<'_>>,
 ) -> Result<Option<SessionIndexItem>, Fail> {
     let Some(previous) = store::get_session_index_item(session_id).await? else {
         return Ok(None);
@@ -1069,7 +1083,7 @@ async fn write_session_flags(
         settle_archived(&write.targets, &sink).await?;
         if let Some(request) = request {
             detached?;
-            store::complete_archive(&store::ArchiveTarget::from(&write.item), request).await?;
+            store::complete_archive(&store::ArchiveTarget::from(&write.item), request.id).await?;
         } else if let Err(error) = detached {
             eprintln!("could not finish detaching children of {session_id}: {error:?}");
         }
@@ -1220,6 +1234,7 @@ async fn finish_held_session(
     pinned: Option<bool>,
     hidden: Option<bool>,
     aside: Option<bool>,
+    remove_worktree: bool,
     sink: Sink,
 ) -> Result<held_flags::EndOutcome, Fail> {
     use held_flags::EndOutcome;
@@ -1267,7 +1282,8 @@ async fn finish_held_session(
         }
         None => bots::reader_did(
             session_id, Some(bots::Act::Settled), &sink.clone(),
-            write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(), Some((cascade, lifecycle)), Some(request)),
+            write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(),
+                Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree })),
         ).await,
     };
     match result {
@@ -1810,13 +1826,13 @@ mod tests {
             store::append_session_index_item(row).await.unwrap();
             let sink = Sink::new(|_, _| {});
             let request = uuid::Uuid::new_v4().to_string();
-            finish_held_session("root", &created, false, &request, None, None, None, sink.clone()).await.unwrap();
+            finish_held_session("root", &created, false, &request, None, None, None, false, sink.clone()).await.unwrap();
             let row = store::get_session_index_item("root").await.unwrap().unwrap();
             assert!(matches!(store::held_merge_checkout(&row, &request).unwrap(), Some(store::HeldMergeCheckout::Ready)));
 
             set_session_flags("root", Some(false), None, None, None, sink.clone()).await.unwrap();
             set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
-            let replay = finish_held_session("root", &created, false, &request, None, None, None, sink).await.unwrap();
+            let replay = finish_held_session("root", &created, false, &request, None, None, None, false, sink).await.unwrap();
             assert!(matches!(replay, held_flags::EndOutcome::Applied { item: None, cleanup_warning: None }));
             let row = store::get_session_index_item("root").await.unwrap().unwrap();
             assert!(row.archived);
@@ -1839,11 +1855,11 @@ mod tests {
             let sink = Sink::new(|_, _| {});
             let cancelled = uuid::Uuid::new_v4().to_string();
             supersede_held_archive("root", &created, &cancelled).await.unwrap();
-            finish_held_session("root", &created, false, &cancelled, None, None, None, sink.clone()).await.unwrap();
+            finish_held_session("root", &created, false, &cancelled, None, None, None, false, sink.clone()).await.unwrap();
             assert!(!store::get_session_index_item("root").await.unwrap().unwrap().archived);
 
             let committed = uuid::Uuid::new_v4().to_string();
-            finish_held_session("root", &created, false, &committed, None, None, None, sink).await.unwrap();
+            finish_held_session("root", &created, false, &committed, None, None, None, false, sink).await.unwrap();
             assert!(supersede_held_archive("root", &created, &committed).await.is_err());
             let row = store::get_session_index_item("root").await.unwrap().unwrap();
             assert!(matches!(store::held_merge_checkout(&row, &committed).unwrap(), Some(store::HeldMergeCheckout::Ready)));
@@ -1854,7 +1870,6 @@ mod tests {
     #[test]
     fn queued_checkout_relocation_does_not_repeat_git() {
         use super::*;
-        use store::HeldMergeCheckout::{Ready, Removed, Started};
         in_disposable_home("tests::queued_checkout_relocation_does_not_repeat_git", async {
             let home = store::get_home_app_dir().await.unwrap();
             let project = home.to_str().unwrap();
@@ -1865,14 +1880,16 @@ mod tests {
             let created = row.created.clone();
             store::append_session_index_item(row).await.unwrap();
             let request = uuid::Uuid::new_v4().to_string();
-            finish_held_session("root", &created, false, &request, None, None, None, Sink::new(|_, _| {})).await.unwrap();
-            let row = store::get_session_index_item("root").await.unwrap().unwrap();
-            store::advance_held_merge_checkout(&row, &request, Ready, Started).await.unwrap().unwrap();
-            store::advance_held_merge_checkout(&row, &request, Started, Removed).await.unwrap().unwrap();
+            finish_held_session("root", &created, false, &request, None, None, None, false, Sink::new(|_, _| {})).await.unwrap();
+            let mut row = store::get_session_index_item("root").await.unwrap().unwrap();
             std::fs::create_dir_all(&tree).unwrap();
             let replacement = std::path::Path::new(&tree).join("replacement.txt");
             std::fs::write(&replacement, "keep replacement data").unwrap();
 
+            let result = finish_held_merge_checkout("root", &created, &request).await.unwrap();
+            assert!(matches!(result, held_flags::EndOutcome::Applied { item: Some(row), cleanup_warning: Some(_) } if row.cwd == tree));
+            row.unknown.insert("currentHeldArchiveRequest".into(), serde_json::json!({ "request": request, "checkout": "removed" }));
+            store::append_session_index_item(row).await.unwrap();
             let result = finish_held_merge_checkout("root", &created, &request).await.unwrap();
             assert!(matches!(result, held_flags::EndOutcome::Applied { item: Some(row), cleanup_warning: None } if row.cwd == project && row.worktree_removed));
             assert_eq!(std::fs::read_to_string(replacement).unwrap(), "keep replacement data");
@@ -1918,7 +1935,7 @@ mod tests {
             let request = uuid::Uuid::new_v4().to_string();
             let first = tokio::spawn({
                 let (created, request) = (created.clone(), request.clone());
-                async move { finish_held_session("root", &created, false, &request, None, None, None, fault).await }
+                async move { finish_held_session("root", &created, false, &request, None, None, None, false, fault).await }
             });
             tokio::time::timeout(std::time::Duration::from_secs(5), wait).await.unwrap().unwrap();
             drop(guards);
@@ -1929,7 +1946,7 @@ mod tests {
             assert!(notify::state().await.chats.iter().any(|c| c.chat == "hidden"));
 
             set_session_flags("reopened", Some(false), None, None, None, sink.clone()).await.unwrap();
-            let result = finish_held_session("root", &created, false, &request, None, None, None, sink).await.unwrap();
+            let result = finish_held_session("root", &created, false, &request, None, None, None, false, sink).await.unwrap();
             assert!(matches!(result, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
             assert!(matches!(store::recorded_archive(&store::get_session_index_item("root").await.unwrap().unwrap(), &request).unwrap(), Some(store::ArchiveReceipt::Complete(_))));
             assert!(!store::get_session_index_item("reopened").await.unwrap().unwrap().archived);
@@ -1978,7 +1995,7 @@ mod tests {
             let sink = Sink::new(|_, _| {});
             let request = uuid::Uuid::new_v4().to_string();
             flags("uchg");
-            let first = finish_held_session("parent", &root.created, false, &request, None, None, None, sink.clone()).await;
+            let first = finish_held_session("parent", &root.created, false, &request, None, None, None, false, sink.clone()).await;
             flags("nouchg");
             assert!(matches!(first, Err(error) if error.0.to_string().contains("could not replace")));
             assert_eq!(std::fs::read(&index).unwrap(), original);
@@ -1987,7 +2004,7 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(path).unwrap(), "fixture transcript");
             }
 
-            let retry = finish_held_session("parent", &root.created, false, &request, None, None, None, sink).await.unwrap();
+            let retry = finish_held_session("parent", &root.created, false, &request, None, None, None, false, sink).await.unwrap();
             assert!(matches!(retry, held_flags::EndOutcome::Applied { item: Some(item), .. } if item.archived));
             let child = store::get_session_index_item("dirty").await.unwrap().unwrap();
             assert!(!child.archived && !child.hidden && child.parent_session_id.is_none());
@@ -2024,7 +2041,7 @@ mod tests {
                     set_session_flags(child_id, Some(false), None, None, None, sink.clone()).await.unwrap();
                     set_session_flags(child_id, Some(true), None, None, None, sink.clone()).await.unwrap();
                 }
-                let retry = finish_held_session(root_id, &root.created, true, &request, None, None, None, sink.clone()).await.unwrap();
+                let retry = finish_held_session(root_id, &root.created, true, &request, None, None, None, false, sink.clone()).await.unwrap();
                 assert!(matches!(retry, held_flags::EndOutcome::Refused { .. }));
                 assert!(store::get_session_index_item(root_id).await.unwrap().is_some());
                 let child = store::get_session_index_item(child_id).await.unwrap().unwrap();
@@ -2077,7 +2094,7 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
-            let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
+            let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, false, sink.clone()).await.unwrap();
             let replay = serde_json::to_value(repeated).unwrap();
             assert_eq!(replay["status"], "applied");
             assert!(replay["cleanupWarning"].as_str().unwrap().contains("checkout ownership could not be verified"));
@@ -2090,13 +2107,13 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
-            let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
+            let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, false, sink.clone()).await.unwrap();
             assert_eq!(serde_json::to_value(repeated).unwrap(), replay);
             for (created, request) in [
                 (root.created.as_str(), "019a0000-0000-7000-8000-000000000002"),
                 ("2002-01-01T00:00:00Z", REQUEST),
             ] {
-                let wrong = finish_held_session("parent", created, true, request, None, None, None, sink.clone()).await.unwrap();
+                let wrong = finish_held_session("parent", created, true, request, None, None, None, false, sink.clone()).await.unwrap();
                 assert!(matches!(wrong, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
             }
             assert_eq!(std::fs::read_to_string(child_log).unwrap(), "replacement transcript");
@@ -2129,12 +2146,12 @@ mod tests {
             let receipts = home.join("sessions/delete-receipts.json");
             std::fs::create_dir(&receipts).unwrap();
             let sink = Sink::new(|_, _| {});
-            let replay = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
+            let replay = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, false, sink.clone()).await.unwrap();
             assert!(matches!(replay, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
             assert!(store::get_session_index_item("quiet").await.unwrap().is_none());
             std::fs::remove_dir(&receipts).unwrap();
 
-            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
+            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, false, sink.clone()).await.unwrap();
             assert!(matches!(result, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !store::delete_cleanups().await.unwrap().is_empty() {
@@ -2147,17 +2164,17 @@ mod tests {
 
             for broken in ["unreadable receipt archive", "[]"] {
                 std::fs::write(&receipts, broken).unwrap();
-                let replay = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink.clone()).await;
+                let replay = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, false, sink.clone()).await;
                 assert!(matches!(replay, Err(error) if error.0.is::<store::CommittedDeleteReceiptPending>()));
             }
             std::fs::write(&receipts, "unreadable receipt archive").unwrap();
             let other_request = "019a0000-0000-7000-8000-000000000004";
             for (created, request) in [(CREATED, other_request), ("2026-12-02T00:00:00Z", REQUEST)] {
-                let replay = finish_held_session("quiet", created, true, request, None, None, None, sink.clone()).await;
+                let replay = finish_held_session("quiet", created, true, request, None, None, None, false, sink.clone()).await;
                 assert!(matches!(replay, Err(error) if !error.0.is::<store::CommittedDeleteReceiptPending>()));
             }
             std::fs::write(receipts, serde_json::to_vec(&saved).unwrap()).unwrap();
-            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink).await.unwrap();
+            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, false, sink).await.unwrap();
             assert!(matches!(result, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
         });
     }
@@ -2232,7 +2249,7 @@ mod tests {
 
             let sink = Sink::new(|_, _| {});
             flags("uchg");
-            let first = finish_held_session(&id, &item.created, true, &uuid::Uuid::new_v4().to_string(), None, None, None, sink.clone()).await;
+            let first = finish_held_session(&id, &item.created, true, &uuid::Uuid::new_v4().to_string(), None, None, None, false, sink.clone()).await;
             let removal = headless::automation::delete_recordings(&id);
             let jobs = store::delete_cleanups().await.unwrap();
             let kept = recording.exists();
@@ -2362,7 +2379,7 @@ mod tests {
                 let target = store::ArchiveTarget::from(&row);
                 flags("uchg");
                 let write = store::write_session_flags(parent, Some(true), None, None, None,
-                    store::FlagCascade::Hidden(vec![target.clone()]), request.as_deref()).await.unwrap().unwrap();
+                    store::FlagCascade::Hidden(vec![target.clone()]), request.as_deref().map(|id| store::ArchiveRequest { id, remove_worktree: false })).await.unwrap().unwrap();
                 let failed = finish_archive_detachments(&write.detached).await;
                 let response = remote_reports::take(vec![child.into()], vec![], vec![], false, false).await;
                 flags("nouchg");

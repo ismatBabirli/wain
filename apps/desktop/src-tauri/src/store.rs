@@ -1740,6 +1740,13 @@ const CURRENT_HELD_ARCHIVE: &str = "currentHeldArchiveRequest";
 const HELD_DELETES: &str = "heldDeleteRequests";
 const REOPEN_GENERATION: &str = "reopenGeneration";
 
+/// Clears source-machine lifecycle metadata before saving a restored generation.
+pub(crate) fn clear_restored_lifecycle(item: &mut SessionIndexItem) {
+    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, HELD_DELETES, REOPEN_GENERATION, PENDING_REPORT_DETACH] {
+        item.unknown.remove(key);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct BotChatArchiveRefused {
     session_id: String,
@@ -1831,6 +1838,14 @@ pub(crate) enum HeldMergeCheckout {
 struct CheckoutIdentity {
     directory: CheckoutFileIdentity,
     git_link: CheckoutFileIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<CheckoutRegistration>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct CheckoutRegistration {
+    path: PathBuf,
+    identity: CheckoutFileIdentity,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -1841,6 +1856,17 @@ struct CheckoutFileIdentity {
 }
 
 impl CheckoutIdentity {
+    async fn capture(item: &SessionIndexItem) -> Option<Self> {
+        let path = worktree_path(&item.project_path, item.worktree_name.as_deref()?);
+        if !crate::git::is_managed_worktree(Path::new(&item.project_path), Path::new(&path)) {
+            return None;
+        }
+        let identity = Self::read(item).await.ok()??;
+        let registration = identity.registration.as_ref()?;
+        let registry = crate::git::worktree_registry(&item.project_path).await?;
+        (registration.path.parent() == Some(registry.as_path())).then_some(identity)
+    }
+
     async fn read(item: &SessionIndexItem) -> Result<Option<Self>> {
         let Some(name) = item.worktree_name.as_deref() else { return Ok(None) };
         let path = PathBuf::from(worktree_path(&item.project_path, name));
@@ -1850,7 +1876,27 @@ impl CheckoutIdentity {
             return Ok(None);
         };
         let Some(git_link) = Self::file_identity(&path.join(".git"), false).await? else { return Ok(None) };
-        Ok(Some(Self { directory, git_link }))
+        let registration = Self::registration(&path).await?;
+        Ok(Some(Self { directory, git_link, registration }))
+    }
+
+    async fn registration(checkout: &Path) -> Result<Option<CheckoutRegistration>> {
+        let link = checkout.join(".git");
+        let contents = fs::read_to_string(&link).await?;
+        let Some(target) = contents.trim().strip_prefix("gitdir: ") else { return Ok(None) };
+        let Ok(path) = fs::canonicalize(checkout.join(target)).await else { return Ok(None) };
+        let Some(identity) = Self::file_identity(&path, true).await? else { return Ok(None) };
+        let Ok(back) = fs::read_to_string(path.join("gitdir")).await else { return Ok(None) };
+        let Ok(back) = fs::canonicalize(path.join(back.trim())).await else { return Ok(None) };
+        let checkout_link = fs::canonicalize(&link).await?;
+        Ok((back == checkout_link).then_some(CheckoutRegistration { path, identity }))
+    }
+
+    async fn matches_current(&self, item: &SessionIndexItem) -> Result<bool> {
+        Ok(Self::read(item).await?.is_some_and(|current| {
+            self.directory == current.directory && self.git_link == current.git_link
+                && (self.registration.is_none() || self.registration == current.registration)
+        }))
     }
 
     async fn file_identity(path: &Path, directory: bool) -> Result<Option<CheckoutFileIdentity>> {
@@ -1871,12 +1917,26 @@ impl CheckoutIdentity {
     }
 }
 
+fn held_checkout_origin(item: &SessionIndexItem) -> Result<Option<CheckoutIdentity>> {
+    Ok(item.unknown.get(CURRENT_HELD_ARCHIVE).and_then(|state| state.get("original"))
+        .filter(|value| !value.is_null()).map(|value| serde_json::from_value(value.clone())).transpose()?)
+}
+
+/// Only a checkout verified during the initial Archive can be eligible for Git removal.
+pub(crate) fn held_merge_checkout_was_verified(item: &SessionIndexItem) -> Result<bool> {
+    Ok(held_checkout_origin(item)?.is_some_and(|origin| origin.registration.is_some()))
+}
+
 /// A checkout phase belongs to the archive that still owns the settled row.
 pub(crate) fn held_merge_checkout(item: &SessionIndexItem, request: &str) -> Result<Option<HeldMergeCheckout>> {
     if !item.archived || !matches!(recorded_archive(item, request)?, Some(ArchiveReceipt::Complete(_))) {
         return Ok(None);
     }
     let Some(archive) = item.unknown.get(CURRENT_HELD_ARCHIVE) else { return Ok(None) };
+    checkout_phase(archive, request)
+}
+
+fn checkout_phase(archive: &Value, request: &str) -> Result<Option<HeldMergeCheckout>> {
     if archive.as_str() == Some(request) {
         Ok(Some(HeldMergeCheckout::Ready))
     } else if archive["request"].as_str() == Some(request) {
@@ -1890,40 +1950,42 @@ pub(crate) fn held_merge_checkout(item: &SessionIndexItem, request: &str) -> Res
 pub(crate) async fn advance_held_merge_checkout(
     row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, next: HeldMergeCheckout,
 ) -> Result<Option<SessionIndexItem>> {
-    let mut state = serde_json::json!({ "request": request, "checkout": next });
-    if next == HeldMergeCheckout::Started {
-        if let Some(original) = CheckoutIdentity::read(row).await? {
-            state["original"] = serde_json::to_value(original)?;
-        }
+    if next == HeldMergeCheckout::Started && !held_merge_checkout_was_verified(row)? {
+        return Ok(None);
     }
     edit_held_merge_checkout(row, request, phase, |item| {
+        let mut state = serde_json::json!({ "request": request, "checkout": next });
+        if next == HeldMergeCheckout::Started {
+            if let Some(original) = item.unknown.get(CURRENT_HELD_ARCHIVE).and_then(|state| state.get("original")) {
+                state["original"] = original.clone();
+            }
+        }
         item.unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
     }).await
 }
 
 /// An attempted removal never grants authority over a replacement checkout.
 pub(crate) async fn held_merge_checkout_needs_relocation(item: &SessionIndexItem) -> Result<bool> {
-    if item.worktree_removed || item.worktree_name.is_none() {
+    if !item.archived || item.worktree_removed || item.worktree_name.is_none() {
         return Ok(false);
     }
     let Some(archive) = item.unknown.get(CURRENT_HELD_ARCHIVE) else { return Ok(false) };
     let Some(request) = archive["request"].as_str() else { return Ok(false) };
-    match held_merge_checkout(item, request)? {
+    match checkout_phase(archive, request)? {
         Some(HeldMergeCheckout::Removed) => Ok(true),
-        Some(HeldMergeCheckout::Started) => {
-            let original = serde_json::from_value::<Option<CheckoutIdentity>>(archive["original"].clone())?;
-            Ok(match original {
-                Some(original) => CheckoutIdentity::read(item).await?.as_ref() != Some(&original),
-                None => true,
-            })
-        }
+        Some(phase @ (HeldMergeCheckout::Ready | HeldMergeCheckout::Started)) => match held_checkout_origin(item)? {
+            Some(original) => Ok(!original.matches_current(item).await?),
+            None => Ok(phase == HeldMergeCheckout::Started),
+        },
         _ => Ok(false),
     }
 }
 
 /// Relocation retries only the index write for the verified checkout removal.
-pub(crate) async fn relocate_held_merge_checkout(row: &SessionIndexItem, request: &str) -> Result<Option<SessionIndexItem>> {
-    edit_held_merge_checkout(row, request, HeldMergeCheckout::Removed, relocate_to_project).await
+pub(crate) async fn relocate_held_merge_checkout(
+    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout,
+) -> Result<Option<SessionIndexItem>> {
+    edit_held_merge_checkout(row, request, phase, relocate_to_project).await
 }
 
 async fn edit_held_merge_checkout(
@@ -1974,6 +2036,12 @@ pub(crate) struct FlagWrite {
     pub(crate) detached: Vec<ArchiveTarget>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveRequest<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) remove_worktree: bool,
+}
+
 /// Check this before detaching children in preparation for an archive.
 pub(crate) async fn check_archive_allowed(session_id: &str, archived: Option<bool>) -> Result<()> {
     if archived == Some(true) {
@@ -1994,7 +2062,7 @@ pub(crate) async fn write_session_flags(
     hidden: Option<bool>,
     aside: Option<bool>,
     cascade: FlagCascade,
-    archive_request: Option<&str>,
+    archive_request: Option<ArchiveRequest<'_>>,
 ) -> Result<Option<FlagWrite>> {
     let guard = INDEX_LOCK.lock().await;
     let mut sessions = read_index().await?;
@@ -2002,6 +2070,8 @@ pub(crate) async fn write_session_flags(
         return Ok(None);
     };
     let item = &mut sessions[root];
+    let capture_checkout = archive_request.is_some_and(|request| request.remove_worktree)
+        && archived == Some(true) && !item.archived && !item.worktree_removed;
     // Report actual flag changes only after the write has landed.
     let mut actions = Vec::new();
 
@@ -2056,10 +2126,18 @@ pub(crate) async fn write_session_flags(
     };
     if let Some(request) = archive_request {
         let receipt = serde_json::to_value(ArchiveReceipt::Pending {
-            request: request.to_owned(), targets: targets.clone(), detached: detached.clone(),
+            request: request.id.to_owned(), targets: targets.clone(), detached: detached.clone(),
         })?;
         push_archive_receipt(&mut sessions[root], receipt);
-        sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), Value::String(request.to_owned()));
+        let mut state = serde_json::json!({ "request": request.id, "checkout": HeldMergeCheckout::Ready });
+        if capture_checkout {
+            if let Some(original) = CheckoutIdentity::capture(&sessions[root]).await {
+                if let Ok(original) = serde_json::to_value(original) {
+                    state["original"] = original;
+                }
+            }
+        }
+        sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
     }
     let item = sessions[root].clone();
     write_session_index(sessions).await?;

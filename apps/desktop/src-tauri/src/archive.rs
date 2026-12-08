@@ -534,6 +534,7 @@ async fn restore_into(
     item.project_path = project;
     item.worktree_removed = false;
     item.status = SessionStatus::Idle;
+    crate::store::clear_restored_lifecycle(&mut item);
     Ok((item, undo))
 }
 
@@ -1134,13 +1135,18 @@ mod tests {
     #[tokio::test]
     async fn a_task_comes_back_where_it_was() {
         let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
-        let (item, from) = source(&root, None).await;
+        let (mut item, from) = source(&root, None).await;
+        let local_keys = ["heldArchiveRequests", "currentHeldArchiveRequest", "heldDeleteRequests", "reopenGeneration", "pendingReportDetach"];
+        for key in local_keys {
+            item.unknown.insert(key.into(), serde_json::json!({ "machineLocal": true }));
+        }
         let to = homes(&root.join("fresh"));
         let restored = round_trip(&item, &from, &to, None, &root.join("src")).await;
 
         assert_eq!(restored.cwd, item.cwd);
         assert_eq!(restored.status, SessionStatus::Idle);
         assert_eq!(restored.unknown["someFutureField"], 7);
+        assert!(local_keys.iter().all(|key| !restored.unknown.contains_key(*key)));
         check_checkout(Path::new(&restored.cwd), "worktree-brisk-ivory");
 
         let claude = to.claude.join("projects").join(claude_dir(&item.cwd));

@@ -1438,6 +1438,12 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Finds the shared Git directory that owns a project's worktree registrations.
+pub(crate) async fn worktree_registry(project: &str) -> Option<PathBuf> {
+    let common = git_line(project, &["rev-parse", "--git-common-dir"]).await?;
+    fs::canonicalize(Path::new(project).join(common)).await.ok().map(|dir| dir.join("worktrees"))
+}
+
 /// Whether this path is a worktree **Wain created**, which is the only kind it
 /// is allowed to delete.
 ///
@@ -1446,7 +1452,7 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// a direct child of `<project>/.claude/worktrees/`, so a `..` segment, an
 /// absolute detour, or the project root itself can never resolve into a
 /// removal target.
-fn is_managed_worktree(project_path: &Path, worktree_path: &Path) -> bool {
+pub(crate) fn is_managed_worktree(project_path: &Path, worktree_path: &Path) -> bool {
     if worktree_path.components().any(|c| c.as_os_str() == "..") {
         return false;
     }

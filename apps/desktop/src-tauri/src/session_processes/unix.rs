@@ -612,12 +612,12 @@ mod tests {
             std::fs::write(&corrupt, "[incomplete scope").unwrap();
             let sink = Sink::new(|_, _| {});
             let request = uuid::Uuid::new_v4().to_string();
-            let result = finish_held_session("parent", &root.created, true, &request, None, None, None, sink.clone()).await;
+            let result = finish_held_session("parent", &root.created, true, &request, None, None, None, false, sink.clone()).await;
             assert!(matches!(result, Err(error) if error.0.to_string().contains("Could not verify session cleanup")));
             assert_eq!(std::fs::read_to_string(&transcript).unwrap(), "fixture transcript");
             assert!(store::get_session_index_item("parent").await.unwrap().is_some());
             std::fs::remove_file(corrupt).unwrap();
-            let retry = finish_held_session("parent", &root.created, true, &request, None, None, None, sink).await.unwrap();
+            let retry = finish_held_session("parent", &root.created, true, &request, None, None, None, false, sink).await.unwrap();
             assert!(matches!(retry, EndOutcome::Applied { item: None, .. }));
             assert!(!transcript.exists());
         });
@@ -661,7 +661,7 @@ mod tests {
                 }.save(&dir).unwrap();
                 let sink = Sink::new(|_, _| {});
                 let request = uuid::Uuid::new_v4().to_string();
-                let first = finish_held_session("parent", &root.created, true, &request, None, None, None, sink.clone()).await;
+                let first = finish_held_session("parent", &root.created, true, &request, None, None, None, false, sink.clone()).await;
                 let kept_running = process.try_wait().unwrap().is_none();
                 process.kill().unwrap();
                 process.wait().unwrap();
@@ -674,7 +674,7 @@ mod tests {
                     assert_eq!(std::fs::read_to_string(path).unwrap(), "unchanged transcript");
                 }
 
-                let result = finish_held_session("parent", &root.created, true, &request, None, None, None, sink).await.unwrap();
+                let result = finish_held_session("parent", &root.created, true, &request, None, None, None, false, sink).await.unwrap();
                 assert!(matches!(result, EndOutcome::Applied { item: None, .. }));
                 for id in ["parent", "hidden"] {
                     assert!(store::get_session_index_item(id).await.unwrap().is_none());
