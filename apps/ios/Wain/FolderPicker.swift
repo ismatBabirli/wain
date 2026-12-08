@@ -23,9 +23,9 @@ struct FolderPicker: View {
     /// The machine's home, read off the first answer, for the way back from a lost folder.
     @State private var home: String?
     @State private var failure: String?
-    /// The last failure was the attach itself, so Try again sends it again
-    /// rather than re-reading the folder.
-    @State private var failedAttach = false
+    /// The target whose attach failed, so Try again sends that path again
+    /// rather than whatever folder is on screen now.
+    @State private var failedTarget: String?
     /// An attach whose answer was lost with the socket: checked, never assumed,
     /// once the machine is back.
     @State private var pendingAttach: String?
@@ -55,7 +55,9 @@ struct FolderPicker: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 location
-                if let failure {
+                if offline, failure == nil {
+                    disconnected
+                } else if let failure {
                     recovery(failure)
                 } else {
                     folders
@@ -154,6 +156,29 @@ struct FolderPicker: View {
         }
     }
 
+    /// The machine left while the picker sat idle: the last listing stays, but
+    /// nothing can be attached from it until it is back.
+    private var disconnected: some View {
+        PickSection("Folders") {
+            PickCard {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("\(machine) isn’t connected.")
+                        .font(Theme.Font.body).foregroundStyle(Theme.destructive)
+                    Text("The folders below are the last it read. Attach is off until it reconnects.")
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                }
+                .padding(.horizontal, Theme.Space.l).padding(.vertical, Theme.Space.m)
+
+                PickDivider()
+                Button { Task { await read(asked) } } label: {
+                    recoverRow("Try again", icon: "arrow.clockwise")
+                }
+                .disabled(loading)
+                .accessibilityIdentifier("retryFolder")
+            }
+        }
+    }
+
     /// What a refused folder leaves: the attempted path above, then the ways out.
     private func recovery(_ problem: String) -> some View {
         PickSection("Folders") {
@@ -174,7 +199,7 @@ struct FolderPicker: View {
                 Button {
                     Task {
                         if let pending = pendingAttach { await checkPending(pending) }
-                        else if failedAttach { failure = nil; await attach() }
+                        else if let target = failedTarget { await sendAttach(target) }
                         else { await read(asked) }
                     }
                 } label: {
@@ -279,6 +304,7 @@ struct FolderPicker: View {
         let mine = readId
         loading = true
         failure = nil
+        failedTarget = nil
         asked = path
         do {
             var args: [String: JSON] = [:]
@@ -305,7 +331,7 @@ struct FolderPicker: View {
         guard !attaching, !target.isEmpty else { return }
         attaching = true
         failure = nil
-        failedAttach = false
+        failedTarget = nil
         defer { attaching = false }
         do {
             let list: [Project] = try await store.call(server, "add_project", ["path": .string(target)])
@@ -316,7 +342,7 @@ struct FolderPicker: View {
             // target is kept and checked once the machine reconnects.
             if let list: [Project] = try? await store.call(server, "list_projects") {
                 if list.contains(where: { $0.path == target }) { attached(list, target) }
-                else { failedAttach = true; failure = readable(error) }
+                else { failedTarget = target; failure = readable(error) }
             } else {
                 pendingAttach = target
                 failure = readable(error)
@@ -328,12 +354,16 @@ struct FolderPicker: View {
     /// and only a checked miss sends it again.
     private func checkPending(_ target: String) async {
         guard !attaching else { return }
+        attaching = true
         do {
             let list: [Project] = try await store.call(server, "list_projects")
+            attaching = false
             pendingAttach = nil
             if list.contains(where: { $0.path == target }) { attached(list, target) }
             else { await sendAttach(target) }
         } catch {
+            attaching = false
+            pendingAttach = target
             failure = readable(error)
         }
     }

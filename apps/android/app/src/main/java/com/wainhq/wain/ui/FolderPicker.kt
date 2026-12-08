@@ -74,7 +74,8 @@ fun FolderPicker(server: String, place: String, back: () -> Unit, attached: (Lis
     var loading by remember { mutableStateOf(false) }
     var attaching by remember { mutableStateOf(false) }
     // The last failure was the attach itself, so Try again sends it again rather than re-reading.
-    var failedAttach by remember { mutableStateOf(false) }
+    // The target whose attach failed, so Try again sends that path again.
+    var failedTarget by remember { mutableStateOf<String?>(null) }
     // An attach whose answer was lost with the socket: checked, never assumed, once back.
     var pending by remember { mutableStateOf<String?>(null) }
     // The newest read, so a slow child cannot replace the folder the reader moved to.
@@ -101,6 +102,7 @@ fun FolderPicker(server: String, place: String, back: () -> Unit, attached: (Lis
         val mine = readId
         loading = true
         failure = null
+        failedTarget = null
         asked = path
         try {
             val args = if (path == null) JsonObject(emptyMap()) else jsonOf("path" to path)
@@ -122,7 +124,7 @@ fun FolderPicker(server: String, place: String, back: () -> Unit, attached: (Lis
         if (target.isBlank() || attaching) return
         attaching = true
         failure = null
-        failedAttach = false
+        failedTarget = null
         pending = null
         scope.launch {
             try {
@@ -139,7 +141,7 @@ fun FolderPicker(server: String, place: String, back: () -> Unit, attached: (Lis
                         failure = "$place lost the connection. Attach is checked when it reconnects."
                     }
                     list.any { it.path == target } -> attached(list, target)
-                    else -> { failedAttach = true; failure = readable(e) }
+                    else -> { failedTarget = target; failure = readable(e) }
                 }
             }
             attaching = false
@@ -206,11 +208,32 @@ fun FolderPicker(server: String, place: String, back: () -> Unit, attached: (Lis
                     Icon(Icons.Filled.Check, null, Modifier.size(22.dp), tint = Wain.secondary)
                     Text(if (attaching) "Attaching…" else "Attach this folder", Modifier.weight(1f), style = Wain.Font.body.copy(color = Wain.link))
                 }
-                PickDivider()
-                Row(Modifier.rowFrame().clickable(enabled = !attaching) { typed = ""; typing = true },
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Text("Enter a path", Modifier.weight(1f), style = Wain.Font.body)
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), tint = Wain.tertiary)
+            }
+        }
+
+        if (offline && failure == null) {
+            PickSection("Folders") {
+                PickCard {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("$place isn't connected.", style = Wain.Font.body.copy(color = Wain.destructive))
+                        Text("The folders below are the last it read. Attach is off until it reconnects.", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                    }
+                    PickDivider()
+                    RecoveryRow("Try again", Icons.Filled.Refresh, loading, enabled = !loading) { scope.launch { read(asked) } }
+                }
+            }
+        }
+
+        if (offline && failure == null) {
+            PickSection("Folders") {
+                PickCard {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("$place isn't connected.", style = Wain.Font.body.copy(color = Wain.destructive))
+                        Text("The folders below are the last it read. Attach is off until it reconnects.",
+                            style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                    }
+                    PickDivider()
+                    RecoveryRow("Try again", Icons.Filled.Refresh, loading, enabled = !loading) { scope.launch { read(asked) } }
                 }
             }
         }
@@ -232,7 +255,7 @@ fun FolderPicker(server: String, place: String, back: () -> Unit, attached: (Lis
                             val p = pending
                             when {
                                 p != null -> check(p)
-                                failedAttach -> { failure = null; attach() }
+                                failedTarget != null -> send(failedTarget!!)
                                 else -> read(asked)
                             }
                         }

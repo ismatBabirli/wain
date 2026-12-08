@@ -348,6 +348,12 @@ pub async fn browse_folders(path: Option<String>) -> Result<FolderListing, Strin
     let target = crate::platform::canonicalize(&start)
         .await
         .map_err(|e| format!("Can't open {}: {e}", start.display()))?;
+    // The wire is UTF-8, so a path that cannot be written as it is would come
+    // back as a different one.
+    let target_text = target
+        .to_str()
+        .ok_or_else(|| format!("Can't open {}: the path is not valid UTF-8", target.display()))?
+        .to_string();
 
     let mut reader = tokio::fs::read_dir(&target)
         .await
@@ -359,22 +365,31 @@ pub async fn browse_folders(path: Option<String>) -> Result<FolderListing, Strin
         .await
         .map_err(|e| format!("Can't read {}: {e}", target.display()))?
     {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        // A name that is not UTF-8 would be drawn with replacement characters,
+        // and two of them can draw as one row. The picker sends paths back as
+        // strings, so only one that round-trips is offered.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
         if HIDDEN.contains(&name.as_str()) {
             continue;
         }
         // Read off the link's target, as `list_dir` does: a symlinked folder
         // opens like any other, and a broken link is not a folder at all.
-        let is_dir = tokio::fs::metadata(entry.path())
+        let path = entry.path();
+        let is_dir = tokio::fs::metadata(&path)
             .await
             .map(|meta| meta.is_dir())
             .unwrap_or(false);
+        let Some(path) = path.to_str() else {
+            continue;
+        };
         if !is_dir {
             continue;
         }
         folders.push(FolderEntry {
             name,
-            path: entry.path().to_string_lossy().into_owned(),
+            path: path.to_string(),
         });
     }
 
@@ -387,13 +402,13 @@ pub async fn browse_folders(path: Option<String>) -> Result<FolderListing, Strin
 
     let parent = match target.parent() {
         Some(p) if tokio::fs::read_dir(p).await.is_ok() => {
-            Some(p.to_string_lossy().into_owned())
+            p.to_str().map(str::to_owned)
         }
         _ => None,
     };
 
     Ok(FolderListing {
-        path: target.to_string_lossy().into_owned(),
+        path: target_text,
         parent,
         folders,
     })
@@ -806,6 +821,36 @@ mod tests {
 
         let real = dunce::canonicalize(dir.join("repo ")).unwrap();
         assert_eq!(Path::new(&inside.path), real.as_path());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder name that is not UTF-8 cannot cross the wire unchanged, and
+    /// drawing it lossily made two rows send one path: only the real one lists.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skips_a_folder_name_that_cannot_cross_the_wire() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = scratch();
+        let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+        // APFS refuses the name outright; a filesystem that keeps it, Linux's
+        // among them, is where the skip is what is being tested.
+        if std::fs::create_dir(dir.join(bad)).is_err() {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        std::fs::create_dir(dir.join("bad\u{FFFD}")).unwrap();
+
+        let listing = browse_folders(Some(dir.to_str().unwrap().into()))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listing.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["bad\u{FFFD}"]);
+        let inside = browse_folders(Some(listing.folders[0].path.clone()))
+            .await
+            .unwrap();
+        assert!(inside.path.ends_with("bad\u{FFFD}"), "{}", inside.path);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
