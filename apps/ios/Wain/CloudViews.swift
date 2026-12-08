@@ -331,18 +331,22 @@ struct CloudMachineSheet: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     let machine: String
-    let parent: UUID?
+    let key: SessionKey
+    @State private var confirm = false
+    @State private var failed = false
+    @State private var changing = false
 
     var body: some View {
         let m = store.cloud.machines[machine]
         let word = CloudText.state(m, local: store.cloud.waking[machine])
         let boat = m?.host == "boat"
+        ScrollView {
         VStack(spacing: 0) {
             ZStack {
                 Text("Machine").font(Theme.Font.headline).foregroundStyle(Theme.text)
                 HStack {
                     Spacer()
-                    Button("Done") { dismiss() }.font(Theme.Font.headline).foregroundStyle(Theme.text)
+                    Button("Done") { dismiss() }.font(Theme.Font.headline).foregroundStyle(Theme.text).frame(minHeight: 44)
                 }
             }
             .frame(height: 52)
@@ -386,21 +390,86 @@ struct CloudMachineSheet: View {
                 .padding(.vertical, 12)
                 .rowFrame()
             }
-            Text("It pauses when idle, and wakes when you send.")
-                .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Theme.Space.l)
-                .padding(.top, Theme.Space.m)
-            Spacer(minLength: 0)
+            if m?.host == "cloud", m?.phase == "awake", m?.state != "starting" {
+                controls
+            } else if m?.host == "cloud", m?.phase == "paused", m?.pausedFor != "no_credit" {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Cloud machine paused").font(Theme.Font.headline)
+                    Text("Billing is paused. Send a message to wake it.").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(Theme.Space.m)
+            } else if boat {
+                Text("It pauses when idle, and wakes when you send.")
+                    .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(Theme.Space.m)
+            }
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.top, 11)
+        }
         .background(Theme.card)
-        .presentationDetents([.height(300), .medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(38)
         .presentationBackground(Theme.card)
-        .task { await store.cloud.loadMachines(store, from: parent) }
+        .alert("Stop and pause now?", isPresented: $confirm) {
+            Button("Keep working", role: .cancel) {}
+            Button("Stop and pause now", role: .destructive) { act("stop") }
+        } message: {
+            Text("This interrupts the current reply. Your conversation and files on the machine are kept.")
+        }
+    }
+
+    private var controls: some View {
+        let phase = store.cloud.pauses[key.server]
+        let busy = store.items[key]?.busy == true
+        return VStack(alignment: .leading, spacing: 6) {
+            if phase == "pausing" {
+                ProgressView("Pausing…").frame(minHeight: 44)
+            } else if phase == "scheduled" {
+                Button("Cancel scheduled pause") { act("cancel") }.frame(minHeight: 44)
+            } else {
+                if failed || phase == "failed" {
+                    Text("Couldn’t pause the Cloud machine.").foregroundStyle(Theme.destructive)
+                }
+                Button {
+                    act(phase == "failed" ? "retry" : busy ? "after_reply" : "now")
+                } label: {
+                    Label(phase == "failed" ? "Retry pause" : busy ? "Pause after this reply" : "Pause now",
+                          systemImage: busy ? "clock" : "pause.fill")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(Theme.onPrimary)
+                        .background(Theme.primary, in: RoundedRectangle(cornerRadius: Theme.Radius.tile))
+                }
+                .buttonStyle(.plain)
+                if busy && phase != "failed" {
+                    Text("Finish this reply, then pause before starting another turn.")
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                    Button(role: .destructive) { confirm = true } label: {
+                        Label("Stop and pause now", systemImage: "stop.fill").frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .tint(Theme.destructive)
+                }
+            }
+            Text("Machines are billed only while awake. They pause after 10 idle minutes.")
+                .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+        }
+        .disabled(changing)
+        .padding(.top, Theme.Space.m)
+    }
+
+    private func act(_ action: String) {
+        changing = true
+        failed = false
+        Task {
+            defer { changing = false }
+            do { try await store.pauseCloudTask(key, action: action) }
+            catch {
+                failed = true
+                AccessibilityNotification.Announcement("Couldn’t pause the Cloud machine.").post()
+            }
+            if action == "after_reply" || action == "now" || action == "stop" { if !failed { dismiss() } }
+        }
     }
 
     private func dot(_ m: CloudMachine?) -> Color {

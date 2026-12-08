@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import { after, before, beforeEach, describe, test } from "node:test";
 import pg from "pg";
@@ -350,6 +350,67 @@ describe("cloud plane", { skip }, () => {
     assert.notEqual((await runs(id))[0].endedAt, null);
     const [listed] = (await plane.listMachines(cloud, USER)).machines;
     assert.deepEqual([listed.state, listed.phase, listed.pausedFor], ["stopped", "paused", "idle"]);
+  });
+
+  test("manual pause bills through confirmation and wakes the same provider machine", async () => {
+    const { id, p } = await running();
+    const requestId = randomUUID();
+    const pause = (status = false) => cloudMod.machineRoute(() => cloud, cloudMod.manualPause)(
+      new Request("http://x/api/cloud/pause", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${hmac(`machine:${id}`)}` },
+        body: JSON.stringify({ sandbox: p, id: requestId, status }),
+      }),
+    );
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    assert.deepEqual(await (await pause()).json(), { status: "pausing" });
+    assert.equal((await runs(id))[0].endedAt, null);
+    assert.equal((await row(id)).state, "awake");
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "pause_pending" });
+    await beat(p, id, idleFor(900));
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "stopped");
+    const [listed] = (await plane.listMachines(cloud, USER)).machines;
+    assert.equal(listed.phase, "paused");
+    assert.equal(listed.pausedFor, "manual");
+    assert.equal((await row(id)).providerId, p);
+    assert.deepEqual(await (await pause(true)).json(), { status: "paused" });
+    const [closed] = await runs(id);
+    assert.ok(closed.endedAt);
+    const fixed = meter.spent([closed], 0, Date.now());
+    assert.deepEqual(meter.spent([closed], 0, Date.now() + 3600_000), fixed);
+    const { machine } = await plane.resumeMachine(cloud, USER, id, SITE);
+    assert.equal(machine.id, id);
+    assert.equal((await row(id)).providerId, p);
+    assert.equal((await runs(id)).length, 2);
+    assert.deepEqual(await (await pause()).json(), { status: "resumed" });
+    assert.equal((await runs(id))[1].endedAt, null);
+  });
+
+  test("an unconfirmed manual pause keeps the run open and can be retried", async () => {
+    const { id, p } = await running();
+    const request = { id: randomUUID() };
+    const pause = async (body = request) => cloudMod.manualPause(cloud, await row(id), body);
+    await pause();
+    fake.set(p, "running");
+    await db.query(`update cloud_machine set "updatedAt" = now() - interval '2 minutes' where id = $1`, [id]);
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "failed" });
+    assert.equal((await runs(id))[0].endedAt, null);
+    assert.deepEqual(await (await pause()).json(), { status: "pausing" });
+    assert.equal(fake.held(p).state, "stopping");
+  });
+
+  test("a manual request racing the idle pause can still wake its session", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    const request = { id: randomUUID() };
+    const pause = async (body = request) => cloudMod.manualPause(cloud, await row(id), body);
+    assert.deepEqual(await (await pause()).json(), { status: "paused" });
+    assert.equal((await row(id)).pausedFor, "idle");
+    fake.set(p, "stopped");
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "resumed" });
   });
 
   test("a message wakes a paused machine on a new run, and the next beat keeps it awake", async () => {

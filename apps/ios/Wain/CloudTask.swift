@@ -678,6 +678,8 @@ final class CloudModel {
     private(set) var machinesRead = Date.distantPast
     /// "Waking" or "Restoring" while a wake is out, by machine id.
     private(set) var waking: [String: String] = [:]
+    var pauses: [UUID: String] = [:]
+    var replies: [SessionKey: CloudReply] = [:]
     private(set) var starts: [String: CloudStart] = [:]
     /// Settings → Cloud → Your accounts (#257), read through the account's server: Settings,
     /// and a task's card for Use an API key, read the one list.
@@ -788,4 +790,12 @@ final class CloudModel {
         guard let id = e.sessionId else { return }
         starts[id]?.heard(e)
     }
+}
+
+struct CloudReply {
+    enum Phase: Equatable { case sending, waking, wakeFailed, sendFailed, sent }
+    let id: String
+    let text: String
+    var phase: Phase
+    var didWake = false
 }

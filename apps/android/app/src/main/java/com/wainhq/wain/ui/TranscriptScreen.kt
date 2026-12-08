@@ -50,8 +50,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.CloudText
@@ -59,6 +63,7 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.cardAsks
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.loadCloudMachines
+import com.wainhq.wain.store.watchCloudPause
 import com.wainhq.wain.model.TurnPrompt
 import com.wainhq.wain.model.buildTurns
 import com.wainhq.wain.model.plural
@@ -272,12 +277,18 @@ private fun TitleBar(key: SessionKey, back: () -> Unit, openChanges: () -> Unit,
             // A Cloud task names its machine's state, never an offline mark; the line opens the machine.
             if (machine != null) {
                 var sheet by remember { mutableStateOf(false) }
+                val trigger = remember { FocusRequester() }
                 val parent = store.servers.firstOrNull { it.id == key.server }?.via?.parent
-                LaunchedEffect(machine) { store.loadCloudMachines(parent) }
+                LaunchedEffect(machine) {
+                    store.loadCloudMachines(parent)
+                    store.watchCloudPause(key, machine, parent)
+                }
                 val m = store.cloud.machines[machine]
-                CloudLine(CloudText.state(m, store.cloud.waking[machine]), failed = m?.unreachable != null && m.phase != "deleted",
-                    boat = m?.host == "boat", modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { sheet = true }.testTag("cloudMachine"))
-                if (sheet) CloudMachineSheet(machine, parent) { sheet = false }
+                val word = CloudText.state(m, store.cloud.waking[machine])
+                CloudLine(word, failed = m?.unreachable != null && m.phase != "deleted",
+                    boat = m?.host == "boat", modifier = Modifier.focusRequester(trigger).clip(RoundedCornerShape(6.dp))
+                        .clickable { sheet = true }.semantics { contentDescription = "Cloud machine, $word" }.testTag("cloudMachine"))
+                if (sheet) CloudMachineSheet(machine, key) { sheet = false; trigger.requestFocus() }
             } else Row(verticalAlignment = Alignment.CenterVertically) {
                 if (item != null) {
                     Icon(Icons.Filled.Folder, null, Modifier.size(11.dp), tint = Wain.tertiary)

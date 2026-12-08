@@ -84,6 +84,9 @@ type ChatInputProps = {
   /// but a prompt that ends up *queued* is drawn from these, rather than having
   /// its paths described a second time.
   onSend: (message: string, attachments: Attachment[], lease?: PrewarmLease) => void;
+  retainDraft?: boolean;
+  sendingCloud?: boolean;
+  wakeOnSend?: boolean;
   prewarm?: PrewarmSelection;
   /// What the `/` picker offers. Empty until the backend's probe lands, and
   /// empty forever where the harness publishes none — fx, and Codex with no
@@ -254,6 +257,9 @@ const NO_BOTS_NOTE = "No other bots";
 
 export default function ChatInput({
   onSend,
+  retainDraft = false,
+  sendingCloud = false,
+  wakeOnSend = false,
   prewarm,
   commands = [],
   commandsLoading = false,
@@ -801,7 +807,7 @@ export default function ChatInput({
   // A notice does gate it. Backend refuses the same send anyway, so this is not
   // the guard — it is what stops the reader finding that out by writing a
   // prompt and pressing a button that was never going to work.
-  const canSend = !notice && !held && (message.trim().length > 0 || attachments.length > 0);
+  const canSend = !notice && held === null && !sendingCloud && (message.trim().length > 0 || attachments.length > 0);
 
   /// Dictation and Send, drawn in exactly one of two places.
   ///
@@ -825,14 +831,15 @@ export default function ChatInput({
       {!isNewTask &&
         !dictating &&
         (() => {
-          const stopping = busy && !canSend;
+          const stopping = busy && !canSend && !sendingCloud;
 
           return (
             <SendButton
               stopping={stopping}
               disabled={stopping ? !onStop : !canSend}
               onClick={stopping ? onStop : undefined}
-              title={stopping ? "Stop" : held ? held : busy ? "Send — queued onto this turn" : "Send"}
+              loading={sendingCloud}
+              title={stopping ? "Stop" : held ? held : wakeOnSend ? "Send message and wake Cloud machine" : busy ? "Send — queued onto this turn" : "Send"}
             />
           );
         })()}
@@ -843,7 +850,7 @@ export default function ChatInput({
     // Enter has its own path into here, so the disabled button is not the
     // guard — without this, the one route that never touches the button still
     // sends.
-    if (notice || held) return;
+    if (notice || held !== null || sendingCloud) return;
 
     const trimmed = message.trim();
     // An attachment on its own is a real prompt — dropping a screenshot and
@@ -859,6 +866,7 @@ export default function ChatInput({
     if (command) recordCommand(command.name);
 
     onSend(trimmed, attachments, spare?.submit());
+    if (retainDraft) return;
     setMessage("");
     // The box is empty, so the caret has nowhere else to be — and left where it
     // was it would name a position past the end of whatever is typed next.

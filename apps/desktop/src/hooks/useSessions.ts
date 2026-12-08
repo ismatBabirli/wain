@@ -16,6 +16,7 @@ import {
   askSettle,
   failStart,
   isCloud,
+  machineOf,
   needsSignIn,
   notePlaced,
   placeCloudTask,
@@ -26,6 +27,7 @@ import {
   unpushedWork,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
+import type { CloudReplyPhase } from "@/lib/cloudPause";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
@@ -1012,6 +1014,7 @@ const handleSendMsg = async (
   // its prompt already exist here, and only the start runs again.
   retryOf: string | null = null,
   warmId?: string,
+  cloudReply?: { id: string; stage: (phase: CloudReplyPhase) => void },
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -1213,11 +1216,11 @@ const handleSendMsg = async (
   const wasBusy = statusOf(sessionId) === "in_progress";
   // Optimistic: the backend publishes the same transition once the prompt
   // reaches the child, but the composer must read busy the moment Enter lands.
-  setStatusBySession((prev) => ({ ...prev, [sessionId]: "in_progress" }));
+  if (!cloudReply) setStatusBySession((prev) => ({ ...prev, [sessionId]: "in_progress" }));
   // Optimistic for the same reason, and it covers a window the CLI cannot: a
   // new session has to spawn a process before it can announce anything, so the
   // first `model_request_started` is a cold start away.
-  setWorkingBySession((prev) => ({ ...prev, [sessionId]: { tokens: 0 } }));
+  if (!cloudReply) setWorkingBySession((prev) => ({ ...prev, [sessionId]: { tokens: 0 } }));
 
   // A row for the session before the backend has answered for it, and this one
   // is not a nicety like the two above. A new session reaches `sessions` only
@@ -1236,8 +1239,9 @@ const handleSendMsg = async (
   // cloud machine that is merely unreachable is asked back the same way: the
   // listing that would say it stopped can be 30s behind.
   const target = serverOfPath(cwd);
-  const asleep = boatAsleepById(target) || (wokenBySend(target) && !serverConnected(target));
-  const letGo = asleep ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
+  const phase = cloudReply ? machineOf(target)?.phase : null;
+  const asleep = phase === "paused" || phase === "saved" || boatAsleepById(target) || (wokenBySend(target) && !serverConnected(target));
+  const letGo = asleep && !cloudReply ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
 
   if (isNewSession) {
     const shell = shellFor(
@@ -1248,7 +1252,7 @@ const handleSendMsg = async (
       stance,
     );
     upsertSession(shell);
-  } else {
+  } else if (!cloudReply) {
     // The same row for a session already on screen, whose child may have to be
     // spawned and resumed before anything can mint the real one.
     setSessions((prev) =>
@@ -1273,6 +1277,7 @@ const handleSendMsg = async (
     );
   }
 
+  let waking = asleep;
   try {
     // An attachment is a path on this Mac, which a remote server cannot read,
     // so the send names the copy uploaded when it was pinned — its bubble
@@ -1281,11 +1286,23 @@ const handleSendMsg = async (
     const remote = attachments.length > 0 && server !== LOCAL;
     const ahead = uploadsAhead.get(sessionId);
     let sentPaths = attachmentPaths;
-    if (remote || ahead || asleep) {
+    if (cloudReply && asleep) {
+      cloudReply.stage("waking");
+      await resumeBoat(server);
+      waking = false;
+      cloudReply.stage("sending");
+    }
+    const receipt = cloudReply
+      ? await invoke<SendOutcome | null>("cloud_task_message_status", { sessionId, messageId: cloudReply.id }, server).catch((error) => {
+        if (String(error).includes("unknown command")) return null;
+        throw error;
+      })
+      : null;
+    if (!receipt && (remote || ahead || (asleep && !cloudReply))) {
       if (remote) waitFor(provisional, server, attachmentPaths);
       const gate = (async () => {
         await ahead;
-        if (asleep) {
+        if (asleep && !cloudReply) {
           await resumeBoat(server).catch((e) => {
             throw wokenBySend(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
@@ -1308,7 +1325,7 @@ const handleSendMsg = async (
     // A task moving agent moves ahead of its send, once its machine is awake,
     // so a server from before #1414 refuses it rather than the old agent
     // answering under the new one's name.
-    if (moving && !switching) {
+    if (!receipt && moving && !switching) {
       await invoke("switch_agent", { sessionId, harness, model: modelId, effort, permissionMode: stance, fast }).catch(
         (e) => {
           throw String(e).includes("unknown command")
@@ -1318,7 +1335,7 @@ const handleSendMsg = async (
       );
     }
     const approval = codexOptionsAtSend.current;
-    const outcome = await dispatchTaskPrompt<SendOutcome>({
+    const outcome = receipt ?? await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,
       attachmentPaths: sentPaths,
@@ -1347,6 +1364,7 @@ const handleSendMsg = async (
       // Placed sessions are a server's own picks, never this picker's.
       baseRef: isNewSession && worktree ? (baseRef ?? (placed ? null : worktreeBranch)) : null,
       isNewSession,
+      messageId: cloudReply?.id,
       device: DEVICE,
       sentAt: localNow(),
     }, approval?.cwd === cwd ? approval.value : null);
@@ -1442,7 +1460,7 @@ const handleSendMsg = async (
     // clear the status — release it here rather than leaving the composer stuck.
     // Unless a turn was already running: that one is untouched by this prompt
     // failing, and clearing it would strand a live session as idle.
-    if (!wasBusy) {
+    if (!cloudReply && !wasBusy) {
       setStatusBySession((prev) => ({ ...prev, [sessionId]: "idle" }));
       setWorkingBySession((prev) => ({ ...prev, [sessionId]: null }));
     }
@@ -1468,7 +1486,8 @@ const handleSendMsg = async (
       // the composer still holds the text and the error says why.
       dropProvisional(sessionId, provisional);
     }
-    fail(e);
+    if (cloudReply) cloudReply.stage(waking ? "wake_failed" : "send_failed");
+    else fail(e);
     return false;
   } finally {
     letGo?.();

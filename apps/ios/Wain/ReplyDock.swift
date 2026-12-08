@@ -34,6 +34,8 @@ struct ReplyDock: View {
     private var notice: (line: String, deleted: Bool)? { cloud.flatMap { CloudText.notice(store.cloud.machines[$0]) } }
     /// A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     private var asleep: Bool { cloud.flatMap { store.cloud.machines[$0] }.map { $0.phase != "awake" } ?? false }
+    private var cloudMachine: CloudMachine? { cloud.flatMap { store.cloud.machines[$0] }.flatMap { $0.host == "cloud" ? $0 : nil } }
+    private var cloudReply: CloudReply? { store.cloud.replies[key] }
     /// An agent and model picked here or in the bot sheet, waiting for this reply.
     private var pick: AgentPick? { store.unsent[key] }
     /// The reply moves the session to another agent (#1414).
@@ -181,15 +183,75 @@ struct ReplyDock: View {
                     Task { await store.setAutoContinue(key, on: on) }
                 }
             }
-            if let failed {
+            if let failed, cloudMachine == nil {
                 Text("Couldn't send. \(sentence(failed))").font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
                     .padding(.leading, Theme.Space.xs)
             }
-            Composer(draft: key, placeholder: busy || asleep ? "Queue a message" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
-                     busy: busy, sending: sending, canSend: (connected || cloud != nil) && dictation == .idle, send: send,
+            if cloudMachine != nil { cloudNotice }
+            Composer(draft: key, placeholder: busy ? "Queue a message" : asleep ? "Reply…" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
+                     busy: busy, sending: sending, wakeOnSend: asleep && cloudMachine != nil,
+                     canSend: (connected || cloud != nil) && dictation == .idle, send: send,
                      stop: { Task { await store.interrupt(key) } }, assist: assist)
             .opacity(away ? 0.6 : 1)
             picks.opacity(away ? 0.4 : 1)
+        }
+    }
+
+    private var cloudStatus: (title: String, detail: String?, icon: String, action: String?)? {
+        switch cloudReply?.phase {
+        case .waking:
+            return (cloudMachine?.phase == "saved" ? "Restoring Cloud machine…" : "Waking Cloud machine…",
+                    "Your message will send when the machine is ready.", "clock", nil)
+        case .wakeFailed: return ("Couldn’t wake the Cloud machine", "Your draft is still here.", "exclamationmark.circle", "Retry")
+        case .sendFailed: return ("Couldn’t send your message", "Your draft is still here.", "exclamationmark.circle", "Retry")
+        default: break
+        }
+        switch store.cloud.pauses[key.server] {
+        case "scheduled": return ("Pause scheduled", "This reply will finish before the machine pauses. Queued messages will wait.", "clock", "Cancel scheduled pause")
+        case "pausing": return ("Pausing…", nil, "clock", nil)
+        default: break
+        }
+        if cloudMachine?.phase == "paused", cloudMachine?.pausedFor != "no_credit" {
+            return ("Cloud machine paused", "Your conversation and machine are kept. Send a message to wake it.", "pause", nil)
+        }
+        if cloudReply?.phase == .sent { return ("Sent", nil, "checkmark", nil) }
+        return nil
+    }
+
+    private var cloudNotice: some View {
+        Group {
+            if let status = cloudStatus {
+                HStack(alignment: .top, spacing: 10) {
+                    if status.title == "Pausing…" || cloudReply?.phase == .waking {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                    } else {
+                        Image(systemName: status.icon).foregroundStyle(Theme.secondary).accessibilityHidden(true)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(status.title).font(Theme.Font.headline)
+                        if let detail = status.detail { Text(detail).font(Theme.Font.body).foregroundStyle(Theme.secondary) }
+                        if let action = status.action {
+                            Button(action) {
+                                if action == "Retry" { send() }
+                                else {
+                                    Task {
+                                        do { try await store.pauseCloudTask(key, action: "cancel") }
+                                        catch { AccessibilityNotification.Announcement(error.localizedDescription).post() }
+                                    }
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .accessibilityLabel(action == "Retry" ? "Retry sending message" : action)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 11).padding(.horizontal, 13)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .onChange(of: cloudStatus?.title) { _, title in
+            if let title { AccessibilityNotification.Announcement(title).post() }
         }
     }
 
@@ -339,20 +401,30 @@ struct ReplyDock: View {
     }
 
     private func send() {
-        let words = text
+        let pending = cloudReply.flatMap { $0.phase == .sent ? nil : $0 }
+        let words = pending?.text ?? text
         // Spoken words still on their way would land after this send, as a reply of their own.
         guard !words.isEmpty, !sending, dictation == .idle else { return }
         sending = true
         failed = nil
+        let reply = cloudMachine.map { _ in pending ?? CloudReply(id: UUID().uuidString.lowercased(), text: words, phase: .sending) }
+        if var reply {
+            reply.phase = .sending
+            store.cloud.replies[key] = reply
+        }
         Haptic.tap()
         // Only what the reader moved; a new model takes an effort it offers.
         let level = model != nil || effort != nil || pick != nil ? current.flatMap { Picks.usableEffort($0, effortNow) } ?? effortNow : nil
         Task {
             let to = await store.send(key, words, harness: pick?.harness, model: model ?? pick?.model, effort: level, stance: stance,
-                                      fast: moving ? fastNow && Picks.offersFast(harness, current) : fast)
+                                      fast: moving ? fastNow && Picks.offersFast(harness, current) : fast, messageId: reply?.id)
             if let to {
                 // Only if untouched meanwhile: words added while the send was out were never sent.
                 if store.drafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines) == words { store.drafts[key] = nil }
+                if reply != nil {
+                    if store.cloud.replies[key]?.didWake == true { store.cloud.replies[key]?.phase = .sent }
+                    else { store.cloud.replies[key] = nil }
+                }
                 model = nil
                 effort = nil
                 stance = nil

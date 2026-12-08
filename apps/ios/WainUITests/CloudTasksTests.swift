@@ -9,6 +9,40 @@ import XCTest
 final class CloudTasksTests: XCTestCase, CloudProof {
     private let prompt = "Fix the login redirect loop"
 
+    func testManualPauseAndRetry() throws {
+        let app = try paired()
+        app.tab("Tasks")
+        let task = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", prompt)).firstMatch
+        XCTAssertTrue(task.waitForExistence(timeout: 30), app.debugDescription)
+        task.tap()
+        let machine = app.buttons.matching(NSPredicate(format: "identifier == 'cloudMachine' AND label BEGINSWITH 'Cloud machine'")).firstMatch
+        XCTAssertTrue(machine.waitForExistence(timeout: 20))
+        machine.tap()
+        let pause = app.buttons["Pause now"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 10))
+        pause.tap()
+        XCTAssertTrue(app.staticTexts["Cloud machine paused"].waitForExistence(timeout: 20))
+        machine.tap()
+        let meter = app.staticTexts["Awake 18 min · $0.03"]
+        XCTAssertTrue(meter.waitForExistence(timeout: 10))
+        snap(app, "manual-pause-frozen")
+        XCTAssertTrue(meter.exists)
+        app.buttons["Done"].tap()
+
+        scenario(["failWake": true])
+        let reply = "Check the expired token case"
+        type(app, reply)
+        app.buttons["Send message and wake Cloud machine"].tap()
+        XCTAssertTrue(app.staticTexts["Couldn’t wake the Cloud machine"].waitForExistence(timeout: 45))
+        XCTAssertEqual(app.composer.value as? String, reply)
+        snap(app, "manual-pause-retry")
+        app.buttons["Retry sending message"].tap()
+        XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 45))
+        XCTAssertTrue(app.staticTexts[reply].exists)
+        XCTAssertNotEqual(app.composer.value as? String, reply)
+        snap(app, "manual-pause-sent")
+    }
+
     func testCloudTasks() throws {
         let app = try paired()
 

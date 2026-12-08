@@ -13,7 +13,8 @@ import json, os, shutil, uuid
 from datetime import datetime, timedelta, timezone
 
 ROOT = os.environ.get("WAIN_PROOF", "/tmp/wain-cloud-proof") + "/homes"
-SITE = "http://127.0.0.1:47310"
+OFFSET = int(os.environ.get("WAIN_PROOF_OFFSET", "0"))
+SITE = f"http://127.0.0.1:{47310 + OFFSET}"
 TOKENS = {n: (h * 16) for n, h in {"acct": "a256", "m1": "1256", "m2": "2256", "m3": "3256", "b1": "b156", "b3": "b356"}.items()}
 # Designer's chat, by a fixed id the UI test appends Cloud's deletion line to.
 BOT_CHAT = "d3519000-0000-4000-8000-000000000001"
@@ -80,9 +81,9 @@ write(f"{h}/account.json", {"token": "proof-app-session", "site": SITE, "user": 
     "id": "u1", "name": "Ismat", "email": None, "username": "ismat", "githubLogin": "ismat", "image": None,
     "providers": ["github"]}})
 write(f"{h}/servers.json", [
-    {"id": "cm1", "name": "cloud-c1", "url": "ws://127.0.0.1:47303", "cloud": "c1"},
-    {"id": "cm2", "name": "cloud-c2", "url": "ws://127.0.0.1:47304", "cloud": "c2"},
-    {"id": "bm1", "name": "Designer on Cloud", "url": "ws://127.0.0.1:47306", "cloud_machine": "b1"},
+    {"id": "cm1", "name": "cloud-c1", "url": f"ws://127.0.0.1:{47303 + OFFSET}", "cloud": "c1"},
+    {"id": "cm2", "name": "cloud-c2", "url": f"ws://127.0.0.1:{47304 + OFFSET}", "cloud": "c2"},
+    {"id": "bm1", "name": "Designer on Cloud", "url": f"ws://127.0.0.1:{47306 + OFFSET}", "cloud_machine": "b1"},
 ])
 write(f"{h}/credentials.json", {"server:cm1": TOKENS["m1"], "server:cm2": TOKENS["m2"], "server:bm1": TOKENS["b1"]})
 # One phone asking for alerts, so Cloud's warnings (#255) go to the stand-in relay.
@@ -116,9 +117,14 @@ for name, title, ask, answer, ago in (
      "Fixed: the test raced the worktree's lock file. It now waits for git.", timedelta(hours=1)),
 ):
     h = home(name)
+    if name == "m1" and os.environ.get("PAUSE_PROOF") == "1":
+        write(f"{h}/cloud.json", {"url": f"{SITE}/api/cloud", "secret": "pause-proof-machine", "kind": "task"})
     repo = f"{h}/user/wain/wain"
     tree = f"{repo}/.claude/worktrees/{name}-task"
     os.makedirs(tree)
+    if name == "m1" and os.environ.get("PAUSE_PROOF") == "1":
+        with open(f"{tree}/kept.txt", "w") as kept:
+            kept.write("The machine keeps this file.\n")
     write(f"{h}/projects.json", [{"path": repo, "name": "wain", "lastSelected": stamp(now)}])
     item = session(h, tree, repo, title, chat(ask, answer), ago)
     item["worktreeName"] = f"{name}-task"

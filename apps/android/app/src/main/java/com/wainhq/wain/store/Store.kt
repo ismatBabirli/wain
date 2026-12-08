@@ -1030,10 +1030,23 @@ class Store(private val context: Context) {
     suspend fun send(
         key: SessionKey, text: String, model: String? = null, effort: String? = null,
         stance: String? = null, fast: Boolean? = null, effortMoved: Boolean = false, harness: String? = null,
+        messageId: String? = null,
     ): Boolean {
-        val c = connections[key.server] ?: return false.also { lastError = "Not connected" }
         return try {
+            if (messageId != null && cloudNeedsWake(key.server)) {
+                cloud.replies[key]?.let { cloud.replies[key] = it.copy(phase = CloudReplyPhase.Waking, didWake = true) }
+            }
             wakeIfCloud(key.server)
+            if (messageId != null) cloud.replies[key]?.let { cloud.replies[key] = it.copy(phase = CloudReplyPhase.Sending) }
+            val c = connections[key.server] ?: throw WainError("Not connected")
+            if (messageId != null) {
+                try {
+                    val receipt = c.call("cloud_task_message_status", jsonOf("sessionId" to key.id, "messageId" to messageId)).ok
+                    if (receipt != kotlinx.serialization.json.JsonNull) return true
+                } catch (error: WainError) {
+                    if (error.message?.contains("unknown command") != true) throw error
+                }
+            }
             var item = decodeOrNull<SessionItem>(c.call("get_session_by_id", jsonOf("sessionId" to key.id, "turns" to 0)).ok)
                 ?: throw WainError("Session not found")
             setItem(key, merged(key, item))
@@ -1065,6 +1078,7 @@ class Store(private val context: Context) {
                     "worktreeName" to null,
                     "baseRef" to null,
                     "isNewSession" to false,
+                    "messageId" to messageId,
                     *sentFrom(),
                 ),
             ).ok
@@ -1082,6 +1096,11 @@ class Store(private val context: Context) {
             sends[key] = (sends[key] ?: 0) + 1
             true
         } catch (e: Exception) {
+            if (messageId != null) cloud.replies[key]?.let {
+                val phase = if (it.phase == CloudReplyPhase.Waking) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
+                cloud.replies[key] = it.copy(phase = phase)
+            }
+            if (e is kotlinx.coroutines.CancellationException) throw e
             lastError = e.message
             false
         }

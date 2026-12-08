@@ -154,7 +154,7 @@ import { cycledModels } from "@/lib/starredModels";
 import ViewTabs, { closeActiveTab, ItemTab, type ViewTab } from "@/components/layout/ViewTabs";
 import ShortcutKeys from "@/components/ShortcutKeys";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { attachmentKey, clearAttachments, pickAttachments, readAttachments, restoreAttachments } from "@/hooks/useAttachments";
+import { attachmentKey, clearAttachments, pickAttachments, readAttachments, removeAttachment, restoreAttachments } from "@/hooks/useAttachments";
 import { useCodeTheme } from "@/hooks/useCodeTheme";
 import { docsFor, filesDocKey, isDirty, refreshActiveDoc, saveActiveDoc, saveDoc, useDocs } from "@/hooks/useDocs";
 import { isMarkdownPath } from "@/lib/markdown";
@@ -213,10 +213,12 @@ import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
 import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
+import { CloudPauseNotice } from "@/components/chat/CloudPauseNotice";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
+import { cloudReplies, useCloudPause, type CloudReplyPhase } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -539,6 +541,7 @@ function App() {
   // in the list as an empty row. Every way out lands here, since each one
   // moves `openDraftId`.
   const leftDraft = useRef(openDraftId);
+  const [, cloudReplyChanged] = useState(0);
   useEffect(() => {
     const left = leftDraft.current;
     leftDraft.current = openDraftId;
@@ -555,6 +558,36 @@ function App() {
     if (startShownRef.current) {
       if (message.trim()) holdBotMessage(startShownRef.current, message);
       if (attachments.length) restoreAttachments(attachmentKey(composerKey, composerCwd), attachments);
+      return;
+    }
+    if (selectedSessionId && taskMachine?.host === "cloud") {
+      const session = selectedSessionId;
+      const tray = attachmentKey(session, composerCwd);
+      const pending = cloudReplies.get(session);
+      if (pending?.phase === "waking" || pending?.phase === "sending") return;
+      const reply = pending && pending.phase !== "sent"
+        ? pending
+        : { id: crypto.randomUUID(), text: message, attachments, phase: "sending" as const };
+      let wentToWake = pending?.phase === "wake_failed" || pending?.phase === "send_failed";
+      const stage = (phase: CloudReplyPhase) => {
+        if (phase === "waking") wentToWake = true;
+        cloudReplies.set(session, { ...reply, phase });
+        cloudReplyChanged((n) => n + 1);
+      };
+      stage("sending");
+      if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage })) {
+        if (readDraft(session).trim() === reply.text) writeDraft(session, "");
+        for (const file of reply.attachments) {
+          if (readAttachments(tray).includes(file)) removeAttachment(tray, file.path);
+        }
+        if (wentToWake) stage("sent");
+        else {
+          cloudReplies.delete(session);
+          cloudReplyChanged((n) => n + 1);
+        }
+      } else if (cloudReplies.get(session)?.phase === "sending") {
+        stage("send_failed");
+      }
       return;
     }
     // A new task in a project other than the filtered one would land outside
@@ -681,6 +714,10 @@ function App() {
   const sleepingBoat = allServers.find((s) => s.id === activeServer && boatAsleep(s) && !s.cloud && !s.cloudBot);
   // A saved Cloud task counting down to deletion, or one already deleted.
   const cloudBanner = selectedSessionId ? machineBanner(machineOf(activeServer)) : null;
+  const taskMachine = selectedSessionId ? allServers.find((server) => server.id === activeServer && server.cloud)?.cloudMachine : null;
+  const pause = useCloudPause(activeServer, taskMachine?.host === "cloud" && taskMachine.phase === "awake",
+    allServers.some((server) => server.id === activeServer && server.status === "connected"));
+  const cloudReply = selectedSessionId ? cloudReplies.get(selectedSessionId) : undefined;
   // A task whose machine sits on a Boat Wain can't use now (#260).
   const boatGone = !!selectedSessionId && !!machineOf(activeServer)?.unreachable;
   useCloudBillingAlerts(useCloud().on);
@@ -5033,7 +5070,8 @@ function App() {
             : shownSession && (
                 <>
                   {/* A Cloud task names its machine and its state (#256). */}
-                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} harness={shownSession.harness} />
+                  <CloudMachineChip sessionId={shownSession.sessionId} server={serverOfPath(shownSession.cwd)} harness={shownSession.harness}
+                    busy={busy} pause={pause} waking={cloudReply?.phase === "waking"} />
                   <PanelActions
                     // In the Files view alone: the file on screen, or the
                     // session's directory where no file is open.
@@ -5356,7 +5394,15 @@ function App() {
             </div>
           </div>
         ) : (
+        <>
+        {taskMachine?.host === "cloud" && selectedSessionId && (
+          <CloudPauseNotice machine={taskMachine} server={activeServer} session={selectedSessionId} pause={pause} reply={cloudReply}
+            retry={() => void sendFromComposer(cloudReply?.text ?? "", cloudReply?.attachments ?? [])} />
+        )}
         <ChatInput
+          retainDraft={taskMachine?.host === "cloud"}
+          sendingCloud={cloudReply?.phase === "sending" || cloudReply?.phase === "waking"}
+          wakeOnSend={taskMachine?.host === "cloud" && (taskMachine.phase === "paused" || taskMachine.phase === "saved")}
           onSend={(message, attachments, lease) =>
             void sendFromComposer(message, attachments, lease?.id).finally(() => lease?.cancel())
           }
@@ -5575,6 +5621,7 @@ function App() {
             />
           }
         />
+        </>
         )}
         {selectedSession && !selectedBot && !mainGroup && (
           <TerminalDrawer

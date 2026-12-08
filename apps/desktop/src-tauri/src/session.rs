@@ -1701,6 +1701,20 @@ impl SessionManager {
         codex_auto_review: Option<bool>,
         app: &Sink,
     ) -> Result<SendOutcome> {
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        let cloud = crate::cloud_pause::before_send(origin.is_some() && !is_new_session).await?;
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        if cloud.scheduled() {
+            if is_new_session || claim_continue.is_some() {
+                bail!("The Cloud machine has a scheduled pause.");
+            }
+            let slot = self.slot(session_id).await;
+            let guard = slot.lock().await;
+            let Some(session) = guard.as_ref() else { bail!("The Cloud machine has a scheduled pause.") };
+            let queued = session.queue_msg(prompt, attachment_paths, &[], from, origin, app).await;
+            let issues = get_session_index_item(session_id).await?.map(|item| item.issues).unwrap_or_default();
+            return Ok(SendOutcome { queued: Some(queued), issues, ..Default::default() });
+        }
         let _counted = Sending::enter().await;
         // A task moves agent only through `switch_agent`, ahead of the send
         // that picked it. A caller that read the index before a move (a relay,
@@ -2416,6 +2430,17 @@ impl SessionManager {
             // but alive, so the narrower the gap the less of the user's own
             // editing lands on the turn's side of the diff.
             let baseline = git::snapshot_tree(&session_cwd).await;
+            if !s.queued.lock().await.is_empty() && !s.status.lock().await.turn_in_flight() {
+                let _handoff = s.stdin.hold_handoff().await;
+                s.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
+                if s.stdin.one_prompt_per_turn() {
+                    if let Some(next) = s.status.lock().await.on_send() {
+                        publish_status(session_id, next, app).await;
+                    }
+                }
+                flush_queued_admitted(session_id, harness, &s.queued, &s.seq, &s.stdin, &s.status, baseline, None, app).await;
+                return Ok(SendOutcome { issues: linked, ..Default::default() });
+            }
             s.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app)
                 .await?;
             return Ok(SendOutcome {
@@ -2548,7 +2573,7 @@ impl SessionManager {
             }
             // A fresh turn on a new child, so its first prompt takes the send's baseline.
             let (queued, seq, stdin, status) = (&session.queued, &session.seq, &session.stdin, &session.status);
-            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
+            flush_queued_admitted(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
             Ok(())
         } else {
             session.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app).await
@@ -3582,6 +3607,7 @@ impl Session {
             issues,
             baseline.clone(),
             false,
+            delivery_id(&self.id),
             crate::harness::pi::Delivery::WhenIdle,
             true,
             from,
@@ -3668,7 +3694,7 @@ impl Session {
         app: &Sink,
     ) -> QueuedMessage {
         let message = QueuedMessage {
-            id: Uuid::now_v7().to_string(),
+            id: delivery_id(&self.id).unwrap_or_else(|| Uuid::now_v7().to_string()),
             session_id: self.id.clone(),
             text: prompt.to_string(),
             attachment_paths: attachment_paths.to_vec(),
@@ -3777,6 +3803,7 @@ impl Session {
             // followed this prompt.
             None,
             false,
+            delivery_id(&self.id),
             crate::harness::pi::Delivery::Steer,
             true,
             from,
@@ -3790,7 +3817,7 @@ impl Session {
             // Drawn beside the bubble, for `deliver_batch`'s reason: returned to
             // the composer, it leaves a message nothing answers, and a retry
             // draws it twice.
-            Err(err) if err.is::<Undelivered>() => {
+            Err(err) if err.is::<Undelivered>() && delivery_id(&self.id).is_none() => {
                 eprintln!("[steer err] {err:#}");
                 report_send_failure(&self.id, self.harness, &format!("{err:#}"), &self.seq, app).await;
                 Ok(())
@@ -3816,7 +3843,7 @@ impl Session {
         app: &Sink,
     ) {
         self.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
-        flush_queued(
+        flush_queued_admitted(
             &self.id,
             self.harness,
             &self.queued,
@@ -4520,9 +4547,15 @@ struct PromptDelivery {
     event_id: String,
 }
 
-/// Persists the user's own prompt event, emits it, then writes it to the
-/// child's stdin — the CLI never echoes a prompt back, so this is the only
-/// place it enters the transcript.
+fn delivery_id(session_id: &str) -> Option<String> {
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    return crate::cloud_pause::message_id(session_id);
+    #[cfg(not(any(feature = "serve", feature = "desktop")))]
+    None
+}
+
+/// Delivers a prompt to the child and records it in the transcript.
+/// A Cloud message with a retry identity is recorded once the child accepts it.
 ///
 /// Free rather than a method because a queued prompt is delivered from the
 /// stdout task, which holds the same handles but no `Session`.
@@ -4540,6 +4573,7 @@ async fn deliver_prompt(
     issues: &[IssueRef],
     baseline: Option<String>,
     queued: bool,
+    message_id: Option<String>,
     // Where this lands on a harness that can take a prompt into a turn already
     // running. Ignored by every other transport, which has one way in.
     delivery: crate::harness::pi::Delivery,
@@ -4668,7 +4702,11 @@ async fn deliver_prompt(
         kickoff: wain,
     };
     // Nothing tracks turns yet; Claude Code opens one per `init`.
-    let agent_event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
+    let mut agent_event = AgentEvent::mint(session_id.to_string(), harness, seq, None, None, payload);
+    let identified_send = send && !queued && message_id.is_some();
+    if let Some(id) = message_id {
+        agent_event.id = id;
+    }
 
     let event_id = agent_event.id.clone();
 
@@ -4683,17 +4721,8 @@ async fn deliver_prompt(
         }
     }
 
-    app.emit("agent_event", &agent_event)?;
-
-    append_session_event(session_id, agent_event).await?;
-
-    // The reader signed the agent in on this Wain Cloud machine for this very
-    // prompt (#257), which waited on it.
-    if crate::cloud_agents::take_signed_in(session_id) {
-        let payload = AgentEventPayload::AgentSignedIn { harness };
-        let event = AgentEvent::mint(session_id.to_string(), harness, counter.fetch_add(1, Relaxed), None, None, payload);
-        app.emit("agent_event", &event)?;
-        append_session_event(session_id, event).await?;
+    if !identified_send {
+        record_prompt(session_id, agent_event.clone(), counter, app).await?;
     }
 
     let mut delivery_result = PromptDelivery { text: given, runs: true, event_id };
@@ -4705,111 +4734,131 @@ async fn deliver_prompt(
         return Ok(delivery_result);
     }
 
-    // Codex's and fx's compactions open a turn of their own, closed as any
-    // other. pi's opens none, and [`Session::send_msg`] runs it as the turn
-    // that send opens, off the session's lock.
-    if compact {
-        match transport {
-            Transport::Rpc(thread) => {
-                crate::harness::codex::compact(thread).await?;
-                handover.sent();
-                return Ok(delivery_result);
+    async {
+        // Codex's and fx's compactions open a turn of their own, closed as any
+        // other. pi's opens none, and [`Session::send_msg`] runs it as the turn
+        // that send opens, off the session's lock.
+        if compact {
+            match transport {
+                Transport::Rpc(thread) => {
+                    crate::harness::codex::compact(thread).await?;
+                    handover.sent();
+                    return Ok(());
+                }
+                Transport::Pi(_) => {
+                    handover.sent();
+                    return Ok(());
+                }
+                Transport::Fx(session) => {
+                    let before = crate::bots::compact::occupancy(session_id).await;
+                    crate::harness::fx::compact(session, before).await?;
+                    handover.sent();
+                    return Ok(());
+                }
+                _ => {}
             }
-            Transport::Pi(_) => {
-                handover.sent();
-                return Ok(delivery_result);
-            }
-            Transport::Fx(session) => {
-                let before = crate::bots::compact::occupancy(session_id).await;
-                crate::harness::fx::compact(session, before).await?;
-                handover.sent();
-                return Ok(delivery_result);
-            }
-            _ => {}
         }
-    }
-    // Codex takes a prompt as a request that opens a turn, so the write is the
-    // send rather than a line the child picks up on its own schedule. Its
-    // input was built above, images included, where a failure could still be
-    // a no-op.
-    if let Some((thread, input)) = codex {
-        crate::harness::codex::start_turn(thread, input).await?;
-        handover.sent();
-        return Ok(delivery_result);
-    }
-    // pi takes a prompt as a command whose answer says it was accepted, so the
-    // write is the send rather than a line the child picks up on its own
-    // schedule.
-    if let Transport::Pi(client) = transport {
-        let runs = crate::harness::pi::send_prompt(client, given, delivery, &prepared.images)
-            .await
-            .context(Undelivered)?;
-        handover.sent();
-        delivery_result.runs = runs;
-        return Ok(delivery_result);
-    }
-    // grok takes a prompt into the running turn through a method of its own;
-    // a second `session/prompt` would take over the id the turn settles on.
-    if let (Transport::Grok(session), crate::harness::pi::Delivery::Steer) = (transport, delivery) {
-        crate::harness::grok::interject(session, given, &prepared.images)
-            .await
-            .context(Undelivered)?;
-        handover.sent();
-        return Ok(delivery_result);
-    }
-    // OpenCode 2 takes a prompt into the running turn through
-    // `_session/steering`. A turn that ended under the caller's check answers
-    // "promptRequired", and the prompt opens the next turn instead: written
-    // before the last turn's answer was read, it takes over the id that
-    // closes the turn, so the two read as one.
-    if let (Transport::OpenCode(session), crate::harness::pi::Delivery::Steer) = (transport, delivery) {
-        let injected = crate::harness::opencode::steer(session, given, &prepared.images)
-            .await
-            .context(Undelivered)?;
-        if !injected {
-            crate::harness::opencode::start_turn(session, given, &prepared.images, None)
+        // Codex takes a prompt as a request that opens a turn, so the write is the
+        // send rather than a line the child picks up on its own schedule. Its
+        // input was built above, images included, where a failure could still be
+        // a no-op.
+        if let Some((thread, input)) = codex {
+            crate::harness::codex::start_turn(thread, input).await?;
+            handover.sent();
+            return Ok(());
+        }
+        // pi takes a prompt as a command whose answer says it was accepted, so the
+        // write is the send rather than a line the child picks up on its own
+        // schedule.
+        if let Transport::Pi(client) = transport {
+            let runs = crate::harness::pi::send_prompt(client, given, delivery, &prepared.images)
                 .await
                 .context(Undelivered)?;
+            handover.sent();
+            delivery_result.runs = runs;
+            return Ok(());
         }
-        handover.sent();
-        return Ok(delivery_result);
-    }
-    // fx and grok take a prompt as a request that blocks for the turn, so the
-    // write is the send and the reader settles the answer.
-    if let Some(sent) = transport.open_turn(given, &prepared.images, None).await {
-        sent?;
-        handover.sent();
-        return Ok(delivery_result);
-    }
-    let stdin = transport.lines()?;
+        // grok takes a prompt into the running turn through a method of its own;
+        // a second `session/prompt` would take over the id the turn settles on.
+        if let (Transport::Grok(session), crate::harness::pi::Delivery::Steer) = (transport, delivery) {
+            crate::harness::grok::interject(session, given, &prepared.images)
+                .await
+                .context(Undelivered)?;
+            handover.sent();
+            return Ok(());
+        }
+        // OpenCode 2 takes a prompt into the running turn through
+        // `_session/steering`. A turn that ended under the caller's check answers
+        // "promptRequired", and the prompt opens the next turn instead: written
+        // before the last turn's answer was read, it takes over the id that
+        // closes the turn, so the two read as one.
+        if let (Transport::OpenCode(session), crate::harness::pi::Delivery::Steer) = (transport, delivery) {
+            let injected = crate::harness::opencode::steer(session, given, &prepared.images)
+                .await
+                .context(Undelivered)?;
+            if !injected {
+                crate::harness::opencode::start_turn(session, given, &prepared.images, None)
+                    .await
+                    .context(Undelivered)?;
+            }
+            handover.sent();
+            return Ok(());
+        }
+        // fx and grok take a prompt as a request that blocks for the turn, so the
+        // write is the send and the reader settles the answer.
+        if let Some(sent) = transport.open_turn(given, &prepared.images, None).await {
+            sent?;
+            handover.sent();
+            return Ok(());
+        }
+        let stdin = transport.lines()?;
 
-    // A bare string is the whole content when nothing is attached — the
-    // shape every fixture captures, kept rather than always sending the
-    // one-element block array it is sugar for.
-    let content = if prepared.images.is_empty() {
-        json!(given)
-    } else {
-        let mut blocks = Vec::new();
-        if !given.is_empty() {
-            blocks.push(json!({"type": "text", "text": given}));
-        }
-        for image in &prepared.images {
-            blocks.push(json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": image.mime_type,
-                    "data": image.data,
-                },
-            }));
-        }
-        json!(blocks)
-    };
+        // A bare string is the whole content when nothing is attached — the
+        // shape every fixture captures, kept rather than always sending the
+        // one-element block array it is sugar for.
+        let content = if prepared.images.is_empty() {
+            json!(given)
+        } else {
+            let mut blocks = Vec::new();
+            if !given.is_empty() {
+                blocks.push(json!({"type": "text", "text": given}));
+            }
+            for image in &prepared.images {
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.mime_type,
+                        "data": image.data,
+                    },
+                }));
+            }
+            json!(blocks)
+        };
 
-    let line = json!({"type":"user","message":{"role":"user","content": content}});
-    write_line(stdin, &line).await?;
-    handover.sent();
+        let line = json!({"type":"user","message":{"role":"user","content": content}});
+        write_line(stdin, &line).await?;
+        handover.sent();
+        Ok::<_, anyhow::Error>(())
+    }
+    .await?;
+    if identified_send {
+        record_prompt(session_id, agent_event, counter, app).await?;
+    }
     Ok(delivery_result)
+}
+
+async fn record_prompt(session_id: &str, event: AgentEvent, counter: &AtomicU64, app: &Sink) -> Result<()> {
+    let harness = event.harness;
+    append_session_event(session_id, event.clone()).await?;
+    app.emit("agent_event", &event).ok();
+    if crate::cloud_agents::take_signed_in(session_id) {
+        let payload = AgentEventPayload::AgentSignedIn { harness };
+        let event = AgentEvent::mint(session_id.to_string(), harness, counter.fetch_add(1, Relaxed), None, None, payload);
+        append_session_event(session_id, event.clone()).await?;
+        app.emit("agent_event", &event).ok();
+    }
+    Ok(())
 }
 
 /// The handles a read loop needs once its harness has stopped being relevant.
@@ -5222,7 +5271,11 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         let limit_reset = matches!(agent_event.payload, AgentEventPayload::TurnCompleted { .. })
             .then(|| tracker.take_limit_reset())
             .flatten();
-        let reserve = ctx.flush_transport.one_prompt_per_turn()
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        let held_by_pause = crate::cloud_pause::holds_queue();
+        #[cfg(not(any(feature = "serve", feature = "desktop")))]
+        let held_by_pause = false;
+        let reserve = !held_by_pause && ctx.flush_transport.one_prompt_per_turn()
             && matches!(agent_event.payload, AgentEventPayload::TurnCompleted { .. })
             && !ctx.queued.lock().await.is_empty();
         if reserve {
@@ -5620,6 +5673,32 @@ pub async fn flush_queued(
     previous_finished: Option<bool>,
     app: &Sink,
 ) {
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    let _pause = match crate::cloud_pause::queue_guard() {
+        Some(guard) => guard,
+        None => {
+            if transport.one_prompt_per_turn() {
+                if let Some(next) = status.lock().await.release_reserved_turn() {
+                    publish_status_moving(session_id, next, None, previous_finished, app).await;
+                }
+            }
+            return;
+        }
+    };
+    flush_queued_admitted(session_id, harness, queued, seq, transport, status, baseline, previous_finished, app).await;
+}
+
+async fn flush_queued_admitted(
+    session_id: &str,
+    harness: Harness,
+    queued: &QueuedMessages,
+    seq: &Arc<AtomicU64>,
+    transport: &Transport,
+    status: &Arc<Mutex<StatusTracker>>,
+    baseline: Option<String>,
+    previous_finished: Option<bool>,
+    app: &Sink,
+) {
     // A server on its way out hands nothing to a child it is about to stop:
     // the queue stays on disk and goes after the restart's resume (#165).
     if exiting() {
@@ -5757,6 +5836,7 @@ async fn flush_one_per_turn(
                 // None past the first, for `deliver_batch`'s reason.
                 baseline.take(),
                 true,
+                Some(message.id),
                 crate::harness::pi::Delivery::WhenIdle,
                 false,
                 message.from,
@@ -5868,6 +5948,7 @@ async fn deliver_batch(
             &message.issues,
             baseline.take(),
             true,
+            Some(message.id),
             // A flush runs at a boundary, so there is no turn to steer into.
             crate::harness::pi::Delivery::WhenIdle,
             true,
@@ -6848,7 +6929,7 @@ mod tests {
         ];
         for (prompt, from, origin, given) in sends {
             deliver_prompt(
-                &id, Harness::ClaudeCode, prompt, &[], &[], None, false,
+                &id, Harness::ClaudeCode, prompt, &[], &[], None, false, None,
                 crate::harness::pi::Delivery::WhenIdle, true, from, origin, &seq, &transport, &sink,
             )
             .await

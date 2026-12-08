@@ -222,6 +222,7 @@ export const wainTables = {
         // Why it is paused: `idle`, `silent`, `no_credit`, or `plan` for a
         // bot whose org left Plus or Pro.
         pausedFor: { type: "string", required: false },
+        manualPauseId: { type: "string", required: false },
         // Paused for no credit mid-turn: woken by itself once the org can pay,
         // to finish the turn, and never saved meanwhile.
         resumeTurn: { type: "boolean", required: true, defaultValue: false },

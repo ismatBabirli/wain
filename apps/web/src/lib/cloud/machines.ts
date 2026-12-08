@@ -7,7 +7,9 @@ import { boatConnection, boatRefusal, CANT_REACH } from "./boat-account.ts";
 import {
   BOT_DISK_GB,
   type Cloud,
+  confirmManualPause,
   diskFullLine,
+  expireManualPause,
   type Host,
   machineSecret,
   type PausedFor,
@@ -114,6 +116,14 @@ export async function listMachines(cloud: Cloud, userId: string): Promise<{ mach
     [userId],
   );
   const listed = rows.some((r) => r.providerId && r.host === "cloud") ? new Map((await cloud.provider.list()).map((m) => [m.id, m])) : new Map();
+  for (const row of rows) {
+    if (row.providerId && row.state === "awake" && await confirmManualPause(row, listed.get(row.providerId))) {
+      row.state = "paused";
+      row.pausedFor = "manual";
+    } else if (await expireManualPause(row)) {
+      row.pausedFor = "manual_failed";
+    }
+  }
   const boat = rows.some((r) => r.host === "boat") ? await boatListing(cloud, userId) : null;
   const spend = await machineSpend(rows.map((r) => r.id));
   const { rows: orgs } = await pool.query<{ id: string; name: string; outSince: Date | null }>(
@@ -562,6 +572,9 @@ async function resumeBoat(cloud: Cloud, row: Row) {
 /// bot's wake ends any stretch of skipped routines, which its machine asks
 /// about as it runs them, and clears its next routine until a beat names it.
 async function resumeRow(cloud: Cloud, row: Row, origin: string) {
+  if (row.state === "awake" && row.pausedFor === "manual_pending") {
+    throw new Refused(409, "pause_pending", "The Cloud machine is still pausing.");
+  }
   const id = row.id;
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   let m = row.providerId ? await cloud.provider.get(row.providerId) : null;

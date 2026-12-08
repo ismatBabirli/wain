@@ -1542,10 +1542,24 @@ final class Store {
     /// the server handing the new agent the conversation so far either way.
     @discardableResult
     func send(_ key: SessionKey, _ text: String, attachments: [String] = [], harness: String? = nil,
-              model: String? = nil, effort: String? = nil, stance: String? = nil, fast: Bool? = nil) async -> SessionKey? {
-        guard let c = connections[key.server] else { return nil }
+              model: String? = nil, effort: String? = nil, stance: String? = nil, fast: Bool? = nil,
+              messageId: String? = nil) async -> SessionKey? {
         do {
+            if messageId != nil && cloudNeedsWake(key.server) {
+                cloud.replies[key]?.phase = .waking
+                cloud.replies[key]?.didWake = true
+            }
             try await wakeIfCloud(key.server)
+            if messageId != nil { cloud.replies[key]?.phase = .sending }
+            guard let c = connections[key.server] else { throw WainError("Not connected") }
+            if let messageId {
+                do {
+                    let receipt: SendOutcome? = try await c.call("cloud_task_message_status", [
+                        "sessionId": .string(key.id), "messageId": .string(messageId),
+                    ])
+                    if receipt != nil { return key }
+                } catch where error.localizedDescription.contains("unknown command") {}
+            }
             let fresh: SessionItem? = try await c.call("get_session_by_id", ["sessionId": .string(key.id), "turns": 0])
             guard let item = fresh else { throw WainError("Session not found") }
             store(key, item)
@@ -1611,6 +1625,7 @@ final class Store {
                 "isNewSession": .bool(isNew),
                 "device": .string(sendingDevice),
                 "sentAt": sentAt(),
+                "messageId": JSON(messageId),
             ]) { $1 })
             if let snapshot = outcome.snapshot { created(key.server, snapshot) }
             // The send wrote its picks to the index and announced nothing, and the dock falls back to
@@ -1625,6 +1640,10 @@ final class Store {
             sends[to, default: 0] += 1
             return to
         } catch {
+            if messageId != nil, var reply = cloud.replies[key] {
+                reply.phase = reply.phase == .waking ? .wakeFailed : .sendFailed
+                cloud.replies[key] = reply
+            }
             lastError = error.localizedDescription
             return nil
         }
@@ -2012,11 +2031,38 @@ extension Store {
 
     /// A send to a paused or saved Cloud task wakes its machine first, then waits for the relay.
     func wakeIfCloud(_ server: UUID) async throws {
-        guard let machine = cloudMachine(of: server), serverState[server] != .connected,
+        guard let machine = cloudMachine(of: server), cloudNeedsWake(server),
               let parent = servers.first(where: { $0.id == server })?.via?.parent else { return }
         try await cloud.wake(self, machine, via: parent)
         connections[server]?.retryNow()
         try await waitConnected(server)
+    }
+
+    /// Uses the control-plane phase even while a stale relay still looks connected.
+    func cloudNeedsWake(_ server: UUID) -> Bool {
+        let phase = cloudMachine(of: server).flatMap { cloud.machines[$0]?.phase }
+        return serverState[server] != .connected || phase == "paused" || phase == "saved"
+    }
+
+    /// Changes the task server's shared pause fence.
+    func pauseCloudTask(_ key: SessionKey, action: String) async throws {
+        let answer: JSON = try await call(key.server, "cloud_task_pause", ["sessionId": .string(key.id), "action": .string(action)])
+        cloud.pauses[key.server] = answer["phase"]?.string
+    }
+
+    /// Refreshes the meter from Cloud while suspension is being confirmed.
+    func watchCloudPause(_ key: SessionKey, machine: String, parent: UUID?) async {
+        while !Task.isCancelled {
+            if cloud.pauses[key.server] == "pausing" || serverState[key.server] != .connected {
+                await cloud.loadMachines(self, from: parent)
+            }
+            if cloud.machines[machine]?.phase == "awake", serverState[key.server] == .connected,
+               let answer: JSON = try? await call(key.server, "cloud_task_pause_status", timeout: .seconds(3)) {
+                cloud.pauses[key.server] = answer["phase"]?.string
+            }
+            if cloud.machines[machine]?.phase != "awake" { cloud.pauses[key.server] = nil }
+            try? await Task.sleep(for: .seconds(2))
+        }
     }
 
     private func waitConnected(_ server: UUID, for limit: Duration = .seconds(90)) async throws {

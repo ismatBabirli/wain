@@ -32,6 +32,7 @@ export const SAVE_AFTER = 86_400;
 const SILENT = 15 * 60;
 /// How long after a wake a provider's "paused" is taken for lag, not a stop.
 const WAKING = 120;
+const MANUAL_PAUSE_TIMEOUT = 60;
 /// How early a paused bot is woken for its routine, and how long before one
 /// an idle bot stays awake: the wake job's minute and a resume's seconds.
 export const WAKE_LEAD = 120;
@@ -73,7 +74,7 @@ export const error = (status: number, error: string, message?: string, details: 
 /// header says, and which wakes a machine cut off mid-turn by itself once the
 /// org can pay again (`resumeTurn`); `plan` is a bot's org leaving Plus or
 /// Pro, which wakes it the same way once the org is back on one.
-export type PausedFor = "idle" | "silent" | "no_credit" | "plan";
+export type PausedFor = "idle" | "silent" | "no_credit" | "plan" | "manual" | "manual_pending" | "manual_failed";
 
 /// A bot's routines Cloud held back while its machine slept: `waiting`, when
 /// one fell due with the org's awake cap full, and `skipped`, a stretch whose
@@ -105,13 +106,14 @@ export type Row = {
   saved: Saved;
   idleSince: Date | null;
   pausedFor: PausedFor | null;
+  manualPauseId: string | null;
   resumeTurn: boolean;
   wakeAt: Date | null;
   routines: Routines;
   diskFull: boolean;
 };
 
-export const ROW = `id, "organizationId", "userId", kind, slug, "repoId", size, title, host, "boatAccountId", state, "providerId", saved, "idleSince", "pausedFor", "resumeTurn", "wakeAt", routines, "diskFull"`;
+export const ROW = `id, "organizationId", "userId", kind, slug, "repoId", size, title, host, "boatAccountId", state, "providerId", saved, "idleSince", "pausedFor", "manualPauseId", "resumeTurn", "wakeAt", routines, "diskFull"`;
 /// `ROW` with every column on `c.`, for a join.
 export const ROW_C = ROW.split(", ")
   .map((c) => `c.${c}`)
@@ -194,15 +196,98 @@ export function machineRoute(
 /// A Boat out of reach is left to stop the machine itself, at its own idle
 /// limit, which only a heartbeat moves on.
 export async function pauseRow(cloud: Cloud, row: Row, why: PausedFor, resumeTurn = false) {
+  if (row.pausedFor === "manual_pending") return;
   const provider = await reachable(cloud, row);
   const m = provider && row.providerId ? await provider.get(row.providerId) : null;
   if (m) await provider!.pause(m);
   const { rowCount } = await pool.query(
     `update cloud_machine set state = 'paused', "pausedFor" = $2, "resumeTurn" = $3, "idleSince" = coalesce("idleSince", now()), "updatedAt" = now()
-      where id = $1 and state = 'awake'`,
+      where id = $1 and state = 'awake' and "pausedFor" is distinct from 'manual_pending'`,
     [row.id, why, resumeTurn],
   );
   if (rowCount) await closeRun(row.id);
+}
+
+/// Confirms suspension and closes the same run in one statement, before a wake can claim the row.
+export async function confirmManualPause(row: Row, machine: Machine | undefined | null): Promise<boolean> {
+  if (machine?.state !== "stopped" || (row.pausedFor !== "manual_pending" && row.pausedFor !== "manual_failed")) return false;
+  const { rowCount } = await pool.query(
+    `with paused as (
+       update cloud_machine set state = 'paused', "pausedFor" = 'manual', "resumeTurn" = false, "idleSince" = now(), "updatedAt" = now()
+        where id = $1 and state = 'awake' and "providerId" = $2 and "manualPauseId" = $3
+          and "pausedFor" in ('manual_pending', 'manual_failed')
+        returning id
+     ), closed as (
+       update machine_run set "endedAt" = greatest("startedAt", now()) from paused
+        where "machineId" = paused.id and "endedAt" is null
+     ) select id from paused`,
+    [row.id, row.providerId, row.manualPauseId],
+  );
+  return rowCount === 1;
+}
+
+/// A provider that never confirms a stop leaves the live run open and the pause retryable.
+export async function expireManualPause(row: Row) {
+  if (row.pausedFor !== "manual_pending") return false;
+  const { rowCount } = await pool.query(
+    `update cloud_machine set "pausedFor" = 'manual_failed' where id = $1 and state = 'awake'
+      and "manualPauseId" = $2 and "pausedFor" = 'manual_pending'
+      and "updatedAt" < now() - make_interval(secs => $3)`,
+    [row.id, row.manualPauseId, MANUAL_PAUSE_TIMEOUT],
+  );
+  return rowCount === 1;
+}
+
+/// A task server requests a manual pause only after it has fenced off its next turn.
+export async function manualPause(cloud: Cloud, row: Row, body: Record<string, unknown>) {
+  if (row.kind !== "task" || row.host !== "cloud" || !row.providerId) return error(404, "unsupported_machine");
+  const id = body.id;
+  if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) return error(400, "invalid_body");
+  if (body.status === true) {
+    if (row.manualPauseId === id && row.pausedFor === "manual_pending") {
+      if (await confirmManualPause(row, await cloud.provider.get(row.providerId))) return Response.json({ status: "paused" });
+      if (await expireManualPause(row)) return Response.json({ status: "failed" });
+    }
+    const status = row.manualPauseId !== id ? "unknown"
+      : row.pausedFor === "manual_pending" ? "pausing"
+      : row.pausedFor === "manual_failed" ? "failed"
+      : row.state === "paused" ? "paused" : "resumed";
+    return Response.json({ status });
+  }
+  if (row.manualPauseId === id && row.pausedFor !== "manual_pending" && row.pausedFor !== "manual_failed") {
+    return Response.json({ status: row.state === "paused" ? "paused" : "resumed" });
+  }
+  const { rowCount } = await pool.query(
+    `update cloud_machine set "manualPauseId" = $2, "pausedFor" = 'manual_pending', "updatedAt" = now()
+      where id = $1 and state = 'awake' and "pausedFor" is distinct from 'manual_pending'
+        and ("manualPauseId" is distinct from $2 or "pausedFor" = 'manual_failed')`,
+    [row.id, id],
+  );
+  if (!rowCount) {
+    // Idle pause can win between the task fencing its queue and this request reaching Cloud.
+    const paused = await pool.query(
+      `update cloud_machine set "manualPauseId" = $2 where id = $1 and state = 'paused'
+        and "manualPauseId" is distinct from $2`,
+      [row.id, id],
+    );
+    return Response.json({ status: paused.rowCount || row.state === "paused" ? "paused" : "pausing" });
+  }
+  const pending: Row = { ...row, manualPauseId: id, pausedFor: "manual_pending" };
+  try {
+    let machine = await cloud.provider.get(row.providerId);
+    if (!machine) throw new Refused(404, "machine_gone", "Cloud no longer has this machine.");
+    if (machine.state !== "stopped" && machine.state !== "stopping") machine = await cloud.provider.pause(machine);
+    if (await confirmManualPause(pending, machine)) return Response.json({ status: "paused" });
+    // The list and the sweep can confirm the stop while this machine's connection is suspended.
+    return Response.json({ status: "pausing" });
+  } catch (e) {
+    await pool.query(
+      `update cloud_machine set "pausedFor" = 'manual_failed'
+        where id = $1 and state = 'awake' and "manualPauseId" = $2 and "pausedFor" = 'manual_pending'`,
+      [row.id, id],
+    );
+    throw e;
+  }
 }
 
 /// A disk this full is grown.
@@ -292,6 +377,10 @@ const answered = (say: (string | null)[]) => {
 export async function heartbeat(cloud: Cloud, row: Row, body: Record<string, unknown>) {
   if (typeof body.busy !== "boolean") return error(400, "invalid_body");
   if (row.state !== "awake") return new Response(null, { status: 204 });
+  if (row.pausedFor === "manual_pending") {
+    await seen(row.id);
+    return new Response(null, { status: 204 });
+  }
   const bot = row.kind === "bot";
   const reported = (body.idle as { idleSeconds?: unknown } | undefined)?.idleSeconds;
   // A beat with no idle report keeps the clock already running, or a machine
@@ -416,6 +505,11 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     return;
   }
   if (row.state === "awake") {
+    if (await confirmManualPause(row, m)) return;
+    if (row.pausedFor === "manual_pending") {
+      await expireManualPause(row);
+      return;
+    }
     // Just woken, the provider's list can still say paused for a moment.
     const waking = !!row.wokeAt && now - row.wokeAt.getTime() < WAKING * 1000;
     const stopped = !waking && (m.state === "stopped" || m.state === "stopping" || m.state === "error");

@@ -1,0 +1,31 @@
+"""Verifies the Cloud pause sheet, frozen meter, draft, and retry on a disposable emulator."""
+from droid import *  # noqa: F403
+
+pair()
+tab("Tasks")
+tap("Fix the login redirect loop")
+tap("Cloud machine, Awake")
+check("Pause now", "idle pause button missing")
+tap("Pause now", exact=True)
+check("Cloud machine paused", "manual pause didn't land")
+tap("Cloud machine, Paused")
+meter = "Awake 18 min · $0.03"
+check(meter, "confirmed pause didn't freeze usage")
+shot("pause-frozen")
+check(meter, "usage ticked while paused")
+back()
+
+scenario({"failWake": True})
+field = next(n for n in nodes() if n.get("class") == "android.widget.EditText")
+adb("shell", "input", "tap", *map(str, center(field)))
+type_text("Check the expired token case")
+back()
+tap("Send message and wake Cloud machine")
+check("Couldn’t wake the Cloud machine", "wake failure missing")
+check("Check the expired token case", "draft disappeared after the failed wake")
+shot("pause-retry")
+tap("Retry sending message")
+check("Sent", "retry was not acknowledged")
+check("Check the expired token case", "reply didn't reach the transcript")
+print("FAILS", len(fails))
+sys.exit(1 if fails else 0)

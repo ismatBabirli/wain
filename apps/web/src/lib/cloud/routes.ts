@@ -23,7 +23,7 @@ import {
   testBoat,
 } from "./boat-account.ts";
 import { resyncEnded } from "./checkout.ts";
-import { answer, bearer, type Cloud, error, heartbeat, machineRoute, PLAN, routineDue, same, sweep } from "./cloud.ts";
+import { answer, bearer, type Cloud, error, heartbeat, machineRoute, manualPause, PLAN, routineDue, same, sweep } from "./cloud.ts";
 import { dodoFromEnv } from "./dodo.ts";
 import { type Alive, githubToken, grantKey, isSlug, mintForRepo } from "./github.ts";
 import { appConfigured } from "./github-app.ts";
@@ -160,6 +160,7 @@ export const botSizeRoute = userRoute<{ org: string }>(async (req, cloud, userId
 );
 
 export const heartbeatRoute = machineRoute(cloudFromEnv, heartbeat);
+export const manualPauseRoute = machineRoute(cloudFromEnv, manualPause);
 
 /// A bot's machine asks whether a routine it finds late was skipped while
 /// it slept (#258).
