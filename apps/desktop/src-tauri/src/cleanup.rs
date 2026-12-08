@@ -904,8 +904,10 @@ mod tests {
             run(&["init", "-q", "-b", "main"]);
             run(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-qm", "first"]);
             let tree = store::worktree_path(project_path, "preserved");
+            let returning = store::worktree_path(project_path, "returning");
             let unrelated = store::worktree_path(project_path, "unrelated");
             run(&["worktree", "add", "-qb", "worktree-preserved", &tree]);
+            run(&["worktree", "add", "-qb", "worktree-returning", &returning]);
             run(&["worktree", "add", "-qb", "worktree-unrelated", &unrelated]);
             crate::projects::add_project(project_path).await.unwrap();
             set_cleanup_settings(true, 1).await.unwrap();
@@ -921,21 +923,46 @@ mod tests {
                 .await.unwrap();
             run(&["worktree", "remove", "--force", &tree]);
             run(&["worktree", "add", "-q", &tree, "worktree-preserved"]);
-            assert!(crate::delete_session("held-merge", sink).await.unwrap());
+            assert!(crate::delete_session("held-merge", sink.clone()).await.unwrap());
             drop(crate::session_processes::lock("held-merge").await);
             assert!(store::get_session_index_item("held-merge").await.unwrap().is_none());
+
+            let mut row = crate::tests::session_row("returning-merge", project_path, None);
+            row.cwd = returning.clone();
+            row.worktree_name = Some("returning".into());
+            let created = row.created.clone();
+            store::append_session_index_item(row).await.unwrap();
+            let request = uuid::Uuid::new_v4().to_string();
+            crate::finish_held_session("returning-merge", &created, false, &request, None, None, None, true, sink.clone())
+                .await.unwrap();
+            crate::set_session_flags("returning-merge", Some(false), None, None, None, sink.clone()).await.unwrap();
+            std::fs::write(Path::new(&returning).join("uncommitted"), "keep my work").unwrap();
+            let temporary = home.join("temporarily-absent");
+            std::fs::rename(&returning, &temporary).unwrap();
+            assert!(crate::delete_session("returning-merge", sink).await.unwrap());
+            drop(crate::session_processes::lock("returning-merge").await);
+            assert!(store::get_session_index_item("returning-merge").await.unwrap().is_none());
+            std::fs::rename(&temporary, &returning).unwrap();
+            assert!(store::checkout_preserved_for_retention(Path::new(&returning)).await.unwrap());
+            assert_eq!(std::fs::read_to_string(Path::new(&returning).join("uncommitted")).unwrap(), "keep my work");
+            std::fs::remove_file(Path::new(&returning).join("uncommitted")).unwrap();
 
             let next_year = SystemTime::now() + days(365);
             let report = auto_pass_at(next_year).await.unwrap();
             assert!(report.removed.iter().any(|removed| removed.name == "unrelated"));
             assert!(Path::new(&tree).join(".git").exists());
             assert!(!Path::new(&unrelated).exists());
+            assert!(Path::new(&returning).join(".git").exists());
 
             run(&["worktree", "remove", "--force", &tree]);
             run(&["worktree", "add", "-q", &tree, "worktree-preserved"]);
+            run(&["worktree", "remove", "--force", &returning]);
+            run(&["worktree", "add", "-q", &returning, "worktree-returning"]);
             let report = auto_pass_at(next_year).await.unwrap();
             assert!(report.removed.iter().any(|removed| removed.name == "preserved"));
             assert!(!Path::new(&tree).exists());
+            assert!(report.removed.iter().any(|removed| removed.name == "returning"));
+            assert!(!Path::new(&returning).exists());
         });
     }
 }

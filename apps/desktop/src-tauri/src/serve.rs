@@ -2504,6 +2504,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::set_held_session_aside(&session_id, &created, pinned, aside, sink).await;
         finish_held_merge(session_id: String, created: String, request: String) =>
             Box::pin(crate::finish_held_merge(&session_id, &created, &request, sink)).await;
+        superseded_merge_warning(session_id: String, created: String, request: String) =>
+            crate::superseded_merge_warning(&session_id, &created, &request).await;
         supersede_held_archive(session_id: String, created: String, request: String) =>
             crate::supersede_held_archive(&session_id, &created, &request).await;
         unhold_session_flags(session_id: String, created: Option<String>, machine: Option<String>) =>

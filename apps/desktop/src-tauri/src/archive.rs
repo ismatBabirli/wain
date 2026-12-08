@@ -1136,8 +1136,8 @@ mod tests {
     async fn a_task_comes_back_where_it_was() {
         let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
         let (mut item, from) = source(&root, None).await;
-        let local_keys = ["heldArchiveRequests", "currentHeldArchiveRequest", "preservedMergeCheckout", "heldMergeCheckoutWarnings",
-            "heldDeleteRequests", "reopenGeneration", "pendingReportDetach"];
+        let local_keys = ["heldArchiveRequests", "currentHeldArchiveRequest", "preservedMergeCheckout",
+            "preservedMergeCheckoutIdentity", "heldMergeCheckoutWarnings", "heldDeleteRequests", "reopenGeneration", "pendingReportDetach"];
         for key in local_keys {
             item.unknown.insert(key.into(), serde_json::json!({ "machineLocal": true }));
         }

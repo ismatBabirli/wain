@@ -1738,13 +1738,14 @@ pub async fn set_session_flags(
 const HELD_ARCHIVES: &str = "heldArchiveRequests";
 const CURRENT_HELD_ARCHIVE: &str = "currentHeldArchiveRequest";
 const PRESERVED_MERGE_CHECKOUT: &str = "preservedMergeCheckout";
+const PRESERVED_MERGE_IDENTITY: &str = "preservedMergeCheckoutIdentity";
 const HELD_MERGE_WARNINGS: &str = "heldMergeCheckoutWarnings";
 const HELD_DELETES: &str = "heldDeleteRequests";
 const REOPEN_GENERATION: &str = "reopenGeneration";
 
 /// Clears source-machine lifecycle metadata before saving a restored generation.
 pub(crate) fn clear_restored_lifecycle(item: &mut SessionIndexItem) {
-    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, PRESERVED_MERGE_CHECKOUT, HELD_MERGE_WARNINGS, HELD_DELETES,
+    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, PRESERVED_MERGE_CHECKOUT, PRESERVED_MERGE_IDENTITY, HELD_MERGE_WARNINGS, HELD_DELETES,
         REOPEN_GENERATION, PENDING_REPORT_DETACH] {
         item.unknown.remove(key);
     }
@@ -1769,20 +1770,32 @@ fn preserved_merge_path(item: &SessionIndexItem) -> Option<String> {
     })
 }
 
-fn record_preserved_merge(item: &mut SessionIndexItem, request: &str) {
-    remember_merge_path(item);
+async fn record_preserved_merge(item: &mut SessionIndexItem, request: &str) -> Result<()> {
+    remember_merge_path(item).await?;
     let warnings = item.unknown.entry(HELD_MERGE_WARNINGS).or_insert_with(|| Value::Array(Vec::new()));
     if let Some(warnings) = warnings.as_array_mut() {
         if !warnings.iter().any(|saved| saved.as_str() == Some(request)) {
             warnings.push(Value::String(request.into()));
         }
     }
+    Ok(())
 }
 
-fn remember_merge_path(item: &mut SessionIndexItem) {
-    if let Some(path) = session_worktree_path(item) {
-        item.unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::String(path));
+async fn remember_merge_path(item: &mut SessionIndexItem) -> Result<()> {
+    let Some(path) = session_worktree_path(item) else { return Ok(()) };
+    if !merge_checkout_preserved(item) {
+        item.unknown.remove(PRESERVED_MERGE_IDENTITY);
     }
+    let candidate = Path::new(&path);
+    let checkout = match observe_preserved_checkout(candidate).await.ok().flatten() {
+        None if !item.unknown.contains_key(PRESERVED_MERGE_IDENTITY) => archive_checkout_identity(item, candidate)?,
+        observed => observed,
+    };
+    if let Some(checkout) = checkout {
+        item.unknown.insert(PRESERVED_MERGE_IDENTITY.into(), serde_json::to_value(checkout)?);
+    }
+    item.unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::String(path));
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1854,6 +1867,24 @@ pub(crate) async fn supersede_held_archive(session_id: &str, created: &str, requ
             Err(error) => (Err(error), false),
         }
     }).await?.context("Session not found")?
+}
+
+/// Seals a no-warning result against a late RPC for this exact generation.
+pub(crate) async fn fence_superseded_merge(target: &ArchiveTarget, request: &str) -> Result<()> {
+    Uuid::parse_str(request).context("Invalid held action identifier")?;
+    edit_item(&target.id, |item| {
+        if item.created != target.created {
+            return (Ok(()), false);
+        }
+        match recorded_archive(item, request) {
+            Ok(None) => {
+                push_archive_receipt(item, Value::String(request.to_owned()));
+                (Ok(()), true)
+            }
+            Ok(Some(_)) => (Ok(()), false),
+            Err(error) => (Err(error), false),
+        }
+    }).await?.unwrap_or(Ok(()))
 }
 
 fn push_archive_receipt(item: &mut SessionIndexItem, receipt: Value) {
@@ -1981,6 +2012,17 @@ struct PreservedCheckout {
     identity: CheckoutIdentity,
 }
 
+async fn observe_preserved_checkout(path: &Path) -> Result<Option<PreservedCheckout>> {
+    Ok(CheckoutIdentity::read_path(path).await?.map(|identity| PreservedCheckout { path: crate::git::resolved(path), identity }))
+}
+
+fn archive_checkout_identity(item: &SessionIndexItem, candidate: &Path) -> Result<Option<PreservedCheckout>> {
+    let Some(identity) = held_checkout_origin(item)? else { return Ok(None) };
+    let path = candidate.parent().zip(candidate.file_name())
+        .map_or_else(|| candidate.to_path_buf(), |(parent, name)| crate::git::resolved(parent).join(name));
+    Ok(Some(PreservedCheckout { path, identity }))
+}
+
 async fn preserved_merges_path() -> Result<PathBuf> {
     Ok(get_sessions_dir().await?.join("preserved-merges.json"))
 }
@@ -2017,9 +2059,15 @@ async fn retain_preserved_merges(rows: &[SessionIndexItem]) -> Result<()> {
             }
         }
         if let Some(candidate) = preserved_merge_path(row).filter(|_| merge_checkout_preserved(row)) {
-            let candidate = PathBuf::from(candidate);
-            if let Some(identity) = CheckoutIdentity::read_path(&candidate).await? {
-                let checkout = PreservedCheckout { path: crate::git::resolved(&candidate), identity };
+            let candidate = Path::new(&candidate);
+            let checkout = match observe_preserved_checkout(candidate).await? {
+                Some(observed) => Some(observed),
+                None => match row.unknown.get(PRESERVED_MERGE_IDENTITY) {
+                    Some(saved) => Some(serde_json::from_value(saved.clone())?),
+                    None => archive_checkout_identity(row, candidate)?,
+                },
+            };
+            if let Some(checkout) = checkout {
                 if !records.checkouts.contains(&checkout) {
                     records.checkouts.push(checkout);
                 }
@@ -2101,9 +2149,9 @@ pub(crate) async fn finish_held_merge_checkout(
         return Ok(None);
     }
     if phase == HeldMergeCheckout::Removed {
-        remember_merge_path(item);
+        remember_merge_path(item).await?;
     } else {
-        record_preserved_merge(item, request);
+        record_preserved_merge(item, request).await?;
     }
     if relocate {
         retain_preserved_merges(std::slice::from_ref(item)).await?;
@@ -2245,7 +2293,7 @@ pub(crate) async fn write_session_flags(
         }
         sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
         if request.remove_worktree && sessions[root].worktree_name.is_some() && !sessions[root].worktree_removed {
-            record_preserved_merge(&mut sessions[root], request.id);
+            record_preserved_merge(&mut sessions[root], request.id).await?;
         }
     }
     let item = sessions[root].clone();
@@ -2258,8 +2306,11 @@ pub(crate) async fn write_session_flags(
 }
 
 async fn set_archived_in(item: &mut SessionIndexItem, archived: bool) -> Result<()> {
-    if held_merge_checkout_needs_relocation(item).await? {
-        remember_merge_path(item);
+    let relocate = held_merge_checkout_needs_relocation(item).await?;
+    if relocate || merge_checkout_preserved(item) {
+        remember_merge_path(item).await?;
+    }
+    if relocate {
         retain_preserved_merges(std::slice::from_ref(item)).await?;
         relocate_to_project(item);
     }
@@ -2682,7 +2733,7 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan, request: Option
     let (mut rows, remaining): (Vec<_>, _) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
     for row in &mut rows {
         if preserved_merge_path(row).is_none() && held_merge_checkout_needs_relocation(row).await? {
-            remember_merge_path(row);
+            remember_merge_path(row).await?;
         }
     }
     retain_preserved_merges(&rows).await?;

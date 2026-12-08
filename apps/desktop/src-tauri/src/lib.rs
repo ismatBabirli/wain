@@ -944,6 +944,19 @@ async fn finish_held_merge(session_id: &str, created: &str, request: &str, sink:
 #[cfg(any(feature = "serve", feature = "desktop"))]
 const MERGE_CHECKOUT_KEPT: &str = "The checkout was kept because queued cleanup could not safely remove it.";
 
+/// Reads a superseded merge's warning after fencing any late Archive request.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn superseded_merge_warning(session_id: &str, created: &str, request: &str) -> Result<Option<&'static str>, Fail> {
+    let _cascade = session_processes::CASCADE.lock().await;
+    let _lifecycle = session_processes::lock(session_id).await;
+    let target = store::ArchiveTarget { id: session_id.into(), created: created.into() };
+    if store::recorded_merge_checkout_warning(&target, request).await? {
+        return Ok(Some(MERGE_CHECKOUT_KEPT));
+    }
+    store::fence_superseded_merge(&target, request).await?;
+    Ok(None)
+}
+
 /// Preserves queued checkouts and completes any index-only recovery from older receipts.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &str) -> Result<held_flags::EndOutcome, Fail> {

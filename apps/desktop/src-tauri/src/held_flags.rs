@@ -45,6 +45,9 @@ pub struct Held {
     /// Archive or delete requested against a row the client already saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<End>,
+    // Durable receipt retrieval has no sidebar overlay or queued mutation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    receipt_only: bool,
     /// When it was held. Bringing one back restarts the sidebar's three-day
     /// clock, so the app reads this as the row's `modified` until it lands.
     pub at: String,
@@ -64,8 +67,20 @@ impl Held {
     }
 
     fn targets(&self, session_id: &str, created: Option<&str>, machine: Option<&str>) -> bool {
-        self.session_id == session_id && self.generation() == created && machine.is_none_or(|machine| self.machine == machine)
+        !self.receipt_only && self.session_id == session_id && self.generation() == created
+            && machine.is_none_or(|machine| self.machine == machine)
     }
+}
+
+fn supersede(list: &mut Vec<Held>, matches: impl Fn(&Held) -> bool) {
+    list.retain_mut(|held| {
+        if !matches(held) {
+            return true;
+        }
+        // The action can be dropped even if its reply never reached this server.
+        held.receipt_only = held.remove_worktree && held.end.as_ref().is_some_and(|end| !end.delete);
+        held.receipt_only
+    });
 }
 
 /// A host acknowledges the action or refuses it. RPC errors leave it queued.
@@ -98,6 +113,10 @@ async fn path() -> anyhow::Result<PathBuf> {
 
 /// Every flag waiting on its server.
 pub async fn list() -> Vec<Held> {
+    read_queue().await.into_iter().filter(|held| !held.receipt_only).collect()
+}
+
+async fn read_queue() -> Vec<Held> {
     let Ok(path) = path().await else { return Vec::new() };
     store::read_json(&path).await.unwrap_or_default()
 }
@@ -134,6 +153,7 @@ pub async fn hold(machine: &str, session_id: &str, created: Option<&str>, aside:
         remove_worktree: false,
         head: None,
         end: None,
+        receipt_only: false,
         at: now_rfc3339(),
     })
     .await
@@ -154,6 +174,7 @@ pub async fn hold_settle(machine: &str, session_id: &str, created: Option<String
         remove_worktree,
         head: None,
         end: created.map(|created| End { created, delete: false, request: uuid::Uuid::new_v4().to_string() }),
+        receipt_only: false,
         at: now_rfc3339(),
     })
     .await
@@ -161,7 +182,7 @@ pub async fn hold_settle(machine: &str, session_id: &str, created: Option<String
 
 async fn put(held: Held) -> anyhow::Result<Held> {
     edit(|list| {
-        list.retain(|h| !h.targets(&held.session_id, held.generation(), Some(&held.machine)));
+        supersede(list, |h| h.targets(&held.session_id, held.generation(), Some(&held.machine)));
         list.push(held.clone());
     })
     .await?;
@@ -184,7 +205,7 @@ pub async fn unhold(session_id: &str, created: Option<&str>, machine: Option<&st
     let Some(held) = list().await.into_iter().find(|h| h.targets(session_id, created, machine)) else { return Ok(None) };
     let lock = machine_lock(&held.machine);
     let _writing = lock.lock().await;
-    edit(|list| list.retain(|h| !h.targets(session_id, created, Some(&held.machine)))).await?;
+    edit(|list| supersede(list, |h| h.targets(session_id, created, Some(&held.machine)))).await?;
     Ok(Some(held))
 }
 
@@ -228,7 +249,7 @@ pub async fn release(session_id: &str, at: &str, created: Option<&str>, machine:
     let machine = Some(held.machine.as_str());
     match list().await.into_iter().find(|h| h.targets(session_id, created, machine)) {
         Some(held) if held.at == at => {
-            edit(|list| list.retain(|h| h != &held)).await?;
+            edit(|list| supersede(list, |h| h == &held)).await?;
             Ok(Released::Held)
         }
         Some(_) => Ok(Released::Newer),
@@ -362,6 +383,7 @@ mod flush {
                 remove_worktree: false,
                 head: None,
                 end: Some(End { created: ORIGINAL.into(), delete: true, request: uuid::Uuid::new_v4().to_string() }),
+                receipt_only: false,
                 at: ORIGINAL.into(),
             }).await.unwrap();
             hold("fixture-host", "restored", Some(RESTORED), true, None).await.unwrap();
@@ -370,7 +392,9 @@ mod flush {
             assert!(unhold("restored", None, None).await.unwrap().is_none());
             assert_eq!(release("restored", &old.at, Some(RESTORED), Some("fixture-host")).await.unwrap(), Released::Newer);
             unhold("restored", Some(RESTORED), Some("fixture-host")).await.unwrap();
-            assert_eq!(list().await, vec![old]);
+            assert_eq!(list().await, vec![old.clone()]);
+            let entries = read_queue().await;
+            assert_eq!(entries, vec![old, Held { receipt_only: true, ..new }]);
         });
     }
 
@@ -385,6 +409,7 @@ mod flush {
                 let held = put(Held {
                     machine: "fixture-host".into(), session_id: "fixture-session".into(), end: Some(end.clone()),
                     created: None, aside: None, pinned: None, archived: None, remove_worktree: false, head: None, at: now_rfc3339(),
+                    receipt_only: false,
                 }).await.unwrap();
                 let path = warnings_path().await.unwrap();
                 std::fs::create_dir(&path).unwrap();
@@ -456,7 +481,7 @@ mod flush {
                 }
                 let response = send.await?;
                 if matches!(response, wain_proto::Response::Sent { .. })
-                    && edit(|list| list.retain(|entry| entry != held)).await?
+                    && edit(|list| supersede(list, |entry| entry == held)).await?
                 {
                     announce(sink, Vec::new()).await;
                 }
@@ -537,6 +562,7 @@ mod flush {
             remove_worktree: false,
             head: None,
             end: Some(End { created, delete, request }),
+            receipt_only: false,
             at: now_rfc3339(),
         }).await.map_err(|e| format!("{e:#}"))?;
         announce(&sink, Vec::new()).await;
@@ -609,11 +635,22 @@ mod flush {
         Some(crate::store::session_branch(&item, observed.as_deref()).as_deref() == Some(head))
     }
 
+    async fn retrieve_merge_warning(held: &Held, saved: &machines::Saved) -> anyhow::Result<()> {
+        let end = held.end.as_ref().ok_or_else(|| anyhow::anyhow!("Held merge receipt has no request"))?;
+        let response = tokio::time::timeout(machines::SWEEP, machines::call_checked(saved, "superseded_merge_warning", json!({
+            "sessionId": held.session_id, "created": end.created, "request": end.request,
+        }))).await?.map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+        if let Some(message) = serde_json::from_value::<Option<String>>(response)? {
+            save_cleanup_warning(held, end, format!("{}: {message}", saved.name)).await?;
+        }
+        Ok(())
+    }
+
     /// Writes each held flag to its server, `only` that machine's where given.
     /// A reconnect's flush and the timer's can overlap; each machine's lock
     /// and the re-read under it keep one flag from being written twice.
     async fn flush(sink: &Sink, only: Option<&str>) {
-        let mut ids: Vec<String> = list().await.into_iter().map(|h| h.machine).collect();
+        let mut ids: Vec<String> = read_queue().await.into_iter().map(|h| h.machine).collect();
         ids.sort();
         ids.dedup();
         ids.retain(|id| only.is_none_or(|m| m == id));
@@ -627,7 +664,7 @@ mod flush {
         for id in ids {
             let lock = machine_lock(&id);
             let _writing = lock.lock().await;
-            let mine: Vec<Held> = list().await.into_iter().filter(|h| h.machine == id).collect();
+            let mine: Vec<Held> = read_queue().await.into_iter().filter(|h| h.machine == id).collect();
             let mut done: Vec<Held> = Vec::new();
             let mut host_refusals = Vec::new();
             match machines.iter().find(|m| m.id == id) {
@@ -640,7 +677,14 @@ mod flush {
                         continue;
                     }
                     let mut retrying = HashSet::new();
-                    for held in mine {
+                    let (receipts, actions): (Vec<_>, Vec<_>) = mine.into_iter().partition(|held| held.receipt_only);
+                    for held in receipts {
+                        match retrieve_merge_warning(&held, saved).await {
+                            Ok(()) => done.push(held),
+                            Err(error) => eprintln!("[held flags err] {}: {error:#}", saved.name),
+                        }
+                    }
+                    for held in actions {
                         if !retrying.is_empty()
                             && (retrying.contains(&held.session_id) || held.end.is_none() || held.head.is_some() || held.remove_worktree)
                         {
@@ -828,6 +872,7 @@ mod tests {
             remove_worktree: false,
             head: None,
             end: None,
+            receipt_only: false,
             at: "2026-11-14T00:00:00Z".into(),
         }
     }
