@@ -1873,16 +1873,20 @@ impl SessionManager {
             let tree = match (base, &worktree_name) {
                 (Some(git::Base::Pr(head)), Some(name)) => {
                     // `start_pr_session` already put the push line in the prompt.
-                    let (_, owner) = git::create_worktree_on_branch(cwd, name, head).await?;
-                    Some((Some(head.branch.clone()), None, owner))
+                    git::create_worktree_on_branch(cwd, name, head).await?;
+                    Some((Some(head.branch.clone()), None))
                 }
                 (Some(git::Base::Branch(branch)), Some(name)) => {
-                    let (made, owner) = git::create_worktree_from_branch(cwd, name, branch).await?;
-                    Some((Some(branch.clone()), matches!(made, git::PrTree::Detached).then_some(branch.as_str()), owner))
+                    let made = git::create_worktree_from_branch(cwd, name, branch).await?;
+                    let push = match made {
+                        git::PrTree::Detached => Some(detached_push_line(cwd, branch).await),
+                        git::PrTree::OnBranch => None,
+                    };
+                    Some((Some(branch.clone()), push))
                 }
                 (Some(git::Base::Fork(base)), Some(name)) => {
-                    let (_, owner) = git::create_worktree(cwd, name, base).await?;
-                    Some((None, None, owner))
+                    git::create_worktree(cwd, name, base).await?;
+                    Some((None, None))
                 }
                 (Some(_), None) => bail!("a base needs a worktree to check it out into"),
                 (None, _) => None,
@@ -1912,17 +1916,11 @@ impl SessionManager {
             // `worktree-<name>`, even detached, and the record is what every
             // reader of a session's branch goes by.
             let push_line = match tree {
-                Some((on_branch, push, owner)) => {
-                    if let Some(owner) = owner {
-                        item.bind_worktree(&owner);
-                    }
+                Some((on_branch, push)) => {
                     if on_branch.is_some() {
                         item.branch = on_branch;
                     }
-                    match push {
-                        Some(branch) => Some(detached_push_line(cwd, branch).await),
-                        None => None,
-                    }
+                    push
                 }
                 None => None,
             };
@@ -1940,22 +1938,8 @@ impl SessionManager {
                 item.title_locked = true;
             }
 
-            // The one failure that has to undo the tree, and the row that just
-            // failed to be written is exactly why: removal is offered from a
-            // session's own row, so an orphan here is one nothing in the app can
-            // ever reach and `git worktree remove` by hand is the only recovery.
-            // The spawn below is deliberately *not* covered — by then the row
-            // exists, and deleting the session already takes the tree with it.
-            //
-            // Roll back only a published checkout whose ownership we can still verify.
-            if let Err(e) = append_session_index_item(item.clone()).await {
-                if let Some(owner) = item.owned_worktree() {
-                    if let Err(undo) = owner.discard().await {
-                        eprintln!("could not roll back {session_cwd}: {undo}");
-                    }
-                }
-                return Err(e);
-            }
+            // Preserve the checkout if the index write cannot establish its session.
+            append_session_index_item(item.clone()).await?;
 
             // Reported here rather than at the top of this block, where the
             // harness is already known: everything between the two can still
@@ -2462,7 +2446,7 @@ impl SessionManager {
                 let baseline = git::base_ref_tree(&item.project_path).await;
                 (item.project_path.clone(), baseline)
             }
-            Some(mut item) => {
+            Some(item) => {
                 // Made only once, however many times this runs. The tree is
                 // created before the child is spawned and `fork_from` is only
                 // cleared after it, so a spawn that fails leaves the
@@ -2478,11 +2462,7 @@ impl SessionManager {
                         .await
                         .unwrap_or_else(|| "HEAD".into());
 
-                    let (_, owner) = git::create_worktree(&item.project_path, &name, &base).await?;
-                    if let Some(owner) = owner {
-                        item.bind_worktree(&owner);
-                        crate::store::record_worktree_owner(&item).await?;
-                    }
+                    git::create_worktree(&item.project_path, &name, &base).await?;
                 }
 
                 (session_cwd.clone(), git::snapshot_tree(&session_cwd).await)
@@ -3173,7 +3153,7 @@ impl SessionManager {
     }
 }
 
-/// Serializes Git cleanup in case deleted worktrees share a repository.
+/// Serializes deferred artifact cleanup across requests and background retries.
 static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Recovers committed artifact and reporting cleanup after startup.
@@ -3194,7 +3174,7 @@ pub(crate) async fn run_cleanup(sink: Sink) {
     }
 }
 
-/// Schedules cleanup for one deleted generation without holding the RPC open for Git.
+/// Schedules artifact cleanup for one deleted generation after the index commits.
 pub(crate) fn resume_delete_cleanup(root: crate::store::ArchiveTarget, sink: Sink) {
     tokio::spawn(async move { run_delete_cleanup_round(Some(&root), &sink).await });
 }
@@ -3218,10 +3198,10 @@ async fn run_delete_cleanup_round(root: Option<&crate::store::ArchiveTarget>, si
 async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result<()> {
     let id = &job.target.id;
     let _lifecycle = crate::session_processes::lock(id).await;
-    let Some(disposition) = job.disposition().await? else { return Ok(()) };
+    let Some(unclaimed) = job.artifacts_unclaimed().await? else { return Ok(()) };
     #[cfg(any(feature = "serve", feature = "desktop"))]
     let reports_complete = crate::remote_reports::adopt_deleted_locked(&job.target).await;
-    if disposition.session_absent {
+    if unclaimed {
         manager().finish_delete_state(id, sink).await;
         delete_session_log(id).await?;
         attachments::delete_session_attachments(id).await?;
@@ -3231,18 +3211,11 @@ async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result
         crate::headless::automation::delete_recordings(id).context("could not remove headless browser recordings")?;
         crate::store::delete_pi_session_file(id).await?;
     }
-    if let Some(worktree) = &job.worktree {
-        worktree.sweep(disposition.may_capture_worktree).await?;
-    }
     #[cfg(any(feature = "serve", feature = "desktop"))]
     if !reports_complete? {
         return Ok(());
     }
-    crate::store::complete_delete_cleanup(&job.target).await?;
-    if let Some(worktree) = &job.worktree {
-        worktree.acknowledge().await?;
-    }
-    Ok(())
+    crate::store::complete_delete_cleanup(&job.target).await
 }
 
 impl SessionManager {

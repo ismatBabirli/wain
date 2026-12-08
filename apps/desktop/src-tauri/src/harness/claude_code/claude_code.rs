@@ -4,7 +4,7 @@ use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker};
 use crate::store::next_seq_by_session_id;
 use anyhow::{Context, Result};
-use std::{path::Path, process::Stdio, time::SystemTime};
+use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use crate::sink::Sink;
@@ -201,16 +201,9 @@ pub async fn init(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let worktree_row = if worktree_name.is_some() {
-        crate::store::get_session_index_item(session_id).await?
-    } else {
-        None
-    };
-    let started = SystemTime::now();
     let mut child = crate::session_processes::spawn_agent(session_id, &mut command)
         .await
         .context("couldn't start claude")?;
-    let worktree = worktree_row.zip(child.id()).map(|(row, pid)| WorktreeLaunch { row, pid, started });
 
     let stdin = Arc::new(Mutex::new(Some(child.stdin.take().context("failed to take stdin")?)));
     let stdout = child.stdout.take().context("failed to take stdout")?;
@@ -244,7 +237,6 @@ pub async fn init(
             stdout,
             &session_id,
             &stdout_cwd,
-            worktree,
             stdout_seq,
             stdout_status,
             stdout_pending,
@@ -281,33 +273,12 @@ pub async fn init(
     })
 }
 
-struct WorktreeLaunch {
-    row: crate::store::SessionIndexItem,
-    pid: u32,
-    started: SystemTime,
-}
-
-impl WorktreeLaunch {
-    async fn record(mut self, cwd: &str) -> Result<()> {
-        let Some(name) = self.row.worktree_name.as_deref() else { return Ok(()) };
-        if crate::git::resolved(Path::new(cwd)) != crate::git::resolved(Path::new(&self.row.cwd)) {
-            return Ok(());
-        }
-        if let Some(tree) = crate::git::DeferredWorktree::capture_claude(&self.row.project_path, name, self.pid, self.started).await? {
-            self.row.bind_worktree(&tree);
-            crate::store::record_worktree_owner(&self.row).await?;
-        }
-        Ok(())
-    }
-}
-
 /// Reads the child's stdout line by line: parses, maps, emits, and saves each
 /// one. Logs and skips a bad line instead of stopping the loop.
 async fn read_stdout(
     stdout: ChildStdout,
     session_id: &str,
     session_cwd: &str,
-    mut worktree: Option<WorktreeLaunch>,
     seq: Arc<AtomicU64>,
     status: Arc<Mutex<StatusTracker>>,
     pending_permissions: PendingPermissions,
@@ -387,16 +358,6 @@ async fn read_stdout(
                 }
             }
         };
-
-        if let ClaudeCodeEvent::System(parser::SystemEvent::Init { cwd, session_id: id, .. }) = &claude_event {
-            if id == session_id {
-                if let Some(launch) = worktree.take() {
-                    if let Err(error) = launch.record(cwd).await {
-                        eprintln!("[worktree] could not record ownership for {session_id}: {error:#}");
-                    }
-                }
-            }
-        }
 
         // Every one, healthy or not; the mapper below still decides whether it
         // draws a row.

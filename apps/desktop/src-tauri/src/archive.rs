@@ -279,12 +279,10 @@ async fn collect(item: &SessionIndexItem, homes: &Homes, staging: &Path) -> Resu
         agents.push(part);
     }
 
-    let mut exported = item.clone();
-    exported.clear_worktree_owner();
     let manifest = Manifest {
         format: FORMAT,
         created: now_rfc3339(),
-        session: serde_json::to_value(exported)?,
+        session: serde_json::to_value(item)?,
         attachments_dir: attachments.to_string_lossy().into_owned(),
         repo,
         agents,
@@ -520,7 +518,6 @@ async fn restore_into(
 ) -> Result<(SessionIndexItem, Undo)> {
     let mut item: SessionIndexItem =
         serde_json::from_value(manifest.session.clone()).context("the archived session")?;
-    item.clear_worktree_owner();
     let id = item.session_id.clone();
     if !safe_name(&id) {
         bail!("the archive names an unsafe session id");
@@ -536,9 +533,6 @@ async fn restore_into(
     item.cwd = cwd;
     item.project_path = project;
     item.worktree_removed = false;
-    if let Some(tree) = &undo.checkout_owner {
-        item.bind_worktree(tree);
-    }
     item.status = SessionStatus::Idle;
     Ok((item, undo))
 }
@@ -593,13 +587,12 @@ async fn put_back(
 #[derive(Default)]
 struct Undo {
     files: Vec<PathBuf>,
-    /// A project this restore cloned, removed whole.
+    /// An in-place restore's new project, removed whole.
     cloned: Option<PathBuf>,
     /// `(project, branch)`, made by this restore.
     branch: Option<(PathBuf, String)>,
     /// `(project, tree)`, added by this restore.
     worktree: Option<(PathBuf, String)>,
-    checkout_owner: Option<crate::git::DeferredWorktree>,
     /// `(project, branch or commit)` an existing project root was on before
     /// this restore checked the archive out there.
     checkout: Option<(PathBuf, String)>,
@@ -609,21 +602,6 @@ impl Undo {
     async fn run(self) {
         for file in self.files.iter().rev() {
             let _ = std::fs::remove_file(file);
-        }
-        if let Some(owner) = self.checkout_owner {
-            match owner.discard().await {
-                Ok(true) => {},
-                Ok(false) => return,
-                Err(error) => {
-                    eprintln!("[worktree] could not roll back restored checkout: {error:#}");
-                    return;
-                }
-            }
-            if let Some(project) = &self.cloned {
-                if !std::fs::read_dir(crate::git::worktrees_dir(project)).is_ok_and(|mut entries| entries.next().is_none()) {
-                    return;
-                }
-            }
         }
         if let Some(project) = self.cloned {
             let _ = std::fs::remove_dir_all(project);
@@ -865,7 +843,8 @@ async fn commit_tree(dir: &Path, tree: &str, parent: Option<&str>, message: &str
 async fn restore_repo(repo: &RepoPart, id: &str, bundle: &Path, project: &str, cwd: &str, undo: &mut Undo) -> Result<()> {
     let project_dir = Path::new(project);
     let bundle = bundle.to_str().context("the staging path is not UTF-8")?;
-    if !project_dir.exists() {
+    let created_project = !project_dir.exists();
+    if created_project {
         let parent = project_dir.parent().context("the project has no parent folder")?;
         std::fs::create_dir_all(parent)?;
         match &repo.remote {
@@ -873,7 +852,10 @@ async fn restore_repo(repo: &RepoPart, id: &str, bundle: &Path, project: &str, c
             None => git(parent, &["init", "-q", "--", project]).await,
         }
         .context("could not make the project")?;
-        undo.cloned = Some(project_dir.to_path_buf());
+        // A linked-checkout restore can encounter another writer's worktree in this project.
+        if Path::new(cwd) == project_dir {
+            undo.cloned = Some(project_dir.to_path_buf());
+        }
     } else {
         let here = git(project_dir, &["remote", "get-url", "origin"]).await.ok();
         let same = match (&here, &repo.remote) {
@@ -898,10 +880,10 @@ async fn restore_repo(repo: &RepoPart, id: &str, bundle: &Path, project: &str, c
         git(project_dir, &["fetch", "-q", "--no-tags", bundle, &format!("{prefix}/*:{prefix}/*")]).await?;
         // With no remote on either side the check above proved nothing, and a
         // self-contained bundle verifies anywhere.
-        if repo.remote.is_none() && undo.cloned.is_none() && !shares_history(project_dir, &repo.head).await? {
+        if repo.remote.is_none() && !created_project && !shares_history(project_dir, &repo.head).await? {
             bail!("{project} is a checkout of something else; restore into another folder");
         }
-        place_checkout(repo, project_dir, cwd, undo).await
+        place_checkout(repo, project_dir, cwd, created_project, undo).await
     }
     .await;
     if let Ok(refs) = git(project_dir, &["for-each-ref", "--format=%(refname)", &prefix]).await {
@@ -924,9 +906,16 @@ async fn shares_history(dir: &Path, head: &str) -> Result<bool> {
     Ok(theirs.lines().any(|root| ours.lines().any(|r| r == root)))
 }
 
-async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &mut Undo) -> Result<()> {
+async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, created_project: bool, undo: &mut Undo) -> Result<()> {
     let target = Path::new(cwd);
     let in_place = target == project_dir;
+    if !in_place {
+        match std::fs::symlink_metadata(target) {
+            Ok(_) => bail!("{cwd} is already there"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error).with_context(|| format!("could not inspect {cwd}")),
+        }
+    }
     if in_place && !git(project_dir, &["status", "--porcelain"]).await?.is_empty() {
         bail!("{} has uncommitted changes; restore into another folder", project_dir.display());
     }
@@ -937,7 +926,7 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
             // A clone made its default branch at the remote's tip, which
             // holds nothing local; the archive's commit is the one wanted.
             // Detached first, since git will not move a checked-out branch.
-            Some(_) if undo.cloned.is_some() => {
+            Some(_) if created_project => {
                 git(project_dir, &["checkout", "-q", "--detach"]).await?;
                 git(project_dir, &["branch", "-f", "--no-track", "--", branch, &repo.head]).await?;
             }
@@ -960,49 +949,16 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
             Some(branch) => git(project_dir, &["checkout", "-q", branch]).await?,
             None => git(project_dir, &["checkout", "-q", "--detach", &repo.head]).await?,
         };
-    } else if let Some(name) = target.file_name().and_then(|name| name.to_str())
-        .filter(|name| target == crate::git::worktrees_dir(project_dir).join(name))
-    {
-        let project = project_dir.to_string_lossy();
-        let mut stage = crate::git::WorktreeStage::new(&project, name).await?;
-        // A refused restore may leave a checkout whose contents we cannot claim.
-        let cloned = undo.cloned.take();
-        let branch = undo.branch.take();
-        let config = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"];
-        match &repo.branch {
-            Some(branch) => stage.add(&config, &["-q"], branch).await?,
-            None => stage.add(&config, &["-q", "--detach"], &repo.head).await?,
-        }
-        git(stage.verified_restore_path().await?, &["read-tree", "-u", "--reset", &format!("{}^{{tree}}", repo.worktree)]).await?;
-        git(stage.verified_restore_path().await?, &["read-tree", &format!("{}^{{tree}}", repo.index)]).await?;
-        undo.checkout_owner = stage.publish().await?;
-        if undo.checkout_owner.is_some() {
-            undo.cloned = cloned;
-            undo.branch = branch;
-        }
-        return Ok(());
     } else {
-        if target.exists() {
-            bail!("{cwd} is already there");
-        }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        add_checkout(repo, project_dir, cwd).await?;
+        match &repo.branch {
+            Some(branch) => git(project_dir, &["worktree", "add", "-q", cwd, branch]).await?,
+            None => git(project_dir, &["worktree", "add", "-q", "--detach", cwd, &repo.head]).await?,
+        };
         undo.worktree = Some((project_dir.to_path_buf(), cwd.to_string()));
     }
-    restore_checkout_files(repo, target).await
-}
-
-async fn add_checkout(repo: &RepoPart, project: &Path, cwd: &str) -> Result<()> {
-    match &repo.branch {
-        Some(branch) => git(project, &["worktree", "add", "-q", cwd, branch]).await?,
-        None => git(project, &["worktree", "add", "-q", "--detach", cwd, &repo.head]).await?,
-    };
-    Ok(())
-}
-
-async fn restore_checkout_files(repo: &RepoPart, target: &Path) -> Result<()> {
     git(target, &["read-tree", "-u", "--reset", &format!("{}^{{tree}}", repo.worktree)]).await?;
     git(target, &["read-tree", &format!("{}^{{tree}}", repo.index)]).await?;
     Ok(())
@@ -1228,7 +1184,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_restore_leaves_nothing_in_the_way_of_a_retry() {
+    async fn a_worktree_target_collision_preserves_the_checkout_and_registration() {
+        let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
+        let (item, from) = source(&root, None).await;
+        let staging = Staging::new("test-archive").unwrap();
+        let (manifest, _) = collect(&item, &from, &staging.0).await.unwrap();
+        let project = PathBuf::from(&item.project_path);
+        let checkout = PathBuf::from(&item.cwd);
+        let registration = std::fs::read(checkout.join(".git")).unwrap();
+        let mut undo = Undo::default();
+
+        let error = place_checkout(&manifest.repo, &project, &item.cwd, true, &mut undo).await.unwrap_err();
+        assert!(error.to_string().contains("already there"));
+        undo.run().await;
+
+        assert_eq!(std::fs::read_to_string(checkout.join("a.txt")).unwrap(), "a staged then edited\n");
+        assert_eq!(std::fs::read(checkout.join(".git")).unwrap(), registration);
+        assert_eq!(sh(&checkout, &["branch", "--show-current"]), "worktree-brisk-ivory");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_archive_tree_write_failure_releases_the_created_worktree_and_branch() {
+        let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
+        let (item, from) = source(&root, None).await;
+        let staging = Staging::new("test-archive").unwrap();
+        let (mut manifest, _) = collect(&item, &from, &staging.0).await.unwrap();
+        let project = PathBuf::from(&item.project_path);
+        let checkout = crate::git::worktrees_dir(&project).join("restore-write-failure");
+        let branch = "restore-write-failure";
+        manifest.repo.branch = Some(branch.into());
+        manifest.repo.worktree = "ffffffffffffffffffffffffffffffffffffffff".into();
+        let mut undo = Undo::default();
+
+        assert!(place_checkout(&manifest.repo, &project, checkout.to_str().unwrap(), false, &mut undo).await.is_err());
+        assert!(checkout.join(".git").exists(), "the write failed after the checkout was made");
+        undo.run().await;
+
+        assert!(!checkout.exists());
+        assert!(git(&project, &["rev-parse", "--verify", "refs/heads/restore-write-failure"]).await.is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_worktree_restore_releases_its_checkout_for_retry() {
         let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
         let (item, from) = source(&root, None).await;
         let staging = Staging::new("test-archive").unwrap();
@@ -1250,7 +1249,8 @@ mod tests {
         };
         let err = restore().await.unwrap_err();
         assert!(err.to_string().contains("already there"), "{err:#}");
-        assert!(!Path::new(&item.project_path).exists(), "the clone is taken back");
+        assert!(Path::new(&item.project_path).exists(), "the clone stays available for retry");
+        assert!(!Path::new(&item.cwd).exists(), "the failed restore releases its checkout");
         assert!(!to.wain.join("sessions").join(format!("{}.jsonl", item.session_id)).exists());
 
         std::fs::remove_file(&blocker).unwrap();

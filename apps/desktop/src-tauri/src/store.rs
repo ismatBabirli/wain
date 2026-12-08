@@ -1192,40 +1192,6 @@ pub async fn append_session_index_item(session: SessionIndexItem) -> Result<()> 
     write_session_index(sessions).await
 }
 
-const WORKTREE_OWNER: &str = "worktreeOwner";
-
-impl SessionIndexItem {
-    /// Keeps checkout ownership local to the row that acquired it.
-    pub(crate) fn clear_worktree_owner(&mut self) {
-        self.unknown.remove(WORKTREE_OWNER);
-    }
-
-    /// Stores the proof without giving it to sessions that only share the checkout path.
-    pub(crate) fn bind_worktree(&mut self, tree: &crate::git::DeferredWorktree) {
-        if let Ok(value) = serde_json::to_value(tree) {
-            self.unknown.insert(WORKTREE_OWNER.into(), value);
-        }
-    }
-
-    pub(crate) fn owned_worktree(&self) -> Option<crate::git::DeferredWorktree> {
-        let tree: crate::git::DeferredWorktree = serde_json::from_value(self.unknown.get(WORKTREE_OWNER)?.clone()).ok()?;
-        tree.belongs_to(self).then_some(tree)
-    }
-}
-
-/// Persists launch-time proof only while the row still names that session and checkout.
-pub(crate) async fn record_worktree_owner(item: &SessionIndexItem) -> Result<()> {
-    let Some(tree) = item.owned_worktree() else { return Ok(()) };
-    edit_item(&item.session_id, |row| {
-        let changed = row.created == item.created && tree.belongs_to(row) && !row.unknown.contains_key(WORKTREE_OWNER);
-        if changed {
-            row.bind_worktree(&tree);
-        }
-        ((), changed)
-    }).await?;
-    Ok(())
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "events.ts")]
@@ -2130,14 +2096,8 @@ pub(crate) struct DeletedRows {
 pub(crate) struct DeleteCleanup {
     pub(crate) root: ArchiveTarget,
     pub(crate) target: ArchiveTarget,
-    pub(crate) worktree: Option<crate::git::DeferredWorktree>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopt_to: Option<ArchiveTarget>,
-}
-
-pub(crate) struct DeleteDisposition {
-    pub(crate) session_absent: bool,
-    pub(crate) may_capture_worktree: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2244,8 +2204,8 @@ pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()
 }
 
 impl DeleteCleanup {
-    /// Checks indexed ownership again before removing any artifact keyed by id.
-    pub(crate) async fn disposition(&self) -> Result<Option<DeleteDisposition>> {
+    /// Checks whether artifacts keyed by ID are unclaimed. `None` means the job already completed.
+    pub(crate) async fn artifacts_unclaimed(&self) -> Result<Option<bool>> {
         let _guard = INDEX_LOCK.lock().await;
         let dir = get_sessions_dir().await?;
         let path = dir.join("index.json");
@@ -2255,9 +2215,7 @@ impl DeleteCleanup {
             return Ok(None);
         }
         let items: Vec<SessionIndexItem> = serde_json::from_slice(&fs::read(path).await?)?;
-        let session_absent = !items.iter().any(|item| item.session_id == self.target.id);
-        let may_capture_worktree = session_absent && self.worktree.as_ref().is_some_and(|tree| !tree.claimed(&items));
-        Ok(Some(DeleteDisposition { session_absent, may_capture_worktree }))
+        Ok(Some(!items.iter().any(|item| item.session_id == self.target.id)))
     }
 }
 
@@ -2279,10 +2237,9 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan) -> Result<Delet
     let root = plan.targets[0].session.clone();
     let mut cleanup = Vec::new();
     for item in &rows {
-        let worktree = item.owned_worktree();
         let target = ArchiveTarget::from(item);
         let adopt_to = if target == root { adopt_to.clone() } else { None };
-        cleanup.push(DeleteCleanup { root: root.clone(), target, worktree, adopt_to });
+        cleanup.push(DeleteCleanup { root: root.clone(), target, adopt_to });
     }
     write_index_with_cleanup(remaining, Some(cleanup)).await?;
     Ok(DeletedRows { rows, adopted })
@@ -2437,7 +2394,6 @@ pub async fn relocate_session_to_project(
         item.cwd = root;
         item.worktree_name = None;
         item.worktree_removed = true;
-        item.clear_worktree_owner();
         item.clone()
     })
     .await

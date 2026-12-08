@@ -1921,6 +1921,59 @@ mod tests {
         });
     }
 
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn recovering_delete_cleanup_preserves_checkout_data_from_an_older_job() {
+        use super::*;
+        const TEST: &str = "tests::recovering_delete_cleanup_preserves_checkout_data_from_an_older_job";
+        in_disposable_home(TEST, async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let project = home.join("project");
+            std::fs::create_dir(&project).unwrap();
+            let run = |cwd: &std::path::Path, args: &[&str]| {
+                let output = std::process::Command::new("git").current_dir(cwd)
+                    .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"])
+                    .args(args).output().unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                String::from_utf8(output.stdout).unwrap()
+            };
+            run(&project, &["init", "-q"]);
+            run(&project, &["commit", "-qm", "Fixture", "--allow-empty"]);
+            let project_str = project.to_str().unwrap();
+            let checkout = git::create_worktree(project_str, "fixture", "HEAD").await.unwrap();
+            let dir = std::path::Path::new(&checkout);
+            let modified = dir.join("uncommitted.txt");
+            let registration = std::fs::read(dir.join(".git")).unwrap();
+            std::fs::write(&modified, "keep checkout data").unwrap();
+            let mut row = session_row("disposable", &checkout, None);
+            row.project_path = project_str.into();
+            row.worktree_name = Some("fixture".into());
+            let target = store::ArchiveTarget::from(&row);
+            store::append_session_index_item(row).await.unwrap();
+            let transcript = store::get_session_path(&target.id).await.unwrap();
+            std::fs::write(&transcript, "disposable transcript").unwrap();
+            let plan = store::prepare_delete(&target.id, false, None).await.unwrap().unwrap();
+            store::commit_delete(&target.id, &plan).await.unwrap();
+            store::delete_cleanups().await.unwrap();
+            let path = home.join("sessions/delete-cleanup.json");
+            std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"disposable": {
+                "root": target, "target": target, "worktree": {"project": project_str, "name": "fixture", "generation": {"older_schema": true}}
+            }})).unwrap()).unwrap();
+
+            session::resume_delete_cleanup(target, Sink::new(|_, _| {}));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !store::delete_cleanups().await.unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+
+            assert!(!transcript.exists());
+            assert_eq!(std::fs::read_to_string(modified).unwrap(), "keep checkout data");
+            assert_eq!(std::fs::read(dir.join(".git")).unwrap(), registration);
+            assert_eq!(run(dir, &["branch", "--show-current"]).trim(), "worktree-fixture");
+        });
+    }
+
     #[cfg(all(target_os = "macos", any(feature = "serve", feature = "desktop")))]
     #[test]
     fn failed_recording_removal_keeps_the_delete_job() {

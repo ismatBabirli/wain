@@ -13,9 +13,6 @@ use uuid::Uuid;
 
 use crate::Fail;
 
-mod deferred_worktree;
-pub(crate) use deferred_worktree::{DeferredWorktree, WorktreeStage};
-
 /// What the composer's branch picker needs to render and guard itself.
 #[derive(Debug, Clone, Default, Serialize, TS)]
 #[ts(export, export_to = "events.ts")]
@@ -1679,7 +1676,8 @@ pub fn worktree_branch(name: &str) -> String {
 /// Deliberately **not** locked. The CLI locks the trees it makes and a `-p` run
 /// never releases the lock, which is the whole reason removal has to unlock
 /// first; a tree made here has no such lock to leave behind.
-pub(crate) async fn create_worktree(project_path: &str, name: &str, base: &str) -> Result<(String, Option<DeferredWorktree>)> {
+pub async fn create_worktree(project_path: &str, name: &str, base: &str) -> Result<String> {
+    let path = worktrees_dir(Path::new(project_path)).join(name);
 
     // Checked before the tree, not after: `worktree add` on an unresolvable
     // start point leaves the branch and directory behind on some git versions,
@@ -1688,16 +1686,28 @@ pub(crate) async fn create_worktree(project_path: &str, name: &str, base: &str) 
         bail!("{base} is not a branch, tag or commit in this repository");
     }
 
-    let mut stage = WorktreeStage::for_create(project_path, name).await?;
+    let path = path.to_string_lossy().into_owned();
     let branch = worktree_branch(name);
 
     // `--no-track` so the branch takes no upstream from the base. Without it a
     // base that is a remote-tracking ref makes every later `git push` on this
     // session's branch aim at the *base's* branch.
-    stage.add(&[], &["--no-track", "-B", &branch], base).await?;
+    run(
+        project_path,
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-B",
+            &branch,
+            "--end-of-options",
+            &path,
+            base,
+        ],
+    )
+    .await?;
 
-    let path = worktrees_dir(Path::new(project_path)).join(name).to_string_lossy().into_owned();
-    Ok((path, stage.publish().await?))
+    Ok(path)
 }
 
 /// A pull request's head as the pull requests page names it, for a session
@@ -1741,14 +1751,10 @@ pub enum PrTree {
 /// Fetched first, since a PR opened elsewhere has no local ref here. A local
 /// branch of that name is reset onto the remote only where that loses nothing
 /// — it is an ancestor of the remote's — and refused otherwise.
-pub(crate) async fn create_worktree_on_branch(project_path: &str, name: &str, head: &PrHead) -> Result<(PrTree, Option<DeferredWorktree>)> {
-    let mut stage = WorktreeStage::for_create(project_path, name).await?;
-    let made = checkout_pr_branch(project_path, &mut stage, head).await?;
-    Ok((made, stage.publish().await?))
-}
-
-async fn checkout_pr_branch(project_path: &str, stage: &mut WorktreeStage<'_>, head: &PrHead) -> Result<PrTree> {
+pub async fn create_worktree_on_branch(project_path: &str, name: &str, head: &PrHead) -> Result<PrTree> {
     let branch = head.branch.as_str();
+    let path = worktrees_dir(Path::new(project_path)).join(name);
+    let path = path.to_string_lossy().into_owned();
     let Some(remote) = remote_for(project_path, &head.repo).await else {
         bail!(
             "no remote in {project_path} points at {} — add one (git remote add upstream <its url>), then start the task again",
@@ -1784,14 +1790,14 @@ async fn checkout_pr_branch(project_path: &str, stage: &mut WorktreeStage<'_>, h
     // ours left work there the remote has not seen.
     if branch_checked_out(project_path, branch).await {
         let tip = if carry { local.as_str() } else { tracking.as_str() };
-        stage.add(&[], &["--detach"], tip).await?;
+        exec(project_path, &[], &["worktree", "add", "--detach", "--end-of-options", &path, tip]).await?;
         return Ok(PrTree::Detached);
     }
 
     if ahead {
         // An earlier task's unpushed work: carried on from, by name.
         if carry {
-            stage.add(&[], &[], branch).await?;
+            exec(project_path, &[], &["worktree", "add", "--end-of-options", &path, branch]).await?;
             let _ = git(project_path, &["branch", "--set-upstream-to", &tracking, "--end-of-options", branch]).await;
             return Ok(PrTree::OnBranch);
         }
@@ -1803,7 +1809,12 @@ async fn checkout_pr_branch(project_path: &str, stage: &mut WorktreeStage<'_>, h
         );
     }
 
-    stage.add(&[], &["--track", "-B", branch], &tracking).await?;
+    exec(
+        project_path,
+        &[],
+        &["worktree", "add", "--track", "-B", branch, "--end-of-options", &path, &tracking],
+    )
+    .await?;
     Ok(PrTree::OnBranch)
 }
 
@@ -1903,16 +1914,10 @@ pub async fn is_branch(cwd: &str, name: &str) -> bool {
 /// from the remote, rightly for a rebased PR; a picked branch keeps those
 /// commits instead and is used as it is, below. The default branch never
 /// comes here: the caller starts that one from `origin/<default>`.
-pub(crate) async fn create_worktree_from_branch(project_path: &str, name: &str, branch: &str) -> Result<(PrTree, Option<DeferredWorktree>)> {
+pub async fn create_worktree_from_branch(project_path: &str, name: &str, branch: &str) -> Result<PrTree> {
     if branch.starts_with('-') || git(project_path, &["check-ref-format", "--branch", branch]).await.is_none() {
         bail!("{branch} is not a branch name");
     }
-    let mut stage = WorktreeStage::for_create(project_path, name).await?;
-    let made = checkout_named_branch(project_path, &mut stage, branch).await?;
-    Ok((made, stage.publish().await?))
-}
-
-async fn checkout_named_branch(project_path: &str, stage: &mut WorktreeStage<'_>, branch: &str) -> Result<PrTree> {
     let local = format!("refs/heads/{branch}");
     let has_local = resolve_commit(project_path, &local).await.is_some();
     if let Some(remote) = branch_remote(project_path, branch).await {
@@ -1923,7 +1928,7 @@ async fn checkout_named_branch(project_path: &str, stage: &mut WorktreeStage<'_>
             // expired login is no reason to refuse it.
             let seen_remotely = resolve_commit(project_path, &tracking).await.is_some();
             let head = PrHead { branch: branch.to_string(), repo: repo_key(&url), ours: true };
-            match checkout_pr_branch(project_path, stage, &head).await {
+            match create_worktree_on_branch(project_path, name, &head).await {
                 Err(e)
                     if has_local
                         && (!seen_remotely
@@ -1933,7 +1938,8 @@ async fn checkout_named_branch(project_path: &str, stage: &mut WorktreeStage<'_>
                 // remote's tip; a picked branch keeps its local commits, so the
                 // fresh tree moves to the local tip.
                 Ok(PrTree::Detached) if has_local && holds_unpushed(project_path, &local, &tracking).await => {
-                    run(stage.path(), &["checkout", "-q", "--detach", &local]).await?;
+                    let path = worktrees_dir(Path::new(project_path)).join(name).to_string_lossy().into_owned();
+                    run(&path, &["checkout", "-q", "--detach", &local]).await?;
                     return Ok(PrTree::Detached);
                 }
                 made => return made,
@@ -1943,11 +1949,12 @@ async fn checkout_named_branch(project_path: &str, stage: &mut WorktreeStage<'_>
     if !has_local {
         bail!("there is no branch {branch} in {project_path} or on its remote");
     }
+    let path = worktrees_dir(Path::new(project_path)).join(name).to_string_lossy().into_owned();
     if branch_checked_out(project_path, branch).await {
-        stage.add(&[], &["--detach"], branch).await?;
+        run(project_path, &["worktree", "add", "--detach", "--end-of-options", &path, branch]).await?;
         return Ok(PrTree::Detached);
     }
-    stage.add(&[], &[], branch).await?;
+    run(project_path, &["worktree", "add", "--end-of-options", &path, branch]).await?;
     Ok(PrTree::OnBranch)
 }
 
@@ -2535,7 +2542,7 @@ mod tests {
 
         let path = create_worktree(at, "reviewer", "authors-work")
             .await
-            .expect("a branch that exists is a base").0;
+            .expect("a branch that exists is a base");
 
         assert!(
             Path::new(&path).join("feature.txt").exists(),
@@ -2631,9 +2638,8 @@ mod tests {
             .await
             .expect("a branch with no worktree behind it is ours to reset");
 
-        // The checked-out branch still blocks creation after its path is freed.
-        let parent = worktrees_dir(&dir);
-        run(at, &["worktree", "move", parent.join("recycled").to_str().unwrap(), parent.join("moved").to_str().unwrap()]).await.unwrap();
+        // And the live half: the same name a second time is git's refusal, not
+        // a silent second checkout.
         let err = create_worktree(at, "recycled", "HEAD")
             .await
             .expect_err("a branch another worktree holds must not be reset");
@@ -2642,19 +2648,23 @@ mod tests {
         fs::remove_dir_all(&dir).await.ok();
     }
 
-    /// Explicit removal can still remove the newly published checkout and its branch.
+    /// `send_msg` undoes the tree when the index write that follows it fails,
+    /// because removal is offered from a session's own row and an orphan with
+    /// no row is one nothing in the app can reach. That rollback is this pair,
+    /// so the pair has to close: no directory, no branch, no registration.
     #[tokio::test]
     async fn a_created_worktree_is_removable_again() {
         let dir = scratch_repo().await;
         let at = dir.to_str().unwrap();
 
-        let path = create_worktree(at, "rolled-back", "HEAD").await.unwrap().0;
+        let path = create_worktree(at, "rolled-back", "HEAD").await.unwrap();
 
         let deleted_branch = remove_worktree(at, &path, Some("worktree-rolled-back"))
             .await
             .expect("a tree we made a moment ago is ours to remove");
 
-        // Wain releases the creation lock before publishing the checkout.
+        // Unlocked, so this needs none of the unlock dance a `-w` tree does —
+        // only the CLI locks trees, and only a `-p` run fails to release one.
         assert!(deleted_branch, "the branch outlived its worktree");
         assert!(!Path::new(&path).exists());
 
@@ -3358,7 +3368,7 @@ mod tests {
 
         let path = create_worktree(at, "reviewer", "authors-work")
             .await
-            .expect("a branch that exists is a base").0;
+            .expect("a branch that exists is a base");
         fs::write(Path::new(&path).join("review.txt"), "mine\n")
             .await
             .unwrap();
@@ -3387,7 +3397,7 @@ mod tests {
         run(at, &["add", "-A"]).await.unwrap();
         run(at, &["commit", "-qm", "base one"]).await.unwrap();
 
-        let path = create_worktree(at, "reviewer", "base-work").await.unwrap().0;
+        let path = create_worktree(at, "reviewer", "base-work").await.unwrap();
         // The tree goes and the branch stays, which is what makes the second
         // create a `Reset to` rather than another `Created from`.
         run(at, &["worktree", "remove", "--force", &path]).await.unwrap();
@@ -3395,7 +3405,7 @@ mod tests {
         fs::write(dir.join("base.txt"), "two\n").await.unwrap();
         run(at, &["commit", "-aqm", "base two"]).await.unwrap();
 
-        let path = create_worktree(at, "reviewer", "base-work").await.unwrap().0;
+        let path = create_worktree(at, "reviewer", "base-work").await.unwrap();
         fs::write(Path::new(&path).join("mine.txt"), "mine\n")
             .await
             .unwrap();
@@ -3440,7 +3450,7 @@ mod tests {
 
         let path = create_worktree(at, "worker", "origin/main")
             .await
-            .expect("the default base is a base").0;
+            .expect("the default base is a base");
         fs::write(Path::new(&path).join("one.txt"), "1\n").await.unwrap();
         run(&path, &["add", "-A"]).await.unwrap();
         run(&path, &["commit", "-qm", "session work"]).await.unwrap();
@@ -3530,7 +3540,7 @@ mod tests {
         assert!(err.to_string().contains("no remote"), "{err}");
 
         let tree = worktrees_dir(&dir).join("pr-1").to_string_lossy().into_owned();
-        let made = create_worktree_on_branch(at, "pr-1", &head(&upstream_key, false)).await.unwrap().0;
+        let made = create_worktree_on_branch(at, "pr-1", &head(&upstream_key, false)).await.unwrap();
         assert_eq!(made, PrTree::OnBranch);
         assert_eq!(current_branch(&tree).await.as_deref(), Some("feature/pr"));
         assert_eq!(
@@ -3540,7 +3550,7 @@ mod tests {
 
         // While pr-1 holds the branch, a second task's tree is detached at it.
         let second = worktrees_dir(&dir).join("pr-1b").to_string_lossy().into_owned();
-        let made = create_worktree_on_branch(at, "pr-1b", &head(&upstream_key, false)).await.unwrap().0;
+        let made = create_worktree_on_branch(at, "pr-1b", &head(&upstream_key, false)).await.unwrap();
         assert_eq!(made, PrTree::Detached);
         assert_eq!(current_branch(&second).await, None);
         assert_eq!(git_line(&second, &["rev-parse", "HEAD"]).await, git_line(at, &["rev-parse", "upstream/feature/pr"]).await);
@@ -3567,7 +3577,7 @@ mod tests {
 
         // Ours: carried on from, by name, still tracking the PR.
         let resumed = worktrees_dir(&dir).join("pr-3").to_string_lossy().into_owned();
-        let made = create_worktree_on_branch(at, "pr-3", &head(&upstream_key, true)).await.unwrap().0;
+        let made = create_worktree_on_branch(at, "pr-3", &head(&upstream_key, true)).await.unwrap();
         assert_eq!(made, PrTree::OnBranch);
         assert_eq!(git_line(&resumed, &["rev-parse", "HEAD"]).await, ahead);
         assert_eq!(
@@ -3619,7 +3629,7 @@ mod tests {
         assert_eq!(resolve_commit(at, "origin/main").await.as_deref(), Some(stale.as_str()));
 
         assert_eq!(fetched_default_base(at).await.as_deref(), Some("origin/main"));
-        let path = create_worktree(at, "fresh", "origin/main").await.unwrap().0;
+        let path = create_worktree(at, "fresh", "origin/main").await.unwrap();
         assert_eq!(resolve_commit(&path, "HEAD").await, Some(newer.clone()), "started at the remote's newest");
 
         run(at, &["remote", "set-url", "origin", "/nonexistent/wain-origin"]).await.unwrap();
@@ -3699,7 +3709,7 @@ mod tests {
         run(bare.to_str().unwrap(), &["branch", "remote-only", "main"]).await.unwrap();
         assert!(is_branch(at, "remote-only").await, "ls-remote finds a branch never fetched");
         let tree = |name: &str| worktrees_dir(&dir).join(name).to_string_lossy().into_owned();
-        let made = create_worktree_from_branch(at, "t-remote", "remote-only").await.unwrap().0;
+        let made = create_worktree_from_branch(at, "t-remote", "remote-only").await.unwrap();
         assert_eq!(made, PrTree::OnBranch);
         assert_eq!(current_branch(&tree("t-remote")).await.as_deref(), Some("remote-only"));
         assert_eq!(
@@ -3710,7 +3720,7 @@ mod tests {
         // Local only: used as it is, no upstream given.
         run(at, &["branch", "local-only"]).await.unwrap();
         let at_local = tree("t-local");
-        assert_eq!(create_worktree_from_branch(at, "t-local", "local-only").await.unwrap().0, PrTree::OnBranch);
+        assert_eq!(create_worktree_from_branch(at, "t-local", "local-only").await.unwrap(), PrTree::OnBranch);
         assert_eq!(current_branch(&at_local).await.as_deref(), Some("local-only"));
         assert_eq!(git_line(&at_local, &["rev-parse", "--abbrev-ref", "@{u}"]).await, None);
 
@@ -3724,7 +3734,7 @@ mod tests {
         run(at, &["reset", "-q", "--hard", "HEAD~1"]).await.unwrap();
         run(at, &["checkout", "-q", "main"]).await.unwrap();
         let at_behind = tree("t-behind");
-        assert_eq!(create_worktree_from_branch(at, "t-behind", "behind").await.unwrap().0, PrTree::OnBranch);
+        assert_eq!(create_worktree_from_branch(at, "t-behind", "behind").await.unwrap(), PrTree::OnBranch);
         assert_eq!(git_line(&at_behind, &["rev-parse", "HEAD"]).await, remote_tip);
         assert_eq!(current_branch(&at_behind).await.as_deref(), Some("behind"));
 
@@ -3737,7 +3747,7 @@ mod tests {
         let local_tip = git_line(at, &["rev-parse", "HEAD"]).await;
         run(at, &["checkout", "-q", "main"]).await.unwrap();
         let at_ahead = tree("t-ahead");
-        assert_eq!(create_worktree_from_branch(at, "t-ahead", "ahead").await.unwrap().0, PrTree::OnBranch);
+        assert_eq!(create_worktree_from_branch(at, "t-ahead", "ahead").await.unwrap(), PrTree::OnBranch);
         assert_eq!(git_line(&at_ahead, &["rev-parse", "HEAD"]).await, local_tip);
         assert_eq!(current_branch(&at_ahead).await.as_deref(), Some("ahead"));
 
@@ -3757,23 +3767,23 @@ mod tests {
         run(at, &["commit", "-qam", "local side"]).await.unwrap();
         let diverged_tip = git_line(at, &["rev-parse", "HEAD"]).await;
         run(at, &["checkout", "-q", "main"]).await.unwrap();
-        assert_eq!(create_worktree_from_branch(at, "t-diverged", "diverged").await.unwrap().0, PrTree::OnBranch);
+        assert_eq!(create_worktree_from_branch(at, "t-diverged", "diverged").await.unwrap(), PrTree::OnBranch);
         assert_eq!(git_line(&tree("t-diverged"), &["rev-parse", "HEAD"]).await, diverged_tip);
         // t-diverged now holds it: a second tree is detached, at the local tip.
-        assert_eq!(create_worktree_from_branch(at, "t-diverged-2", "diverged").await.unwrap().0, PrTree::Detached);
+        assert_eq!(create_worktree_from_branch(at, "t-diverged-2", "diverged").await.unwrap(), PrTree::Detached);
         assert_eq!(git_line(&tree("t-diverged-2"), &["rev-parse", "HEAD"]).await, diverged_tip);
 
         // Checked out elsewhere — the project root here — is detached at its tip.
         run(at, &["checkout", "-q", "-b", "busy"]).await.unwrap();
         let busy_tip = git_line(at, &["rev-parse", "HEAD"]).await;
         let at_busy = tree("t-busy");
-        let made = create_worktree_from_branch(at, "t-busy", "busy").await.unwrap().0;
+        let made = create_worktree_from_branch(at, "t-busy", "busy").await.unwrap();
         assert_eq!(current_branch(&at_busy).await, None);
         assert_eq!(git_line(&at_busy, &["rev-parse", "HEAD"]).await, busy_tip);
         assert_eq!(made, PrTree::Detached);
 
         // A branch never pushed, held by another tree: detached as well.
-        let made = create_worktree_from_branch(at, "t-held-local", "local-only").await.unwrap().0;
+        let made = create_worktree_from_branch(at, "t-held-local", "local-only").await.unwrap();
         assert_eq!(made, PrTree::Detached);
         assert_eq!(current_branch(&tree("t-held-local")).await, None);
 
@@ -3831,7 +3841,7 @@ mod tests {
         let at = dir.to_str().unwrap();
         run(at, &["remote", "add", "origin", "/nonexistent/wain-remote.git"]).await.unwrap();
         run(at, &["branch", "offline"]).await.unwrap();
-        let made = create_worktree_from_branch(at, "t-offline", "offline").await.unwrap().0;
+        let made = create_worktree_from_branch(at, "t-offline", "offline").await.unwrap();
         assert_eq!(made, PrTree::OnBranch);
 
         fs::remove_dir_all(&dir).await.ok();
@@ -3862,7 +3872,7 @@ mod tests {
             .unwrap();
         run(at, &["remote", "set-head", "origin", "main"]).await.unwrap();
 
-        let path = create_worktree(at, "worker", "origin/main").await.unwrap().0;
+        let path = create_worktree(at, "worker", "origin/main").await.unwrap();
         fs::write(Path::new(&path).join("one.txt"), "1\n").await.unwrap();
         run(&path, &["add", "-A"]).await.unwrap();
         run(&path, &["commit", "-qm", "session work"]).await.unwrap();
