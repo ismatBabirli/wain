@@ -1164,16 +1164,13 @@ async fn finish_held_session(
     }
     let cascade = session_processes::CASCADE.lock().await;
     let lifecycle = session_processes::lock(session_id).await;
-    let row = store::get_session_index_item(session_id).await?.filter(|row| row.created == created);
-    if delete {
-        let target = store::ArchiveTarget { id: session_id.into(), created: created.into() };
-        let cleanup_warning = store::recorded_delete_warning(&target, request).await?;
-        if row.is_none() || cleanup_warning.is_some() {
+    let Some(row) = store::get_session_index_item(session_id).await?.filter(|row| row.created == created) else {
+        if delete {
+            let target = store::ArchiveTarget { id: session_id.into(), created: created.into() };
+            let cleanup_warning = store::recorded_delete_warning(&target, request).await?;
             session::resume_delete_cleanup(target, sink);
             return Ok(EndOutcome::Applied { item: None, cleanup_warning });
         }
-    }
-    let Some(row) = row else {
         return Ok(EndOutcome::applied(None));
     };
     if delete {
@@ -1923,6 +1920,8 @@ mod tests {
                 .args(["--exact", TEST]).env(COMMIT_ONLY, "1").status().unwrap();
             assert_eq!(status.code(), Some(42));
             assert!(home.join("sessions/delete-prepared.json").exists());
+            let receipts = home.join("sessions/delete-receipts.json");
+            std::fs::create_dir(&receipts).unwrap();
             let mut replacement = session_row("child", dir, None);
             replacement.created = "2001-01-01T00:00:00Z".into();
             store::append_session_index_item(replacement.clone()).await.unwrap();
@@ -1930,15 +1929,23 @@ mod tests {
             let sink = Sink::new(|_, _| {});
             session::resume_delete_cleanup(root.clone(), sink.clone());
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !store::delete_cleanups().await.unwrap().is_empty() {
+                while parent_log.exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
-            assert!(!parent_log.exists());
             let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
             let replay = serde_json::to_value(repeated).unwrap();
             assert_eq!(replay["status"], "applied");
             assert!(replay["cleanupWarning"].as_str().unwrap().contains("checkout ownership could not be verified"));
+            assert!(store::delete_cleanups().await.unwrap().iter().any(|job| job.target == root));
+
+            std::fs::remove_dir(receipts).unwrap();
+            session::resume_delete_cleanup(root.clone(), sink.clone());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !store::delete_cleanups().await.unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
             let repeated = finish_held_session("parent", &root.created, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
             assert_eq!(serde_json::to_value(repeated).unwrap(), replay);
             for (created, request) in [

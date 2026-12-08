@@ -685,7 +685,7 @@ pub async fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()>
 async fn write_atomic_stamped(
     path: &Path,
     contents: impl AsRef<[u8]>,
-    cleanup: Option<DeleteEffects>,
+    cleanup: Option<Vec<DeleteCleanup>>,
 ) -> Result<Option<IndexStamp>> {
     let tmp = path.with_extension("json.tmp");
 
@@ -693,9 +693,9 @@ async fn write_atomic_stamped(
         .await
         .with_context(|| format!("could not write {}", tmp.display()))?;
     let stamp = IndexStamp::at(&tmp).await;
-    if let Some(effects) = cleanup {
+    if let Some(cleanup) = cleanup {
         let index = stamp.context("could not identify the prepared session index")?;
-        let prepared = PreparedDelete { index, effects };
+        let prepared = PreparedDelete { index, cleanup, receipt: None };
         write_private_atomic(&path.with_file_name("delete-prepared.json"), &serde_json::to_vec(&prepared)?)?;
     }
 
@@ -2099,27 +2099,34 @@ pub(crate) struct DeleteCleanup {
     pub(crate) target: ArchiveTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopt_to: Option<ArchiveTarget>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PreparedDelete {
-    index: IndexStamp,
-    #[serde(flatten)]
-    effects: DeleteEffects,
-}
-
-#[derive(Serialize, Deserialize)]
-struct DeleteEffects {
-    cleanup: Vec<DeleteCleanup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<DeleteReceipt>,
 }
 
 #[derive(Serialize, Deserialize)]
+struct PreparedDelete {
+    index: IndexStamp,
+    cleanup: Vec<DeleteCleanup>,
+    // An earlier prepare journal stored the receipt alongside its jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<DeleteReceipt>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct DeleteReceipt {
     target: ArchiveTarget,
     request: String,
     cleanup_warning: String,
+}
+
+async fn retain_delete_receipt(dir: &Path, receipt: DeleteReceipt) -> Result<()> {
+    let path = dir.join("delete-receipts.json");
+    let mut receipts: Vec<DeleteReceipt> = read_json(&path).await?;
+    if !receipts.iter().any(|saved| saved.matches(&receipt.target, &receipt.request)) {
+        receipts.push(receipt);
+        write_private_atomic(&path, &serde_json::to_vec(&receipts)?)?;
+    }
+    Ok(())
 }
 
 impl DeleteReceipt {
@@ -2156,24 +2163,28 @@ async fn publish_delete_cleanup(index: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let prepared: PreparedDelete = serde_json::from_slice(&bytes)?;
+    let mut prepared: PreparedDelete = serde_json::from_slice(&bytes)?;
     let stamp = IndexStamp::at(index).await.context("could not verify the session index for delete recovery")?;
     if stamp == prepared.index {
         let committed = index.with_file_name("delete-cleanup.json");
         let mut jobs = read_delete_jobs(&committed).await?;
-        for job in prepared.effects.cleanup {
-            // A replay of the prepared file must preserve any route already advanced.
-            jobs.entry(job.target.clone()).or_insert(job);
+        if let Some(receipt) = prepared.receipt {
+            let root = prepared.cleanup.iter_mut().find(|job| job.target == receipt.target)
+                .context("the prepared Delete receipt has no matching cleanup job")?;
+            root.receipt = Some(receipt);
         }
-        write_delete_jobs(&committed, &jobs)?;
-        if let Some(receipt) = prepared.effects.receipt {
-            let path = index.with_file_name("delete-receipts.json");
-            let mut receipts: Vec<DeleteReceipt> = read_json(&path).await?;
-            if !receipts.iter().any(|saved| saved.matches(&receipt.target, &receipt.request)) {
-                receipts.push(receipt);
-                write_private_atomic(&path, &serde_json::to_vec(&receipts)?)?;
+        for job in prepared.cleanup {
+            // A replay of the prepared file must preserve any route already advanced.
+            match jobs.entry(job.target.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if entry.get().receipt.is_none() {
+                        entry.get_mut().receipt = job.receipt;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(job); }
             }
         }
+        write_delete_jobs(&committed, &jobs)?;
     }
     fs::remove_file(&path).await?;
     Ok(())
@@ -2184,6 +2195,10 @@ pub(crate) async fn recorded_delete_warning(target: &ArchiveTarget, request: &st
     let _guard = INDEX_LOCK.lock().await;
     let dir = get_sessions_dir().await?;
     publish_delete_cleanup(&dir.join("index.json")).await?;
+    let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
+    if let Some(receipt) = jobs.get(target).and_then(|job| job.receipt.as_ref()).filter(|receipt| receipt.matches(target, request)) {
+        return Ok(Some(receipt.cleanup_warning.clone()));
+    }
     let receipts: Vec<DeleteReceipt> = read_json(&dir.join("delete-receipts.json")).await?;
     Ok(receipts.into_iter().find(|receipt| receipt.matches(target, request)).map(|receipt| receipt.cleanup_warning))
 }
@@ -2234,6 +2249,10 @@ pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()
     let path = dir.join("delete-cleanup.json");
     let mut jobs = read_delete_jobs(&path).await?;
     if let Some(completed) = jobs.remove(target) {
+        // Leave the receipt on the committed job until it has a durable home.
+        if let Some(receipt) = completed.receipt {
+            retain_delete_receipt(&dir, receipt).await?;
+        }
         for job in jobs.values_mut().filter(|job| job.adopt_to.as_ref() == Some(target)) {
             job.adopt_to.clone_from(&completed.adopt_to);
         }
@@ -2274,21 +2293,25 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan, request: Option
     let ids: HashSet<_> = plan.ids().collect();
     let (rows, remaining): (Vec<_>, _) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
     let root = plan.targets[0].session.clone();
-    let mut cleanup = Vec::new();
-    for item in &rows {
-        let target = ArchiveTarget::from(item);
-        let adopt_to = if target == root { adopt_to.clone() } else { None };
-        cleanup.push(DeleteCleanup { root: root.clone(), target, adopt_to });
-    }
     let receipt = request
         .filter(|_| rows.iter().any(|row| !row.worktree_removed && row.worktree_name.is_some()))
         .map(|request| DeleteReceipt {
-            target: root,
+            target: root.clone(),
             request: request.into(),
             cleanup_warning: "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.".into(),
         });
     let cleanup_warning = receipt.as_ref().map(|receipt| receipt.cleanup_warning.clone());
-    write_index_with_cleanup(remaining, Some(DeleteEffects { cleanup, receipt })).await?;
+    let cleanup = rows.iter().map(|row| {
+        let target = ArchiveTarget::from(row);
+        let is_root = target == root;
+        DeleteCleanup {
+            root: root.clone(),
+            target,
+            adopt_to: if is_root { adopt_to.clone() } else { None },
+            receipt: if is_root { receipt.clone() } else { None },
+        }
+    }).collect();
+    write_index_with_cleanup(remaining, Some(cleanup)).await?;
     Ok(DeletedRows { rows, adopted, cleanup_warning })
 }
 
@@ -2790,7 +2813,7 @@ async fn write_session_index(sessions: Vec<SessionIndexItem>) -> Result<()> {
     write_index_with_cleanup(sessions, None).await
 }
 
-async fn write_index_with_cleanup(sessions: Vec<SessionIndexItem>, cleanup: Option<DeleteEffects>) -> Result<()> {
+async fn write_index_with_cleanup(sessions: Vec<SessionIndexItem>, cleanup: Option<Vec<DeleteCleanup>>) -> Result<()> {
     let path = get_sessions_dir().await?.join("index.json");
     publish_delete_cleanup(&path).await?;
     let encoded: Vec<SessionIndexItem> = sessions.iter().map(encode_effort).collect();

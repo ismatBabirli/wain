@@ -2480,6 +2480,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             )).await;
         // Set aside on a row whose own server is down (#1050).
         held_session_flags() => ok(crate::held_flags::list().await);
+        held_cleanup_warnings() => crate::held_flags::pending_cleanup_warnings().await.map_err(crate::Fail::from);
+        ack_held_cleanup_warnings(ids: Vec<String>) => crate::held_flags::ack_cleanup_warnings(ids).await.map_err(crate::Fail::from);
         hold_session_flags(machine: String, session_id: String, aside: bool, pinned: Option<bool>) =>
             crate::held_flags::hold_and_announce(machine, session_id, aside, pinned, sink).await;
         // A bot task's PR merged from here while its server is down (#1178).

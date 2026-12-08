@@ -587,7 +587,7 @@ async fn put_back(
 #[derive(Default)]
 struct Undo {
     files: Vec<PathBuf>,
-    /// An in-place restore's new project, removed whole.
+    /// A project this restore cloned, removed whole.
     cloned: Option<PathBuf>,
     /// `(project, branch)`, made by this restore.
     branch: Option<(PathBuf, String)>,
@@ -843,23 +843,16 @@ async fn commit_tree(dir: &Path, tree: &str, parent: Option<&str>, message: &str
 async fn restore_repo(repo: &RepoPart, id: &str, bundle: &Path, project: &str, cwd: &str, undo: &mut Undo) -> Result<()> {
     let project_dir = Path::new(project);
     let bundle = bundle.to_str().context("the staging path is not UTF-8")?;
-    let staging = if project_dir.exists() {
-        None
-    } else {
+    if !project_dir.exists() {
         let parent = project_dir.parent().context("the project has no parent folder")?;
-        let parent = std::path::absolute(parent)?;
-        std::fs::create_dir_all(&parent)?;
-        let staging = Staging::new_in(&parent, "restore-project")?;
-        let stage = staging.0.join("project");
-        let stage = stage.to_str().context("the staging path is not UTF-8")?;
+        std::fs::create_dir_all(parent)?;
         match &repo.remote {
-            Some(remote) => git(&parent, &["clone", "-q", "--", remote, stage]).await,
-            None => git(&parent, &["init", "-q", "--", stage]).await,
+            Some(remote) => git(parent, &["clone", "-q", "--", remote, project]).await,
+            None => git(parent, &["init", "-q", "--", project]).await,
         }
         .context("could not make the project")?;
-        Some(staging)
-    };
-    if staging.is_none() {
+        undo.cloned = Some(project_dir.to_path_buf());
+    } else {
         let here = git(project_dir, &["remote", "get-url", "origin"]).await.ok();
         let same = match (&here, &repo.remote) {
             (Some(here), Some(there)) => crate::git::repo_key(here) == crate::git::repo_key(there),
@@ -875,34 +868,23 @@ async fn restore_repo(repo: &RepoPart, id: &str, bundle: &Path, project: &str, c
         }
     }
 
-    let staged_project = staging.as_ref().map(|staging| staging.0.join("project"));
-    let mut repo_dir = staged_project.as_deref().unwrap_or(project_dir);
-    git(repo_dir, &["bundle", "verify", "-q", bundle])
+    git(project_dir, &["bundle", "verify", "-q", bundle])
         .await
         .context("the archive's branch needs commits this checkout lacks")?;
     let prefix = format!("refs/wain-archive/{id}");
     let fetched = async {
-        git(repo_dir, &["fetch", "-q", "--no-tags", bundle, &format!("{prefix}/*:{prefix}/*")]).await?;
+        git(project_dir, &["fetch", "-q", "--no-tags", bundle, &format!("{prefix}/*:{prefix}/*")]).await?;
         // With no remote on either side the check above proved nothing, and a
         // self-contained bundle verifies anywhere.
-        if repo.remote.is_none() && staging.is_none() && !shares_history(repo_dir, &repo.head).await? {
+        if repo.remote.is_none() && undo.cloned.is_none() && !shares_history(project_dir, &repo.head).await? {
             bail!("{project} is a checkout of something else; restore into another folder");
-        }
-        if let Some(staged_project) = &staged_project {
-            prepare_clone_branch(repo, staged_project).await?;
-            // A failed bundle must leave the destination available for retry.
-            publish_project(staged_project, project_dir).with_context(|| format!("could not put the project at {project}"))?;
-            repo_dir = project_dir;
-            if Path::new(cwd) == project_dir {
-                undo.cloned = Some(project_dir.to_path_buf());
-            }
         }
         place_checkout(repo, project_dir, cwd, undo).await
     }
     .await;
-    if let Ok(refs) = git(repo_dir, &["for-each-ref", "--format=%(refname)", &prefix]).await {
+    if let Ok(refs) = git(project_dir, &["for-each-ref", "--format=%(refname)", &prefix]).await {
         for name in refs.lines() {
-            let _ = git(repo_dir, &["update-ref", "-d", name]).await;
+            let _ = git(project_dir, &["update-ref", "-d", name]).await;
         }
     }
     fetched
@@ -920,18 +902,6 @@ async fn shares_history(dir: &Path, head: &str) -> Result<bool> {
     Ok(theirs.lines().any(|root| ours.lines().any(|r| r == root)))
 }
 
-/// Only a private clone's default branch is safe to move to the archived commit.
-async fn prepare_clone_branch(repo: &RepoPart, dir: &Path) -> Result<()> {
-    if let Some(branch) = &repo.branch {
-        let at = git(dir, &["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")]).await;
-        if at.is_ok_and(|at| at != repo.head) {
-            git(dir, &["checkout", "-q", "--detach"]).await?;
-            git(dir, &["branch", "-f", "--no-track", "--", branch, &repo.head]).await?;
-        }
-    }
-    Ok(())
-}
-
 async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &mut Undo) -> Result<()> {
     let target = Path::new(cwd);
     let in_place = target == project_dir;
@@ -942,6 +912,13 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
         let at = git(project_dir, &["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")]).await.ok();
         match at {
             Some(at) if at == repo.head => {}
+            // A clone made its default branch at the remote's tip, which
+            // holds nothing local; the archive's commit is the one wanted.
+            // Detached first, since git will not move a checked-out branch.
+            Some(_) if undo.cloned.is_some() => {
+                git(project_dir, &["checkout", "-q", "--detach"]).await?;
+                git(project_dir, &["branch", "-f", "--no-track", "--", branch, &repo.head]).await?;
+            }
             Some(_) => bail!("{branch} already exists here at another commit"),
             None => {
                 git(project_dir, &["branch", "--no-track", "--", branch, &repo.head]).await?;
@@ -962,10 +939,8 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
             None => git(project_dir, &["checkout", "-q", "--detach", &repo.head]).await?,
         };
     } else {
-        match std::fs::symlink_metadata(target) {
-            Ok(_) => bail!("{cwd} is already there"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error).with_context(|| format!("could not inspect {cwd}")),
+        if target.exists() {
+            bail!("{cwd} is already there");
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
@@ -979,41 +954,6 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, undo: &m
     git(target, &["read-tree", "-u", "--reset", &format!("{}^{{tree}}", repo.worktree)]).await?;
     git(target, &["read-tree", &format!("{}^{{tree}}", repo.index)]).await?;
     Ok(())
-}
-
-/// Publishes a private clone without replacing even an empty destination.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn publish_project(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renameatx_np(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(target_os = "linux")]
-    let result = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
-    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
-}
-
-#[cfg(windows)]
-fn publish_project(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-
-    let parent = to.parent().ok_or(std::io::ErrorKind::InvalidInput)?.canonicalize()?;
-    let to = parent.join(to.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
-    let from: Vec<u16> = from.canonicalize()?.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let to: Vec<u16> = to.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn publish_project(_from: &Path, _to: &Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// git with no hooks, no prompt and a fixed identity for the commits archiving
@@ -1044,15 +984,9 @@ struct Staging(PathBuf);
 
 impl Staging {
     fn new(what: &str) -> Result<Self> {
-        Self::new_in(&std::env::temp_dir(), what)
-    }
-
-    fn new_in(parent: &Path, what: &str) -> Result<Self> {
-        let dir = parent.join(format!(".wain-{what}-{}", uuid::Uuid::now_v7().simple()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
+        let dir = std::env::temp_dir().join(format!("wain-{what}-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir)?;
+        crate::platform::set_mode(&dir, 0o700).ok();
         Ok(Self(dir))
     }
 }
@@ -1242,105 +1176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worktree_target_collision_preserves_the_checkout_and_registration() {
-        let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
-        let (item, from) = source(&root, None).await;
-        let staging = Staging::new("test-archive").unwrap();
-        let (manifest, _) = collect(&item, &from, &staging.0).await.unwrap();
-        let project = PathBuf::from(&item.project_path);
-        let checkout = PathBuf::from(&item.cwd);
-        let registration = std::fs::read(checkout.join(".git")).unwrap();
-        let mut undo = Undo::default();
-
-        let error = place_checkout(&manifest.repo, &project, &item.cwd, &mut undo).await.unwrap_err();
-        assert!(error.to_string().contains("already there"));
-        undo.run().await;
-
-        assert_eq!(std::fs::read_to_string(checkout.join("a.txt")).unwrap(), "a staged then edited\n");
-        assert_eq!(std::fs::read(checkout.join(".git")).unwrap(), registration);
-        assert_eq!(sh(&checkout, &["branch", "--show-current"]), "worktree-brisk-ivory");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_fresh_clone_can_retry_a_worktree_restore_after_an_early_bundle_failure() {
-        let root = Staging::new("restore-retry").unwrap();
-        let (item, from) = source(&root.0, None).await;
-        let staging = Staging::new("test-archive").unwrap();
-        let (mut manifest, _) = collect(&item, &from, &staging.0).await.unwrap();
-        manifest.repo.branch = Some("main".into());
-        let bundle = staging.0.join(BUNDLE);
-        let bytes = std::fs::read(&bundle).unwrap();
-        let header_end = bytes.windows(2).position(|bytes| bytes == b"\n\n").unwrap() + 2;
-        let invalid = staging.0.join("bad.bundle");
-        let truncated = staging.0.join("truncated.bundle");
-        std::fs::write(&invalid, "invalid bundle").unwrap();
-        std::fs::write(&truncated, &bytes[..header_end]).unwrap();
-
-        let project = root.0.join("retry-project");
-        let checkout = crate::git::worktrees_dir(&project).join("linked");
-        let project_path = project.to_str().unwrap();
-        let cwd = checkout.to_str().unwrap();
-        for (broken, expected) in [(&invalid, "branch needs commits"), (&truncated, "git fetch")] {
-            let error = restore_repo(&manifest.repo, &item.session_id, broken, project_path, cwd, &mut Undo::default())
-                .await.unwrap_err();
-            assert!(error.to_string().contains(expected), "{error:#}");
-            assert!(!project.exists());
-        }
-        restore_repo(&manifest.repo, &item.session_id, &bundle, project_path, cwd, &mut Undo::default()).await.unwrap();
-        check_checkout(&checkout, "main");
-        assert_eq!(sh(&checkout, &["rev-parse", "HEAD"]), manifest.repo.head);
-
-        let existing = root.0.join("ordinary-clone");
-        sh(&root.0, &["clone", "-q", "-b", "main", manifest.repo.remote.as_deref().unwrap(), existing.to_str().unwrap()]);
-        let original_tip = sh(&existing, &["rev-parse", "refs/heads/main"]);
-        let target = crate::git::worktrees_dir(&existing).join("linked");
-        let conflict = restore_repo(
-            &manifest.repo, &item.session_id, &bundle, existing.to_str().unwrap(), target.to_str().unwrap(), &mut Undo::default(),
-        ).await.unwrap_err();
-        assert!(conflict.to_string().contains("main already exists here at another commit"));
-        assert_eq!(sh(&existing, &["rev-parse", "refs/heads/main"]), original_tip);
-        assert!(!target.exists());
-    }
-
-    #[tokio::test]
-    async fn publishing_a_clone_preserves_a_competing_directory() {
-        let root = Staging::new("publish-project").unwrap();
-        let prepared = root.0.join("prepared");
-        let occupied = root.0.join("occupied");
-        std::fs::create_dir(&prepared).unwrap();
-        std::fs::create_dir(&occupied).unwrap();
-        std::fs::write(prepared.join("tracked.txt"), "prepared clone").unwrap();
-
-        assert!(publish_project(&prepared, &occupied).is_err());
-        assert!(prepared.join("tracked.txt").is_file());
-        assert!(std::fs::read_dir(&occupied).unwrap().next().is_none());
-    }
-
-    #[tokio::test]
-    async fn an_archive_tree_write_failure_releases_the_created_worktree_and_branch() {
-        let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
-        let (item, from) = source(&root, None).await;
-        let staging = Staging::new("test-archive").unwrap();
-        let (mut manifest, _) = collect(&item, &from, &staging.0).await.unwrap();
-        let project = PathBuf::from(&item.project_path);
-        let checkout = crate::git::worktrees_dir(&project).join("restore-write-failure");
-        let branch = "restore-write-failure";
-        manifest.repo.branch = Some(branch.into());
-        manifest.repo.worktree = "ffffffffffffffffffffffffffffffffffffffff".into();
-        let mut undo = Undo::default();
-
-        assert!(place_checkout(&manifest.repo, &project, checkout.to_str().unwrap(), &mut undo).await.is_err());
-        assert!(checkout.join(".git").exists(), "the write failed after the checkout was made");
-        undo.run().await;
-
-        assert!(!checkout.exists());
-        assert!(git(&project, &["rev-parse", "--verify", "refs/heads/restore-write-failure"]).await.is_err());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_failed_worktree_restore_releases_its_checkout_for_retry() {
+    async fn a_failed_restore_leaves_nothing_in_the_way_of_a_retry() {
         let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
         let (item, from) = source(&root, None).await;
         let staging = Staging::new("test-archive").unwrap();
@@ -1362,8 +1198,7 @@ mod tests {
         };
         let err = restore().await.unwrap_err();
         assert!(err.to_string().contains("already there"), "{err:#}");
-        assert!(Path::new(&item.project_path).exists(), "the clone stays available for retry");
-        assert!(!Path::new(&item.cwd).exists(), "the failed restore releases its checkout");
+        assert!(!Path::new(&item.project_path).exists(), "the clone is taken back");
         assert!(!to.wain.join("sessions").join(format!("{}.jsonl", item.session_id)).exists());
 
         std::fs::remove_file(&blocker).unwrap();

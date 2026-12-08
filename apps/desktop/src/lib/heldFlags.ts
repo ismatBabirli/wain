@@ -30,12 +30,31 @@ export type HeldFlag = {
 type Landed = { item: SessionIndexItem; worktreeError?: string };
 
 type Changed = { held: HeldFlag[]; landed: (Landed & { server: ServerId })[]; refused?: string[] };
+type CleanupWarning = { id: string; message: string };
 
 let held: HeldFlag[] = [];
 let started = false;
 const changed = channel<void>();
 const landedRows = channel<Landed>();
 const refusedEnds = channel<string>();
+const shownCleanupWarnings = new Set<string>();
+let warningReaders = 0;
+
+async function readCleanupWarnings() {
+  if (!warningReaders) return;
+  try {
+    const pending = await invoke<CleanupWarning[]>("held_cleanup_warnings", {}, LOCAL);
+    if (!warningReaders || !pending.length) return;
+    const unseen = pending.filter(({ id }) => !shownCleanupWarnings.has(id));
+    if (unseen.length) {
+      refusedEnds.emit(unseen.map(({ message }) => message).join("\n"));
+      for (const { id } of unseen) shownCleanupWarnings.add(id);
+    }
+    await invoke("ack_held_cleanup_warnings", { ids: pending.map(({ id }) => id) }, LOCAL);
+  } catch {
+    // An unacknowledged warning is read again after reconnect.
+  }
+}
 
 /// Bumped by every event, so a read outlived by one is dropped rather than
 /// putting back a list the event already replaced.
@@ -47,6 +66,7 @@ function read(tries = 3) {
   const asked = generation;
   invoke<HeldFlag[]>("held_session_flags", {}, LOCAL)
     .then((list) => {
+      void readCleanupWarnings();
       if (asked !== generation) return;
       held = list;
       changed.emit();
@@ -68,6 +88,7 @@ function start() {
       landedRows.emit({ item: qualifyRecord(item, from) as SessionIndexItem, worktreeError });
     }
     for (const error of payload.refused ?? []) refusedEnds.emit(error);
+    void readCleanupWarnings();
   });
   // This Mac's server restarting drops whatever it announced meanwhile, and
   // a stale hold would sit over a row its server has long since written.
@@ -95,8 +116,14 @@ export function onLanded(listener: (landed: Landed) => void): () => void {
 }
 
 export function onHeldEndRefused(listener: (error: string) => void): () => void {
+  const unsubscribe = refusedEnds.subscribe(listener);
+  warningReaders++;
   start();
-  return refusedEnds.subscribe(listener);
+  void readCleanupWarnings();
+  return () => {
+    warningReaders--;
+    unsubscribe();
+  };
 }
 
 export const heldFlagFor = (sessionId: string): HeldFlag | undefined =>

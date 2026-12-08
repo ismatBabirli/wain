@@ -269,6 +269,106 @@ mod flush {
         pub worktree_error: Option<String>,
     }
 
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CleanupWarning {
+        id: String,
+        machine: String,
+        session_id: String,
+        end: End,
+        message: String,
+    }
+
+    impl CleanupWarning {
+        fn belongs_to(&self, held: &Held) -> bool {
+            self.machine == held.machine && self.session_id == held.session_id && held.end.as_ref() == Some(&self.end)
+        }
+    }
+
+    async fn warnings_path() -> anyhow::Result<PathBuf> {
+        Ok(path().await?.with_file_name("held-cleanup-warnings.json"))
+    }
+
+    async fn save_cleanup_warning(held: &Held, end: &End, message: String) -> anyhow::Result<()> {
+        let _guard = FILE.lock().await;
+        let path = warnings_path().await?;
+        let mut warnings: Vec<CleanupWarning> = store::read_json(&path).await?;
+        if !warnings.iter().any(|warning| warning.belongs_to(held)) {
+            warnings.push(CleanupWarning {
+                id: uuid::Uuid::new_v4().to_string(),
+                machine: held.machine.clone(),
+                session_id: held.session_id.clone(),
+                end: end.clone(),
+                message,
+            });
+            store::write_private_atomic(&path, &serde_json::to_vec(&warnings)?)?;
+        }
+        Ok(())
+    }
+
+    /// A warning becomes readable after its held request has been cleared.
+    pub async fn pending_cleanup_warnings() -> anyhow::Result<Vec<CleanupWarning>> {
+        let _guard = FILE.lock().await;
+        let held: Vec<Held> = store::read_json(&path().await?).await?;
+        let mut warnings: Vec<CleanupWarning> = store::read_json(&warnings_path().await?).await?;
+        warnings.retain(|warning| !held.iter().any(|held| warning.belongs_to(held)));
+        Ok(warnings)
+    }
+
+    /// Acknowledges warnings only after the desktop delivered them.
+    pub async fn ack_cleanup_warnings(ids: Vec<String>) -> anyhow::Result<()> {
+        let _guard = FILE.lock().await;
+        let held: Vec<Held> = store::read_json(&path().await?).await?;
+        let path = warnings_path().await?;
+        let mut warnings: Vec<CleanupWarning> = store::read_json(&path).await?;
+        let before = warnings.len();
+        warnings.retain(|warning| !ids.contains(&warning.id) || held.iter().any(|held| warning.belongs_to(held)));
+        if warnings.len() != before {
+            store::write_private_atomic(&path, &serde_json::to_vec(&warnings)?)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_saved_warning_survives_restart_before_the_held_request_clears() {
+        const TEST: &str = "held_flags::flush::a_saved_warning_survives_restart_before_the_held_request_clears";
+        const SAVE_ONLY: &str = "WAIN_TEST_SAVE_HELD_WARNING";
+        crate::tests::in_disposable_home(TEST, async {
+            if std::env::var_os(SAVE_ONLY).is_some() {
+                let end = End { created: "2026-12-01T00:00:00Z".into(), delete: true, request: uuid::Uuid::new_v4().to_string() };
+                let held = put(Held {
+                    machine: "fixture-host".into(), session_id: "fixture-session".into(), end: Some(end.clone()),
+                    aside: None, pinned: None, archived: None, remove_worktree: false, head: None, at: now_rfc3339(),
+                }).await.unwrap();
+                let path = warnings_path().await.unwrap();
+                std::fs::create_dir(&path).unwrap();
+                assert!(save_cleanup_warning(&held, &end, "kept the checkout".into()).await.is_err());
+                assert_eq!(list().await, vec![held.clone()]);
+                std::fs::remove_dir(path).unwrap();
+                save_cleanup_warning(&held, &end, "kept the checkout".into()).await.unwrap();
+                std::process::exit(43);
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST]).env(SAVE_ONLY, "1").status().unwrap();
+            assert_eq!(status.code(), Some(43));
+            let held = list().await.pop().unwrap();
+            let stored: Vec<CleanupWarning> = store::read_json(&warnings_path().await.unwrap()).await.unwrap();
+            let id = stored[0].id.clone();
+            assert!(pending_cleanup_warnings().await.unwrap().is_empty());
+            ack_cleanup_warnings(vec![id.clone()]).await.unwrap();
+            save_cleanup_warning(&held, held.end.as_ref().unwrap(), "keep the original warning".into()).await.unwrap();
+
+            edit(|list| list.retain(|entry| entry != &held)).await.unwrap();
+            let pending = pending_cleanup_warnings().await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, id);
+            assert_eq!(pending[0].message, "kept the checkout");
+            ack_cleanup_warnings(vec![id]).await.unwrap();
+            assert!(pending_cleanup_warnings().await.unwrap().is_empty());
+        });
+    }
+
     /// Tells every client what is held now.
     pub async fn announce(sink: &Sink, landed: Vec<Landed>) {
         announce_results(sink, landed, Vec::new()).await;
@@ -485,10 +585,17 @@ mod flush {
                             };
                             match outcome {
                                 Ok(EndOutcome::Applied { item, cleanup_warning }) => {
-                                    if let Some(warning) = cleanup_warning {
-                                        host_refusals.push(format!("{}: {warning}", saved.name));
+                                    match cleanup_warning {
+                                        Some(warning) if end.delete => {
+                                            save_cleanup_warning(&held, end, format!("{}: {warning}", saved.name)).await
+                                                .map(|()| json!(item)).map_err(|e| machines::CallError::Refused(format!("{e:#}")))
+                                        }
+                                        Some(warning) => {
+                                            host_refusals.push(format!("{}: {warning}", saved.name));
+                                            Ok(json!(item))
+                                        }
+                                        None => Ok(json!(item)),
                                     }
-                                    Ok(json!(item))
                                 }
                                 Ok(EndOutcome::Refused { message }) => {
                                     let verb = if end.delete { "delete" } else { "archive" };
@@ -554,7 +661,8 @@ mod flush {
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub use flush::{
-    announce, flush_now, hold_and_announce, hold_end, hold_settle_and_announce, release_and_announce, run, unhold_and_announce,
+    ack_cleanup_warnings, announce, flush_now, hold_and_announce, hold_end, hold_settle_and_announce, pending_cleanup_warnings,
+    release_and_announce, run, unhold_and_announce,
 };
 
 #[cfg(test)]
