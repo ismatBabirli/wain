@@ -252,8 +252,8 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                         item(row.key.toString()) {
                             var rowMenu by remember { mutableStateOf(false) }
                             Box {
-                                Box(Modifier.alpha(if (run.stage == Stage.Aside) 0.3f else 1f)) {
-                                    SessionRow(rowsHere, i, longPress = { rowMenu = true }) { openSession(row.key) }
+                                SessionRow(rowsHere, i, muted = run.stage == Stage.Aside, longPress = { rowMenu = true }) {
+                                    openSession(row.key)
                                 }
                                 RowMenu(
                                     rowMenu, { rowMenu = false }, row,
@@ -295,7 +295,7 @@ private fun ProjectStrip(names: List<String>, picked: String?, pick: (String?) -
 /** One task: its rail mark, the elbows hanging it under its parent, its PR glyph, title and what it is doing. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onClick: () -> Unit) {
+private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: () -> Unit, onClick: () -> Unit) {
     val store = LocalStore.current
     val haptics = LocalHapticFeedback.current
     val row = rows[i]
@@ -307,6 +307,7 @@ private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onCli
     val offline = store.offline(row.key.server)
     val running = item.busy && !asking && !offline
     val expanded = LocalDensity.current.fontScale >= 1.3f
+    val contentAlpha = if (muted) 0.3f else 1f
     val state = listOfNotNull(
         "Needs attention".takeIf { asking },
         "Running".takeIf { running },
@@ -315,7 +316,7 @@ private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onCli
     ).joinToString(", ")
     val status = if (state.isEmpty()) Modifier else Modifier.semantics { stateDescription = state }
     val title: @Composable (Modifier) -> Unit = { modifier ->
-        Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier.alpha(contentAlpha), verticalAlignment = Alignment.CenterVertically) {
             BellTitle(
                 item.title.ifEmpty { "Untitled" }, store.chatSetting(row.key.server, row.key.id),
                 Wain.Font.sessionTitle, Modifier.weight(1f, fill = false), maxLines = if (expanded) 2 else 1,
@@ -328,7 +329,7 @@ private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onCli
     val details: @Composable () -> Unit = {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (finished) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = Wain.secondary)
-            Box(Modifier.widthIn(min = if (expanded) 0.dp else 36.dp), contentAlignment = Alignment.CenterEnd) {
+            Box(Modifier.widthIn(min = if (expanded) 0.dp else 36.dp).alpha(contentAlpha), contentAlignment = Alignment.CenterEnd) {
                 when {
                     offline -> Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(15.dp), tint = Wain.tertiary)
                     mark?.state == "OPEN" && mark.checksState == "RUNNING" -> ChecksSpinner()
@@ -364,7 +365,9 @@ private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onCli
                 if (unread) Box(Modifier.size(6.dp).clip(CircleShape).background(Wain.add))
             }
             Spacer(Modifier.width(24.dp * row.depth))
-            mark?.let { Box(Modifier.padding(top = if (expanded) 16.dp else 0.dp, end = 6.dp)) { PrGlyph(it) } }
+            mark?.let {
+                Box(Modifier.padding(top = if (expanded) 16.dp else 0.dp, end = 6.dp).alpha(contentAlpha)) { PrGlyph(it) }
+            }
             if (expanded) {
                 Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     title(Modifier.fillMaxWidth())
@@ -377,7 +380,7 @@ private fun SessionRow(rows: List<ListRow>, i: Int, longPress: () -> Unit, onCli
             }
         }
         if (row.depth > 0) {
-            Elbows(rows, i, expanded, Modifier.matchParentSize())
+            Elbows(rows, i, expanded, Modifier.matchParentSize().alpha(contentAlpha))
         }
     }
 }

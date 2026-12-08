@@ -115,8 +115,8 @@ struct SessionList: View {
                 }
                 ForEach(Array(run.rows.enumerated()), id: \.element.id) { j, row in
                     // Set aside fades as the desktop sidebar's does, back to full once it is the open one.
-                    SessionRow(key: row.key, item: row.item, lines: elbows(run.rows, j))
-                        .opacity(run.stage == .aside && selection.wrappedValue != row.key ? 0.3 : 1)
+                    SessionRow(key: row.key, item: row.item, lines: elbows(run.rows, j),
+                               muted: run.stage == .aside && selection.wrappedValue != row.key)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAction { nav.open(.session(row.key)) }
                         .tag(row.key)
@@ -464,6 +464,7 @@ struct SessionRow: View {
     let item: SessionItem
     /// Per depth, whether the connector runs on below this row (`elbows`).
     let lines: [Bool]
+    var muted = false
 
     var body: some View {
         let pr = store.prMark(key, item)
@@ -472,7 +473,7 @@ struct SessionRow: View {
                 finished: item.finished == true && !item.busy,
                 lines: lines, pr: pr, bell: store.chatSetting(key.server, key.id),
                 checks: pr?.state == "OPEN" && pr?.checksState == "RUNNING", working: item.busy,
-                offline: store.offline(key.server), cloud: store.cloudMachine(of: key.server) != nil)
+                offline: store.offline(key.server), cloud: store.cloudMachine(of: key.server) != nil, muted: muted)
     }
 }
 
@@ -497,6 +498,9 @@ struct RowLine: View {
     var offline = false
     /// It runs on a Wain Cloud machine of its own: a small cloud after the title.
     var cloud = false
+    var muted = false
+
+    private var contentOpacity: Double { muted ? 0.3 : 1 }
 
     var body: some View {
         let expanded = !draft && dynamicType.isAccessibilitySize
@@ -513,7 +517,7 @@ struct RowLine: View {
             .accessibilityHidden(true)
             Color.clear.frame(width: CGFloat(lines.count) * 24)
                 .accessibilityHidden(true)
-            if let pr { PrGlyph(mark: pr, size: 15).padding(.trailing, 6) }
+            if let pr { PrGlyph(mark: pr, size: 15).padding(.trailing, 6).opacity(contentOpacity) }
             layout {
                 HStack(spacing: 5) {
                     Text(title)
@@ -527,6 +531,7 @@ struct RowLine: View {
                             .accessibilityLabel("Cloud")
                     }
                 }
+                .opacity(contentOpacity)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 details.frame(minWidth: expanded ? nil : 36, alignment: .trailing)
             }
@@ -541,6 +546,7 @@ struct RowLine: View {
                 }
             }
             .padding(.leading, 14)
+            .opacity(contentOpacity)
         }
         .padding(.trailing, Theme.Space.m)
         .contentShape(.rect)
@@ -579,6 +585,7 @@ struct RowLine: View {
                         .font(Theme.Font.footnote)
                 }
             }
+            .opacity(contentOpacity)
         }
     }
 }

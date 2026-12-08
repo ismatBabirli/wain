@@ -1074,10 +1074,6 @@ async fn close_turn_unmoved(turn: &OpenTurn<'_>, epoch: u64, payload: AgentEvent
         let next = tracker.on_event(&closed.payload);
         (closed, next)
     };
-    if let Some(next) = next {
-        publish_status(turn.session_id, next, app).await;
-    }
-
     let ctx = Ingest {
         session_id: turn.session_id,
         harness: turn.harness,
@@ -1087,7 +1083,7 @@ async fn close_turn_unmoved(turn: &OpenTurn<'_>, epoch: u64, payload: AgentEvent
         flush_seq: turn.seq,
         flush_transport: turn.transport,
     };
-    ingest_event(&ctx, closed, app, false).await;
+    ingest_event(&ctx, closed, app, IngestTracking::AlreadyClosed(next)).await;
 }
 
 /// Runs pi's compaction, which answers only once the summary is written and
@@ -2550,7 +2546,7 @@ impl SessionManager {
             }
             // A fresh turn on a new child, so its first prompt takes the send's baseline.
             let (queued, seq, stdin, status) = (&session.queued, &session.seq, &session.stdin, &session.status);
-            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, app).await;
+            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
             Ok(())
         } else {
             session.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app).await
@@ -3583,25 +3579,13 @@ impl Session {
         // nothing, and the command's error is what the frontend acts on.
         let mut next = self.status.lock().await.on_send();
 
-        // pi's compaction runs as the turn `on_send` just opened, started
-        // here rather than in `deliver_prompt` since closing it takes the
-        // tracker. Its answer can only land once this send lets the slot go.
-        if let Transport::Pi(client) = &self.stdin {
-            if crate::bots::compact::is_compact(prompt, attachment_paths) {
+        let compacting = match &self.stdin {
+            Transport::Pi(client) if crate::bots::compact::is_compact(prompt, attachment_paths) => {
                 client.set_compacting(true);
-                let epoch = self.status.lock().await.epoch();
-                tokio::spawn(run_pi_compaction(
-                    self.id.clone(),
-                    client.clone(),
-                    epoch,
-                    self.seq.clone(),
-                    self.status.clone(),
-                    self.queued.clone(),
-                    self.stdin.clone(),
-                    app.clone(),
-                ));
+                Some(client.clone())
             }
-        }
+            _ => None,
+        };
 
         // A prompt pi handled itself starts no run, so nothing will ever close
         // the turn the send just opened — and the composer, already busy
@@ -3634,7 +3618,21 @@ impl Session {
         }
 
         if let Some(next) = next {
-            publish_status(&self.id, next, app).await;
+            publish_status_moving(&self.id, next, None, (!runs).then_some(true), app).await;
+        }
+        // Even an immediate compaction result has to follow the running status.
+        if let Some(client) = compacting {
+            let epoch = self.status.lock().await.epoch();
+            tokio::spawn(run_pi_compaction(
+                self.id.clone(),
+                client,
+                epoch,
+                self.seq.clone(),
+                self.status.clone(),
+                self.queued.clone(),
+                self.stdin.clone(),
+                app.clone(),
+            ));
         }
 
         Ok(())
@@ -3808,6 +3806,7 @@ impl Session {
             &self.seq,
             &self.stdin,
             &self.status,
+            None,
             None,
             app,
         )
@@ -4811,12 +4810,15 @@ pub struct Ingest<'a> {
 /// drift, and the drift would be silent — a second harness whose deltas were
 /// persisted looks exactly like one whose logs are simply larger.
 pub async fn ingest(ctx: &Ingest<'_>, agent_event: AgentEvent, app: &Sink) {
-    ingest_event(ctx, agent_event, app, true).await
+    ingest_event(ctx, agent_event, app, IngestTracking::Live).await
 }
 
-/// [`ingest`], with `tracked` false for an event whose status change the
-/// caller already made under its own lock — Stop's close, which has to check
-/// and close the turn in one step.
+enum IngestTracking {
+    Live,
+    /// Stop and compaction already checked the epoch and closed the tracker under one lock.
+    AlreadyClosed(Option<SessionStatus>),
+}
+
 /// Each session's last main-thread reply this turn. Only Claude Code fills
 /// `TurnCompleted.final_text`; Codex, fx, grok and pi say their answer in
 /// `AssistantText` alone, so a report reading the closing event found nothing.
@@ -5018,7 +5020,7 @@ fn report_text(status: TurnStatus, stop_reason: Option<&str>, final_text: Option
     }
 }
 
-async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink, tracked: bool) {
+async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink, tracking: IngestTracking) {
     crate::idle::touch(crate::idle::Kind::Agent);
     // Never logged or drawn: the `block_stop` behind it retires its preview.
     if agent_event.subagent.is_none() && drops_echo(ctx.session_id, &mut agent_event.payload) {
@@ -5171,8 +5173,8 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
     //
     // Order is status→queued, matching every other holder of both, so no
     // deadlock: nothing holds `queued` while awaiting `status`.
-    let (next_status, reserved, limit_reset) = if !tracked {
-        (None, false, None)
+    let (next_status, reserved, limit_reset, moves) = if let IngestTracking::AlreadyClosed(next) = tracking {
+        (next, false, None, None)
     } else {
         let mut tracker = ctx.status.lock().await;
         let before = tracker.status();
@@ -5193,24 +5195,27 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
             tracker.on_send();
         }
         let after = tracker.status();
-        ((after != before).then_some(after), reserve, limit_reset)
+        ((after != before).then_some(after), reserve, limit_reset, quiet_turn.then_some(false))
     };
-    let completion = agent_event.subagent.is_none().then(|| crate::store::completed_turn(&agent_event.payload)).flatten();
-    let finished = if let Some(finished) = completion {
-        // Publish the check only once the result can be replayed from disk.
+    let main_thread = agent_event.subagent.is_none();
+    let completion = main_thread.then(|| crate::store::completed_turn(&agent_event.payload)).flatten();
+    let boundary = completion.is_some()
+        || (main_thread && matches!(agent_event.payload, AgentEventPayload::TurnStarted(_)));
+    let finished = if boundary {
+        // Recovery reads the log's last boundary when a status write did not land.
         match append_session_event(ctx.session_id, agent_event.clone()).await {
-            Ok(()) => Some(finished),
+            Ok(()) => completion,
             Err(err) => {
                 eprintln!("[write err] {err}");
-                Some(false)
+                completion.map(|_| false)
             }
         }
     } else {
         None
     };
     if let Some(next) = next_status {
-        publish_status_moving(ctx.session_id, next, quiet_turn.then_some(false), finished, app).await;
-    } else if !reserved && tracked {
+        publish_status_moving(ctx.session_id, next, moves, finished, app).await;
+    } else if !reserved {
         if let Some(finished) = finished {
             match crate::store::set_session_finished(ctx.session_id, finished).await {
                 Ok(Some(item)) => { app.emit(crate::orchestration::SESSION_CHANGED, &item).ok(); }
@@ -5276,7 +5281,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         }
     }
 
-    if completion.is_none() {
+    if !boundary {
         if let Err(err) = append_session_event(ctx.session_id, agent_event).await {
             eprintln!("[write err] {err}");
         }
@@ -5338,7 +5343,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
 
         tokio::spawn(async move {
             flush_queued(
-                &session_id, harness, &queued, &seq, &transport, &status, None, &app,
+                &session_id, harness, &queued, &seq, &transport, &status, None, finished, &app,
             )
             .await;
         });
@@ -5353,6 +5358,7 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
         ctx.flush_transport,
         ctx.status,
         None,
+        finished,
         app,
     )
     .await;
@@ -5576,6 +5582,7 @@ pub async fn flush_queued(
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
     baseline: Option<String>,
+    previous_finished: Option<bool>,
     app: &Sink,
 ) {
     // A server on its way out hands nothing to a child it is about to stop:
@@ -5588,7 +5595,7 @@ pub async fn flush_queued(
     // release is a two-lock affair the batch model has no answer to. Its own
     // path.
     if transport.one_prompt_per_turn() {
-        flush_one_per_turn(session_id, harness, queued, seq, transport, status, baseline, app).await;
+        flush_one_per_turn(session_id, harness, queued, seq, transport, status, baseline, previous_finished, app).await;
         return;
     }
 
@@ -5662,6 +5669,7 @@ async fn flush_one_per_turn(
     transport: &Transport,
     status: &Arc<Mutex<StatusTracker>>,
     mut baseline: Option<String>,
+    previous_finished: Option<bool>,
     app: &Sink,
 ) {
     loop {
@@ -5677,9 +5685,8 @@ async fn flush_one_per_turn(
             if batch.is_empty() {
                 let released = tracker.release_reserved_turn();
                 drop(held);
-                drop(tracker);
                 if let Some(next) = released {
-                    publish_status(session_id, next, app).await;
+                    publish_status_moving(session_id, next, None, previous_finished, app).await;
                 }
                 return;
             }
@@ -6162,6 +6169,118 @@ mod tests {
         assert!(same.is_err(), "ran over its own session's send");
     }
 
+    #[cfg(unix)]
+    async fn running_finish_fixture(harness: Harness) -> (SessionIndexItem, Arc<Mutex<StatusTracker>>) {
+        let id = Uuid::now_v7().to_string();
+        let dir = std::env::temp_dir();
+        let cwd = dir.to_str().unwrap();
+        let mut item = SessionIndexItem::new(
+            &id, harness, cwd, cwd, None, None, "Finish fixture",
+            ModelId::new(""), None, ApprovalPolicy::default(), false, None,
+        );
+        item.status = SessionStatus::InProgress;
+        crate::store::append_session_index_item(item.clone()).await.unwrap();
+        let mut tracker = StatusTracker::default();
+        tracker.on_send();
+        (item, Arc::new(Mutex::new(tracker)))
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn finish_outcomes_are_published_from_isolated_fixtures() {
+        const CHILD: &str = "WAIN_FINISHED_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            a_successful_pi_compaction_publishes_the_persisted_finish().await;
+            an_fx_follow_up_that_never_reaches_the_child_keeps_the_previous_finish().await;
+            return;
+        }
+        // The store caches its home for the life of the process.
+        let home = std::env::temp_dir().join(format!("wain-finish-{}", Uuid::now_v7()));
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::finish_outcomes_are_published_from_isolated_fixtures"])
+            .env(CHILD, "1")
+            .env("WAIN_HOME", &home)
+            .output()
+            .await
+            .unwrap();
+        let _ = tokio::fs::remove_dir_all(home).await;
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    }
+
+    #[cfg(unix)]
+    async fn a_successful_pi_compaction_publishes_the_persisted_finish() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (item, status) = running_finish_fixture(Harness::Pi).await;
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let client = crate::harness::pi::rpc::PiClient::new(child.stdin.take().unwrap());
+        let mut requests = BufReader::new(child.stdout.take().unwrap()).lines();
+        let (sent, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Sink::new(move |event, payload| {
+            if event == "session_status" {
+                sent.send(payload).unwrap();
+            }
+        });
+        let epoch = status.lock().await.epoch();
+        let compact = run_pi_compaction(
+            item.session_id.clone(), client.clone(), epoch, Default::default(), status,
+            Default::default(), Transport::Pi(client.clone()), sink,
+        );
+        let answer = async {
+            let request: serde_json::Value = serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], "compact");
+            let response = json!({"type":"response","id":request["id"],"command":"compact","success":true});
+            client.accept(&response.to_string()).await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(compact, answer) }).await.unwrap();
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        assert_eq!(crate::store::completed_turn(&events.last().unwrap().payload), Some(true));
+        assert_eq!(updates.try_recv().unwrap()["finished"], true);
+        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn an_fx_follow_up_that_never_reaches_the_child_keeps_the_previous_finish() {
+        let (item, status) = running_finish_fixture(Harness::Fx).await;
+        let transport = Transport::Fx(crate::harness::fx::FxSession::without_writer());
+        let queued = Arc::new(Mutex::new(vec![QueuedMessage {
+            id: Uuid::now_v7().to_string(),
+            session_id: item.session_id.clone(),
+            text: "Follow up".into(),
+            attachment_paths: vec![],
+            from: None,
+            issues: vec![],
+            hidden: false,
+            origin: None,
+        }]));
+        let seq = Arc::new(AtomicU64::new(1));
+        let (sent, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Sink::new(move |event, payload| {
+            if event == "session_status" {
+                sent.send(payload).unwrap();
+            }
+        });
+        let ctx = Ingest {
+            session_id: &item.session_id, harness: Harness::Fx, session_cwd: &item.cwd,
+            status: &status, queued: &queued, flush_seq: &seq, flush_transport: &transport,
+        };
+        let completed = AgentEvent::mint(item.session_id.clone(), Harness::Fx, 0, None, None, turn_completed());
+        ingest(&ctx, completed, &sink).await;
+        let update = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await.unwrap().unwrap();
+        assert_eq!(update["status"], "completed");
+        assert_eq!(update["finished"], true);
+        let events = crate::store::list_session_events(&item.session_id).await.unwrap();
+        assert!(matches!(&events.last().unwrap().payload, AgentEventPayload::Error { message, .. } if message.contains("could not be sent")));
+        assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
+        crate::store::delete_session(&item.session_id).await.unwrap();
+    }
+
     /// A live child over `cat`, its tracker as given.
     #[cfg(unix)]
     async fn child_with(manager: &SessionManager, id: &str, tracker: StatusTracker) -> Slot {
@@ -6420,7 +6539,7 @@ mod tests {
         let queued: QueuedMessages = Arc::new(Mutex::new(restored));
         let status = Arc::new(Mutex::new(StatusTracker::default()));
         let seq = Arc::new(AtomicU64::new(0));
-        flush_queued(&id, Harness::ClaudeCode, &queued, &seq, &transport, &status, Some("tree".into()), &sink).await;
+        flush_queued(&id, Harness::ClaudeCode, &queued, &seq, &transport, &status, Some("tree".into()), None, &sink).await;
         assert!(!file(&id).exists());
         for text in ["first", "asked", "[Wain: x]"] {
             let line: serde_json::Value = serde_json::from_str(&echoed.next_line().await.unwrap().unwrap()).unwrap();

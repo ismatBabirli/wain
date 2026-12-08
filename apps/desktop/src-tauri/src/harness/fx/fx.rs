@@ -184,6 +184,12 @@ pub struct AppliedControls {
 }
 
 impl FxSession {
+    /// Exercises a send whose RPC writer has gone away.
+    #[cfg(all(test, unix))]
+    pub(crate) fn without_writer() -> Self {
+        tests::session_on(None).0
+    }
+
     /// Holds a mid-turn send's settings for the flush; the newest send wins.
     pub fn defer_controls(&self, controls: DeferredControls) {
         *self.deferred.lock().expect("fx deferred poisoned") = Some(controls);
@@ -1587,7 +1593,7 @@ mod tests {
         assert_eq!(model_arg(None, false), None);
     }
 
-    fn session_on(
+    pub(super) fn session_on(
         efforts: Option<Vec<Effort>>,
     ) -> (FxSession, tokio::sync::mpsc::UnboundedReceiver<Outbound>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

@@ -1326,6 +1326,7 @@ mod tests {
         };
         assert!(matches!(status, TurnStatus::Success));
         assert_eq!(stop_reason.as_deref(), Some("interrupted"));
+        assert_eq!(crate::store::completed_turn(&events[0].payload), Some(false));
     }
 
     /// A failed turn draws the harness's own sentence, never the wire token —

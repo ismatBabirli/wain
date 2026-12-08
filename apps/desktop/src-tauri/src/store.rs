@@ -2046,24 +2046,29 @@ fn mark_relocated(items: &mut [SessionIndexItem], dir_exists: impl Fn(&str) -> b
     changed
 }
 
-/// A persisted `in_progress` is a lie after a restart — no child survives the
-/// process — so every one resets to `idle` at startup. `completed` survives:
-/// unread is still unread. Answers the ids reset: the turns the restart cut,
-/// which [`crate::restart::sweep`] resumes.
+/// Resets persisted running rows and returns only the turns the restart cut.
+/// A result can reach the log before its index update, so check the last boundary first.
 pub async fn reset_in_progress_sessions() -> Result<Vec<String>> {
     let _guard = INDEX_LOCK.lock().await;
 
+    let dir = get_sessions_dir().await?;
     let mut sessions = read_index().await?;
     let mut reset = Vec::new();
-    for item in sessions.iter_mut() {
-        if item.status == SessionStatus::InProgress {
-            item.status = SessionStatus::Idle;
-            item.finished = Some(false);
+    let mut changed = false;
+    for item in sessions.iter_mut().filter(|item| item.status == SessionStatus::InProgress) {
+        let boundary = indexed_turn_boundary(item, &dir).await.unwrap_or_else(|e| {
+            eprintln!("[finish recovery] {}: {e:#}", item.session_id);
+            None
+        });
+        item.status = SessionStatus::Idle;
+        item.finished = Some(matches!(boundary, Some(TurnBoundary::Closed(true))));
+        if !matches!(boundary, Some(TurnBoundary::Closed(_))) {
             reset.push(item.session_id.clone());
         }
+        changed = true;
     }
 
-    if !reset.is_empty() {
+    if changed {
         write_session_index(sessions).await?;
     }
 
@@ -2077,20 +2082,13 @@ pub async fn backfill_finished_sessions() -> Result<()> {
     let mut sessions = read_index().await?;
     let mut changed = false;
     for item in sessions.iter_mut().filter(|item| item.finished.is_none()) {
-        let finished = if item.fork_from.is_some() || item.cut.is_some() {
-            false
-        } else {
-            let path = dir.join(format!("{}.jsonl", item.session_id));
-            match last_turn_finished(&path).await {
-                Ok(finished) => finished,
-                Err(e) => {
-                    eprintln!("[finish backfill] {}: {e:#}", item.session_id);
-                    continue;
-                }
+        match indexed_turn_boundary(item, &dir).await {
+            Ok(boundary) => {
+                item.finished = Some(matches!(boundary, Some(TurnBoundary::Closed(true))));
+                changed = true;
             }
-        };
-        item.finished = Some(finished);
-        changed = true;
+            Err(e) => eprintln!("[finish backfill] {}: {e:#}", item.session_id),
+        }
     }
     if changed {
         write_session_index(sessions).await?;
@@ -2098,34 +2096,46 @@ pub async fn backfill_finished_sessions() -> Result<()> {
     Ok(())
 }
 
-async fn last_turn_finished(path: &Path) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnBoundary {
+    Open,
+    Closed(bool),
+}
+
+async fn indexed_turn_boundary(item: &SessionIndexItem, dir: &Path) -> Result<Option<TurnBoundary>> {
+    if item.fork_from.is_some() || item.cut.is_some() {
+        return Ok(None);
+    }
+    last_turn_boundary(&dir.join(format!("{}.jsonl", item.session_id))).await
+}
+
+async fn last_turn_boundary(path: &Path) -> Result<Option<TurnBoundary>> {
     let mut file = match fs::File::open(path).await {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let end = file.metadata().await?.len();
     let found = read_back_bytes(&mut file, end, 16 * 1024, |buf, at_top| {
-        newest_line(buf, at_top, |_, line| finished_boundary(line).is_some()).map(|(at, _)| at)
+        newest_line(buf, at_top, |_, line| turn_boundary(line).is_some()).map(|(at, _)| at)
     }).await?;
     Ok(found
-        .and_then(|(buf, _)| buf.split(|&byte| byte == b'\n').next().and_then(finished_boundary))
-        .unwrap_or(false))
+        .and_then(|(buf, _)| buf.split(|&byte| byte == b'\n').next().and_then(turn_boundary)))
 }
 
 /// The result of a main-thread turn. Child results and transcript chatter do not close it.
 pub fn completed_turn(payload: &AgentEventPayload) -> Option<bool> {
     match payload {
-        AgentEventPayload::TurnCompleted { status, auth_failed, .. } => {
-            Some(*status == TurnStatus::Success && !auth_failed)
+        AgentEventPayload::TurnCompleted { status, stop_reason, auth_failed, .. } => {
+            Some(*status == TurnStatus::Success && !auth_failed && stop_reason.as_deref() != Some("interrupted"))
         }
         _ => None,
     }
 }
 
-fn finished_boundary(line: &[u8]) -> Option<bool> {
+fn turn_boundary(line: &[u8]) -> Option<TurnBoundary> {
     if opens_turn(line) {
-        return Some(false);
+        return Some(TurnBoundary::Open);
     }
     if ![b"\"turn_completed\"".as_slice(), b"\"turn_started\"", b"\"restart_cut\""]
         .iter()
@@ -2135,8 +2145,8 @@ fn finished_boundary(line: &[u8]) -> Option<bool> {
     }
     let event = parse_line::<AgentEvent>(line).filter(|e| e.subagent.is_none())?;
     match event.payload {
-        AgentEventPayload::TurnStarted(_) | AgentEventPayload::RestartCut { .. } => Some(false),
-        payload => completed_turn(&payload),
+        AgentEventPayload::TurnStarted(_) | AgentEventPayload::RestartCut { .. } => Some(TurnBoundary::Open),
+        payload => completed_turn(&payload).map(TurnBoundary::Closed),
     }
 }
 
@@ -3653,19 +3663,23 @@ mod tests {
         let result = |status| serde_json::json!({"type": "turn_completed", "status": status});
         let success = line(result("success"), None);
         let failure = line(result("error"), None);
+        let interrupted = line(serde_json::json!({
+            "type": "turn_completed", "status": "success", "stopReason": "interrupted",
+        }), None);
         let child = line(result("success"), Some(serde_json::json!({"id": "child"})));
         let prompt = line(serde_json::json!({"type": "user_message", "text": "Next"}), None);
         let queued = line(serde_json::json!({"type": "user_message", "text": "Later", "queued": true}), None);
-        assert!(!last_turn_finished(&path).await.unwrap());
+        assert_eq!(last_turn_boundary(&path).await.unwrap(), None);
         for (lines, expected) in [
-            (vec![&success, &queued], true),
-            (vec![&success, &failure, &child], false),
-            (vec![&success, &prompt, &child], false),
-            (vec![&child], false),
-            (vec![&failure, &success], true),
+            (vec![&success, &queued], Some(TurnBoundary::Closed(true))),
+            (vec![&success, &failure, &child], Some(TurnBoundary::Closed(false))),
+            (vec![&success, &interrupted], Some(TurnBoundary::Closed(false))),
+            (vec![&success, &prompt, &child], Some(TurnBoundary::Open)),
+            (vec![&child], None),
+            (vec![&failure, &success], Some(TurnBoundary::Closed(true))),
         ] {
             fs::write(&path, lines.into_iter().map(String::as_str).collect::<Vec<_>>().join("\n")).await.unwrap();
-            assert_eq!(last_turn_finished(&path).await.unwrap(), expected);
+            assert_eq!(last_turn_boundary(&path).await.unwrap(), expected);
         }
         fs::remove_file(path).await.unwrap();
     }
