@@ -174,7 +174,7 @@ function Machine({ server, machines, connected, cache, onPick }: {
     setWorking(true);
     setActionError(null);
     try {
-      const result = await invoke<CleanupReport>("clean_cleanup", {
+      const result = await invoke<CleanupReport>("confirm_cleanup", {
         ids: confirmation.items.map((i) => i.id), generation: confirmation.generation,
       }, server);
       setReport(result);

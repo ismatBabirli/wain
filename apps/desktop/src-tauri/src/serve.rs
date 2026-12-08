@@ -2539,7 +2539,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         set_cleanup_settings(auto: bool, retention_days: u32) => crate::cleanup::set_cleanup_settings(auto, retention_days).await;
         scan_cleanup() => ok(crate::cleanup::scan_cleanup().await);
         cleanup_scan_status(refresh: Option<bool>) => ok(crate::cleanup::cleanup_scan_status(refresh).await);
-        clean_cleanup(ids: Vec<String>, generation: Option<String>) => crate::cleanup::clean_cleanup(ids, generation).await;
+        clean_cleanup() => Err::<crate::cleanup::CleanupReport, _>(crate::Fail::from(anyhow::anyhow!("Update this Wain app to review cleanup.")));
+        confirm_cleanup(ids: Vec<String>, generation: String) => crate::cleanup::confirm_cleanup(ids, generation).await;
         detach_session(session_id: String) => crate::detach_session(&session_id, sink).await;
         // `null` for a task on another machine, which announces its own row.
         attach_session(session_id: String, bot: String) => crate::orchestration::attach_to_bot(&session_id, &bot, &sink).await.map(|a| match a { crate::orchestration::Attached::Here(item) => Some(item), crate::orchestration::Attached::There(_) => None }).map_err(crate::Fail::from);

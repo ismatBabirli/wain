@@ -482,7 +482,7 @@ private fun StorageMachine(
                 scope.launch {
                     try {
                         val args = jsonOf("ids" to target.items.map { it.id }, "generation" to target.generation)
-                        report = wireJson.decodeFromJsonElement(CleanupReport.serializer(), store.call(server, "clean_cleanup", args))
+                        report = wireJson.decodeFromJsonElement(CleanupReport.serializer(), store.call(server, "confirm_cleanup", args))
                         selected = emptySet()
                     } catch (failure: Exception) {
                         if (failure is CancellationException) throw failure

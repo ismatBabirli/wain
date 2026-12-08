@@ -11,6 +11,7 @@
 use std::{
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, OnceLock},
     time::{Duration, SystemTime},
@@ -350,8 +351,7 @@ pub async fn scan_cleanup() -> CleanupPreview {
 
 /// Only confirmed IDs in an owner-issued snapshot reach the final safety checks.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn clean_cleanup(ids: Vec<String>, generation: Option<String>) -> Result<CleanupReport, crate::Fail> {
-    let generation = generation.ok_or_else(|| anyhow::anyhow!("Update this Wain app to review cleanup."))?;
+pub async fn confirm_cleanup(ids: Vec<String>, generation: String) -> Result<CleanupReport, crate::Fail> {
     let _files = SCANS.files.try_lock()
         .map_err(|_| anyhow::anyhow!("Storage is busy. Review cleanup again after it finishes."))?;
     let preview = confirmed_preview(&SCANS.state.borrow(), Some(&generation))?;
@@ -499,14 +499,11 @@ fn taken_now(item: &CleanupItem) -> bool {
 struct Reading {
     exists: bool,
     registered: bool,
-    /// A lock that keeps the tree: live, foreign, or one whose owner cannot be
-    /// identified. A stale Wain session lock is not here, since it may clear.
+    /// An explicit or session lock protects the checkout until Git unlocks it.
     blocked_by: Option<String>,
-    stale_lock: bool,
     changed: u32,
     unpushed: u32,
     head: String,
-    branch: Option<String>,
     readable: bool,
 }
 
@@ -560,30 +557,14 @@ fn worktree_records(porcelain: &str) -> Vec<WorktreeRecord> {
     out
 }
 
-/// The pid a Wain session lock names, and nothing else.
-fn lock_pid(reason: &str) -> Option<u32> {
-    let (_, rest) = reason.split_once("(pid ")?;
-    rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
-}
-
-/// Whether a lock is one Wain may clear: a Claude session's lock whose process
-/// is gone. Any other lock is kept, named or not: an explicit
-/// `git worktree lock` for an external drive carries no pid, and unlocking it
-/// is how a tree gets pulled out from under the reader.
-fn stale_wain_lock(reason: &str) -> bool {
-    reason.starts_with("claude session") && lock_pid(reason).is_some_and(|pid| !crate::platform::pid_alive(pid))
-}
-
 async fn read_tree(project: &Path, path: &Path) -> Reading {
     let mut reading = Reading {
         exists: path.is_dir(),
         registered: false,
         blocked_by: None,
-        stale_lock: false,
         changed: 0,
         unpushed: 0,
         head: String::new(),
-        branch: None,
         readable: false,
     };
     let Ok(porcelain) = git_out(project, &["worktree", "list", "--porcelain"]).await else { return reading };
@@ -592,10 +573,7 @@ async fn read_tree(project: &Path, path: &Path) -> Reading {
     let Some(record) = records.into_iter().find(|record| record.path == here) else { return reading };
     reading.registered = true;
     if let Some(lock) = &record.lock {
-        reading.stale_lock = stale_wain_lock(lock);
-        if !reading.stale_lock {
-            reading.blocked_by = Some(if lock.is_empty() { "locked".to_string() } else { lock.clone() });
-        }
+        reading.blocked_by = Some(if lock.is_empty() { "locked".to_string() } else { lock.clone() });
     }
     // Explicit, since a repo can set `status.showUntrackedFiles=no` and then a
     // tree full of the reader's files reads as spotless.
@@ -606,8 +584,7 @@ async fn read_tree(project: &Path, path: &Path) -> Reading {
         return reading;
     }
     reading.head = record.head;
-    reading.branch = record.branch;
-    let exclude = reading.branch.as_ref().map(|b| format!("--exclude={b}"));
+    let exclude = record.branch.as_ref().map(|b| format!("--exclude={b}"));
     let mut args = vec!["rev-list", "--count", reading.head.as_str(), "--not"];
     if let Some(ex) = exclude.as_deref() {
         args.push(ex);
@@ -947,8 +924,7 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
             if automatic {
                 anyhow::ensure!(cleanup_settings().await.auto, "Automatic cleanup is off");
             }
-            anyhow::ensure!(same_directory(worktree), "The worktree changed after the scan");
-            remove_checked_worktree(project, tree, &reading).await?;
+            remove_checked_worktree(project, worktree, &reading).await?;
         }
         CleanupKind::BuildCache => {
             anyhow::ensure!(path.file_name().and_then(|n| n.to_str()).is_some_and(|name| CACHE_DIRS.contains(&name)),
@@ -962,24 +938,49 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
     Ok(())
 }
 
-/// Git gets the last word on dirty files. Branch cleanup can't delete a newer tip.
-async fn remove_checked_worktree(project: &Path, tree: &Path, reading: &Reading) -> Result<()> {
-    let path = tree.to_str().ok_or_else(|| anyhow::anyhow!("The worktree path could not be read"))?;
-    if reading.stale_lock {
-        git_out(project, &["worktree", "unlock", "--", path]).await?;
-    }
+/// Holds the linked worktree's HEAD steady until Git finishes the removal.
+async fn remove_checked_worktree(project: &Path, worktree: &CleanupItem, reading: &Reading) -> Result<()> {
+    let path = worktree.path.as_str();
+    let tree = Path::new(path);
+    let head_path = git_out(tree, &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]).await?;
+    let _lock = HeadLock::acquire(Path::new(head_path.trim_end_matches(['\r', '\n'])))?;
     let head = git_out(tree, &["rev-parse", "--verify", "HEAD"]).await?;
     anyhow::ensure!(head.trim() == reading.head, "The checkout changed after the final check");
-    git_out(project, &["worktree", "remove", "--", path]).await?;
-    if let Some(branch) = reading.branch.as_deref() {
-        if let Ok(list) = git_out(project, &["worktree", "list", "--porcelain"]).await {
-            if !worktree_records(&list).iter().any(|record| record.branch.as_deref() == Some(branch)) {
-                let reference = format!("refs/heads/{branch}");
-                let _ = git_out(project, &["update-ref", "-d", &reference, &reading.head]).await;
-            }
+    anyhow::ensure!(same_directory(worktree), "The worktree changed after the scan");
+    git_out(project, &["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", path]).await?;
+    Ok(())
+}
+
+struct HeadLock {
+    path: PathBuf,
+    marker: String,
+}
+
+impl HeadLock {
+    fn acquire(head: &Path) -> Result<Self> {
+        anyhow::ensure!(head.is_absolute() && head.file_name().is_some_and(|name| name == "HEAD"),
+            "Git did not report an absolute HEAD path");
+        let path = head.with_extension("lock");
+        let marker = uuid::Uuid::now_v7().to_string();
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|error| anyhow::anyhow!("Could not lock the worktree's HEAD: {error}"))?;
+        let written = file.write_all(marker.as_bytes());
+        drop(file);
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+        Ok(Self { path, marker })
+    }
+}
+
+impl Drop for HeadLock {
+    fn drop(&mut self) {
+        // Git may have removed the entire admin directory with the worktree.
+        if std::fs::read_to_string(&self.path).is_ok_and(|contents| contents == self.marker) {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
-    Ok(())
 }
 
 /// Whether an index entry names this worktree, by path or by its recorded name
@@ -1264,8 +1265,9 @@ mod tests {
 
         let checked = read_tree(Path::new(&project), &tree).await;
         // A dirty file protects it again, however old.
+        run(&["config", "status.showUntrackedFiles", "no"]);
         std::fs::write(tree.join("new.txt"), "mine").unwrap();
-        assert!(remove_checked_worktree(&dir, &tree, &checked).await.is_err());
+        assert!(remove_checked_worktree(&dir, tree_row, &checked).await.is_err());
         assert_eq!(std::fs::read_to_string(tree.join("new.txt")).unwrap(), "mine");
         let rows = scan_tree(&project, "one", &at, &[], policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
@@ -1274,8 +1276,15 @@ mod tests {
 
         assert!(git_out(&tree, &["add", "new.txt"]).await.is_ok());
         assert!(git_out(&tree, &["commit", "-m", "new work"]).await.is_ok());
-        assert!(remove_checked_worktree(&dir, &tree, &checked).await.is_err());
+        assert!(remove_checked_worktree(&dir, tree_row, &checked).await.is_err());
         assert_eq!(std::fs::read_to_string(tree.join("new.txt")).unwrap(), "mine");
+
+        assert!(git_out(&tree, &["checkout", "--detach"]).await.is_ok());
+        let head = git_out(&tree, &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]).await.unwrap();
+        let lock = HeadLock::acquire(Path::new(head.trim())).unwrap();
+        assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "detached"]).await.is_err());
+        drop(lock);
+        assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "detached"]).await.is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

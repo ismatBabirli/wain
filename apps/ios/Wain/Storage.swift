@@ -670,7 +670,7 @@ private struct StorageMachine: View {
         Task {
             defer { working = false; reload(start: false) }
             do {
-                report = try await store.call(server, "clean_cleanup", args, as: CleanupReport.self)
+                report = try await store.call(server, "confirm_cleanup", args, as: CleanupReport.self)
                 selected.removeAll()
             } catch let failure { error = sentence(failure.localizedDescription) }
         }
