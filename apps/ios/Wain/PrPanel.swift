@@ -43,8 +43,11 @@ final class PrModel {
         do {
             if let key {
                 guard let item = store.items[key] else { return }
-                let status: WorkStatus = try await store.call(server, "work_status", ["cwd": .string(item.cwd)])
+                // Before the reads below, which can fail: the dismissal is on
+                // the index, and the sheet still has to offer it back then.
+                dismissed = item.dismissedPrs ?? []
                 cwd = item.cwd
+                let status: WorkStatus = try await store.call(server, "work_status", ["cwd": .string(item.cwd)])
                 branch = sessionBranch(branch: item.branch, worktreeName: item.worktreeName,
                                        worktreeRemoved: item.worktreeRemoved ?? false, observed: status.branch)
             }
@@ -219,11 +222,12 @@ struct PrSheet: View {
         }
         .presentationBackground(Theme.card)
         // The desktop's poll: quicker while GitHub is still working something out.
-        .task {
+        // Keyed on whether a visible PR is open: the loop exits when none is,
+        // and attaching one again restarts it rather than leaving the sheet
+        // with a single read until it is reopened.
+        .task(id: model.prs.contains(where: { $0.state == "OPEN" })) {
             while !Task.isCancelled {
                 await model.load(store)
-                // Nothing visible is open: the sheet's own open and pull-to-refresh
-                // are the reads left, not a poll for a PR the reader put away.
                 guard model.prs.contains(where: { $0.state == "OPEN" }) else { break }
                 try? await Task.sleep(for: .seconds(model.prs.contains(where: \.settling) ? 15 : 60))
             }

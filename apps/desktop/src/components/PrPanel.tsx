@@ -83,8 +83,9 @@ type PrPanelProps = PrData & {
   /// Pull requests put away from this session (#376), newest last. The page
   /// has none: a dismissal belongs to a session, not to a repo.
   dismissed?: DismissedPr[];
-  /// Puts one away, or brings one back. Both write the session's index entry.
-  onDismiss?: (pr: PullRequest) => void;
+  /// Puts one away, answering whether the write landed. Both write the
+  /// session's index entry.
+  onDismiss?: (pr: PullRequest) => Promise<boolean>;
   onRestore?: (url: string) => void;
 };
 
@@ -145,8 +146,11 @@ export default function PrPanel({
   const [notice, setNotice] = useState<{ pr: DismissedPr; sessionId: string | null } | null>(null);
   const shownNotice = notice && notice.sessionId === sessionId ? notice.pr : null;
 
-  const dismiss = (pr: PullRequest) => {
-    onDismiss?.(pr);
+  const dismiss = async (pr: PullRequest) => {
+    // Undo only for a confirmed dismissal: offered while the write is in
+    // flight it would stand in front of one that failed, and race one that
+    // has not landed yet.
+    if (!(await onDismiss?.(pr))) return;
     setNotice({ pr: { url: pr.url, number: pr.number, title: pr.title }, sessionId });
   };
 
@@ -187,10 +191,32 @@ export default function PrPanel({
   // refresh that failed against rows already on screen is reported under the
   // header instead, where it can't hide what it failed to update.
   if (!prs.length && (error?.kind === "no_cli" || error?.kind === "not_authenticated")) {
-    return pane(<MissingCli kind={error.kind} cwd={cwd} loading={loading} refresh={refresh} />);
+    return pane(
+      <>
+        <MissingCli kind={error.kind} cwd={cwd} loading={loading} refresh={refresh} />
+        {/* Setting `gh` up is about the GitHub read; the restore only needs the
+            session index, so it stays reachable while that is broken. */}
+        {dismissed.length > 0 && (
+          <div className="flex justify-center pb-4">
+            <AttachPrMenu dismissed={dismissed} onRestore={onRestore} labelled />
+          </div>
+        )}
+      </>,
+    );
   }
   if (!prs.length && error) {
-    return pane(<Empty tone="error">{UNAVAILABLE[error.kind] || errorText(error)}</Empty>);
+    // The error is about the GitHub read; a dismissal and its restore live on
+    // the session index, so the way back is offered even when that read fails.
+    return pane(
+      <>
+        <Empty tone="error">{UNAVAILABLE[error.kind] || errorText(error)}</Empty>
+        {dismissed.length > 0 && (
+          <div className="flex justify-center pb-4">
+            <AttachPrMenu dismissed={dismissed} onRestore={onRestore} labelled />
+          </div>
+        )}
+      </>,
+    );
   }
   if (!prs.length && loading) return pane(<Empty>Looking for a pull request…</Empty>);
   if (!prs.length && !dismissed.length) {

@@ -167,6 +167,9 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
     override suspend fun load(store: Store) {
         val item = store.items[key] ?: return
         val gen = ++generation
+        // Before the reads below, which can fail: the dismissal is on the index,
+        // and the sheet still has to offer it back then.
+        dismissed = item.dismissedPrs
         try {
             val status = decodeOrNull<WorkStatus>(store.call(key.server, "work_status", jsonOf("cwd" to item.cwd)))
             val branch = sessionBranch(item.branch, item.worktreeName, item.worktreeRemoved ?: false, status?.branch)
@@ -176,7 +179,6 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
             }
             val read = decodeList<PullRequest>(store.call(key.server, "prs_for_branch", jsonOf("cwd" to item.cwd, "branch" to branch)))
             if (gen != generation) return
-            dismissed = item.dismissedPrs
             val hidden = dismissed.map { it.url }.toSet()
             this.branch = branch
             this.prs = read.filter { it.url !in hidden }
@@ -191,17 +193,19 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
 
     /** Puts one PR away from this session's view, or brings it back: the server writes the index entry, and GitHub is untouched. */
     fun dismiss(store: Store, pr: PullRequest) {
-        notice = DismissedPr(pr.url, pr.number, pr.title)
-        write(store, "dismiss_pr", mapOf("url" to pr.url, "number" to pr.number, "title" to pr.title))
+        write(store, "dismiss_pr", mapOf("url" to pr.url, "number" to pr.number, "title" to pr.title)) {
+            notice = DismissedPr(pr.url, pr.number, pr.title)
+        }
     }
 
     fun restore(store: Store, url: String) {
-        if (notice?.url == url) notice = null
-        write(store, "restore_pr", mapOf("url" to url))
+        write(store, "restore_pr", mapOf("url" to url)) {
+            if (notice?.url == url) notice = null
+        }
     }
 
     /** The answer is the whole list, so the row is updated from it rather than guessed at. */
-    private fun write(store: Store, cmd: String, args: Map<String, Any?>) {
+    private fun write(store: Store, cmd: String, args: Map<String, Any?>, onLanded: () -> Unit = {}) {
         acting = true
         actionError = null
         store.scope.launch {
@@ -216,6 +220,9 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
                 // saying it was dismissed.
                 val hidden = list.map { it.url }.toSet()
                 prs = prs.filter { it.url !in hidden }
+                // Undo only for a confirmed dismissal, never in front of one
+                // that failed or is still in flight.
+                onLanded()
             } catch (e: CancellationException) {
                 acting = false
                 throw e
@@ -257,11 +264,12 @@ fun PrButton(key: SessionKey) {
 private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
     val store = LocalStore.current
     // The desktop's poll: quicker while GitHub is still working something out.
-    LaunchedEffect(model) {
+    // Keyed on whether a visible PR is open: the loop exits when none is, and
+    // attaching one again restarts it rather than leaving one read until the
+    // sheet is reopened.
+    LaunchedEffect(model, model.prs.any { it.state == "OPEN" }) {
         while (true) {
             model.load(store)
-            // Nothing visible is open: the sheet's own open and pull-to-refresh
-            // are the reads left, not a poll for a PR the reader put away.
             if (model.prs.none { it.state == "OPEN" }) break
             delay(if (model.prs.any { it.settling }) 15_000 else 60_000)
         }

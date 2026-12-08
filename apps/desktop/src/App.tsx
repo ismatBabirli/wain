@@ -5278,9 +5278,14 @@ function App() {
                 {...pullRequests}
                 dismissed={selectedSession?.dismissedPrs ?? []}
                 sessionId={selectedSessionId}
-                onDismiss={(pr) => {
+                onDismiss={async (pr) => {
                   const id = selectedSession?.sessionId;
-                  if (id) void dismissPr(id, pr);
+                  if (!id) return false;
+                  // Pinned like a merge: dismissing the last open PR would
+                  // otherwise flip the default to Changes and hide the Undo
+                  // notice under it.
+                  setPanelTab("pr");
+                  return await dismissPr(id, pr);
                 }}
                 onRestore={(url) => {
                   const id = selectedSession?.sessionId;

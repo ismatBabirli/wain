@@ -2163,7 +2163,12 @@ const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
 
 // Puts one PR away from this session's view. The branch keeps it and GitHub is
 // untouched, so detection still finds it and a restore brings it straight back.
-const dismissPr = async (sessionId: string, pr: Pick<PullRequest, "url" | "number" | "title">) => {
+// Answers whether the write landed: the Undo offer must not stand in front of
+// a failed one.
+const dismissPr = async (
+  sessionId: string,
+  pr: Pick<PullRequest, "url" | "number" | "title">,
+): Promise<boolean> => {
   const fail = failUnlessLeft();
   try {
     applyDismissedPrs(
@@ -2175,8 +2180,10 @@ const dismissPr = async (sessionId: string, pr: Pick<PullRequest, "url" | "numbe
         title: pr.title,
       }),
     );
+    return true;
   } catch (e) {
     fail(e);
+    return false;
   }
 };
 
