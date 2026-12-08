@@ -24,7 +24,7 @@ pub(crate) mod prewarm;
 use crate::events::{AgentEventPayload, ApprovalPolicy};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
-use crate::harness::rpc::BeforeWrite;
+use crate::harness::rpc::WriteJournal;
 use crate::harness::{read_stderr, record_failure, Harness::Fx};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
@@ -1029,7 +1029,7 @@ pub async fn set_fast(session: &FxSession, fast: bool) -> Result<()> {
 /// away, and the read loop settles it on the id kept here. A prompt refused
 /// outright still answers on that id, as an error, which the reader draws as
 /// a failed turn.
-pub async fn start_turn(session: &FxSession, text: &str, before_write: Option<BeforeWrite>) -> Result<()> {
+pub async fn start_turn(session: &FxSession, text: &str, journal: Option<WriteJournal>) -> Result<()> {
     session.client.request_tracked(
         "session/prompt",
         json!({
@@ -1037,7 +1037,7 @@ pub async fn start_turn(session: &FxSession, text: &str, before_write: Option<Be
             "prompt": [{"type": "text", "text": text}],
         }),
         &session.prompt_id,
-        before_write,
+        journal,
     ).await
 }
 

@@ -21,7 +21,7 @@ use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Duration;
 
-use crate::harness::rpc::{spawn_writer, BeforeWrite, Outbound, Pending};
+use crate::harness::rpc::{spawn_writer, WriteJournal, Outbound, Pending};
 
 
 /// How long any request may go unanswered before it is given up on.
@@ -92,7 +92,7 @@ pub struct RpcClient {
 
 struct DetachedRequest {
     id: i64,
-    ready: Option<oneshot::Receiver<Result<()>>>,
+    written: Option<oneshot::Receiver<Result<()>>>,
 }
 
 impl RpcClient {
@@ -129,16 +129,16 @@ impl RpcClient {
         method: &str,
         params: Value,
         prompt_id: &Mutex<Option<i64>>,
-        before_write: Option<BeforeWrite>,
+        journal: Option<WriteJournal>,
     ) -> Result<()> {
-        let DetachedRequest { id, ready } = {
+        let DetachedRequest { id, written } = {
             let mut running = prompt_id.lock().expect("prompt id poisoned");
-            let request = self.request_detached_preparing(method, params, before_write)?;
+            let request = self.request_detached_preparing(method, params, journal)?;
             *running = Some(request.id);
             request
         };
-        let Some(ready) = ready else { return Ok(()) };
-        let result = ready.await.context("the agent's input pipe is closed").and_then(|result| result);
+        let Some(written) = written else { return Ok(()) };
+        let result = written.await.context("the agent's input pipe is closed").and_then(|result| result);
         if result.is_err() {
             let mut running = prompt_id.lock().expect("prompt id poisoned");
             if *running == Some(id) {
@@ -153,23 +153,23 @@ impl RpcClient {
         &self,
         method: &str,
         params: Value,
-        before_write: Option<BeforeWrite>,
+        journal: Option<WriteJournal>,
     ) -> Result<DetachedRequest> {
         let id = self.next_id.fetch_add(1, Relaxed);
         let value = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let ready = if let Some(before_write) = before_write {
-            let (send_ready, ready) = oneshot::channel();
+        let written = if let Some(journal) = journal {
+            let (send_written, written) = oneshot::channel();
             self.send_outbound(Outbound::PreparedLine {
                 line: serde_json::to_string(&value)?,
-                before_write,
-                ready: send_ready,
+                journal,
+                written: send_written,
             })?;
-            Some(ready)
+            Some(written)
         } else {
             self.send(&value)?;
             None
         };
-        Ok(DetachedRequest { id, ready })
+        Ok(DetachedRequest { id, written })
     }
 
     /// Hands the child an EOF. Every later write is refused by the writer

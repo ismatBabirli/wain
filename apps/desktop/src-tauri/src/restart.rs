@@ -341,6 +341,8 @@ struct CutTurn {
     call: Option<String>,
     /// The newest prompt, where the reader or a relay wrote it.
     asked: Option<String>,
+    /// The messages joined into the request that opened this turn, oldest first.
+    queued_batch: Vec<String>,
     /// Prompts it was handed mid-turn and never read (#165).
     unread: Vec<String>,
 }
@@ -365,7 +367,12 @@ fn words(harness: Harness, cut: &Cut, turn: &CutTurn) -> String {
     }
     // fx killed outright may not have written the prompt it was working on to
     // its own history (harness/fx/fixtures/README.md), so it is said again.
-    if let (Harness::Fx, Some(asked)) = (harness, asked) {
+    if !turn.queued_batch.is_empty() {
+        text += "In case your history lost it, these are the messages you were working on, in order:\n\n";
+        for message in &turn.queued_batch {
+            text += &format!("<message>\n{message}\n</message>\n\n");
+        }
+    } else if let (Harness::Fx, Some(asked)) = (harness, asked) {
         text += &format!("In case your history lost it, the message you were working on was:\n\n<message>\n{asked}\n</message>\n\n");
     }
     // fx takes none mid-turn: its prompts wait in Wain's queue for the turn's end.
@@ -385,8 +392,70 @@ fn words(harness: Harness, cut: &Cut, turn: &CutTurn) -> String {
 /// What the newest turn was doing when it was cut.
 async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> CutTurn {
     let at = parse(&cut.at);
+    if matches!(item.harness, Harness::Fx | Harness::OpenCode) {
+        match queued_turn_at_cut(item, at).await {
+            Ok(Some(turn)) => return turn,
+            Ok(None) => {}
+            Err(err) => eprintln!("[restart] {}: {err:#}", item.session_id),
+        }
+    }
     let found = store::find_newest(&item.session_id, |events| cut_turn(events, &item.cwd, at));
     found.await.ok().flatten().unwrap_or_default()
+}
+
+/// Reconstructs the interrupted RPC batch and any later activity without borrowing prompts from older sends.
+async fn queued_turn_at_cut(item: &SessionIndexItem, cut: Option<DateTime<Utc>>) -> Result<Option<CutTurn>> {
+    use AgentEventPayload as P;
+    let mut failed = HashSet::new();
+    let mut after = Vec::new();
+    let found = store::find_newest(&item.session_id, |events| {
+        for e in events.iter().rev().filter(|e| e.subagent.is_none()) {
+            if let P::QueuedTurnHandoffFailed { handoff_id } = &e.payload {
+                failed.insert(handoff_id.clone());
+            }
+            if !before_cut(e, cut) {
+                continue;
+            }
+            match &e.payload {
+                P::TurnCompleted { .. } | P::RestartCut { .. } => return Some(None),
+                P::QueuedTurnHandoff { message_ids } if !failed.contains(&e.id) => {
+                    return Some((!message_ids.is_empty()).then(|| message_ids.clone()));
+                }
+                P::ToolCallStarted { .. } | P::ToolCallCompleted { .. } | P::UserMessage { queued: false, .. } => {
+                    after.push(e.clone());
+                }
+                _ => {}
+            }
+        }
+        None
+    }).await?.flatten();
+    let Some(ids) = found else { return Ok(None) };
+
+    let mut remaining: HashSet<_> = ids.iter().map(String::as_str).collect();
+    let mut prompts = HashMap::new();
+    store::find_newest(&item.session_id, |events| {
+        for e in events {
+            if let P::UserMessage { text, kickoff, queued: true, .. } = &e.payload {
+                if e.subagent.is_none() && remaining.remove(e.id.as_str()) && !kickoff {
+                    prompts.insert(e.id.clone(), text.clone());
+                }
+            }
+        }
+        remaining.is_empty().then_some(())
+    }).await?;
+
+    after.reverse();
+    let (call, unread) = cut_activity(&after, &item.cwd, cut, None);
+    Ok(Some(CutTurn {
+        call,
+        asked: None,
+        queued_batch: ids.into_iter().filter_map(|id| prompts.remove(&id)).collect(),
+        unread,
+    }))
+}
+
+fn before_cut(event: &AgentEvent, cut: Option<DateTime<Utc>>) -> bool {
+    cut.zip(parse(&event.ts)).is_none_or(|(cut, ts)| ts < cut)
 }
 
 /// [`last_turn`] over one page of the log, oldest first; `None` where the page
@@ -397,8 +466,6 @@ async fn last_turn(item: &SessionIndexItem, cut: &Cut) -> CutTurn {
 /// own doing: a graceful one kills the running call before its agent goes.
 fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Option<CutTurn> {
     use AgentEventPayload as P;
-    let main = |e: &&AgentEvent| e.subagent.is_none();
-    let before = |e: &AgentEvent| cut.zip(parse(&e.ts)).is_none_or(|(cut, ts)| ts < cut);
     let prompt = |e: &AgentEvent| e.subagent.is_none() && matches!(e.payload, P::UserMessage { .. });
     let newest = events.iter().rposition(prompt)?;
     // A page holding mid-turn prompts alone starts its turn at its first.
@@ -408,10 +475,29 @@ fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Opt
         .or_else(|| events.iter().position(prompt))?;
     let from = events
         .iter()
-        .rposition(|e| e.subagent.is_none() && before(e) && matches!(e.payload, P::TurnCompleted { .. }))
+        .rposition(|e| e.subagent.is_none() && before_cut(e, cut) && matches!(e.payload, P::TurnCompleted { .. }))
         .filter(|&end| end > at)
         .unwrap_or(at);
     let after = &events[from + 1..];
+    let asked = match &events[newest].payload {
+        P::UserMessage { text, kickoff: false, .. } => Some(text.clone()),
+        _ => None,
+    };
+    let opener = (from != at).then(|| after.iter().position(prompt)).flatten();
+    let (call, unread) = cut_activity(after, cwd, cut, opener);
+    Some(CutTurn { call, asked, unread, ..Default::default() })
+}
+
+/// The tool a restart cut and the later prompts still waiting to be read.
+fn cut_activity(
+    after: &[AgentEvent],
+    cwd: &str,
+    cut: Option<DateTime<Utc>>,
+    opener: Option<usize>,
+) -> (Option<String>, Vec<String>) {
+    use AgentEventPayload as P;
+    let main = |e: &&AgentEvent| e.subagent.is_none();
+    let before = |e: &AgentEvent| before_cut(e, cut);
     let done: HashSet<&str> = after
         .iter()
         .filter(|e| before(e))
@@ -427,15 +513,9 @@ fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Opt
         }
         _ => None,
     });
-    let asked = match &events[newest].payload {
-        P::UserMessage { text, kickoff: false, .. } => Some(text.clone()),
-        _ => None,
-    };
     // An agent takes a prompt sent mid-turn in at its next tool result, so one
-    // sent after the last result the cut let through was never read. A turn
-    // the flush opened after a turn end was opened by the first it sent.
+    // sent after the last result the cut let through was never read.
     let read = after.iter().rposition(|e| main(&e) && before(e) && matches!(e.payload, P::ToolCallCompleted { .. }));
-    let opener = (from != at).then(|| after.iter().position(prompt)).flatten();
     let unread = after
         .iter()
         .enumerate()
@@ -445,7 +525,7 @@ fn cut_turn(events: &[AgentEvent], cwd: &str, cut: Option<DateTime<Utc>>) -> Opt
             _ => None,
         })
         .collect();
-    Some(CutTurn { call, asked, unread })
+    (call, unread)
 }
 
 /// The subagents a crash left out, off the newest task set the log holds:
@@ -748,7 +828,7 @@ mod tests {
     #[test]
     fn the_resume_names_the_call_the_subagents_and_restates_for_fx() {
         let cut = Cut { cause: CutCause::Update, subagents: vec!["Review the diff".into()], at: now() };
-        let turn = CutTurn { call: Some("ran git push".into()), asked: Some("ship it".into()), unread: vec![] };
+        let turn = CutTurn { call: Some("ran git push".into()), asked: Some("ship it".into()), ..Default::default() };
         let text = words(Harness::Fx, &cut, &turn);
         assert!(text.starts_with("[Wain: Wain's server restarted for an update and cut your last turn off."));
         assert!(text.contains("The call running at the cut was `ran git push`, and the restart stopped it."));

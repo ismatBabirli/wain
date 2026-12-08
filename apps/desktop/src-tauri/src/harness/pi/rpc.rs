@@ -17,7 +17,7 @@
 //! naming it because the day someone reaches for a "smarter" reader is the day
 //! this breaks silently.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;

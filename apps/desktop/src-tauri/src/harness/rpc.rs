@@ -24,8 +24,13 @@ use tokio::{
     time::Duration,
 };
 
-/// A check or log write the writer must finish successfully before it sends a line.
-pub type BeforeWrite = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+type WriteLog = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// A recoverable send records its intent before writing and cancels it on a known failure.
+pub struct WriteJournal {
+    pub prepare: WriteLog,
+    pub cancel: WriteLog,
+}
 
 /// What the writer task accepts.
 ///
@@ -36,8 +41,8 @@ pub enum Outbound {
     Line(String),
     PreparedLine {
         line: String,
-        before_write: BeforeWrite,
-        ready: oneshot::Sender<Result<()>>,
+        journal: WriteJournal,
+        written: oneshot::Sender<Result<()>>,
     },
     Close,
 }
@@ -54,32 +59,40 @@ pub fn spawn_writer(mut stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
 
     tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
-            let line = match message {
-                Outbound::Line(line) => line,
-                Outbound::PreparedLine { line, before_write, ready } => {
-                    let result = before_write.await;
-                    let accepted = result.is_ok();
-                    let _ = ready.send(result);
-                    if !accepted {
+            match message {
+                Outbound::Line(line) => {
+                    if write_line(&mut stdin, &line).await.is_err() {
+                        break;
+                    }
+                }
+                Outbound::PreparedLine { line, journal, written } => {
+                    if let Err(error) = journal.prepare.await {
+                        let _ = written.send(Err(error));
                         continue;
                     }
-                    line
+                    if let Err(error) = write_line(&mut stdin, &line).await {
+                        let error = anyhow::Error::new(error).context("writing to the agent's input pipe failed");
+                        let error = match journal.cancel.await {
+                            Ok(()) => error,
+                            Err(cancel) => error.context(format!("could not cancel the queued handoff in the log: {cancel:#}")),
+                        };
+                        let _ = written.send(Err(error));
+                        break;
+                    }
+                    let _ = written.send(Ok(()));
                 }
                 Outbound::Close => break,
-            };
-
-            if stdin.write_all(line.as_bytes()).await.is_err()
-                || stdin.write_all(b"\n").await.is_err()
-                || stdin.flush().await.is_err()
-            {
-                // The child is gone. The read loop sees the same thing and is
-                // what reports it; there is nothing useful to say twice.
-                break;
             }
         }
     });
 
     tx
+}
+
+async fn write_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await
 }
 
 /// The requests waiting on an answer, keyed by whatever id the harness mints.

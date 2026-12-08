@@ -80,8 +80,13 @@ pub enum AgentEventPayload {
     /// A turn is not the same as a prompt: the agent opens one for itself when
     /// an async subagent reports back.
     TurnStarted(SessionInfo),
-    /// The RPC writer accepted a queued prompt before the harness reported a turn start.
-    QueuedTurnHandoff,
+    /// The queued prompt's log entries, in the order the RPC writer will send them.
+    QueuedTurnHandoff {
+        #[serde(default)]
+        message_ids: Vec<String>,
+    },
+    /// A known pipe failure canceled the writer's intent to send this batch.
+    QueuedTurnHandoffFailed { handoff_id: String },
     /// Not a session terminator — one arrives per completed turn.
     TurnCompleted {
         status: TurnStatus,

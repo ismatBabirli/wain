@@ -2117,10 +2117,11 @@ async fn last_turn_boundary(path: &Path) -> Result<Option<TurnBoundary>> {
     };
     let end = file.metadata().await?.len();
     let found = read_back_bytes(&mut file, end, 16 * 1024, |buf, at_top| {
-        newest_line(buf, at_top, |_, line| turn_boundary(line).is_some()).map(|(at, _)| at)
+        let mut failed = HashSet::new();
+        newest_line(buf, at_top, |_, line| turn_boundary(line, &mut failed).is_some()).map(|(at, _)| at)
     }).await?;
     Ok(found
-        .and_then(|(buf, _)| buf.split(|&byte| byte == b'\n').next().and_then(turn_boundary)))
+        .and_then(|(buf, _)| turn_boundary(buf.split(|&byte| byte == b'\n').next()?, &mut HashSet::new())))
 }
 
 /// The result of a main-thread turn. Child results and transcript chatter do not close it.
@@ -2133,11 +2134,12 @@ pub fn completed_turn(payload: &AgentEventPayload) -> Option<bool> {
     }
 }
 
-fn turn_boundary(line: &[u8]) -> Option<TurnBoundary> {
+/// While scanning backward, canceled sends leave the earlier turn's boundary in force.
+fn turn_boundary(line: &[u8], failed: &mut HashSet<String>) -> Option<TurnBoundary> {
     if opens_turn(line) {
         return Some(TurnBoundary::Open);
     }
-    if ![b"\"turn_completed\"".as_slice(), b"\"turn_started\"", b"\"queued_turn_handoff\"", b"\"restart_cut\""]
+    if ![b"\"turn_completed\"".as_slice(), b"\"turn_started\"", b"\"queued_turn_handoff\"", b"\"queued_turn_handoff_failed\"", b"\"restart_cut\""]
         .iter()
         .any(|needle| line.windows(needle.len()).any(|part| part == *needle))
     {
@@ -2145,9 +2147,14 @@ fn turn_boundary(line: &[u8]) -> Option<TurnBoundary> {
     }
     let event = parse_line::<AgentEvent>(line).filter(|e| e.subagent.is_none())?;
     match event.payload {
-        AgentEventPayload::TurnStarted(_)
-        | AgentEventPayload::QueuedTurnHandoff
-        | AgentEventPayload::RestartCut { .. } => Some(TurnBoundary::Open),
+        AgentEventPayload::QueuedTurnHandoffFailed { handoff_id } => {
+            failed.insert(handoff_id);
+            None
+        }
+        AgentEventPayload::QueuedTurnHandoff { .. } => {
+            (!failed.contains(&event.id)).then_some(TurnBoundary::Open)
+        }
+        AgentEventPayload::TurnStarted(_) | AgentEventPayload::RestartCut { .. } => Some(TurnBoundary::Open),
         payload => completed_turn(&payload).map(TurnBoundary::Closed),
     }
 }
@@ -2660,7 +2667,7 @@ fn unlinked(text: &str) -> String {
 
 /// What `find` picks out of a session's log, read back from the end a few
 /// turns at a time, so a long log is parsed only as far back as the answer.
-pub async fn find_newest<T>(session_id: &str, find: impl Fn(&[AgentEvent]) -> Option<T>) -> Result<Option<T>> {
+pub async fn find_newest<T>(session_id: &str, mut find: impl FnMut(&[AgentEvent]) -> Option<T>) -> Result<Option<T>> {
     let mut end = None;
     loop {
         let page = read_session_page(session_id, end, 8).await?;
@@ -3671,9 +3678,15 @@ mod tests {
         let child = line(result("success"), Some(serde_json::json!({"id": "child"})));
         let prompt = line(serde_json::json!({"type": "user_message", "text": "Next"}), None);
         let queued = line(serde_json::json!({"type": "user_message", "text": "Later", "queued": true}), None);
+        let offered = line(serde_json::json!({"type": "queued_turn_handoff"}), None);
+        let sent = offered.replace("\"id\":\"event\"", "\"id\":\"different-handoff\"");
+        let canceled = line(serde_json::json!({"type": "queued_turn_handoff_failed", "handoffId": "event"}), None);
         assert_eq!(last_turn_boundary(&path).await.unwrap(), None);
         for (lines, expected) in [
             (vec![&success, &queued], Some(TurnBoundary::Closed(true))),
+            (vec![&success, &queued, &offered, &canceled], Some(TurnBoundary::Closed(true))),
+            (vec![&failure, &queued, &offered, &canceled], Some(TurnBoundary::Closed(false))),
+            (vec![&success, &offered, &canceled, &queued, &sent], Some(TurnBoundary::Open)),
             (vec![&success, &failure, &child], Some(TurnBoundary::Closed(false))),
             (vec![&success, &interrupted], Some(TurnBoundary::Closed(false))),
             (vec![&success, &prompt, &child], Some(TurnBoundary::Open)),

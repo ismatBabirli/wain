@@ -37,7 +37,7 @@ use crate::events::{AgentEventPayload, ApprovalPolicy, PermissionBehavior};
 use crate::harness::acp::{self, PermissionChoice};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions, PendingRequest, Reply};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
-use crate::harness::rpc::BeforeWrite;
+use crate::harness::rpc::WriteJournal;
 use crate::harness::{read_stderr, record_failure, Harness::OpenCode};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
@@ -72,6 +72,19 @@ pub struct OpenCodeSession {
     /// `_session/steering`, which OpenCode 2 advertises on `initialize`. 1
     /// does not, and queues to the turn's end.
     pub steers: bool,
+}
+
+#[cfg(all(test, unix))]
+impl OpenCodeSession {
+    /// Puts an OpenCode fixture behind the real RPC writer.
+    pub(crate) fn with_test_writer(stdin: tokio::process::ChildStdin) -> Self {
+        Self {
+            client: RpcClient::new(stdin),
+            id: "agent-session".into(),
+            prompt_id: Default::default(),
+            steers: false,
+        }
+    }
 }
 
 /// Spawns a session's `opencode acp`, handshakes it, opens or resumes its
@@ -582,7 +595,7 @@ pub async fn start_turn(
     session: &OpenCodeSession,
     text: &str,
     images: &[PreparedImage],
-    before_write: Option<BeforeWrite>,
+    journal: Option<WriteJournal>,
 ) -> Result<()> {
     let prompt = prompt_blocks(text, images);
 
@@ -590,7 +603,7 @@ pub async fn start_turn(
         "session/prompt",
         json!({"sessionId": session.id, "prompt": prompt}),
         &session.prompt_id,
-        before_write,
+        journal,
     ).await
 }
 
