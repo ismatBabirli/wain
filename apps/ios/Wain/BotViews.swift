@@ -53,7 +53,7 @@ struct BotListRow: View {
         HStack(spacing: Theme.Space.m) {
             BotFace(bot: bot, size: 44)
                 .overlay(alignment: .bottomTrailing) { attention.badge }
-                .overlay {
+                .background {
                     if showsWork { BotWorkingBar(working: attention.working) }
                 }
             VStack(alignment: .leading, spacing: 2) {

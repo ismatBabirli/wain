@@ -2037,6 +2037,7 @@ body.session-drag * {
   width: 10px;
   height: 2px;
   border-radius: 1px;
+  transform-origin: center 21px;
   background: #414952;
   opacity: 0;
 }

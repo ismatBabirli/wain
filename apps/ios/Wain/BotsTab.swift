@@ -275,6 +275,9 @@ private struct BotStripFace: View {
             .overlay(alignment: .bottomTrailing) { attention.badge }
             .frame(width: slot, height: slot)
             .background {
+                if active { BotWorkingBar(working: attention.working) }
+            }
+            .background {
                 if !reduceMotion {
                     RoundedRectangle(cornerRadius: Theme.Radius.md)
                         .fill(Theme.hairline)
@@ -284,11 +287,6 @@ private struct BotStripFace: View {
                             MoveKeyframe(1.0)
                             LinearKeyframe(0.0, duration: 0.16)
                         }
-                }
-            }
-            .overlay {
-                if active {
-                    BotWorkingBar(working: attention.working)
                 }
             }
             .onChange(of: attention.asking || !attention.unread ? 0 : max(1, attention.replies)) { old, new in
@@ -306,57 +304,59 @@ struct BotWorkingBar: View {
 
     private enum Phase {
         case idle, steady
-        case pulse(since: TimeInterval, from: Double)
-        case fade(since: TimeInterval, from: Double)
+        case orbit(since: TimeInterval, opacity: Double, angle: Double)
+        case fade(since: TimeInterval, opacity: Double, angle: Double)
 
         var animates: Bool {
             switch self {
             case .idle, .steady: false
-            case .pulse, .fade: true
+            case .orbit, .fade: true
             }
         }
     }
 
     var body: some View {
         TimelineView(.animation(paused: reduceMotion || !phase.animates)) { _ in
+            let marker = reduceMotion ? (opacity: working ? 1.0 : 0.0, angle: 0.0) : sample(at: ProcessInfo.processInfo.systemUptime)
             Capsule()
                 .fill(colorScheme == .dark ? Color(red: 208 / 255, green: 215 / 255, blue: 222 / 255)
                       : Color(red: 65 / 255, green: 73 / 255, blue: 82 / 255))
                 .frame(width: 10, height: 2)
-                .opacity(reduceMotion ? (working ? 1 : 0) : opacity(at: ProcessInfo.processInfo.systemUptime))
+                .offset(y: -25)
+                .rotationEffect(.degrees(marker.angle))
+                .opacity(marker.opacity)
         }
-        .offset(y: -25)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .task(id: [working, reduceMotion]) {
             let now = ProcessInfo.processInfo.systemUptime
-            let current = opacity(at: now)
+            let current = sample(at: now)
             if reduceMotion {
                 phase = working ? .steady : .idle
             } else if working {
-                phase = .pulse(since: current == 1 ? now - 2.12 : now, from: current)
-            } else if current > 0 {
-                phase = .fade(since: now, from: current)
+                phase = .orbit(since: now, opacity: current.opacity, angle: current.angle)
+            } else if current.opacity > 0 {
+                phase = .fade(since: now, opacity: current.opacity, angle: current.angle)
                 try? await Task.sleep(for: .milliseconds(120))
                 if !Task.isCancelled { phase = .idle }
             }
         }
     }
 
-    /// Sample the same curve for display and for an interrupted fade.
-    private func opacity(at time: TimeInterval) -> Double {
+    /// Freeze the marker where it was when the turn ended.
+    private func sample(at time: TimeInterval) -> (opacity: Double, angle: Double) {
         switch phase {
-        case .idle: return 0
-        case .steady: return 1
-        case let .fade(since, from):
-            return from * (1 - UnitCurve.easeIn.value(at: min(1, (time - since) / 0.12)))
-        case let .pulse(since, from):
+        case .idle: return (0, 0)
+        case .steady: return (1, 0)
+        case let .fade(since, opacity, angle):
+            return (opacity * (1 - UnitCurve.easeIn.value(at: min(1, (time - since) / 0.12))), angle)
+        case let .orbit(since, opacity, angle):
             let elapsed = time - since
             if elapsed < 0.12 {
-                return from + (0.78 - from) * UnitCurve.easeOut.value(at: elapsed / 0.12)
+                return (opacity + (0.78 - opacity) * UnitCurve.easeOut.value(at: elapsed / 0.12), angle)
             }
-            let half = (elapsed - 0.12).truncatingRemainder(dividingBy: 4) / 2
-            return 0.78 + 0.22 * UnitCurve.easeInOut.value(at: 1 - abs(half - 1))
+            let degrees = angle + (elapsed - 0.12) * 90
+            return (0.78, degrees.truncatingRemainder(dividingBy: 360))
         }
     }
 }

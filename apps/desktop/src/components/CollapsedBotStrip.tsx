@@ -104,6 +104,7 @@ export function CollapsedBotStrip({ strip, disclosure, children }: {
 /// Animates a visual copy of the outgoing rows while the real rows commit their final layout.
 export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, duration: number) {
   const copy = current.cloneNode(true) as HTMLElement;
+  for (const marker of copy.querySelectorAll(".bot-strip-working")) marker.remove();
   for (const element of copy.querySelectorAll("[id], [data-bot-slot]")) {
     element.removeAttribute("id");
     element.removeAttribute("data-bot-slot");
@@ -116,7 +117,7 @@ export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, durati
   current.animate([{ opacity: 0 }, { opacity: 1 }], { duration });
 }
 
-/// The exit fade starts at the opacity the reader was seeing when work stopped.
+/// Only the marker rotates so the face and its badge stay easy to recognize.
 export function BotWorkingBar({ working }: { working: boolean }) {
   const bar = useRef<HTMLSpanElement>(null);
 
@@ -130,21 +131,24 @@ export function BotWorkingBar({ working }: { working: boolean }) {
     const element = bar.current!;
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     const update = () => {
-      const opacity = Number(getComputedStyle(element).opacity);
-      const resumeFromPeak = working && opacity === 1;
+      const style = getComputedStyle(element);
+      const opacity = Number(style.opacity);
+      const matrix = opacity !== 0 && style.transform !== "none" ? new DOMMatrixReadOnly(style.transform) : null;
+      const angle = matrix ? Math.atan2(matrix.b, matrix.a) * 180 / Math.PI : 0;
       for (const animation of element.getAnimations()) animation.cancel();
-      element.style.opacity = working && (reduced.matches || resumeFromPeak) ? "1" : "0";
+      element.style.transform = reduced.matches ? "" : `rotate(${angle}deg)`;
+      element.style.opacity = reduced.matches && working ? "1" : "0";
       if (reduced.matches || (!working && opacity === 0)) return;
 
-      if (!resumeFromPeak) element.animate([{ opacity }, { opacity: working ? 0.78 : 0 }], {
+      element.animate([{ opacity }, { opacity: working ? 0.78 : 0 }], {
         duration: 120,
         easing: working ? "ease-out" : "ease-in",
         fill: working ? "forwards" : "none",
       });
-      if (working) element.animate([{ opacity: 0.78 }, { opacity: 1 }], {
-        delay: resumeFromPeak ? 0 : 120,
-        duration: 2000, easing: "ease-in-out", direction: resumeFromPeak ? "alternate-reverse" : "alternate", iterations: Infinity,
-      });
+      if (working) element.animate(
+        [{ transform: `rotate(${angle}deg)` }, { transform: `rotate(${angle + 360}deg)` }],
+        { delay: 120, duration: 4000, iterations: Infinity },
+      );
     };
 
     update();

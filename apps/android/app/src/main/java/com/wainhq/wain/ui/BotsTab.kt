@@ -10,7 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -72,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.CornerRadius
@@ -301,29 +302,33 @@ private fun Modifier.stripButton(enabled: Boolean, motion: Boolean, onClick: () 
 internal fun Modifier.workingBar(working: Boolean, motion: Boolean, active: Boolean, opacity: Float = 1f): Modifier {
     if (!active) return this
     val alpha = remember { Animatable(if (working && !motion) 1f else 0f) }
+    val angle = remember { Animatable(0f) }
     LaunchedEffect(working, motion) {
         if (!motion) {
             alpha.snapTo(if (working) 1f else 0f)
+            angle.snapTo(0f)
         } else if (working) {
-            val target = if (alpha.value == 1f) 0.78f else {
-                alpha.animateTo(0.78f, tween(120, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)))
-                1f
+            alpha.animateTo(0.78f, tween(120, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)))
+            val start = angle.value % 360f
+            angle.snapTo(start)
+            angle.animateTo(start + 360f, infiniteRepeatable(tween(4000, easing = LinearEasing)))
+        } else {
+            if (alpha.value > 0f) {
+                alpha.animateTo(0f, tween(120, easing = CubicBezierEasing(0.42f, 0f, 1f, 1f)))
             }
-            alpha.animateTo(target, infiniteRepeatable(
-                tween(2000, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)), RepeatMode.Reverse,
-            ))
-        } else if (alpha.value > 0f) {
-            alpha.animateTo(0f, tween(120, easing = CubicBezierEasing(0.42f, 0f, 1f, 1f)))
+            angle.snapTo(0f)
         }
     }
     val color = if (Wain.dark) Color(0xFFD0D7DE) else Color(0xFF414952)
     return drawBehind {
         val barOpacity = if (motion) alpha.value else if (working) 1f else 0f
         if (barOpacity == 0f) return@drawBehind
-        drawRoundRect(
-            color, topLeft = Offset(center.x - 5.dp.toPx(), center.y - 26.dp.toPx()),
-            size = Size(10.dp.toPx(), 2.dp.toPx()), cornerRadius = CornerRadius(1.dp.toPx()), alpha = barOpacity * opacity,
-        )
+        rotate(if (motion) angle.value else 0f) {
+            drawRoundRect(
+                color, topLeft = Offset(center.x - 5.dp.toPx(), center.y - 26.dp.toPx()),
+                size = Size(10.dp.toPx(), 2.dp.toPx()), cornerRadius = CornerRadius(1.dp.toPx()), alpha = barOpacity * opacity,
+            )
+        }
     }
 }
 

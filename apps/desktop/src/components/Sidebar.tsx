@@ -2417,7 +2417,7 @@ function BotRow({
           <span className="relative shrink-0">
             <BotWorkingBar working={working} />
             <span
-              className="block size-8"
+              className="relative block size-8"
               style={
                 mask
                   ? { maskImage: mask, WebkitMaskImage: mask, maskRepeat: "no-repeat", WebkitMaskRepeat: "no-repeat" }
