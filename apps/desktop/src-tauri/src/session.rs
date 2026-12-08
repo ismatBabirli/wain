@@ -3156,6 +3156,23 @@ impl SessionManager {
 /// Serializes deferred artifact cleanup across requests and background retries.
 static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Runs the confirmed delete's existing Git removal once, outside the recovery ledger.
+pub(crate) fn remove_worktrees_after_live_delete(
+    rows: Vec<SessionIndexItem>,
+    guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+) {
+    static WORKTREE_SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    tokio::spawn(async move {
+        let _one_at_a_time = WORKTREE_SWEEPS.lock().await;
+        for item in rows.iter().filter(|item| !item.worktree_removed) {
+            if let Err(error) = remove_session_worktree(item).await {
+                eprintln!("could not remove worktree for {}: {error:#}", item.session_id);
+            }
+        }
+        drop(guards);
+    });
+}
+
 /// Recovers committed artifact and reporting cleanup after startup.
 pub(crate) async fn run_cleanup(sink: Sink) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));

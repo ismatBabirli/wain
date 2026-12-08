@@ -1094,24 +1094,26 @@ async fn delete_session(
     sink: Sink,
 ) -> Result<bool, Fail> {
     let cascade = session_processes::CASCADE.lock().await;
-    let _lifecycle = session_processes::lock(session_id).await;
-    delete_session_locked(session_id, None, cascade, sink).await
+    let lifecycle = session_processes::lock(session_id).await;
+    let (deleted, _) = delete_session_locked(session_id, None, cascade, lifecycle, sink).await?;
+    Ok(deleted)
 }
 
 async fn delete_session_locked(
     session_id: &str,
     request: Option<&str>,
     cascade: tokio::sync::MutexGuard<'static, ()>,
+    lifecycle: tokio::sync::OwnedMutexGuard<()>,
     sink: Sink,
-) -> Result<bool, Fail> {
+) -> Result<(bool, Option<String>), Fail> {
     let keeps = match store::get_session_index_item(session_id).await? {
         Some(item) => bots::keeps_children(&item).await,
         None => false,
     };
     let Some(plan) = store::prepare_delete(session_id, keeps, request).await? else {
-        return Ok(false);
+        return Ok((false, None));
     };
-    let mut guards = Vec::new();
+    let mut guards = vec![lifecycle];
     for id in plan.ids().skip(1) {
         guards.push(session_processes::lock(id).await);
     }
@@ -1129,11 +1131,22 @@ async fn delete_session_locked(
     for item in &deleted.rows {
         manager().finish_delete_locked(&item.session_id, &sink).await;
     }
-    drop(guards);
+    let has_worktrees = deleted.rows.iter().any(|item| !item.worktree_removed && item.worktree_name.is_some());
+    let mut cleanup_warning = None;
+    if has_worktrees && request.is_none() {
+        session::remove_worktrees_after_live_delete(deleted.rows, guards);
+    } else {
+        drop(guards);
+        if has_worktrees {
+            let warning = "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.";
+            eprintln!("[session delete] {session_id}: {warning}");
+            cleanup_warning = Some(warning.into());
+        }
+    }
     if let Some(root) = root {
         session::resume_delete_cleanup(root, sink);
     }
-    Ok(true)
+    Ok((true, cleanup_warning))
 }
 
 /// A queued end goes only to the row the client saw before losing its host.
@@ -1162,7 +1175,7 @@ async fn finish_held_session(
     };
     if delete {
         let deleted = bots::reader_did(
-            session_id, Some(bots::Act::Deleted), &sink.clone(), delete_session_locked(session_id, Some(request), cascade, sink),
+            session_id, Some(bots::Act::Deleted), &sink.clone(), delete_session_locked(session_id, Some(request), cascade, lifecycle, sink),
         ).await;
         if let Err(error) = &deleted {
             #[cfg(unix)]
@@ -1173,8 +1186,8 @@ async fn finish_held_session(
                 return Ok(EndOutcome::Refused { message: error.0.to_string() });
             }
         }
-        deleted?;
-        return Ok(EndOutcome::applied(None));
+        let (_, cleanup_warning) = deleted?;
+        return Ok(EndOutcome::Applied { item: None, cleanup_warning });
     }
     let result = match store::recorded_archive(&row, request)? {
         Some(store::ArchiveReceipt::Complete(_)) => return Ok(EndOutcome::applied(None)),

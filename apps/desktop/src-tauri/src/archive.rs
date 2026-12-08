@@ -909,13 +909,6 @@ async fn shares_history(dir: &Path, head: &str) -> Result<bool> {
 async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, created_project: bool, undo: &mut Undo) -> Result<()> {
     let target = Path::new(cwd);
     let in_place = target == project_dir;
-    if !in_place {
-        match std::fs::symlink_metadata(target) {
-            Ok(_) => bail!("{cwd} is already there"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error).with_context(|| format!("could not inspect {cwd}")),
-        }
-    }
     if in_place && !git(project_dir, &["status", "--porcelain"]).await?.is_empty() {
         bail!("{} has uncommitted changes; restore into another folder", project_dir.display());
     }
@@ -950,6 +943,12 @@ async fn place_checkout(repo: &RepoPart, project_dir: &Path, cwd: &str, created_
             None => git(project_dir, &["checkout", "-q", "--detach", &repo.head]).await?,
         };
     } else {
+        // Prepare a fresh clone's branch before a collision can interrupt the restore.
+        match std::fs::symlink_metadata(target) {
+            Ok(_) => bail!("{cwd} is already there"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error).with_context(|| format!("could not inspect {cwd}")),
+        }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1202,6 +1201,44 @@ mod tests {
         assert_eq!(std::fs::read(checkout.join(".git")).unwrap(), registration);
         assert_eq!(sh(&checkout, &["branch", "--show-current"]), "worktree-brisk-ivory");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fresh_clone_can_retry_a_worktree_restore_after_a_collision() {
+        let root = Staging::new("restore-retry").unwrap();
+        let (item, from) = source(&root.0, None).await;
+        let staging = Staging::new("test-archive").unwrap();
+        let (mut manifest, _) = collect(&item, &from, &staging.0).await.unwrap();
+        manifest.repo.branch = Some("main".into());
+        let project = root.0.join("clone");
+        sh(&root.0, &["clone", "-q", "-b", "main", &item.project_path, project.to_str().unwrap()]);
+        let original_tip = sh(&project, &["rev-parse", "refs/heads/main"]);
+        assert_ne!(original_tip, manifest.repo.head);
+        let target = crate::git::worktrees_dir(&project).join("retry-main");
+        let cwd = target.to_str().unwrap();
+        let mut undo = Undo::default();
+
+        let conflict = place_checkout(&manifest.repo, &project, cwd, false, &mut undo).await.unwrap_err();
+        assert!(conflict.to_string().contains("main already exists here at another commit"));
+        assert_eq!(sh(&project, &["rev-parse", "refs/heads/main"]), original_tip);
+        assert!(!target.exists());
+
+        sh(&project, &["worktree", "add", "-q", "-b", "replacement", cwd]);
+        std::fs::write(target.join("uncommitted.txt"), "keep this").unwrap();
+        let registration = std::fs::read(target.join(".git")).unwrap();
+        let collision = place_checkout(&manifest.repo, &project, cwd, true, &mut undo).await.unwrap_err();
+        assert!(collision.to_string().contains("already there"));
+        undo.run().await;
+        assert_eq!(std::fs::read_to_string(target.join("uncommitted.txt")).unwrap(), "keep this");
+        assert_eq!(std::fs::read(target.join(".git")).unwrap(), registration);
+        assert_eq!(sh(&target, &["branch", "--show-current"]), "replacement");
+
+        let moved = target.with_file_name("replacement");
+        sh(&project, &["worktree", "move", cwd, moved.to_str().unwrap()]);
+        place_checkout(&manifest.repo, &project, cwd, false, &mut Undo::default()).await.unwrap();
+        check_checkout(&target, "main");
+        assert_eq!(sh(&target, &["rev-parse", "HEAD"]), manifest.repo.head);
+        assert_eq!(std::fs::read_to_string(moved.join("uncommitted.txt")).unwrap(), "keep this");
     }
 
     #[tokio::test]

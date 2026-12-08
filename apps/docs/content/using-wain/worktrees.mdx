@@ -70,7 +70,7 @@ Wain offers to delete a worktree when you are done with it.
 - If nothing is at risk: "Deletes `<name>` and its branch. Nothing unsaved is in it." Buttons: **Keep it** and **Delete worktree**.
 - If something is: it names the count, like "3 uncommitted files and 2 commits on no other branch will be deleted…". Buttons: **Keep it** and **Delete anyway**.
 
-**Deleting a session from the sidebar** stops its jobs and removes its transcript. Its checkout and branch stay on disk.
+**By deleting a connected session.** Deleting the session stops its jobs and takes its worktree and branch with it. For a delete queued on a disconnected host, Wain keeps an unverifiable checkout and reports incomplete cleanup. Retiring a Cloud machine removes the machine and its storage.
 
 **A bot's tasks** lose their worktree without asking. Settling one, or merging its pull request from Wain, deletes its worktree and branch outright, uncommitted files included. See [Bots](/using-wain/bots#merge-and-settle).
 
