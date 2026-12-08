@@ -231,17 +231,22 @@ private fun OpenBotRow() {
 
 /** A page: its bar, then its groups on the card fill, 28dp apart. */
 @Composable
-internal fun SettingsPage(title: String, back: () -> Unit, fill: Color = Wain.card, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsPage(
+    title: String, back: () -> Unit, fill: Color = Wain.card,
+    footer: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit,
+) {
     Column(Modifier.fillMaxSize().background(fill).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Wain.text) }
             Text(title, style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 12.dp, bottom = 24.dp),
+            Modifier.then(if (footer != null) Modifier.weight(1f) else Modifier)
+                .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 12.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(28.dp),
             content = content,
         )
+        footer?.invoke()
     }
 }
 

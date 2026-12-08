@@ -28,6 +28,10 @@ struct CleanupItem: Decodable, Identifiable {
     var name = ""
     var path = ""
     var sizeBytes = 0
+    var inclusiveSizeBytes: Int?
+    var sizeUnavailable: Bool?
+    var identityToken: String?
+    var tool: String?
     var lastUsed: String?
     var removable = false
     var expired = false
@@ -41,19 +45,25 @@ struct CleanupItem: Decodable, Identifiable {
         name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
         path = (try? c.decodeIfPresent(String.self, forKey: .path)) ?? ""
         sizeBytes = (try? c.decodeIfPresent(Int.self, forKey: .sizeBytes)) ?? 0
+        inclusiveSizeBytes = try? c.decodeIfPresent(Int.self, forKey: .inclusiveSizeBytes)
+        sizeUnavailable = try? c.decodeIfPresent(Bool.self, forKey: .sizeUnavailable)
+        identityToken = try? c.decodeIfPresent(String.self, forKey: .identityToken)
+        tool = try? c.decodeIfPresent(String.self, forKey: .tool)
         lastUsed = try? c.decodeIfPresent(String.self, forKey: .lastUsed)
         removable = (try? c.decodeIfPresent(Bool.self, forKey: .removable)) ?? false
         expired = (try? c.decodeIfPresent(Bool.self, forKey: .expired)) ?? false
         reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
     }
 
-    enum CodingKeys: String, CodingKey { case id, kind, project, name, path, sizeBytes, lastUsed, removable, expired, reason }
+    enum CodingKeys: String, CodingKey { case id, kind, project, name, path, sizeBytes, inclusiveSizeBytes, sizeUnavailable, identityToken, tool, lastUsed, removable, expired, reason }
 }
 
 /// A scan of one machine.
 struct CleanupPreview: Decodable {
     var machine = ""
     var scannedAt = ""
+    var generation: String?
+    var note: String?
     var settings = CleanupSettings()
     var items: [CleanupItem] = []
     var reclaimableBytes = 0
@@ -63,13 +73,15 @@ struct CleanupPreview: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         machine = (try? c.decodeIfPresent(String.self, forKey: .machine)) ?? ""
         scannedAt = (try? c.decodeIfPresent(String.self, forKey: .scannedAt)) ?? ""
+        generation = try? c.decodeIfPresent(String.self, forKey: .generation)
+        note = try? c.decodeIfPresent(String.self, forKey: .note)
         settings = (try? c.decodeIfPresent(CleanupSettings.self, forKey: .settings)) ?? CleanupSettings()
         items = (try? c.decodeIfPresent([CleanupItem].self, forKey: .items)) ?? []
         reclaimableBytes = (try? c.decodeIfPresent(Int.self, forKey: .reclaimableBytes)) ?? 0
         totalBytes = (try? c.decodeIfPresent(Int.self, forKey: .totalBytes)) ?? 0
     }
 
-    enum CodingKeys: String, CodingKey { case machine, scannedAt, settings, items, reclaimableBytes, totalBytes }
+    enum CodingKeys: String, CodingKey { case machine, scannedAt, generation, note, settings, items, reclaimableBytes, totalBytes }
 }
 
 struct CleanupRemoved: Decodable, Identifiable {
@@ -117,249 +129,576 @@ struct CleanupReport: Decodable {
     enum CodingKeys: String, CodingKey { case removed, skipped, freedBytes }
 }
 
-// MARK: Screen
+private struct CleanupScanStatus: Decodable {
+    var settings: CleanupSettings
+    var scanning: Bool
+    var error: String?
+    var preview: CleanupPreview?
+}
 
-/// Settings → Storage on the iPhone (#374). The policy and the files live on the
-/// machine picked at the top; every command goes there over the serve wire, so
-/// this page manages a Mac or a build box the same way the desktop does.
+private enum CleanupFilter: String, CaseIterable {
+    case all = "All", worktrees = "Worktrees", caches = "Build caches"
+
+    func includes(_ item: CleanupItem) -> Bool {
+        self == .all || item.kind == (self == .worktrees ? "worktree" : "buildCache")
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .all: "Nothing to clean up"
+        case .worktrees: "No worktrees found"
+        case .caches: "No build caches found"
+        }
+    }
+}
+
+private struct CleanupReview {
+    let machine: String
+    let generation: String?
+    let filter: CleanupFilter
+    let items: [CleanupItem]
+    let rows: [CleanupItem]
+    let bytes: Int
+}
+
+/// Storage keeps the picker on the selected host while it reconnects.
 struct StorageSettings: View {
     @Environment(Store.self) private var store
     @State private var picked: UUID?
-    @State private var preview: CleanupPreview?
-    @State private var settings = CleanupSettings()
+    @State private var scans: [UUID: CleanupScanStatus] = [:]
+
+    private var machines: [Server] { store.live }
+    private var server: UUID? {
+        machines.first(where: { $0.id == picked })?.id ?? machines.first?.id
+    }
+
+    var body: some View {
+        Group {
+            if let server {
+                StorageMachine(server: server, machines: machines, picked: $picked, scans: $scans)
+                    .id(server)
+            } else {
+                ContentUnavailableView("No machines connected", systemImage: "externaldrive")
+            }
+        }
+        .navigationTitle("Storage")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct StorageMachine: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dynamicTypeSize) private var textSize
+    @AccessibilityFocusState private var reviewFocused: Bool
+    let server: UUID
+    let machines: [Server]
+    @Binding var picked: UUID?
+    @Binding var scans: [UUID: CleanupScanStatus]
+    @State private var filter = CleanupFilter.all
     @State private var selected = Set<String>()
     @State private var report: CleanupReport?
     @State private var error: String?
-    @State private var days = "30"
-    @State private var confirming = false
-    /// The server and ids the confirmation was opened for. Remove sends these,
-    /// never the picker's current state, which may have moved on.
-    @State private var pendingServer: UUID?
-    @State private var pendingIds: [String] = []
+    @State private var days: String?
+    @State private var review: CleanupReview?
+    @State private var working = false
+    @State private var legacy = false
+    @State private var request = 0
+    @State private var refreshRequested = false
 
-    private var machines: [Server] { store.live.filter { store.serverState[$0.id] == .connected } }
-    /// A machine that went away takes the pick back to the first.
-    private var server: UUID? { machines.first { $0.id == picked }?.id ?? machines.first?.id }
+    private var connected: Bool { store.serverState[server] == .connected }
+    private var status: CleanupScanStatus? { scans[server] }
+    private var settings: CleanupSettings? { status?.settings }
+    private var preview: CleanupPreview? { status?.preview }
+    private var machine: String { store.name(of: server) }
+    private var selectedItems: [CleanupItem] { preview?.items.filter { $0.selectable && selected.contains($0.id) } ?? [] }
+    private var hidden: Int { selectedItems.filter { !filter.includes($0) }.count }
+    private var scanning: Bool { connected && (status?.scanning ?? true) }
+    private var scanTitle: String {
+        if let preview { return "Last scan · \(scanTime(preview.scannedAt))" }
+        if !connected { return "Disconnected" }
+        return status?.error == nil ? "First scan in progress" : "Couldn’t scan this machine"
+    }
+    private var scanDetail: String? {
+        if !connected { return preview == nil ? nil : "Disconnected. Showing the last completed results." }
+        if let failure = status?.error { return preview == nil ? failure : "Couldn’t refresh. Showing the last completed results." }
+        if scanning {
+            return preview == nil ? "Results will appear here when the scan finishes." : "Refreshing… Showing the last completed results."
+        }
+        return preview.map { "About \(storageBytes($0.reclaimableBytes)) reclaimable" }
+    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                policy
-                cleanup
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                machinePicker
+                statusCard
+                if let error { Text(error).foregroundStyle(Theme.destructive).font(.footnote) }
+                if textSize.isAccessibilitySize {
+                    DisclosureGroup("Cleanup policy") { policy }.padding(Theme.Space.m).background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.md))
+                } else {
+                    policy
+                }
+                if let preview {
+                    cleanup(preview)
+                } else {
+                    RowGroup {
+                        VStack(spacing: 6) {
+                            Image(systemName: "externaldrive").accessibilityHidden(true)
+                            Text("No scan results yet").font(.headline)
+                            if scanning { Text("Wain is reading storage on \(machine).").font(.footnote) }
+                        }
+                        .foregroundStyle(Theme.secondary)
+                        .frame(maxWidth: .infinity).padding(Theme.Space.l)
+                    }
+                }
                 if let report { lastReport(report) }
-                GroupLabel("Cleanup runs on the machine that owns the files. Protected worktrees are always kept.")
-                    .padding(.horizontal, Theme.Space.m)
             }
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.top, Theme.Space.m)
-            .padding(.bottom, Theme.Space.xl)
+            .padding(.horizontal, Theme.Space.m)
         }
-        .background(Theme.card.ignoresSafeArea())
-        .foregroundStyle(Theme.text)
-        .navigationTitle("Storage")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            Button { Task { await scan() } } label: { Image(systemName: "arrow.clockwise") }
-                .disabled(server == nil)
-                .accessibilityLabel("Rescan")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let preview { footer(preview) }
         }
-        .task(id: server) { await read() }
-        .confirmationDialog("Clean up \(selected.count) item\(selected.count == 1 ? "" : "s")?",
-                            isPresented: $confirming, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { Task { await clean(pendingServer, pendingIds) } }
-        } message: {
-            Text("This deletes Wain worktrees and rebuildable caches on this machine. Uncommitted or unpushed work is never among them. It cannot be undone.")
+        .accessibilityHidden(review != nil)
+        .background(Theme.page)
+        .overlay {
+            if let review { confirmation(review) }
+        }
+        .task(id: ScanRequest(connected: connected, number: request)) {
+            guard connected else { review = nil; return }
+            let start = refreshRequested
+            refreshRequested = false
+            await read(start: start)
+        }
+        .onChange(of: scanDetail) { _, detail in
+            if let detail { AccessibilityNotification.Announcement(detail).post() }
+        }
+    }
+
+    private struct ScanRequest: Equatable { let connected: Bool; let number: Int }
+
+    private var machinePicker: some View {
+        RowGroup {
+            Menu {
+                Picker("Machine", selection: Binding(get: { server }, set: { picked = $0 })) {
+                    ForEach(machines) { Text($0.name).tag($0.id) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "desktopcomputer").accessibilityHidden(true)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { Text(machine).font(.body.weight(.semibold)); Spacer(minLength: 8); connectionLabel }
+                        VStack(alignment: .leading) { Text(machine).font(.body.weight(.semibold)); connectionLabel }
+                    }
+                    Image(systemName: "chevron.down").font(.footnote).accessibilityHidden(true)
+                }
+                .foregroundStyle(Theme.text)
+                .padding(.horizontal, Theme.Space.m).frame(minHeight: 44)
+            }
+            .accessibilityLabel("Machine, \(machine), \(connected ? "Connected" : "Disconnected")")
+        }
+    }
+
+    private var connectionLabel: some View {
+        Label(connected ? "Connected" : "Disconnected", systemImage: "circle.fill")
+            .font(.footnote).foregroundStyle(connected ? Theme.add : Theme.secondary)
+    }
+
+    private var statusCard: some View {
+        RowGroup {
+            HStack(alignment: .center, spacing: 8) {
+                if scanning {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                } else {
+                    Image(systemName: "clock").foregroundStyle(Theme.secondary).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(scanTitle).font(.subheadline.weight(.semibold))
+                    if let detail = scanDetail {
+                        Text(detail).font(.footnote).foregroundStyle(status?.error == nil ? Theme.secondary : Theme.destructive)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if connected && !scanning {
+                    Button(status?.error == nil ? "Refresh" : "Retry") { reload(start: true) }
+                        .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                }
+            }
+            .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
         }
     }
 
     private var policy: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
-            RowGroup {
-                Menu {
-                    Picker("Machine", selection: Binding(get: { server }, set: { picked = $0 })) {
-                        ForEach(machines) { Text($0.name).tag(Optional($0.id)) }
-                    }
-                } label: {
-                    SettingsRow("Machine", value: server.map { store.name(of: $0) } ?? "None connected",
-                                trailing: "chevron.up.chevron.down")
+        RowGroup {
+            Toggle(isOn: Binding(get: { settings?.auto ?? false }, set: { on in
+                guard let settings else { return }
+                save(auto: on, retention: settings.retentionDays)
+            })) {
+                VStack(alignment: .leading) {
+                    Text("Automatic cleanup").font(.body)
+                    Text("Removes eligible unused Wain worktrees.").font(.footnote).foregroundStyle(Theme.secondary)
                 }
-                .disabled(machines.isEmpty)
-                RowDivider()
-                Toggle(isOn: Binding(get: { settings.auto }, set: { on in
-                    Haptic.select()
-                    Task { await save(auto: on, days: settings.retentionDays) }
-                })) {
-                    Text("Automatic cleanup").font(Theme.Font.body)
-                }
-                .toggleStyle(SwitchStyle())
-                .padding(.horizontal, Theme.Space.l)
-                .frame(minHeight: 52)
-                RowDivider()
-                HStack {
-                    Text("Keep for").font(Theme.Font.body)
-                    Spacer()
-                    TextField("30", text: $days)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 48)
-                    Text("days").font(Theme.Font.body).foregroundStyle(Theme.secondary)
-                    // The number pad has no Return, so saving needs a control.
-                    Button("Save") { commitDays() }
-                        .font(Theme.Font.footnote)
-                        .disabled(days == String(settings.retentionDays))
-                }
-                .padding(.horizontal, Theme.Space.l)
-                .frame(minHeight: 52)
             }
-            GroupLabel("Any whole number of days, 1 or more. Time since last use.").padding(.horizontal, Theme.Space.m)
+            .toggleStyle(.switch)
+            .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s).frame(minHeight: 44)
+            RowDivider()
+            ViewThatFits(in: .horizontal) {
+                HStack { retentionLabel; Spacer(minLength: 8); retentionEntry }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading) { retentionLabel; retentionEntry }
+            }
+            .padding(.horizontal, Theme.Space.m).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .disabled(!connected || settings == nil || working)
+    }
+
+    private var retentionLabel: some View {
+        VStack(alignment: .leading) {
+            Text("Keep for").font(.body)
+            Text("Days since last use").font(.footnote).foregroundStyle(Theme.secondary)
         }
     }
 
-    @ViewBuilder private var cleanup: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
-            HStack {
-                if let preview {
-                    Text("\(preview.machine) · \(bytes(preview.reclaimableBytes)) reclaimable")
-                        .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+    private var retentionEntry: some View {
+        HStack(spacing: 8) {
+            TextField("30", text: Binding(get: { days ?? String(settings?.retentionDays ?? 30) }, set: { days = $0 }))
+                .accessibilityLabel("Keep for, days")
+                .keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(minWidth: 44, minHeight: 44)
+                .fixedSize(horizontal: true, vertical: false)
+            Text("days").font(.footnote).foregroundStyle(Theme.secondary)
+            Button("Save") {
+                guard let settings, let days, let value = Int(days), value > 0, value <= Int(UInt32.max) else {
+                    days = nil
+                    return
                 }
-                Spacer()
-                if let error { Text(error).font(Theme.Font.footnote).foregroundStyle(Theme.destructive).lineLimit(2) }
+                save(auto: settings.auto, retention: value)
             }
-            .padding(.horizontal, Theme.Space.m)
-            if let preview, preview.items.isEmpty {
-                GroupLabel("Nothing left behind on this machine.")
-            } else if let preview {
+            .frame(minWidth: 44, minHeight: 44)
+            .disabled(days == nil || days == settings.map { String($0.retentionDays) })
+        }
+    }
+
+    private func cleanup(_ preview: CleanupPreview) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            Text("Cleanup preview").font(.headline).accessibilityAddTraits(.isHeader)
+            VStack(spacing: 4) {
+                if textSize.isAccessibilitySize {
+                    HStack(spacing: 4) { filterButton(.all); filterButton(.worktrees) }
+                    filterButton(.caches)
+                } else {
+                    HStack(spacing: 4) { ForEach(CleanupFilter.allCases, id: \.self) { filterButton($0) } }
+                }
+            }
+            .padding(4).background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.md))
+            if filter == .caches {
+                Text("Build caches are files that tools recreate. Removing them can slow the next build.")
+                    .font(.footnote).foregroundStyle(Theme.secondary)
+            }
+
+            let rows = preview.items.filter { filter.includes($0) }
+            if rows.isEmpty {
                 RowGroup {
-                    ForEach(Array(preview.items.enumerated()), id: \.element.id) { i, item in
-                        if i > 0 { RowDivider() }
-                        row(item)
+                    VStack(spacing: 6) {
+                        Text(filter.emptyTitle).font(.headline)
+                        if filter != .all {
+                            Text("Other items may appear under All.").font(.footnote).foregroundStyle(Theme.secondary)
+                            Button("Show all") { filter = .all }.frame(minHeight: 44)
+                        }
+                    }
+                    .frame(maxWidth: .infinity).padding(Theme.Space.m)
+                }
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(rows) { item in
+                        if item.id != rows.first?.id { RowDivider() }
+                        row(item, in: preview.items)
                     }
                 }
-                HStack {
-                    Text("\(selected.count) selected").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
-                    Spacer()
-                    Button("Clean up") {
-                        pendingServer = server
-                        pendingIds = Array(selected)
-                        confirming = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selected.isEmpty)
-                }
-                .padding(.horizontal, Theme.Space.m)
+                .background(Theme.raised, in: .rect(cornerRadius: Theme.Radius.md))
             }
         }
     }
 
-    private func row(_ item: CleanupItem) -> some View {
-        // The same rule the server enforces: a worktree needs age and safety,
-        // a cache only safety.
-        let canPick = item.kind == "worktree" ? item.expired : item.removable
-        return Button {
-            guard canPick else { return }
+    private func filterButton(_ choice: CleanupFilter) -> some View {
+        Button { filter = choice } label: {
+            Text(choice.rawValue)
+                .font(.subheadline.weight(choice == filter ? .semibold : .regular))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(choice == filter ? Theme.selected : .clear, in: .rect(cornerRadius: Theme.Radius.sm))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(choice == filter ? .isSelected : [])
+    }
+
+    private func row(_ item: CleanupItem, in items: [CleanupItem]) -> some View {
+        Button {
             Haptic.select()
             if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
         } label: {
-            HStack(spacing: Theme.Space.m) {
-                Image(systemName: selected.contains(item.id) ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(canPick ? Theme.text : Theme.tertiary)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("\(item.kind == "worktree" ? "Worktree" : "Cache") · \(item.name)")
-                            .font(Theme.Font.body).lineLimit(1)
-                        Spacer()
-                        Text(bytes(item.sizeBytes)).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
-                    }
-                    Text(item.reason)
-                        .font(Theme.Font.footnote)
-                        .foregroundStyle(item.removable ? Theme.add : Theme.accent)
-                        .lineLimit(2)
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: item.selectable ? selected.contains(item.id) ? "checkmark.square.fill" : "square" : "lock")
+                    .foregroundStyle(item.selectable ? Theme.text : Theme.accent).accessibilityHidden(true)
+                itemDetail(item, items: items, subtitle: item.reason, exact: false)
+            }
+            .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(!item.selectable || !connected || working)
+        .accessibilityAddTraits(selected.contains(item.id) ? .isSelected : [])
+    }
+
+    private func itemDetail(_ item: CleanupItem, items: [CleanupItem], subtitle: String, exact: Bool) -> some View {
+        let bytes = item.sizeUnavailable == true ? "Size unavailable" : "Est. \(storageBytes(storageEstimate([item], all: items)))"
+        let ambiguous = exact && items.contains { $0.id != item.id && $0.title == item.title && $0.detail == item.detail }
+        return VStack(alignment: .leading, spacing: 3) {
+            if textSize.isAccessibilitySize {
+                Text(item.title).font(.body.weight(.semibold))
+            } else {
+                HStack(alignment: .top) {
+                    Text(item.title).font(.body.weight(.semibold))
+                    Spacer(minLength: 8)
+                    Text(bytes).font(.footnote).foregroundStyle(Theme.secondary)
                 }
             }
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.vertical, Theme.Space.s)
-            .opacity(canPick ? 1 : 0.6)
+            Text(item.detail).font(.footnote).foregroundStyle(Theme.secondary)
+            Text(subtitle).font(.footnote).foregroundStyle(exact ? Theme.secondary : item.selectable ? Theme.add : Theme.accent)
+            if ambiguous { Text(item.path).font(.footnote).foregroundStyle(Theme.secondary) }
+            if textSize.isAccessibilitySize { Text(bytes).font(.footnote).foregroundStyle(Theme.secondary) }
+        }
+    }
+
+    private func footer(_ preview: CleanupPreview) -> some View {
+        let items = selectedItems
+        let bytes = storageEstimate(items, all: preview.items)
+        return ViewThatFits(in: .horizontal) {
+            HStack { selectionScope(bytes); Spacer(minLength: 12); reviewButton(items, bytes: bytes) }
+                .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 6) {
+                selectionScope(bytes)
+                reviewButton(items, bytes: bytes, wide: true)
+            }
+        }
+        .padding(.horizontal, Theme.Space.m).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.raised)
+    }
+
+    private func selectionScope(_ bytes: Int) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(selectedItems.count) selected" + (hidden == 0 ? "" : " · \(hidden) hidden")).font(.subheadline.weight(.semibold))
+            Text(machine + (selected.isEmpty ? "" : " · About \(storageBytes(bytes))")).font(.footnote).foregroundStyle(Theme.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func reviewButton(_ items: [CleanupItem], bytes: Int, wide: Bool = false) -> some View {
+        Button {
+            guard let preview else { return }
+            review = CleanupReview(machine: machine, generation: preview.generation, filter: filter,
+                                   items: items, rows: preview.items, bytes: bytes)
+        } label: {
+            Text("Review cleanup")
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: wide ? .infinity : nil, minHeight: 44).padding(.horizontal, 8)
+                .foregroundStyle(Theme.onPrimary)
+                .background(Theme.primary, in: .rect(cornerRadius: Theme.Radius.md))
         }
         .buttonStyle(.plain)
-        .disabled(!canPick)
+        .disabled(items.isEmpty || !connected || working)
+        .opacity(items.isEmpty || !connected || working ? 0.4 : 1)
+    }
+
+    private func confirmation(_ target: CleanupReview) -> some View {
+        ZStack {
+            Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { review = nil }.accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Remove \(storageItemCount(target.items.count))?")
+                    .font(.headline).accessibilityAddTraits(.isHeader).accessibilityFocused($reviewFocused)
+                Text("\(target.machine) · About \(storageBytes(target.bytes))").font(.subheadline).foregroundStyle(Theme.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(target.items.filter { !$0.covered(by: target.items) }) { item in
+                            itemDetail(item, items: target.rows, subtitle: visibility(item, target.filter), exact: true)
+                            ForEach(target.items.filter { $0.covered(by: [item]) }) { cache in
+                                itemDetail(cache, items: target.rows, subtitle: "Included with worktree · \(visibility(cache, target.filter))", exact: true)
+                                    .padding(.leading, 12)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                }
+                .defaultScrollAnchor(.top)
+                .frame(maxHeight: textSize.isAccessibilitySize ? 310 : 220)
+                .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.sm))
+                Text("This can’t be undone. Items that fail a final safety check are kept.")
+                    .font(.footnote).foregroundStyle(Theme.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack { Spacer(minLength: 0); cancelButton(); removeButton(target) }
+                    VStack { removeButton(target, wide: true); cancelButton(wide: true) }
+                }
+            }
+            .padding(16).background(Theme.menu, in: .rect(cornerRadius: Theme.Radius.lg))
+            .padding(16)
+            .accessibilityAction(.escape) { review = nil }
+            .task { reviewFocused = true }
+        }
+    }
+
+    private func cancelButton(wide: Bool = false) -> some View {
+        Button { review = nil } label: {
+            Text("Cancel").frame(maxWidth: wide ? .infinity : nil, minHeight: 44).padding(.horizontal, 8)
+                .foregroundStyle(Theme.text).background(Theme.tile, in: .rect(cornerRadius: Theme.Radius.md))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func removeButton(_ target: CleanupReview, wide: Bool = false) -> some View {
+        Button(role: .destructive) { clean(target) } label: {
+            Text("Remove \(storageItemCount(target.items.count))")
+                .frame(maxWidth: wide ? .infinity : nil, minHeight: 44).padding(.horizontal, 8)
+                .foregroundStyle(.white).background(Theme.unread, in: .rect(cornerRadius: Theme.Radius.md))
+        }
+        .buttonStyle(.plain)
+        .disabled(!connected || working)
     }
 
     private func lastReport(_ report: CleanupReport) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
-            GroupLabel("Last cleanup · \(bytes(report.freedBytes)) freed")
+            GroupLabel("Last cleanup · \(storageBytes(report.freedBytes)) freed")
             RowGroup {
-                ForEach(Array(report.removed.enumerated()), id: \.element.id) { i, r in
-                    if i > 0 { RowDivider() }
-                    SettingsRow("Removed \(r.name)", value: bytes(r.sizeBytes))
+                ForEach(report.removed) { row in
+                    SettingsRow("Removed \(row.name)", value: row.sizeBytes > 0 ? storageBytes(row.sizeBytes) : nil)
                 }
-                ForEach(Array(report.skipped.enumerated()), id: \.element.id) { i, s in
-                    if i > 0 || !report.removed.isEmpty { RowDivider() }
-                    SettingsRow("Kept \(s.name)", value: s.reason)
-                }
+                ForEach(report.skipped) { row in SettingsRow("Kept \(row.name)", value: row.reason) }
             }
         }
     }
 
-    private func read() async {
-        guard let server else { return }
-        // Nothing from the old machine may stay selectable while this one
-        // answers: the ids are path-based and two machines can share a path.
-        preview = nil
-        selected = []
-        report = nil
-        do {
-            let scanned = try await store.call(server, "scan_cleanup", as: CleanupPreview.self)
-            guard server == self.server else { return }
-            preview = scanned
-            settings = scanned.settings
-            days = String(scanned.settings.retentionDays)
-            error = nil
-        } catch let e {
-            guard server == self.server else { return }
-            error = sentence(e.localizedDescription)
+    private func reload(start: Bool) {
+        refreshRequested = start
+        request += 1
+    }
+
+    private func apply(_ next: CleanupScanStatus) {
+        let previous = scans[server]
+        if let preview = next.preview, preview.scannedAt != previous?.preview?.scannedAt {
+            let before = Dictionary(previous?.preview?.items.map { ($0.id, $0.identityToken) } ?? [], uniquingKeysWith: { first, _ in first })
+            let eligible = Set(preview.items.filter { $0.selectable && before[$0.id] == .some($0.identityToken) }.map(\.id))
+            let count = selected.count
+            selected.formIntersection(eligible)
+            if selected.count < count { AccessibilityNotification.Announcement("\(selected.count) selected").post() }
+        }
+        if next.preview?.generation != previous?.preview?.generation || next.preview == nil { review = nil }
+        scans[server] = next
+    }
+
+    private func read(start: Bool) async {
+        var refresh = start
+        while !Task.isCancelled {
+            do {
+                if !legacy {
+                    do {
+                        let next = try await store.call(server, "cleanup_scan_status", ["refresh": .bool(refresh)], as: CleanupScanStatus.self, timeout: .seconds(15))
+                        try Task.checkCancellation()
+                        apply(next)
+                        refresh = false
+                        try await Task.sleep(for: .milliseconds(next.scanning ? 1500 : 8000))
+                        continue
+                    } catch where error.localizedDescription.contains("unknown command cleanup_scan_status") {
+                        legacy = true
+                    }
+                }
+                let previous = scans[server]
+                let policy = (try? await store.call(server, "cleanup_settings", as: CleanupSettings.self, timeout: .seconds(15))) ?? previous?.settings ?? CleanupSettings()
+                try Task.checkCancellation()
+                apply(CleanupScanStatus(settings: policy, scanning: true, preview: previous?.preview))
+                let result = try await store.call(server, "scan_cleanup", as: CleanupPreview.self, timeout: .seconds(120))
+                try Task.checkCancellation()
+                apply(CleanupScanStatus(settings: result.settings, scanning: false, error: result.note,
+                                        preview: result.note == nil ? result : previous?.preview))
+                return
+            } catch let failure {
+                guard !Task.isCancelled else { return }
+                apply(CleanupScanStatus(settings: settings ?? CleanupSettings(), scanning: false,
+                                        error: failure.localizedDescription, preview: preview))
+                if legacy { return }
+                refresh = false
+                try? await Task.sleep(for: .seconds(8))
+            }
         }
     }
 
-    private func scan() async {
-        await read()
-    }
-
-    private func save(auto: Bool, days n: Int) async {
-        guard let server, n >= 1 else { return }
-        do {
-            settings = try await store.call(server, "set_cleanup_settings",
-                                            ["auto": .bool(auto), "retentionDays": .number(Double(n))],
-                                            as: CleanupSettings.self)
-            error = nil
-        } catch let e {
-            error = sentence(e.localizedDescription)
+    private func save(auto: Bool, retention: Int) {
+        working = true
+        error = nil
+        Task {
+            defer { working = false }
+            do {
+                let saved = try await store.call(server, "set_cleanup_settings",
+                    ["auto": .bool(auto), "retentionDays": .number(Double(retention))], as: CleanupSettings.self)
+                if var current = scans[server] {
+                    current.settings = saved
+                    scans[server] = current
+                }
+                days = nil
+                reload(start: false)
+            } catch let failure { error = sentence(failure.localizedDescription) }
         }
     }
 
-    private func commitDays() {
-        guard let n = Int(days), n >= 1 else {
-            days = String(settings.retentionDays)
-            return
-        }
-        Task { await save(auto: settings.auto, days: n) }
-    }
-
-    /// Removes exactly what the confirmation named, on the machine it named.
-    private func clean(_ target: UUID?, _ ids: [String]) async {
-        guard let target, !ids.isEmpty else { return }
-        do {
-            let result = try await store.call(target, "clean_cleanup",
-                                             ["ids": .array(ids.map { .string($0) })],
-                                             as: CleanupReport.self)
-            // A report from a machine no longer shown would read as this one's.
-            if target == server { report = result }
-            if target == server { await read() }
-        } catch let e {
-            error = sentence(e.localizedDescription)
+    private func clean(_ target: CleanupReview) {
+        guard connected, !working else { return }
+        review = nil
+        working = true
+        error = nil
+        var args: [String: JSON] = ["ids": .array(target.items.map { .string($0.id) })]
+        if let generation = target.generation, !generation.isEmpty { args["generation"] = .string(generation) }
+        Task {
+            defer { working = false; reload(start: false) }
+            do {
+                report = try await store.call(server, "clean_cleanup", args, as: CleanupReport.self)
+                selected.removeAll()
+            } catch let failure { error = sentence(failure.localizedDescription) }
         }
     }
 
-    private func bytes(_ n: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    private func visibility(_ item: CleanupItem, _ filter: CleanupFilter) -> String {
+        "\(filter.includes(item) ? "Shown in" : "Hidden by") \(filter.rawValue)"
     }
+}
+
+private extension CleanupItem {
+    var selectable: Bool { kind == "worktree" ? expired : kind == "buildCache" && removable }
+    var title: String { kind == "buildCache" ? name + "/" : name }
+    var parent: String { path.replacingOccurrences(of: "\\", with: "/").split(separator: "/").dropLast().joined(separator: "/") }
+    var detail: String {
+        let projectName = project.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? project
+        if kind == "worktree" { return "Worktree · \(projectName)" }
+        return [tool, projectName, parent.split(separator: "/").last.map(String.init)].compactMap { $0 }.joined(separator: " · ")
+    }
+    func covered(by items: [CleanupItem]) -> Bool {
+        kind == "buildCache" && items.contains {
+            $0.kind == "worktree" && $0.path.replacingOccurrences(of: "\\", with: "/").split(separator: "/").joined(separator: "/") == parent
+        }
+    }
+}
+
+private func storageEstimate(_ items: [CleanupItem], all: [CleanupItem]) -> Int {
+    items.filter { !$0.covered(by: items) }.reduce(0) { sum, item in
+        sum + (item.inclusiveSizeBytes ?? item.sizeBytes + all.filter { $0.covered(by: [item]) }.reduce(0) { $0 + $1.sizeBytes })
+    }
+}
+
+private func storageBytes(_ n: Int) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+}
+
+private func storageItemCount(_ n: Int) -> String { "\(n) \(n == 1 ? "item" : "items")" }
+
+private func scanTime(_ timestamp: String) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions.insert(.withFractionalSeconds)
+    guard let date = formatter.date(from: timestamp) ?? ISO8601DateFormatter().date(from: timestamp) else { return "Time unavailable" }
+    return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
 }

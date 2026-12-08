@@ -9,12 +9,16 @@
 //! the tree. Age alone never makes anything eligible.
 
 use std::{
+    future::Future,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, OnceLock},
     time::{Duration, SystemTime},
 };
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{watch, Mutex};
 use ts_rs::TS;
 
 use crate::{
@@ -31,6 +35,7 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 30;
 const AUTO_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// A first pass waits a little, so it never competes with launch.
 const AUTO_FIRST: Duration = Duration::from_secs(60);
+const SCAN_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// Cache directories that can always be rebuilt. Only these names, inside a
 /// Wain worktree, so an unrelated `target/` somewhere else is out of reach.
@@ -95,6 +100,13 @@ pub struct CleanupItem {
     pub name: String,
     pub path: String,
     pub size_bytes: u64,
+    /// Worktree bytes including the caches listed separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub inclusive_size_bytes: Option<u64>,
+    pub size_unavailable: bool,
+    pub identity_token: Option<String>,
+    pub tool: Option<String>,
     /// RFC3339, from the worktree's mtime. Absent where it could not be read.
     pub last_used: Option<String>,
     /// Every safety check passed, so it may be removed now.
@@ -104,6 +116,9 @@ pub struct CleanupItem {
     pub expired: bool,
     /// Why it can go, or exactly which check is keeping it.
     pub reason: String,
+    #[serde(skip)]
+    #[ts(skip)]
+    identity: Option<DirectoryIdentity>,
 }
 
 /// Everything one scan found on this machine.
@@ -114,6 +129,8 @@ pub struct CleanupPreview {
     /// The machine the files are on, so a phone knows what it is managing.
     pub machine: String,
     pub scanned_at: String,
+    /// Binds a confirmation to the snapshot issued by this host process.
+    pub generation: String,
     pub settings: CleanupSettings,
     pub items: Vec<CleanupItem>,
     /// Sum of every row cleanup would really take now.
@@ -123,6 +140,123 @@ pub struct CleanupPreview {
     /// Why nothing is offered, where the scan could not judge the machine
     /// (an unreadable session index). `None` on an ordinary scan.
     pub note: Option<String>,
+}
+
+/// The owner host's current attempt and most recent completed scan.
+#[derive(Serialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupScanStatus {
+    pub settings: CleanupSettings,
+    pub scanning: bool,
+    pub error: Option<String>,
+    pub preview: Option<CleanupPreview>,
+}
+
+#[derive(Clone, Default)]
+struct ScanState {
+    scanning: bool,
+    error: Option<String>,
+    preview: Option<Arc<CleanupPreview>>,
+    invalidated: bool,
+}
+
+struct Scans {
+    state: watch::Sender<ScanState>,
+    cache: OnceLock<PathBuf>,
+    // Publish the scan under the same lock used to validate and remove its rows.
+    files: Mutex<()>,
+}
+
+static SCANS: LazyLock<Arc<Scans>> = LazyLock::new(|| Arc::new(Scans::new()));
+
+impl Scans {
+    fn new() -> Self {
+        Self { state: watch::Sender::new(ScanState::default()), cache: OnceLock::new(), files: Mutex::new(()) }
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        scan: impl Future<Output = Result<CleanupPreview>> + Send + 'static,
+    ) -> watch::Receiver<ScanState> {
+        let receiver = self.state.subscribe();
+        let started = self.state.send_if_modified(|s| {
+            if s.scanning {
+                return false;
+            }
+            s.scanning = true;
+            s.error = None;
+            true
+        });
+        if started {
+            let scans = self.clone();
+            tokio::spawn(async move {
+                let _files = scans.files.lock().await;
+                let result = scan.await;
+                if let (Ok(preview), Some(path)) = (&result, scans.cache.get()) {
+                    if let Err(error) = save_snapshot(path, preview).await {
+                        eprintln!("Could not save the storage scan: {error:#}");
+                    }
+                }
+                scans.state.send_modify(|s| {
+                    s.scanning = false;
+                    match result {
+                        Ok(preview) => {
+                            s.preview = Some(Arc::new(preview));
+                            s.invalidated = false;
+                        }
+                        Err(error) => s.error = Some(error.to_string()),
+                    }
+                });
+            });
+        }
+        receiver
+    }
+
+    fn request(self: &Arc<Self>) -> watch::Receiver<ScanState> {
+        self.start(async { scan_with(cleanup_settings().await, SystemTime::now()).await })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedScan {
+    preview: CleanupPreview,
+    identities: Vec<Option<DirectoryIdentity>>,
+}
+
+async fn save_snapshot(path: &Path, preview: &CleanupPreview) -> Result<()> {
+    let saved = SavedScan {
+        identities: preview.items.iter().map(|item| item.identity.clone()).collect(),
+        preview: preview.clone(),
+    };
+    store::write_atomic(path, serde_json::to_vec(&saved)?).await
+}
+
+async fn load_snapshot(path: &Path) -> Option<CleanupPreview> {
+    let SavedScan { mut preview, identities } = store::read_json(path).await.ok().flatten()?;
+    if preview.items.len() != identities.len() {
+        return None;
+    }
+    // A review opened against the previous process must start again.
+    preview.generation = uuid::Uuid::now_v7().to_string();
+    for (item, identity) in preview.items.iter_mut().zip(identities) {
+        item.identity = identity;
+    }
+    Some(preview)
+}
+
+async fn completed(mut scan: watch::Receiver<ScanState>) -> ScanState {
+    scan.wait_for(|s| !s.scanning).await
+        .map(|state| state.clone()).unwrap_or_default()
+}
+
+async fn schedule_scans(every: Duration, mut request: impl FnMut()) {
+    let mut timer = tokio::time::interval(every);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        request();
+    }
 }
 
 /// One thing that really went.
@@ -176,30 +310,96 @@ pub async fn set_cleanup_settings(auto: bool, retention_days: u32) -> Result<Cle
         return Err(anyhow::anyhow!("Keep worktrees for at least one day").into());
     }
     let next = CleanupSettings { auto, retention_days };
+    let previous = cleanup_settings().await;
     let saved = settings::update(|s| s.cleanup = next).await?;
+    if previous.retention_days != retention_days {
+        let running = SCANS.request();
+        tokio::spawn(async move {
+            let state = completed(running).await;
+            if let Some(preview) = state.preview.filter(|_| state.error.is_none()) {
+                if preview.settings.retention_days != cleanup_settings().await.retention_days {
+                    SCANS.request();
+                }
+            }
+        });
+    }
     Ok(saved.cleanup)
 }
 
-/// Reads the machine without changing anything.
+/// Reads the last completed result and optionally starts or joins a refresh.
+pub async fn cleanup_scan_status(refresh: Option<bool>) -> CleanupScanStatus {
+    if refresh == Some(true) {
+        SCANS.request();
+    }
+    let settings = cleanup_settings().await;
+    let state = SCANS.state.borrow();
+    CleanupScanStatus {
+        settings,
+        scanning: state.scanning,
+        error: state.error.clone(),
+        preview: state.preview.as_deref().cloned(),
+    }
+}
+
+/// Older clients wait for the same read-only scan and receive the original reply shape.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn scan_cleanup() -> CleanupPreview {
-    let policy = settings::read().await.cleanup.usable();
-    scan_with(policy, SystemTime::now()).await
+    let state = completed(SCANS.request()).await;
+    if state.error.is_none() {
+        if let Some(preview) = state.preview {
+            return (*preview).clone();
+        }
+    }
+    CleanupPreview {
+        machine: machine_name(),
+        scanned_at: chrono::Local::now().to_rfc3339(),
+        generation: String::new(),
+        settings: cleanup_settings().await,
+        items: Vec::new(),
+        reclaimable_bytes: 0,
+        total_bytes: 0,
+        note: state.error,
+    }
 }
 
-/// Removes exactly the rows picked, each only after its checks pass again.
-/// Ids are re-resolved through a fresh scan, so a client can never name a path
-/// of its own.
+/// Only confirmed IDs in an owner-issued snapshot reach the final safety checks.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn clean_cleanup(ids: Vec<String>) -> CleanupReport {
-    let policy = settings::read().await.cleanup.usable();
-    let preview = scan_with(policy, SystemTime::now()).await;
-    clean_items(&preview.items, &ids).await
+pub async fn clean_cleanup(ids: Vec<String>, generation: Option<String>) -> Result<CleanupReport, crate::Fail> {
+    // An older client sends only IDs; it still uses the owner's eligible rows.
+    if generation.is_none() {
+        completed(SCANS.request()).await;
+    }
+    let _files = SCANS.files.lock().await;
+    let preview = confirmed_preview(&SCANS.state.borrow(), generation.as_deref())?;
+    let report = clean_items(&preview.items, &ids, false).await;
+    rescan_after_cleanup(&report);
+    Ok(report)
 }
 
-/// Starts the automatic pass: once a minute after launch, then every six
-/// hours, each doing nothing unless the switch is on.
-pub fn spawn_auto(sink: crate::sink::Sink) {
+fn confirmed_preview(state: &ScanState, generation: Option<&str>) -> Result<Arc<CleanupPreview>> {
+    state.preview.as_ref().filter(|preview| {
+        !state.invalidated && (match generation {
+            Some(generation) => preview.generation == generation,
+            None => state.error.is_none(),
+        })
+    }).cloned().ok_or_else(|| anyhow::anyhow!("Storage results changed. Refresh and review cleanup again."))
+}
+
+fn rescan_after_cleanup(report: &CleanupReport) {
+    if !report.removed.is_empty() {
+        SCANS.state.send_modify(|s| s.invalidated = true);
+        SCANS.request();
+    }
+}
+
+/// Starts the read-only schedule and the separate, opt-in retention pass.
+pub async fn start(sink: crate::sink::Sink, home: &Path) {
+    let path = home.join("storage-scan.json");
+    if let Some(preview) = load_snapshot(&path).await {
+        SCANS.state.send_modify(|state| state.preview = Some(Arc::new(preview)));
+    }
+    let _ = SCANS.cache.set(path);
+    tokio::spawn(schedule_scans(SCAN_EVERY, || { SCANS.request(); }));
     tokio::spawn(async move {
         tokio::time::sleep(AUTO_FIRST).await;
         loop {
@@ -215,11 +415,12 @@ pub fn spawn_auto(sink: crate::sink::Sink) {
 /// enough. Only expired rows are taken, and `expired` already required every
 /// safety check.
 pub async fn auto_pass() -> Option<CleanupReport> {
-    let policy = settings::read().await.cleanup.usable();
-    if !policy.auto {
+    if !cleanup_settings().await.auto {
         return None;
     }
-    let preview = scan_with(policy, SystemTime::now()).await;
+    completed(SCANS.request()).await;
+    let _files = SCANS.files.lock().await;
+    let preview = confirmed_preview(&SCANS.state.borrow(), None).ok()?;
     // Worktrees only: a cache is rebuilt when a person asks for it, never by
     // the clock.
     let ids: Vec<String> = preview
@@ -231,64 +432,69 @@ pub async fn auto_pass() -> Option<CleanupReport> {
     if ids.is_empty() {
         return None;
     }
-    Some(clean_items(&preview.items, &ids).await)
+    let report = clean_items(&preview.items, &ids, true).await;
+    rescan_after_cleanup(&report);
+    Some(report)
 }
 
 /// The scan proper, split off so tests can drive it with a fixed clock.
-async fn scan_with(policy: CleanupSettings, now: SystemTime) -> CleanupPreview {
+async fn scan_with(policy: CleanupSettings, now: SystemTime) -> Result<CleanupPreview> {
     let machine = machine_name();
-    let projects = crate::projects::list_projects().await.unwrap_or_default();
-    // Both sides of the settled split: an archived session is still resumable.
-    let mut sessions: Vec<SessionIndexItem> = Vec::new();
-    for archived in [false, true] {
-        match store::list_session_index_items(archived).await {
-            Ok(mut items) => sessions.append(&mut items),
-            // No index means every tree could belong to a resumable session.
-            // Offer nothing rather than guess, and say so.
-            Err(_) => {
-                return CleanupPreview {
-                    machine,
-                    scanned_at: chrono::Local::now().to_rfc3339(),
-                    settings: policy,
-                    items: Vec::new(),
-                    reclaimable_bytes: 0,
-                    total_bytes: 0,
-                    note: Some("The session list could not be read, so cleanup is paused on this machine".to_string()),
-                };
-            }
-        }
-    }
+    let projects = crate::projects::read_projects().await
+        .map_err(|e| anyhow::anyhow!("The project list could not be read: {e:?}"))?;
+    let sessions = cleanup_sessions().await?;
 
     let mut items = Vec::new();
     for project in &projects {
         let dir = git::worktrees_dir(Path::new(&project.path));
-        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { continue };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let Ok(meta) = entry.metadata().await else { continue };
-            if !meta.is_dir() {
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_type().await?.is_dir() {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path().to_string_lossy().into_owned();
-            // The index read above returned early on failure, so it is known here.
-            let tree = scan_tree(&project.path, &name, &path, &sessions, true, policy, now).await;
+            let tree = scan_tree(&project.path, &name, &path, &sessions, policy, now).await;
             items.extend(tree);
         }
     }
 
-    items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
-    let reclaimable_bytes = items.iter().filter(|i| taken_now(i)).map(|i| i.size_bytes).sum();
-    let total_bytes = items.iter().map(|i| i.size_bytes).sum();
+    items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)).then_with(|| a.path.cmp(&b.path)));
+    let reclaimable_bytes = estimate_bytes(items.iter().filter(|i| taken_now(i)));
+    let total_bytes = estimate_bytes(items.iter());
 
-    CleanupPreview {
+    Ok(CleanupPreview {
         machine,
         scanned_at: chrono::Local::now().to_rfc3339(),
+        generation: uuid::Uuid::now_v7().to_string(),
         settings: policy,
         items,
         reclaimable_bytes,
         total_bytes,
         note: None,
+    })
+}
+
+async fn cleanup_sessions() -> Result<Vec<SessionIndexItem>> {
+    // Both sides of the settled split: an archived session is still resumable.
+    let mut sessions: Vec<SessionIndexItem> = Vec::new();
+    for archived in [false, true] {
+        sessions.extend(store::list_session_index_items(archived).await
+            .map_err(|_| anyhow::anyhow!("The session list could not be read, so cleanup is paused on this machine"))?);
     }
+    Ok(sessions)
+}
+
+fn estimate_bytes<'a>(items: impl Iterator<Item = &'a CleanupItem> + Clone) -> u64 {
+    let trees: std::collections::HashSet<_> = items.clone()
+        .filter(|i| i.inclusive_size_bytes.is_some()).map(|i| Path::new(&i.path)).collect();
+    items.filter(|i| i.kind != CleanupKind::BuildCache
+        || !Path::new(&i.path).parent().is_some_and(|p| trees.contains(p)))
+        .map(|i| i.inclusive_size_bytes.unwrap_or(i.size_bytes)).sum()
 }
 
 /// The one eligibility rule, shared by the preview's total and the cleanup
@@ -320,6 +526,7 @@ async fn git_out(cwd: &Path, args: &[&str]) -> Result<String> {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await?;
@@ -396,7 +603,8 @@ async fn read_tree(project: &Path, path: &Path) -> Reading {
     }
     args.extend(["--branches", "--remotes", "--tags", "--"]);
     let Ok(count) = git_out(path, &args).await else { return reading };
-    reading.unpushed = count.trim().parse().unwrap_or(0);
+    let Ok(unpushed) = count.trim().parse() else { return reading };
+    reading.unpushed = unpushed;
     reading.readable = true;
     reading
 }
@@ -407,27 +615,36 @@ async fn scan_tree(
     name: &str,
     path: &str,
     sessions: &[SessionIndexItem],
-    index_known: bool,
     policy: CleanupSettings,
     now: SystemTime,
 ) -> Vec<CleanupItem> {
     let ours: Vec<&SessionIndexItem> = sessions.iter().filter(|i| belongs_to(i, project, name, path)).collect();
     let tree = Path::new(path);
+    let identity = directory_identity(tree);
     let reading = read_tree(Path::new(project), tree).await;
-    let (size, newest) = dir_stats(tree);
+    let dir = tree.to_path_buf();
+    let (stats, caches) = tokio::task::spawn_blocking(move || {
+        let stats = dir_stats(&dir);
+        let caches = cache_paths(&dir).into_iter().map(|path| {
+            let identity = directory_identity(&path);
+            let stats = dir_stats(&path);
+            (path, stats, identity)
+        }).collect::<Vec<_>>();
+        (stats, caches)
+    }).await.unwrap_or_default();
+    let (size, newest) = stats.unwrap_or_default();
     // Activity anywhere in the tree, not the root's own mtime: a write into an
     // existing subdirectory leaves the root untouched.
     let last_used = newest.or_else(|| ours.iter().filter_map(|s| session_modified(s)).max());
     let age = last_used.map(|t| now.duration_since(t).unwrap_or_default());
 
-    let caches: Vec<(PathBuf, u64)> = cache_paths(tree).into_iter().map(|p| { let (n, _) = dir_stats(&p); (p, n) }).collect();
-    let cache_bytes: u64 = caches.iter().map(|(_, n)| n).sum();
+    let cache_bytes: u64 = caches.iter().filter_map(|(_, stats, _)| stats.map(|(n, _)| n)).sum();
     let building = caches
         .iter()
-        .any(|(p, _)| p.file_name().is_some_and(|n| n == "target") && cargo_lock_held(p));
+        .any(|(p, _, _)| p.file_name().is_some_and(|n| n == "target") && cargo_lock_held(p));
 
-    let (removable, reason) = if !reading.exists {
-        (true, "The worktree is already gone; only its registration is left".to_string())
+    let (removable, reason) = if identity.is_none() || !reading.exists {
+        (false, "Kept: the worktree could not be identified".to_string())
     } else if let Some(lock) = &reading.blocked_by {
         (false, format!("Kept: the worktree is locked or in use ({lock})"))
     } else if !reading.readable {
@@ -453,13 +670,13 @@ async fn scan_tree(
     } else if last_used.is_none() {
         (false, "Kept: last use is unknown, so its age cannot be established".to_string())
     } else {
-        (true, "No session, no local changes, no unpushed commits".to_string())
+        (true, format!("Unused {} days · eligible", age.unwrap_or_default().as_secs() / 86_400))
     };
 
     let expired = removable && age.is_some_and(|a| a >= days(policy.retention_days));
     let reason = if removable && !expired {
         match age {
-            Some(a) => format!("{reason}. Used {} days ago; keeps until {} days", a.as_secs() / 86_400, policy.retention_days),
+            Some(a) => format!("Used {} days ago · kept for {} days", a.as_secs() / 86_400, policy.retention_days),
             None => format!("{reason}. Last use unknown, so automatic cleanup leaves it"),
         }
     } else {
@@ -475,26 +692,40 @@ async fn scan_tree(
         // The caches are their own rows, so the tree's size leaves them out
         // and the preview never counts one byte twice.
         size_bytes: size.saturating_sub(cache_bytes),
+        inclusive_size_bytes: stats.map(|(size, _)| size),
+        size_unavailable: stats.is_none(),
+        identity_token: identity.as_ref().map(DirectoryIdentity::token),
+        tool: None,
         last_used: last_used.map(rfc3339),
         removable,
         expired,
         reason,
+        identity,
     }];
 
-    for (cache_path, cache_size) in caches {
+    for (cache_path, stats, identity) in caches {
         let cache_name = cache_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (cache_removable, cache_reason) = cache_safety(&cache_path, tree, &ours, &reading).await;
+        let (cache_removable, cache_reason) = if identity.is_some() {
+            cache_safety(&cache_path, tree, &ours, &reading).await
+        } else {
+            (false, "Protected: the cache could not be identified".into())
+        };
         items.push(CleanupItem {
             id: format!("cache:{}", cache_path.to_string_lossy()),
             kind: CleanupKind::BuildCache,
             project: project.to_string(),
+            tool: cache_tool(&cache_name, tree).map(str::to_string),
             name: cache_name,
             path: cache_path.to_string_lossy().into_owned(),
-            size_bytes: cache_size,
+            size_bytes: stats.map_or(0, |(size, _)| size),
+            inclusive_size_bytes: None,
+            size_unavailable: stats.is_none(),
+            identity_token: identity.as_ref().map(DirectoryIdentity::token),
             last_used: None,
             removable: cache_removable,
             expired: cache_removable,
             reason: cache_reason,
+            identity,
         });
     }
 
@@ -502,7 +733,55 @@ async fn scan_tree(
 }
 
 fn cache_paths(tree: &Path) -> Vec<PathBuf> {
-    CACHE_DIRS.iter().map(|n| tree.join(n)).filter(|p| p.is_dir()).collect()
+    CACHE_DIRS.iter().map(|n| tree.join(n))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())).collect()
+}
+
+fn cache_tool(name: &str, tree: &Path) -> Option<&'static str> {
+    match name {
+        "target" if tree.join("Cargo.toml").is_file() && !tree.join("pom.xml").is_file() => Some("Rust · Cargo"),
+        "target" if tree.join("pom.xml").is_file() && !tree.join("Cargo.toml").is_file() => Some("Maven"),
+        "node_modules" => Some("JavaScript dependencies"),
+        ".next" => Some("Next.js"),
+        ".gradle" => Some("Gradle"),
+        "Pods" => Some("CocoaPods"),
+        ".turbo" => Some("Turborepo"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct DirectoryIdentity {
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl DirectoryIdentity {
+    fn token(&self) -> String {
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        format!("{:016x}", hash.finish())
+    }
+}
+
+fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let created = meta.created().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DirectoryIdentity { created, device: meta.dev(), inode: meta.ino() })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(DirectoryIdentity { created: Some(created?) })
+    }
 }
 
 /// Whether a cache inside `tree` is safe to remove right now. A cache can be
@@ -512,6 +791,9 @@ async fn cache_safety(cache: &Path, tree: &Path, sessions: &[&SessionIndexItem],
     let name = cache.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if reading.blocked_by.is_some() {
         return (false, "Protected: the worktree is in use or locked".to_string());
+    }
+    if !reading.registered || !reading.readable {
+        return (false, "Protected: the worktree's safety could not be established".into());
     }
     if sessions.iter().any(|s| s.status == SessionStatus::InProgress) {
         return (false, "Protected: a session in this worktree is running".to_string());
@@ -529,7 +811,7 @@ async fn cache_safety(cache: &Path, tree: &Path, sessions: &[&SessionIndexItem],
         Ok(_) => return (false, "Protected: it holds files you changed".to_string()),
         Err(_) => return (false, "Protected: could not check what it holds".to_string()),
     }
-    (true, "Rebuildable, and no build is running".to_string())
+    (true, "Rebuildable".to_string())
 }
 
 /// Whether cargo holds a lock under this `target/`. Every profile directory is
@@ -546,7 +828,10 @@ fn cargo_lock_held(target: &Path) -> bool {
         }
     }
     locks.iter().any(|lock| {
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(lock) else { return false };
+        let file = match std::fs::File::open(lock) {
+            Ok(file) => file,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        };
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -566,115 +851,97 @@ fn cargo_lock_held(target: &Path) -> bool {
     })
 }
 
-/// Removes the picked rows, checking each one again first.
-async fn clean_items(items: &[CleanupItem], ids: &[String]) -> CleanupReport {
+/// Removes eligible worktrees before any selected caches they cover.
+async fn clean_items(items: &[CleanupItem], ids: &[String], automatic: bool) -> CleanupReport {
     let mut report = CleanupReport::empty();
-    for id in ids {
-        let Some(item) = items.iter().find(|i| &i.id == id) else {
+    let mut seen = std::collections::HashSet::new();
+    let mut removed_trees = std::collections::HashSet::new();
+    let mut picked: Vec<_> = ids.iter().filter(|id| seen.insert(*id))
+        .map(|id| (id, items.iter().find(|item| &item.id == id))).collect();
+    picked.sort_by_key(|(_, item)| item.map(|i| i.kind));
+    for (id, item) in picked {
+        let Some(item) = item else {
             report.skipped.push(CleanupSkipped {
-                id: id.clone(),
-                name: id.clone(),
-                reason: "That item is no longer on this machine".to_string(),
+                id: id.clone(), name: id.clone(), reason: "That item is no longer on this machine".into(),
             });
             continue;
         };
-        // A manual pass takes a worktree only when it is past retention too,
-        // by the design's decision: the same age and safety checks as
-        // automatic. Caches are the exception, rebuildable and on demand.
-        if !taken_now(item) {
-            report.skipped.push(CleanupSkipped {
-                id: item.id.clone(),
-                name: item.name.clone(),
-                reason: if item.removable { "Still inside the retention period".to_string() } else { item.reason.clone() },
-            });
-            continue;
-        }
-        match remove(item).await {
-            Ok(()) => {
-                report.freed_bytes += item.size_bytes;
-                report.removed.push(CleanupRemoved {
-                    id: item.id.clone(),
-                    name: item.name.clone(),
-                    size_bytes: item.size_bytes,
-                });
+        let path = Path::new(&item.path);
+        let covered = item.kind == CleanupKind::BuildCache
+            && path.parent().is_some_and(|parent| removed_trees.contains(parent));
+        let outcome = if !taken_now(item) {
+            Err(anyhow::anyhow!("{}", item.reason))
+        } else if covered {
+            Ok(0)
+        } else {
+            remove(item, items, automatic).await.map(|()| item.inclusive_size_bytes.unwrap_or(item.size_bytes))
+        };
+        match outcome {
+            Ok(size_bytes) => {
+                if item.kind == CleanupKind::Worktree {
+                    removed_trees.insert(path);
+                }
+                report.freed_bytes += size_bytes;
+                report.removed.push(CleanupRemoved { id: item.id.clone(), name: item.name.clone(), size_bytes });
             }
-            Err(e) => report.skipped.push(CleanupSkipped {
-                id: item.id.clone(),
-                name: item.name.clone(),
-                reason: format!("{e:#}"),
+            Err(error) => report.skipped.push(CleanupSkipped {
+                id: item.id.clone(), name: item.name.clone(), reason: format!("{error:#}"),
             }),
         }
     }
     report
 }
 
-/// One removal, re-establishing every check at the last moment: a scan a
-/// minute ago is not a promise about now, and this is the only place that
-/// deletes anything.
-async fn remove(item: &CleanupItem) -> Result<()> {
+fn same_directory(item: &CleanupItem) -> bool {
+    item.identity.is_some() && item.identity == directory_identity(Path::new(&item.path))
+}
+
+/// Checks the current checkout, retention and directory identity before removing anything.
+async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> Result<()> {
+    let path = Path::new(&item.path);
+    let worktree = match item.kind {
+        CleanupKind::Worktree => item,
+        CleanupKind::BuildCache => items.iter().find(|i| i.kind == CleanupKind::Worktree
+            && Some(Path::new(&i.path)) == path.parent())
+            .ok_or_else(|| anyhow::anyhow!("The worktree could not be identified"))?,
+    };
+    let tree = Path::new(&worktree.path);
+    anyhow::ensure!(same_directory(item) && same_directory(worktree), "The directory changed after the scan");
+    let projects = crate::projects::read_projects().await
+        .map_err(|_| anyhow::anyhow!("The project list could not be read"))?;
+    anyhow::ensure!(projects.iter().any(|p| p.path == item.project), "The project is no longer attached");
+    let project = Path::new(&item.project);
+    anyhow::ensure!(tree.parent() == Some(git::worktrees_dir(project).as_path()), "The worktree is outside Wain's managed directory");
+    let reading = read_tree(project, tree).await;
+    anyhow::ensure!(reading.registered && reading.readable, "The worktree's safety could not be established");
+    let sessions = cleanup_sessions().await?;
+    let ours: Vec<_> = sessions.iter().filter(|s| belongs_to(s, &worktree.project, &worktree.name, &worktree.path)).collect();
     match item.kind {
         CleanupKind::Worktree => {
-            // Sessions first: the index is the only record that a tree can be
-            // resumed. A read failure keeps it, exactly as in the scan.
-            let mut sessions = Vec::new();
-            for archived in [false, true] {
-                let mut items = store::list_session_index_items(archived)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("could not read the session list: {e:?}"))?;
-                sessions.append(&mut items);
-            }
-            if sessions.iter().any(|s| belongs_to(s, &item.project, &item.name, &item.path)) {
-                anyhow::bail!("A session started using it, so it was kept");
-            }
-
-            let tree = Path::new(&item.path);
-            let mut branch = None;
-            if tree.is_dir() {
-                let reading = read_tree(Path::new(&item.project), tree).await;
-                if let Some(lock) = &reading.blocked_by {
-                    anyhow::bail!("It is locked or in use ({lock}), so it was kept");
-                }
-                if !reading.readable {
-                    anyhow::bail!("Its git state could not be read, so it was kept");
-                }
-                if !reading.registered {
-                    anyhow::bail!("It is not a registered worktree of this project, so it was kept");
-                }
-                if reading.changed > 0 {
-                    anyhow::bail!("It has local changes now, so it was kept");
-                }
-                if reading.unpushed > 0 {
-                    anyhow::bail!("It has commits only it holds now, so it was kept");
-                }
-                if cache_paths(tree).iter().any(|c| c.file_name().is_some_and(|n| n == "target") && cargo_lock_held(c)) {
-                    anyhow::bail!("A cargo build is running in it, so it was kept");
-                }
-                branch = git::current_branch(&item.path).await;
-            }
-            // A tree git no longer knows still gets pruned, but with no branch
-            // named: deleting a branch is only right when the registered tree
-            // it belonged to is what went.
+            anyhow::ensure!(ours.is_empty(), "A session uses or can resume this worktree");
+            anyhow::ensure!(reading.blocked_by.is_none(), "The worktree is locked or in use");
+            anyhow::ensure!(reading.changed == 0, "It has local changes or untracked files");
+            anyhow::ensure!(reading.unpushed == 0, "It has commits only it holds");
+            let dir = tree.to_path_buf();
+            let last_used = tokio::task::spawn_blocking(move || dir_stats(&dir)).await?
+                .and_then(|(_, newest)| newest);
+            let policy = cleanup_settings().await;
+            anyhow::ensure!(!automatic || policy.auto, "Automatic cleanup is off");
+            anyhow::ensure!(last_used.and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age >= days(policy.retention_days)), "Last use is unknown or inside the retention period");
+            anyhow::ensure!(!cache_paths(tree).iter().any(|c| c.file_name().is_some_and(|n| n == "target")
+                && cargo_lock_held(c)), "A cargo build is running");
+            let branch = git::current_branch(&item.path).await;
+            anyhow::ensure!(same_directory(worktree), "The worktree changed after the scan");
             git::remove_worktree(&item.project, &item.path, branch.as_deref()).await?;
+            anyhow::ensure!(!tree.exists(), "Git kept the worktree");
         }
         CleanupKind::BuildCache => {
-            let path = Path::new(&item.path);
-            if !path.is_dir() {
-                return Ok(());
-            }
-            let tree = path.parent().unwrap_or(path);
-            if item.name == "target" && cargo_lock_held(path) {
-                anyhow::bail!("A cargo build started in it, so it was kept");
-            }
-            match git_out(tree, &["ls-files", "--", &item.name]).await {
-                Ok(out) if out.trim().is_empty() => {}
-                Ok(_) => anyhow::bail!("It holds tracked files, so it was kept"),
-                Err(e) => anyhow::bail!("Could not check what it holds: {e:#}"),
-            }
-            match git_out(tree, &["status", "--porcelain", "--untracked-files=normal", "--", &item.name]).await {
-                Ok(out) if out.trim().is_empty() => {}
-                Ok(_) => anyhow::bail!("It holds files you changed, so it was kept"),
-                Err(e) => anyhow::bail!("Could not check what it holds: {e:#}"),
-            }
+            anyhow::ensure!(path.file_name().and_then(|n| n.to_str()).is_some_and(|name| CACHE_DIRS.contains(&name)),
+                "The directory is outside the recognized cache list");
+            let (safe, reason) = cache_safety(path, tree, &ours, &reading).await;
+            anyhow::ensure!(safe, "{reason}");
+            anyhow::ensure!(same_directory(item) && same_directory(worktree), "The cache or its worktree changed after the scan");
             tokio::fs::remove_dir_all(path).await?;
         }
     }
@@ -716,19 +983,26 @@ fn rfc3339(t: SystemTime) -> String {
 /// leaves the root untouched, and reading the root alone made a busy worktree
 /// look abandoned. Errors count what was read: the size is an estimate, and an
 /// unreadable tree answers `None` for the time, which keeps it.
-fn dir_stats(path: &Path) -> (u64, Option<SystemTime>) {
+fn dir_stats(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let root = std::fs::read_dir(path).ok()?;
     let mut total = 0u64;
     let mut newest: Option<SystemTime> = None;
     let mut seen = 0usize;
+    let mut complete = true;
     let mut stack = vec![path.to_path_buf()];
+    let mut root = Some(root);
     while let Some(next) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&next) else { continue };
-        for entry in entries.flatten() {
+        let Ok(entries) = root.take().map_or_else(|| std::fs::read_dir(next), Ok) else {
+            complete = false;
+            continue;
+        };
+        for entry in entries {
             seen += 1;
             if seen > MAX_WALK_ENTRIES {
-                return (total, newest);
+                return Some((total, None));
             }
-            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(entry) = entry else { complete = false; continue };
+            let Ok(meta) = entry.metadata() else { complete = false; continue };
             if let Ok(t) = meta.modified() {
                 newest = Some(newest.map_or(t, |n| n.max(t)));
             }
@@ -739,11 +1013,7 @@ fn dir_stats(path: &Path) -> (u64, Option<SystemTime>) {
             }
         }
     }
-    (total, newest)
-}
-
-fn dir_size(path: &Path) -> u64 {
-    dir_stats(path).0
+    Some((total, newest.filter(|_| complete)))
 }
 
 /// The machine's name, as a phone will show it. No hostname library is in the
@@ -780,7 +1050,92 @@ pub fn cache_dirs() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::Harness;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn preview(generation: &str) -> CleanupPreview {
+        CleanupPreview {
+            machine: "Fixture".into(),
+            scanned_at: "2026-12-08T08:42:00Z".into(),
+            generation: generation.into(),
+            settings: CleanupSettings::default(),
+            items: Vec::new(),
+            reclaimable_bytes: 0,
+            total_bytes: 0,
+            note: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_schedule_starts_without_a_client_and_repeats_at_twelve_hours() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let count = scans.clone();
+        let schedule = tokio::spawn(schedule_scans(SCAN_EVERY, move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        tokio::task::yield_now().await;
+        assert_eq!(scans.load(Ordering::Relaxed), 1);
+        tokio::time::advance(SCAN_EVERY - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(scans.load(Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(scans.load(Ordering::Relaxed), 2);
+        schedule.abort();
+    }
+
+    #[tokio::test]
+    async fn clients_share_a_scan_and_a_failure_preserves_the_same_snapshot() {
+        let scans = Arc::new(Scans::new());
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let first = scans.start(async {
+            wait.await?;
+            Ok(preview("first"))
+        });
+        let second = scans.start(async { panic!("scan must join the existing attempt") });
+        let pending = second.borrow().clone();
+        assert!(pending.scanning && pending.preview.is_none());
+        finish.send(()).unwrap();
+        let first = completed(first).await.preview.unwrap();
+        let second = completed(second).await.preview.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let failed = scans.start(async { anyhow::bail!("scan paused") });
+        assert!(Arc::ptr_eq(&first, failed.borrow().preview.as_ref().unwrap()));
+        let result = completed(failed).await;
+        assert_eq!(result.error.as_deref(), Some("scan paused"));
+        assert!(Arc::ptr_eq(&first, result.preview.as_ref().unwrap()));
+        assert!(confirmed_preview(&result, Some("first")).is_ok());
+        assert!(confirmed_preview(&result, None).is_err());
+        let newer = completed(scans.start(async { Ok(preview("newer")) })).await;
+        assert!(confirmed_preview(&newer, Some("first")).is_err());
+        let other = Arc::new(Scans::new());
+        assert!(confirmed_preview(&other.state.borrow(), Some("newer")).is_err());
+    }
+
+    #[test]
+    fn replaced_directory_does_not_match_even_when_its_path_is_reused() {
+        let root = std::env::temp_dir().join(format!("wain-cleanup-{}", uuid::Uuid::now_v7()));
+        let path = root.join("target");
+        std::fs::create_dir_all(&path).unwrap();
+        let previous = directory_identity(&path).unwrap();
+        std::fs::rename(&path, root.join("old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_ne!(previous, directory_identity(&path).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_the_completed_scan_but_retires_its_confirmation() {
+        let root = std::env::temp_dir().join(format!("wain-cleanup-{}", uuid::Uuid::now_v7()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let path = root.join("snapshot.json");
+        let saved = preview("original");
+        save_snapshot(&path, &saved).await.unwrap();
+        let recovered = load_snapshot(&path).await.unwrap();
+        assert_eq!(recovered.scanned_at, saved.scanned_at);
+        assert_ne!(recovered.generation, saved.generation);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
 
     fn item(cwd: &str, archived: bool, status: SessionStatus) -> SessionIndexItem {
         let mut item = SessionIndexItem::new(
@@ -832,9 +1187,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::write(dir.join("a/one"), b"12345").unwrap();
         std::fs::write(dir.join("two"), b"123").unwrap();
-        assert_eq!(dir_size(&dir), 8);
-        // A missing directory is zero, not a panic.
-        assert_eq!(dir_size(&dir.join("nope")), 0);
+        assert_eq!(dir_stats(&dir).map(|(size, _)| size), Some(8));
+        assert!(dir_stats(&dir.join("nope")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -859,20 +1213,20 @@ mod tests {
         let policy = CleanupSettings { auto: false, retention_days: 1 };
         let long_ago = SystemTime::now() + Duration::from_secs(365 * 86_400);
         let with_session = vec![item(&at, false, SessionStatus::Idle)];
-        let rows = scan_tree(&project, "one", &at, &with_session, true, policy, long_ago).await;
+        let rows = scan_tree(&project, "one", &at, &with_session, policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
         assert!(!tree_row.removable, "a session kept it: {}", tree_row.reason);
         assert!(!tree_row.expired);
 
         // No session at all: clean, old and therefore removable.
-        let rows = scan_tree(&project, "one", &at, &[], true, policy, long_ago).await;
+        let rows = scan_tree(&project, "one", &at, &[], policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
         assert!(tree_row.removable, "{}", tree_row.reason);
         assert!(tree_row.expired);
 
         // A dirty file protects it again, however old.
         std::fs::write(tree.join("new.txt"), "mine").unwrap();
-        let rows = scan_tree(&project, "one", &at, &[], true, policy, long_ago).await;
+        let rows = scan_tree(&project, "one", &at, &[], policy, long_ago).await;
         let tree_row = rows.iter().find(|r| r.kind == CleanupKind::Worktree).unwrap();
         assert!(!tree_row.removable);
         assert!(tree_row.reason.contains("local changes or untracked"), "{}", tree_row.reason);

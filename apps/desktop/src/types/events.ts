@@ -1009,6 +1009,10 @@ project: string,
  */
 name: string, path: string, sizeBytes: number, 
 /**
+ * Worktree bytes including the caches listed separately.
+ */
+inclusiveSizeBytes?: number, sizeUnavailable: boolean, identityToken: string | null, tool: string | null,
+/**
  * RFC3339, from the worktree's mtime. Absent where it could not be read.
  */
 lastUsed: string | null, 
@@ -1038,7 +1042,11 @@ export type CleanupPreview = {
 /**
  * The machine the files are on, so a phone knows what it is managing.
  */
-machine: string, scannedAt: string, settings: CleanupSettings, items: Array<CleanupItem>, 
+machine: string, scannedAt: string,
+/**
+ * Binds a confirmation to the snapshot issued by this host process.
+ */
+generation: string, settings: CleanupSettings, items: Array<CleanupItem>,
 /**
  * Sum of every row cleanup would really take now.
  */
@@ -1062,6 +1070,11 @@ export type CleanupRemoved = { id: string, name: string, sizeBytes: number, };
  * What a cleanup pass did, drawn under the page.
  */
 export type CleanupReport = { removed: Array<CleanupRemoved>, skipped: Array<CleanupSkipped>, freedBytes: number, };
+
+/**
+ * The owner host's current attempt and most recent completed scan.
+ */
+export type CleanupScanStatus = { settings: CleanupSettings, scanning: boolean, error: string | null, preview: CleanupPreview | null, };
 
 /**
  * The cleanup policy, stored in `settings.json` because the server acts on it
