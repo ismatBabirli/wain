@@ -539,8 +539,11 @@ mod flush {
                     }
                     let mut retrying = HashSet::new();
                     for held in mine {
-                        if retrying.contains(&held.session_id) {
-                            continue;
+                        if !retrying.is_empty()
+                            && (retrying.contains(&held.session_id) || held.end.is_none() || held.head.is_some() || held.remove_worktree)
+                        {
+                            // Only the owner-checked end can pass a pending receipt.
+                            break;
                         }
                         // A card merge's settle lands only on the task as it was merged.
                         if let Some(head) = &held.head {
@@ -616,7 +619,6 @@ mod flush {
                                         break;
                                     }
                                     eprintln!("[held flags err] {}: {message}", saved.name);
-                                    // Only receipt retrieval remains. Other sessions can make progress.
                                     retrying.insert(held.session_id);
                                     continue;
                                 }

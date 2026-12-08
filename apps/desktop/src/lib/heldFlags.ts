@@ -230,7 +230,7 @@ export function overlayHeld(items: SessionIndexItem[], flags: HeldFlag[]): Sessi
   const bySession = new Map(flags.map((h) => [h.sessionId, h]));
   return items.flatMap((item) => {
     const h = bySession.get(item.sessionId);
-    if (!h) return [item];
+    if (!h || (h.end && h.end.created !== item.created)) return [item];
     if (h.end?.delete) return [];
     return [{
       ...item,

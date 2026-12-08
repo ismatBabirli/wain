@@ -44,6 +44,19 @@ describe("overlayHeld", () => {
     expect(out[0]).toMatchObject({ archived: true, aside: true, modified: "2026-11-10T00:00:00Z" });
   });
 
+  it("draws queued Archive and Delete only over the generation they target", () => {
+    const created = "2026-11-10T00:00:00Z";
+    const original = row("task", { created, archived: false });
+    const restored = row("task", { created: "2026-11-15T00:00:00Z", archived: false });
+    const archive = held("task", { aside: undefined, archived: true, end: { created, delete: false } });
+    const deletion = held("task", { aside: undefined, end: { created, delete: true } });
+
+    expect(overlayHeld([original], [archive])[0].archived).toBe(true);
+    expect(overlayHeld([original], [deletion])).toEqual([]);
+    expect(overlayHeld([restored], [archive])[0]).toBe(restored);
+    expect(overlayHeld([restored], [deletion])[0]).toBe(restored);
+  });
+
   it("is the same list with nothing held", () => {
     const items = [row("a")];
     expect(overlayHeld(items, [])).toBe(items);
