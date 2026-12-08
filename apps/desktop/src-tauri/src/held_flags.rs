@@ -181,6 +181,8 @@ pub async fn hold_settle(machine: &str, session_id: &str, created: Option<String
 }
 
 async fn put(held: Held) -> anyhow::Result<Held> {
+    let lock = dispatch_lock(&held.machine);
+    let _dispatch = lock.lock().await;
     edit(|list| {
         supersede(list, |h| h.targets(&held.session_id, held.generation(), Some(&held.machine)));
         list.push(held.clone());
@@ -189,12 +191,22 @@ async fn put(held: Held) -> anyhow::Result<Held> {
     Ok(held)
 }
 
-/// Held for as long as a flush is writing to that machine, so a change made
-/// meanwhile waits and lands after the flag it supersedes, never before it.
-static MACHINES: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+type MachineLocks = LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+// Keep flushes, connected Send and unhold ordered across the host.
+static MACHINES: MachineLocks = LazyLock::new(Default::default);
+// A new held flag can replace later entries while the flush is between RPCs.
+static DISPATCH: MachineLocks = LazyLock::new(Default::default);
 
 fn machine_lock(machine: &str) -> Arc<tokio::sync::Mutex<()>> {
-    MACHINES.lock().unwrap_or_else(|e| e.into_inner()).entry(machine.to_string()).or_default().clone()
+    lock_for(&MACHINES, machine)
+}
+
+fn dispatch_lock(machine: &str) -> Arc<tokio::sync::Mutex<()>> {
+    lock_for(&DISPATCH, machine)
+}
+
+fn lock_for(locks: &MachineLocks, machine: &str) -> Arc<tokio::sync::Mutex<()>> {
+    locks.lock().unwrap_or_else(|e| e.into_inner()).entry(machine.to_string()).or_default().clone()
 }
 
 /// Drops what is held for `session_id`, once any flush writing it has
@@ -395,6 +407,26 @@ mod flush {
             assert_eq!(list().await, vec![old.clone()]);
             let entries = read_queue().await;
             assert_eq!(entries, vec![old, Held { receipt_only: true, ..new }]);
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn set_aside_cannot_overtake_dispatch_or_leave_a_stale_archive() {
+        const TEST: &str = "held_flags::flush::set_aside_cannot_overtake_dispatch_or_leave_a_stale_archive";
+        crate::tests::in_disposable_home(TEST, async {
+            let created = "2026-12-01T00:00:00Z";
+            let old = hold_settle("fixture-host", "row", Some(created.into()), true).await.unwrap();
+            let dispatch = dispatch_lock(&old.machine);
+            let in_flight = dispatch.lock().await;
+            let mut aside = Box::pin(hold(&old.machine, &old.session_id, Some(created), true, None));
+            assert!(futures_util::poll!(&mut aside).is_pending());
+            drop(in_flight);
+            let new = aside.await.unwrap();
+
+            assert!(lock_current_action(&old).await.is_none());
+            let (_dispatch, pending) = lock_current_action(&new).await.unwrap();
+            assert_eq!(pending, vec![Held { receipt_only: true, ..old }, new]);
         });
     }
 
@@ -635,15 +667,18 @@ mod flush {
         Some(crate::store::session_branch(&item, observed.as_deref()).as_deref() == Some(head))
     }
 
-    async fn retrieve_merge_warning(held: &Held, saved: &machines::Saved) -> anyhow::Result<()> {
-        let end = held.end.as_ref().ok_or_else(|| anyhow::anyhow!("Held merge receipt has no request"))?;
+    async fn retrieve_merge_warning(held: &Held, end: &End, saved: &machines::Saved) -> anyhow::Result<Option<String>> {
         let response = tokio::time::timeout(machines::SWEEP, machines::call_checked(saved, "superseded_merge_warning", json!({
             "sessionId": held.session_id, "created": end.created, "request": end.request,
         }))).await?.map_err(|error| anyhow::anyhow!("{}", error.message()))?;
-        if let Some(message) = serde_json::from_value::<Option<String>>(response)? {
-            save_cleanup_warning(held, end, format!("{}: {message}", saved.name)).await?;
-        }
-        Ok(())
+        Ok(serde_json::from_value(response)?)
+    }
+
+    // Check the snapshot entry under the same guard that a newer hold must acquire.
+    async fn lock_current_action(held: &Held) -> Option<(tokio::sync::OwnedMutexGuard<()>, Vec<Held>)> {
+        let guard = dispatch_lock(&held.machine).lock_owned().await;
+        let queued = read_queue().await;
+        queued.contains(held).then_some((guard, queued))
     }
 
     /// Writes each held flag to its server, `only` that machine's where given.
@@ -677,19 +712,43 @@ mod flush {
                         continue;
                     }
                     let mut retrying = HashSet::new();
+                    let mut confirmed = Vec::new();
                     let (receipts, actions): (Vec<_>, Vec<_>) = mine.into_iter().partition(|held| held.receipt_only);
                     for held in receipts {
-                        match retrieve_merge_warning(&held, saved).await {
-                            Ok(()) => done.push(held),
+                        let Some(end) = &held.end else { continue };
+                        match retrieve_merge_warning(&held, end, saved).await {
+                            Ok(None) => done.push(held),
+                            Ok(Some(message)) => {
+                                if let Err(error) = save_cleanup_warning(&held, end, format!("{}: {message}", saved.name)).await {
+                                    eprintln!("[held flags err] {}: {error:#}", saved.name);
+                                    confirmed.push(held);
+                                } else {
+                                    done.push(held);
+                                }
+                            }
                             Err(error) => eprintln!("[held flags err] {}: {error:#}", saved.name),
                         }
                     }
                     for held in actions {
+                        let Some((_dispatch, queued)) = lock_current_action(&held).await else {
+                            continue;
+                        };
                         if !retrying.is_empty()
                             && (retrying.contains(&held.session_id) || held.end.is_none() || held.head.is_some() || held.remove_worktree)
                         {
                             // Only the owner-checked end can pass a pending receipt.
                             break;
+                        }
+                        if queued.iter().any(|receipt| {
+                            receipt.receipt_only && receipt.machine == held.machine && receipt.session_id == held.session_id
+                                && held.generation().is_none_or(|created| receipt.generation() == Some(created))
+                                && !done.contains(receipt) && !confirmed.contains(receipt)
+                        }) {
+                            // An unconfirmed Archive can still arrive at the owner.
+                            if held.end.is_some() {
+                                break;
+                            }
+                            continue;
                         }
                         if held.end.is_none() && (held.archived.is_some() || held.head.is_some() || held.remove_worktree) {
                             // A legacy settle carries no generation for either effect.

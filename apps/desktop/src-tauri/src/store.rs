@@ -2018,9 +2018,12 @@ async fn observe_preserved_checkout(path: &Path) -> Result<Option<PreservedCheck
 
 fn archive_checkout_identity(item: &SessionIndexItem, candidate: &Path) -> Result<Option<PreservedCheckout>> {
     let Some(identity) = held_checkout_origin(item)? else { return Ok(None) };
-    let path = candidate.parent().zip(candidate.file_name())
-        .map_or_else(|| candidate.to_path_buf(), |(parent, name)| crate::git::resolved(parent).join(name));
-    Ok(Some(PreservedCheckout { path, identity }))
+    Ok(Some(PreservedCheckout { path: resolved_checkout_path(candidate), identity }))
+}
+
+fn resolved_checkout_path(path: &Path) -> PathBuf {
+    path.parent().zip(path.file_name())
+        .map_or_else(|| path.to_path_buf(), |(parent, name)| crate::git::resolved(parent).join(name))
 }
 
 async fn preserved_merges_path() -> Result<PathBuf> {
@@ -2086,12 +2089,21 @@ pub(crate) async fn checkout_preserved_for_retention(path: &Path) -> Result<bool
     if records.checkouts.is_empty() {
         return Ok(false);
     }
-    let resolved = crate::git::resolved(path);
-    if !records.checkouts.iter().any(|saved| saved.path == resolved) {
+    let resolved = resolved_checkout_path(path);
+    let candidates: Vec<_> = records.checkouts.into_iter().filter(|saved| saved.path == resolved).collect();
+    if candidates.is_empty() {
         return Ok(false);
     }
-    let Some(identity) = CheckoutIdentity::read_path(path).await? else { return Ok(false) };
-    Ok(records.checkouts.iter().any(|saved| saved.path == resolved && saved.identity.matches(&identity)))
+    if let Some(identity) = CheckoutIdentity::read_path(path).await? {
+        return Ok(candidates.iter().any(|saved| saved.identity.matches(&identity)));
+    }
+    for saved in candidates {
+        let Some(registration) = saved.identity.registration else { continue };
+        if CheckoutIdentity::file_identity(&registration.path, true).await?.as_ref() == Some(&registration.identity) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn held_checkout_origin(item: &SessionIndexItem) -> Result<Option<CheckoutIdentity>> {

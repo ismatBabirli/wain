@@ -657,13 +657,11 @@ async fn remove(item: &CleanupItem) -> Result<()> {
                 }
                 branch = git::current_branch(&item.path).await;
             }
-            // A tree git no longer knows still gets pruned, but with no branch
-            // named: deleting a branch is only right when the registered tree
-            // it belonged to is what went.
+            // Retention owns only this registration. Another checkout may be temporarily absent.
             if store::checkout_preserved_for_retention(tree).await? {
                 anyhow::bail!("Queued merge cleanup preserved this checkout");
             }
-            git::remove_worktree(&item.project, &item.path, branch.as_deref()).await?;
+            git::remove_worktree_for_retention(&item.project, &item.path, branch.as_deref()).await?;
         }
         CleanupKind::BuildCache => {
             let path = Path::new(&item.path);
@@ -902,6 +900,7 @@ mod tests {
                 assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             };
             run(&["init", "-q", "-b", "main"]);
+            run(&["config", "gc.worktreePruneExpire", "now"]);
             run(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-qm", "first"]);
             let tree = store::worktree_path(project_path, "preserved");
             let returning = store::worktree_path(project_path, "returning");
@@ -937,21 +936,28 @@ mod tests {
                 .await.unwrap();
             crate::set_session_flags("returning-merge", Some(false), None, None, None, sink.clone()).await.unwrap();
             std::fs::write(Path::new(&returning).join("uncommitted"), "keep my work").unwrap();
+            let link = std::fs::read_to_string(Path::new(&returning).join(".git")).unwrap();
+            let registration = PathBuf::from(link.trim().strip_prefix("gitdir: ").unwrap());
+            let gitdir = std::fs::read_to_string(registration.join("gitdir")).unwrap();
             let temporary = home.join("temporarily-absent");
             std::fs::rename(&returning, &temporary).unwrap();
             assert!(crate::delete_session("returning-merge", sink).await.unwrap());
             drop(crate::session_processes::lock("returning-merge").await);
             assert!(store::get_session_index_item("returning-merge").await.unwrap().is_none());
+
+            let next_year = SystemTime::now() + days(365);
+            assert!(store::checkout_preserved_for_retention(Path::new(&returning)).await.unwrap());
+            let report = auto_pass_at(next_year).await.unwrap();
+            assert!(report.removed.iter().any(|removed| removed.name == "unrelated"));
+            assert!(!Path::new(&unrelated).exists());
+            assert_eq!(std::fs::read_to_string(registration.join("gitdir")).unwrap(), gitdir);
             std::fs::rename(&temporary, &returning).unwrap();
             assert!(store::checkout_preserved_for_retention(Path::new(&returning)).await.unwrap());
             assert_eq!(std::fs::read_to_string(Path::new(&returning).join("uncommitted")).unwrap(), "keep my work");
             std::fs::remove_file(Path::new(&returning).join("uncommitted")).unwrap();
 
-            let next_year = SystemTime::now() + days(365);
-            let report = auto_pass_at(next_year).await.unwrap();
-            assert!(report.removed.iter().any(|removed| removed.name == "unrelated"));
+            assert!(auto_pass_at(next_year).await.is_none());
             assert!(Path::new(&tree).join(".git").exists());
-            assert!(!Path::new(&unrelated).exists());
             assert!(Path::new(&returning).join(".git").exists());
 
             run(&["worktree", "remove", "--force", &tree]);

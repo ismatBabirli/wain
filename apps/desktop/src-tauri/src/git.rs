@@ -2098,6 +2098,15 @@ pub(crate) async fn remote_for(cwd: &str, repo: &str) -> Option<String> {
 /// rather than as a failure: the directory is what the reader asked to be rid
 /// of, and a branch left behind is tidy-up, not a failed removal.
 pub async fn remove_worktree(project_path: &str, worktree_path: &str, branch: Option<&str>) -> Result<bool> {
+    remove_worktree_with_prune(project_path, worktree_path, branch, true).await
+}
+
+/// Retention only owns the selected checkout, including its Git registration.
+pub(crate) async fn remove_worktree_for_retention(project_path: &str, worktree_path: &str, branch: Option<&str>) -> Result<bool> {
+    remove_worktree_with_prune(project_path, worktree_path, branch, false).await
+}
+
+async fn remove_worktree_with_prune(project_path: &str, worktree_path: &str, branch: Option<&str>, prune: bool) -> Result<bool> {
     let project = PathBuf::from(project_path);
     let tree = PathBuf::from(worktree_path);
 
@@ -2117,20 +2126,23 @@ pub async fn remove_worktree(project_path: &str, worktree_path: &str, branch: Op
     // result is dropped rather than checked.
     let _ = git(project_path, &["worktree", "unlock", worktree_path]).await;
 
-    if Path::new(worktree_path).exists() {
+    if !prune || tree.exists() {
         if let Err(e) = run(project_path, &["worktree", "remove", "--force", worktree_path]).await {
-            // Git no longer recognising the tree is the outcome we wanted, not
-            // a failure: prune the stale registration and carry on. Anything
-            // else is a real refusal and the reader has to see it.
-            if !is_stale_worktree_error(&e.to_string()) {
+            // Retention can't clean a stale registration by pruning its neighbors.
+            let stale = if prune {
+                is_stale_worktree_error(&e.to_string())
+            } else {
+                e.to_string().to_lowercase().contains("is not a working tree")
+            };
+            if !stale {
                 return Err(e);
             }
         }
     }
 
-    // Runs whichever way the removal above went — a directory deleted by hand
-    // leaves a registration behind that nothing else clears.
-    let _ = git(project_path, &["worktree", "prune"]).await;
+    if prune {
+        let _ = git(project_path, &["worktree", "prune"]).await;
+    }
 
     let Some(branch) = branch else {
         return Ok(false);
