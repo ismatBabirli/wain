@@ -37,22 +37,33 @@ let started = false;
 const changed = channel<void>();
 const landedRows = channel<Landed>();
 const refusedEnds = channel<string>();
-const shownCleanupWarnings = new Set<string>();
-let warningReaders = 0;
+const warningsChanged = channel<void>();
+let cleanupWarnings: CleanupWarning[] = [];
+let warningRead = 0;
 
 async function readCleanupWarnings() {
-  if (!warningReaders) return;
+  const asked = ++warningRead;
   try {
     const pending = await invoke<CleanupWarning[]>("held_cleanup_warnings", {}, LOCAL);
-    if (!warningReaders || !pending.length) return;
-    const unseen = pending.filter(({ id }) => !shownCleanupWarnings.has(id));
-    if (unseen.length) {
-      refusedEnds.emit(unseen.map(({ message }) => message).join("\n"));
-      for (const { id } of unseen) shownCleanupWarnings.add(id);
-    }
-    await invoke("ack_held_cleanup_warnings", { ids: pending.map(({ id }) => id) }, LOCAL);
+    if (asked !== warningRead || !Array.isArray(pending)) return;
+    cleanupWarnings = pending;
+    warningsChanged.emit();
   } catch {
     // An unacknowledged warning is read again after reconnect.
+  }
+}
+
+/// Leaves a warning in place until the reader dismisses it in the composer.
+export async function dismissCleanupWarnings(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  try {
+    await invoke("ack_held_cleanup_warnings", { ids }, LOCAL);
+    warningRead++;
+    cleanupWarnings = cleanupWarnings.filter(({ id }) => !ids.includes(id));
+    warningsChanged.emit();
+    void readCleanupWarnings();
+  } catch {
+    // Keep the warning available when the acknowledgement fails.
   }
 }
 
@@ -109,6 +120,18 @@ export function useHeldFlags(): HeldFlag[] {
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
+function subscribeCleanupWarnings(listener: () => void): () => void {
+  start();
+  void readCleanupWarnings();
+  return warningsChanged.subscribe(listener);
+}
+
+const cleanupWarningsSnapshot = () => cleanupWarnings;
+
+export function useCleanupWarnings(): CleanupWarning[] {
+  return useSyncExternalStore(subscribeCleanupWarnings, cleanupWarningsSnapshot, cleanupWarningsSnapshot);
+}
+
 /// Rows a flush just wrote, as their own servers answered them.
 export function onLanded(listener: (landed: Landed) => void): () => void {
   start();
@@ -116,14 +139,8 @@ export function onLanded(listener: (landed: Landed) => void): () => void {
 }
 
 export function onHeldEndRefused(listener: (error: string) => void): () => void {
-  const unsubscribe = refusedEnds.subscribe(listener);
-  warningReaders++;
   start();
-  void readCleanupWarnings();
-  return () => {
-    warningReaders--;
-    unsubscribe();
-  };
+  return refusedEnds.subscribe(listener);
 }
 
 export const heldFlagFor = (sessionId: string): HeldFlag | undefined =>

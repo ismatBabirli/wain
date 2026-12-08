@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { finishSessionEnd, holdSessionEnd, onHeldEndRefused, overlayHeld, type HeldFlag, type SessionEnd } from "@/lib/heldFlags";
+import { dismissCleanupWarnings, finishSessionEnd, holdSessionEnd, onHeldEndRefused, overlayHeld, type HeldFlag, type SessionEnd } from "@/lib/heldFlags";
 import { invoke, listen, type ServerEventCallback } from "@/lib/transport";
 import type { SessionIndexItem } from "@/types/events";
 
@@ -66,41 +66,28 @@ it("queues the original archive receipt after a lost connected reply", async () 
   expect(invoke).toHaveBeenNthCalledWith(2, "hold_session_end", { machine: "paired", ...end }, "local");
 });
 
-it("delivers stored cleanup warnings on reopen and retries their acknowledgement after reconnect", async () => {
+it("reads warnings on startup and reconnect without acknowledging them", async () => {
   const handlers = new Map<string, ServerEventCallback<unknown>>();
   vi.mocked(listen).mockImplementation(async (event, handle) => {
     handlers.set(event, handle as ServerEventCallback<unknown>);
     return () => { handlers.delete(event); };
   });
-  const first = { id: "first", message: "First held Delete kept its checkout." };
-  const second = { id: "second", message: "Second held Delete kept its checkout." };
-  let pending = [first, second];
-  let allowAck = false;
+  const pending = [{ id: "first", message: "First held Delete kept its checkout." }];
   vi.mocked(invoke).mockClear().mockImplementation(async (command) => {
     if (command === "held_cleanup_warnings") return pending as never;
-    if (command === "ack_held_cleanup_warnings") {
-      if (!allowAck) throw new Error("Acknowledgement lost");
-      pending = [];
-      return null as never;
-    }
     return [] as never;
   });
 
   const warning = vi.fn();
   const close = onHeldEndRefused(warning);
-  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("ack_held_cleanup_warnings", { ids: ["first", "second"] }, "local"));
-  expect(warning).toHaveBeenCalledExactlyOnceWith(first.message + "\n" + second.message);
-  allowAck = true;
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("held_cleanup_warnings", {}, "local"));
+  vi.mocked(invoke).mockClear();
   handlers.get("live_state")?.({ id: 1, event: "live_state", payload: {}, server: "local" });
-  await vi.waitFor(() => expect(pending).toHaveLength(0));
-  expect(warning).toHaveBeenCalledTimes(1);
-  close();
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("held_cleanup_warnings", {}, "local"));
+  expect(warning).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalledWith("ack_held_cleanup_warnings", expect.anything(), "local");
 
-  const arrivedWhileClosed = { id: "third", message: "Another held Delete kept its checkout." };
-  pending = [arrivedWhileClosed];
-  const reopened = vi.fn();
-  const closeAgain = onHeldEndRefused(reopened);
-  await vi.waitFor(() => expect(pending).toHaveLength(0));
-  expect(reopened).toHaveBeenCalledExactlyOnceWith(arrivedWhileClosed.message);
-  closeAgain();
+  await dismissCleanupWarnings(["first"]);
+  expect(invoke).toHaveBeenCalledWith("ack_held_cleanup_warnings", { ids: ["first"] }, "local");
+  close();
 });

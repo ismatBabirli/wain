@@ -45,6 +45,7 @@ import { filterPrs, prEmptyNote, prIdentifier } from "@/lib/prMention";
 import { placeSegments } from "@/lib/richText";
 import { chordFromKey, sameChord } from "@/lib/shortcuts";
 import { LOCAL, serverOfPath } from "@/lib/transport";
+import { dismissCleanupWarnings, useCleanupWarnings } from "@/lib/heldFlags";
 import { forget, keepUploading, MAX_UPLOAD_BYTES } from "@/lib/uploads";
 import {
   canSwitchTracker,
@@ -288,6 +289,7 @@ export default function ChatInput({
   onRemoveWorktree,
 }: ChatInputProps) {
   const [message, setMessage] = useDraft(sessionId);
+  const cleanupWarnings = useCleanupWarnings();
   const editorRef = useRef<HTMLDivElement | null>(null);
   const controlsRef = useRef<HTMLDivElement | null>(null);
   // Past one line the text takes the card's whole width and the controls drop
@@ -909,6 +911,7 @@ export default function ChatInput({
     );
   }
 
+  const shownError = [error, ...cleanupWarnings.map(({ message }) => message)].filter(Boolean).join("\n");
   return (
     <div className="px-4 pb-4">
       <form
@@ -941,13 +944,18 @@ export default function ChatInput({
             the left, which put it between the reader and the first word of
             every message and needed a `text-indent` on the first line to make
             room. A flex row with the button after the text costs neither. */}
-        {error && (
+        {shownError && (
           <div className="mb-2 flex items-start gap-2 px-1 text-ui text-destructive">
-            <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">{error}</span>
-            {onDismissError && (
+            <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">{shownError}</span>
+            {(onDismissError || cleanupWarnings.length > 0) && (
               <button
                 type="button"
-                onClick={onDismissError}
+                onClick={(event) => {
+                  if (event.currentTarget.getClientRects().length && !document.hidden) {
+                    void dismissCleanupWarnings(cleanupWarnings.map(({ id }) => id));
+                  }
+                  onDismissError?.();
+                }}
                 aria-label="Dismiss error"
                 className="mt-px shrink-0 rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
               >

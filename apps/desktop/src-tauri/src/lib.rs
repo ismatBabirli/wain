@@ -1962,6 +1962,49 @@ mod tests {
 
     #[cfg(any(feature = "serve", feature = "desktop"))]
     #[test]
+    fn a_quiet_held_delete_replays_after_a_lost_reply_and_receipt_fault() {
+        use super::*;
+        const TEST: &str = "tests::a_quiet_held_delete_replays_after_a_lost_reply_and_receipt_fault";
+        const COMMIT_ONLY: &str = "WAIN_TEST_QUIET_DELETE_COMMIT";
+        const REQUEST: &str = "019a0000-0000-7000-8000-000000000003";
+        const CREATED: &str = "2026-12-01T00:00:00Z";
+        in_disposable_home(TEST, async {
+            let home = store::get_home_app_dir().await.unwrap();
+            if std::env::var_os(COMMIT_ONLY).is_some() {
+                let mut row = session_row("quiet", home.to_str().unwrap(), None);
+                row.created = CREATED.into();
+                store::append_session_index_item(row).await.unwrap();
+                let plan = store::prepare_delete("quiet", false, Some(REQUEST)).await.unwrap().unwrap();
+                store::commit_delete("quiet", &plan, Some(REQUEST)).await.unwrap();
+                std::process::exit(44);
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST]).env(COMMIT_ONLY, "1").status().unwrap();
+            assert_eq!(status.code(), Some(44));
+
+            let receipts = home.join("sessions/delete-receipts.json");
+            std::fs::create_dir(&receipts).unwrap();
+            let sink = Sink::new(|_, _| {});
+            let replay = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
+            assert!(matches!(replay, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
+            assert!(store::get_session_index_item("quiet").await.unwrap().is_none());
+            std::fs::remove_dir(&receipts).unwrap();
+
+            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink).await.unwrap();
+            assert!(matches!(result, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !store::delete_cleanups().await.unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let saved: serde_json::Value = store::read_json(&receipts).await.unwrap();
+            assert_eq!(saved[0].get("request").and_then(serde_json::Value::as_str), Some(REQUEST));
+            assert_eq!(saved[0].get("cleanup_warning"), Some(&serde_json::Value::Null));
+        });
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
     fn recovering_delete_cleanup_preserves_checkout_data_from_an_older_job() {
         use super::*;
         const TEST: &str = "tests::recovering_delete_cleanup_preserves_checkout_data_from_an_older_job";

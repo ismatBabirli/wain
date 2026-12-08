@@ -2116,7 +2116,7 @@ struct PreparedDelete {
 struct DeleteReceipt {
     target: ArchiveTarget,
     request: String,
-    cleanup_warning: String,
+    cleanup_warning: Option<String>,
 }
 
 async fn retain_delete_receipt(dir: &Path, receipt: DeleteReceipt) -> Result<()> {
@@ -2197,10 +2197,10 @@ pub(crate) async fn recorded_delete_warning(target: &ArchiveTarget, request: &st
     publish_delete_cleanup(&dir.join("index.json")).await?;
     let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
     if let Some(receipt) = jobs.get(target).and_then(|job| job.receipt.as_ref()).filter(|receipt| receipt.matches(target, request)) {
-        return Ok(Some(receipt.cleanup_warning.clone()));
+        return Ok(receipt.cleanup_warning.clone());
     }
     let receipts: Vec<DeleteReceipt> = read_json(&dir.join("delete-receipts.json")).await?;
-    Ok(receipts.into_iter().find(|receipt| receipt.matches(target, request)).map(|receipt| receipt.cleanup_warning))
+    Ok(receipts.into_iter().find(|receipt| receipt.matches(target, request)).and_then(|receipt| receipt.cleanup_warning))
 }
 
 /// Loads the committed cleanup records, including the last index rename after a restart.
@@ -2293,14 +2293,13 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan, request: Option
     let ids: HashSet<_> = plan.ids().collect();
     let (rows, remaining): (Vec<_>, _) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
     let root = plan.targets[0].session.clone();
-    let receipt = request
-        .filter(|_| rows.iter().any(|row| !row.worktree_removed && row.worktree_name.is_some()))
-        .map(|request| DeleteReceipt {
-            target: root.clone(),
-            request: request.into(),
-            cleanup_warning: "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.".into(),
-        });
-    let cleanup_warning = receipt.as_ref().map(|receipt| receipt.cleanup_warning.clone());
+    let cleanup_warning = (request.is_some() && rows.iter().any(|row| !row.worktree_removed && row.worktree_name.is_some()))
+        .then(|| "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.".into());
+    let receipt = request.map(|request| DeleteReceipt {
+        target: root.clone(),
+        request: request.into(),
+        cleanup_warning: cleanup_warning.clone(),
+    });
     let cleanup = rows.iter().map(|row| {
         let target = ArchiveTarget::from(row);
         let is_root = target == root;

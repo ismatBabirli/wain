@@ -237,6 +237,7 @@ mod flush {
     use super::*;
     use crate::{machines, sink::Sink};
     use serde_json::{json, Value};
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
     /// How often a held flag is tried while nothing says its server is back.
@@ -535,7 +536,11 @@ mod flush {
                     if saved.off || waiting {
                         continue;
                     }
+                    let mut retrying = HashSet::new();
                     for held in mine {
+                        if retrying.contains(&held.session_id) {
+                            continue;
+                        }
                         // A card merge's settle lands only on the task as it was merged.
                         if let Some(head) = &held.head {
                             match still_on(saved, &held.session_id, head).await {
@@ -630,11 +635,16 @@ mod flush {
                                 done.push(held);
                             }
                             Err(e) => {
-                                let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-                                let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
-                                backoff.insert(id.clone(), (now + wait, wait));
+                                let disconnected = matches!(e, machines::CallError::Connection(_));
                                 eprintln!("[held flags err] {}: {}", saved.name, e.message());
-                                break;
+                                if disconnected {
+                                    let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+                                    let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
+                                    backoff.insert(id.clone(), (now + wait, wait));
+                                    break;
+                                }
+                                // The host answered. Keep this session in order and try independent rows.
+                                retrying.insert(held.session_id);
                             }
                         }
                     }
