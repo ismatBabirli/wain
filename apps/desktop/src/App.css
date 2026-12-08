@@ -2031,13 +2031,16 @@ body.session-drag * {
   background: var(--term-bg);
 }
 
-@keyframes bot-strip-working {
-  from { opacity: 0.45; }
-  to { opacity: 1; }
+.bot-strip-working {
+  top: calc(50% - 21px);
+  left: calc(50% - 5px);
+  width: 10px;
+  height: 2px;
+  border-radius: 1px;
+  background: #414952;
+  opacity: 0;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .bot-strip-working {
-    animation: bot-strip-working 850ms ease-in-out infinite alternate;
-  }
+[data-mode="dark"] .bot-strip-working {
+  background: #d0d7de;
 }

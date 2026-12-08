@@ -25,7 +25,7 @@ struct BotsView: View {
             .botRosterLayer(visible: !showStrip, animation: rosterFade)
 
             rosterList {
-                if !bots.isEmpty { BotIconStrip(bots: bots) }
+                if !bots.isEmpty { BotIconStrip(bots: bots, active: showStrip) }
             }
             .botRosterLayer(visible: showStrip, animation: rosterFade)
         }
@@ -161,6 +161,7 @@ private struct BotIconStrip: View {
     @AccessibilityFocusState private var namesAccessibilityFocused: Bool
 
     let bots: [(server: UUID, bot: Bot)]
+    let active: Bool
 
     var body: some View {
         let slot = max(48, iconSlot)
@@ -175,7 +176,7 @@ private struct BotIconStrip: View {
             HStack(spacing: gap) {
                 ForEach(shown, id: \.row.bot.id) { entry in
                     Button { nav.openBot(entry.row.server, entry.row.bot, in: store) } label: {
-                        BotStripFace(bot: entry.row.bot, attention: entry.attention, slot: slot)
+                        BotStripFace(bot: entry.row.bot, attention: entry.attention, slot: slot, active: active)
                             .opacity(store.offline(entry.row.server) ? 0.45 : 1)
                     }
                     .buttonStyle(BotStripPress())
@@ -267,6 +268,7 @@ private struct BotStripFace: View {
     let bot: Bot
     let attention: BotAttention
     let slot: CGFloat
+    let active: Bool
 
     var body: some View {
         BotFace(bot: bot, size: 44)
@@ -285,22 +287,74 @@ private struct BotStripFace: View {
                 }
             }
             .overlay {
-                if attention.working {
-                    let ring = RoundedRectangle(cornerRadius: Theme.Radius.md)
-                        .inset(by: 2)
-                        .stroke(Theme.secondary, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    if reduceMotion {
-                        ring
-                    } else {
-                        ring.phaseAnimator([false, true]) { content, bright in
-                            content.opacity(bright ? 1 : 0.45)
-                        } animation: { _ in .easeInOut(duration: 0.85) }
-                    }
+                if active {
+                    BotWorkingBar(working: attention.working)
+                        .offset(y: -25)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .onChange(of: attention.asking || !attention.unread ? 0 : max(1, attention.replies)) { old, new in
                 if new > old && !reduceMotion { pulse += 1 }
             }
+    }
+}
+
+private struct BotWorkingBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    let working: Bool
+
+    var body: some View {
+        let bar = Capsule()
+            .fill(colorScheme == .dark ? Color(red: 208 / 255, green: 215 / 255, blue: 222 / 255)
+                  : Color(red: 65 / 255, green: 73 / 255, blue: 82 / 255))
+            .frame(width: 10, height: 2)
+        if reduceMotion {
+            bar.opacity(working ? 1 : 0)
+        } else {
+            AnimatedBotWorkingBar(bar: bar, working: working)
+        }
+    }
+}
+
+private struct AnimatedBotWorkingBar<Bar: View>: View {
+    @State private var started: (time: TimeInterval, opacity: Double)?
+    @State private var stopped: (time: TimeInterval, opacity: Double)?
+    let bar: Bar
+    let working: Bool
+
+    var body: some View {
+        TimelineView(.animation(paused: started == nil && stopped == nil)) { _ in
+            bar.opacity(opacity(at: ProcessInfo.processInfo.systemUptime))
+        }
+        .task(id: working) {
+            let now = ProcessInfo.processInfo.systemUptime
+            let current = opacity(at: now)
+            if working {
+                started = (now, current)
+                stopped = nil
+            } else if started != nil {
+                stopped = (now, current)
+                started = nil
+                try? await Task.sleep(for: .milliseconds(120))
+                if !Task.isCancelled { stopped = nil }
+            }
+        }
+    }
+
+    /// Sample the same curve for display and for an interrupted fade.
+    private func opacity(at time: TimeInterval) -> Double {
+        if let stopped {
+            return stopped.opacity * (1 - UnitCurve.easeIn.value(at: min(1, (time - stopped.time) / 0.12)))
+        }
+        guard let started else { return 0 }
+        let elapsed = time - started.time
+        if elapsed < 0.12 {
+            return started.opacity + (0.78 - started.opacity) * UnitCurve.easeOut.value(at: elapsed / 0.12)
+        }
+        let phase = (elapsed - 0.12).truncatingRemainder(dividingBy: 4) / 2
+        return 0.78 + 0.22 * UnitCurve.easeInOut.value(at: 1 - abs(phase - 1))
     }
 }
 

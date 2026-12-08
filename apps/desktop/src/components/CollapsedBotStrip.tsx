@@ -116,7 +116,39 @@ export function fadeBotRoster(current: HTMLElement, overlay: HTMLElement, durati
   current.animate([{ opacity: 0 }, { opacity: 1 }], { duration });
 }
 
-/// Pulses behind the avatar, with a steady halo when motion is reduced.
-export function BotWorkingHalo() {
-  return <span aria-hidden className="bot-strip-working pointer-events-none absolute -inset-[3px] rounded-full bg-sidebar-foreground/15" />;
+/// The exit fade starts at the opacity the reader was seeing when work stopped.
+export function BotWorkingBar({ working }: { working: boolean }) {
+  const bar = useRef<HTMLSpanElement>(null);
+
+  useLayoutEffect(() => {
+    const element = bar.current!;
+    return () => {
+      for (const animation of element.getAnimations()) animation.cancel();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const element = bar.current!;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => {
+      const opacity = Number(getComputedStyle(element).opacity);
+      for (const animation of element.getAnimations()) animation.cancel();
+      element.style.opacity = reduced.matches && working ? "1" : "0";
+      if (reduced.matches || (!working && opacity === 0)) return;
+
+      element.animate([{ opacity }, { opacity: working ? 0.78 : 0 }], {
+        duration: 120,
+        easing: working ? "ease-out" : "ease-in",
+        fill: working ? "forwards" : "none",
+      });
+      if (working) element.animate([{ opacity: 0.78 }, { opacity: 1 }], {
+        delay: 120, duration: 2000, easing: "ease-in-out", direction: "alternate", iterations: Infinity,
+      });
+    };
+
+    update();
+    reduced.addEventListener("change", update);
+    return () => reduced.removeEventListener("change", update);
+  }, [working]);
+
+  return <span ref={bar} aria-hidden className="bot-strip-working pointer-events-none absolute" />;
 }
