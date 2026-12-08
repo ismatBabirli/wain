@@ -240,7 +240,7 @@ struct StorageSettings: View {
                     Spacer()
                     Button("Clean up") {
                         pendingServer = server
-                        pendingIds = selected
+                        pendingIds = Array(selected)
                         confirming = true
                     }
                     .buttonStyle(.borderedProminent)
@@ -254,7 +254,7 @@ struct StorageSettings: View {
     private func row(_ item: CleanupItem) -> some View {
         // The same rule the server enforces: a worktree needs age and safety,
         // a cache only safety.
-        let canPick = item.isWorktree ? item.expired : item.removable
+        let canPick = item.kind == "worktree" ? item.expired : item.removable
         return Button {
             guard canPick else { return }
             Haptic.select()
