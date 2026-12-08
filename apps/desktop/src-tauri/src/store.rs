@@ -1499,6 +1499,34 @@ fn tree_parent_in<'a>(items: &'a [SessionIndexItem], item: &SessionIndexItem) ->
     }
 }
 
+/// Checks lineage in this index and returns the links it cannot resolve here.
+pub async fn check_ancestry(from: &str, target: &str) -> Result<(bool, Vec<String>)> {
+    let items = cached_index().await?;
+    let (above, unresolved) = check_ancestry_in(&items, from, target);
+    Ok((above, unresolved.into_iter().map(str::to_string).collect()))
+}
+
+fn check_ancestry_in<'a>(
+    items: &'a [SessionIndexItem],
+    from: &str,
+    target: &str,
+) -> (bool, Vec<&'a str>) {
+    let mut at = items.iter().find(|item| item.session_id == from);
+    let mut unresolved = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(item) = at.filter(|item| seen.insert(item.session_id.as_str())) {
+        let parent_id = item.parent_session_id.as_deref();
+        if item.session_id == target || parent_id == Some(target) {
+            return (true, Vec::new());
+        }
+        at = tree_parent_in(items, item);
+        if at.is_none() {
+            unresolved.extend(item.adopted_by.as_deref().or(parent_id));
+        }
+    }
+    (from == target, unresolved)
+}
+
 /// Live is unsettled and not `gone`, the session a delete is about to remove.
 fn live(item: &SessionIndexItem, gone: Option<&str>) -> bool {
     !item.archived && gone != Some(item.session_id.as_str())
@@ -3742,6 +3770,18 @@ mod tests {
 
     fn adopted<'a>(items: &'a [SessionIndexItem], id: &str) -> Option<&'a str> {
         items.iter().find(|i| i.session_id == id)?.adopted_by.as_deref()
+    }
+
+    #[test]
+    fn settle_ancestry_uses_an_adopter_and_reports_an_unbridged_parent() {
+        let mut caller = tree_item("caller", Some("missing"));
+        caller.adopted_by = Some("root".into());
+        let items = [caller, tree_item("root", None), tree_item("sibling", Some("root")), tree_item("orphan", Some("missing"))];
+        assert_eq!(check_ancestry_in(&items, "caller", "root"), (true, vec![]));
+        assert_eq!(check_ancestry_in(&items, "caller", "missing"), (true, vec![]));
+        assert_eq!(check_ancestry_in(&items, "caller", "sibling"), (false, vec![]));
+        assert_eq!(check_ancestry_in(&items, "orphan", "sibling"), (false, vec!["missing"]));
+        assert_eq!(check_ancestry_in(&items, "unknown", "root"), (false, vec![]));
     }
 
     /// bot → task → sub → subsub. Settling the task hands `sub` to the bot;
