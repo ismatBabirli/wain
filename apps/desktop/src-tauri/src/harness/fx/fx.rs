@@ -24,6 +24,7 @@ pub(crate) mod prewarm;
 use crate::events::{AgentEventPayload, ApprovalPolicy};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
+use crate::harness::rpc::WriteJournal;
 use crate::harness::{read_stderr, record_failure, Harness::Fx};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
@@ -184,6 +185,43 @@ pub struct AppliedControls {
 }
 
 impl FxSession {
+    /// Exercises a send whose RPC writer has gone away.
+    #[cfg(all(test, unix))]
+    pub(crate) fn without_writer() -> Self {
+        tests::session_on(None).0
+    }
+
+    /// Puts the fixture behind the real RPC writer.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_test_writer(stdin: tokio::process::ChildStdin) -> Self {
+        let mut session = Self::without_writer();
+        session.client = RpcClient::new(stdin);
+        session
+    }
+
+    /// Drives the production reader against the fixture's stdout pipe.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn read_test_stdout(
+        self,
+        stdout: ChildStdout,
+        item: &crate::store::SessionIndexItem,
+        status: Arc<Mutex<StatusTracker>>,
+        queued: QueuedMessages,
+        seq: Arc<AtomicU64>,
+        app: Sink,
+    ) -> Result<()> {
+        let handles = ReaderHandles {
+            client: self.client.clone(),
+            session_id: item.session_id.clone(),
+            session_cwd: item.cwd.clone(),
+            pending: Default::default(),
+            app,
+        };
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let _ = ready.send(self);
+        read_stdout(BufReader::new(stdout).lines(), handles, rx, status, queued, seq).await
+    }
+
     /// Holds a mid-turn send's settings for the flush; the newest send wins.
     pub fn defer_controls(&self, controls: DeferredControls) {
         *self.deferred.lock().expect("fx deferred poisoned") = Some(controls);
@@ -1015,20 +1053,16 @@ pub async fn set_fast(session: &FxSession, fast: bool) -> Result<()> {
 /// away, and the read loop settles it on the id kept here. A prompt refused
 /// outright still answers on that id, as an error, which the reader draws as
 /// a failed turn.
-pub async fn start_turn(session: &FxSession, text: &str) -> Result<()> {
-    // Held across the send, which only hands the line to the writer task:
-    // an outright refusal can answer before this returns, and `prompt_answer`
-    // takes this same lock, so it cannot read the id before it is written.
-    let mut running = session.prompt_id.lock().expect("fx prompt id poisoned");
-    let id = session.client.request_detached(
+pub async fn start_turn(session: &FxSession, text: &str, journal: Option<WriteJournal>) -> Result<()> {
+    session.client.request_tracked(
         "session/prompt",
         json!({
             "sessionId": session.id,
             "prompt": [{"type": "text", "text": text}],
         }),
-    )?;
-    *running = Some(id);
-    Ok(())
+        &session.prompt_id,
+        journal,
+    ).await
 }
 
 /// Compacts the conversation, as a turn closing like any other. `before` is the
@@ -1036,7 +1070,7 @@ pub async fn start_turn(session: &FxSession, text: &str) -> Result<()> {
 pub async fn compact(session: &FxSession, before: Option<u64>) -> Result<()> {
     anyhow::ensure!(session.compacts, "this fx child was not started to compact");
     *session.compacting.lock().expect("fx compacting poisoned") = Some(before);
-    let started = start_turn(session, COMPACT_PROMPT).await;
+    let started = start_turn(session, COMPACT_PROMPT, None).await;
     if started.is_err() {
         session.compacting.lock().expect("fx compacting poisoned").take();
     }
@@ -1304,9 +1338,7 @@ async fn read_stdout(
         }
     }
 
-    // Whatever still waits on an answer learns the child exited, rather than
-    // waiting out its timeout.
-    handles.client.fail_pending();
+    handles.client.end_output().await;
 
     // The child's stdout has ended. If a prompt was still in flight its answer
     // will never arrive, so close the turn as a failure — without which the
@@ -1588,7 +1620,7 @@ mod tests {
         assert_eq!(model_arg(None, false), None);
     }
 
-    fn session_on(
+    pub(super) fn session_on(
         efforts: Option<Vec<Effort>>,
     ) -> (FxSession, tokio::sync::mpsc::UnboundedReceiver<Outbound>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

@@ -12,16 +12,16 @@
 //! responses. The writer and the pending map are shared with pi through
 //! [`crate::harness::rpc`]; the JSON-RPC framing is what stays here.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::process::ChildStdin;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Duration;
 
-use crate::harness::rpc::{spawn_writer, Outbound, Pending};
+use crate::harness::rpc::{spawn_writer_with_output, Outbound, Pending, WriteJournal, WriteLog};
 
 
 /// How long any request may go unanswered before it is given up on.
@@ -88,22 +88,55 @@ pub struct RpcClient {
     tx: mpsc::UnboundedSender<Outbound>,
     next_id: Arc<AtomicI64>,
     pending: Pending<i64, RpcError>,
+    output_closed: watch::Sender<bool>,
+    handoff: Arc<AsyncMutex<()>>,
+}
+
+struct DetachedRequest {
+    id: i64,
+    written: Option<oneshot::Receiver<Result<()>>>,
 }
 
 impl RpcClient {
     /// Takes the child's stdin and spawns the one task allowed to write to it.
     pub fn new(stdin: ChildStdin) -> Self {
-        Self::over(spawn_writer(stdin))
+        let (output_closed, closed) = watch::channel(false);
+        Self::with_output(spawn_writer_with_output(stdin, Some(closed)), output_closed)
     }
 
     /// A client over a writer that already exists. `pub(crate)` for tests
     /// elsewhere that want a client with no child behind it.
+    #[cfg(test)]
     pub(crate) fn over(tx: mpsc::UnboundedSender<Outbound>) -> Self {
+        Self::with_output(tx, watch::channel(false).0)
+    }
+
+    fn with_output(tx: mpsc::UnboundedSender<Outbound>, output_closed: watch::Sender<bool>) -> Self {
         Self {
             tx,
             next_id: Arc::new(AtomicI64::new(1)),
             pending: Pending::new(),
+            output_closed,
+            handoff: Arc::default(),
         }
+    }
+
+    /// Holds the queued reservation through its write and any status rollback.
+    pub(crate) async fn hold_handoff(&self) -> OwnedMutexGuard<()> {
+        self.handoff.clone().lock_owned().await
+    }
+
+    /// Unblocks a stalled write and waits for the queued reservation to settle before EOF cleanup.
+    pub(crate) async fn end_output(&self) {
+        self.output_closed.send_replace(true);
+        self.fail_pending();
+        drop(self.hold_handoff().await);
+    }
+
+    /// Lets a pipe fixture resume its paused journal after the real reader sees EOF.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wait_for_output_end(&self) {
+        self.output_closed.subscribe().wait_for(|closed| *closed).await.unwrap();
     }
 
     /// Sends a request and registers **no** waiter, answering the id it went
@@ -115,9 +148,72 @@ impl RpcClient {
     /// the response off the line itself, by this id, ahead of [`Self::accept`]
     /// — which would otherwise file it as a stray.
     pub fn request_detached(&self, method: &str, params: Value) -> Result<i64> {
+        Ok(self.request_detached_preparing(method, params, None)?.id)
+    }
+
+    /// Registers a detached prompt's id before the reader can handle its answer.
+    pub(crate) async fn request_tracked(
+        &self,
+        method: &str,
+        params: Value,
+        prompt_id: &Mutex<Option<i64>>,
+        journal: Option<WriteJournal>,
+    ) -> Result<()> {
+        let (prepare, cancel) = journal.map(|journal| (Some(journal.prepare), Some(journal.cancel))).unwrap_or_default();
+        let request = {
+            let mut running = prompt_id.lock().expect("prompt id poisoned");
+            let request = self.request_detached_preparing(method, params, prepare);
+            if let Ok(request) = &request {
+                *running = Some(request.id);
+            }
+            request
+        };
+        let result = match request {
+            Ok(DetachedRequest { id, written: Some(written) }) => {
+                let result = written.await.context("the agent's input pipe is closed").and_then(|result| result);
+                if result.is_err() {
+                    let mut running = prompt_id.lock().expect("prompt id poisoned");
+                    if *running == Some(id) {
+                        *running = None;
+                    }
+                }
+                result
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        // The requester keeps the cancellation even if the writer drops the line before preparation.
+        match (result, cancel) {
+            (Err(error), Some(cancel)) => match cancel.await {
+                Ok(()) => Err(error),
+                Err(cancel) => Err(error.context(format!("could not cancel the queued handoff in the log: {cancel:#}"))),
+            },
+            (result, _) => result,
+        }
+    }
+
+    /// Prepares a detached line only once the writer can hand it to the child.
+    fn request_detached_preparing(
+        &self,
+        method: &str,
+        params: Value,
+        prepare: Option<WriteLog>,
+    ) -> Result<DetachedRequest> {
         let id = self.next_id.fetch_add(1, Relaxed);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        Ok(id)
+        let value = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let written = if let Some(prepare) = prepare {
+            let (send_written, written) = oneshot::channel();
+            self.send_outbound(Outbound::PreparedLine {
+                line: serde_json::to_string(&value)?,
+                prepare,
+                written: send_written,
+            })?;
+            Some(written)
+        } else {
+            self.send(&value)?;
+            None
+        };
+        Ok(DetachedRequest { id, written })
     }
 
     /// Hands the child an EOF. Every later write is refused by the writer
@@ -232,9 +328,14 @@ impl RpcClient {
     }
 
     fn send(&self, value: &impl Serialize) -> Result<()> {
-        let line = serde_json::to_string(value)?;
+        self.send_outbound(Outbound::Line(serde_json::to_string(value)?))
+    }
+
+    fn send_outbound(&self, outbound: Outbound) -> Result<()> {
+        let closed = self.output_closed.borrow();
+        anyhow::ensure!(!*closed, "the agent's output pipe is closed");
         self.tx
-            .send(Outbound::Line(line))
+            .send(outbound)
             .map_err(|_| anyhow::anyhow!("the agent's input pipe is closed"))
     }
 }

@@ -1,6 +1,6 @@
 import type { Orb as ThinkingOrb } from "@yogesharc/thinking-orbs";
 import { mountOrb, type OrbOptions } from "@yogesharc/thinking-orbs/vanilla";
-import { type ComponentProps, useEffect, useEffectEvent, useRef } from "react";
+import { type ComponentProps, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -37,7 +37,10 @@ export default function Orb({
     const svg = ref.current;
     if (!svg) return;
     const options = { state, variant, size, speed, label, shape, render, density, dotSize, tilt, direction } as OrbOptions;
-    const orb = mountOrb(svg, options);
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    // At zero speed the orb uses a separate clock that stays at its resting frame.
+    const mount = () => mountOrb(svg, motion.matches ? { ...options, speed: 0 } : options);
+    const orb = mount();
     // The renderer skips offscreen draws but keeps requesting frames.
     orb.pause();
     const current = { orb, visible: false };
@@ -49,10 +52,19 @@ export default function Orb({
       syncPlayback();
     });
     observer.observe(svg);
+    const refreshMotion = () => {
+      // The renderer reads the system preference when mounted.
+      current.orb.destroy();
+      current.orb = mount();
+      current.orb.pause();
+      syncPlayback();
+    };
+    motion.addEventListener("change", refreshMotion);
     return () => {
       playback.current = null;
+      motion.removeEventListener("change", refreshMotion);
       observer.disconnect();
-      orb.destroy();
+      current.orb.destroy();
     };
   }, [state, variant, size, speed, label, shape, render, density, dotSize, tilt, direction]);
 
@@ -71,5 +83,24 @@ export default function Orb({
       className={cn("shrink-0 text-foreground will-change-transform", className)}
       {...accessibility}
     />
+  );
+}
+
+/// Keep the Working orb's renderer and clock, with only its outer dots visible.
+export function BotWorkingOrb({ working }: { working: boolean }) {
+  const [present, setPresent] = useState(working);
+  useEffect(() => {
+    if (working) {
+      setPresent(true);
+    } else if (present) {
+      const timeout = window.setTimeout(() => setPresent(false), 120);
+      return () => window.clearTimeout(timeout);
+    }
+  }, [working, present]);
+
+  return (
+    <span aria-hidden className="bot-working-orb" data-working={working}>
+      {(working || present) && <Orb state="working" size={52} density={0.55} paused={!working} className="block" />}
+    </span>
   );
 }

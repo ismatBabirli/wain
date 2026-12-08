@@ -834,7 +834,7 @@ class Store(private val context: Context) {
         dropStalePick(key, read)
         val s = statuses[key] ?: return read
         val m = s.modified ?: return read
-        return if (m >= read.modified) read.copy(status = s.status, modified = m) else read
+        return if (m >= read.modified) read.copy(status = s.status, modified = m, finished = s.finished ?: read.finished) else read
     }
 
     // Sessions
@@ -1231,7 +1231,9 @@ class Store(private val context: Context) {
                 val ended = item?.busy == true && s.status != "in_progress"
                 // A turn ending is when a pull request appears.
                 if (ended) scope.launch { loadMarks(server, force = true, only = setOf(item!!.projectPath)) }
-                if (item != null) setItem(key, item.copy(status = s.status, modified = s.modified ?: item.modified))
+                if (item != null) setItem(key, item.copy(
+                    status = s.status, modified = s.modified ?: item.modified, finished = s.finished ?: item.finished,
+                ))
                 if (s.status != "in_progress") strand(key)
                 // Live events reach memory alone; the turn's end re-reads it so a cold open has the reply.
                 if (ended && transcripts[key] != null) scope.launch { reload(key) }

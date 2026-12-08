@@ -12,16 +12,15 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::{
-    events::{now_rfc3339, AgentEvent, AgentEventPayload, ApprovalPolicy},
+    events::{now_rfc3339, AgentEvent, AgentEventPayload, ApprovalPolicy, TurnStatus},
     issues::IssueRef,
     models::{Effort, ModelId},
     session::Harness,
     Fail,
 };
 
-/// Driven by [`StatusTracker`](crate::session::StatusTracker). `Completed`
-/// means finished *and unread* — the transition back to `Idle` is the user
-/// looking at the session, not anything the agent does.
+/// Driven by [`StatusTracker`](crate::session::StatusTracker). At rest,
+/// `Completed` carries the unread mark, and `Idle` clears it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "events.ts")]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +116,10 @@ pub struct SessionIndexItem {
     /// Defaulted so index entries written before this field parse as `Idle`.
     #[serde(default)]
     pub status: SessionStatus,
+    /// The latest main turn ended successfully. Missing on indexes that still need a log backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub finished: Option<bool>,
     /// An instruction, not a record of lineage: the session this one was forked
     /// from, set until the CLI has actually forked. The fork is lazy — copying
     /// this app's own log and index entry is instant, while the CLI's half only
@@ -294,6 +297,10 @@ pub struct Cut {
     pub subagents: Vec<String>,
     /// RFC3339, when the turn was cut, as near as the next start can tell.
     pub at: String,
+    /// The end of the log at an abrupt restart. An explicit shutdown uses its recorded time.
+    #[serde(default, rename = "logEnd", skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub log_end: Option<u64>,
 }
 
 impl SessionIndexItem {
@@ -823,6 +830,7 @@ impl SessionIndexItem {
             codex_approval: (harness == Harness::Codex).then(CodexApproval::default),
             fast,
             status: SessionStatus::default(),
+            finished: Some(false),
             issues: Vec::new(),
             dismissed_prs: Vec::new(),
             fork_from: None,
@@ -910,6 +918,7 @@ impl SessionIndexItem {
             // inherited value is the one it is created with.
             fast: self.fast,
             status: SessionStatus::default(),
+            finished: Some(false),
             // Inherited: a fork continues the same conversation, so it is
             // against the same work. Tagging one afterwards leaves the other
             // alone — the copy is a session, not a view of its source.
@@ -2214,7 +2223,7 @@ pub async fn set_session_status(
     session_id: &str,
     status: SessionStatus,
 ) -> Result<Option<SessionIndexItem>> {
-    Ok(set_session_status_moving(session_id, status, status != SessionStatus::Idle).await?.map(|(item, _)| item))
+    Ok(set_session_status_moving(session_id, status, status != SessionStatus::Idle, None).await?.map(|(item, _)| item))
 }
 
 /// [`set_session_status`], saying whether the row's time moves: a turn opened
@@ -2225,16 +2234,33 @@ pub async fn set_session_status_moving(
     session_id: &str,
     status: SessionStatus,
     moves: bool,
+    finished: Option<bool>,
 ) -> Result<Option<(SessionIndexItem, SessionStatus)>> {
     update_item(session_id, |item| {
         let was = item.status;
         item.status = status;
+        if status == SessionStatus::InProgress {
+            item.finished = Some(false);
+        } else if let Some(finished) = finished {
+            item.finished = Some(finished);
+        }
         if moves {
             item.modified = now_rfc3339();
         }
         (item.clone(), was)
     })
     .await
+}
+
+/// Records a turn's result when it leaves the unread status where it was.
+pub async fn set_session_finished(session_id: &str, finished: bool) -> Result<Option<SessionIndexItem>> {
+    Ok(edit_item(session_id, |item| {
+        if item.status == SessionStatus::InProgress || item.finished == Some(finished) {
+            return (None, false);
+        }
+        item.finished = Some(finished);
+        (Some(item.clone()), true)
+    }).await?.flatten())
 }
 
 /// Records a model the harness moved the session to on its own — a refusal's
@@ -2404,27 +2430,117 @@ fn mark_relocated(items: &mut [SessionIndexItem], dir_exists: impl Fn(&str) -> b
     changed
 }
 
-/// A persisted `in_progress` is a lie after a restart — no child survives the
-/// process — so every one resets to `idle` at startup. `completed` survives:
-/// unread is still unread. Answers the ids reset: the turns the restart cut,
-/// which [`crate::restart::sweep`] resumes.
+/// Resets persisted running rows and returns only the turns the restart cut.
+/// A result can reach the log before its index update, so check the last boundary first.
 pub async fn reset_in_progress_sessions() -> Result<Vec<String>> {
     let _guard = INDEX_LOCK.lock().await;
 
+    let dir = get_sessions_dir().await?;
     let mut sessions = read_index().await?;
     let mut reset = Vec::new();
-    for item in sessions.iter_mut() {
-        if item.status == SessionStatus::InProgress {
-            item.status = SessionStatus::Idle;
+    let mut changed = false;
+    for item in sessions.iter_mut().filter(|item| item.status == SessionStatus::InProgress) {
+        let boundary = indexed_turn_boundary(item, &dir).await.unwrap_or_else(|e| {
+            eprintln!("[finish recovery] {}: {e:#}", item.session_id);
+            None
+        });
+        item.status = SessionStatus::Idle;
+        item.finished = Some(matches!(boundary, Some(TurnBoundary::Closed(true))));
+        if !matches!(boundary, Some(TurnBoundary::Closed(_))) {
             reset.push(item.session_id.clone());
         }
+        changed = true;
     }
 
-    if !reset.is_empty() {
+    if changed {
         write_session_index(sessions).await?;
     }
 
     Ok(reset)
+}
+
+/// Projects the last real turn into older index entries once, before clients load the list.
+pub async fn backfill_finished_sessions() -> Result<()> {
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    let mut sessions = read_index().await?;
+    let mut changed = false;
+    for item in sessions.iter_mut().filter(|item| item.finished.is_none()) {
+        match indexed_turn_boundary(item, &dir).await {
+            Ok(boundary) => {
+                item.finished = Some(matches!(boundary, Some(TurnBoundary::Closed(true))));
+                changed = true;
+            }
+            Err(e) => eprintln!("[finish backfill] {}: {e:#}", item.session_id),
+        }
+    }
+    if changed {
+        write_session_index(sessions).await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnBoundary {
+    Open,
+    Closed(bool),
+}
+
+async fn indexed_turn_boundary(item: &SessionIndexItem, dir: &Path) -> Result<Option<TurnBoundary>> {
+    if item.fork_from.is_some() || item.cut.is_some() {
+        return Ok(None);
+    }
+    last_turn_boundary(&dir.join(format!("{}.jsonl", item.session_id))).await
+}
+
+async fn last_turn_boundary(path: &Path) -> Result<Option<TurnBoundary>> {
+    let mut file = match fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let end = file.metadata().await?.len();
+    let found = read_back_bytes(&mut file, end, 16 * 1024, |buf, at_top| {
+        let mut failed = HashSet::new();
+        newest_line(buf, at_top, |_, line| turn_boundary(line, &mut failed).is_some()).map(|(at, _)| at)
+    }).await?;
+    Ok(found
+        .and_then(|(buf, _)| turn_boundary(buf.split(|&byte| byte == b'\n').next()?, &mut HashSet::new())))
+}
+
+/// The result of a main-thread turn. Child results and transcript chatter do not close it.
+pub fn completed_turn(payload: &AgentEventPayload) -> Option<bool> {
+    match payload {
+        AgentEventPayload::TurnCompleted { status, stop_reason, auth_failed, .. } => {
+            Some(*status == TurnStatus::Success && !auth_failed && stop_reason.as_deref() != Some("interrupted"))
+        }
+        _ => None,
+    }
+}
+
+/// While scanning backward, canceled sends leave the earlier turn's boundary in force.
+fn turn_boundary(line: &[u8], failed: &mut HashSet<String>) -> Option<TurnBoundary> {
+    if opens_turn(line) {
+        return Some(TurnBoundary::Open);
+    }
+    if ![b"\"turn_completed\"".as_slice(), b"\"turn_started\"", b"\"queued_turn_handoff\"", b"\"queued_turn_handoff_failed\"", b"\"restart_cut\""]
+        .iter()
+        .any(|needle| line.windows(needle.len()).any(|part| part == *needle))
+    {
+        return None;
+    }
+    let event = parse_line::<AgentEvent>(line).filter(|e| e.subagent.is_none())?;
+    match event.payload {
+        AgentEventPayload::QueuedTurnHandoffFailed { handoff_id, .. } => {
+            failed.insert(handoff_id);
+            None
+        }
+        AgentEventPayload::QueuedTurnHandoff { .. } => {
+            (!failed.contains(&event.id)).then_some(TurnBoundary::Open)
+        }
+        AgentEventPayload::TurnStarted(_) | AgentEventPayload::RestartCut { .. } => Some(TurnBoundary::Open),
+        payload => completed_turn(&payload).map(TurnBoundary::Closed),
+    }
 }
 
 /// Replaces one entry's generated title. Returns the entry as written, or
@@ -2940,8 +3056,16 @@ fn unlinked(text: &str) -> String {
 
 /// What `find` picks out of a session's log, read back from the end a few
 /// turns at a time, so a long log is parsed only as far back as the answer.
-pub async fn find_newest<T>(session_id: &str, find: impl Fn(&[AgentEvent]) -> Option<T>) -> Result<Option<T>> {
-    let mut end = None;
+pub async fn find_newest<T>(session_id: &str, find: impl FnMut(&[AgentEvent]) -> Option<T>) -> Result<Option<T>> {
+    find_newest_before(session_id, None, find).await
+}
+
+/// Scans from a captured end of the log so later appends cannot change the answer.
+pub async fn find_newest_before<T>(
+    session_id: &str,
+    mut end: Option<u64>,
+    mut find: impl FnMut(&[AgentEvent]) -> Option<T>,
+) -> Result<Option<T>> {
     loop {
         let page = read_session_page(session_id, end, 8).await?;
         if let Some(found) = find(&page.events) {
@@ -3933,6 +4057,45 @@ pub async fn get_session_path(session_id: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn finished_history_uses_the_latest_main_turn() {
+        let path = std::env::temp_dir().join(format!("wain-finished-{}.jsonl", Uuid::now_v7()));
+        let line = |payload: Value, subagent: Option<Value>| {
+            serde_json::json!({
+                "id": "event", "sessionId": "session", "harness": "claude_code",
+                "seq": 0, "ts": "2026-12-08T00:00:00Z", "payload": payload, "subagent": subagent,
+            }).to_string()
+        };
+        let result = |status| serde_json::json!({"type": "turn_completed", "status": status});
+        let success = line(result("success"), None);
+        let failure = line(result("error"), None);
+        let interrupted = line(serde_json::json!({
+            "type": "turn_completed", "status": "success", "stopReason": "interrupted",
+        }), None);
+        let child = line(result("success"), Some(serde_json::json!({"id": "child"})));
+        let prompt = line(serde_json::json!({"type": "user_message", "text": "Next"}), None);
+        let queued = line(serde_json::json!({"type": "user_message", "text": "Later", "queued": true}), None);
+        let offered = line(serde_json::json!({"type": "queued_turn_handoff"}), None);
+        let sent = offered.replace("\"id\":\"event\"", "\"id\":\"different-handoff\"");
+        let canceled = line(serde_json::json!({"type": "queued_turn_handoff_failed", "handoffId": "event"}), None);
+        assert_eq!(last_turn_boundary(&path).await.unwrap(), None);
+        for (lines, expected) in [
+            (vec![&success, &queued], Some(TurnBoundary::Closed(true))),
+            (vec![&success, &queued, &offered, &canceled], Some(TurnBoundary::Closed(true))),
+            (vec![&failure, &queued, &offered, &canceled], Some(TurnBoundary::Closed(false))),
+            (vec![&success, &offered, &canceled, &queued, &sent], Some(TurnBoundary::Open)),
+            (vec![&success, &failure, &child], Some(TurnBoundary::Closed(false))),
+            (vec![&success, &interrupted], Some(TurnBoundary::Closed(false))),
+            (vec![&success, &prompt, &child], Some(TurnBoundary::Open)),
+            (vec![&child], None),
+            (vec![&failure, &success], Some(TurnBoundary::Closed(true))),
+        ] {
+            fs::write(&path, lines.into_iter().map(String::as_str).collect::<Vec<_>>().join("\n")).await.unwrap();
+            assert_eq!(last_turn_boundary(&path).await.unwrap(), expected);
+        }
+        fs::remove_file(path).await.unwrap();
+    }
+
     /// Newest first, a page ending on its `want`-th finished run, a run whose
     /// completion and start straddle a page still closed, a shell left out,
     /// and a Codex run known by its completion alone, across tiny chunks.
@@ -4503,7 +4666,7 @@ mod tests {
     /// stays as the reader's Resume, where a usage limit's is dropped.
     #[test]
     fn a_cancelled_restart_resume_waits_for_the_reader() {
-        let cut = Cut { cause: crate::events::CutCause::Crash, subagents: vec!["x".into()], at: "t".into() };
+        let cut = Cut { cause: crate::events::CutCause::Crash, subagents: vec!["x".into()], at: "t".into(), log_end: None };
         let scheduled = |off: bool, cut: Option<Cut>| {
             let mut item = item_on(None);
             item.continue_at = Some("at".into());

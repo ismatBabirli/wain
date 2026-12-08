@@ -122,6 +122,7 @@ enum Theme {
         /// List rows, settings rows, the transcript, fields, the project strip.
         static let body = TypeStyle(16, 22, .regular, .body)
         static let bodyStrong = TypeStyle(16, 22, .semibold, .body)
+        static let sessionTitle = TypeStyle(18, 23, .regular, .body)
         /// A balance: "$31.20 left".
         static let amount = TypeStyle(22, 28, .semibold, .title2)
         /// Supporting lines. Status words stay regular: colour alone marks them.

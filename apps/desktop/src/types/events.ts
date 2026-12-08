@@ -151,7 +151,7 @@ subagent: Subagent | null, payload: AgentEventPayload, };
 /**
  * What happened.
  */
-export type AgentEventPayload = { "type": "turn_started" } & SessionInfo | { "type": "turn_completed", status: TurnStatus, stopReason: string | null, finalText: string | null, usage: Usage | null, durationMs: number | null, 
+export type AgentEventPayload = { "type": "turn_started" } & SessionInfo | { "type": "queued_turn_handoff", messageIds: Array<string>, } | { "type": "queued_turn_handoff_failed", handoffId: string, messageIds?: Array<string>, } | { "type": "turn_completed", status: TurnStatus, stopReason: string | null, finalText: string | null, usage: Usage | null, durationMs: number | null,
 /**
  * The working tree as this turn finished, as a git tree id — the
  * "after" side the changes panel diffs against once the turn is over.
@@ -1219,7 +1219,11 @@ subagents?: Array<string>,
 /**
  * RFC3339, when the turn was cut, as near as the next start can tell.
  */
-at: string, };
+at: string,
+/**
+ * The end of the log at an abrupt restart. An explicit shutdown uses its recorded time.
+ */
+logEnd?: number, };
 
 /**
  * Why the server went down, as far as the next start can tell.
@@ -2879,6 +2883,10 @@ fast: boolean,
  */
 status: SessionStatus, 
 /**
+ * The latest main turn ended successfully. Missing on indexes that still need a log backfill.
+ */
+finished?: boolean,
+/**
  * An instruction, not a record of lineage: the session this one was forked
  * from, set until the CLI has actually forked. The fork is lazy — copying
  * this app's own log and index entry is instant, while the CLI's half only
@@ -3094,6 +3102,10 @@ fast: boolean,
  */
 status: SessionStatus, 
 /**
+ * The latest main turn ended successfully. Missing on indexes that still need a log backfill.
+ */
+finished?: boolean,
+/**
  * An instruction, not a record of lineage: the session this one was forked
  * from, set until the CLI has actually forked. The fork is lazy — copying
  * this app's own log and index entry is instant, while the CLI's half only
@@ -3200,9 +3212,8 @@ adoptedBy?: string,
 routineRun?: string, };
 
 /**
- * Driven by [`StatusTracker`](crate::session::StatusTracker). `Completed`
- * means finished *and unread* — the transition back to `Idle` is the user
- * looking at the session, not anything the agent does.
+ * Driven by [`StatusTracker`](crate::session::StatusTracker). At rest,
+ * `Completed` carries the unread mark, and `Idle` clears it.
  */
 export type SessionStatus = "idle" | "in_progress" | "completed";
 
@@ -3217,7 +3228,11 @@ export type SessionStatusEvent = { sessionId: string, status: SessionStatus,
  * and the sidebar orders by it, so a session finishing has to move to the
  * top without a refetch. `None` only when the id is no longer indexed.
  */
-modified: string | null, };
+modified: string | null,
+/**
+ * The last turn's result when known; a read leaves it alone.
+ */
+finished?: boolean, };
 
 /**
  * Emitted as `session_title` once a generated title lands, so the sidebar row

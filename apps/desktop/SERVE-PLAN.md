@@ -247,6 +247,22 @@ names `WAIN_HOME` as the cure.
 The server also serves the orchestration socket, so `wain new`/`send`/`ls`
 from inside its agents reach it (`WAIN_ENDPOINT` is already injected).
 
+For queued fx and OpenCode turns, the RPC writer logs a handoff with the ordered
+message IDs before writing to stdin. It reports success after the write and
+flush. A failed or dropped request logs the canceled message IDs before
+releasing the reserved turn, even if its handoff never reached the log. If the
+process crashes after the handoff and before a failed write can be canceled,
+delivery is ambiguous.
+Recovery treats an uncanceled handoff as interrupted and gives the agent the
+original messages in order. The resume prompt asks the agent to check what
+already happened before repeating any work.
+
+If the reader sees stdout EOF before the frame is complete, it waits for
+the request to be canceled. A fully written request belongs to the new
+turn. On an abrupt restart, recovery captures the
+end of the log before appending new events. An explicit shutdown uses its
+recorded cut time and also checks for cancellations logged during shutdown.
+
 ## What stays desktop-only
 
 CEF browser, Chromium download, recording, dictation, notification banners,

@@ -20,12 +20,12 @@ struct BotsView: View {
         let showStrip = collapsed && !bots.isEmpty
         ZStack(alignment: .topLeading) {
             rosterList {
-                ForEach(bots, id: \.bot.id) { row($0) }
+                ForEach(bots, id: \.bot.id) { row($0, visible: !showStrip) }
             }
             .botRosterLayer(visible: !showStrip, animation: rosterFade)
 
             rosterList {
-                if !bots.isEmpty { BotIconStrip(bots: bots) }
+                if !bots.isEmpty { BotIconStrip(bots: bots, active: showStrip) }
             }
             .botRosterLayer(visible: showStrip, animation: rosterFade)
         }
@@ -116,9 +116,9 @@ struct BotsView: View {
     }
 
     /// A bot keeps its full name in every space.
-    private func row(_ b: (server: UUID, bot: Bot)) -> some View {
+    private func row(_ b: (server: UUID, bot: Bot), visible: Bool) -> some View {
         Button { nav.openBot(b.server, b.bot, in: store) } label: {
-            BotListRow(server: b.server, bot: b.bot, chat: store.botChat(b.server, b.bot).last)
+            BotListRow(server: b.server, bot: b.bot, chat: store.botChat(b.server, b.bot).last, showsWork: visible)
                 .opacity(store.offline(b.server) ? 0.45 : 1)
         }
         .buttonStyle(RowButtonStyle())
@@ -161,13 +161,14 @@ private struct BotIconStrip: View {
     @AccessibilityFocusState private var namesAccessibilityFocused: Bool
 
     let bots: [(server: UUID, bot: Bot)]
+    let active: Bool
 
     var body: some View {
         let slot = max(48, iconSlot)
         let gap = Theme.Space.s
         let count = max(0, Int((width + gap) / (slot + gap)))
         let shown = Array(bots.enumerated().map { index, row in
-            let attention = BotAttention(store, server: row.server, bot: row.bot, chat: store.botChat(row.server, row.bot).last, includeWork: true)
+            let attention = BotAttention(store, server: row.server, bot: row.bot, chat: store.botChat(row.server, row.bot).last, forStrip: true)
             return (index: index, row: row, attention: attention)
         }.sorted { ($0.attention.stripPriority, $0.index) < ($1.attention.stripPriority, $1.index) }.prefix(count))
 
@@ -175,7 +176,7 @@ private struct BotIconStrip: View {
             HStack(spacing: gap) {
                 ForEach(shown, id: \.row.bot.id) { entry in
                     Button { nav.openBot(entry.row.server, entry.row.bot, in: store) } label: {
-                        BotStripFace(bot: entry.row.bot, attention: entry.attention, slot: slot)
+                        BotStripFace(bot: entry.row.bot, attention: entry.attention, slot: slot, active: active)
                             .opacity(store.offline(entry.row.server) ? 0.45 : 1)
                     }
                     .buttonStyle(BotStripPress())
@@ -267,11 +268,15 @@ private struct BotStripFace: View {
     let bot: Bot
     let attention: BotAttention
     let slot: CGFloat
+    let active: Bool
 
     var body: some View {
         BotFace(bot: bot, size: 44)
             .overlay(alignment: .bottomTrailing) { attention.badge }
             .frame(width: slot, height: slot)
+            .background {
+                if active { BotWorkingOrb(working: attention.working) }
+            }
             .background {
                 if !reduceMotion {
                     RoundedRectangle(cornerRadius: Theme.Radius.md)
@@ -282,20 +287,6 @@ private struct BotStripFace: View {
                             MoveKeyframe(1.0)
                             LinearKeyframe(0.0, duration: 0.16)
                         }
-                }
-            }
-            .overlay {
-                if attention.working {
-                    let ring = RoundedRectangle(cornerRadius: Theme.Radius.md)
-                        .inset(by: 2)
-                        .stroke(Theme.secondary, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    if reduceMotion {
-                        ring
-                    } else {
-                        ring.phaseAnimator([false, true]) { content, bright in
-                            content.opacity(bright ? 1 : 0.45)
-                        } animation: { _ in .easeInOut(duration: 0.85) }
-                    }
                 }
             }
             .onChange(of: attention.asking || !attention.unread ? 0 : max(1, attention.replies)) { old, new in

@@ -12,15 +12,25 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fmt::Display,
+    future::Future,
     hash::Hash,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     process::ChildStdin,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::Duration,
 };
+
+pub(crate) type WriteLog = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// A recoverable send records its intent before writing and cancels it on a known failure.
+pub struct WriteJournal {
+    pub prepare: WriteLog,
+    pub cancel: WriteLog,
+}
 
 /// What the writer task accepts.
 ///
@@ -29,6 +39,11 @@ use tokio::{
 /// the only way to hand the child an EOF is to say so.
 pub enum Outbound {
     Line(String),
+    PreparedLine {
+        line: String,
+        prepare: WriteLog,
+        written: oneshot::Sender<Result<()>>,
+    },
     Close,
 }
 
@@ -39,29 +54,92 @@ pub enum Outbound {
 /// prompt arriving from the composer would wait behind it; worse, the reader
 /// could block on a write while the thing unblocking that write is a line it
 /// has not read yet.
-pub fn spawn_writer(mut stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
+pub fn spawn_writer(stdin: ChildStdin) -> mpsc::UnboundedSender<Outbound> {
+    spawn_writer_with_output(stdin, None)
+}
+
+/// Stops the writer when its peer's reader reaches EOF, even if stdin is still open.
+pub(crate) fn spawn_writer_with_output(
+    mut stdin: ChildStdin,
+    mut output_closed: Option<watch::Receiver<bool>>,
+) -> mpsc::UnboundedSender<Outbound> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
 
     tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
-            let Outbound::Line(line) = message else {
-                // Falling out of the loop drops `stdin`, which closes it — the
-                // EOF pi ends on.
-                break;
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = output_ended(&mut output_closed) => break,
+                message = rx.recv() => message,
             };
-
-            if stdin.write_all(line.as_bytes()).await.is_err()
-                || stdin.write_all(b"\n").await.is_err()
-                || stdin.flush().await.is_err()
-            {
-                // The child is gone. The read loop sees the same thing and is
-                // what reports it; there is nothing useful to say twice.
-                break;
+            let Some(message) = message else { break };
+            match message {
+                Outbound::Line(line) => {
+                    if write_line(&mut stdin, line, &mut output_closed).await.is_err() {
+                        break;
+                    }
+                }
+                Outbound::PreparedLine { line, prepare, written } => {
+                    if let Err(error) = prepare.await {
+                        let _ = written.send(Err(error));
+                        continue;
+                    }
+                    if let Err(error) = write_line(&mut stdin, line, &mut output_closed).await {
+                        let error = anyhow::Error::new(error).context("writing to the agent's input pipe failed");
+                        let _ = written.send(Err(error));
+                        break;
+                    }
+                    let _ = written.send(Ok(()));
+                }
+                Outbound::Close => break,
             }
         }
     });
 
     tx
+}
+
+async fn output_ended(closed: &mut Option<watch::Receiver<bool>>) {
+    match closed {
+        Some(closed) => { let _ = closed.wait_for(|closed| *closed).await; }
+        None => std::future::pending().await,
+    }
+}
+
+async fn write_line(
+    stdin: &mut ChildStdin,
+    mut line: String,
+    output_closed: &mut Option<watch::Receiver<bool>>,
+) -> std::io::Result<()> {
+    line.push('\n');
+    let observed_eof = output_closed.clone();
+    tokio::select! {
+        biased;
+        result = async {
+            let mut remaining = line.as_bytes();
+            while !remaining.is_empty() {
+                let written = std::future::poll_fn(|cx| {
+                    // A pipe that became writable again must not extend a partial frame after EOF.
+                    let closed = observed_eof.as_ref().map(watch::Receiver::borrow);
+                    if closed.as_ref().is_some_and(|closed| **closed) {
+                        return std::task::Poll::Ready(Err(output_closed_error()));
+                    }
+                    Pin::new(&mut *stdin).poll_write(cx, remaining)
+                }).await?;
+                if written == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                remaining = &remaining[written..];
+            }
+            Ok(())
+        } => result,
+        _ = output_ended(output_closed) => Err(output_closed_error()),
+    }?;
+    stdin.flush().await
+}
+
+fn output_closed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the agent closed its output before the write completed")
 }
 
 /// The requests waiting on an answer, keyed by whatever id the harness mints.

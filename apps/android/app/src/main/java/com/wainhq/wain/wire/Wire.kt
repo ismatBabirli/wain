@@ -140,6 +140,7 @@ data class SessionItem(
     val fast: Boolean? = null,
     val status: String = "idle",
     val modified: String = "",
+    val finished: Boolean? = null,
     val archived: Boolean? = null,
     val branch: String? = null,
     val worktreeName: String? = null,
@@ -267,7 +268,7 @@ data class Sharing(val on: Boolean = false, val machines: List<Machine> = emptyL
 }
 
 @Serializable
-data class StatusEvent(val sessionId: String, val status: String, val modified: String? = null)
+data class StatusEvent(val sessionId: String, val status: String, val modified: String? = null, val finished: Boolean? = null)
 
 @Serializable
 data class TitleEvent(val sessionId: String, val title: String)

@@ -249,6 +249,7 @@ struct SessionItem: Codable, Hashable {
     let fast: Bool?
     var status: String
     var modified: String
+    var finished: Bool? = nil
     let archived: Bool?
     let branch: String?
     let worktreeName: String?
@@ -551,6 +552,7 @@ struct StatusEvent: Decodable {
     let sessionId: String
     let status: String
     let modified: String?
+    let finished: Bool?
 }
 
 struct TitleEvent: Decodable {
