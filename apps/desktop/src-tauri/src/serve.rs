@@ -517,6 +517,7 @@ fn restart_now() {
 /// agents went, so their reparented children are still named — and never off
 /// the session map alone, whose locks a stuck send can hold forever.
 async fn shut_down(code: i32, cause: CutCause) -> ! {
+    crate::cleanup::stop_removals().await;
     crate::session::hold_sends();
     // Before the agents go, while their turns and subagents can still be read.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), crate::restart::note_exit(cause)).await;

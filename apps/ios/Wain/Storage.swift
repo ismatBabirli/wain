@@ -268,9 +268,14 @@ private struct StorageMachine: View {
             if let review { confirmation(review) }
         }
         .task(id: ScanRequest(connected: connected, number: request)) {
-            guard connected else { review = nil; return }
+            guard connected else {
+                legacy = false
+                review = nil
+                return
+            }
             let start = refreshRequested
             refreshRequested = false
+            if start { legacy = false }
             await read(start: start)
         }
         .onChange(of: scanDetail) { _, detail in

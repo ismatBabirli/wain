@@ -11,15 +11,19 @@
 use std::{
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
-    io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, OnceLock},
+    process::Stdio,
+    sync::{Arc, LazyLock, OnceLock, atomic::{AtomicBool, Ordering}},
     time::{Duration, SystemTime},
 };
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin},
+    sync::{watch, Mutex, MutexGuard},
+};
 use ts_rs::TS;
 
 use crate::{
@@ -168,13 +172,21 @@ struct Scans {
     cache: OnceLock<PathBuf>,
     // Publish the scan under the same lock used to validate and remove its rows.
     files: Mutex<()>,
+    removals: Mutex<()>,
+    stopping: AtomicBool,
 }
 
 static SCANS: LazyLock<Arc<Scans>> = LazyLock::new(|| Arc::new(Scans::new()));
 
 impl Scans {
     fn new() -> Self {
-        Self { state: watch::Sender::new(ScanState::default()), cache: OnceLock::new(), files: Mutex::new(()) }
+        Self {
+            state: watch::Sender::new(ScanState::default()),
+            cache: OnceLock::new(),
+            files: Mutex::new(()),
+            removals: Mutex::new(()),
+            stopping: AtomicBool::new(false),
+        }
     }
 
     fn start(
@@ -218,6 +230,22 @@ impl Scans {
     fn request(self: &Arc<Self>) -> watch::Receiver<ScanState> {
         self.start(async { scan_with(cleanup_settings().await, SystemTime::now()).await })
     }
+
+    fn begin_removal(&self) -> Result<MutexGuard<'_, ()>> {
+        let removal = self.removals.try_lock().map_err(|_| anyhow::anyhow!("Cleanup is already running"))?;
+        anyhow::ensure!(!self.stopping.load(Ordering::Acquire), "Wain is shutting down");
+        Ok(removal)
+    }
+
+    async fn stop_removals(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let _active = self.removals.lock().await;
+    }
+}
+
+/// Lets the current removal release its Git transaction before the process exits.
+pub async fn stop_removals() {
+    SCANS.stop_removals().await;
 }
 
 async fn save_snapshot(path: &Path, preview: &CleanupPreview) -> Result<()> {
@@ -322,7 +350,8 @@ pub async fn cleanup_scan_status(refresh: Option<bool>) -> CleanupScanStatus {
     CleanupScanStatus {
         settings,
         scanning: state.scanning,
-        review_available: !state.scanning && !state.invalidated && state.preview.is_some(),
+        review_available: !state.scanning && !state.invalidated && state.preview.is_some()
+            && !SCANS.stopping.load(Ordering::Acquire),
         error: state.error.clone(),
         preview: state.preview.as_deref().cloned(),
     }
@@ -354,6 +383,7 @@ pub async fn scan_cleanup() -> CleanupPreview {
 pub async fn confirm_cleanup(ids: Vec<String>, generation: String) -> Result<CleanupReport, crate::Fail> {
     let _files = SCANS.files.try_lock()
         .map_err(|_| anyhow::anyhow!("Storage is busy. Review cleanup again after it finishes."))?;
+    let _removal = SCANS.begin_removal()?;
     let preview = confirmed_preview(&SCANS.state.borrow(), Some(&generation))?;
     let report = clean_items(&preview.items, &ids, false).await;
     rescan_after_cleanup(&report);
@@ -372,7 +402,9 @@ fn confirmed_preview(state: &ScanState, generation: Option<&str>) -> Result<Arc<
 fn rescan_after_cleanup(report: &CleanupReport) {
     if !report.removed.is_empty() {
         SCANS.state.send_modify(|s| s.invalidated = true);
-        SCANS.request();
+        if !SCANS.stopping.load(Ordering::Acquire) {
+            SCANS.request();
+        }
     }
 }
 
@@ -407,6 +439,7 @@ pub async fn auto_pass() -> Option<CleanupReport> {
     }
     completed(SCANS.request()).await;
     let _files = SCANS.files.lock().await;
+    let _removal = SCANS.begin_removal().ok()?;
     let preview = confirmed_preview(&SCANS.state.borrow(), None).ok()?;
     // Worktrees only: a cache is rebuilt when a person asks for it, never by
     // the clock.
@@ -861,6 +894,8 @@ async fn clean_items(items: &[CleanupItem], ids: &[String], automatic: bool) -> 
             Err(anyhow::anyhow!("{}", item.reason))
         } else if covered {
             Ok(0)
+        } else if SCANS.stopping.load(Ordering::Acquire) {
+            Err(anyhow::anyhow!("Wain is shutting down"))
         } else {
             remove(item, items, automatic).await.map(|()| item.inclusive_size_bytes.unwrap_or(item.size_bytes))
         };
@@ -942,44 +977,51 @@ async fn remove(item: &CleanupItem, items: &[CleanupItem], automatic: bool) -> R
 async fn remove_checked_worktree(project: &Path, worktree: &CleanupItem, reading: &Reading) -> Result<()> {
     let path = worktree.path.as_str();
     let tree = Path::new(path);
-    let head_path = git_out(tree, &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]).await?;
-    let _lock = HeadLock::acquire(Path::new(head_path.trim_end_matches(['\r', '\n'])))?;
-    let head = git_out(tree, &["rev-parse", "--verify", "HEAD"]).await?;
-    anyhow::ensure!(head.trim() == reading.head, "The checkout changed after the final check");
-    anyhow::ensure!(same_directory(worktree), "The worktree changed after the scan");
-    git_out(project, &["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", path]).await?;
-    Ok(())
+    let lock = HeadLock::acquire(tree, &reading.head).await?;
+    let result = if same_directory(worktree) {
+        git_out(project, &["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", path]).await
+    } else {
+        Err(anyhow::anyhow!("The worktree changed after the scan"))
+    };
+    lock.release().await;
+    result.map(|_| ())
 }
 
 struct HeadLock {
-    path: PathBuf,
-    marker: String,
+    child: Child,
+    input: ChildStdin,
 }
 
 impl HeadLock {
-    fn acquire(head: &Path) -> Result<Self> {
-        anyhow::ensure!(head.is_absolute() && head.file_name().is_some_and(|name| name == "HEAD"),
-            "Git did not report an absolute HEAD path");
-        let path = head.with_extension("lock");
-        let marker = uuid::Uuid::now_v7().to_string();
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
-            .map_err(|error| anyhow::anyhow!("Could not lock the worktree's HEAD: {error}"))?;
-        let written = file.write_all(marker.as_bytes());
-        drop(file);
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&path);
+    async fn acquire(tree: &Path, head: &str) -> Result<Self> {
+        anyhow::ensure!(matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Git did not report a valid HEAD");
+        // Git locks the active ref backend and releases the transaction when stdin closes.
+        let mut child = tokio::process::Command::new("git")
+            .arg("-C").arg(tree).args(["update-ref", "--no-deref", "--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().expect("piped Git stdin");
+        let mut output = BufReader::new(child.stdout.take().expect("piped Git stdout")).lines();
+        let request = format!("start\nverify HEAD {head}\nprepare\n");
+        if let Err(error) = input.write_all(request.as_bytes()).await {
+            drop(input);
+            let _ = child.wait_with_output().await;
             return Err(error.into());
         }
-        Ok(Self { path, marker })
-    }
-}
-
-impl Drop for HeadLock {
-    fn drop(&mut self) {
-        // Git may have removed the entire admin directory with the worktree.
-        if std::fs::read_to_string(&self.path).is_ok_and(|contents| contents == self.marker) {
-            let _ = std::fs::remove_file(&self.path);
+        for expected in ["start: ok", "prepare: ok"] {
+            if output.next_line().await?.as_deref() != Some(expected) {
+                drop(input);
+                let failed = child.wait_with_output().await?;
+                anyhow::bail!("Could not lock the worktree's checkout: {}", String::from_utf8_lossy(&failed.stderr).trim());
+            }
         }
+        Ok(Self { child, input })
+    }
+
+    async fn release(mut self) {
+        drop(self.input);
+        let _ = self.child.wait().await;
     }
 }
 
@@ -1148,6 +1190,42 @@ mod tests {
         assert!(confirmed_preview(&other.state.borrow(), Some("newer")).is_err());
     }
 
+    #[tokio::test]
+    async fn shutdown_waits_for_the_active_removal_and_rejects_new_ones() {
+        let scans = Arc::new(Scans::new());
+        let removal = scans.begin_removal().unwrap();
+        let shutdown = tokio::spawn({
+            let scans = scans.clone();
+            async move { scans.stop_removals().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished());
+        drop(removal);
+        shutdown.await.unwrap();
+        assert!(scans.begin_removal().is_err());
+    }
+
+    #[tokio::test]
+    async fn git_transaction_holds_a_detached_reftable_head() {
+        let root = std::env::temp_dir().join(format!("wain-cleanup-{}", uuid::Uuid::now_v7()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        if git_out(&root, &["init", "--ref-format=reftable"]).await.is_err() {
+            tokio::fs::remove_dir_all(root).await.unwrap();
+            return;
+        }
+        git_out(&root, &["config", "user.email", "storage@example.test"]).await.unwrap();
+        git_out(&root, &["config", "user.name", "Storage test"]).await.unwrap();
+        git_out(&root, &["commit", "--allow-empty", "-m", "base"]).await.unwrap();
+        let tree = root.join("detached");
+        git_out(&root, &["worktree", "add", "--detach", tree.to_str().unwrap()]).await.unwrap();
+        let head = git_out(&tree, &["rev-parse", "--verify", "HEAD"]).await.unwrap();
+        let lock = HeadLock::acquire(&tree, head.trim()).await.unwrap();
+        assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "blocked"]).await.is_err());
+        lock.release().await;
+        assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "unlocked"]).await.is_ok());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
     #[test]
     fn replaced_directory_does_not_match_even_when_its_path_is_reused() {
         let root = std::env::temp_dir().join(format!("wain-cleanup-{}", uuid::Uuid::now_v7()));
@@ -1280,10 +1358,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(tree.join("new.txt")).unwrap(), "mine");
 
         assert!(git_out(&tree, &["checkout", "--detach"]).await.is_ok());
-        let head = git_out(&tree, &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]).await.unwrap();
-        let lock = HeadLock::acquire(Path::new(head.trim())).unwrap();
+        let head = git_out(&tree, &["rev-parse", "--verify", "HEAD"]).await.unwrap();
+        let lock = HeadLock::acquire(&tree, head.trim()).await.unwrap();
         assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "detached"]).await.is_err());
-        drop(lock);
+        lock.release().await;
         assert!(git_out(&tree, &["commit", "--allow-empty", "-m", "detached"]).await.is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);

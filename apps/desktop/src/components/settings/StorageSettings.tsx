@@ -56,6 +56,7 @@ function Machine({ server, machines, connected, cache, onPick }: {
 
   useEffect(() => {
     if (!connected) {
+      legacy.current = false;
       setReview(null);
       return;
     }
@@ -113,6 +114,7 @@ function Machine({ server, machines, connected, cache, onPick }: {
     };
     const start = refreshRequested.current;
     refreshRequested.current = false;
+    if (start) legacy.current = false;
     void read(start);
     return () => {
       controller.abort();

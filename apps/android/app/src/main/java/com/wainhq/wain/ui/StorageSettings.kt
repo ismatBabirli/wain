@@ -208,11 +208,13 @@ private fun StorageMachine(
 
     LaunchedEffect(connected, request) {
         if (!connected) {
+            legacy = false
             reviewed = null
             return@LaunchedEffect
         }
         var refresh = refreshRequested
         refreshRequested = false
+        if (refresh) legacy = false
         while (true) {
             try {
                 if (!legacy) {
