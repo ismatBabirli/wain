@@ -1990,7 +1990,7 @@ mod tests {
             assert!(store::get_session_index_item("quiet").await.unwrap().is_none());
             std::fs::remove_dir(&receipts).unwrap();
 
-            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink).await.unwrap();
+            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink.clone()).await.unwrap();
             assert!(matches!(result, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !store::delete_cleanups().await.unwrap().is_empty() {
@@ -2000,6 +2000,21 @@ mod tests {
             let saved: serde_json::Value = store::read_json(&receipts).await.unwrap();
             assert_eq!(saved[0].get("request").and_then(serde_json::Value::as_str), Some(REQUEST));
             assert_eq!(saved[0].get("cleanup_warning"), Some(&serde_json::Value::Null));
+
+            for broken in ["unreadable receipt archive", "[]"] {
+                std::fs::write(&receipts, broken).unwrap();
+                let replay = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink.clone()).await;
+                assert!(matches!(replay, Err(error) if error.0.is::<store::CommittedDeleteReceiptPending>()));
+            }
+            std::fs::write(&receipts, "unreadable receipt archive").unwrap();
+            let other_request = "019a0000-0000-7000-8000-000000000004";
+            for (created, request) in [(CREATED, other_request), ("2026-12-02T00:00:00Z", REQUEST)] {
+                let replay = finish_held_session("quiet", created, true, request, None, None, None, sink.clone()).await;
+                assert!(matches!(replay, Err(error) if !error.0.is::<store::CommittedDeleteReceiptPending>()));
+            }
+            std::fs::write(receipts, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let result = finish_held_session("quiet", CREATED, true, REQUEST, None, None, None, sink).await.unwrap();
+            assert!(matches!(result, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
         });
     }
 

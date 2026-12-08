@@ -65,6 +65,7 @@ pub(crate) enum EndOutcome {
         cleanup_warning: Option<String>,
     },
     Refused { message: String },
+    ReceiptPending { message: String },
 }
 
 impl EndOutcome {
@@ -565,6 +566,7 @@ mod flush {
                                 "created": end.created,
                                 "delete": end.delete,
                                 "request": end.request,
+                                "reportReceiptPending": end.delete,
                             }))
                         } else { ("set_session_flags", json!({
                             "sessionId": held.session_id,
@@ -608,6 +610,16 @@ mod flush {
                                     done.push(held);
                                     continue;
                                 }
+                                Ok(EndOutcome::ReceiptPending { message }) => {
+                                    if !end.delete {
+                                        eprintln!("[held flags err] {}: unexpected Delete receipt response", saved.name);
+                                        break;
+                                    }
+                                    eprintln!("[held flags err] {}: {message}", saved.name);
+                                    // Only receipt retrieval remains. Other sessions can make progress.
+                                    retrying.insert(held.session_id);
+                                    continue;
+                                }
                                 Err(e) => Err(e),
                             }
                         } else {
@@ -641,10 +653,8 @@ mod flush {
                                     let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
                                     let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
                                     backoff.insert(id.clone(), (now + wait, wait));
-                                    break;
                                 }
-                                // The host answered. Keep this session in order and try independent rows.
-                                retrying.insert(held.session_id);
+                                break;
                             }
                         }
                     }

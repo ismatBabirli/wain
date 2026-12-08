@@ -2114,22 +2114,50 @@ struct PreparedDelete {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct DeleteReceipt {
-    target: ArchiveTarget,
-    request: String,
+    #[serde(flatten)]
+    commit: DeleteCommit,
     cleanup_warning: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct DeleteCommit {
+    target: ArchiveTarget,
+    request: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct CommittedDeleteReceiptPending(anyhow::Error);
+
+impl std::fmt::Display for CommittedDeleteReceiptPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The Delete committed, but its receipt is unavailable: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for CommittedDeleteReceiptPending {}
+
+async fn delete_commits(dir: &Path) -> Result<Vec<DeleteCommit>> {
+    read_json(&dir.join("delete-commits.json")).await
+}
+
 async fn retain_delete_receipt(dir: &Path, receipt: DeleteReceipt) -> Result<()> {
+    let commit = receipt.commit.clone();
     let path = dir.join("delete-receipts.json");
     let mut receipts: Vec<DeleteReceipt> = read_json(&path).await?;
-    if !receipts.iter().any(|saved| saved.matches(&receipt.target, &receipt.request)) {
+    if !receipts.iter().any(|saved| saved.commit == commit) {
         receipts.push(receipt);
         write_private_atomic(&path, &serde_json::to_vec(&receipts)?)?;
+    }
+    // Keep independent proof before retiring the job that held the receipt.
+    let mut commits = delete_commits(dir).await?;
+    if !commits.contains(&commit) {
+        commits.push(commit);
+        write_private_atomic(&dir.join("delete-commits.json"), &serde_json::to_vec(&commits)?)?;
     }
     Ok(())
 }
 
-impl DeleteReceipt {
+impl DeleteCommit {
     fn matches(&self, target: &ArchiveTarget, request: &str) -> bool {
         self.target == *target && self.request == request
     }
@@ -2169,7 +2197,7 @@ async fn publish_delete_cleanup(index: &Path) -> Result<()> {
         let committed = index.with_file_name("delete-cleanup.json");
         let mut jobs = read_delete_jobs(&committed).await?;
         if let Some(receipt) = prepared.receipt {
-            let root = prepared.cleanup.iter_mut().find(|job| job.target == receipt.target)
+            let root = prepared.cleanup.iter_mut().find(|job| job.target == receipt.commit.target)
                 .context("the prepared Delete receipt has no matching cleanup job")?;
             root.receipt = Some(receipt);
         }
@@ -2196,11 +2224,20 @@ pub(crate) async fn recorded_delete_warning(target: &ArchiveTarget, request: &st
     let dir = get_sessions_dir().await?;
     publish_delete_cleanup(&dir.join("index.json")).await?;
     let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
-    if let Some(receipt) = jobs.get(target).and_then(|job| job.receipt.as_ref()).filter(|receipt| receipt.matches(target, request)) {
+    if let Some(receipt) = jobs.get(target).and_then(|job| job.receipt.as_ref()).filter(|receipt| receipt.commit.matches(target, request)) {
         return Ok(receipt.cleanup_warning.clone());
     }
-    let receipts: Vec<DeleteReceipt> = read_json(&dir.join("delete-receipts.json")).await?;
-    Ok(receipts.into_iter().find(|receipt| receipt.matches(target, request)).and_then(|receipt| receipt.cleanup_warning))
+    let receipts = read_json::<Vec<DeleteReceipt>>(&dir.join("delete-receipts.json")).await;
+    if let Ok(receipts) = &receipts {
+        if let Some(receipt) = receipts.iter().find(|receipt| receipt.commit.matches(target, request)) {
+            return Ok(receipt.cleanup_warning.clone());
+        }
+    }
+    if delete_commits(&dir).await?.iter().any(|commit| commit.matches(target, request)) {
+        let error = receipts.err().unwrap_or_else(|| anyhow::anyhow!("the recorded receipt is missing"));
+        return Err(CommittedDeleteReceiptPending(error).into());
+    }
+    receipts.map(|_| None)
 }
 
 /// Loads the committed cleanup records, including the last index rename after a restart.
@@ -2296,8 +2333,7 @@ pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan, request: Option
     let cleanup_warning = (request.is_some() && rows.iter().any(|row| !row.worktree_removed && row.worktree_name.is_some()))
         .then(|| "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.".into());
     let receipt = request.map(|request| DeleteReceipt {
-        target: root.clone(),
-        request: request.into(),
+        commit: DeleteCommit { target: root.clone(), request: request.into() },
         cleanup_warning: cleanup_warning.clone(),
     });
     let cleanup = rows.iter().map(|row| {
