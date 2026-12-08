@@ -78,7 +78,7 @@ fn supersede(list: &mut Vec<Held>, matches: impl Fn(&Held) -> bool) {
             return true;
         }
         // The action can be dropped even if its reply never reached this server.
-        held.receipt_only = held.remove_worktree && held.end.as_ref().is_some_and(|end| !end.delete);
+        held.receipt_only = held.end.as_ref().is_some_and(|end| !end.delete);
         held.receipt_only
     });
 }
@@ -401,12 +401,15 @@ mod flush {
             hold("fixture-host", "restored", Some(RESTORED), true, None).await.unwrap();
             let new = hold_settle("fixture-host", "restored", Some(RESTORED.into()), true).await.unwrap();
             assert_eq!(list().await, vec![old.clone(), new.clone()]);
+            let sink = Sink::new(|_, _| {});
+            assert!(prepare_reopen("fixture-host", "restored", None, sink.clone()).await.is_err());
+            assert_eq!(list().await, vec![old.clone(), new.clone()]);
             assert!(unhold("restored", None, None).await.unwrap().is_none());
             assert_eq!(release("restored", &old.at, Some(RESTORED), Some("fixture-host")).await.unwrap(), Released::Newer);
             unhold("restored", Some(RESTORED), Some("fixture-host")).await.unwrap();
             assert_eq!(list().await, vec![old.clone()]);
-            let entries = read_queue().await;
-            assert_eq!(entries, vec![old, Held { receipt_only: true, ..new }]);
+            assert!(prepare_reopen("fixture-host", "restored", Some(RESTORED), sink).await.is_err());
+            assert_eq!(read_queue().await, vec![old, Held { receipt_only: true, ..new }]);
         });
     }
 
@@ -610,6 +613,51 @@ mod flush {
         Ok(dropped)
     }
 
+    /// Fences earlier Archive requests before the desktop brings this row back.
+    pub async fn prepare_reopen(machine: &str, session_id: &str, created: Option<&str>, sink: Sink) -> anyhow::Result<()> {
+        let lock = machine_lock(machine);
+        let _writing = lock.lock().await;
+        let dispatch = dispatch_lock(machine);
+        let _dispatch = dispatch.lock().await;
+        let mut receipts = Vec::new();
+        let mut missing_generation = false;
+        let moved = edit(|queue| {
+            missing_generation = created.is_none() && queue.iter().any(|held| {
+                held.machine == machine && held.session_id == session_id && held.end.as_ref().is_some_and(|end| !end.delete)
+            });
+            if missing_generation {
+                return;
+            }
+            supersede(queue, |held| held.targets(session_id, created, Some(machine)) || held.targets(session_id, None, Some(machine)));
+            receipts.extend(queue.iter().filter(|held| {
+                held.receipt_only && held.machine == machine && held.session_id == session_id && held.generation() == created
+            }).cloned());
+        }).await?;
+        if moved {
+            announce(&sink, Vec::new()).await;
+        }
+        anyhow::ensure!(!missing_generation, "Could not identify the session before cancelling its queued Archive.");
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let saved = machines::load().await.into_iter().find(|saved| saved.id == machine && !saved.off)
+            .ok_or_else(|| anyhow::anyhow!("Could not reach the session's server to confirm the queued Archive."))?;
+        let mut done = Vec::new();
+        for held in receipts {
+            if settle_superseded_archive(&held, &saved).await? {
+                done.push(held);
+            }
+        }
+        if !done.is_empty() {
+            match edit(|queue| queue.retain(|held| !done.contains(held))).await {
+                Ok(true) => announce(&sink, Vec::new()).await,
+                Ok(false) => {}
+                Err(error) => eprintln!("[held flags err] {error:#}"),
+            }
+        }
+        Ok(())
+    }
+
     /// The serve command `release_held_flag`.
     pub async fn release_and_announce(session_id: String, at: String, created: Option<String>, machine: Option<String>, sink: Sink) -> Result<Released, String> {
         let released = release(&session_id, &at, created.as_deref(), machine.as_deref()).await.map_err(|e| format!("{e:#}"))?;
@@ -667,11 +715,19 @@ mod flush {
         Some(crate::store::session_branch(&item, observed.as_deref()).as_deref() == Some(head))
     }
 
-    async fn retrieve_merge_warning(held: &Held, end: &End, saved: &machines::Saved) -> anyhow::Result<Option<String>> {
+    // A confirmed owner result can unblock a dependent action even if saving the warning must retry.
+    async fn settle_superseded_archive(held: &Held, saved: &machines::Saved) -> anyhow::Result<bool> {
+        let end = held.end.as_ref().ok_or_else(|| anyhow::anyhow!("Superseded Archive has no request"))?;
         let response = tokio::time::timeout(machines::SWEEP, machines::call_checked(saved, "superseded_merge_warning", json!({
             "sessionId": held.session_id, "created": end.created, "request": end.request,
         }))).await?.map_err(|error| anyhow::anyhow!("{}", error.message()))?;
-        Ok(serde_json::from_value(response)?)
+        if let Some(message) = serde_json::from_value::<Option<String>>(response)? {
+            if let Err(error) = save_cleanup_warning(held, end, format!("{}: {message}", saved.name)).await {
+                eprintln!("[held flags err] {}: {error:#}", saved.name);
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // Check the snapshot entry under the same guard that a newer hold must acquire.
@@ -715,17 +771,9 @@ mod flush {
                     let mut confirmed = Vec::new();
                     let (receipts, actions): (Vec<_>, Vec<_>) = mine.into_iter().partition(|held| held.receipt_only);
                     for held in receipts {
-                        let Some(end) = &held.end else { continue };
-                        match retrieve_merge_warning(&held, end, saved).await {
-                            Ok(None) => done.push(held),
-                            Ok(Some(message)) => {
-                                if let Err(error) = save_cleanup_warning(&held, end, format!("{}: {message}", saved.name)).await {
-                                    eprintln!("[held flags err] {}: {error:#}", saved.name);
-                                    confirmed.push(held);
-                                } else {
-                                    done.push(held);
-                                }
-                            }
+                        match settle_superseded_archive(&held, saved).await {
+                            Ok(true) => done.push(held),
+                            Ok(false) => confirmed.push(held),
                             Err(error) => eprintln!("[held flags err] {}: {error:#}", saved.name),
                         }
                     }
@@ -910,7 +958,7 @@ mod flush {
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub use flush::{
     ack_cleanup_warnings, announce, flush_now, hold_and_announce, hold_end, hold_settle_and_announce, pending_cleanup_warnings,
-    release_and_announce, run, unhold_and_announce,
+    prepare_reopen, release_and_announce, run, unhold_and_announce,
 };
 
 #[cfg(any(feature = "serve", feature = "desktop"))]

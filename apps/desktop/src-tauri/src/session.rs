@@ -915,13 +915,8 @@ async fn detached_push_line(project_path: &str, branch: &str) -> String {
 /// never get wrong is which directory to delete.
 /// Answers whether a tree was actually **there** to remove.
 ///
-/// Not the same question as whether this succeeded, which is why it is reported
-/// separately: [`git::remove_worktree`] skips the removal outright for a path
-/// that does not exist and treats a stale registration as the outcome it wanted,
-/// so its `Ok` means "the tree is gone" and not "a tree was deleted". The
-/// difference is the whole of it for anything counting the action — tidying up
-/// after a tree somebody already removed by hand is not somebody deleting one.
-async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
+/// Removing an absent checkout's registration does not count as deleting a tree.
+async fn remove_session_worktree(item: &SessionIndexItem, prune: bool) -> Result<bool> {
     let Some(name) = item.worktree_name.as_deref() else {
         return Ok(false);
     };
@@ -939,7 +934,11 @@ async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
 
     let existed = std::path::Path::new(&path).exists();
 
-    git::remove_worktree(&item.project_path, &path, Some(&branch)).await?;
+    if prune {
+        git::remove_worktree(&item.project_path, &path, Some(&branch)).await?;
+    } else {
+        git::remove_worktree_targeted(&item.project_path, &path, Some(&branch)).await?;
+    }
 
     Ok(existed)
 }
@@ -2947,7 +2946,7 @@ impl SessionManager {
             session.kill().await?;
         }
 
-        let existed = remove_session_worktree(&item).await?;
+        let existed = remove_session_worktree(&item, true).await?;
 
         let relocated = relocate_session_to_project(session_id)
             .await?
@@ -3171,7 +3170,7 @@ pub(crate) fn remove_worktrees_after_live_delete(
     tokio::spawn(async move {
         let _one_at_a_time = WORKTREE_SWEEPS.lock().await;
         for item in rows.iter().filter(|item| !item.worktree_removed) {
-            if let Err(error) = remove_session_worktree(item).await {
+            if let Err(error) = remove_session_worktree(item, false).await {
                 eprintln!("could not remove worktree for {}: {error:#}", item.session_id);
             }
         }

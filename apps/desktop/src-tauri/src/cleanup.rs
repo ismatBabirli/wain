@@ -661,7 +661,7 @@ async fn remove(item: &CleanupItem) -> Result<()> {
             if store::checkout_preserved_for_retention(tree).await? {
                 anyhow::bail!("Queued merge cleanup preserved this checkout");
             }
-            git::remove_worktree_for_retention(&item.project, &item.path, branch.as_deref()).await?;
+            git::remove_worktree_targeted(&item.project, &item.path, branch.as_deref()).await?;
         }
         CleanupKind::BuildCache => {
             let path = Path::new(&item.path);
@@ -898,6 +898,7 @@ mod tests {
             let run = |args: &[&str]| {
                 let out = std::process::Command::new("git").args(args).current_dir(&project).output().unwrap();
                 assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8(out.stdout).unwrap()
             };
             run(&["init", "-q", "-b", "main"]);
             run(&["config", "gc.worktreePruneExpire", "now"]);
@@ -905,9 +906,11 @@ mod tests {
             let tree = store::worktree_path(project_path, "preserved");
             let returning = store::worktree_path(project_path, "returning");
             let unrelated = store::worktree_path(project_path, "unrelated");
+            let connected = store::worktree_path(project_path, "connected");
             run(&["worktree", "add", "-qb", "worktree-preserved", &tree]);
             run(&["worktree", "add", "-qb", "worktree-returning", &returning]);
             run(&["worktree", "add", "-qb", "worktree-unrelated", &unrelated]);
+            run(&["worktree", "add", "-qb", "worktree-connected", &connected]);
             crate::projects::add_project(project_path).await.unwrap();
             set_cleanup_settings(true, 1).await.unwrap();
 
@@ -941,9 +944,20 @@ mod tests {
             let gitdir = std::fs::read_to_string(registration.join("gitdir")).unwrap();
             let temporary = home.join("temporarily-absent");
             std::fs::rename(&returning, &temporary).unwrap();
-            assert!(crate::delete_session("returning-merge", sink).await.unwrap());
+            assert!(crate::delete_session("returning-merge", sink.clone()).await.unwrap());
             drop(crate::session_processes::lock("returning-merge").await);
             assert!(store::get_session_index_item("returning-merge").await.unwrap().is_none());
+
+            let mut row = crate::tests::session_row("connected-delete", project_path, None);
+            row.cwd = connected.clone();
+            row.worktree_name = Some("connected".into());
+            store::append_session_index_item(row).await.unwrap();
+            assert!(crate::delete_session("connected-delete", sink).await.unwrap());
+            drop(crate::session_processes::lock("connected-delete").await);
+            assert!(!Path::new(&connected).exists());
+            assert!(!run(&["worktree", "list", "--porcelain"]).contains(&connected));
+            assert!(run(&["branch", "--list", "worktree-connected"]).is_empty());
+            assert_eq!(std::fs::read_to_string(registration.join("gitdir")).unwrap(), gitdir);
 
             let next_year = SystemTime::now() + days(365);
             assert!(store::checkout_preserved_for_retention(Path::new(&returning)).await.unwrap());

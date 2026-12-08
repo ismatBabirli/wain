@@ -2102,7 +2102,11 @@ const setSessionFlags = async (
   try {
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.
-    if (flags.aside !== undefined || flags.archived !== undefined) await unholdFlags(sessionId, created);
+    if (flags.archived === false && server !== LOCAL && !isCloud(server)) {
+      await invoke("prepare_session_reopen", { machine: server, sessionId, created }, LOCAL);
+    } else if (flags.aside !== undefined || flags.archived !== undefined) {
+      await unholdFlags(sessionId, created);
+    }
     // Before the write, while the parent's server can still say what it keeps.
     const away = flags.archived !== undefined ? await childrenElsewhere(sessionId) : [];
     countFlagWrite(machine, 1);

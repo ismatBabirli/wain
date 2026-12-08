@@ -2101,8 +2101,8 @@ pub async fn remove_worktree(project_path: &str, worktree_path: &str, branch: Op
     remove_worktree_with_prune(project_path, worktree_path, branch, true).await
 }
 
-/// Retention only owns the selected checkout, including its Git registration.
-pub(crate) async fn remove_worktree_for_retention(project_path: &str, worktree_path: &str, branch: Option<&str>) -> Result<bool> {
+/// Removes the selected checkout and branch without pruning other registrations.
+pub(crate) async fn remove_worktree_targeted(project_path: &str, worktree_path: &str, branch: Option<&str>) -> Result<bool> {
     remove_worktree_with_prune(project_path, worktree_path, branch, false).await
 }
 
@@ -2128,7 +2128,7 @@ async fn remove_worktree_with_prune(project_path: &str, worktree_path: &str, bra
 
     if !prune || tree.exists() {
         if let Err(e) = run(project_path, &["worktree", "remove", "--force", worktree_path]).await {
-            // Retention can't clean a stale registration by pruning its neighbors.
+            // Targeted cleanup must keep other worktree registrations.
             let stale = if prune {
                 is_stale_worktree_error(&e.to_string())
             } else {
