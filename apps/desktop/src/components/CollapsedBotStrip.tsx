@@ -131,17 +131,19 @@ export function BotWorkingBar({ working }: { working: boolean }) {
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     const update = () => {
       const opacity = Number(getComputedStyle(element).opacity);
+      const resumeFromPeak = working && opacity === 1;
       for (const animation of element.getAnimations()) animation.cancel();
-      element.style.opacity = reduced.matches && working ? "1" : "0";
+      element.style.opacity = working && (reduced.matches || resumeFromPeak) ? "1" : "0";
       if (reduced.matches || (!working && opacity === 0)) return;
 
-      element.animate([{ opacity }, { opacity: working ? 0.78 : 0 }], {
+      if (!resumeFromPeak) element.animate([{ opacity }, { opacity: working ? 0.78 : 0 }], {
         duration: 120,
         easing: working ? "ease-out" : "ease-in",
         fill: working ? "forwards" : "none",
       });
       if (working) element.animate([{ opacity: 0.78 }, { opacity: 1 }], {
-        delay: 120, duration: 2000, easing: "ease-in-out", direction: "alternate", iterations: Infinity,
+        delay: resumeFromPeak ? 0 : 120,
+        duration: 2000, easing: "ease-in-out", direction: resumeFromPeak ? "alternate-reverse" : "alternate", iterations: Infinity,
       });
     };
 

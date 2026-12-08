@@ -71,6 +71,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -137,6 +138,7 @@ fun BotListRow(
     onLongClick: (() -> Unit)? = null,
     actions: List<androidx.compose.ui.semantics.CustomAccessibilityAction> = emptyList(),
     enabled: Boolean = true,
+    motion: Boolean,
     onClick: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -158,12 +160,15 @@ fun BotListRow(
                 onLongClickLabel = onLongClick?.let { "Bot actions" },
                 onLongClick = onLongClick?.let { open -> { haptics.performHapticFeedback(HapticFeedbackType.LongPress); open() } },
             )
-            .semantics { if (actions.isNotEmpty()) customActions = actions }
+            .semantics {
+                if (actions.isNotEmpty()) customActions = actions
+                if (attention.working) stateDescription = "Working"
+            }
             .alpha(if (away) 0.5f else 1f).padding(start = 8.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        BotAttentionFace(bot, attention)
+        BotAttentionFace(bot, attention, Modifier.workingBar(attention.working, motion, enabled))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 BellTitle(
@@ -208,13 +213,13 @@ internal data class BotAttention(val asking: Boolean, val unread: Boolean, val r
 
 /** A request from a bot's task is shown in its chat too. */
 @Composable
-internal fun botAttention(server: String, bot: Bot, chat: SessionKey?, includeWork: Boolean = false): BotAttention {
+internal fun botAttention(server: String, bot: Bot, chat: SessionKey?, forStrip: Boolean = false): BotAttention {
     val store = LocalStore.current
     val chats = store.botChat(server, bot)
     val tasks = store.botTasks(chats)
-    val sessions = if (includeWork) chats + tasks else emptyList()
+    val sessions = chats + tasks
     return BotAttention(
-        asking = if (includeWork) sessions.any { store.isAsking(it) }
+        asking = if (forStrip) sessions.any { store.isAsking(it) }
         else chat?.let { store.isAsking(it) } == true || store.hiddenAsks(tasks).isNotEmpty(),
         unread = chat?.let { store.items[it]?.status } == "completed",
         replies = chat?.let { store.botState.previews[it]?.replies } ?: 0,
@@ -224,8 +229,8 @@ internal fun botAttention(server: String, bot: Bot, chat: SessionKey?, includeWo
 
 /** The existing count and face, shared by the row and the collapse preview. */
 @Composable
-internal fun BotAttentionFace(bot: Bot, attention: BotAttention) {
-    Box {
+internal fun BotAttentionFace(bot: Bot, attention: BotAttention, modifier: Modifier = Modifier) {
+    Box(modifier) {
         BotFace(bot, 44.dp)
         Box(Modifier.align(Alignment.BottomEnd)) { Badge(attention.asking, attention.unread, attention.replies) }
     }

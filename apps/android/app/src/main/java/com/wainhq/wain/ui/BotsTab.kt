@@ -157,7 +157,7 @@ fun BotsTab(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButton: 
                         Box {
                             BotListRow(
                                 server, bot, store.botChat(server, bot).lastOrNull(),
-                                pressed = menuFor == id, onLongClick = { menuFor = id }, actions = actions, enabled = active,
+                                pressed = menuFor == id, onLongClick = { menuFor = id }, actions = actions, enabled = active, motion = motion,
                             ) { store.openBot(nav, server, bot) }
                             if (active && menuFor == id) BotSpaceMenu(
                                 server, bot, spaces, MenuPlace(above = true, inset = 24.dp),
@@ -188,7 +188,7 @@ private fun BotIconStrip(bots: List<Pair<String, Bot>>, active: Boolean, motion:
             (constraints.maxWidth + gapPx) / (slot.roundToPx() + gapPx)
         }
         val shown = bots.map { (server, bot) ->
-            Triple(server, bot, botAttention(server, bot, store.botChat(server, bot).lastOrNull(), includeWork = true))
+            Triple(server, bot, botAttention(server, bot, store.botChat(server, bot).lastOrNull(), forStrip = true))
         }.sortedBy { it.third.stripPriority }.take(capacity)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
@@ -298,29 +298,31 @@ private fun Modifier.stripButton(enabled: Boolean, motion: Boolean, onClick: () 
 
 /** Draw outside the touch target's clip so the bar clears the avatar at every font scale. */
 @Composable
-private fun Modifier.workingBar(working: Boolean, motion: Boolean, active: Boolean, opacity: Float): Modifier {
+internal fun Modifier.workingBar(working: Boolean, motion: Boolean, active: Boolean, opacity: Float = 1f): Modifier {
     if (!active) return this
-    val animatedOpacity = if (motion) {
-        val alpha = remember { Animatable(0f) }
-        LaunchedEffect(working) {
-            if (working) {
+    val alpha = remember { Animatable(if (working && !motion) 1f else 0f) }
+    LaunchedEffect(working, motion) {
+        if (!motion) {
+            alpha.snapTo(if (working) 1f else 0f)
+        } else if (working) {
+            val target = if (alpha.value == 1f) 0.78f else {
                 alpha.animateTo(0.78f, tween(120, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)))
-                alpha.animateTo(1f, infiniteRepeatable(
-                    tween(2000, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)), RepeatMode.Reverse,
-                ))
-            } else if (alpha.value > 0f) {
-                alpha.animateTo(0f, tween(120, easing = CubicBezierEasing(0.42f, 0f, 1f, 1f)))
+                1f
             }
+            alpha.animateTo(target, infiniteRepeatable(
+                tween(2000, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)), RepeatMode.Reverse,
+            ))
+        } else if (alpha.value > 0f) {
+            alpha.animateTo(0f, tween(120, easing = CubicBezierEasing(0.42f, 0f, 1f, 1f)))
         }
-        alpha
-    } else null
+    }
     val color = if (Wain.dark) Color(0xFFD0D7DE) else Color(0xFF414952)
     return drawBehind {
-        val alpha = animatedOpacity?.value ?: if (working) 1f else 0f
-        if (alpha == 0f) return@drawBehind
+        val barOpacity = if (motion) alpha.value else if (working) 1f else 0f
+        if (barOpacity == 0f) return@drawBehind
         drawRoundRect(
             color, topLeft = Offset(center.x - 5.dp.toPx(), center.y - 26.dp.toPx()),
-            size = Size(10.dp.toPx(), 2.dp.toPx()), cornerRadius = CornerRadius(1.dp.toPx()), alpha = alpha * opacity,
+            size = Size(10.dp.toPx(), 2.dp.toPx()), cornerRadius = CornerRadius(1.dp.toPx()), alpha = barOpacity * opacity,
         )
     }
 }

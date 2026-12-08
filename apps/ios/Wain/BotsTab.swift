@@ -20,7 +20,7 @@ struct BotsView: View {
         let showStrip = collapsed && !bots.isEmpty
         ZStack(alignment: .topLeading) {
             rosterList {
-                ForEach(bots, id: \.bot.id) { row($0) }
+                ForEach(bots, id: \.bot.id) { row($0, visible: !showStrip) }
             }
             .botRosterLayer(visible: !showStrip, animation: rosterFade)
 
@@ -116,9 +116,9 @@ struct BotsView: View {
     }
 
     /// A bot keeps its full name in every space.
-    private func row(_ b: (server: UUID, bot: Bot)) -> some View {
+    private func row(_ b: (server: UUID, bot: Bot), visible: Bool) -> some View {
         Button { nav.openBot(b.server, b.bot, in: store) } label: {
-            BotListRow(server: b.server, bot: b.bot, chat: store.botChat(b.server, b.bot).last)
+            BotListRow(server: b.server, bot: b.bot, chat: store.botChat(b.server, b.bot).last, showsWork: visible)
                 .opacity(store.offline(b.server) ? 0.45 : 1)
         }
         .buttonStyle(RowButtonStyle())
@@ -168,7 +168,7 @@ private struct BotIconStrip: View {
         let gap = Theme.Space.s
         let count = max(0, Int((width + gap) / (slot + gap)))
         let shown = Array(bots.enumerated().map { index, row in
-            let attention = BotAttention(store, server: row.server, bot: row.bot, chat: store.botChat(row.server, row.bot).last, includeWork: true)
+            let attention = BotAttention(store, server: row.server, bot: row.bot, chat: store.botChat(row.server, row.bot).last, forStrip: true)
             return (index: index, row: row, attention: attention)
         }.sorted { ($0.attention.stripPriority, $0.index) < ($1.attention.stripPriority, $1.index) }.prefix(count))
 
@@ -289,9 +289,6 @@ private struct BotStripFace: View {
             .overlay {
                 if active {
                     BotWorkingBar(working: attention.working)
-                        .offset(y: -25)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
                 }
             }
             .onChange(of: attention.asking || !attention.unread ? 0 : max(1, attention.replies)) { old, new in
@@ -300,61 +297,67 @@ private struct BotStripFace: View {
     }
 }
 
-private struct BotWorkingBar: View {
+/// Keeps the same avatar-relative position in either roster layout.
+struct BotWorkingBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @State private var phase = Phase.idle
     let working: Bool
 
-    var body: some View {
-        let bar = Capsule()
-            .fill(colorScheme == .dark ? Color(red: 208 / 255, green: 215 / 255, blue: 222 / 255)
-                  : Color(red: 65 / 255, green: 73 / 255, blue: 82 / 255))
-            .frame(width: 10, height: 2)
-        if reduceMotion {
-            bar.opacity(working ? 1 : 0)
-        } else {
-            AnimatedBotWorkingBar(bar: bar, working: working)
+    private enum Phase {
+        case idle, steady
+        case pulse(since: TimeInterval, from: Double)
+        case fade(since: TimeInterval, from: Double)
+
+        var animates: Bool {
+            switch self {
+            case .idle, .steady: false
+            case .pulse, .fade: true
+            }
         }
     }
-}
-
-private struct AnimatedBotWorkingBar<Bar: View>: View {
-    @State private var started: (time: TimeInterval, opacity: Double)?
-    @State private var stopped: (time: TimeInterval, opacity: Double)?
-    let bar: Bar
-    let working: Bool
 
     var body: some View {
-        TimelineView(.animation(paused: started == nil && stopped == nil)) { _ in
-            bar.opacity(opacity(at: ProcessInfo.processInfo.systemUptime))
+        TimelineView(.animation(paused: reduceMotion || !phase.animates)) { _ in
+            Capsule()
+                .fill(colorScheme == .dark ? Color(red: 208 / 255, green: 215 / 255, blue: 222 / 255)
+                      : Color(red: 65 / 255, green: 73 / 255, blue: 82 / 255))
+                .frame(width: 10, height: 2)
+                .opacity(reduceMotion ? (working ? 1 : 0) : opacity(at: ProcessInfo.processInfo.systemUptime))
         }
-        .task(id: working) {
+        .offset(y: -25)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: [working, reduceMotion]) {
             let now = ProcessInfo.processInfo.systemUptime
             let current = opacity(at: now)
-            if working {
-                started = (now, current)
-                stopped = nil
-            } else if started != nil {
-                stopped = (now, current)
-                started = nil
+            if reduceMotion {
+                phase = working ? .steady : .idle
+            } else if working {
+                phase = .pulse(since: current == 1 ? now - 2.12 : now, from: current)
+            } else if current > 0 {
+                phase = .fade(since: now, from: current)
                 try? await Task.sleep(for: .milliseconds(120))
-                if !Task.isCancelled { stopped = nil }
+                if !Task.isCancelled { phase = .idle }
             }
         }
     }
 
     /// Sample the same curve for display and for an interrupted fade.
     private func opacity(at time: TimeInterval) -> Double {
-        if let stopped {
-            return stopped.opacity * (1 - UnitCurve.easeIn.value(at: min(1, (time - stopped.time) / 0.12)))
+        switch phase {
+        case .idle: return 0
+        case .steady: return 1
+        case let .fade(since, from):
+            return from * (1 - UnitCurve.easeIn.value(at: min(1, (time - since) / 0.12)))
+        case let .pulse(since, from):
+            let elapsed = time - since
+            if elapsed < 0.12 {
+                return from + (0.78 - from) * UnitCurve.easeOut.value(at: elapsed / 0.12)
+            }
+            let half = (elapsed - 0.12).truncatingRemainder(dividingBy: 4) / 2
+            return 0.78 + 0.22 * UnitCurve.easeInOut.value(at: 1 - abs(half - 1))
         }
-        guard let started else { return 0 }
-        let elapsed = time - started.time
-        if elapsed < 0.12 {
-            return started.opacity + (0.78 - started.opacity) * UnitCurve.easeOut.value(at: elapsed / 0.12)
-        }
-        let phase = (elapsed - 0.12).truncatingRemainder(dividingBy: 4) / 2
-        return 0.78 + 0.22 * UnitCurve.easeInOut.value(at: 1 - abs(phase - 1))
     }
 }
 

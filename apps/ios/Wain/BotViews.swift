@@ -43,6 +43,7 @@ struct BotListRow: View {
     let bot: Bot
     /// None until its first message: Wain Bot opens on its welcome with no session behind it.
     let chat: SessionKey?
+    var showsWork = false
     var body: some View {
         let item = chat.flatMap { store.items[$0] }
         let attention = BotAttention(store, server: server, bot: bot, chat: chat)
@@ -52,6 +53,9 @@ struct BotListRow: View {
         HStack(spacing: Theme.Space.m) {
             BotFace(bot: bot, size: 44)
                 .overlay(alignment: .bottomTrailing) { attention.badge }
+                .overlay {
+                    if showsWork { BotWorkingBar(working: attention.working) }
+                }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Theme.Space.s) {
                     HStack(spacing: 5) {
@@ -89,6 +93,7 @@ struct BotListRow: View {
         .padding(.vertical, Theme.Space.s)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
+        .accessibilityValue(showsWork && attention.working ? "Working" : "")
     }
 }
 
@@ -100,17 +105,13 @@ struct BotAttention {
     let replies: Int
     let working: Bool
 
-    init(_ store: Store, server: UUID, bot: Bot, chat: SessionKey?, includeWork: Bool = false) {
+    init(_ store: Store, server: UUID, bot: Bot, chat: SessionKey?, forStrip: Bool = false) {
         let chats = store.botChat(server, bot)
         let tasks = store.botTasks(chats)
-        if includeWork {
-            let sessions = chats + tasks
-            asking = sessions.contains(where: store.isAsking)
-            working = sessions.contains { store.items[$0]?.busy == true && !store.isAsking($0) }
-        } else {
-            asking = (chat.map(store.isAsking) ?? false) || !store.hiddenAsks(tasks).isEmpty
-            working = false
-        }
+        let sessions = chats + tasks
+        asking = forStrip ? sessions.contains(where: store.isAsking)
+            : (chat.map(store.isAsking) ?? false) || !store.hiddenAsks(tasks).isEmpty
+        working = sessions.contains { store.items[$0]?.busy == true && !store.isAsking($0) }
         unread = chat.flatMap { store.items[$0]?.status } == "completed"
         replies = chat.flatMap { store.previews[$0]?.replies } ?? 0
     }
