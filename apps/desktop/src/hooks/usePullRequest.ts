@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { invoke } from "@/lib/transport";
 
@@ -6,7 +6,7 @@ import { noteMergeForStar } from "@/hooks/useStarPrompt";
 import { useWindowFocused } from "@/lib/focus";
 import { asUnavailable, isSettling } from "@/lib/pr";
 import { branchChanged, inRepo, panelRead } from "@/lib/prSync";
-import type { MergeMethod, PrUnavailable, PullRequest } from "@/types/events";
+import type { DismissedPr, MergeMethod, PrUnavailable, PullRequest } from "@/types/events";
 
 /// How often to re-ask while something is still moving. Checks report on their
 /// own schedule and a CI run is the one thing here that changes under the
@@ -142,6 +142,10 @@ export function usePullRequest(
   cwd: string,
   branch: string | null,
   active: boolean,
+  /// Pull requests put away from this session (#376). Detection is unchanged
+  /// and still finds them; they are filtered out of what this hook shows, and
+  /// out of what it polls, until the reader attaches one again.
+  dismissed: readonly DismissedPr[] = [],
   /// Called after a write here succeeds. A merge, a reopen or a ready-for-review
   /// changes what every *other* view of this branch should say, and the sidebar
   /// mark is the one that would otherwise sit wrong the longest — it reads from
@@ -253,6 +257,12 @@ export function usePullRequest(
     });
   }, [cwd, branch, load]);
 
+  // The list this session shows: what the branch carries, minus what the
+  // reader put away. The cache stays whole, since it is keyed by branch and
+  // a second session on the same branch has dismissed nothing.
+  const hidden = useMemo(() => new Set(dismissed.map((d) => d.url)), [dismissed]);
+  const shown = useMemo(() => state.prs.filter((pr) => !hidden.has(pr.url)), [state.prs, hidden]);
+
   // Two rates, and which one applies is the whole of this. An open PR is always
   // worth re-asking about — a check can still arrive, someone can still comment
   // — and `isSettling` only says whether something is *visibly* in flight, so it
@@ -260,9 +270,10 @@ export function usePullRequest(
   // whose checks had not registered yet polling zero times.
   //
   // Both watch the whole list, not one row: a check on a PR further down it is
-  // still a check the reader is waiting on.
-  const settling = state.prs.some(isSettling);
-  const anyOpen = state.prs.some(isOpen);
+  // still a check the reader is waiting on. A dismissed one is not: it is out of
+  // the list, so it stops costing reads the moment it is put away.
+  const settling = shown.some(isSettling);
+  const anyOpen = shown.some(isOpen);
   // Paused while the window is in the background: nobody is reading the tab,
   // and the refetch above catches up on return.
   useEffect(() => {
@@ -320,6 +331,7 @@ export function usePullRequest(
 
   return {
     ...state,
+    prs: shown,
     acting,
     refresh: useCallback(() => void load(true), [load]),
     act,

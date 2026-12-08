@@ -830,7 +830,7 @@ group?: string | null,
 /**
  * Exact space name, shared with project tags. Legacy groups never seed it.
  */
-space?: string | null,
+space?: string | null, 
 /**
  * The template it was made from (#192), as `wain bot new --template`
  * names it. Its files were copied in once; this only says where from.
@@ -1164,6 +1164,15 @@ path: string, isDir: boolean,
  * Dimmed rather than hidden, the way VS Code draws one.
  */
 ignored: boolean, };
+
+/**
+ * One pull request put away from a session, kept on its index entry.
+ *
+ * The URL is the identity: `#12` exists in every repo and a branch can carry
+ * several PRs, so neither the number nor the branch names one. The title is
+ * kept beside it so the panel can offer it back by name with no read.
+ */
+export type DismissedPr = { url: string, number: number, title: string, };
 
 /**
  * Progress for the settings tab's bar.
@@ -2653,7 +2662,7 @@ liveBrowser: boolean,
 /**
  * The server stores bot space assignments. False until the first welcome.
  */
-botSpaces: boolean,
+botSpaces: boolean, 
 /**
  * The server makes a bot from a template (#192). False until it first
  * connects, and from one older.
@@ -2727,7 +2736,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -2781,6 +2790,18 @@ threadId: string | null,
  * as untagged rather than failing the whole index.
  */
 issues: Array<IssueRef>, 
+/**
+ * Pull requests the reader put away from this session (#376).
+ *
+ * A dismissal, not a detachment: the branch still carries them and
+ * automatic detection still finds them, but every client filters them out
+ * of what it shows until the reader attaches one again. Nothing is written
+ * to GitHub. Matched on the URL, since a number alone names nothing across
+ * repos and a reused branch can carry a new PR later.
+ *
+ * `serde(default)`: entries written before the field read as none.
+ */
+dismissedPrs?: Array<DismissedPr>, 
 /**
  * The session whose agent created this one, for a session created over the
  * orchestration socket rather than by a person in the composer. `Some` is
@@ -2930,7 +2951,7 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -2984,6 +3005,18 @@ threadId: string | null,
  * as untagged rather than failing the whole index.
  */
 issues: Array<IssueRef>, 
+/**
+ * Pull requests the reader put away from this session (#376).
+ *
+ * A dismissal, not a detachment: the branch still carries them and
+ * automatic detection still finds them, but every client filters them out
+ * of what it shows until the reader attaches one again. Nothing is written
+ * to GitHub. Matched on the URL, since a number alone names nothing across
+ * repos and a reused branch can carry a new PR later.
+ *
+ * `serde(default)`: entries written before the field read as none.
+ */
+dismissedPrs?: Array<DismissedPr>, 
 /**
  * The session whose agent created this one, for a session created over the
  * orchestration socket rather than by a person in the composer. `Some` is

@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -84,6 +86,7 @@ import com.wainhq.wain.model.readiness
 import com.wainhq.wain.model.sessionBranch
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.Store
+import com.wainhq.wain.wire.DismissedPr
 import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.wire.bool
 import com.wainhq.wain.wire.decodeList
@@ -108,6 +111,10 @@ abstract class PrSource(val server: String) {
     var unavailable by mutableStateOf<PrUnavailable?>(null)
     var acting by mutableStateOf(false)
     var actionError by mutableStateOf<String?>(null)
+    /** PRs put away from this session's view (#376); the branch still carries them. */
+    var dismissed by mutableStateOf(listOf<DismissedPr>())
+    /** The last dismissal, while its Undo is on screen (#376). */
+    var notice by mutableStateOf<DismissedPr?>(null)
 
     abstract suspend fun load(store: Store)
 
@@ -148,8 +155,8 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
     var branch by mutableStateOf<String?>(null)
     private var generation = 0
 
-    /** The button stays for the two states the reader can fix; every other error with no rows hides it, as the desktop's tab does. */
-    val visible: Boolean get() = prs.isNotEmpty() || unavailable?.keepsButton == true
+    /** The button stays for the two states the reader can fix, and while something is dismissed, since the sheet is the only way back. */
+    val visible: Boolean get() = prs.isNotEmpty() || dismissed.isNotEmpty() || unavailable?.keepsButton == true
 
     override fun cwd(store: Store) = store.items[key]?.cwd
 
@@ -160,6 +167,9 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
     override suspend fun load(store: Store) {
         val item = store.items[key] ?: return
         val gen = ++generation
+        // Before the reads below, which can fail: the dismissal is on the index,
+        // and the sheet still has to offer it back then.
+        dismissed = item.dismissedPrs
         try {
             val status = decodeOrNull<WorkStatus>(store.call(key.server, "work_status", jsonOf("cwd" to item.cwd)))
             val branch = sessionBranch(item.branch, item.worktreeName, item.worktreeRemoved ?: false, status?.branch)
@@ -167,16 +177,60 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
                 if (gen == generation) { this.branch = null; prs = emptyList(); unavailable = null }
                 return
             }
-            val prs = decodeList<PullRequest>(store.call(key.server, "prs_for_branch", jsonOf("cwd" to item.cwd, "branch" to branch)))
+            val read = decodeList<PullRequest>(store.call(key.server, "prs_for_branch", jsonOf("cwd" to item.cwd, "branch" to branch)))
             if (gen != generation) return
+            val hidden = dismissed.map { it.url }.toSet()
             this.branch = branch
-            this.prs = prs
+            this.prs = read.filter { it.url !in hidden }
             unavailable = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // Rows already on screen stay under the sentence, which says what failed to update.
             if (gen == generation) unavailable = PrUnavailable.from(e)
+        }
+    }
+
+    /** Puts one PR away from this session's view, or brings it back: the server writes the index entry, and GitHub is untouched. */
+    fun dismiss(store: Store, pr: PullRequest) {
+        write(store, "dismiss_pr", mapOf("url" to pr.url, "number" to pr.number, "title" to pr.title)) {
+            notice = DismissedPr(pr.url, pr.number, pr.title)
+        }
+    }
+
+    fun restore(store: Store, url: String) {
+        write(store, "restore_pr", mapOf("url" to url)) {
+            if (notice?.url == url) notice = null
+        }
+    }
+
+    /** The answer is the whole list, so the row is updated from it rather than guessed at. */
+    private fun write(store: Store, cmd: String, args: Map<String, Any?>, onLanded: () -> Unit = {}) {
+        acting = true
+        actionError = null
+        store.scope.launch {
+            try {
+                val list = decodeList<DismissedPr>(
+                    store.call(key.server, cmd, JsonObject(jsonOf("sessionId" to key.id) + jsonOf(*args.toList().toTypedArray()))),
+                )
+                dismissed = list
+                store.setDismissedPrs(key, list)
+                // The row goes at once, even if the read below fails: the write
+                // landed, and keeping it would leave it polling under a notice
+                // saying it was dismissed.
+                val hidden = list.map { it.url }.toSet()
+                prs = prs.filter { it.url !in hidden }
+                // Undo only for a confirmed dismissal, never in front of one
+                // that failed or is still in flight.
+                onLanded()
+            } catch (e: CancellationException) {
+                acting = false
+                throw e
+            } catch (e: Exception) {
+                actionError = e.message ?: "Failed"
+            }
+            load(store)
+            acting = false
         }
     }
 }
@@ -210,9 +264,13 @@ fun PrButton(key: SessionKey) {
 private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
     val store = LocalStore.current
     // The desktop's poll: quicker while GitHub is still working something out.
-    LaunchedEffect(model) {
+    // Keyed on whether a visible PR is open: the loop exits when none is, and
+    // attaching one again restarts it rather than leaving one read until the
+    // sheet is reopened.
+    LaunchedEffect(model, model.prs.any { it.state == "OPEN" }) {
         while (true) {
             model.load(store)
+            if (model.prs.none { it.state == "OPEN" }) break
             delay(if (model.prs.any { it.settling }) 15_000 else 60_000)
         }
     }
@@ -220,6 +278,24 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.92f)) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Pull request", Modifier.weight(1f), style = Wain.Font.headline)
+                var attaching by remember { mutableStateOf(false) }
+                if (model.dismissed.isNotEmpty()) Box {
+                    IconButton({ attaching = true }, Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.Add, "Attach pull request", Modifier.size(20.dp), tint = Wain.secondary)
+                    }
+                    DropdownMenu(attaching, { attaching = false }, containerColor = Wain.raised) {
+                        for (d in model.dismissed) DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "#${d.number} ${if (d.title.isEmpty()) d.url else d.title}",
+                                    style = Wain.Font.body, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            onClick = { attaching = false; model.restore(store, d.url) },
+                            colors = MenuDefaults.itemColors(textColor = Wain.text),
+                        )
+                    }
+                }
                 TextButton(dismiss) { Text("Done", style = Wain.Font.pill) }
             }
             val u = model.unavailable
@@ -238,7 +314,34 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
                             model.actionError?.let { Text(sentence(it), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
                         }
                     }
+                    if (model.prs.isEmpty() && model.dismissed.isNotEmpty()) item("no-attachments") {
+                        Column(
+                            Modifier.fillMaxWidth().padding(top = 32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(Wain.Space.s),
+                        ) {
+                            PrOutline(Wain.tertiary, 32.dp)
+                            Text("No pull requests attached", style = Wain.Font.subhead)
+                            Text(
+                                "Attach a pull request to follow it in this session.",
+                                style = Wain.Font.footnote.copy(color = Wain.secondary),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
                     for (pr in model.prs) item("pr-${pr.number}") { PrSection(pr, model) }
+                }
+                model.notice?.let { n ->
+                    Row(
+                        Modifier.fillMaxWidth().background(Wain.raised).padding(horizontal = 20.dp, vertical = Wain.Space.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Wain.Space.s),
+                    ) {
+                        Text("#${n.number} dismissed", Modifier.weight(1f), style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
+                        TextButton({ model.restore(store, n.url) }) {
+                            Text("Undo", style = Wain.Font.pill.copy(color = Wain.mark))
+                        }
+                    }
                 }
             }
         }
@@ -247,14 +350,31 @@ private fun PrSheet(model: PrModel, dismiss: () -> Unit) {
 
 /** One pull request: what it is, whether it can land and the one action that moves it, then its checks and what people said. */
 @Composable
-private fun PrSection(pr: PullRequest, model: PrSource) {
+private fun PrSection(pr: PullRequest, model: PrModel) {
     val uri = LocalUriHandler.current
+    // Read in composition: the menu's onClick runs outside it and cannot.
+    val store = LocalStore.current
     Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(Modifier.clickable { runCatching { uri.openUri(pr.url) } }, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(Modifier.padding(top = 3.dp)) { PrGlyph(pr.mark, 20.dp) }
-                    Text(pr.title, style = Wain.Font.title)
+                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.weight(1f).clickable { runCatching { uri.openUri(pr.url) } }, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(Modifier.padding(top = 3.dp)) { PrGlyph(pr.mark, 20.dp) }
+                        Text(pr.title, style = Wain.Font.title)
+                    }
+                    var menu by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton({ menu = true }, Modifier.size(28.dp)) {
+                            Icon(Icons.Filled.MoreVert, "Actions for PR #${pr.number}", Modifier.size(18.dp), tint = Wain.secondary)
+                        }
+                        DropdownMenu(menu, { menu = false }, containerColor = Wain.raised) {
+                            DropdownMenuItem(
+                                text = { Text("Dismiss from session", style = Wain.Font.body) },
+                                onClick = { menu = false; model.dismiss(store, pr) },
+                                colors = MenuDefaults.itemColors(textColor = Wain.text),
+                            )
+                        }
+                    }
                 }
                 Row(Modifier.padding(start = 30.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     val foot = Wain.Font.footnote

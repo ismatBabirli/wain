@@ -148,6 +148,17 @@ pub struct SessionIndexItem {
     /// as untagged rather than failing the whole index.
     #[serde(default)]
     pub issues: Vec<IssueRef>,
+    /// Pull requests the reader put away from this session (#376).
+    ///
+    /// A dismissal, not a detachment: the branch still carries them and
+    /// automatic detection still finds them, but every client filters them out
+    /// of what it shows until the reader attaches one again. Nothing is written
+    /// to GitHub. Matched on the URL, since a number alone names nothing across
+    /// repos and a reused branch can carry a new PR later.
+    ///
+    /// `serde(default)`: entries written before the field read as none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_prs: Vec<DismissedPr>,
     /// The session whose agent created this one, for a session created over the
     /// orchestration socket rather than by a person in the composer. `Some` is
     /// also what the depth guard reads: a session that was itself spawned may
@@ -247,6 +258,21 @@ pub struct SessionIndexItem {
     #[serde(flatten)]
     #[ts(skip)]
     pub unknown: serde_json::Map<String, Value>,
+}
+
+/// One pull request put away from a session, kept on its index entry.
+///
+/// The URL is the identity: `#12` exists in every repo and a branch can carry
+/// several PRs, so neither the number nor the branch names one. The title is
+/// kept beside it so the panel can offer it back by name with no read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct DismissedPr {
+    pub url: String,
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
 }
 
 /// See [`SessionIndexItem::need`].
@@ -789,6 +815,7 @@ impl SessionIndexItem {
             fast,
             status: SessionStatus::default(),
             issues: Vec::new(),
+            dismissed_prs: Vec::new(),
             fork_from: None,
             parent_session_id: parent_session_id.map(str::to_string),
             created: now.clone(),
@@ -878,6 +905,9 @@ impl SessionIndexItem {
             // against the same work. Tagging one afterwards leaves the other
             // alone — the copy is a session, not a view of its source.
             issues: self.issues.clone(),
+            // Inherited with them: the fork is on the same branch, so a PR the
+            // reader put away there is the same one here. A copy, not a shared view.
+            dismissed_prs: self.dismissed_prs.clone(),
             // Two facts in one field, and the second is why every fork sets
             // it whatever its harness. It is an *instruction* only where the
             // fork has a CLI half — Claude Code's conversation is forked lazily
@@ -1719,6 +1749,40 @@ pub async fn unlink_session_issue(session_id: &str, key: &str) -> Result<Vec<Iss
         item.issues
             .retain(|linked| linked.id != key && !linked.identifier.eq_ignore_ascii_case(key));
         item.issues.clone()
+    })
+    .await?
+    .with_context(|| format!("no such session: {session_id}"))
+}
+
+/// Dismisses one pull request from a session, answering the list as written.
+///
+/// Keyed on the URL so dismissing twice is one row, and a second dismissal
+/// refreshes the title. Nothing reaches GitHub: the PR is untouched, and only
+/// what this session shows changes.
+pub async fn dismiss_session_pr(
+    session_id: &str,
+    url: &str,
+    number: u64,
+    title: Option<String>,
+) -> Result<Vec<DismissedPr>> {
+    update_item(session_id, |item| {
+        let pr = DismissedPr { url: url.to_string(), number, title: title.unwrap_or_default() };
+        match item.dismissed_prs.iter_mut().find(|d| d.url == pr.url) {
+            Some(existing) => *existing = pr,
+            None => item.dismissed_prs.push(pr),
+        }
+        item.dismissed_prs.clone()
+    })
+    .await?
+    .with_context(|| format!("no such session: {session_id}"))
+}
+
+/// Puts one back. A URL the session never carried is not an error: the caller
+/// asked for it to be gone, and it is.
+pub async fn restore_session_pr(session_id: &str, url: &str) -> Result<Vec<DismissedPr>> {
+    update_item(session_id, |item| {
+        item.dismissed_prs.retain(|d| d.url != url);
+        item.dismissed_prs.clone()
     })
     .await?
     .with_context(|| format!("no such session: {session_id}"))

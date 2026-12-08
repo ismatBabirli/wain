@@ -63,7 +63,12 @@ export function usePrReady({ sessions, prFor, canAnnounce }: Args) {
     // merge leaves every other open PR in the project reading for a window.
     const observed = sessions.flatMap((session) => {
       const mark = prFor(session.projectPath, sessionBranch(session));
-      return mark ? [[session.sessionId, readyToMerge(mark)] as const] : [];
+      if (!mark) return [];
+      // A PR put away from the session is not watched for either: dismissing it
+      // means the reader is done monitoring it, and a ready nudge would be the
+      // monitoring coming back. Detection is unchanged, so Show again re-arms it.
+      if (session.dismissedPrs?.some((d) => d.url === mark.url)) return [];
+      return [[session.sessionId, readyToMerge(mark)] as const];
     });
 
     const { next, became } = readyTransitions(wasReady.current, observed);

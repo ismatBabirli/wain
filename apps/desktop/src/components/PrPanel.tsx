@@ -5,6 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Check,
   ChevronDown,
+  EyeOff,
   Minus,
   ChevronRight,
   CircleDashed,
@@ -12,10 +13,13 @@ import {
   Copy,
   ExternalLink,
   GitBranch,
+  GitPullRequest,
   MinusCircle,
+  MoreHorizontal,
   X,
 } from "lucide-react";
 
+import AttachPrMenu from "@/components/AttachPrMenu";
 import Avatar from "@/components/Avatar";
 import IssueLabelChip from "@/components/IssueLabelChip";
 import OpenInButton from "@/components/OpenInButton";
@@ -47,6 +51,7 @@ import { commentKey } from "@/lib/prInbox";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type {
+  DismissedPr,
   MergeMethod,
   PrCheck,
   PrComment,
@@ -71,6 +76,17 @@ type PrPanelProps = PrData & {
   /// The PR's own words, labels and reviewers, on the pull requests page
   /// alone — see [PrBody].
   detail?: PrDetailRead;
+  /// The session this panel is drawn for. Scopes the Undo notice: the panel is
+  /// kept across a session switch, so an unscoped one would offer session A's
+  /// Undo while `onRestore` already answered for B.
+  sessionId?: string | null;
+  /// Pull requests put away from this session (#376), newest last. The page
+  /// has none: a dismissal belongs to a session, not to a repo.
+  dismissed?: DismissedPr[];
+  /// Puts one away, answering whether the write landed. Both write the
+  /// session's index entry.
+  onDismiss?: (pr: PullRequest) => Promise<boolean>;
+  onRestore?: (url: string) => void;
 };
 
 export const TONE_TEXT: Record<Tone, string> = {
@@ -120,60 +136,139 @@ export default function PrPanel({
   acting,
   act,
   refresh,
+  dismissed = [],
+  onDismiss,
+  onRestore,
+  sessionId = null,
 }: PrPanelProps) {
-  if (!branch) {
-    return <Empty>This session is not on a branch, so it has no pull request.</Empty>;
-  }
+  // The last dismissal, for Undo (#376). Session-scoped like the dismissal
+  // itself, and gone on the next open: the durable way back is Attach.
+  const [notice, setNotice] = useState<{ pr: DismissedPr; sessionId: string | null } | null>(null);
+  const shownNotice = notice && notice.sessionId === sessionId ? notice.pr : null;
+
+  const dismiss = async (pr: PullRequest) => {
+    // Undo only for a confirmed dismissal: offered while the write is in
+    // flight it would stand in front of one that failed, and race one that
+    // has not landed yet.
+    if (!(await onDismiss?.(pr))) return;
+    setNotice({ pr: { url: pr.url, number: pr.number, title: pr.title }, sessionId });
+  };
+
+  const undo = () => {
+    if (shownNotice) onRestore?.(shownNotice.url);
+    setNotice(null);
+  };
+
+  const noticeBar = shownNotice && (
+    <div className="flex items-center gap-2 border-t border-border px-3 py-2 text-ui">
+      <EyeOff className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+      <span className="min-w-0 flex-1 truncate text-muted-foreground">#{shownNotice.number} dismissed</span>
+      <Button variant="ghost" size="sm" className="h-6 shrink-0" onClick={undo}>
+        Undo
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        className="shrink-0"
+        aria-label="Dismiss the notice"
+        onClick={() => setNotice(null)}
+      >
+        <X className="size-3" />
+      </Button>
+    </div>
+  );
+
+  const pane = (content: React.ReactNode) => (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-0.5">{content}</div>
+      {noticeBar}
+    </div>
+  );
+
+  if (!branch) return pane(<Empty>This session is not on a branch, so it has no pull request.</Empty>);
 
   // An error only takes the pane when there is nothing to take it from. A
   // refresh that failed against rows already on screen is reported under the
   // header instead, where it can't hide what it failed to update.
   if (!prs.length && (error?.kind === "no_cli" || error?.kind === "not_authenticated")) {
-    return <MissingCli kind={error.kind} cwd={cwd} loading={loading} refresh={refresh} />;
+    return pane(
+      <>
+        <MissingCli kind={error.kind} cwd={cwd} loading={loading} refresh={refresh} />
+        {/* Setting `gh` up is about the GitHub read; the restore only needs the
+            session index, so it stays reachable while that is broken. */}
+        {dismissed.length > 0 && (
+          <div className="flex justify-center pb-4">
+            <AttachPrMenu dismissed={dismissed} onRestore={onRestore} labelled />
+          </div>
+        )}
+      </>,
+    );
   }
   if (!prs.length && error) {
-    return <Empty tone="error">{UNAVAILABLE[error.kind] || errorText(error)}</Empty>;
+    // The error is about the GitHub read; a dismissal and its restore live on
+    // the session index, so the way back is offered even when that read fails.
+    return pane(
+      <>
+        <Empty tone="error">{UNAVAILABLE[error.kind] || errorText(error)}</Empty>
+        {dismissed.length > 0 && (
+          <div className="flex justify-center pb-4">
+            <AttachPrMenu dismissed={dismissed} onRestore={onRestore} labelled />
+          </div>
+        )}
+      </>,
+    );
   }
-  if (!prs.length && loading) return <Empty>Looking for a pull request…</Empty>;
-  if (!prs.length) {
-    return (
+  if (!prs.length && loading) return pane(<Empty>Looking for a pull request…</Empty>);
+  if (!prs.length && !dismissed.length) {
+    return pane(
       <Empty>
         No pull request for <code className="text-foreground">{branch}</code>.
-      </Empty>
+      </Empty>,
     );
   }
 
-  // No header line of its own. The count rides the tab's own badge — the same
-  // place the subagent count already sits — and the refresh button belongs to
-  // the frame, so a strip repeating the word "pull request" above a list of
-  // pull requests was the only thing left on it.
-  return (
-    <>
-      <div className="min-h-0 flex-1 overflow-y-auto pt-0.5">
-        {error && (
-          <p className="px-3 py-2 text-ui text-destructive">
-            {UNAVAILABLE[error.kind] || errorText(error)}
-          </p>
-        )}
+  // Nothing attached but something dismissed: the neutral entry the design asks
+  // for, with the deliberate way to attach one again. The tab stays for it.
+  if (!prs.length) {
+    return pane(
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+        <GitPullRequest className="size-5 text-muted-foreground/60" aria-hidden />
+        <p className="text-ui text-sidebar-foreground">No pull requests attached</p>
+        <p className="max-w-72 text-balance text-ui text-muted-foreground">
+          Attach a pull request to follow it in this session.
+        </p>
+        <AttachPrMenu dismissed={dismissed} onRestore={onRestore} labelled />
+      </div>,
+    );
+  }
 
-        {prs.map((pr, i) => (
-          // Newest first, and the first one open: the backend sorts open PRs
-          // ahead of settled ones, so row zero is the one being worked on and
-          // opening it costs the reader nothing they didn't want.
-          <PrRow
-            // The URL, not the number: two repos share numbers, and a row kept
-            // across a session switch would carry its armed merge confirm over.
-            key={pr.url}
-            pr={pr}
-            defaultOpen={i === 0}
-            collapsible={prs.length > 1}
-            acting={acting}
-            act={act}
-            detail={detail}
-          />
-        ))}
-      </div>
-    </>
+  // No header line of its own. The count rides the tab's own badge and the
+  // refresh and attach buttons belong to the frame.
+  return pane(
+    <>
+      {error && (
+        <p className="px-3 py-2 text-ui text-destructive">
+          {UNAVAILABLE[error.kind] || errorText(error)}
+        </p>
+      )}
+
+      {prs.map((pr, i) => (
+        // Newest first, and the first one open: the backend sorts open PRs
+        // ahead of settled ones, so row zero is the one being worked on.
+        <PrRow
+          // The URL, not the number: two repos share numbers, and a row kept
+          // across a session switch would carry its armed merge confirm over.
+          key={pr.url}
+          pr={pr}
+          defaultOpen={i === 0}
+          collapsible={prs.length > 1}
+          acting={acting}
+          act={act}
+          detail={detail}
+          onDismiss={onDismiss ? dismiss : undefined}
+        />
+      ))}
+    </>,
   );
 }
 
@@ -309,6 +404,7 @@ function PrRow({
   acting,
   act,
   detail,
+  onDismiss,
 }: {
   pr: PullRequest;
   defaultOpen: boolean;
@@ -320,6 +416,9 @@ function PrRow({
   acting: PrActing | null;
   act: (number: number, action: PrAction) => Promise<void>;
   detail?: PrDetailRead;
+  /// Absent on the pull requests page, where a dismissal has no session to
+  /// belong to.
+  onDismiss?: (pr: PullRequest) => void;
 }) {
   const [collapsed, setCollapsed] = useState(!defaultOpen);
   const open = !collapsible || !collapsed;
@@ -389,6 +488,32 @@ function PrRow({
         >
           <ExternalLink className="size-3" />
         </Button>
+        {/* Its own menu, separate from the GitHub link beside it, and on
+            settled rows too: a merged PR is the one most often finished with
+            while the session stays useful. The row toggles on click, so the
+            trigger stops its own. */}
+        {onDismiss && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="-mr-1 shrink-0 text-muted-foreground/60 hover:text-muted-foreground"
+                aria-label={`Actions for PR #${pr.number}`}
+                title="Actions"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <MoreHorizontal className="size-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => onDismiss(pr)}>
+                <EyeOff />
+                Dismiss from session
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
 
       {open && (

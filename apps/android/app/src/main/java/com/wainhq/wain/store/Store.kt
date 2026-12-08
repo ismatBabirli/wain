@@ -32,6 +32,7 @@ import com.wainhq.wain.wire.UsageReading
 import com.wainhq.wain.wire.BackgroundTask
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.DeletedEvent
+import com.wainhq.wain.wire.DismissedPr
 import com.wainhq.wain.wire.WainError
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.PrMark
@@ -656,6 +657,11 @@ class Store(private val context: Context) {
 
     internal fun setItem(key: SessionKey, item: SessionItem?) {
         putItems(if (item == null) items - key else items + (key to item))
+    }
+
+    /** A dismissal write's answer, kept on the row so a reopened sheet reads the same list before the next index read. */
+    fun setDismissedPrs(key: SessionKey, prs: List<DismissedPr>) {
+        items[key]?.let { setItem(key, it.copy(dismissedPrs = prs)) }
     }
 
     /** A session this phone started, put in the list before its `session_created` lands. */

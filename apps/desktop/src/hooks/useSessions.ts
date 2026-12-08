@@ -70,7 +70,7 @@ import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KE
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
-import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, WorkStatus } from "../types/events";
+import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, DismissedPr, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, PullRequest, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, WorkStatus } from "../types/events";
 
 const DEFAULT_EFFORT: Effort = "high";
 
@@ -2145,6 +2145,52 @@ const unlinkIssue = async (sessionId: string, key: string) => {
   const fail = failUnlessLeft();
   try {
     applyIssues(sessionId, await invoke<IssueRef[]>("unlink_issue", { sessionId, key }));
+  } catch (e) {
+    fail(e);
+  }
+};
+
+// Applies what a dismissal write answered with to both copies, for `applyIssues`'
+// reason: the sidebar reads the index items and the open transcript its own copy.
+const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
+  setSessionIndexItems((prev) =>
+    prev.map((i) => (i.sessionId === sessionId ? { ...i, dismissedPrs } : i)),
+  );
+  setSessions((prev) =>
+    prev.map((s) => (s.sessionId === sessionId ? { ...s, dismissedPrs } : s)),
+  );
+};
+
+// Puts one PR away from this session's view. The branch keeps it and GitHub is
+// untouched, so detection still finds it and a restore brings it straight back.
+// Answers whether the write landed: the Undo offer must not stand in front of
+// a failed one.
+const dismissPr = async (
+  sessionId: string,
+  pr: Pick<PullRequest, "url" | "number" | "title">,
+): Promise<boolean> => {
+  const fail = failUnlessLeft();
+  try {
+    applyDismissedPrs(
+      sessionId,
+      await invoke<DismissedPr[]>("dismiss_pr", {
+        sessionId,
+        url: pr.url,
+        number: pr.number,
+        title: pr.title,
+      }),
+    );
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+};
+
+const restorePr = async (sessionId: string, url: string) => {
+  const fail = failUnlessLeft();
+  try {
+    applyDismissedPrs(sessionId, await invoke<DismissedPr[]>("restore_pr", { sessionId, url }));
   } catch (e) {
     fail(e);
   }
@@ -4453,6 +4499,6 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }
