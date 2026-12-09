@@ -26,7 +26,7 @@ import { authorFor, bind, connectLine, type Grant, grantKey, isSlug, unreachedLi
 import { githubAccount } from "./github-owners.ts";
 import { admit, BOTS_NEED_PLAN, botsAllowed, cancelRun, checkOffered, closeRun, isSize, machineSpend, moveRun, sizeNotInPlan, specOf, unavailable } from "./meter.ts";
 import { baseFor, noteProject } from "./projects.ts";
-import { type File, type Machine, type Provider, ProviderError } from "./provider.ts";
+import { CreateRejected, type File, type Machine, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 import { claimRetirement, finishAbsentRetirement, finishRetirement, retirementBusy, retirementProviderId, verifyRetirementOwner } from "./retirement.ts";
 
@@ -628,7 +628,20 @@ export async function reconcileRestore(cloud: Cloud, row: Row): Promise<Machine 
   const machine = await cloud.provider.create(files, nonce, {
     image: saved.snapshot, spec: specOf(size),
     restore: { request: wake.id, providerId: current.providerId ?? undefined },
-  }).catch(sizeRefused(size));
+  }).catch(async (e: unknown) => {
+    if (e instanceof CreateRejected && current.providerId === null) {
+      await pool.query(
+        `with rejected as (
+           update cloud_machine set state = 'saved', saved = saved - 'wake', "updatedAt" = now()
+            where ${active} and "providerId" is null and saved->'wake'->>'providerId' is null returning id
+         )
+         update machine_run set "endedAt" = "startedAt"
+          where id = $3 and "machineId" in (select id from rejected) and "endedAt" is null`,
+        args,
+      );
+    }
+    return sizeRefused(size)(e);
+  });
   if (current.providerId) return current.providerId === machine.id ? machine : undefined;
   const { rowCount } = await pool.query(
     `update cloud_machine set "providerId" = $5, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "wakeAt" = null,

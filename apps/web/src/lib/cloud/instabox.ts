@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  CreateRejected,
   type ExecResult,
   type File,
   type Machine,
@@ -86,7 +87,15 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
       const err = json?.error ?? {};
-      throw new ProviderError(res.status, err.code ?? `http_${res.status}`, err.message ?? res.statusText);
+      const { status } = res;
+      const code = err.code ?? `http_${status}`;
+      const message = err.message ?? res.statusText;
+      // Only a terminal rejection from the create POST can rule out a machine.
+      if (method === "POST" && path === "/v1/machines" && err.retryable === false && err.operationId === null &&
+          ((status === 404 && code === "not_found") || ((status === 400 || status === 403) && code === "spec_not_allowed"))) {
+        throw new CreateRejected(status, code, message);
+      }
+      throw new ProviderError(status, code, message);
     }
     return json as T;
   }
@@ -268,7 +277,7 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       } catch (e) {
         // A free plan's idle pause is fixed, and any other value is refused
         // with no machine made: take the plan's own.
-        if (!(e instanceof ProviderError && e.code === "spec_not_allowed")) throw e;
+        if (!(e instanceof ProviderError && e.code === "spec_not_allowed") || (restore && !(e instanceof CreateRejected))) throw e;
         op = await api<Operation>("POST", "/v1/machines", body, restoreKey(restore?.request, "create-default"));
       }
       if (!op?.machineId || !MACHINE_ID.test(op.machineId)) throw new ProviderError(502, "machine_unverified", "Cloud could not confirm the new machine.");

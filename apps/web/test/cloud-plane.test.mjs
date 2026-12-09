@@ -4,7 +4,9 @@ import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
 import { registerHooks } from "node:module";
 import { after, before, beforeEach, describe, test } from "node:test";
 import pg from "pg";
+import { instaboxProvider } from "../src/lib/cloud/instabox.ts";
 import { fakeGitHub } from "./fake-github.mjs";
+import { openInstabox } from "./fake-instabox.mjs";
 
 /// Wain Cloud's control plane against the fake provider, a fake billing, a
 /// fake GitHub and a real Postgres: a task's machine through start, idle,
@@ -744,6 +746,125 @@ describe("cloud plane", { skip }, () => {
       assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), snapshotIds);
     });
   }
+
+  async function savedOnInstabox(t) {
+    const h = await openInstabox({ instaboxProvider, plan: PLAN });
+    t.after(() => h.close());
+    cloud.provider = h.provider;
+    const { machine: { id } } = await start();
+    await h.settle();
+    const { providerId } = await row(id);
+    const snapshot = h.box.addSnapshot(cloudMod.snapshotName(id, "create-reply-fixture"));
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, {
+      snapshot: snapshot.name, ready: true, snapshotIds: [snapshot.id],
+    }]);
+    await h.provider.delete(await h.provider.get(providerId));
+    await cloudMod.sweep(cloud, USER);
+    const saved = await row(id);
+    assert.equal(saved.state, "saved");
+    return { h, id, snapshot, saved };
+  }
+
+  function interceptRestoreCreate(t, h, reply) {
+    const realFetch = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      const key = init?.headers?.["Idempotency-Key"];
+      if (url === `${h.box.url}/v1/machines` && init.method === "POST" && /-create(-default)?$/.test(key)) {
+        const response = await reply(key);
+        if (response) return response;
+      }
+      return realFetch(url, init);
+    });
+  }
+
+  const createRefusal = (status, code) => Response.json({
+    error: { code, message: code, retryable: false, operationId: null },
+  }, { status });
+
+  test("a confirmed create rejection restores the saved fallback and frees only its run", async (t) => {
+    const { h, id, snapshot, saved } = await savedOnInstabox(t);
+    const { machine: other } = await start({ task: "Keep its usage slot" });
+    await h.settle();
+    const otherRuns = await runs(other.id);
+    const oldRuns = await runs(id);
+    const keys = [];
+    let captured;
+    interceptRestoreCreate(t, h, async (key) => {
+      keys.push(key);
+      captured = (await row(id)).saved.wake;
+      assert.equal(captured.dispatched, true);
+      await assert.rejects(plane.deleteMachine(cloud, USER, id), { code: "retirement_pending" });
+      return createRefusal(403, "spec_not_allowed");
+    });
+
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "size_unavailable" });
+    assert.deepEqual(keys, [`${captured.id}-create`, `${captured.id}-create-default`]);
+    const current = await row(id);
+    assert.deepEqual([current.state, current.providerId, current.saved], ["saved", null, saved.saved]);
+    assert.equal(h.box.snapshots.has(snapshot.id), true);
+    const finished = await runs(id);
+    assert.deepEqual(finished.filter((run) => run.id !== captured.runId), oldRuns);
+    const ended = finished.find((run) => run.id === captured.runId);
+    assert.ok(ended.endedAt);
+    assert.deepEqual(ended.endedAt, ended.startedAt);
+    assert.deepEqual(await runs(other.id), otherRuns);
+    await plane.deleteMachine(cloud, USER, id);
+    assert.equal((await row(id)).state, "deleted");
+    assert.equal(h.box.snapshots.has(snapshot.id), false);
+  });
+
+  test("an ambiguous create reply keeps the restore and replays its idempotency key", async (t) => {
+    const { h, id, snapshot, saved } = await savedOnInstabox(t);
+    const keys = [];
+    let defaultCalls = 0;
+    interceptRestoreCreate(t, h, (key) => {
+      keys.push(key);
+      if (key.endsWith("-create")) return createRefusal(403, "spec_not_allowed");
+      if (++defaultCalls === 1) return createRefusal(503, "not_found");
+      if (defaultCalls === 2) return new Response("{", { status: 404 });
+    });
+
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { status: 503 });
+    const pending = await row(id);
+    const { wake, ...fallback } = pending.saved;
+    assert.deepEqual([pending.state, pending.providerId, wake.dispatched, fallback], ["awake", null, true, saved.saved]);
+    await assert.rejects(plane.deleteMachine(cloud, USER, id), { code: "retirement_pending" });
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "http_404" });
+    assert.deepEqual((await row(id)).saved, pending.saved);
+    assert.deepEqual((await runs(id)).filter((run) => !run.endedAt).map((run) => run.id), [wake.runId]);
+
+    await cloudMod.sweep(cloud, USER);
+    await h.settle();
+    const current = await row(id);
+    const attempt = [`${wake.id}-create`, `${wake.id}-create-default`];
+    assert.deepEqual(keys, [...attempt, ...attempt, ...attempt]);
+    assert.equal(h.box.machines.get(current.providerId).snapshot, snapshot.id);
+    assert.equal(current.saved.wake.id, wake.id);
+    assert.deepEqual((await runs(id)).filter((run) => !run.endedAt).map((run) => run.id), [wake.runId]);
+    assert.equal(h.box.snapshots.has(snapshot.id), true);
+  });
+
+  test("a delayed create rejection leaves a replacement restore and its run intact", async (t) => {
+    const { h, id, snapshot } = await savedOnInstabox(t);
+    let replacement, replacementRun;
+    interceptRestoreCreate(t, h, async () => {
+      const { saved: { wake } } = await row(id);
+      await db.query(`update cloud_machine set state = 'saved', saved = saved - 'wake' where id = $1`, [id]);
+      await db.query(`update machine_run set "endedAt" = "startedAt" where id = $1`, [wake.runId]);
+      const request = crypto.randomUUID();
+      replacementRun = await meter.admit(cloud.billing, ORG, {
+        machineId: id, userId: USER, size: (await row(id)).size, from: "saved", replacingProvider: true, wakeProviderId: null,
+        restore: { id: request, origin: SITE, image: snapshot.name },
+      });
+      replacement = await row(id);
+      return createRefusal(404, "not_found");
+    });
+
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "not_found" });
+    assert.deepEqual(await row(id), replacement);
+    assert.deepEqual((await runs(id)).filter((run) => !run.endedAt).map((run) => run.id), [replacementRun.id]);
+    assert.equal(h.box.snapshots.has(snapshot.id), true);
+  });
 
   test("the sweep resumes the same restore from admission through lost create reply and unpublished endpoint", async () => {
     const { id, p } = await running();

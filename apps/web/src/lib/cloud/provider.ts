@@ -52,6 +52,9 @@ export class ProviderError extends Error {
   }
 }
 
+/// The provider confirmed that this create attempt made no machine.
+export class CreateRejected extends ProviderError {}
+
 export type MachineLookup =
   | { kind: "managed"; machine: Machine }
   | { kind: "absent" }
