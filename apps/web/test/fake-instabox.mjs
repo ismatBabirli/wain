@@ -37,6 +37,7 @@ export async function fakeInstabox({
   const machines = new Map();
   const snapshots = new Map();
   const operations = new Map();
+  const starts = new Map();
   const calls = [];
   let n = 0;
   let drops = 0;
@@ -159,7 +160,7 @@ export async function fakeInstabox({
       const op = operations.get(o[1]);
       if (!op) return fail(res, 404, "not_found");
       // A long poll ends the operation, so a wait finishes.
-      if (op.state !== "succeeded" && op.state !== "failed") {
+      if (url.searchParams.has("wait") && op.state !== "succeeded" && op.state !== "failed") {
         op.state = "succeeded";
         const m = machines.get(op.machineId);
         if (m && op.type === "create") m.state = m.desiredState === "stopped" ? "stopped" : "running";
@@ -257,9 +258,14 @@ export async function fakeInstabox({
     if (action === "start") {
       const bad = unknown(body, START_KEYS);
       if (bad) return fail(res, 400, "unknown_field", bad);
+      const key = `${m.id}:${req.headers["idempotency-key"]}`;
+      const started = starts.get(key);
+      if (started) return ok(res, 202, started);
       if (m.state !== "stopped" && m.state !== "suspended") return fail(res, 409, "operation_conflict");
       m.state = m.state === "suspended" ? "resuming" : "starting";
-      return ok(res, 202, operation(m.id, m.state === "resuming" ? "resume" : "start"));
+      const op = operation(m.id, m.state === "resuming" ? "resume" : "start");
+      starts.set(key, op);
+      return ok(res, 202, op);
     }
     if (action === "snapshots") {
       const bad = unknown(body, SNAPSHOT_KEYS);

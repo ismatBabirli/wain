@@ -12,6 +12,7 @@ import {
   type Host,
   machineSecret,
   type PausedFor,
+  providerStartFailed,
   providerFor,
   ROW_C,
   type Row,
@@ -725,39 +726,43 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     const ownsWake = `(saved->>'snapshot' is null or saved->'wake'->'confirmed' = 'true'::jsonb
       or (saved->'wake'->>'id' = $4 and saved->'wake'->>'providerId' is null))`;
     let requested = false;
+    let accepted = false;
     try {
       // Withhold the challenge until this provider operation has answered successfully.
-      const { rows: [claimed] } = await client.query<{ providerStarting: boolean | null }>(
+      const { rows: [claimed] } = await client.query<Pick<Row, "providerStart">>(
         `update cloud_machine set saved = case when saved->>'snapshot' is not null and saved->'wake'->'confirmed' is distinct from 'true'::jsonb
             then saved || jsonb_build_object('wake', jsonb_build_object('id', $4::text, 'runId', $3::text)) else saved end
-          where ${canWake} returning "providerStarting"`,
+          where ${canWake} returning "providerStart"`,
         args,
       );
       if (!claimed) throw await lostWake();
-      let providerStarting = claimed.providerStarting === true;
+      let providerStart = claimed.providerStart;
       if (providerMachine.state !== "running" && providerMachine.state !== "starting") {
         const current = await lookupMachine(cloud.provider, providerMachine.id);
         if (!current) throw gone();
         if (current.state === "running" || current.state === "starting") {
           providerMachine = current;
-          providerStarting = false;
-        } else if (providerStarting) {
-          return view({ ...current, state: "starting" });
+          if (current.state === "running") providerStart = null;
         } else {
-          const { rowCount } = await client.query(`update cloud_machine set "providerStarting" = true where ${canWake}`, args.slice(0, 3));
+          if (await providerStartFailed(cloud.provider, { providerStart }, current)) providerStart = null;
+          providerStart ??= { key: wake };
+          const { rowCount } = await client.query(
+            `update cloud_machine set "providerStart" = $4::jsonb where ${canWake}`, [...args.slice(0, 3), providerStart],
+          );
           if (!rowCount) throw await lostWake();
           requested = true;
-          providerMachine = await cloud.provider.resume(current);
+          providerMachine = await cloud.provider.resume(current, providerStart.key);
+          accepted = true;
           // Acknowledging a start does not make an old stopped read fresh.
           const visible = await cloud.provider.get(current.id).catch(() => null);
-          providerStarting = visible?.state !== "starting" && visible?.state !== "running";
+          providerStart = visible?.state === "running" ? null : { ...providerStart, operation: providerMachine.startOperation };
         }
-      } else {
-        providerStarting = false;
+      } else if (providerMachine.state === "running") {
+        providerStart = null;
       }
       const { rowCount: woken } = await client.query(
         `update cloud_machine set "providerId" = $5, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "wakeAt" = null,
-                "providerStarting" = case when $7::boolean then true else null end,
+                "providerStart" = $7::jsonb,
                 saved = case when saved->'wake'->>'id' = $4
                              then jsonb_set(saved, '{wake,providerId}', to_jsonb($5::text)) || '{"fallback":true}'::jsonb else saved end,
                 routines = nullif(case when routines ? 'skipped' and not (routines -> 'skipped' ? 'until')
@@ -765,17 +770,20 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
                                        else routines - 'waiting' end, '{}'::jsonb),
                 "updatedAt" = now()
           where ${canWake} and ${ownsWake}`,
-        [...args, providerMachine.id, new Date().toISOString(), providerStarting],
+        [...args, providerMachine.id, new Date().toISOString(), providerStart],
       );
       // Deleted while it woke.
       if (!woken) throw await lostWake();
       return view(providerMachine);
     } catch (e) {
+      // The provider can apply a start whose response was lost; keep its request and run.
+      if (accepted || (requested && e instanceof ProviderError &&
+          (e.code === "instabox_unreachable" || e.code === "instabox_start_unconfirmed"))) throw e;
       await client.query(
         `with rolled_back as (
             update cloud_machine set state = case when $7::boolean then $5 else state end,
                 "providerId" = case when $7 then $6 else "providerId" end,
-                "providerStarting" = case when $8::boolean then null else "providerStarting" end,
+                "providerStart" = case when $8::boolean then null else "providerStart" end,
                 saved = case when saved->'wake'->>'id' = $4 then saved - 'wake' else saved end, "updatedAt" = now()
               where ${canWake} and ${ownsWake} returning id
           ), cancelled as (

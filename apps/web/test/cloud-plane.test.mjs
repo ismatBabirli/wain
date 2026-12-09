@@ -510,9 +510,12 @@ describe("cloud plane", { skip }, () => {
       await wake;
     }
     assert.deepEqual(await (await pause).json(), { status: "pausing" });
-    assert.equal(fake.held(p).state, "stopping");
+    assert.equal(fake.held(p).state, "starting");
     assert.equal((await row(id)).pausedFor, "manual_pending");
     assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "running");
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "stopping");
     fake.set(p, "stopped");
     assert.deepEqual(await (await cloudMod.manualPause(cloud, await row(id), { ...request, status: true })).json(), { status: "paused" });
     assert.ok((await runs(id))[0].endedAt);
@@ -558,7 +561,7 @@ describe("cloud plane", { skip }, () => {
     } finally {
       fake.provider.resume = resume;
     }
-    assert.equal((await row(id)).providerStarting, true);
+    assert.ok((await row(id)).providerStart?.key);
     const request = { id: randomUUID() };
     const pause = async (body = request) => cloudMod.manualPause(cloud, await row(id), body);
     assert.deepEqual(await (await pause()).json(), { status: "pausing" });
@@ -568,11 +571,93 @@ describe("cloud plane", { skip }, () => {
 
     fake.set(p, "starting");
     await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "starting");
+    fake.set(p, "running");
+    await cloudMod.sweep(cloud, USER);
     assert.equal(fake.held(p).state, "stopping");
     assert.equal((await runs(id))[0].endedAt, null);
     fake.set(p, "stopped");
     assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "paused" });
     assert.ok((await runs(id))[0].endedAt);
+  });
+
+  test("a lost start acknowledgement leaves the provider's successful wake billed", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    let key;
+    fake.provider.resume = async (machine, request) => {
+      key = request;
+      await resume(machine);
+      throw new ProviderError(502, "instabox_unreachable", "The start response was lost");
+    };
+    try {
+      await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "instabox_unreachable" });
+    } finally {
+      fake.provider.resume = resume;
+    }
+    assert.ok(key);
+    assert.equal(fake.held(p).state, "starting");
+    assert.equal((await row(id)).state, "awake");
+    assert.equal((await row(id)).providerStart.key, key);
+    assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+  });
+
+  test("a wake whose request was abandoned before transport replays its persisted provider key", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const key = randomUUID();
+    const admitted = await meter.admit(cloud.billing, ORG, { machineId: id, userId: USER, size: "4cpu-8gb", from: "paused" });
+    await db.query(`update cloud_machine set "providerStart" = $2 where id = $1`, [id, { key }]);
+    const resume = fake.provider.resume;
+    fake.provider.resume = async (machine, request) => {
+      assert.equal(request, key);
+      return resume(machine);
+    };
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+    } finally {
+      fake.provider.resume = resume;
+    }
+    assert.equal(fake.held(p).state, "starting");
+    assert.equal((await runs(id)).find((run) => !run.endedAt)?.id, admitted.id);
+  });
+
+  test("a terminal provider machine or operation releases the wake fence and opens a new run on retry", async () => {
+    for (const state of ["error", "stopped"]) {
+      const { id, p } = await running();
+      await fake.provider.pause(await fake.provider.get(p));
+      fake.set(p, "stopped");
+      const resume = fake.provider.resume;
+      const startStatus = fake.provider.startStatus;
+      const requests = [];
+      fake.provider.resume = async (m, key) => {
+        requests.push(key);
+        if (requests.length === 1) return { ...m, state: "starting", startOperation: "start-fixture" };
+        return resume(m);
+      };
+      try {
+        await plane.resumeMachine(cloud, USER, id, SITE);
+        assert.equal((await row(id)).providerStart.operation, "start-fixture");
+        fake.set(p, state);
+        fake.provider.startStatus = async (machine, operation) =>
+          machine.id === p && operation === "start-fixture" ? "failed" : "pending";
+        await cloudMod.sweep(cloud, USER);
+        assert.equal((await row(id)).state, "paused");
+        assert.equal((await row(id)).providerStart, null);
+        assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 0);
+        fake.set(p, "stopped");
+        await plane.resumeMachine(cloud, USER, id, SITE);
+        assert.equal(requests.length, 2);
+        assert.notEqual(requests[0], requests[1]);
+        assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+      } finally {
+        fake.provider.resume = resume;
+        fake.provider.startStatus = startStatus;
+      }
+    }
   });
 
   test("a timed-out manual pause closes at the last beat only after the provider confirms disappearance", async () => {

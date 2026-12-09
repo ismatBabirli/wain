@@ -131,7 +131,7 @@ export type Row = {
   boatAccountId: string | null;
   state: "awake" | "paused" | "saved" | "deleted";
   providerId: string | null;
-  providerStarting: boolean | null;
+  providerStart: { key: string; operation?: string } | null;
   saved: Saved;
   retirement: RetirementClaim | null;
   revision: string;
@@ -144,7 +144,7 @@ export type Row = {
   diskFull: boolean;
 };
 
-export const ROW = `id, "organizationId", "userId", kind, slug, "repoId", size, title, host, "boatAccountId", state, "providerId", "providerStarting", saved, retirement, xmin::text as revision, "idleSince", "pausedFor", "manualPauseId", "resumeTurn", "wakeAt", routines, "diskFull"`;
+export const ROW = `id, "organizationId", "userId", kind, slug, "repoId", size, title, host, "boatAccountId", state, "providerId", "providerStart", saved, retirement, xmin::text as revision, "idleSince", "pausedFor", "manualPauseId", "resumeTurn", "wakeAt", routines, "diskFull"`;
 /// `ROW` with every column on `c.`, for a join.
 export const ROW_C = ROW.split(", ")
   .map((c) => `c.${c}`)
@@ -251,7 +251,7 @@ export async function reconcileMissingMachine(provider: Provider, row: Row, clie
   }
   const { rows: [current] } = await client.query<Row>(
     `with missing as (
-        update cloud_machine c set state = $2, "providerId" = null, "providerStarting" = null, saved = $5, "updatedAt" = now()
+        update cloud_machine c set state = $2, "providerId" = null, "providerStart" = null, saved = $5, "updatedAt" = now()
           where id = $1 and state = $3 and "providerId" is not distinct from $4
             and saved is not distinct from $6::jsonb and c.xmin::text = $8 and retirement is null returning ${ROW_C}
       ), closed as (
@@ -327,12 +327,14 @@ export async function pauseRow(cloud: Cloud, row: Row, why: PausedFor, resumeTur
   const provider = await reachable(cloud, row);
   await withMachineTransition(row.id, async (client) => {
     const current = await transitionRow(client, row);
-    if (current?.state !== "awake" || current.retirement || current.pausedFor === "manual_pending" || current.providerStarting) return;
+    if (current?.state !== "awake" || current.retirement || current.pausedFor === "manual_pending") return;
     const m = provider && current.providerId ? await provider.get(current.providerId) : null;
+    if (current.providerStart && m?.state !== "running") return;
     if (m) await provider!.pause(m);
     await client.query(
       `with paused as (
-        update cloud_machine set state = 'paused', "pausedFor" = $2, "resumeTurn" = $3, "idleSince" = coalesce("idleSince", now()), "updatedAt" = now()
+        update cloud_machine set state = 'paused', "providerStart" = null, "pausedFor" = $2, "resumeTurn" = $3,
+            "idleSince" = coalesce("idleSince", now()), "updatedAt" = now()
          where id = $1 and state = 'awake' and retirement is null and "pausedFor" is distinct from 'manual_pending'
            and "providerId" is not distinct from $4
          returning id
@@ -370,12 +372,12 @@ export async function withMachineTransition<T>(id: string, work: (client: PoolCl
 
 /// Confirms suspension and closes the same run in one statement, before a wake can claim the row.
 async function confirmManualPause(row: Row, machine: Machine | undefined | null, client: Pick<PoolClient, "query">): Promise<boolean> {
-  if (machine?.state !== "stopped" || row.providerStarting ||
+  if (machine?.state !== "stopped" || row.providerStart ||
       (row.pausedFor !== "manual_pending" && row.pausedFor !== "manual_failed")) return false;
   const { rowCount } = await client.query(
     `with paused as (
        update cloud_machine set state = 'paused', "pausedFor" = 'manual', "resumeTurn" = false, "idleSince" = now(), "updatedAt" = now()
-        where id = $1 and state = 'awake' and "providerId" = $2 and "manualPauseId" = $3 and "providerStarting" is not true
+        where id = $1 and state = 'awake' and "providerId" = $2 and "manualPauseId" = $3 and "providerStart" is null
           and retirement is null and "pausedFor" in ('manual_pending', 'manual_failed')
         returning id
      ), closed as (
@@ -389,7 +391,7 @@ async function confirmManualPause(row: Row, machine: Machine | undefined | null,
 
 /// Rechecks a listed stop under the provider lock before settling the pause.
 export async function reconcileManualPause(cloud: Cloud, row: Row, observed: Machine | undefined | null) {
-  if ((!row.providerStarting && observed?.state !== "stopped") || !row.providerId || row.retirement ||
+  if ((!row.providerStart && observed?.state !== "stopped") || !row.providerId || row.retirement ||
       (row.pausedFor !== "manual_pending" && row.pausedFor !== "manual_failed")) return false;
   return await withMachineTransition(row.id, async (client) => {
     const current = await transitionRow(client, row);
@@ -400,15 +402,21 @@ export async function reconcileManualPause(cloud: Cloud, row: Row, observed: Mac
 
 async function progressManualPause(provider: Provider, row: Row, machine: Machine | null, client: PoolClient, requested = false) {
   if (!machine) return false;
-  if (row.providerStarting && machine.state !== "starting" && machine.state !== "running") return false;
-  if ((requested || row.providerStarting) && machine.state !== "stopped" && machine.state !== "stopping") {
+  if (row.providerStart && machine.state !== "running") {
+    if (!await providerStartFailed(provider, row, machine)) return false;
+    if (machine.state !== "stopped") {
+      await pauseSweptRow(row, client, true);
+      return false;
+    }
+  }
+  if ((requested || row.providerStart) && machine.state !== "stopped" && machine.state !== "stopping") {
     machine = await provider.pause(machine);
   }
-  if (row.providerStarting) {
-    await client.query(`update cloud_machine set "providerStarting" = null
+  if (row.providerStart) {
+    await client.query(`update cloud_machine set "providerStart" = null
       where id = $1 and "providerId" = $2 and "manualPauseId" = $3 and retirement is null`,
     [row.id, row.providerId, row.manualPauseId]);
-    row = { ...row, providerStarting: null };
+    row = { ...row, providerStart: null };
   }
   return confirmManualPause(row, machine, client);
 }
@@ -842,10 +850,12 @@ async function settleSweptAwake(provider: Provider, row: SweptRow, now: number) 
       return;
     }
     if (!machine) return;
-    if (current.providerStarting) {
-      if (machine.state === "running" || machine.state === "starting") {
-        await client.query(`update cloud_machine set "providerStarting" = null where id = $1 and "providerId" = $2`,
+    if (current.providerStart) {
+      if (machine.state === "running") {
+        await client.query(`update cloud_machine set "providerStart" = null where id = $1 and "providerId" = $2`,
           [current.id, current.providerId]);
+      } else if (await providerStartFailed(provider, current, machine)) {
+        await pauseSweptRow(current, client, true);
       }
       return;
     }
@@ -858,21 +868,31 @@ async function settleSweptAwake(provider: Provider, row: SweptRow, now: number) 
   }, false);
 }
 
+/// Checks for a failed start without treating an older stopped read as proof.
+export async function providerStartFailed(provider: Provider, row: Pick<Row, "providerStart">, machine: Machine) {
+  if (machine.state !== "error" && machine.state !== "stopped") return false;
+  const operation = row.providerStart?.operation;
+  if (!operation || !provider.startStatus) return machine.state === "error";
+  const result = await provider.startStatus(machine, operation);
+  return result === "failed" || (result === "succeeded" && machine.state === "error");
+}
+
 /// An older sweep cannot close a run claimed by retirement or an unconfirmed manual stop.
-async function pauseSweptRow(row: SweptRow, client: PoolClient) {
+async function pauseSweptRow(row: Row, client: PoolClient, failedStart = false) {
   const { rowCount } = await client.query(
     `with settled as (
-       update cloud_machine set state = 'paused', "pausedFor" = 'silent', "updatedAt" = now(),
+       update cloud_machine set state = 'paused', "providerStart" = null, "updatedAt" = now(),
+           "pausedFor" = case when "pausedFor" in ('manual_pending', 'manual_failed') then 'manual_failed' else 'silent' end,
            "idleSince" = coalesce("idleSince", now())
-         where id = $1 and state = 'awake' and "providerId" = $2 and retirement is null and "providerStarting" is not true
-           and "pausedFor" is not distinct from $3
-           and ("pausedFor" is null or "pausedFor" not in ('manual_pending', 'manual_failed'))
+         where id = $1 and state = 'awake' and "providerId" = $2 and retirement is null
+           and "pausedFor" is not distinct from $3 and "providerStart" is not distinct from $4::jsonb
+           and ($4::jsonb is not null or "pausedFor" is null or "pausedFor" not in ('manual_pending', 'manual_failed'))
          returning id
      ), closed as (
        update machine_run set "endedAt" = greatest("startedAt", coalesce("lastSeenAt", "startedAt")) from settled
          where "machineId" = settled.id and "endedAt" is null
      ) select id from settled`,
-    [row.id, row.providerId, row.pausedFor],
+    [row.id, row.providerId, row.pausedFor, failedStart ? row.providerStart : null],
   );
   return rowCount === 1;
 }

@@ -9,7 +9,7 @@ export type State = "starting" | "running" | "stopping" | "stopped" | "error";
 
 /// One machine as the provider holds it. `url` is wain-serve's WebSocket, null
 /// until the provider has given the machine an address.
-export type Machine = { id: string; state: State; url: string | null };
+export type Machine = { id: string; state: State; url: string | null; startOperation?: string };
 
 /// A file written into the machine's home before wain-serve starts.
 export type File = { path: string; content: string };
@@ -80,7 +80,10 @@ export interface Provider {
   /// Shuts the machine down, nothing kept in memory: a base's snapshot is of
   /// a disk at rest, which nothing on it can still write to.
   stop(m: Machine): Promise<Machine>;
-  resume(m: Machine): Promise<Machine>;
+  /// Starts the same machine, replaying the request when a previous response was lost.
+  resume(m: Machine, requestId?: string): Promise<Machine>;
+  /// Reads the outcome of the start operation without moving the machine.
+  startStatus?(m: Machine, operation: string): Promise<"pending" | "failed" | "succeeded">;
   /// Deletes the machine and its disk for good.
   delete(m: Machine): Promise<void>;
   /// Restarts the provider's idle clock, so a busy machine is not paused under a turn.
