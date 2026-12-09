@@ -214,6 +214,8 @@ export const wainTables = {
         state: { type: "string", required: true },
         // The provider's machine; null while saved or deleted.
         providerId: { type: "string", required: false, unique: true },
+        // A start was requested and its provider state has not caught up yet.
+        providerStarting: { type: "boolean", required: false },
         // `{snapshot, ready, asked}`: the provider's snapshot of the task's
         // disk, by name, once one has been asked for. Null keeps the machine.
         saved: { type: "json", required: false },

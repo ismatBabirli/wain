@@ -518,6 +518,63 @@ describe("cloud plane", { skip }, () => {
     assert.ok((await runs(id))[0].endedAt);
   });
 
+  test("the ordinary sweep cannot close the run while the provider wake is in flight", async () => {
+    const { id, p } = await running();
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes',
+      "lastSeenAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    fake.provider.resume = async (machine) => {
+      entered.resolve();
+      await release.promise;
+      return resume(machine);
+    };
+    const wake = plane.resumeMachine(cloud, USER, id, SITE);
+    try {
+      await entered.promise;
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).state, "awake");
+      assert.equal((await runs(id))[0].endedAt, null);
+    } finally {
+      fake.provider.resume = resume;
+      release.resolve();
+      await wake;
+    }
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "starting");
+    assert.equal((await row(id)).state, "awake");
+    assert.equal((await runs(id))[0].endedAt, null);
+  });
+
+  test("a stopped read predating an accepted start cannot confirm a manual pause", async () => {
+    const { id, p } = await running();
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    fake.provider.resume = async (m) => ({ ...m, state: "starting" });
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+    } finally {
+      fake.provider.resume = resume;
+    }
+    assert.equal((await row(id)).providerStarting, true);
+    const request = { id: randomUUID() };
+    const pause = async (body = request) => cloudMod.manualPause(cloud, await row(id), body);
+    assert.deepEqual(await (await pause()).json(), { status: "pausing" });
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "pausing" });
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await runs(id))[0].endedAt, null);
+
+    fake.set(p, "starting");
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "stopping");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "stopped");
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "paused" });
+    assert.ok((await runs(id))[0].endedAt);
+  });
+
   test("a timed-out manual pause closes at the last beat only after the provider confirms disappearance", async () => {
     const { id, p } = await running();
     const request = { id: randomUUID() };
