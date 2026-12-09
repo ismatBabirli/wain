@@ -105,6 +105,39 @@ pub(crate) struct Reopened {
     pub(crate) targets: Vec<store::ArchiveTarget>,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum ReopenOwnerOp {
+    Fenced,
+    Flags,
+    Item,
+    KeepsChildren,
+}
+
+impl ReopenOwnerOp {
+    /// The host bridge only carries reads and writes used by reopen.
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Self::Fenced => "reopen_session_fenced",
+            Self::Flags => "set_session_flags",
+            Self::Item => "session_index_item",
+            Self::KeepsChildren => "session_keeps_children",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReopenOwnerCall {
+    pub(crate) machine: String,
+    pub(crate) op: ReopenOwnerOp,
+    pub(crate) args: serde_json::Value,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ReopenOwnerReply {
+    NoRoute,
+    Answer(Result<serde_json::Value, serde_json::Value>),
+}
+
 impl EndOutcome {
     /// Acknowledges the request after the owner has recorded its effects.
     pub(crate) fn applied(item: Option<store::SessionIndexItem>) -> Self {
@@ -295,7 +328,7 @@ mod flush {
     use super::*;
     use crate::{machines, sink::Sink};
     use serde_json::{json, Value};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
 
     /// How often a held flag is tried while nothing says its server is back.
@@ -623,10 +656,104 @@ mod flush {
         Ok(dropped)
     }
 
+    struct ReopenOwner<'a> {
+        machine: &'a str,
+        app_host: Option<u64>,
+    }
+
+    impl ReopenOwner<'_> {
+        async fn call(&self, op: ReopenOwnerOp, args: Value) -> Result<Value, machines::CallError> {
+            use machines::CallError;
+            let command = op.command();
+            if let Some(connection) = self.app_host {
+                let request = json!(ReopenOwnerCall { machine: self.machine.into(), op, args: args.clone() });
+                if let Some(reply) = crate::serve::host_call_on(connection, "reopen_owner_call", request).await {
+                    let reply = reply.map_err(|error| CallError::Connection(wire_error(error)))?;
+                    match serde_json::from_value(reply).map_err(|error| CallError::Refused(error.to_string()))? {
+                        ReopenOwnerReply::NoRoute => {}
+                        ReopenOwnerReply::Answer(answer) => return answer.map_err(|error| {
+                            let message = wire_error(error);
+                            if message == format!("unknown command {command}") {
+                                CallError::Unsupported(message)
+                            } else {
+                                CallError::Refused(message)
+                            }
+                        }),
+                    }
+                }
+            }
+            let saved = machines::try_load().await.map_err(|error| CallError::Connection(error.to_string()))?
+                .into_iter().find(|saved| saved.id == self.machine && !saved.off)
+                .ok_or_else(|| CallError::Connection("Could not reach the session's server.".into()))?;
+            machines::call_checked(&saved, command, args).await
+        }
+    }
+
+    fn wire_error(error: Value) -> String {
+        error.as_str().map(str::to_owned).unwrap_or_else(|| error.to_string())
+    }
+
+    async fn owner_row(
+        owner: &ReopenOwner<'_>, seen: &mut HashMap<String, Option<store::SessionIndexItem>>, id: &str,
+    ) -> anyhow::Result<Option<store::SessionIndexItem>> {
+        if let Some(row) = seen.get(id) {
+            return Ok(row.clone());
+        }
+        let response = owner.call(ReopenOwnerOp::Item, json!({ "sessionId": id })).await.map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        let row: Option<store::SessionIndexItem> = serde_json::from_value(response)?;
+        anyhow::ensure!(row.as_ref().is_none_or(|row| row.session_id == id), "The owner returned a different session.");
+        seen.insert(id.to_owned(), row.clone());
+        Ok(row)
+    }
+
+    async fn hidden_below(
+        owner: &ReopenOwner<'_>, seen: &mut HashMap<String, Option<store::SessionIndexItem>>,
+        mut row: store::SessionIndexItem, root: &str,
+    ) -> anyhow::Result<bool> {
+        let mut visited = HashSet::new();
+        while row.session_id != root && row.hidden {
+            anyhow::ensure!(visited.insert(row.session_id.clone()), "The session's ancestry could not be verified.");
+            let mut parent = None;
+            // The owner uses the adopted parent only when the original parent is absent.
+            for id in [row.parent_session_id.as_deref(), row.adopted_by.as_deref()].into_iter().flatten() {
+                if id != row.session_id {
+                    if let Some(next) = owner_row(owner, seen, id).await? {
+                        parent = Some(next);
+                        break;
+                    }
+                }
+            }
+            let Some(parent) = parent else { return Ok(false) };
+            row = parent;
+        }
+        Ok(row.session_id == root)
+    }
+
+    /// A legacy owner is safe to use only when the queued Archives miss its reopen cascade.
+    async fn legacy_reopen_clear(
+        owner: &ReopenOwner<'_>, root: &str, created: &str, fences: &[store::ReopenFence],
+    ) -> anyhow::Result<bool> {
+        let mut seen = HashMap::new();
+        let Some(row) = owner_row(owner, &mut seen, root).await? else { return Ok(false) };
+        anyhow::ensure!(row.created == created, "The session changed before it could be reopened.");
+        if fences.iter().any(|fence| fence.target.id == root && fence.target.created == created) {
+            return Ok(false);
+        }
+        for fence in fences.iter().filter(|fence| fence.target.id != root) {
+            let Some(row) = owner_row(owner, &mut seen, &fence.target.id).await? else { continue };
+            if row.created == fence.target.created && hidden_below(owner, &mut seen, row, root).await? {
+                let keeps = owner.call(ReopenOwnerOp::KeepsChildren, json!({ "sessionId": root })).await
+                    .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+                return Ok(serde_json::from_value(keeps)?);
+            }
+        }
+        Ok(true)
+    }
+
     /// Lets the owner fence queued Archives in the index write that reopens their rows.
     pub async fn reopen_paired(
         machine: &str, session_id: &str, created: Option<&str>, pinned: Option<bool>, hidden: Option<bool>,
-        aside: Option<bool>, sink: Sink,
+        aside: Option<bool>, sink: Sink, app_host: Option<u64>,
     ) -> anyhow::Result<Option<store::SessionIndexItem>> {
         let lock = machine_lock(machine);
         let _writing = lock.lock().await;
@@ -637,22 +764,34 @@ mod flush {
             let end = held.end.filter(|end| !end.delete)?;
             Some(store::ReopenFence { target: store::ArchiveTarget { id: held.session_id, created: end.created }, request: end.request })
         }).collect();
-        let saved = machines::try_load().await?.into_iter().find(|saved| saved.id == machine && !saved.off)
-            .ok_or_else(|| anyhow::anyhow!("Could not reach the session's server to confirm the queued Archive."))?;
-        let mut args = json!({ "sessionId": session_id, "archived": false, "pinned": pinned, "hidden": hidden, "aside": aside });
-        let (item, targets) = if fences.is_empty() {
-            let response = machines::call(&saved, "set_session_flags", args).await.map_err(anyhow::Error::msg)?;
-            (serde_json::from_value::<Option<store::SessionIndexItem>>(response)?, Vec::new())
+        let owner = ReopenOwner { machine, app_host };
+        let flags = json!({ "sessionId": session_id, "archived": false, "pinned": pinned, "hidden": hidden, "aside": aside });
+        let reopened = if fences.is_empty() {
+            None
         } else {
             let created = created.ok_or_else(|| anyhow::anyhow!("Could not identify the session before cancelling its queued Archive."))?;
+            let mut args = flags.clone();
             args["created"] = json!(created);
-            args["fences"] = serde_json::to_value(fences)?;
-            let response = machines::call_checked(&saved, "reopen_session_fenced", args).await.map_err(|error| match error {
-                machines::CallError::Unsupported(_) => anyhow::anyhow!(UPDATE_ARCHIVE_OWNER),
-                error => anyhow::Error::msg(error.message()),
-            })?;
-            let Some(reopened) = serde_json::from_value::<Option<Reopened>>(response)? else { return Ok(None) };
-            (Some(reopened.item), reopened.targets)
+            args["fences"] = serde_json::to_value(&fences)?;
+            match owner.call(ReopenOwnerOp::Fenced, args).await {
+                Ok(response) => {
+                    let Some(reopened) = serde_json::from_value::<Option<Reopened>>(response)? else { return Ok(None) };
+                    Some(reopened)
+                }
+                Err(machines::CallError::Unsupported(_)) => {
+                    let clear = tokio::time::timeout(machines::SWEEP, legacy_reopen_clear(&owner, session_id, created, &fences)).await;
+                    anyhow::ensure!(matches!(clear, Ok(Ok(true))), UPDATE_ARCHIVE_OWNER);
+                    None
+                }
+                Err(error) => return Err(anyhow::anyhow!("{}", error.message())),
+            }
+        };
+        let (item, targets) = match reopened {
+            Some(reopened) => (Some(reopened.item), reopened.targets),
+            None => {
+                let response = owner.call(ReopenOwnerOp::Flags, flags).await.map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+                (serde_json::from_value::<Option<store::SessionIndexItem>>(response)?, Vec::new())
+            }
         };
         if item.is_some() {
             match edit(|queue| supersede(queue, |held| {

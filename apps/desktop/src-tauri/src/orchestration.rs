@@ -1788,6 +1788,10 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
             crate::servers::reload().await;
             Ok(serde_json::Value::Null)
         }
+        "reopen_owner_call" => {
+            let call = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            serde_json::to_value(crate::servers::reopen_owner_call(call).await).map_err(|e| e.to_string())
+        }
         // A reader's link from another machine (#210), opened as this app's
         // URL bar opens one: never made the agent's tab.
         "open_tab" => {

@@ -2749,6 +2749,16 @@ pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Opt
     answer
 }
 
+/// Sends a reopen step over the app's existing connection, including a relay.
+#[cfg(any(feature = "desktop", test))]
+pub(crate) async fn reopen_owner_call(call: crate::held_flags::ReopenOwnerCall) -> crate::held_flags::ReopenOwnerReply {
+    use crate::held_flags::ReopenOwnerReply;
+    if call.machine == LOCAL || !conns().iter().any(|c| c.saved.id == call.machine && c.outgoing.is_some()) {
+        return ReopenOwnerReply::NoRoute;
+    }
+    ReopenOwnerReply::Answer(server_invoke(call.machine, call.op.command().into(), call.args, None).await)
+}
+
 /// Counts what a call this app made to an external server did there, since
 /// that server skips it for this app. Spawned: telling a bot's chat apart is
 /// another round trip, and the webview waits on the answer, not on this.
@@ -3358,6 +3368,30 @@ mod tests {
         assert_eq!(id, relayed_id("4f2a", "3c749e49"));
         assert_ne!(id, relayed_id("4f2b", "3c749e49"));
         assert!(file_safe(&id) && !id.contains('/'));
+    }
+
+    #[tokio::test]
+    async fn reopen_uses_a_relay_connection_without_a_saved_owner() {
+        use crate::held_flags::{ReopenOwnerCall, ReopenOwnerOp, ReopenOwnerReply};
+        let mut conn = Conn::relayed("reopen-fixture-relay", "reopen-fixture-owner", "Fixture owner");
+        let machine = conn.saved.id.clone();
+        conn.task.take().unwrap().abort();
+        let (outgoing, mut frames) = mpsc::unbounded_channel();
+        conn.outgoing = Some(outgoing);
+        conn.status = ServerStatus::Connected;
+        conns().push(conn);
+        for op in [ReopenOwnerOp::Flags, ReopenOwnerOp::Fenced] {
+            let args = json!({ "sessionId": "fixture", "archived": false });
+            let reopen = tokio::spawn(reopen_owner_call(ReopenOwnerCall { machine: machine.clone(), op, args: args.clone() }));
+            let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["cmd"], op.command());
+            assert_eq!(frame["args"], args);
+            let id = frame["id"].as_u64().unwrap();
+            let waiter = conns().iter_mut().find(|conn| conn.saved.id == machine).unwrap().pending.remove(&id).unwrap();
+            waiter.send(Ok(json!("owner answer"))).unwrap();
+            assert!(matches!(reopen.await.unwrap(), ReopenOwnerReply::Answer(Ok(answer)) if answer == "owner answer"));
+        }
+        conns().retain(|conn| conn.saved.id != machine);
     }
 
     /// A relayed machine is drawn in no list here, so it must not refuse a

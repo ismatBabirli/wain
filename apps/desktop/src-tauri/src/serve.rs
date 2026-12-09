@@ -1028,9 +1028,21 @@ pub fn host_browser() -> bool {
 /// Asks the app connected as host. `None` where no app is connected; an app
 /// that leaves mid-call answers an error, since the step may have half run.
 pub async fn host_call(cmd: &str, args: Value) -> Option<Result<Value, Value>> {
+    call_host(None, cmd, args).await
+}
+
+/// Uses the app that issued a command, so it can reuse its own remote connection.
+pub(crate) async fn host_call_on(connection: u64, cmd: &str, args: Value) -> Option<Result<Value, Value>> {
+    call_host(Some(connection), cmd, args).await
+}
+
+async fn call_host(connection: Option<u64>, cmd: &str, args: Value) -> Option<Result<Value, Value>> {
     let answer = {
         let mut hosts = host_list();
-        let host = hosts.current()?;
+        let host = match connection {
+            Some(connection) => hosts.0.iter_mut().find(|host| host.connection == connection)?,
+            None => hosts.current()?,
+        };
         let call = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         host.waiting.insert(call, tx);
@@ -1948,6 +1960,7 @@ async fn connection(
     // The local listener alone, like the host offer: the island runs on this Mac.
     let island = hello.as_ref().is_some_and(|h| h.client.as_deref() == Some("island"));
     let offer = hello.and_then(|h| h.host);
+    let app_host = offer.is_some().then_some(connection);
     if let Some(offer) = offer {
         host_list().offer(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
         let _ = sink.emit("host_changed", Value::Null);
@@ -2040,6 +2053,7 @@ async fn connection(
             let answer = match call.cmd.as_str() {
                 "island_links" => island_links(island).await.into_reply(),
                 "viewed_elsewhere" => viewed_elsewhere(connection, args).await,
+                "reopen_paired_session" => dispatch_paired_reopen(args, sink, app_host).await,
                 _ => dispatch(&call.cmd, args, sink).await,
             };
             if island && answer.is_ok() {
@@ -2265,6 +2279,13 @@ fn set_present(connection: u64, args: Value) -> Answer {
 async fn viewed_elsewhere(connection: u64, args: Value) -> Answer {
     table! { "viewed_elsewhere", args;
         viewed_elsewhere(session_id: String) => ok(crate::push::viewed_elsewhere(&session_id, connection).await);
+    }
+}
+
+async fn dispatch_paired_reopen(args: Value, sink: Sink, app_host: Option<u64>) -> Answer {
+    table! { "reopen_paired_session", args;
+        reopen_paired_session(machine: String, session_id: String, created: Option<String>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::held_flags::reopen_paired(&machine, &session_id, created.as_deref(), pinned, hidden, aside, sink, app_host)).await.map_err(crate::Fail::from);
     }
 }
 
@@ -2511,8 +2532,6 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::supersede_held_archive(&session_id, &created, &request).await;
         unhold_session_flags(session_id: String, created: Option<String>, machine: Option<String>) =>
             crate::held_flags::unhold_and_announce(session_id, created, machine, sink).await;
-        reopen_paired_session(machine: String, session_id: String, created: Option<String>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
-            Box::pin(crate::held_flags::reopen_paired(&machine, &session_id, created.as_deref(), pinned, hidden, aside, sink)).await.map_err(crate::Fail::from);
         reopen_session_fenced(session_id: String, created: String, fences: Vec<crate::store::ReopenFence>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
             Box::pin(crate::reopen_session_fenced(&session_id, &created, &fences, pinned, hidden, aside, sink)).await;
         release_held_flag(session_id: String, at: String, created: Option<String>, machine: Option<String>) =>
