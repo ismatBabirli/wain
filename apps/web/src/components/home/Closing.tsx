@@ -12,6 +12,7 @@ const LABEL = `${LABEL_TYPE} text-white/70`;
 
 const LINKS = [
   { label: "Docs", href: "/docs" },
+  { label: "Pricing", href: "/pricing" },
   { label: "Changelog", href: "/changelog" },
   { label: "llms.txt", href: "/llms.txt" },
   { label: "GitHub", href: REPO, out: true },
