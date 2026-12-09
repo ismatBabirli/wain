@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -72,7 +73,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
@@ -93,6 +98,7 @@ import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.get
 import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.wire.str
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -193,7 +199,7 @@ data class CloudRepoOrg(val id: String, val name: String, val project: CloudRepo
 
 /** `cloud_repo_projects {repo}`: each of the reader's orgs holding the repo's owner, and its project. */
 @Serializable
-data class CloudRepoProjects(val repo: String, val orgs: List<CloudRepoOrg> = emptyList())
+data class CloudRepoProjects(val repo: String, val orgs: List<CloudRepoOrg> = emptyList(), val canPush: Boolean? = null)
 
 /** One project, as a page opens it: through which server, for which org. */
 data class CloudProjectRef(val server: String, val org: String, val id: String, val repo: String)
@@ -208,7 +214,12 @@ object ProjectText {
     const val REMOVE = "Its setup and base are deleted. Cloud tasks of this repo start from a bare machine."
     const val NO_RUNTIME = "Nothing found. The machine's own tools are used."
     const val NO_APPS = "No apps found to build or test."
-    const val NOTICE_LINE = "Cloud tasks start from a bare machine and install as they go."
+    const val NOTICE_LINE = "Set up once so future Cloud sessions start with dependencies installed."
+    const val OPTIONAL_BASE = "A base is optional. Without one, the task installs dependencies as it runs."
+    const val PUSH_TITLE = "Push access required"
+    const val PUSH_MESSAGE = "You need push access to build a base or start a Cloud task for this project."
+    const val SETUP_HINT = "Opens Cloud project setup."
+    const val ASK_MAINTAINER = "Ask a repository maintainer for push access."
 
     private val tools = mapOf(
         "node" to "Node.js", "pnpm" to "pnpm", "yarn" to "Yarn", "bun" to "Bun", "python" to "Python",
@@ -422,21 +433,25 @@ object ProjectText {
     fun skipped(prefs: SharedPreferences, repo: String) = repo.lowercase() in prefs.getStringSet(SKIPPED, emptySet()).orEmpty()
 }
 
-/** What New task reads for the notice, apart from the sheet. */
+/** The repo and payer whose decision the sheet can display or act on. */
+data class BaseNoticeScope(val server: String, val repo: String, val org: String?)
+
+/** Reads the decision and opens its settings without starting a build. */
 object BaseNotice {
-    /** The notice's target for `repo`, or null where none is due or the site can't be asked: the task still runs. */
-    suspend fun due(store: Store, prefs: SharedPreferences, server: String?, repo: String?, org: String?): BaseNoticeTarget? {
-        if (server == null || repo == null || ProjectText.skipped(prefs, repo)) return null
-        val answer = runCatching { decodeOrNull<CloudRepoProjects>(store.call(server, "cloud_repo_projects", jsonOf("repo" to repo))) }.getOrNull() ?: return null
-        return ProjectText.baseNotice(answer, org)
+    suspend fun read(store: Store, scope: BaseNoticeScope): CloudRepoProjects? = try {
+        decodeOrNull(store.call(scope.server, "cloud_repo_projects", jsonOf("repo" to scope.repo, "checkPush" to true)))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
 
-    /** Set up: the repo's project in that org, added first where it has none. Null where the add failed. */
-    suspend fun open(store: Store, server: String, repo: String, target: BaseNoticeTarget): CloudProjectRef? {
-        target.project?.let { return CloudProjectRef(server, target.org, it, repo) }
-        val got = runCatching { decodeOrNull<CloudProjectAnswer>(store.call(server, "cloud_project_add", jsonOf("org" to target.org, "repo" to repo), 90_000)) }
-            .getOrNull() ?: return null
-        return CloudProjectRef(server, target.org, got.project.id, got.project.repo)
+    suspend fun open(store: Store, scope: BaseNoticeScope, target: BaseNoticeTarget): CloudProjectRef {
+        target.project?.let { return CloudProjectRef(scope.server, target.org, it, scope.repo) }
+        val got = decodeOrNull<CloudProjectAnswer>(store.call(scope.server, "cloud_project_add",
+            jsonOf("org" to target.org, "repo" to scope.repo), 90_000))
+            ?: error("The server didn't return a project.")
+        return CloudProjectRef(scope.server, target.org, got.project.id, got.project.repo)
     }
 }
 
@@ -729,16 +744,36 @@ fun CloudProjectSetup(ref: CloudProjectRef, back: () -> Unit) {
         }
     }
 
+    LaunchedEffect(ref, project?.canEdit == false && project?.state != "building") {
+        while (project?.canEdit == false && project?.state != "building") {
+            delay(60_000)
+            load()
+        }
+    }
+
     SettingsPage(project?.repo ?: ref.repo, back) {
         val p = project
         if (p == null) {
             error?.let { ProjectNote(it, Wain.destructive) } ?: Loading()
             return@SettingsPage
         }
-        if (!canEdit) ProjectNote(ProjectText.readOnly(p.repo), Wain.secondary)
+        if (!canEdit) Column(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            ProjectNote(ProjectText.readOnly(p.repo), Wain.secondary)
+            ProjectNote(ProjectText.ASK_MAINTAINER, Wain.secondary)
+        }
         error?.let { ProjectNote(it, Wain.destructive) }
         BaseGroup(p, canEdit, busy,
-            build = { scope.launch { queue.last?.join(); act("cloud_project_build", stale = { queue.queued > 0 }) } },
+            build = {
+                scope.launch {
+                    queue.last?.join()
+                    if (!act("cloud_project_build", stale = { queue.queued > 0 })) {
+                        val failure = error
+                        load()
+                        if (project?.canEdit != false) error = failure
+                    }
+                }
+            },
             cancel = { scope.launch { act("cloud_project_cancel") } },
             detect = { detecting = true })
         EnvGroup(p, canEdit, revealed,
@@ -824,6 +859,10 @@ private fun BaseGroup(p: CloudProject, canEdit: Boolean, busy: Boolean, build: (
             val pad = Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp)
             if (big()) Column(pad, verticalArrangement = Arrangement.spacedBy(12.dp)) { words(); button(true) }
             else Row(pad, verticalAlignment = Alignment.CenterVertically) { Box(Modifier.weight(1f)) { words() }; button(false) }
+            if (canEdit && p.state == "not_built") {
+                Text(ProjectText.NOTICE_LINE, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    style = Wain.Font.footnote.copy(color = Wain.secondary))
+            }
             if (showSteps && b != null) {
                 RowDivider(0.dp)
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1217,31 +1256,49 @@ private fun DetectDialog(ref: CloudProjectRef, dismiss: () -> Unit, applied: (Cl
 
 // MARK: New task's notice
 
-/**
- * A Cloud task for a repo with no base would start on a bare machine and install as it goes. Says nothing
- * where any org that could run the repo has a base, where Cloud can't run it at all, or once told not to ask.
- */
+/** The compact Cloud decision below the task's picks. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun BaseNoticeCard(repo: String, enabled: Boolean, setUp: () -> Unit, skip: () -> Unit) {
+fun BaseNoticeCard(repo: String, denied: Boolean, enabled: Boolean, setUp: () -> Unit, skip: () -> Unit, choose: () -> Unit) {
+    val wide = big()
+    val shape = RoundedCornerShape(Wain.Radius.lg)
+    val body = Wain.Font.subhead.copy(fontSize = 15.sp, lineHeight = 20.sp)
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).alpha(if (enabled) 1f else 0.5f)
-            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxWidth().clip(shape).background(Wain.card).border(1.dp, Wain.outline, shape).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Cube(20.dp)
-            val secondary = Wain.secondary
-            Text(buildAnnotatedString {
-                append(ProjectText.noticeTitle(repo))
-                append(" ")
-                withStyle(SpanStyle(color = secondary)) { append(ProjectText.NOTICE_LINE) }
-            }, Modifier.weight(1f), style = Wain.Font.subhead.copy(fontSize = 14.sp, lineHeight = 20.sp))
+        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (denied) Icon(Icons.Outlined.Lock, null, Modifier.size(20.dp), tint = Wain.secondary) else Cube(20.dp)
+            Text(if (denied) ProjectText.PUSH_TITLE else ProjectText.noticeTitle(repo), Modifier.semantics { heading() },
+                style = Wain.Font.body.copy(fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold))
         }
-        Row(Modifier.padding(start = 32.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            OutlinePill("Set up", enabled, onClick = setUp)
-            TextButton(skip, enabled = enabled) {
-                Text("Don't ask for this project", style = Wain.Font.subhead.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium), textAlign = TextAlign.Start)
+        Column(Modifier.padding(start = if (wide) 0.dp else 28.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (denied) {
+                Text(ProjectText.PUSH_MESSAGE, style = body.copy(color = Wain.secondary))
+                NoticeButton("Choose another project", enabled, choose, Modifier.fillMaxWidth(), filled = true)
+            } else {
+                Text(ProjectText.NOTICE_LINE, style = body)
+                Text(ProjectText.OPTIONAL_BASE, style = body.copy(color = Wain.secondary))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val width = if (wide) Modifier.fillMaxWidth() else Modifier
+                    NoticeButton("Build base", enabled, setUp, width, hint = ProjectText.SETUP_HINT)
+                    TextButton(skip, modifier = width.heightIn(min = 48.dp), enabled = enabled) {
+                        Text("Don't ask for this project", style = Wain.Font.subhead.copy(color = Wain.secondary, fontWeight = FontWeight.Medium),
+                            textAlign = TextAlign.Center)
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun NoticeButton(label: String, enabled: Boolean, action: () -> Unit, modifier: Modifier, filled: Boolean = false, hint: String? = null) {
+    val surface = if (filled) Modifier.background(Wain.primary) else Modifier.border(1.dp, Wain.outline, CircleShape)
+    Box(modifier.heightIn(min = 48.dp).clip(CircleShape).then(surface)
+        .clickable(enabled = enabled, onClickLabel = hint, role = Role.Button, onClick = action)
+        .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+        Text(label, style = Wain.Font.subhead.copy(color = if (filled) Wain.onPrimary else Wain.text, fontWeight = FontWeight.Medium),
+            textAlign = TextAlign.Center)
     }
 }

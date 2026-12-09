@@ -298,7 +298,10 @@ export const buildRoute = userRoute<Project>((_req, cloud, userId, { org, id }) 
 export const cancelBuildRoute = userRoute<Project>((_req, cloud, userId, { org, id }) => cancelBuild(cloud, userId, org, id));
 
 /// `?repo=owner/name`: what the composer's no-base notice reads.
-export const repoProjectsRoute = userRoute((req, _cloud, userId) => repoProjects(userId, new URL(req.url).searchParams.get("repo")));
+export const repoProjectsRoute = userRoute((req, _cloud, userId) => {
+  const query = new URL(req.url).searchParams;
+  return repoProjects(userId, query.get("repo"), query.get("checkPush") === "1");
+});
 
 /// A machine asks for its starter's keys, which it holds in memory alone.
 export const agentKeysRoute = machineRoute(cloudFromEnv, async (cloud, row) =>

@@ -9,6 +9,7 @@ import com.wainhq.wain.model.AgentAvailability
 import com.wainhq.wain.model.BoatRow
 import com.wainhq.wain.model.CloudOrg
 import com.wainhq.wain.model.CloudRow
+import com.wainhq.wain.model.CloudState
 import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.githubSlug
 import com.wainhq.wain.model.Model
@@ -139,6 +140,12 @@ class NewTask(private val store: Store, context: Context) {
     /** The repo the machine menu's Cloud row speaks for: Cloud's pick, else the local project's GitHub repo. */
     val cloudAsk: String? get() = if (onCloud) cloudRepo else held.firstOrNull { it.path == cwd }?.let { githubSlug(it.remote) }
     val cloudRow: CloudRow? get() = CloudText.row(store.cloud.state, cloudOrg)
+    /** A payer and its remembered picks belong to the repo named in the state reply. */
+    val cloudStateForRepo: CloudState?
+        get() {
+            val repo = cloudRepo ?: return null
+            return store.cloud.state?.takeIf { it.repo?.slug.equals(repo, ignoreCase = true) }
+        }
     val size: String?
         get() {
             val s = store.cloud.state
@@ -149,9 +156,9 @@ class NewTask(private val store: Store, context: Context) {
             return cloudSize ?: s?.lastSize ?: s?.defaultSize
         }
     /** Who pays on Cloud; on a Boat, which bills nobody, the org whose GitHub access clones the repo. */
-    val payer: CloudOrg? get() = if (onBoat) boatRow?.org else store.cloud.state?.let { CloudText.payer(it, cloudOrg) }
+    val payer: CloudOrg? get() = if (onBoat) boatRow?.org else cloudStateForRepo?.let { CloudText.payer(it, cloudOrg) }
     /** Two orgs hold the repo and neither is picked or remembered. */
-    val asksPayer: Boolean get() = !onBoat && store.cloud.state?.let { CloudText.asksPayer(it, cloudOrg) } == true
+    val asksPayer: Boolean get() = !onBoat && cloudStateForRepo?.let { CloudText.asksPayer(it, cloudOrg) } == true
 
     /** Picks Cloud, carrying the local project's repo over where it has one on GitHub. */
     fun pickCloud() = pickCloud(toBoat = false)
@@ -258,7 +265,7 @@ class NewTask(private val store: Store, context: Context) {
             val modelsOk = models[modelsKey] != null || modelsFailed[modelsKey] == true
             if (onCloud) {
                 val greyed = if (onBoat) boatRow?.greyed else cloudRow?.greyed
-                return !sending && hasText && cloudRepo != null && size != null && greyed == false && modelsOk
+                return !sending && hasText && cloudStateForRepo != null && size != null && greyed == false && modelsOk
             }
             return !sending && hasText && (cwd != null || clone != null && bot == null) && agentOk && modelsOk
         }

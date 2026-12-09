@@ -41,6 +41,7 @@ for spec in acct:47301 m1:47303 m2:47304 m3:47305 b1:47306 b3:47308; do
   # The account's server relays pushes through the stand-in, and reads Cloud's warnings every 5s.
   env HOME="$R/homes/$n/user" WAIN_HOME="$R/homes/$n" WAIN_NO_ANALYTICS=1 PATH="$path" ${boat:+BOAT_ID=$boat} WAIN_PROOF="$R" \
     WAIN_ACCOUNT_URL=http://127.0.0.1:47310 WAIN_CLOUD_ALERTS_EVERY=5 \
+    HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost \
     "$WAIN_SERVE" --port "$p" > "$R/logs/$n.log" 2>&1 &
   PIDS="$PIDS $!"
 done
@@ -55,13 +56,15 @@ case $1 in
     LOG="$R/logs/ios-$(echo "$test" | tr / -)-$2${3:-}.log"
     # A fresh app: no org, skipped notice or pairing left from a pass before.
     xcrun simctl uninstall "$SIM" com.plorigo.wain.ios 2>/dev/null
+    status=0
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       TEST_RUNNER_PROOF="$R" \
       ${SIGN_IN:+TEST_RUNNER_SIGN_IN_GO="$R/sign-in-go"} ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
-      -only-testing:WainUITests/$test > "$LOG" 2>&1
-    grep -E "error:|Test Case .*(passed|failed)" "$LOG" ;;
+      -only-testing:WainUITests/$test > "$LOG" 2>&1 || status=$?
+    grep -E "error:|Test Case .*(passed|failed)" "$LOG" || true
+    exit "$status" ;;
   android)
     case ${TEST:-} in
       projects|boat|bots|billing|terms|vault) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;

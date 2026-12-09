@@ -14,6 +14,7 @@ import type { CloudOrg, GithubCard, GithubRepos } from "@/lib/cloudGithub";
 import {
   activityLine,
   ago,
+  BASE_BENEFIT,
   baseLine,
   changeItems,
   ENV_NAME,
@@ -55,6 +56,7 @@ const DIALOG_TITLE = "text-lg leading-[22px] font-semibold";
 /// How often a page watching a build reads it again; the site moves the build
 /// on at most this often.
 const BUILD_POLL = 2000;
+const PERMISSION_POLL = 60_000;
 
 function Failure({ text }: { text: string }) {
   return <p className="px-0.5 text-ui text-destructive">{text}</p>;
@@ -412,30 +414,31 @@ export function ProjectPage({
 
   useSettingsHeading({ title: project?.repo ?? (repo || "Project"), back: { label: "Cloud", onBack } });
 
-  const load = useCallback(() => {
+  const load = useCallback((keepError = false) => {
     if (reading.current) return;
     reading.current = true;
     const at = edits.current;
     const during = queued.current;
-    invoke<{ project: CloudProject }>("cloud_project", { org: org.id, id }, LOCAL)
+    return invoke<{ project: CloudProject }>("cloud_project", { org: org.id, id }, LOCAL)
       .then(({ project }) => {
         if (during || queued.current || edits.current !== at) return;
         setProject(project);
-        setError(null);
+        if (!keepError || project.canEdit === false) setError(null);
       })
-      .catch((e) => setError(errorText(e)))
+      .catch((e) => { if (!keepError) setError(errorText(e)); })
       .finally(() => {
         reading.current = false;
       });
   }, [org.id, id]);
 
-  useEffect(load, [load]);
+  useEffect(() => { void load(); }, [load]);
   const building = project?.state === "building";
+  const readOnly = project?.canEdit === false;
   useEffect(() => {
-    if (!building) return;
-    const timer = setInterval(load, BUILD_POLL);
+    if (!building && !readOnly) return;
+    const timer = setInterval(load, building ? BUILD_POLL : PERMISSION_POLL);
     return () => clearInterval(timer);
-  }, [building, load]);
+  }, [building, readOnly, load]);
 
   /// Runs one change the site answers with the project as it now stands,
   /// drawn unless `stale` says a newer edit is still on its way.
@@ -472,19 +475,27 @@ export function ProjectPage({
     return run;
   };
 
+  const readOnlyMessage = readOnly
+    ? `Only someone who can push to ${project?.repo} can change its setup, build its base or see its values.`
+    : "";
+  const maintainerTip = "Ask a repository maintainer for push access.";
+  const permissionStatus = <div role="status" className="sr-only">{readOnly ? `${readOnlyMessage} ${maintainerTip}` : ""}</div>;
+
   if (!project) {
     return (
       <>
+        {permissionStatus}
         <SettingsCard className="items-center py-6">{!error && <Spinner />}</SettingsCard>
         {error && <Failure text={error} />}
       </>
     );
   }
-  const canEdit = project.canEdit !== false;
+  const canEdit = !readOnly;
   const marked = (part: Part) => project.detected.includes(part);
 
   return (
     <>
+      {permissionStatus}
       <SettingsHeaderAction>
         <div className="ml-auto flex items-center gap-1.5">
           {/* Removing deletes the setup, so it goes with the other edits. */}
@@ -504,9 +515,10 @@ export function ProjectPage({
         </div>
       </SettingsHeaderAction>
       {!canEdit && (
-        <p className="-mt-3 px-0.5 text-ui leading-4 text-muted-foreground">
-          Only someone who can push to {project.repo} can change its setup, build its base or see its values.
-        </p>
+        <div className="-mt-3 space-y-1 px-0.5 text-ui leading-4 text-muted-foreground">
+          <p>{readOnlyMessage}</p>
+          <p>{maintainerTip}</p>
+        </div>
       )}
       {error && <Failure text={error} />}
       <BaseCard
@@ -516,7 +528,9 @@ export function ProjectPage({
         canEdit={canEdit}
         busy={busy}
         // A blur's save goes first, or the base is built from the setup before it.
-        onBuild={() => void saving.current.then(() => act("cloud_project_build", {}, () => queued.current > 0))}
+        onBuild={() => void saving.current.then(async () => {
+          if (!await act("cloud_project_build", {}, () => queued.current > 0)) await load(true);
+        })}
         onCancel={() => void act("cloud_project_cancel")}
       />
       <EnvSection project={project} org={org} canEdit={canEdit} onSave={save} onRevealed={load} />
@@ -610,6 +624,7 @@ function BaseCard({
             )
           )}
         </div>
+        {canEdit && state === "not_built" && <p className="px-3.5 pb-3 text-ui leading-4 text-muted-foreground">{BASE_BENEFIT}</p>}
         {steps && (
           <ol className={cn("flex flex-col gap-2 border-t border-hairline px-3.5 pt-3", logStep?.log.length ? "pb-3" : "pb-3.5")}>
             {steps.map((s, i) => (

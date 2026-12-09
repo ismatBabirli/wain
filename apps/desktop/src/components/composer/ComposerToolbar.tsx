@@ -65,6 +65,8 @@ type ComposerToolbarProps = {
 
   projects: Project[];
   projectPath: string | null;
+  projectPickerOpen?: boolean;
+  onProjectPickerOpenChange?: (open: boolean) => void;
   onSelectProject: (path: string) => void;
   onAttachProject: (server: ServerId, list: Project[]) => void;
 
@@ -138,6 +140,8 @@ export default function ComposerToolbar({
   onPermissionModeChange,
   projects,
   projectPath,
+  projectPickerOpen,
+  onProjectPickerOpenChange,
   onSelectProject,
   onAttachProject,
   branches,
@@ -227,6 +231,8 @@ export default function ComposerToolbar({
       {isNewSession && !bot && (
         <>
           <ProjectSelector
+            open={projectPickerOpen}
+            onOpenChange={onProjectPickerOpenChange}
             projects={projects}
             value={projectPath}
             onSelect={onSelectProject}
