@@ -1103,6 +1103,8 @@ impl Term {
 
 /// Opens a terminal in the session's folder, on this machine.
 pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<(u16, u16)>) -> Result<Arc<Term>> {
+    let _admission = crate::cloud_retirement::admit().await?;
+    let _lifecycle = crate::session_processes::lock(session_id).await;
     let item = store::get_session_index_item(session_id).await?.with_context(|| format!("no session {session_id}"))?;
     if item.archived {
         bail!("This session is settled. Unsettle it to open a terminal.");
@@ -1134,9 +1136,19 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
 /// on this machine yet, since a Cloud task's first prompt waits on the
 /// sign-in; the id only says whose tab it draws in.
 pub async fn open_private(session_id: &str, cwd: &str, program: portable_pty::CommandBuilder) -> Result<Arc<Term>> {
+    let _admission = crate::cloud_retirement::admit().await?;
     let (cols, rows) = DEFAULT_SIZE;
     let spawned = pty::spawn_program(program, cwd, cols, rows).await?;
     Ok(launch(session_id, Who::User, None, cwd.to_string(), (cols, rows), spawned, true))
+}
+
+/// Sign-in PTYs have no session process scope while waiting for their first prompt.
+pub(crate) fn has_private_terminal() -> bool {
+    let terms: Vec<_> = lock(&TERMS).values().cloned().collect();
+    terms.iter().any(|term| {
+        let inner = lock(&term.inner);
+        inner.meta.private && inner.running.is_some()
+    })
 }
 
 /// Registers a spawned pty as a terminal and starts its loops.
@@ -1262,6 +1274,14 @@ async fn remove(term: &Arc<Term>) {
 /// Settling or deleting a session ends its terminals and what they started.
 pub async fn end_session(session_id: &str) {
     for term in of_session(session_id) {
+        // Shared terminals already went through verified scope cleanup.
+        #[cfg(unix)]
+        if !lock(&term.inner).meta.private {
+            lock(&term.inner).ending = true;
+            finish(&term, EndReason::Exit, None);
+            remove(&term).await;
+            continue;
+        }
         let _ = end(&term.id).await;
     }
     lock(&LAST_USED).remove(session_id);

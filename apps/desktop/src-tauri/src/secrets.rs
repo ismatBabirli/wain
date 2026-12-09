@@ -1291,16 +1291,18 @@ async fn send_many_to_task(task: &crate::events::SecretTask, mut deliveries: Vec
 /// asks it no longer reports, replaced or taken back there, or with their task
 /// settled, so none is left whose answer would go nowhere.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[BotAsk], app: &Sink) {
+pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[BotAsk], deferred: &[&str], app: &Sink) {
     let reported = |id: &str| asks.iter().any(|a| a.request_id == id);
-    SENT.lock().unwrap().retain(|(m, r)| *m != saved.id || reported(r));
+    if deferred.is_empty() {
+        SENT.lock().unwrap().retain(|(m, r)| *m != saved.id || reported(r));
+    }
     let _held = LOCK.lock().await;
     let Ok(mut open) = read_pending().await else { return };
     let before = open.len();
     let mut kept = Vec::with_capacity(open.len());
     for event in open.drain(..) {
         let vanished = match &event.payload {
-            AgentEventPayload::SecretRequested { task: Some(t), .. } => t.machine_id == saved.id && !reported(&t.request_id),
+            AgentEventPayload::SecretRequested { task: Some(t), .. } => t.machine_id == saved.id && !deferred.contains(&t.session_id.as_str()) && !reported(&t.request_id),
             _ => false,
         };
         if vanished && close_silently(&event, app).await {

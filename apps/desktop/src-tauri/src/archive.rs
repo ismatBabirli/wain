@@ -207,6 +207,7 @@ pub async fn archive_to(session_id: &str, out: impl Write + Send + 'static) -> R
 /// Restores a session from `input`, adding it to the index. Refused where this
 /// machine already has a session by that id.
 pub async fn restore_from(input: impl Read + Send + 'static, project_path: Option<String>) -> Result<SessionIndexItem> {
+    let _admission = crate::cloud_retirement::admit().await?;
     let staging = Staging::new("restore")?;
     let dir = staging.0.clone();
     tokio::task::spawn_blocking(move || unpack(input, &dir)).await.context("the archive reader stopped")??;
@@ -216,6 +217,7 @@ pub async fn restore_from(input: impl Read + Send + 'static, project_path: Optio
     static RESTORING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _restoring = RESTORING.lock().await;
     let id = manifest.session["sessionId"].as_str().unwrap_or_default();
+    let _lifecycle = crate::session_processes::lock(id).await;
     if crate::store::get_session_index_item(id).await?.is_some() {
         bail!("this machine already has session {id}");
     }
@@ -231,7 +233,9 @@ pub async fn restore_from(input: impl Read + Send + 'static, project_path: Optio
         }
     }
     let homes = Homes::here().await?;
-    let (item, undo) = restore_into(manifest, &staging.0, &homes, Some(project)).await?;
+    let (mut item, undo) = restore_into(manifest, &staging.0, &homes, Some(project)).await?;
+    // A restored ID starts a new lifetime for pending actions aimed at that row.
+    item.created = crate::events::now_rfc3339();
     if let Err(e) = crate::store::append_session_index_item(item.clone()).await {
         undo.run().await;
         return Err(e);
@@ -531,6 +535,7 @@ async fn restore_into(
     item.project_path = project;
     item.worktree_removed = false;
     item.status = SessionStatus::Idle;
+    crate::store::clear_restored_lifecycle(&mut item);
     Ok((item, undo))
 }
 
@@ -1131,13 +1136,19 @@ mod tests {
     #[tokio::test]
     async fn a_task_comes_back_where_it_was() {
         let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
-        let (item, from) = source(&root, None).await;
+        let (mut item, from) = source(&root, None).await;
+        let local_keys = ["heldArchiveRequests", "currentHeldArchiveRequest", "preservedMergeCheckout",
+            "preservedMergeCheckoutIdentity", "heldMergeCheckoutWarnings", "heldDeleteRequests", "reopenGeneration", "archiveRevision", "pendingReportDetach"];
+        for key in local_keys {
+            item.unknown.insert(key.into(), serde_json::json!({ "machineLocal": true }));
+        }
         let to = homes(&root.join("fresh"));
         let restored = round_trip(&item, &from, &to, None, &root.join("src")).await;
 
         assert_eq!(restored.cwd, item.cwd);
         assert_eq!(restored.status, SessionStatus::Idle);
         assert_eq!(restored.unknown["someFutureField"], 7);
+        assert!(local_keys.iter().all(|key| !restored.unknown.contains_key(*key)));
         check_checkout(Path::new(&restored.cwd), "worktree-brisk-ivory");
 
         let claude = to.claude.join("projects").join(claude_dir(&item.cwd));

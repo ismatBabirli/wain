@@ -161,15 +161,16 @@ pub async fn init(
         command.env("WAIN_ENDPOINT", endpoint);
     }
 
-    let mut child = command
+    command
         .args(args)
         .current_dir(cwd)
         .env("WAIN_SESSION_ID", session_id)
         .env("PATH", crate::harness::agent_path(&bin))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = crate::session_processes::spawn_agent(session_id, &mut command)
+        .await
         .context("couldn't start pi")?;
 
     let stdin = child.stdin.take().context("failed to take stdin")?;

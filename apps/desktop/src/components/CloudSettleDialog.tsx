@@ -21,8 +21,9 @@ export default function CloudSettleDialog() {
         <AlertDialogHeader>
           <AlertDialogTitle>Delete this Cloud machine?</AlertDialogTitle>
           <AlertDialogDescription>
-            Settling deletes the machine. <span className="text-destructive">{ask?.lost}</span> will be deleted
-            with it. The task and everything it said stay.
+            Settling deletes the machine.{" "}
+            {ask?.lost && <><span className="text-destructive">{ask.lost}</span> will be deleted with it.{" "}</>}
+            The task and everything it said stay.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

@@ -91,6 +91,7 @@ pub fn asking() -> Vec<String> {
 /// Holds `create` for `item`'s session: its row written now, so the task is
 /// there to track and to settle, and its start kept for [`release`].
 pub async fn hold(item: SessionIndexItem, create: wain_proto::CreateSession, caller: Caller) -> Result<()> {
+    let _lifecycle = crate::session_processes::lock(&item.session_id).await;
     let _held = LOCK.lock().await;
     store::append_session_index_item(item.clone()).await?;
     let mut held = read_held().await;

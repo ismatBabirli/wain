@@ -543,7 +543,7 @@ pub async fn read_index() -> Result<Vec<SessionIndexItem>> {
 
 /// One version of `index.json`. Every write lands by rename, so each is a new
 /// inode; mtime and length also catch the file edited in place.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct IndexStamp {
     dev: u64,
     ino: u64,
@@ -676,19 +676,28 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()>
 /// sees a torn file: the index parses as one `Vec`, and a half-written one
 /// reads as no sessions at all.
 pub async fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
-    write_atomic_stamped(path, contents).await.map(|_| ())
+    write_atomic_stamped(path, contents, None).await.map(|_| ())
 }
 
 /// [`write_atomic`], answering with the stamp of the file it put in place. Read
 /// off the temp file before the rename, which keeps inode and mtime: stamping
 /// the path afterwards could stamp another build's write that landed between.
-async fn write_atomic_stamped(path: &Path, contents: impl AsRef<[u8]>) -> Result<Option<IndexStamp>> {
+async fn write_atomic_stamped(
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+    cleanup: Option<Vec<DeleteCleanup>>,
+) -> Result<Option<IndexStamp>> {
     let tmp = path.with_extension("json.tmp");
 
     fs::write(&tmp, contents)
         .await
         .with_context(|| format!("could not write {}", tmp.display()))?;
     let stamp = IndexStamp::at(&tmp).await;
+    if let Some(cleanup) = cleanup {
+        let index = stamp.context("could not identify the prepared session index")?;
+        let prepared = PreparedDelete { index, cleanup, receipt: None };
+        write_private_atomic(&path.with_file_name("delete-prepared.json"), &serde_json::to_vec(&prepared)?)?;
+    }
 
     if let Err(e) = fs::rename(&tmp, path).await {
         // Or the next write inherits a stale temp file it never wrote.
@@ -1377,22 +1386,57 @@ pub async fn set_cut(
 /// list, and detaching must not jump the row to the top of it.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn detach_session(session_id: &str) -> Result<Option<SessionIndexItem>, Fail> {
-    // A bot's task here whose bot runs on another machine reports through the
-    // outbox, not its parent link, so clearing the link alone kept it the bot's.
-    // First, so a failure leaves the link standing and a retry can finish.
-    crate::remote_reports::disown(session_id).await?;
-    // An attach's note to a child still running, not yet sent: it now names a
-    // bot this task no longer reports to.
-    crate::bots::take_handover(session_id);
+    let _lifecycle = crate::session_processes::lock(session_id).await;
+    finish_detach(session_id).await?;
     Ok(update_item(session_id, |item| {
-        item.parent_session_id = None;
-        // Or the walk would still find a way up through it.
-        item.adopted_by = None;
-        // No parent to surface beside, so a hidden session would show nowhere.
-        item.hidden = false;
+        detach_in(item);
         item.clone()
-    })
-    .await?)
+    }).await?)
+}
+
+fn detach_in(item: &mut SessionIndexItem) {
+    item.parent_session_id = None;
+    item.adopted_by = None;
+    item.hidden = false;
+}
+
+const PENDING_REPORT_DETACH: &str = "pendingReportDetach";
+
+/// The committed relationship takes precedence over an older reporting outbox.
+pub(crate) fn has_report_parent(item: &SessionIndexItem) -> bool {
+    item.parent_session_id.is_some() && !item.unknown.contains_key(PENDING_REPORT_DETACH)
+}
+
+/// Detachments whose outbox and handover state still need to be cleared.
+pub(crate) async fn pending_report_detachments() -> Result<Vec<ArchiveTarget>> {
+    Ok(cached_index().await?.iter().filter(|row| row.unknown.contains_key(PENDING_REPORT_DETACH))
+        .map(ArchiveTarget::from).collect())
+}
+
+/// Finishes a committed detachment under the child's lifecycle lock.
+pub(crate) async fn finish_report_detachment(target: &ArchiveTarget) -> Result<()> {
+    let _guard = crate::session_processes::lock(&target.id).await;
+    let Some(item) = get_session_index_item(&target.id).await? else { return Ok(()) };
+    if item.created == target.created && !item.hidden && item.parent_session_id.is_none() && item.adopted_by.is_none() {
+        finish_report_detachment_locked(&item).await?;
+    }
+    Ok(())
+}
+
+async fn finish_report_detachment_locked(item: &SessionIndexItem) -> Result<()> {
+    finish_detach(&item.session_id).await?;
+    edit_item(&item.session_id, |row| {
+        let cleared = row.created == item.created && row.unknown.remove(PENDING_REPORT_DETACH).is_some();
+        ((), cleared)
+    }).await?;
+    Ok(())
+}
+
+/// Clears reporting and handover state after the detached row commits.
+pub(crate) async fn finish_detach(session_id: &str) -> Result<()> {
+    crate::remote_reports::disown(session_id).await?;
+    crate::bots::take_handover(session_id);
+    Ok(())
 }
 
 /// Detach's reverse, for a task the reader hands to a bot (#1395): `chat` becomes
@@ -1403,6 +1447,31 @@ pub async fn detach_session(session_id: &str) -> Result<Option<SessionIndexItem>
 /// the stall clock starts at the hand-over: the bot is told where the task
 /// stands then, and a nudge for a week it already heard of says nothing new.
 pub async fn attach_session(session_id: &str, chat: &str) -> Result<Option<Vec<String>>> {
+    let _lifecycle = crate::session_processes::lock(session_id).await;
+    clear_pending_report_detach(session_id).await?;
+    attach_session_locked(session_id, chat).await
+}
+
+/// Clears the old route before a remote handover registers a new reporting link.
+pub(crate) async fn attach_remote_session(session_id: &str, chat: &str) -> Result<Option<Vec<String>>> {
+    let _lifecycle = crate::session_processes::lock(session_id).await;
+    clear_pending_report_detach(session_id).await?;
+    crate::remote_reports::owe(session_id).await?;
+    let changed = attach_session_locked(session_id, chat).await;
+    if !matches!(changed, Ok(Some(_))) {
+        crate::remote_reports::disown(session_id).await.ok();
+    }
+    changed
+}
+
+async fn clear_pending_report_detach(session_id: &str) -> Result<()> {
+    if let Some(item) = get_session_index_item(session_id).await?.filter(|row| row.unknown.contains_key(PENDING_REPORT_DETACH)) {
+        finish_report_detachment_locked(&item).await?;
+    }
+    Ok(())
+}
+
+async fn attach_session_locked(session_id: &str, chat: &str) -> Result<Option<Vec<String>>> {
     let _guard = INDEX_LOCK.lock().await;
     let mut sessions = read_index().await?;
     let Some(changed) = attach_in(&mut sessions, session_id, chat, now_rfc3339()) else {
@@ -1571,21 +1640,7 @@ fn adoption_in(items: &[SessionIndexItem], item: &SessionIndexItem, gone: Option
     Some(live_from_in(items, start?, gone)?.session_id.clone())
 }
 
-/// Rewrites [`SessionIndexItem::adopted_by`] on every session below
-/// `root`, after `root` was settled, unsettled, or is about to be deleted
-/// (`gone`). Answers the ids whose entry changed, for the caller to announce.
-pub async fn readopt(root: &str, gone: Option<&str>) -> Result<Vec<String>> {
-    let _guard = INDEX_LOCK.lock().await;
-    let mut sessions = read_index().await?;
-    let changed = readopt_in(&mut sessions, root, gone);
-    if !changed.is_empty() {
-        write_session_index(sessions).await?;
-    }
-    Ok(changed)
-}
-
-/// [`readopt`] on a held index, top down, so each level reads the adoptions
-/// written above it.
+/// Rewrites adoptions top down as the parent settles, reopens, or is deleted.
 fn readopt_in(sessions: &mut [SessionIndexItem], root: &str, gone: Option<&str>) -> Vec<String> {
     let mut changed = Vec::new();
     let mut seen = std::collections::HashSet::from([root.to_string()]);
@@ -1611,30 +1666,25 @@ fn readopt_in(sessions: &mut [SessionIndexItem], root: &str, gone: Option<&str>)
     changed
 }
 
-/// Moves every hidden descendant of `parent_id` to `archived`, answering their
-/// ids. Written without [`set_session_flags`]' reporting: one press settles a
-/// parent, however many hidden children follow it.
-pub async fn archive_hidden_descendants(parent_id: &str, archived: bool) -> Result<Vec<String>> {
-    let ids = hidden_descendants(parent_id).await?;
-    for id in &ids {
-        update_item(id, |item| item.archived = archived).await?;
-    }
-    Ok(ids)
-}
-
 /// Every hidden session below `parent_id`, at any depth: the set that settles
 /// and unsettles with it.
 pub async fn hidden_descendants(parent_id: &str) -> Result<Vec<String>> {
-    let mut ids: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut parent = parent_id.to_string();
-    loop {
-        ids.extend(hidden_children(&parent).await?.into_iter().map(|c| c.session_id));
-        let Some(next) = ids.get(i) else { break };
-        parent = next.clone();
-        i += 1;
+    Ok(hidden_descendants_in(&read_index().await?, parent_id))
+}
+
+pub(crate) fn hidden_descendants_in(items: &[SessionIndexItem], parent: &str) -> Vec<String> {
+    let mut seen = HashSet::from([parent]);
+    let mut queue = std::collections::VecDeque::from([parent]);
+    let mut ids = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        for child in items.iter().filter(|item| item.hidden && tree_parent_in(items, item).is_some_and(|p| p.session_id == parent)) {
+            if seen.insert(child.session_id.as_str()) {
+                queue.push_back(&child.session_id);
+                ids.push(child.session_id.clone());
+            }
+        }
     }
-    Ok(ids)
+    ids
 }
 
 /// The hidden sessions below `parent_id` that its settle leaves open, topmost
@@ -1680,64 +1730,685 @@ pub async fn set_session_flags(
     hidden: Option<bool>,
     aside: Option<bool>,
 ) -> Result<Option<SessionIndexItem>> {
+    check_archive_allowed(session_id, archived).await?;
+    Ok(write_session_flags(session_id, archived, pinned, hidden, aside, FlagCascade::None, None, None)
+        .await?.map(|write| write.item))
+}
+
+const HELD_ARCHIVES: &str = "heldArchiveRequests";
+const CURRENT_HELD_ARCHIVE: &str = "currentHeldArchiveRequest";
+const PRESERVED_MERGE_CHECKOUT: &str = "preservedMergeCheckout";
+const PRESERVED_MERGE_IDENTITY: &str = "preservedMergeCheckoutIdentity";
+const HELD_MERGE_WARNINGS: &str = "heldMergeCheckoutWarnings";
+const HELD_DELETES: &str = "heldDeleteRequests";
+const REOPEN_GENERATION: &str = "reopenGeneration";
+const ARCHIVE_REVISION: &str = "archiveRevision";
+
+/// Clears source-machine lifecycle metadata before saving a restored generation.
+pub(crate) fn clear_restored_lifecycle(item: &mut SessionIndexItem) {
+    for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, PRESERVED_MERGE_CHECKOUT, PRESERVED_MERGE_IDENTITY, HELD_MERGE_WARNINGS, HELD_DELETES,
+        REOPEN_GENERATION, ARCHIVE_REVISION, PENDING_REPORT_DETACH] {
+        item.unknown.remove(key);
+    }
+}
+
+/// Queued cleanup preserved the checkout for this session generation.
+pub(crate) fn merge_checkout_preserved(item: &SessionIndexItem) -> bool {
+    match (preserved_merge_path(item), session_worktree_path(item)) {
+        (Some(protected), Some(current)) => protected == current,
+        _ => false,
+    }
+}
+
+fn session_worktree_path(item: &SessionIndexItem) -> Option<String> {
+    item.worktree_name.as_ref().map(|name| worktree_path(&item.project_path, name))
+}
+
+fn preserved_merge_path(item: &SessionIndexItem) -> Option<String> {
+    let saved = item.unknown.get(PRESERVED_MERGE_CHECKOUT)?;
+    saved.as_str().map(str::to_owned).or_else(|| {
+        (saved.as_bool() == Some(true)).then(|| session_worktree_path(item)).flatten()
+    })
+}
+
+async fn record_preserved_merge(item: &mut SessionIndexItem, request: &str) -> Result<()> {
+    remember_merge_path(item).await?;
+    let warnings = item.unknown.entry(HELD_MERGE_WARNINGS).or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(warnings) = warnings.as_array_mut() {
+        if !warnings.iter().any(|saved| saved.as_str() == Some(request)) {
+            warnings.push(Value::String(request.into()));
+        }
+    }
+    Ok(())
+}
+
+async fn remember_merge_path(item: &mut SessionIndexItem) -> Result<()> {
+    let Some(path) = session_worktree_path(item) else { return Ok(()) };
+    if !merge_checkout_preserved(item) {
+        item.unknown.remove(PRESERVED_MERGE_IDENTITY);
+    }
+    let candidate = Path::new(&path);
+    let checkout = match captured_preserved_checkout(item, candidate)? {
+        Some(captured) => Some(captured),
+        None => observe_preserved_checkout(candidate).await.ok().flatten(),
+    };
+    if let Some(checkout) = checkout {
+        item.unknown.insert(PRESERVED_MERGE_IDENTITY.into(), serde_json::to_value(checkout)?);
+    }
+    item.unknown.insert(PRESERVED_MERGE_CHECKOUT.into(), Value::String(path));
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct BotChatArchiveRefused {
+    session_id: String,
+    bot: String,
+}
+
+impl std::fmt::Display for BotChatArchiveRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session {} is {}'s chat, and a bot's chat is never settled. Settle its tasks instead, or delete the bot", self.session_id, self.bot)
+    }
+}
+
+impl std::error::Error for BotChatArchiveRefused {}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ArchiveTarget {
+    pub(crate) id: String,
+    pub(crate) created: String,
+}
+
+impl From<&SessionIndexItem> for ArchiveTarget {
+    fn from(item: &SessionIndexItem) -> Self {
+        Self { id: item.session_id.clone(), created: item.created.clone() }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ArchiveReceipt {
+    Complete(String),
+    Pending {
+        request: String,
+        targets: Vec<ArchiveTarget>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        detached: Vec<ArchiveTarget>,
+    },
+}
+
+/// A completed or interrupted archive is never applied to the flags again.
+pub(crate) fn recorded_archive(item: &SessionIndexItem, request: &str) -> Result<Option<ArchiveReceipt>> {
+    let Some(receipt) = item.unknown.get(HELD_ARCHIVES).and_then(Value::as_array)
+        .and_then(|receipts| receipts.iter().find(|value| value.as_str() == Some(request) || value["request"].as_str() == Some(request))) else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_value(receipt.clone())?))
+}
+
+/// Records a no-op for this archive before the owner accepts a competing Send.
+pub(crate) async fn supersede_held_archive(session_id: &str, created: &str, request: &str) -> Result<()> {
+    Uuid::parse_str(request).context("Invalid held action identifier")?;
+    edit_item(session_id, |item| {
+        let result = (|| -> Result<bool> {
+            if item.created != created {
+                anyhow::bail!("The session changed before the message could be sent.");
+            }
+            if item.archived {
+                anyhow::bail!("This session is settled. Unsettle it to send a message.");
+            }
+            if recorded_archive(item, request)?.is_some() {
+                return Ok(false);
+            }
+            push_archive_receipt(item, Value::String(request.to_owned()));
+            Ok(true)
+        })();
+        match result {
+            Ok(changed) => (Ok(()), changed),
+            Err(error) => (Err(error), false),
+        }
+    }).await?.context("Session not found")?
+}
+
+/// Seals a no-warning result against a late RPC for this exact generation.
+pub(crate) async fn fence_superseded_merge(target: &ArchiveTarget, request: &str) -> Result<()> {
+    Uuid::parse_str(request).context("Invalid held action identifier")?;
+    edit_item(&target.id, |item| {
+        if item.created != target.created {
+            return (Ok(()), false);
+        }
+        match recorded_archive(item, request) {
+            Ok(None) => {
+                push_archive_receipt(item, Value::String(request.to_owned()));
+                (Ok(()), true)
+            }
+            Ok(Some(_)) => (Ok(()), false),
+            Err(error) => (Err(error), false),
+        }
+    }).await?.unwrap_or(Ok(()))
+}
+
+fn push_archive_receipt(item: &mut SessionIndexItem, receipt: Value) {
+    let receipts = item.unknown.entry(HELD_ARCHIVES).or_insert_with(|| Value::Array(Vec::new()));
+    match receipts.as_array_mut() {
+        Some(receipts) => receipts.push(receipt),
+        None => *receipts = Value::Array(vec![receipt]),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum HeldMergeCheckout {
+    Ready,
+    Started,
+    Removed,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct CheckoutIdentity {
+    directory: CheckoutFileIdentity,
+    git_link: Option<CheckoutFileIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<CheckoutRegistration>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct CheckoutRegistration {
+    path: PathBuf,
+    identity: CheckoutFileIdentity,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct CheckoutFileIdentity {
+    device: u64,
+    inode: u64,
+    birth: Option<std::time::SystemTime>,
+}
+
+/// The Git check for Cloud retirement must resolve the owner's recorded linked checkout.
+pub(crate) async fn cloud_linked_checkout(item: &SessionIndexItem, root: &Path, git_dir: &Path) -> Result<Value> {
+    let name = item.worktree_name.as_deref().context("The Cloud checkout has no worktree name")?;
+    let expected = fs::canonicalize(worktree_path(&item.project_path, name)).await?;
+    anyhow::ensure!(root == expected, "The Cloud checkout is at a different path");
+    let identity = CheckoutIdentity::capture(item).await.context("The Cloud worktree registration could not be verified")?;
+    anyhow::ensure!(
+        identity.registration.as_ref().is_some_and(|registration| registration.path == git_dir),
+        "Git resolved a different Cloud worktree registration",
+    );
+    Ok(serde_json::to_value(identity)?)
+}
+
+impl CheckoutIdentity {
+    async fn capture(item: &SessionIndexItem) -> Option<Self> {
+        let path = worktree_path(&item.project_path, item.worktree_name.as_deref()?);
+        if !crate::git::is_managed_worktree(Path::new(&item.project_path), Path::new(&path)) {
+            return None;
+        }
+        let identity = Self::read(item).await.ok()??;
+        let registration = identity.registration.as_ref()?;
+        let registry = crate::git::worktree_registry(&item.project_path).await?;
+        (registration.path.parent() == Some(registry.as_path())).then_some(identity)
+    }
+
+    async fn read(item: &SessionIndexItem) -> Result<Option<Self>> {
+        let Some(name) = item.worktree_name.as_deref() else { return Ok(None) };
+        let path = PathBuf::from(worktree_path(&item.project_path, name));
+        let identity = Self::read_path(&path).await?;
+        if identity.is_none() {
+            // A missing checkout is only meaningful on a reachable project.
+            fs::metadata(&item.project_path).await?;
+        }
+        Ok(identity)
+    }
+
+    async fn read_path(path: &Path) -> Result<Option<Self>> {
+        let Some(directory) = Self::file_identity(path, true).await? else { return Ok(None) };
+        let git_link = Self::file_identity(&path.join(".git"), false).await?;
+        let registration = if git_link.is_some() { Self::registration(path).await? } else { None };
+        Ok(Some(Self { directory, git_link, registration }))
+    }
+
+    async fn registration(checkout: &Path) -> Result<Option<CheckoutRegistration>> {
+        let link = checkout.join(".git");
+        let contents = fs::read_to_string(&link).await?;
+        let Some(target) = contents.trim().strip_prefix("gitdir: ") else { return Ok(None) };
+        let Ok(path) = fs::canonicalize(checkout.join(target)).await else { return Ok(None) };
+        let Some(identity) = Self::file_identity(&path, true).await? else { return Ok(None) };
+        let Ok(back) = fs::read_to_string(path.join("gitdir")).await else { return Ok(None) };
+        let Ok(back) = fs::canonicalize(path.join(back.trim())).await else { return Ok(None) };
+        let checkout_link = fs::canonicalize(&link).await?;
+        Ok((back == checkout_link).then_some(CheckoutRegistration { path, identity }))
+    }
+
+    async fn matches_current(&self, item: &SessionIndexItem) -> Result<bool> {
+        Ok(Self::read(item).await?.is_some_and(|current| self.matches(&current)))
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        self.directory == current.directory
+            && (self.git_link.is_none() || self.git_link == current.git_link)
+            && (self.registration.is_none() || self.registration == current.registration)
+    }
+
+    async fn file_identity(path: &Path, directory: bool) -> Result<Option<CheckoutFileIdentity>> {
+        let metadata = match fs::symlink_metadata(path).await {
+            Ok(metadata) if (directory && metadata.is_dir()) || (!directory && metadata.is_file()) => metadata,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let Some((dev, ino)) = crate::platform::file_id(path) else { return Ok(None) };
+        Ok(Some(CheckoutFileIdentity { device: dev, inode: ino, birth: metadata.created().ok() }))
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PreservedMerges {
+    warnings: Vec<PreservedMergeWarning>,
+    checkouts: Vec<PreservedCheckout>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct PreservedMergeWarning {
+    target: ArchiveTarget,
+    request: String,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct PreservedCheckout {
+    path: PathBuf,
+    identity: CheckoutIdentity,
+}
+
+async fn observe_preserved_checkout(path: &Path) -> Result<Option<PreservedCheckout>> {
+    Ok(CheckoutIdentity::read_path(path).await?.map(|identity| PreservedCheckout { path: crate::git::resolved(path), identity }))
+}
+
+fn captured_preserved_checkout(item: &SessionIndexItem, candidate: &Path) -> Result<Option<PreservedCheckout>> {
+    // The path can hold a different checkout by the time Delete publishes protection.
+    if let Some(identity) = held_checkout_origin(item)? {
+        return Ok(Some(PreservedCheckout { path: resolved_checkout_path(candidate), identity }));
+    }
+    Ok(item.unknown.get(PRESERVED_MERGE_IDENTITY).cloned().map(serde_json::from_value).transpose()?)
+}
+
+fn resolved_checkout_path(path: &Path) -> PathBuf {
+    path.parent().zip(path.file_name())
+        .map_or_else(|| path.to_path_buf(), |(parent, name)| crate::git::resolved(parent).join(name))
+}
+
+async fn preserved_merges_path() -> Result<PathBuf> {
+    Ok(get_sessions_dir().await?.join("preserved-merges.json"))
+}
+
+/// Keeps completed warnings when the exact generation's row is gone.
+pub(crate) async fn recorded_merge_checkout_warning(target: &ArchiveTarget, request: &str) -> Result<bool> {
+    if get_session_index_item(&target.id).await?.is_some_and(|row| {
+        row.created == target.created && merge_warning_requests(&row).any(|saved| saved == request)
+    }) {
+        return Ok(true);
+    }
+    let records: PreservedMerges = read_json(&preserved_merges_path().await?).await?;
+    Ok(records.warnings.iter().any(|saved| saved.target == *target && saved.request == request))
+}
+
+fn merge_warning_requests(item: &SessionIndexItem) -> impl Iterator<Item = &str> {
+    item.unknown.get(HELD_MERGE_WARNINGS).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// Publishes preservation before the index can drop a row or its checkout association.
+/// Callers hold INDEX_LOCK, so the record remains valid even if the next index write fails.
+async fn retain_preserved_merges(rows: &[SessionIndexItem]) -> Result<()> {
+    if !rows.iter().any(|row| preserved_merge_path(row).is_some() || merge_warning_requests(row).next().is_some()) {
+        return Ok(());
+    }
+    let path = preserved_merges_path().await?;
+    let mut records: PreservedMerges = read_json(&path).await?;
+    let count = (records.warnings.len(), records.checkouts.len());
+    for row in rows {
+        for request in merge_warning_requests(row) {
+            let receipt = PreservedMergeWarning { target: ArchiveTarget::from(row), request: request.into() };
+            if !records.warnings.contains(&receipt) {
+                records.warnings.push(receipt);
+            }
+        }
+        if let Some(candidate) = preserved_merge_path(row).filter(|_| merge_checkout_preserved(row)) {
+            let candidate = Path::new(&candidate);
+            let checkout = match captured_preserved_checkout(row, candidate)? {
+                Some(captured) => Some(captured),
+                None => observe_preserved_checkout(candidate).await?,
+            };
+            if let Some(checkout) = checkout {
+                if !records.checkouts.contains(&checkout) {
+                    records.checkouts.push(checkout);
+                }
+            }
+        }
+    }
+    if count != (records.warnings.len(), records.checkouts.len()) {
+        write_private_atomic(&path, &serde_json::to_vec(&records)?)?;
+    }
+    Ok(())
+}
+
+/// Rechecks the protected checkout's observed identity before retention can remove it.
+pub(crate) async fn checkout_preserved_for_retention(path: &Path) -> Result<bool> {
+    let records: PreservedMerges = read_json(&preserved_merges_path().await?).await?;
+    if records.checkouts.is_empty() {
+        return Ok(false);
+    }
+    let resolved = resolved_checkout_path(path);
+    let candidates: Vec<_> = records.checkouts.into_iter().filter(|saved| saved.path == resolved).collect();
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    if let Some(identity) = CheckoutIdentity::read_path(path).await? {
+        return Ok(candidates.iter().any(|saved| saved.identity.matches(&identity)));
+    }
+    for saved in candidates {
+        let Some(registration) = saved.identity.registration else { continue };
+        if CheckoutIdentity::file_identity(&registration.path, true).await?.as_ref() == Some(&registration.identity) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn held_checkout_origin(item: &SessionIndexItem) -> Result<Option<CheckoutIdentity>> {
+    Ok(item.unknown.get(CURRENT_HELD_ARCHIVE).and_then(|state| state.get("original"))
+        .filter(|value| !value.is_null()).map(|value| serde_json::from_value(value.clone())).transpose()?)
+}
+
+/// A checkout phase belongs to the archive that still owns the settled row.
+pub(crate) fn held_merge_checkout(item: &SessionIndexItem, request: &str) -> Result<Option<HeldMergeCheckout>> {
+    if !item.archived || !matches!(recorded_archive(item, request)?, Some(ArchiveReceipt::Complete(_))) {
+        return Ok(None);
+    }
+    let Some(archive) = item.unknown.get(CURRENT_HELD_ARCHIVE) else { return Ok(None) };
+    checkout_phase(archive, request)
+}
+
+fn checkout_phase(archive: &Value, request: &str) -> Result<Option<HeldMergeCheckout>> {
+    if archive.as_str() == Some(request) {
+        Ok(Some(HeldMergeCheckout::Ready))
+    } else if archive["request"].as_str() == Some(request) {
+        Ok(Some(serde_json::from_value(archive["checkout"].clone())?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// An attempted removal never grants authority over a replacement checkout.
+pub(crate) async fn held_merge_checkout_needs_relocation(item: &SessionIndexItem) -> Result<bool> {
+    if !item.archived || item.worktree_removed || item.worktree_name.is_none() {
+        return Ok(false);
+    }
+    let Some(archive) = item.unknown.get(CURRENT_HELD_ARCHIVE) else { return Ok(false) };
+    let Some(request) = archive["request"].as_str() else { return Ok(false) };
+    match checkout_phase(archive, request)? {
+        Some(HeldMergeCheckout::Removed) => Ok(true),
+        Some(phase @ (HeldMergeCheckout::Ready | HeldMergeCheckout::Started)) => match held_checkout_origin(item)? {
+            Some(original) => Ok(!original.matches_current(item).await?),
+            None => Ok(phase == HeldMergeCheckout::Started),
+        },
+        _ => Ok(false),
+    }
+}
+
+/// Finishes queued checkout handling without running Git against its path.
+pub(crate) async fn finish_held_merge_checkout(
+    row: &SessionIndexItem, request: &str, phase: HeldMergeCheckout, relocate: bool,
+) -> Result<Option<SessionIndexItem>> {
+    let _guard = INDEX_LOCK.lock().await;
+    let mut rows = read_index().await?;
+    let Some(item) = rows.iter_mut().find(|item| item.session_id == row.session_id) else { return Ok(None) };
+    if item.created != row.created || item.worktree_removed || item.worktree_name != row.worktree_name
+        || item.project_path != row.project_path || item.cwd != row.cwd
+        || held_merge_checkout(item, request)? != Some(phase)
+    {
+        return Ok(None);
+    }
+    if phase == HeldMergeCheckout::Removed {
+        remember_merge_path(item).await?;
+    } else {
+        record_preserved_merge(item, request).await?;
+    }
+    if relocate {
+        retain_preserved_merges(std::slice::from_ref(item)).await?;
+        relocate_to_project(item);
+    }
+    let result = item.clone();
+    write_session_index(rows).await?;
+    Ok(Some(result))
+}
+
+/// Acknowledge the cascade without rewriting the current flags or a replacement entry.
+pub(crate) async fn complete_archive(root: &ArchiveTarget, request: &str) -> Result<()> {
+    edit_item(&root.id, |item| {
+        if item.created == root.created {
+            if let Some(receipt) = item.unknown.get_mut(HELD_ARCHIVES).and_then(Value::as_array_mut)
+                .and_then(|receipts| receipts.iter_mut().find(|value| value["request"].as_str() == Some(request))) {
+                *receipt = Value::String(request.to_owned());
+                return ((), true);
+            }
+        }
+        ((), false)
+    }).await?;
+    Ok(())
+}
+
+pub(crate) enum FlagCascade {
+    None,
+    Hidden(Vec<ArchiveTarget>),
+    Adopt,
+}
+
+pub(crate) struct FlagWrite {
+    pub(crate) item: SessionIndexItem,
+    pub(crate) targets: Vec<ArchiveTarget>,
+    pub(crate) adopted: Vec<String>,
+    pub(crate) detached: Vec<ArchiveTarget>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveRequest<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) remove_worktree: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReopenFence {
+    pub(crate) target: ArchiveTarget,
+    pub(crate) request: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReopenRequest<'a> {
+    pub(crate) created: &'a str,
+    pub(crate) revision: &'a str,
+    pub(crate) fences: &'a [ReopenFence],
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReopenVersion {
+    pub(crate) created: String,
+    pub(crate) revision: String,
+}
+
+/// Reads one index snapshot for a later owner-checked reopen.
+pub(crate) async fn reopen_version(session_id: &str) -> Result<Option<ReopenVersion>> {
+    reopen_version_in(&read_index().await?, session_id)
+}
+
+fn reopen_version_in(sessions: &[SessionIndexItem], session_id: &str) -> Result<Option<ReopenVersion>> {
+    use sha2::{Digest, Sha256};
+
+    let Some(root) = sessions.iter().find(|item| item.session_id == session_id) else { return Ok(None) };
+    let children: HashSet<_> = hidden_descendants_in(sessions, session_id).into_iter().collect();
+    let mut rows: Vec<_> = sessions.iter().filter(|item| children.contains(&item.session_id)).collect();
+    rows.sort_unstable_by_key(|item| &item.session_id);
+    let state: Vec<_> = std::iter::once(root).chain(rows).map(|item| {
+        (&item.session_id, &item.created, item.archived, item.unknown.get(ARCHIVE_REVISION), item.unknown.get(REOPEN_GENERATION))
+    }).collect();
+    let revision = Sha256::digest(serde_json::to_vec(&state)?).iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(Some(ReopenVersion { created: root.created.clone(), revision }))
+}
+
+impl ReopenRequest<'_> {
+    /// Rejects a stale decision before it changes the root or its hidden tasks.
+    pub(crate) fn check(&self, current: Option<ReopenVersion>) -> Result<()> {
+        anyhow::ensure!(current.is_some_and(|current| current.created == self.created && current.revision == self.revision),
+            "The session or its hidden tasks changed before reopen. Try again.");
+        Ok(())
+    }
+}
+
+/// Check this before detaching children in preparation for an archive.
+pub(crate) async fn check_archive_allowed(session_id: &str, archived: Option<bool>) -> Result<()> {
     if archived == Some(true) {
         if let Some(item) = get_session_index_item(session_id).await?.filter(|i| !i.archived) {
             if let Some(bot) = crate::bots::chat_bot(&item).await {
-                bail!("session {session_id} is {}'s chat, and a bot's chat is never settled. Settle its tasks instead, or delete the bot", bot.name);
+                return Err(BotChatArchiveRefused { session_id: session_id.into(), bot: bot.name }.into());
             }
         }
     }
-    let written = update_item(session_id, |item| {
-        // Collected here and reported after the write, so a failed write reports
-        // nothing. Only a flag that actually *changed* is an action: the frontend
-        // sends the value it wants rather than a toggle, so setting `pinned: true`
-        // on an already-pinned session is a no-op and not somebody pinning it.
-        let mut actions: Vec<&'static str> = Vec::new();
+    Ok(())
+}
 
-        if let Some(v) = archived {
-            if item.archived != v {
-                actions.push(if v { "settle" } else { "unsettle" });
-            }
-            item.archived = v;
-        }
-        if let Some(v) = pinned {
-            if item.pinned != v {
-                actions.push(if v { "pin" } else { "unpin" });
-            }
-            item.pinned = v;
-        }
-        if let Some(v) = hidden {
-            item.hidden = v;
-        }
-        if let Some(v) = aside {
-            if item.aside != v {
-                actions.push(if v { "set_aside" } else { "unset_aside" });
-            }
-            item.aside = v;
-            // The sidebar also reads three untouched days as set aside, so taking
-            // one back has to restart that clock or it would stay where it was.
-            if !v {
-                item.modified = now_rfc3339();
-            }
-        }
-
-        // `modified` is otherwise left alone: it orders the list, and flipping a
-        // flag would jump the session to the top of it.
-        (actions, item.clone())
-    })
-    .await?;
-    let Some((actions, updated)) = written else {
+/// Commit the flags, the cascade, and its replay plan as one index replacement.
+pub(crate) async fn write_session_flags(
+    session_id: &str,
+    archived: Option<bool>,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    aside: Option<bool>,
+    cascade: FlagCascade,
+    archive_request: Option<ArchiveRequest<'_>>,
+    reopen: Option<ReopenRequest<'_>>,
+) -> Result<Option<FlagWrite>> {
+    let guard = INDEX_LOCK.lock().await;
+    let mut sessions = read_index().await?;
+    let Some(root) = sessions.iter().position(|item| item.session_id == session_id) else {
         return Ok(None);
     };
+    if let Some(reopen) = reopen {
+        reopen.check(reopen_version_in(&sessions, session_id)?)?;
+    }
+    let item = &mut sessions[root];
+    let capture_checkout = archive_request.is_some_and(|request| request.remove_worktree)
+        && archived == Some(true) && !item.archived && !item.worktree_removed;
+    // Report actual flag changes only after the write has landed.
+    let mut actions = Vec::new();
 
-    // The reader's own vocabulary, not the field's: the row says Settle where
-    // the index says `archived`, and the question being asked of this number is
-    // about the button.
+    if let Some(v) = archived {
+        if item.archived != v {
+            actions.push(if v { "settle" } else { "unsettle" });
+        }
+        set_archived_in(item, v).await?;
+    }
+    if let Some(v) = pinned {
+        if item.pinned != v {
+            actions.push(if v { "pin" } else { "unpin" });
+        }
+        item.pinned = v;
+    }
+    if let Some(v) = hidden {
+        item.hidden = v;
+    }
+    if let Some(v) = aside {
+        if item.aside != v {
+            actions.push(if v { "set_aside" } else { "unset_aside" });
+        }
+        item.aside = v;
+        // Bringing it back restarts the clock that can set it aside again.
+        if !v {
+            item.modified = now_rfc3339();
+        }
+    }
+
+    let mut targets = vec![ArchiveTarget::from(&*item)];
+    let mut detached = Vec::new();
+    let adopted = match (archived, cascade) {
+        (Some(archived), FlagCascade::Hidden(keep)) => {
+            let keep: HashSet<_> = keep.iter().map(|target| (&target.id, &target.created)).collect();
+            let leaving: HashSet<_> = left_behind_in(&sessions, session_id, |item| {
+                keep.contains(&(&item.session_id, &item.created))
+            }).into_iter().collect();
+            for child in sessions.iter_mut().filter(|item| leaving.contains(&item.session_id)) {
+                detach_in(child);
+                child.unknown.insert(PENDING_REPORT_DETACH.into(), Value::Bool(true));
+                detached.push(ArchiveTarget::from(&*child));
+            }
+            let ids: HashSet<_> = hidden_descendants_in(&sessions, session_id).into_iter().collect();
+            for child in sessions.iter_mut().filter(|item| ids.contains(&item.session_id)) {
+                set_archived_in(child, archived).await?;
+                targets.push(ArchiveTarget::from(&*child));
+            }
+            Vec::new()
+        }
+        (Some(_), FlagCascade::Adopt) => readopt_in(&mut sessions, session_id, None),
+        _ => Vec::new(),
+    };
+    if let Some(reopen) = reopen {
+        // The same index write selects the cascade and fences its exact generations.
+        for fence in reopen.fences.iter().filter(|fence| targets.contains(&fence.target)) {
+            let item = sessions.iter_mut().find(|item| item.session_id == fence.target.id).unwrap();
+            Uuid::parse_str(&fence.request).context("Invalid held action identifier")?;
+            if recorded_archive(item, &fence.request)?.is_none() {
+                push_archive_receipt(item, Value::String(fence.request.clone()));
+            }
+        }
+    }
+    if let Some(request) = archive_request {
+        let receipt = serde_json::to_value(ArchiveReceipt::Pending {
+            request: request.id.to_owned(), targets: targets.clone(), detached: detached.clone(),
+        })?;
+        push_archive_receipt(&mut sessions[root], receipt);
+        let mut state = serde_json::json!({ "request": request.id, "checkout": HeldMergeCheckout::Ready });
+        if capture_checkout {
+            if let Some(original) = CheckoutIdentity::capture(&sessions[root]).await {
+                if let Ok(original) = serde_json::to_value(original) {
+                    state["original"] = original;
+                }
+            }
+        }
+        sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);
+        if request.remove_worktree && sessions[root].worktree_name.is_some() && !sessions[root].worktree_removed {
+            record_preserved_merge(&mut sessions[root], request.id).await?;
+        }
+    }
+    let item = sessions[root].clone();
+    write_session_index(sessions).await?;
+    drop(guard);
     for action in actions {
         crate::analytics::feature_used(action);
     }
+    Ok(Some(FlagWrite { item, targets, adopted, detached }))
+}
 
-    Ok(Some(updated))
+async fn set_archived_in(item: &mut SessionIndexItem, archived: bool) -> Result<()> {
+    let relocate = held_merge_checkout_needs_relocation(item).await?;
+    if relocate || merge_checkout_preserved(item) {
+        remember_merge_path(item).await?;
+    }
+    if relocate {
+        retain_preserved_merges(std::slice::from_ref(item)).await?;
+        relocate_to_project(item);
+    }
+    item.unknown.remove(CURRENT_HELD_ARCHIVE);
+    if archived {
+        item.unknown.insert(ARCHIVE_REVISION.into(), Value::String(Uuid::new_v4().to_string()));
+    } else if item.archived {
+        item.unknown.insert(REOPEN_GENERATION.into(), Value::String(Uuid::new_v4().to_string()));
+    }
+    item.archived = archived;
+    Ok(())
 }
 
 /// Records an issue against a session, answering with the list as written.
@@ -1825,40 +2496,374 @@ pub async fn restore_session_pr(session_id: &str, url: &str) -> Result<Vec<Dismi
     .with_context(|| format!("no such session: {session_id}"))
 }
 
-/// Drops one session from the index and deletes its `.jsonl` log. Returns
-/// whether the index held it — a `false` still means the log was removed if one
-/// was there, so an orphaned log can't outlive the entry that named it.
-///
-/// Index first: a log with no entry is invisible, an entry with no log reads
-/// back as a session with no events. Only one of those is a lie the UI shows.
-pub async fn delete_session(session_id: &str) -> Result<bool> {
-    crate::secrets::forget(session_id).await;
-    crate::browser_ask::forget(session_id).await;
-    crate::cloud_held::forget(session_id).await;
-    crate::session::forget_queue(session_id);
-    let existed = {
-        let _guard = INDEX_LOCK.lock().await;
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DeletePlan {
+    keeps_children: bool,
+    targets: Vec<DeleteTarget>,
+}
 
-        let mut sessions = read_index().await?;
-        let before = sessions.len();
-        sessions.retain(|i| i.session_id != session_id);
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct DeleteTarget {
+    session: ArchiveTarget,
+    archived: bool,
+    reopened: Option<String>,
+}
 
-        if sessions.len() == before {
-            false
-        } else {
-            write_session_index(sessions).await?;
-            true
-        }
-    };
-
-    let path = get_session_path(session_id).await?;
-    match fs::remove_file(&path).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("failed to delete session log"),
+impl DeletePlan {
+    /// The guarded root first, followed by the exact hidden descendants.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.targets.iter().map(|target| target.session.id.as_str())
     }
 
-    Ok(existed)
+    fn check(&self, sessions: &[SessionIndexItem]) -> Result<()> {
+        let root = &self.targets.first().context("empty delete plan")?.session.id;
+        if delete_plan_in(sessions, root, self.keeps_children).as_ref() != Some(self) {
+            return Err(DeleteTargetChanged.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DeleteTargetChanged;
+
+impl std::fmt::Display for DeleteTargetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The session or its hidden tasks changed before deletion. Review them and try again.")
+    }
+}
+
+impl std::error::Error for DeleteTargetChanged {}
+
+fn delete_plan_in(sessions: &[SessionIndexItem], root: &str, keeps_children: bool) -> Option<DeletePlan> {
+    let parent = sessions.iter().find(|item| item.session_id == root)?;
+    let children: HashSet<_> = if keeps_children { HashSet::new() } else {
+        hidden_descendants_in(sessions, root).into_iter().collect()
+    };
+    let mut rows: Vec<_> = sessions.iter().filter(|item| children.contains(&item.session_id)).collect();
+    rows.sort_unstable_by_key(|item| &item.session_id);
+    let targets = std::iter::once(parent).chain(rows).map(|item| DeleteTarget {
+        session: ArchiveTarget::from(item),
+        archived: item.archived,
+        reopened: item.unknown.get(REOPEN_GENERATION).and_then(Value::as_str).map(str::to_owned),
+    }).collect();
+    Some(DeletePlan { keeps_children, targets })
+}
+
+/// Records the exact generations in a held delete before shutdown. A replay
+/// must not capture new descendants or sessions reopened after that attempt.
+pub(crate) async fn prepare_delete(root: &str, keeps_children: bool, request: Option<&str>) -> Result<Option<DeletePlan>> {
+    let _guard = INDEX_LOCK.lock().await;
+    let mut sessions = read_index().await?;
+    let Some(plan) = delete_plan_in(&sessions, root, keeps_children) else { return Ok(None) };
+    if let Some(request) = request {
+        let item = sessions.iter_mut().find(|item| item.session_id == root).unwrap();
+        if let Some(receipt) = item.unknown.get(HELD_DELETES).and_then(|receipts| receipts.get(request)) {
+            let recorded: DeletePlan = serde_json::from_value(receipt.clone())?;
+            if plan != recorded {
+                return Err(DeleteTargetChanged.into());
+            }
+            return Ok(Some(recorded));
+        }
+        let mut receipts = item.unknown.get(HELD_DELETES).and_then(Value::as_object).cloned().unwrap_or_default();
+        receipts.insert(request.to_owned(), serde_json::to_value(&plan)?);
+        item.unknown.insert(HELD_DELETES.into(), Value::Object(receipts));
+        write_session_index(sessions).await?;
+    }
+    Ok(Some(plan))
+}
+
+/// Validates the plan after acquiring all target lifecycle locks.
+pub(crate) async fn check_delete(plan: &DeletePlan) -> Result<()> {
+    plan.check(&read_index().await?)
+}
+
+pub(crate) struct DeletedRows {
+    pub(crate) rows: Vec<SessionIndexItem>,
+    pub(crate) adopted: Vec<String>,
+    pub(crate) cleanup_warning: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct DeleteCleanup {
+    pub(crate) root: ArchiveTarget,
+    pub(crate) target: ArchiveTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adopt_to: Option<ArchiveTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<DeleteReceipt>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PreparedDelete {
+    index: IndexStamp,
+    cleanup: Vec<DeleteCleanup>,
+    // An earlier prepare journal stored the receipt alongside its jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<DeleteReceipt>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DeleteReceipt {
+    #[serde(flatten)]
+    commit: DeleteCommit,
+    cleanup_warning: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct DeleteCommit {
+    target: ArchiveTarget,
+    request: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct CommittedDeleteReceiptPending(anyhow::Error);
+
+impl std::fmt::Display for CommittedDeleteReceiptPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The Delete committed, but its receipt is unavailable: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for CommittedDeleteReceiptPending {}
+
+async fn delete_commits(dir: &Path) -> Result<Vec<DeleteCommit>> {
+    read_json(&dir.join("delete-commits.json")).await
+}
+
+async fn retain_delete_receipt(dir: &Path, receipt: DeleteReceipt) -> Result<()> {
+    let commit = receipt.commit.clone();
+    let path = dir.join("delete-receipts.json");
+    let mut receipts: Vec<DeleteReceipt> = read_json(&path).await?;
+    if !receipts.iter().any(|saved| saved.commit == commit) {
+        receipts.push(receipt);
+        write_private_atomic(&path, &serde_json::to_vec(&receipts)?)?;
+    }
+    // Keep independent proof before retiring the job that held the receipt.
+    let mut commits = delete_commits(dir).await?;
+    if !commits.contains(&commit) {
+        commits.push(commit);
+        write_private_atomic(&dir.join("delete-commits.json"), &serde_json::to_vec(&commits)?)?;
+    }
+    Ok(())
+}
+
+impl DeleteCommit {
+    fn matches(&self, target: &ArchiveTarget, request: &str) -> bool {
+        self.target == *target && self.request == request
+    }
+}
+
+async fn read_delete_jobs(path: &Path) -> Result<HashMap<ArchiveTarget, DeleteCleanup>> {
+    // Older ledgers used only the session ID as their JSON key.
+    let records: HashMap<String, DeleteCleanup> = read_json(path).await?;
+    let mut jobs = HashMap::new();
+    for job in records.into_values() {
+        if jobs.insert(job.target.clone(), job).is_some() {
+            bail!("duplicate session generation in delete cleanup ledger");
+        }
+    }
+    Ok(jobs)
+}
+
+fn write_delete_jobs(path: &Path, jobs: &HashMap<ArchiveTarget, DeleteCleanup>) -> Result<()> {
+    let records: HashMap<_, _> = jobs.iter().map(|(target, job)| {
+        (format!("{}:{}{}", target.id.len(), target.id, target.created), job)
+    }).collect();
+    write_private_atomic(path, &serde_json::to_vec(&records)?)?;
+    Ok(())
+}
+
+/// Publish intents only if the prepared index actually replaced the index file.
+async fn publish_delete_cleanup(index: &Path) -> Result<()> {
+    let path = index.with_file_name("delete-prepared.json");
+    let bytes = match fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut prepared: PreparedDelete = serde_json::from_slice(&bytes)?;
+    let stamp = IndexStamp::at(index).await.context("could not verify the session index for delete recovery")?;
+    if stamp == prepared.index {
+        let committed = index.with_file_name("delete-cleanup.json");
+        let mut jobs = read_delete_jobs(&committed).await?;
+        if let Some(receipt) = prepared.receipt {
+            let root = prepared.cleanup.iter_mut().find(|job| job.target == receipt.commit.target)
+                .context("the prepared Delete receipt has no matching cleanup job")?;
+            root.receipt = Some(receipt);
+        }
+        for job in prepared.cleanup {
+            // A replay of the prepared file must preserve any route already advanced.
+            match jobs.entry(job.target.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if entry.get().receipt.is_none() {
+                        entry.get_mut().receipt = job.receipt;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(job); }
+            }
+        }
+        write_delete_jobs(&committed, &jobs)?;
+    }
+    fs::remove_file(&path).await?;
+    Ok(())
+}
+
+/// Reads the outcome even after the row and its artifact jobs are gone.
+pub(crate) async fn recorded_delete_warning(target: &ArchiveTarget, request: &str) -> Result<Option<String>> {
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    publish_delete_cleanup(&dir.join("index.json")).await?;
+    let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
+    if let Some(receipt) = jobs.get(target).and_then(|job| job.receipt.as_ref()).filter(|receipt| receipt.commit.matches(target, request)) {
+        return Ok(receipt.cleanup_warning.clone());
+    }
+    let receipts = read_json::<Vec<DeleteReceipt>>(&dir.join("delete-receipts.json")).await;
+    if let Ok(receipts) = &receipts {
+        if let Some(receipt) = receipts.iter().find(|receipt| receipt.commit.matches(target, request)) {
+            return Ok(receipt.cleanup_warning.clone());
+        }
+    }
+    if delete_commits(&dir).await?.iter().any(|commit| commit.matches(target, request)) {
+        let error = receipts.err().unwrap_or_else(|| anyhow::anyhow!("the recorded receipt is missing"));
+        return Err(CommittedDeleteReceiptPending(error).into());
+    }
+    receipts.map(|_| None)
+}
+
+/// Loads the committed cleanup records, including the last index rename after a restart.
+pub(crate) async fn delete_cleanups() -> Result<Vec<DeleteCleanup>> {
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    publish_delete_cleanup(&dir.join("index.json")).await?;
+    let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
+    Ok(jobs.into_values().collect())
+}
+
+/// Pins the report destination until the caller commits its tracking update.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) async fn with_deleted_report_route<F>(from: &ArchiveTarget, adopt: impl FnOnce(Option<ArchiveTarget>, bool) -> F) -> Result<bool>
+where
+    F: std::future::Future<Output = Result<bool>>,
+{
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    publish_delete_cleanup(&dir.join("index.json")).await?;
+    let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
+    let items = read_index().await?;
+    let legacy_unambiguous = !items.iter().any(|row| row.session_id == from.id)
+        && jobs.keys().filter(|target| target.id == from.id).take(2).count() == 1;
+
+    let mut current = from;
+    let mut visited = HashSet::new();
+    while let Some(job) = jobs.get(current) {
+        let Some(next) = &job.adopt_to else { return adopt(None, legacy_unambiguous).await };
+        if !visited.insert(current) {
+            break;
+        }
+        if items.iter().any(|row| row.session_id == next.id && row.created == next.created) {
+            return adopt(Some(next.clone()), legacy_unambiguous).await;
+        }
+        current = next;
+    }
+    bail!("the recorded report destination is unavailable")
+}
+
+/// Removes only the completed record, never a newer deletion of the same id.
+pub(crate) async fn complete_delete_cleanup(target: &ArchiveTarget) -> Result<()> {
+    let _guard = INDEX_LOCK.lock().await;
+    let dir = get_sessions_dir().await?;
+    publish_delete_cleanup(&dir.join("index.json")).await?;
+    let path = dir.join("delete-cleanup.json");
+    let mut jobs = read_delete_jobs(&path).await?;
+    if let Some(completed) = jobs.remove(target) {
+        // Leave the receipt on the committed job until it has a durable home.
+        if let Some(receipt) = completed.receipt {
+            retain_delete_receipt(&dir, receipt).await?;
+        }
+        for job in jobs.values_mut().filter(|job| job.adopt_to.as_ref() == Some(target)) {
+            job.adopt_to.clone_from(&completed.adopt_to);
+        }
+        write_delete_jobs(&path, &jobs)?;
+    }
+    Ok(())
+}
+
+impl DeleteCleanup {
+    /// Checks whether artifacts keyed by ID are unclaimed. `None` means the job already completed.
+    pub(crate) async fn artifacts_unclaimed(&self) -> Result<Option<bool>> {
+        let _guard = INDEX_LOCK.lock().await;
+        let dir = get_sessions_dir().await?;
+        let path = dir.join("index.json");
+        publish_delete_cleanup(&path).await?;
+        let jobs = read_delete_jobs(&dir.join("delete-cleanup.json")).await?;
+        if !jobs.contains_key(&self.target) {
+            return Ok(None);
+        }
+        let items: Vec<SessionIndexItem> = serde_json::from_slice(&fs::read(path).await?)?;
+        Ok(Some(!items.iter().any(|item| item.session_id == self.target.id)))
+    }
+}
+
+/// Removes every verified row and adopts surviving tasks in one index write.
+pub(crate) async fn commit_delete(root: &str, plan: &DeletePlan, request: Option<&str>) -> Result<DeletedRows> {
+    let _guard = INDEX_LOCK.lock().await;
+    let mut sessions = read_index().await?;
+    plan.check(&sessions)?;
+    let (adopted, adopt_to) = if plan.keeps_children {
+        let root_item = sessions.iter().find(|item| item.session_id == root).unwrap();
+        let above = tree_parent_in(&sessions, root_item).and_then(|item| live_from_in(&sessions, item, Some(root)))
+            .map(ArchiveTarget::from);
+        (readopt_in(&mut sessions, root, Some(root)), above)
+    } else {
+        (Vec::new(), None)
+    };
+    let ids: HashSet<_> = plan.ids().collect();
+    let (mut rows, remaining): (Vec<_>, _) = sessions.into_iter().partition(|item| ids.contains(item.session_id.as_str()));
+    for row in &mut rows {
+        if preserved_merge_path(row).is_none() && held_merge_checkout_needs_relocation(row).await? {
+            remember_merge_path(row).await?;
+        }
+    }
+    retain_preserved_merges(&rows).await?;
+    let root = plan.targets[0].session.clone();
+    let cleanup_warning = (request.is_some() && rows.iter().any(|row| !row.worktree_removed && row.worktree_name.is_some()))
+        .then(|| "The session was deleted. Worktree cleanup was skipped because checkout ownership could not be verified for this deferred request.".into());
+    let receipt = request.map(|request| DeleteReceipt {
+        commit: DeleteCommit { target: root.clone(), request: request.into() },
+        cleanup_warning: cleanup_warning.clone(),
+    });
+    let cleanup = rows.iter().map(|row| {
+        let target = ArchiveTarget::from(row);
+        let is_root = target == root;
+        DeleteCleanup {
+            root: root.clone(),
+            target,
+            adopt_to: if is_root { adopt_to.clone() } else { None },
+            receipt: if is_root { receipt.clone() } else { None },
+        }
+    }).collect();
+    write_index_with_cleanup(remaining, Some(cleanup)).await?;
+    Ok(DeletedRows { rows, adopted, cleanup_warning })
+}
+
+/// Drops a deleted generation's event log under its lifecycle lock.
+pub(crate) async fn delete_session_log(session_id: &str) -> Result<()> {
+    let path = get_session_path(session_id).await?;
+    match fs::remove_file(&path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("failed to delete session log"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn remove_session_fixture(session_id: &str) -> Result<()> {
+    let _guard = INDEX_LOCK.lock().await;
+    let mut rows = read_index().await?;
+    rows.retain(|row| row.session_id != session_id);
+    write_session_index(rows).await?;
+    delete_session_log(session_id).await
 }
 
 /// Sets one entry's status. Returns the entry as written, or `None` if the id
@@ -1986,14 +2991,18 @@ pub async fn relocate_session_to_project(
     session_id: &str,
 ) -> Result<Option<SessionIndexItem>> {
     update_item(session_id, |item| {
-        let root = project_root_of(&item.project_path).to_string();
-        item.project_path = root.clone();
-        item.cwd = root;
-        item.worktree_name = None;
-        item.worktree_removed = true;
+        relocate_to_project(item);
         item.clone()
     })
     .await
+}
+
+fn relocate_to_project(item: &mut SessionIndexItem) {
+    let root = project_root_of(&item.project_path).to_string();
+    item.project_path = root.clone();
+    item.cwd = root;
+    item.worktree_name = None;
+    item.worktree_removed = true;
 }
 
 /// Marks the sessions whose worktree was deleted before the index recorded it.
@@ -2337,9 +3346,19 @@ fn decode_effort(item: &mut SessionIndexItem) {
 /// Caller must hold `INDEX_LOCK`: this rewrites the whole file, so a concurrent
 /// writer would drop the other's entry.
 async fn write_session_index(sessions: Vec<SessionIndexItem>) -> Result<()> {
+    write_index_with_cleanup(sessions, None).await
+}
+
+async fn write_index_with_cleanup(sessions: Vec<SessionIndexItem>, cleanup: Option<Vec<DeleteCleanup>>) -> Result<()> {
+    let _admission = if sessions.iter().any(|row| !row.archived) {
+        Some(crate::cloud_retirement::admit().await?)
+    } else {
+        None
+    };
     let path = get_sessions_dir().await?.join("index.json");
+    publish_delete_cleanup(&path).await?;
     let encoded: Vec<SessionIndexItem> = sessions.iter().map(encode_effort).collect();
-    let stamp = write_atomic_stamped(&path, serde_json::to_string(&encoded)?).await?;
+    let stamp = write_atomic_stamped(&path, serde_json::to_string(&encoded)?, cleanup).await?;
     // What was just written is what the next read would parse back.
     *INDEX_CACHE.lock().unwrap() = stamp.map(|stamp| (stamp, Arc::new(sessions)));
     Ok(())

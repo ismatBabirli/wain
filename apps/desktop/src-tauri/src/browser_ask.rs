@@ -471,15 +471,17 @@ async fn send_decline(task: &SecretTask) -> Result<bool, String> {
 /// asks it no longer reports, with the line for one answered there (the
 /// reader's Done on the task's browser) and silently otherwise.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[BotAsk], answered_there: &[BotAnswered], app: &Sink) {
+pub async fn close_vanished(saved: &crate::machines::Saved, asks: &[BotAsk], answered_there: &[BotAnswered], deferred: &[&str], app: &Sink) {
     let reported = |id: &str| asks.iter().any(|a| a.request_id == id);
-    SENT.lock().unwrap().retain(|(m, r)| *m != saved.id || reported(r));
+    if deferred.is_empty() {
+        SENT.lock().unwrap().retain(|(m, r)| *m != saved.id || reported(r));
+    }
     let _held = LOCK.lock().await;
     let Ok(mut open) = read_pending().await else { return };
     let before = open.len();
     let mut kept = Vec::with_capacity(open.len());
     for event in open.drain(..) {
-        let vanished = card_of(&event).and_then(|c| c.task).filter(|t| t.machine_id == saved.id && !reported(&t.request_id));
+        let vanished = card_of(&event).and_then(|c| c.task).filter(|t| t.machine_id == saved.id && !deferred.contains(&t.session_id.as_str()) && !reported(&t.request_id));
         if let Some(task) = vanished {
             let outcome = answered_there
                 .iter()

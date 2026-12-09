@@ -32,10 +32,12 @@ import { instaboxProvider } from "./instabox.ts";
 import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
 import {
+  botTaskRetirement,
   deleteMachine,
   dropBotTask,
   listMachines,
   machineAlive,
+  machineRetirement,
   orgBots,
   resizeMachine,
   resumeMachine,
@@ -47,6 +49,7 @@ import {
   wakeFunded,
 } from "./machines.ts";
 import { isSize } from "./meter.ts";
+import { Refused } from "./refused.ts";
 import {
   addProject,
   cancelBuild,
@@ -150,6 +153,31 @@ export const resizeRoute = userRoute<{ id: string }>(async (req, cloud, userId, 
 );
 
 export const deleteRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) => deleteMachine(cloud, userId, id, req.headers));
+export const retirementRoute = userRoute<{ id: string }>((_req, cloud, userId, { id }) => machineRetirement(cloud, userId, id));
+
+const validProviderId = (id: unknown): id is string => typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id);
+
+function requiredProviderId(id: unknown): string {
+  if (!validProviderId(id)) throw new Refused(400, "invalid_provider_id", "A valid Cloud provider identity is required.");
+  return id;
+}
+
+const retirementSupport = () => ({ boundRetirement: true });
+
+/// Read-only capability check, deliberately distinct from retiring or checking a claim.
+export const retirementSupportRoute = userRoute<{ id: string }>(async (req) => {
+  requiredProviderId((await body(req))?.providerId);
+  return retirementSupport();
+});
+
+/// Automatic Delete uses a route that requires the exact reserved provider machine.
+export const retireReservedRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) =>
+  deleteMachine(cloud, userId, id, req.headers, requiredProviderId((await body(req))?.providerId)),
+);
+
+export const reservedRetirementRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) =>
+  machineRetirement(cloud, userId, id, requiredProviderId((await body(req))?.providerId)),
+);
 
 /// Settings → Cloud → Bots for one org (#258).
 export const botsRoute = userRoute<{ org: string }>((_req, cloud, userId, { org }) => orgBots(cloud, userId, org));
@@ -182,6 +210,29 @@ export const botWakeRoute = machineRoute(cloudFromEnv, async (cloud, row, body, 
 export const botDropRoute = machineRoute(cloudFromEnv, async (cloud, row, body) => {
   await dropBotTask(cloud, row, body.id);
   return new Response(null, { status: 204 });
+});
+
+export const botTaskRetirementRoute = machineRoute(cloudFromEnv, async (cloud, row, body) =>
+  Response.json(await botTaskRetirement(cloud, row, body.id)),
+);
+
+/// The bot authenticates itself, and the provider ID selects its reserved task machine.
+export const botRetireReservedRoute = machineRoute(cloudFromEnv, async (cloud, row, body) => {
+  if (!validProviderId(body.providerId)) return error(400, "invalid_provider_id");
+  await dropBotTask(cloud, row, body.id, body.providerId);
+  return new Response(null, { status: 204 });
+});
+
+export const botReservedRetirementRoute = machineRoute(cloudFromEnv, async (cloud, row, body) => {
+  if (!validProviderId(body.providerId)) return error(400, "invalid_provider_id");
+  return Response.json(await botTaskRetirement(cloud, row, body.id, body.providerId));
+});
+
+/// The bot checks the same capability before fencing any owner, including itself.
+export const botRetirementSupportRoute = machineRoute(cloudFromEnv, async (_cloud, bot, body) => {
+  if (bot.kind !== "bot") return error(403, "not_a_bot");
+  requiredProviderId(body.providerId);
+  return Response.json(retirementSupport());
 });
 
 /// A bot's machine whose bot was deleted on it deletes itself (#258).

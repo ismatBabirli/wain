@@ -231,6 +231,7 @@ export const APP_COMMANDS = new Set([
   "extend_boat",
   "cloud_info",
   "drop_cloud_machine",
+  "retire_cloud_machine",
   "save_cloud_transcript",
   "cloud_transcript",
   "paste_attachments",

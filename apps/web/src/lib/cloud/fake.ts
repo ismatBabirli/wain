@@ -16,6 +16,8 @@ export function fakeProvider(plan: Plan) {
   const calls: Call[] = [];
   let n = 0;
   let failure: ProviderError | null = null;
+  const snapshotByName = new Map<string, string>();
+  const snapshotRequests = new Map<string, string>();
   let offered: Spec[] | null = null;
   let onExec: ExecHandler = () => ({ exitCode: 0, stdout: "", stderr: "" });
 
@@ -44,12 +46,25 @@ export function fakeProvider(plan: Plan) {
     },
 
     async get(id) {
+      const result = await provider.lookup(id);
+      return result.kind === "managed" ? result.machine : null;
+    },
+
+    async lookup(id) {
       enter("get", undefined, id);
       const m = held.get(id);
-      return m ? view(m) : null;
+      return m ? { kind: "managed", machine: view(m) } : { kind: "absent" };
     },
 
     async create(files, tag, options = {}) {
+      if (options.restore) {
+        const m = [...held.values()].find((m) => m.tag === tag);
+        if (m && (!options.restore.providerId || options.restore.providerId === m.id)) {
+          enter("restoreReplay", m.id, tag);
+          return view(m);
+        }
+        if (options.restore.providerId) throw new ProviderError(409, "restore_owner_changed", "The restore owner changed.");
+      }
       enter("create", undefined, files);
       if (options.image && !images.has(options.image)) throw new ProviderError(404, "image_not_found", `no image ${options.image}`);
       n++;
@@ -102,8 +117,18 @@ export function fakeProvider(plan: Plan) {
       enter("keepAwake", m.id)!.awake++;
     },
 
-    async snapshot(m, name) {
+    async snapshot(m, name, requestId) {
       enter("snapshot", m.id, name);
+      if (requestId) {
+        if (!snapshotRequests.has(requestId)) {
+          const id = crypto.randomUUID();
+          snapshotRequests.set(requestId, id);
+          snapshotByName.set(name, id);
+          images.add(name);
+        }
+        return saving.has(name) ? "saving" : "ready";
+      }
+      if (!images.has(name)) snapshotByName.set(name, crypto.randomUUID());
       images.add(name);
       return saving.has(name) ? "saving" : "ready";
     },
@@ -116,6 +141,25 @@ export function fakeProvider(plan: Plan) {
     async deleteSnapshot(name) {
       enter("deleteSnapshot", undefined, name);
       images.delete(name);
+      snapshotByName.delete(name);
+    },
+
+    async snapshotIds(name) {
+      enter("snapshotIds", undefined, name);
+      if (!images.has(name)) return [];
+      const id = snapshotByName.get(name) ?? crypto.randomUUID();
+      snapshotByName.set(name, id);
+      return [id];
+    },
+
+    async deleteSnapshotById(id) {
+      enter("deleteSnapshotById", undefined, id);
+      for (const [name, snapshot] of snapshotByName) {
+        if (snapshot === id) {
+          images.delete(name);
+          snapshotByName.delete(name);
+        }
+      }
     },
 
     async resizeDisk(m, gib) {

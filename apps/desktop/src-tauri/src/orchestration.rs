@@ -674,24 +674,6 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     if let Request::SetAside(aside) = request {
         return elsewhere::set_aside(machine, aside, app).await;
     }
-    // Read before the send, since a flush landing during it empties the file.
-    let held_at_send = match &request {
-        Request::SendMessage(send) => crate::held_flags::list().await.into_iter().find(|h| h.session_id == send.session_id),
-        _ => None,
-    };
-    // A settle held behind a merge goes before the message, never after it:
-    // landing later, it would stop the turn the message starts. Not put back
-    // on a failed send, since a lost reply can hide a message that arrived;
-    // a task left unsettled is the cheaper mistake.
-    let held_at_send = match held_at_send {
-        Some(held) if held.archived == Some(true) => {
-            if crate::held_flags::unhold(&held.session_id).await?.is_some() {
-                crate::held_flags::announce(app, Vec::new()).await;
-            }
-            None
-        }
-        other => other,
-    };
     if machine == elsewhere::CLOUD {
         if let Request::CreateBot(create) = request {
             return elsewhere::create_cloud_bot(create, cloud).await;
@@ -707,9 +689,17 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         bail!("--size and --org take --machine cloud or --machine boat");
     }
     // Machines this server made on Wain Cloud go with what they were for.
-    let ends = matches!(request, Request::RemoveBot(_) | Request::SettleSession(_));
+    let settles = match &request {
+        Request::SettleSession(settle) if settle.settled => Some((settle.session_id.clone(), settle.delete_worktree)),
+        _ => None,
+    };
+    let removes_bot = matches!(request, Request::RemoveBot(_));
     let asks_bot = match &request {
         Request::SendToBot(send) if send.ask => Some(send.bot.clone()),
+        _ => None,
+    };
+    let send_to = match &request {
+        Request::SendMessage(send) => Some(send.session_id.clone()),
         _ => None,
     };
     let mut forward = elsewhere::prepare(request).await?;
@@ -723,29 +713,43 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         false => None,
     };
     let machine = placed.as_deref().unwrap_or(machine);
-    let response = elsewhere::forward(machine, &forward).await;
+    if settles.is_some() && elsewhere::resume_retirement(machine).await? {
+        bail!("This Cloud machine has already retired.");
+    }
+    let (response, held_at_send) = match send_to {
+        Some(session_id) => {
+            let saved = crate::machines::on(machine).await.map_err(anyhow::Error::msg)?;
+            let (response, held) = crate::held_flags::send_with_held(
+                &saved, &session_id, app, elsewhere::forward_to(&saved, &forward),
+            ).await?;
+            (Ok(response), held)
+        }
+        None if let Some((_, remove_worktree)) = &settles => {
+            (elsewhere::forward_settlement(machine, &forward, *remove_worktree).await, None)
+        }
+        None => (elsewhere::forward(machine, &forward).await, None),
+    };
     // Its machine is the task's alone, so one that never got the task goes.
     // A lost reply proves nothing, so the machine is asked before it goes.
     if let Some(id) = &placed {
-        let unused = match &response {
-            Ok(Response::Created { .. }) => false,
-            Ok(_) => true,
-            Err(_) => elsewhere::holds_nothing(id).await,
-        };
-        if unused {
-            elsewhere::drop_cloud(id).await;
+        if !matches!(&response, Ok(Response::Created { .. })) {
+            elsewhere::drop_unused(id).await;
         }
     }
     let response = response?;
-    if ends {
-        elsewhere::drop_spent(machine).await;
+    if matches!((&response, &settles), (Response::Session { session }, Some((id, _))) if session.session_id == *id && !session.held)
+        || (removes_bot && matches!(response, Response::Bot { .. }))
+    {
+        if let Err(error) = elsewhere::drop_spent(machine).await {
+            eprintln!("[wain cloud] could not retire {machine}: {error:#}");
+        }
     }
     // The task's server keeps its reports, and this server holds the link to
     // collect them by; the other way round usually does not exist.
     if let (true, Some(caller), Response::Created { session, .. }) = (starts, &forward.caller, &response) {
         if caller.bot_tree {
             let saved = crate::machines::on(machine).await.map_err(anyhow::Error::msg)?;
-            crate::remote_reports::track(&saved.id, &session.session_id, &caller.session.session_id).await?;
+            crate::remote_reports::track(&saved.id, &session.session_id, &caller.session).await?;
         }
     }
     if let (Some(bot), Some(id), Some(from), Response::BotSent { .. }) =
@@ -762,15 +766,14 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
     // it must not stay put away. Dropped behind any flush writing it, and
     // undone there where that flush may have landed after the message.
     if let (Some(held), Response::Sent { .. }) = (held_at_send, &response) {
-        let released = crate::held_flags::release(&held.session_id, &held.at).await?;
+        let released = crate::held_flags::release(&held.session_id, &held.at, held.generation(), Some(&held.machine)).await?;
         if released == crate::held_flags::Released::Held {
             crate::held_flags::announce(app, Vec::new()).await;
         }
         // Only a flag the flush wrote: a newer choice, held or written
         // directly, is the reader's and stands.
         if held.aside == Some(true) && released == crate::held_flags::Released::Landed {
-            let back = elsewhere::prepare(Request::SetAside(SetAside { session_id: held.session_id, aside: false })).await?;
-            if let Err(e) = elsewhere::forward(machine, &back).await {
+            if let Err(e) = elsewhere::undo_held_aside(&held).await {
                 eprintln!("[held flags] could not bring back after a send: {e:#}");
             }
         }
@@ -983,12 +986,10 @@ pub(crate) mod elsewhere {
         }
     }
 
-    /// Whether machine `id` answers with no sessions at all. One that does not
-    /// answer may hold a task, so it counts as holding one.
-    pub async fn holds_nothing(id: &str) -> bool {
-        let Ok(saved) = machines::on(id).await else { return false };
-        let rows = machines::call(&saved, "list_session_index_items", json!({ "archived": false })).await;
-        matches!(rows, Ok(serde_json::Value::Array(rows)) if rows.is_empty())
+    pub(super) async fn drop_unused(id: &str) {
+        if let Err(error) = drop_spent(id).await {
+            eprintln!("[wain cloud] could not retire {id}: {error:#}");
+        }
     }
 
     /// A task's machine started from a bot's own Cloud machine: billed to the
@@ -1012,7 +1013,7 @@ pub(crate) mod elsewhere {
             }
         };
         if let Err(e) = machines::call(&saved, "clone_github_repo", json!({ "slug": slug })).await {
-            drop_saved(&saved).await;
+            drop_unused(&saved.id).await;
             bail!("couldn't clone {slug} onto its cloud machine: {e}");
         }
         Ok(saved.id)
@@ -1046,9 +1047,7 @@ pub(crate) mod elsewhere {
             return Ok(Response::Bot { bot });
         }
         // A lost reply proves nothing, so the machine is asked before it goes.
-        if matches!(answer, Ok(_)) || holds_no_bots(&saved).await {
-            drop_saved(&saved).await;
-        }
+        drop_unused(&saved.id).await;
         match answer {
             Err(e) => Err(e),
             Ok(other) => bail!("{} answered the new bot with {other:?}", saved.name),
@@ -1107,24 +1106,49 @@ pub(crate) mod elsewhere {
         Ok(())
     }
 
-    /// Whether `saved` answers with no bots on it. One that does not answer
-    /// may hold one, so it counts as holding one.
-    async fn holds_no_bots(saved: &machines::Saved) -> bool {
-        let bots = machines::call(saved, "list_bots", json!({})).await;
-        matches!(bots, Ok(serde_json::Value::Array(bots)) if bots.is_empty())
-    }
-
     /// After a bot's delete or a task's settle on `machine`: a Cloud machine
     /// this server made goes once nothing it was for is left. A bot's own
     /// machine also deletes itself, which covers a bot deleted elsewhere.
-    pub async fn drop_spent(machine: &str) {
-        let Ok(saved) = machines::on(machine).await else { return };
+    pub(crate) async fn drop_spent(machine: &str) -> Result<bool> {
+        retire_machine(machine, false).await
+    }
+
+    pub(super) async fn resume_retirement(machine: &str) -> Result<bool> {
+        retire_machine(machine, true).await
+    }
+
+    async fn retire_machine(machine: &str, resume_only: bool) -> Result<bool> {
+        let Ok(saved) = machines::on(machine).await else { return Ok(false) };
+        let Some(sandbox) = saved.cloud_machine.as_ref().or(saved.cloud.as_ref()) else { return Ok(false) };
+        let key = format!("{}:{sandbox}", saved.id);
+        if resume_only && !crate::cloud_retirement::retirement_pending(&key).await? {
+            return Ok(false);
+        }
         if saved.cloud_machine.is_none() {
-            return;
+            if let Some(connection) = crate::serve::host_connections().last() {
+                if let Some(answer) = crate::serve::host_call_on(
+                    *connection, "retire_cloud_machine", json!({ "id": saved.id, "resumeOnly": resume_only }), crate::cloud::READ * 2 + machines::SWEEP,
+                ).await {
+                    return Ok(serde_json::from_value(answer.map_err(|e| anyhow!(e.to_string()))?)?);
+                }
+            }
         }
-        if holds_no_bots(&saved).await && holds_nothing(&saved.id).await {
-            drop_saved(&saved).await;
+        let retired = crate::cloud_retirement::retire(&key, resume_only, |cmd, args| {
+            let saved = &saved;
+            async move { machines::call(saved, cmd, args).await.map_err(anyhow::Error::msg) }
+        }, |provider_id| async move {
+            crate::wain_cloud::registered_retirement(sandbox, &provider_id).await
+        }, |provider_id| async move {
+            crate::wain_cloud::drop_registered(sandbox, &provider_id).await
+        }, |provider_id| async move {
+            crate::wain_cloud::retirement_supported(Some(sandbox), &provider_id).await
+        }).await?;
+        if retired {
+            if let Err(e) = machines::remove(&saved.id).await {
+                eprintln!("[wain cloud] {}'s row stays: {e}", saved.name);
+            }
         }
+        Ok(retired)
     }
 
     /// Deletes the Cloud machine behind `saved` and its row.
@@ -1135,15 +1159,6 @@ pub(crate) mod elsewhere {
         if let Err(e) = machines::remove(&saved.id).await {
             eprintln!("[wain cloud] {}'s row stays: {e}", saved.name);
         }
-    }
-
-    /// Deletes cloud machine `id`, best effort: a machine left behind still
-    /// goes when the app settles what runs on it, or by hand in Settings.
-    pub async fn drop_cloud(id: &str) {
-        if let Some(saved) = machines::load().await.into_iter().find(|s| s.id == id && s.cloud_machine.is_some()) {
-            return drop_saved(&saved).await;
-        }
-        let _ = crate::serve::host_call("drop_cloud_machine", json!({ "id": id })).await;
     }
 
     /// Where a sweep for one session id landed.
@@ -1260,13 +1275,27 @@ pub(crate) mod elsewhere {
         forward_to(&machines::on(machine).await.map_err(anyhow::Error::msg)?, forward).await
     }
 
-    async fn forward_to(saved: &machines::Saved, forward: &Forward) -> Result<Response> {
+    pub(super) async fn forward_settlement(machine: &str, forward: &Forward, remove_worktree: bool) -> Result<Response> {
+        let saved = machines::on(machine).await.map_err(anyhow::Error::msg)?;
+        if !remove_worktree && saved.cloud.is_none() && saved.cloud_machine.is_none() {
+            return forward_to(&saved, forward).await;
+        }
+        let answer = machines::call_verified_settlement(&saved, serde_json::to_value(forward)?)
+            .await.map_err(anyhow::Error::msg)?;
+        forward_reply(&saved, answer)
+    }
+
+    pub(super) async fn forward_to(saved: &machines::Saved, forward: &Forward) -> Result<Response> {
         let answer = machines::call(&saved, "orchestrate", serde_json::to_value(forward)?).await.map_err(|e| {
             match e.starts_with("unknown command") {
                 true => anyhow!("{}'s Wain server is too old to take wain requests — update it", saved.name),
                 false => anyhow!(e),
             }
         })?;
+        forward_reply(saved, answer)
+    }
+
+    fn forward_reply(saved: &machines::Saved, answer: serde_json::Value) -> Result<Response> {
         let mut response: Response = serde_json::from_value(answer)?;
         let rows: Vec<&mut SessionSummary> = match &mut response {
             Response::Created { session, .. } | Response::Session { session } | Response::Model { session, .. } => {
@@ -1281,6 +1310,20 @@ pub(crate) mod elsewhere {
         Ok(response)
     }
 
+    /// Brings back the exact row changed by a flush during Send.
+    pub(super) async fn undo_held_aside(held: &crate::held_flags::Held) -> Result<()> {
+        let saved = machines::on(&held.machine).await.map_err(anyhow::Error::msg)?;
+        if let Some(created) = held.generation() {
+            machines::call(&saved, "set_held_session_aside", json!({
+                "sessionId": held.session_id, "created": created, "aside": false,
+            })).await.map_err(anyhow::Error::msg)?;
+        } else {
+            let back = prepare(Request::SetAside(SetAside { session_id: held.session_id.clone(), aside: false })).await?;
+            forward_to(&saved, &back).await?;
+        }
+        Ok(())
+    }
+
     /// `wain session set-aside` for a session on `machine`, a name or an id:
     /// written there, or held here when that machine does not answer (#1050).
     /// A machine turned off is held for too — turning it back on lands it.
@@ -1288,7 +1331,7 @@ pub(crate) mod elsewhere {
         let saved = machines::find(&machines::load().await, machine).map_err(anyhow::Error::msg)?;
         // An older flag held here is superseded either way. Dropped first, and
         // behind any flush writing it, so this write lands after it.
-        if crate::held_flags::unhold(&aside.session_id).await?.is_some() {
+        if crate::held_flags::unhold(&aside.session_id, None, Some(&saved.id)).await?.is_some() {
             crate::held_flags::announce(app, Vec::new()).await;
         }
         if !saved.off {
@@ -1301,7 +1344,7 @@ pub(crate) mod elsewhere {
                 Err(_) => eprintln!("[set aside] holding for {}: no answer", saved.name),
             }
         }
-        let held = crate::held_flags::hold(&saved.id, &aside.session_id, aside.aside, None).await?;
+        let held = crate::held_flags::hold(&saved.id, &aside.session_id, None, aside.aside, None).await?;
         crate::held_flags::announce(app, Vec::new()).await;
         Ok(Response::Session {
             session: SessionSummary {
@@ -1780,6 +1823,10 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
             crate::servers::reload().await;
             Ok(serde_json::Value::Null)
         }
+        "reopen_owner_call" => {
+            let call = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            serde_json::to_value(crate::servers::reopen_owner_call(call).await).map_err(|e| e.to_string())
+        }
         // A reader's link from another machine (#210), opened as this app's
         // URL bar opens one: never made the agent's tab.
         "open_tab" => {
@@ -1810,6 +1857,10 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
         "drop_cloud_machine" => {
             let id = args["id"].as_str().ok_or("drop_cloud_machine wants an id")?.to_string();
             crate::servers::drop_cloud_machine(id).await.map(|()| serde_json::Value::Null)
+        }
+        "retire_cloud_machine" => {
+            let id = args["id"].as_str().ok_or("retire_cloud_machine wants an id")?.to_string();
+            crate::servers::retire_cloud_machine(id, args["resumeOnly"].as_bool()).await.map(serde_json::Value::Bool)
         }
         // The island's Extend, on a timer only the app is reading.
         "extend_boat" => {
@@ -2095,15 +2146,20 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
     if settle.settled && settle.delete_worktree && item.worktree_name.is_none() {
         bail!("session {id} has no worktree of its own to delete");
     }
-    crate::set_session_flags(id, Some(settle.settled), None, None, None, app.clone()).await?;
     if settle.settled && settle.delete_worktree {
-        let removed = manager().remove_worktree(id).await;
-        // Removal moves `cwd` out of each tree, hidden children's first, so even
-        // a refusal partway has entries past what the settle announced.
-        let mut moved = vec![id.to_string()];
-        moved.extend(store::hidden_descendants(id).await?);
-        announce_change(&moved, app).await;
-        removed.context("settled, but the worktree was not deleted")?;
+        let settled = archive_for_settlement(id, &item.created, &uuid::Uuid::new_v4().to_string(), None, app).await?;
+        anyhow::ensure!(settled != Some(SettledCheckout::Kept), CHECKOUT_KEPT);
+        crate::announce_archive_verified(id, app);
+    } else if settle.settled {
+        let locks = (crate::session_processes::CASCADE.lock().await, crate::session_processes::lock(id).await);
+        anyhow::ensure!(store::get_session_index_item(id).await?.is_some_and(|row| row.created == item.created),
+            "The session changed before it could be archived.");
+        let (archived, _) = crate::write_session_flags(id, Some(true), None, None, None, app.clone(), Some(locks), None, None)
+            .await?.context("Could not confirm the Archive.")?;
+        crate::announce_archive_verified(id, app);
+        return Ok(Response::Session { session: summarize(archived) });
+    } else {
+        crate::set_session_flags(id, Some(false), None, None, None, app.clone()).await?;
     }
     answer_session(id).await
 }
@@ -2210,7 +2266,7 @@ async fn attach_from_afar(id: &str, bot: &bots::Bot) -> Result<SessionSummary> {
         Response::Error { message } => bail!("{}: {message}", saved.name),
         other => bail!("{} answered the attach with {other:?}", saved.name),
     };
-    crate::remote_reports::track(&saved.id, id, &chat.session_id).await?;
+    crate::remote_reports::track(&saved.id, id, &chat).await?;
     Ok(session)
 }
 
@@ -2235,17 +2291,8 @@ async fn attach_for_bot_elsewhere(id: &str, chat: &SessionIndexItem, app: &Sink)
         bail!("session {id} is settled — unsettle it first");
     }
     let working = manager().turn_in_flight(id).await;
-    // Before the row moves, so a child spawned from here on reads the task
-    // prompt that says its replies are relayed.
-    crate::remote_reports::owe(id).await?;
-    let changed = match store::attach_session(id, &chat.session_id).await {
-        Ok(Some(changed)) => changed,
-        failed => {
-            crate::remote_reports::disown(id).await.ok();
-            failed?;
-            bail!("no session {id}");
-        }
-    };
+    let changed = store::attach_remote_session(id, &chat.session_id).await?
+        .with_context(|| format!("no session {id}"))?;
     announce_change(&changed, app).await;
     tell_running_child(id, &chat.title).await;
     // Kept as a stall nudge for a task here is: the bot's server delivers it
@@ -2289,71 +2336,78 @@ async fn attach_brief(item: &SessionIndexItem, working: bool) -> Result<String> 
     ))
 }
 
-/// Settles task `id` once the reader merged its PR on `head`, here or on the
-/// machine holding it, and deletes its worktree: the merge landed the work, so
-/// what the tree still holds is leftover. A task moved off `head` holds work
-/// the merge did not land and is left be; a task mid-turn is refused by the
-/// settle itself. A task whose machine does not answer is left for the bot,
-/// since its branch cannot be read.
+/// Settles the merged generation on its owner and reports the actual checkout outcome.
 pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
     let (row, machine) = match store::get_session_index_item(id).await? {
         Some(row) => (row, None),
         #[cfg(any(feature = "serve", feature = "desktop"))]
         None => match elsewhere::session_row(id).await {
             Some(((machine, _), row)) => (row, Some(machine)),
-            None => {
-                // A bot's task whose machine is down, merged from its card: the
-                // settle waits there for the machine to come back (#1178).
-                if let Some(machine) = crate::remote_reports::machine_of(id).await {
-                    let tree = crate::stalls::last_known(id).await.is_some_and(|i| i.worktree_name.is_some() && !i.worktree_removed);
-                    crate::held_flags::hold_settle_on(&machine, id, tree, Some(head)).await?;
-                    crate::held_flags::announce(app, Vec::new()).await;
-                }
-                return Ok(());
-            }
+            None => bail!("Could not reach the task's owner to archive it."),
         },
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
-        None => return Ok(()),
+        None => bail!("Could not reach the task's owner to archive it."),
     };
-    // The tree's own HEAD over the branch saved at creation: an agent may
-    // check out a branch it named, or move on to new work after the PR.
-    let observed = match (&machine, row.worktree_removed) {
-        (_, true) => None,
-        (None, false) => crate::git::current_branch(&row.cwd).await,
+    let request = uuid::Uuid::new_v4().to_string();
+    let settled = match &machine {
+        None => archive_for_settlement(id, &row.created, &request, Some(head), app).await?,
         #[cfg(any(feature = "serve", feature = "desktop"))]
-        (Some(machine), false) => elsewhere::branch_at(machine, &row.cwd).await,
-        #[cfg(not(any(feature = "serve", feature = "desktop")))]
-        (Some(_), false) => None,
-    };
-    // A tree whose HEAD could not be read (detached, or a machine that did not
-    // answer) may hold work the merge did not land: leave it be.
-    if !row.worktree_removed && observed.is_none() {
-        return Ok(());
-    }
-    let branch = store::session_branch(&row, observed.as_deref());
-    if row.archived || branch.as_deref() != Some(head) {
-        return Ok(());
-    }
-    let settle = wain_proto::SettleSession {
-        session_id: id.to_string(),
-        settled: true,
-        delete_worktree: row.worktree_name.is_some() && !row.worktree_removed,
-        from_session_id: None,
-    };
-    let response = match machine {
-        None => settle_session(settle, Vec::new(), app).await?,
-        #[cfg(any(feature = "serve", feature = "desktop"))]
-        Some(machine) => on_machine(&machine, None, Request::SettleSession(settle), app).await?,
+        Some(machine) => {
+            let saved = crate::machines::on(machine).await.map_err(anyhow::Error::msg)?;
+            let result = crate::machines::call_checked(&saved, "settle_merged_generation", serde_json::json!({
+                "sessionId": id, "created": row.created, "request": request, "head": head,
+            })).await.map_err(|error| match error {
+                crate::machines::CallError::Unsupported(_) => anyhow::anyhow!("Update Wain on the task's owner before settling the merge."),
+                error => anyhow::Error::msg(error.message()),
+            })?;
+            serde_json::from_value(result)?
+        }
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         Some(_) => unreachable!(),
     };
-    // Another machine's refusal comes back as an answer, not an error.
-    if let Response::Error { message } = response {
-        bail!(message);
-    }
-    // The reader's merge settled it, so the bot hears of the settle as theirs.
+    let Some(checkout) = settled else { return Ok(()) };
     crate::bots::note_since(&row, "the user settled it".into(), None, app).await;
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if let Some(machine) = machine {
+        if elsewhere::drop_spent(&machine).await.context("The task was settled, but Cloud retirement could not be confirmed")? {
+            return Ok(());
+        }
+    }
+    anyhow::ensure!(checkout != SettledCheckout::Kept, CHECKOUT_KEPT);
     Ok(())
+}
+
+const CHECKOUT_KEPT: &str = "The task was settled. Its worktree was kept because automatic cleanup could not safely remove it.";
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SettledCheckout {
+    None,
+    Kept,
+}
+
+/// Checks the owner's generation and branch before committing the Archive receipt.
+pub(crate) async fn archive_for_settlement(id: &str, created: &str, request: &str, head: Option<&str>, app: &Sink) -> Result<Option<SettledCheckout>> {
+    uuid::Uuid::parse_str(request).context("Invalid Archive request")?;
+    let locks = (crate::session_processes::CASCADE.lock().await, crate::session_processes::lock(id).await);
+    let row = store::get_session_index_item(id).await?
+        .filter(|row| row.created == created).context("The session changed before it could be archived.")?;
+    if head.is_some() && row.archived {
+        return Ok(None);
+    }
+    anyhow::ensure!(store::recorded_archive(&row, request)?.is_none(), "This Archive request was already recorded.");
+    if let Some(head) = head {
+        let observed = if row.worktree_removed { None } else { crate::git::current_branch(&row.cwd).await };
+        anyhow::ensure!(row.worktree_removed || observed.is_some(), "Could not verify the task's checkout after merge.");
+        if store::session_branch(&row, observed.as_deref()).as_deref() != Some(head) {
+            return Ok(None);
+        }
+    }
+    anyhow::ensure!(!manager().turn_in_flight(id).await, "The task is mid-turn. Settle it once the turn finishes.");
+    let written = crate::write_session_flags(id, Some(true), None, None, None, app.clone(), Some(locks),
+        Some(store::ArchiveRequest { id: request, remove_worktree: false }), None).await?;
+    anyhow::ensure!(written.is_some(), "Could not confirm the Archive.");
+    Ok(Some(if row.worktree_name.is_none() || row.worktree_removed { SettledCheckout::None } else { SettledCheckout::Kept }))
 }
 
 /// Index entries changed from here, re-read and handed to the sidebar, which
@@ -3164,6 +3218,7 @@ async fn create_session_as(create: CreateSession, caller: Option<&Caller>, held:
 /// always with a worktree: an agent that leaves work for the reader has no
 /// standing to put it in the reader's own checkout.
 async fn create_draft(create: CreateDraft, caller: Option<&Caller>, app: &Sink) -> Result<Response> {
+    let _admission = crate::cloud_retirement::admit().await?;
     if create.prompt.trim().is_empty() {
         bail!("a draft needs a prompt");
     }

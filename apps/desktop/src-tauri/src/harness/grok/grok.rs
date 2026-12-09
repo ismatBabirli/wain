@@ -145,7 +145,7 @@ pub async fn init(
     }
     command.arg("stdio");
 
-    let mut child = command
+    command
         .current_dir(cwd)
         .env("WAIN_SESSION_ID", session_id)
         // **Trust is a per-child decision and this is it.** grok gates the
@@ -164,8 +164,9 @@ pub async fn init(
         .env("GROK_FOLDER_TRUST", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = crate::session_processes::spawn_agent(session_id, &mut command)
+        .await
         .context("couldn't start grok")?;
 
     let stdin = child.stdin.take().context("failed to take stdin")?;

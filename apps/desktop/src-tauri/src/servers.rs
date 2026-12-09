@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, LazyLock, Mutex, OnceLock,
@@ -212,7 +212,7 @@ struct Conn {
     live: Option<(String, String)>,
     /// Frames to the socket, while one is admitted.
     outgoing: Option<mpsc::UnboundedSender<String>>,
-    pending: HashMap<u64, oneshot::Sender<Reply>>,
+    pending: HashMap<u64, oneshot::Sender<Result<Reply, String>>>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// Dev-server ports forwarded for the Mac's browser, by remote port. They
     /// last as long as the connection does.
@@ -339,7 +339,7 @@ impl Conn {
             task.abort();
         }
         for (_, call) in self.pending.drain() {
-            let _ = call.send(Err(json!(format!("lost the connection to {}", self.saved.name))));
+            let _ = call.send(Err(format!("lost the connection to {}", self.saved.name)));
         }
         self.outgoing = None;
         self.live = None;
@@ -839,7 +839,7 @@ fn set(id: &str, status: ServerStatus, stage: Option<ssh::Stage>, error: Option<
             conn.forwards.clear();
             // A call in flight on a dropped socket has no answer coming.
             for (_, call) in conn.pending.drain() {
-                let _ = call.send(Err(json!(format!("lost the connection to {}", conn.saved.name))));
+                let _ = call.send(Err(format!("lost the connection to {}", conn.saved.name)));
             }
         }
     }
@@ -1130,7 +1130,7 @@ fn retire_twins(list: &mut [Conn], token: &str) {
             task.abort();
         }
         for (_, call) in conn.pending.drain() {
-            let _ = call.send(Err(json!(format!("lost the connection to {}", conn.saved.name))));
+            let _ = call.send(Err(format!("lost the connection to {}", conn.saved.name)));
         }
         conn.outgoing = None;
         conn.live = None;
@@ -1682,6 +1682,17 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
     let read_at = now_ms();
     let known: HashMap<String, String> =
         conns().iter().filter_map(|c| Some((c.saved.cloud.clone()?, c.saved.id.clone()))).collect();
+    let mut pending = HashSet::new();
+    for (sandbox, id) in &known {
+        match crate::cloud_retirement::retirement_pending(&format!("{id}:{sandbox}")).await {
+            Ok(true) => { pending.insert(id.clone()); }
+            Ok(false) => {}
+            Err(e) => {
+                pending.insert(id.clone());
+                eprintln!("[wain cloud] could not read retirement for {id}: {e:#}");
+            }
+        }
+    }
     let dropped = CLOUD_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (bots, listing): (Vec<_>, Vec<_>) = listing.into_iter().partition(|m| m.view.bot.is_some());
     let machines: Vec<(cloud::Listed, String)> = listing
@@ -1708,7 +1719,7 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
         let mut gone = Vec::new();
         let mut saved = false;
         list.retain_mut(|conn| {
-            let listed = conn.saved.cloud.as_ref().is_none_or(|s| listed.contains(s));
+            let listed = conn.saved.cloud.as_ref().is_none_or(|s| listed.contains(s)) || pending.contains(&conn.saved.id);
             if !listed {
                 if let Some(task) = conn.task.take() {
                     task.abort();
@@ -1793,6 +1804,24 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
         let _ = save().await;
     }
     announce();
+    for id in pending {
+        reconcile_cloud_retirement(id);
+    }
+}
+
+/// A listing may lose the owner before an already-issued delete can be reconciled.
+fn reconcile_cloud_retirement(id: String) {
+    static RECOVERING: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if !RECOVERING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        if let Err(error) = retire_cloud_machine(id.clone(), Some(true)).await {
+            eprintln!("[wain cloud] retirement for {id} is pending: {error}");
+        }
+        RECOVERING.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    });
 }
 
 /// A bot's own machine on a listing (#258): its row is the Mac's server's,
@@ -1894,6 +1923,35 @@ pub async fn drop_cloud_machine(id: String) -> Result<(), String> {
     cloud::delete(&sandbox).await?;
     crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_dropped" }));
     forget_cloud_machine(Some(id), sandbox).await
+}
+
+/// Retires a Cloud task machine only under its owner's durable fence.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn retire_cloud_machine(id: String, resume_only: Option<bool>) -> Result<bool, String> {
+    let sandbox = conns().iter().find(|c| c.saved.id == id)
+        .and_then(|c| c.saved.cloud.clone()).ok_or("That is not a Wain Cloud machine.")?;
+    let retired = crate::cloud_retirement::retire(&format!("{id}:{sandbox}"), resume_only.unwrap_or(false), |cmd, args| {
+        let id = id.clone();
+        async move {
+            server_invoke(id, cmd.into(), args, None).await.map_err(|error| anyhow::anyhow!(error.to_string()))
+        }
+    }, |provider_id| {
+        let sandbox = &sandbox;
+        async move { crate::wain_cloud::registered_retirement(sandbox, &provider_id).await }
+    }, |provider_id| {
+        let sandbox = &sandbox;
+        async move { crate::wain_cloud::drop_registered(sandbox, &provider_id).await }
+    }, |provider_id| {
+        let sandbox = &sandbox;
+        async move { crate::wain_cloud::retirement_supported(Some(sandbox), &provider_id).await }
+    }).await.map_err(|e| e.to_string())?;
+    if retired {
+        crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_dropped" }));
+        if let Err(e) = forget_cloud_machine(Some(id), sandbox).await {
+            eprintln!("[wain cloud] could not forget the retired machine: {e}");
+        }
+    }
+    Ok(retired)
 }
 
 /// Forgets a deleted machine, and keeps a listing that still names it from
@@ -2114,7 +2172,7 @@ async fn serve(id: &str, ws: Socket) {
                 .find(|c| c.saved.id == id)
                 .and_then(|c| c.pending.remove(&call));
             if let Some(waiter) = waiter {
-                let _ = waiter.send(reply);
+                let _ = waiter.send(Ok(reply));
             }
         } else if let (Some(event), Some(sink)) = (frame.get("event").and_then(Value::as_str), SINK.get()) {
             // Heard as any client, since the `reload_servers` call reaches the
@@ -2652,6 +2710,19 @@ impl Drop for Ticket {
     }
 }
 
+struct PendingCall<'a> {
+    server: &'a str,
+    call: u64,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = conns().iter_mut().find(|conn| conn.saved.id == self.server) {
+            conn.pending.remove(&self.call);
+        }
+    }
+}
+
 /// Drops a `server_invoke` still out: its caller is answered `cancelled` now,
 /// and the server is told to stop, which it does for eligible calls (`CANCELLABLE`
 /// in serve.rs). A hover's prefetch is the caller — a transcript the reader
@@ -2681,7 +2752,7 @@ pub fn server_cancel(ticket: String) {
         return;
     };
     if let Some(waiter) = conn.pending.remove(&call) {
-        let _ = waiter.send(Err(json!("cancelled")));
+        let _ = waiter.send(Ok(Err(json!("cancelled"))));
         if let Some(outgoing) = &conn.outgoing {
             let _ = outgoing.send(json!({ "cancel": call }).to_string());
         }
@@ -2694,6 +2765,11 @@ pub fn server_cancel(ticket: String) {
 ///
 /// `ticket` names the call for [`server_cancel`].
 pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Option<String>) -> Result<Value, Value> {
+    invoke_checked(server, cmd, args, ticket).await.unwrap_or_else(|error| Err(json!(error)))
+}
+
+/// Separates loss of the connection from the server's response.
+async fn invoke_checked(server: String, cmd: String, args: Value, ticket: Option<String>) -> Result<Reply, String> {
     // This Mac's server is down only while it starts or restarts — seconds —
     // and every screen reads it at launch, so a call waits for it rather
     // than failing into an error the reader sees for nothing.
@@ -2720,33 +2796,60 @@ pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Opt
     let ticket = {
         let mut list = conns();
         let Some(conn) = list.iter_mut().find(|c| c.saved.id == server) else {
-            return Err(json!(format!("no server named {server}")));
+            return Err(format!("no server named {server}"));
         };
         let Some(outgoing) = &conn.outgoing else {
-            return Err(json!(format!("{} is not connected", conn.saved.name)));
+            return Err(format!("{} is not connected", conn.saved.name));
         };
         let ticket = match ticket {
             Some(ticket) => match Ticket::claim(ticket, &server, call) {
                 Some(claimed) => Some(claimed),
-                None => return Err(json!("cancelled")),
+                None => return Ok(Err(json!("cancelled"))),
             },
             None => None,
         };
         let frame = json!({ "id": call, "cmd": cmd, "args": args }).to_string();
         if outgoing.send(frame).is_err() {
-            return Err(json!(format!("{} is not connected", conn.saved.name)));
+            return Err(format!("{} is not connected", conn.saved.name));
         }
         conn.pending.insert(call, reply);
         ticket
     };
+    let waiting = PendingCall { server: &server, call };
     let answer = answer
         .await
-        .unwrap_or_else(|_| Err(json!("the connection closed before the server answered")));
+        .unwrap_or_else(|_| Err("the connection closed before the server answered".into()));
+    drop(waiting);
     drop(ticket);
     if let Some((cmd, cwd)) = counted {
-        crate::spawn(count_remote(server, cmd, cwd, answer.clone(), created));
+        let reply = answer.clone().unwrap_or_else(|error| Err(json!(error)));
+        crate::spawn(count_remote(server, cmd, cwd, reply, created));
     }
     answer
+}
+
+/// Sends a reopen step over the app's existing connection, including a relay.
+#[cfg(any(feature = "desktop", test))]
+pub(crate) async fn reopen_owner_call(call: crate::held_flags::ReopenOwnerCall) -> crate::held_flags::ReopenOwnerReply {
+    use crate::held_flags::{ReopenOwnerOp, ReopenOwnerReply};
+    {
+        let list = conns();
+        let Some(conn) = list.iter().find(|c| {
+            c.saved.id == call.machine && c.saved.id != LOCAL && c.outgoing.is_some()
+                && (!call.op.relay_receipt() || c.via.is_some())
+        }) else {
+            return ReopenOwnerReply::NoRoute;
+        };
+        if matches!(call.op, ReopenOwnerOp::ReceiptSupport) {
+            return ReopenOwnerReply::Answer(Ok(json!(conn.met.as_ref().is_some_and(|met| met.archive_fences))));
+        }
+    }
+    let wait = if call.op.relay_receipt() { crate::held_flags::RELAY_RECEIPT_WAIT } else { crate::machines::SWEEP };
+    match tokio::time::timeout(wait, invoke_checked(call.machine, call.op.command().into(), call.args, None)).await {
+        Ok(Ok(reply)) => ReopenOwnerReply::Answer(reply),
+        Ok(Err(error)) => ReopenOwnerReply::Transport(error),
+        Err(_) => ReopenOwnerReply::Transport("The session's server did not answer in time.".into()),
+    }
 }
 
 /// Counts what a call this app made to an external server did there, since
@@ -3358,6 +3461,49 @@ mod tests {
         assert_eq!(id, relayed_id("4f2a", "3c749e49"));
         assert_ne!(id, relayed_id("4f2b", "3c749e49"));
         assert!(file_safe(&id) && !id.contains('/'));
+    }
+
+    #[tokio::test]
+    async fn reopen_uses_a_relay_connection_without_a_saved_owner() {
+        use crate::held_flags::{ReopenOwnerCall, ReopenOwnerOp, ReopenOwnerReply};
+        let mut conn = Conn::relayed("reopen-fixture-relay", "reopen-fixture-owner", "Fixture owner");
+        let machine = conn.saved.id.clone();
+        conn.task.take().unwrap().abort();
+        let (outgoing, mut frames) = mpsc::unbounded_channel();
+        conn.outgoing = Some(outgoing);
+        conn.status = ServerStatus::Connected;
+        conns().push(conn);
+        for op in [ReopenOwnerOp::Flags, ReopenOwnerOp::Version, ReopenOwnerOp::Fenced] {
+            let args = json!({ "sessionId": "fixture", "archived": false });
+            let reopen = tokio::spawn(reopen_owner_call(ReopenOwnerCall { machine: machine.clone(), op, args: args.clone() }));
+            let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["cmd"], op.command());
+            assert_eq!(frame["args"], args);
+            let id = frame["id"].as_u64().unwrap();
+            let waiter = conns().iter_mut().find(|conn| conn.saved.id == machine).unwrap().pending.remove(&id).unwrap();
+            waiter.send(Ok(Ok(json!("owner answer")))).unwrap();
+            assert!(matches!(reopen.await.unwrap(), ReopenOwnerReply::Answer(Ok(answer)) if answer == "owner answer"));
+        }
+        let owner = machine.clone();
+        let timed = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(20), server_invoke(owner, "reopen_session_fenced".into(), Value::Null, None)).await
+        });
+        let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+        let call = frame["id"].as_u64().unwrap();
+        assert!(timed.await.unwrap().is_err());
+        assert!(!conns().iter().find(|conn| conn.saved.id == machine).unwrap().pending.contains_key(&call));
+        let receipt = tokio::spawn(reopen_owner_call(ReopenOwnerCall {
+            machine: machine.clone(), op: ReopenOwnerOp::Receipt, args: Value::Null,
+        }));
+        let _ = frames.recv().await.unwrap();
+        {
+            let mut list = conns();
+            let conn = list.iter_mut().find(|conn| conn.saved.id == machine).unwrap();
+            conn.saved.off = true;
+            conn.restart();
+        }
+        assert!(matches!(receipt.await.unwrap(), ReopenOwnerReply::Transport(_)));
+        conns().retain(|conn| conn.saved.id != machine);
     }
 
     /// A relayed machine is drawn in no list here, so it must not refuse a

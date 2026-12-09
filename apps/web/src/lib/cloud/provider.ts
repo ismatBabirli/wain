@@ -31,7 +31,7 @@ export type Spec = { vcpus: number; memMiB: number };
 /// What one create may set apart from the plan: the saved image (a task's
 /// own snapshot, on a restore), a size, and a disk size in GiB, which a
 /// provider whose disks come at one fixed size leaves out.
-export type CreateOptions = { image?: string; spec?: Spec; diskGiB?: number };
+export type CreateOptions = { image?: string; spec?: Spec; diskGiB?: number; restore?: { request: string; providerId?: string } };
 
 export type SnapshotState = "saving" | "ready" | "failed";
 
@@ -52,6 +52,14 @@ export class ProviderError extends Error {
   }
 }
 
+/// The provider confirmed that this create attempt made no machine.
+export class CreateRejected extends ProviderError {}
+
+export type MachineLookup =
+  | { kind: "managed"; machine: Machine }
+  | { kind: "absent" }
+  | { kind: "unverified" };
+
 /// A machine provider, scoped to Wain Cloud: `list`, `get` and `tagged` never
 /// answer a machine the same account made for anything else, and every call
 /// that acts on a machine takes one they returned.
@@ -60,6 +68,8 @@ export interface Provider {
   list(): Promise<Machine[]>;
   /// The Wain Cloud machine with this id, or null for any other id.
   get(id: string): Promise<Machine | null>;
+  /// Retirement needs proof of absence even when a machine cannot be managed.
+  lookup(id: string): Promise<MachineLookup>;
   /// `tag`, an opaque value, is kept on the machine for `tagged` to find it
   /// by. Files are written in order.
   create(files: File[], tag?: string, options?: CreateOptions): Promise<Machine>;
@@ -77,11 +87,15 @@ export interface Provider {
   keepAwake(m: Machine): Promise<void>;
   /// Saves the machine's disk under `name`, which a later create's `image`
   /// can name. May answer `saving` and need asking again.
-  snapshot(m: Machine, name: string): Promise<SnapshotState>;
+  snapshot(m: Machine, name: string, requestId?: string): Promise<SnapshotState>;
   /// Where the newest snapshot saved under `name` stands, null where none is.
   snapshotState(name: string): Promise<SnapshotState | null>;
   /// Deletes every snapshot saved under `name`. None there answers the same.
   deleteSnapshot(name: string): Promise<void>;
+  /// Retirement records provider IDs before removing any resources.
+  snapshotIds(name: string): Promise<string[]>;
+  /// Deletes only the captured snapshot, including on replay.
+  deleteSnapshotById(id: string): Promise<void>;
   /// Grows the machine's disk to `gib`, while it runs.
   resizeDisk(m: Machine, gib: number): Promise<void>;
   /// Restarts the machine at another size, from running, paused or stopped
