@@ -3881,11 +3881,11 @@ useEffect(() => {
 const markSessionRead = (sessionId: string) => {
   setStatusBySession((prev) => ({ ...prev, [sessionId]: "idle" }));
   forgetUnreadWorking(sessionId);
-  // The notice and the unread dot report the same thing, so the read that
+  // The notice and the unread mark report the same thing, so the read that
   // retires one retires the other.
   dismissNotice(sessionId, ANSWERED_BY_OPENING);
   // Cleared locally first — the click must feel instant. Losing the write
-  // costs one stale unread dot after a restart, so a failure isn't surfaced.
+  // costs one stale unread mark after a restart, so a failure isn't surfaced.
   void invoke("mark_session_read", { sessionId, read: true }).catch(() => {});
 };
 
