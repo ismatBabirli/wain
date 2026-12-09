@@ -180,9 +180,13 @@ private struct WaitingRow: View {
             if dot { Circle().fill(Theme.accent).frame(width: 8, height: 8) }
             Text(title).font(Theme.Font.pill).foregroundStyle(Theme.text).lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if store.bot(row.key) == nil, let item {
-                Text(item.project)
-                    .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).lineLimit(1)
+            if let item {
+                // Bot chats keep their age here; tasks show their project (#428).
+                let meta = store.bot(row.key) != nil ? parseDate(item.modified).map { shortAge($0) } : item.project
+                if let meta {
+                    Text(meta)
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).lineLimit(1)
+                }
             }
         }
         .contentShape(.rect)

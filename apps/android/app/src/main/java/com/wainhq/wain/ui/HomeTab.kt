@@ -114,7 +114,9 @@ private fun FirstRun(nav: TabNav) {
 }
 
 private fun Store.where(key: SessionKey): String =
-    items[key]?.project?.takeIf { it.isNotEmpty() } ?: ""
+    // Bot chats keep their age; tasks show their project (#428).
+    if (bot(key) != null) items[key]?.modified?.let { parseDate(it) }?.let { shortAge(it) } ?: ""
+    else items[key]?.project?.takeIf { it.isNotEmpty() } ?: ""
 
 /** A card on Home: a question or permission answered in place, a PR to merge, a bot task gone quiet. */
 @Composable
