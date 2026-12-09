@@ -114,7 +114,9 @@ private fun FirstRun(nav: TabNav) {
 }
 
 private fun Store.where(key: SessionKey): String =
-    listOfNotNull(items[key]?.project?.takeIf { it.isNotEmpty() }, parseDate(items[key]?.modified)?.let { shortAge(it) }).joinToString(" · ")
+    // Bot chats keep their age; tasks show their project (#428).
+    if (bot(key) != null) items[key]?.modified?.let { parseDate(it) }?.let { shortAge(it) } ?: ""
+    else items[key]?.project?.takeIf { it.isNotEmpty() } ?: ""
 
 /** A card on Home: a question or permission answered in place, a PR to merge, a bot task gone quiet. */
 @Composable
@@ -192,7 +194,7 @@ private fun HomeRow(item: HomeItem, nav: TabNav) {
                 }
                 Text(row.title.ifEmpty { "Untitled" }, Modifier.weight(1f), style = Wain.Font.body.copy(lineHeight = 24.sp,
                     fontWeight = if (row.busy) FontWeight.Normal else FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                parseDate(row.modified)?.let { Text(shortAge(it), style = Small) }
+                // No task age on Home rows (#428); bot rows keep theirs below.
             }
         }
         is HomeItem.BotRow -> BotHomeRow(item.server, item.bot, item.chat, nav)

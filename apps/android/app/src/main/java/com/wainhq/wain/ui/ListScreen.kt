@@ -328,15 +328,13 @@ private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: (
     }
     val details: @Composable () -> Unit = {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (finished) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = Wain.secondary)
-            Box(Modifier.widthIn(min = if (expanded) 0.dp else 36.dp).alpha(contentAlpha), contentAlignment = Alignment.CenterEnd) {
+            if (finished || unread) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = if (unread) Wain.add else Wain.secondary)
+            Box(Modifier.alpha(contentAlpha), contentAlignment = Alignment.CenterEnd) {
                 when {
                     offline -> Icon(Icons.Outlined.WifiOff, "Server offline", Modifier.size(15.dp), tint = Wain.tertiary)
                     mark?.state == "OPEN" && mark.checksState == "RUNNING" -> ChecksSpinner()
                     running -> Orb(OrbKind.Working)
-                    else -> parseDate(item.modified)?.let {
-                        Text(shortAge(it), style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
-                    }
+                    else -> Unit
                 }
             }
         }
@@ -362,7 +360,6 @@ private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: (
                 verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
             ) {
                 if (asking) Box(Modifier.size(2.5.dp, 12.dp).clip(CircleShape).background(Wain.mark))
-                if (unread) Box(Modifier.size(6.dp).clip(CircleShape).background(Wain.add))
             }
             Spacer(Modifier.width(24.dp * row.depth))
             mark?.let {
