@@ -14,6 +14,7 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.pressKey
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import com.wainhq.wain.model.CloudMachine
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.store.CloudReply
@@ -84,7 +85,8 @@ class CloudPauseTest {
                 replies.forEach { store.recordCloudReplyFailure(key, it) }
             }
             val newer = rule.onNode(hasContentDescription("Newer saved message"))
-            newer.performSemanticsAction(SemanticsActions.RequestFocus)
+            InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+            newer.performSemanticsAction(SemanticsActions.RequestFocus) { request -> check(request()) }
             newer.assertIsFocused()
             newer.performKeyInput { pressKey(Key.Enter) }
             rule.onNode(hasText("Saved message 2 of 3")).assertExists()
