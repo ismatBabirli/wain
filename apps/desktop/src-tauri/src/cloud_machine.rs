@@ -156,22 +156,23 @@ pub async fn heartbeat(home: PathBuf, sandbox: String, sink: crate::sink::Sink) 
     loop {
         every.tick().await;
         let report = crate::idle::report().await;
-        let said = match beat(&home, &sandbox, &report, snapshot_wake.as_ref()).await {
+        let said = match beat(&home, &sandbox, &report, snapshot_wake.as_ref(), async |wake| {
+            endpoint_reachable(&home, &wake.url, &sandbox).await
+        }).await {
             Ok(Some(reply)) => {
-                let proof = match reply.snapshot_wake {
-                    Some(wake) if endpoint_reachable(&home, &wake.url, &sandbox).await => Some(wake),
-                    _ => None,
-                };
-                if proof.is_some() && proof != snapshot_wake {
+                if reply.snapshot_wake.is_some() && reply.snapshot_wake != snapshot_wake {
                     every.reset_immediately();
                 }
-                snapshot_wake = proof;
+                snapshot_wake = reply.snapshot_wake;
                 for line in reply.say {
                     tell_bot(line, &sink).await;
                 }
                 "ok".to_string()
             }
-            Ok(None) => continue,
+            Ok(None) => {
+                snapshot_wake = None;
+                continue;
+            }
             Err(e) => format!("{e:#}"),
         };
         if said != last {
@@ -185,22 +186,32 @@ pub async fn heartbeat(home: PathBuf, sandbox: String, sink: crate::sink::Sink) 
 /// chat; `Ok(None)` where this home has no `cloud.json`. `busy` stays beside
 /// the report for a control plane that reads only it, and `disk` too, which
 /// Cloud grows past 90%.
-async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport, snapshot_wake: Option<&SnapshotWake>) -> Result<Option<HeartbeatReply>> {
+async fn beat(
+    home: &Path,
+    sandbox: &str,
+    report: &crate::idle::IdleReport,
+    snapshot_wake: Option<&SnapshotWake>,
+    probe: impl AsyncFnOnce(&SnapshotWake) -> bool,
+) -> Result<Option<HeartbeatReply>> {
     let Ok(text) = tokio::fs::read_to_string(home.join(CLOUD_FILE)).await else {
         return Ok(None);
     };
     let cloud: CloudFile = serde_json::from_str(&text).context("cloud.json is not {url, secret}")?;
     let mut body = serde_json::json!({
         "sandbox": sandbox, "busy": !report.idle, "idle": report, "disk": report.disk,
-        "snapshotWake": snapshot_wake.map_or("request", |wake| wake.id.as_str()),
+        "snapshotWake": "request",
     });
-    if let Some(wake) = snapshot_wake {
-        body["snapshotWakeUrl"] = serde_json::json!(wake.url);
-    }
     if cloud.bot() {
         let (bot, next) = bot_report().await;
         body["bot"] = bot;
         body["nextRoutineAt"] = serde_json::json!(next);
+    }
+    // Probe each echo because a failed heartbeat can retain its challenge.
+    if let Some(wake) = snapshot_wake {
+        if probe(wake).await {
+            body["snapshotWake"] = serde_json::json!(wake.id);
+            body["snapshotWakeUrl"] = serde_json::json!(wake.url);
+        }
     }
     let url = format!("{}/heartbeat", cloud.url.trim_end_matches('/'));
     let answer = crate::http()
@@ -342,10 +353,10 @@ mod tests {
 
     /// The heartbeat as a control plane receives it, off a local listener.
     #[tokio::test]
-    async fn a_beat_posts_the_sandbox_and_whether_it_is_busy() {
+    async fn a_beat_posts_busy_state_and_probes_again_after_a_failed_reply() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let home = temp_home();
-        assert!(beat(&home, "bx_23456789", &report(true), None).await.unwrap().is_none(), "no cloud.json, no beat");
+        assert!(beat(&home, "bx_23456789", &report(true), None, async |_| false).await.unwrap().is_none(), "no cloud.json, no beat");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -372,7 +383,12 @@ mod tests {
             let body = format!(r#"{{"snapshotWake":"{challenge}","snapshotWakeUrl":"{endpoint}"}}"#);
             let challenge_reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let mut requests = Vec::new();
-            for reply in [challenge_reply.as_str(), "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"] {
+            for reply in [
+                challenge_reply.as_str(),
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                challenge_reply.as_str(),
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buf = [0; 4096];
@@ -387,9 +403,13 @@ mod tests {
             requests
         });
 
-        let reply = beat(&home, "bx_23456789", &report(true), None).await.unwrap().unwrap();
+        let reply = beat(&home, "bx_23456789", &report(true), None, async |_| false).await.unwrap().unwrap();
         assert_eq!(reply.snapshot_wake.as_ref().unwrap().id, challenge);
-        assert_eq!(beat(&home, "bx_23456789", &report(true), reply.snapshot_wake.as_ref()).await.unwrap(), Some(HeartbeatReply::default()));
+        let wake = reply.snapshot_wake.as_ref();
+        assert!(beat(&home, "bx_23456789", &report(true), wake, async |_| true).await.unwrap_err().to_string().contains("503"));
+        let retried = beat(&home, "bx_23456789", &report(true), wake, async |_| false).await.unwrap().unwrap();
+        assert_eq!(retried, reply);
+        assert_eq!(beat(&home, "bx_23456789", &report(true), wake, async |_| true).await.unwrap(), Some(HeartbeatReply::default()));
         let requests = received.await.unwrap();
         let request = &requests[0];
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
@@ -414,10 +434,16 @@ mod tests {
                 "disk": { "usedBytes": 9u64 << 30, "totalBytes": 10u64 << 30 },
             })
         );
-        let (_, echo) = requests[1].split_once("\r\n\r\n").unwrap();
-        let echo: serde_json::Value = serde_json::from_str(echo).unwrap();
-        assert_eq!(echo["snapshotWake"], challenge);
-        assert_eq!(echo["snapshotWakeUrl"], endpoint);
+        for request in [&requests[1], &requests[3]] {
+            let (_, echo) = request.split_once("\r\n\r\n").unwrap();
+            let echo: serde_json::Value = serde_json::from_str(echo).unwrap();
+            assert_eq!(echo["snapshotWake"], challenge);
+            assert_eq!(echo["snapshotWakeUrl"], endpoint);
+        }
+        let (_, retry) = requests[2].split_once("\r\n\r\n").unwrap();
+        let retry: serde_json::Value = serde_json::from_str(retry).unwrap();
+        assert_eq!(retry["snapshotWake"], "request");
+        assert!(retry.get("snapshotWakeUrl").is_none());
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -451,7 +477,7 @@ mod tests {
             let _ = socket.read(&mut [0; 4096]).await;
             socket.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n").await.unwrap();
         });
-        let err = beat(&home, "bx_23456789", &report(false), None).await.unwrap_err();
+        let err = beat(&home, "bx_23456789", &report(false), None, async |_| false).await.unwrap_err();
         assert!(err.to_string().contains("401"), "{err:#}");
         std::fs::remove_dir_all(&home).unwrap();
     }

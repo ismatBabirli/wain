@@ -183,12 +183,14 @@ const updateSaved = (row: Row, saved: Saved) =>
   );
 
 /// Replays cleanup only after the exact wake's readiness proof was committed.
-async function reconcileWokenSnapshot(provider: Provider, row: Row, machine: Machine, retryMissing = false) {
+async function reconcileWokenSnapshot(provider: Provider, row: Row, machine?: Machine, retryMissing = false) {
   const saved = row.saved;
-  if (!saved?.snapshot || !saved.wake?.confirmed || saved.wake.providerId !== machine.id) return;
+  const owner = saved?.wake?.providerId;
+  if (!saved?.snapshot || !saved.wake?.confirmed || !owner ||
+      owner !== (row.providerId ?? saved.previousProviderId) || (machine && machine.id !== owner)) return;
   const request = boundSnapshotAttempt(row.id, saved);
   if (!saved.ready && !request) {
-    const legacySave = saved.legacySave ?? { snapshot: saved.snapshot, providerId: machine.id, asked: saved.asked, attempt: saved.attempt };
+    const legacySave = saved.legacySave ?? { snapshot: saved.snapshot, providerId: owner, asked: saved.asked, attempt: saved.attempt };
     const { obsoleteSnapshotIds } = saved;
     await updateSaved(row, { snapshot: null, legacySave, obsoleteSnapshotIds });
     return;
@@ -197,7 +199,7 @@ async function reconcileWokenSnapshot(provider: Provider, row: Row, machine: Mac
   if (!ids) {
     if (!saved.ready) {
       const state = await provider.snapshotState(saved.snapshot);
-      if (state === null && request && retryMissing) await provider.snapshot(machine, saved.snapshot, request);
+      if (state === null && request && machine && retryMissing) await provider.snapshot(machine, saved.snapshot, request);
       if (state !== "ready" && state !== "failed") return;
     }
     const current = saved.snapshotIds ?? await provider.snapshotIds(saved.snapshot);
@@ -238,17 +240,22 @@ export async function reconcileMissingMachine(provider: Provider, row: Row) {
   }
   if (saved && row.providerId) saved = { ...saved, previousProviderId: row.providerId };
   const state = saved?.ready && !saved.wake?.confirmed ? "saved" : "deleted";
+  if (state === "saved" && saved?.wake) {
+    saved = { ...saved };
+    delete saved.wake;
+    delete saved.fallback;
+  }
   const { rows: [current] } = await pool.query<Row>(
     `with missing as (
         update cloud_machine c set state = $2, "providerId" = null, saved = $5, "updatedAt" = now()
           where id = $1 and state = $3 and "providerId" is not distinct from $4
-            and saved is not distinct from $6::jsonb and retirement is null returning ${ROW_C}
+            and saved is not distinct from $6::jsonb and c.xmin::text = $8 and retirement is null returning ${ROW_C}
       ), closed as (
         update machine_run set "endedAt" = greatest("startedAt", coalesce("lastSeenAt", "startedAt"))
-          where "machineId" in (select id from missing) and "endedAt" is null
+          where "machineId" in (select id from missing) and "endedAt" is null and ($7::text is null or id = $7)
       )
       select * from missing`,
-    [row.id, state, row.state, row.providerId, saved, row.saved],
+    [row.id, state, row.state, row.providerId, saved, row.saved, row.saved?.wake?.runId ?? null, row.revision],
   );
   return current;
 }
@@ -521,7 +528,7 @@ export async function sweep(cloud: Cloud, userId?: string) {
        from cloud_machine c left join machine_run r on r."machineId" = c.id and r."endedAt" is null
       where c.retirement is null and (
         (c.state in ('awake', 'paused') and c."providerId" is not null)
-        or (c.host = 'cloud' and c.saved->'wake'->'confirmed' = 'true'::jsonb and c.saved ? 'cleanupSnapshotIds')
+        or (c.host = 'cloud' and c.saved->'wake'->'confirmed' = 'true'::jsonb and c.saved->>'snapshot' is not null)
         or (c.state = 'awake' and c.saved->'wake'->>'restoreOrigin' is not null)
       ) ${userId ? `and c."userId" = $1` : ""}`,
     userId ? [userId] : [],
@@ -563,21 +570,21 @@ async function sweepRow(cloud: Cloud, provider: Provider, row: SweptRow, m: Mach
     if (result.kind === "unverified") return;
     if (result.kind === "managed") m = result.machine;
   }
+  if (!m && row.providerId) {
+    const current = await reconcileMissingMachine(provider, row);
+    if (current) {
+      console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
+      await reconcileWokenSnapshot(provider, current);
+    }
+    return;
+  }
   if (row.state === "awake" && row.saved?.wake?.restoreOrigin && !row.saved.wake.confirmed && (!m || !m.url)) {
     const { reconcileRestore } = await import("./machines.ts");
     await reconcileRestore(cloud, row);
     return;
   }
-  if (!m && row.providerId) {
-    const current = await reconcileMissingMachine(provider, row);
-    if (current) {
-      console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
-      await finishSnapshotCleanup(provider, current);
-    }
-    return;
-  }
   if (!m) {
-    await finishSnapshotCleanup(provider, row);
+    await reconcileWokenSnapshot(provider, row);
     return;
   }
   const idleFor = row.idleSince ? (now - row.idleSince.getTime()) / 1000 : 0;

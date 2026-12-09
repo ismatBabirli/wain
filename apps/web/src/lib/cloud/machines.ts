@@ -661,7 +661,7 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     if (m && (m.state === "running" || m.state === "starting")) return view(m);
   }
   let image = row.saved?.ready && !row.saved.wake?.confirmed ? row.saved.snapshot : null;
-  if (!m && !image) {
+  if (!m && (!image || row.saved?.wake?.restoreOrigin)) {
     const current = await reconcileMissingMachine(cloud.provider, row);
     if (!current) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
     if (current.state !== "saved" || !current.saved?.snapshot) throw gone();
