@@ -86,7 +86,7 @@ export interface Provider {
   /// can name. May answer `saving` and need asking again.
   snapshot(m: Machine, name: string, requestId?: string): Promise<SnapshotState>;
   /// Where the newest snapshot saved under `name` stands, null where none is.
-  snapshotState(name: string, priorIds?: readonly string[]): Promise<SnapshotState | null>;
+  snapshotState(name: string): Promise<SnapshotState | null>;
   /// Deletes every snapshot saved under `name`. None there answers the same.
   deleteSnapshot(name: string): Promise<void>;
   /// Retirement records provider IDs before removing any resources.

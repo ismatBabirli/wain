@@ -125,10 +125,8 @@ export function fakeProvider(plan: Plan) {
       return saving.has(name) ? "saving" : "ready";
     },
 
-    async snapshotState(name, priorIds = []) {
+    async snapshotState(name) {
       enter("snapshotState", undefined, name);
-      const id = snapshotByName.get(name);
-      if (id && priorIds.includes(id)) return null;
       return saving.has(name) ? "saving" : images.has(name) ? "ready" : null;
     },
 

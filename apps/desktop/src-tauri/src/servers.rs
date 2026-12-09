@@ -1941,6 +1941,9 @@ pub async fn retire_cloud_machine(id: String, resume_only: Option<bool>) -> Resu
     }, |provider_id| {
         let sandbox = &sandbox;
         async move { crate::wain_cloud::drop_registered(sandbox, &provider_id).await }
+    }, |provider_id| {
+        let sandbox = &sandbox;
+        async move { crate::wain_cloud::retirement_supported(Some(sandbox), &provider_id).await }
     }).await.map_err(|e| e.to_string())?;
     if retired {
         crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_dropped" }));

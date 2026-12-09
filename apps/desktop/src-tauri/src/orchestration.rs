@@ -1140,6 +1140,8 @@ pub(crate) mod elsewhere {
             crate::wain_cloud::registered_retirement(sandbox, &provider_id).await
         }, |provider_id| async move {
             crate::wain_cloud::drop_registered(sandbox, &provider_id).await
+        }, |provider_id| async move {
+            crate::wain_cloud::retirement_supported(Some(sandbox), &provider_id).await
         }).await?;
         if retired {
             if let Err(e) = machines::remove(&saved.id).await {

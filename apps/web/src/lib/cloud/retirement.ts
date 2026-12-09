@@ -1,5 +1,5 @@
 import { pool } from "../db.ts";
-import { type Cloud, reachable, type RetirementClaim, type Row, ROW, ROW_C } from "./cloud.ts";
+import { boundSnapshotAttempt, type Cloud, reachable, type RetirementClaim, type Row, ROW, ROW_C } from "./cloud.ts";
 import { type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
@@ -7,8 +7,20 @@ export const retirementBusy = () => new Refused(409, "retirement_pending", "Clou
 
 /// A saved checkout can still name the exact provider machine that owned it.
 export function retirementProviderId(row: Row) {
+  if (row.retirement?.ownerFinished) return row.retirement.providerId ?? row.retirement.saved?.previousProviderId;
   return row.providerId ?? (row.state === "saved" || row.state === "deleted" ? row.saved?.previousProviderId : null);
 }
+
+const providerIdOf = (alias: "c" | "child") =>
+  `coalesce(${alias}."providerId", case when ${alias}.state in ('saved', 'deleted') then ${alias}.saved->>'previousProviderId' end)`;
+
+const botCascade = `jsonb_build_object('cascade', coalesce((
+  select jsonb_agg(jsonb_build_object('id', child.id, 'providerId', ${providerIdOf("child")}, 'snapshot', child.saved->>'snapshot') order by child.id)
+    from cloud_machine child where child."botId" = c.id and child.state <> 'deleted'
+), '[]'::jsonb))`;
+const childrenSettled = `not exists (
+  select 1 from cloud_machine child where child."botId" = c.id and child.state = 'awake' and child."providerId" is null
+)`;
 
 /// Refuse a delayed retirement before touching a replacement's resources.
 export function verifyRetirementOwner(row: Row, expected?: string) {
@@ -22,14 +34,17 @@ export async function claimRetirement(provider: Provider, row: Row, deletedFor: 
   verifyRetirementOwner(row, expected);
   if (row.retirement) return row;
   if (row.state === "awake" && !row.providerId) throw retirementBusy();
-  const attempt = row.saved && !row.saved.ready ? row.saved.attempt : null;
-  if (row.saved && !row.saved.ready) {
-    if (!attempt) throw retirementBusy();
-    const state = await provider.snapshotState(row.saved.snapshot, attempt.priorIds);
+  const pendingSnapshot = row.saved && !row.saved.ready ? row.saved : null;
+  if (pendingSnapshot) {
+    if (!boundSnapshotAttempt(row.id, pendingSnapshot)) {
+      throw new Refused(409, "retirement_snapshot_unverified", "The original Cloud snapshot attempt could not be verified.");
+    }
+    const state = await provider.snapshotState(pendingSnapshot.snapshot);
     if (state !== "ready" && state !== "failed") throw retirementBusy();
   }
-  const snapshotIds = row.saved ? await provider.snapshotIds(row.saved.snapshot) : [];
-  if (attempt && !snapshotIds.some((id) => !attempt.priorIds.includes(id))) throw retirementBusy();
+  const currentIds = row.saved ? await provider.snapshotIds(row.saved.snapshot) : [];
+  if (pendingSnapshot && !currentIds.length) throw retirementBusy();
+  const snapshotIds = [...new Set([...currentIds, ...(row.saved?.obsoleteSnapshotIds ?? [])])];
   const claim = {
     ticket: crypto.randomUUID(),
     providerId: row.providerId,
@@ -39,11 +54,13 @@ export async function claimRetirement(provider: Provider, row: Row, deletedFor: 
     deletedFor,
   };
   const { rows } = await pool.query<Row>(
-    `update cloud_machine set retirement = $2::jsonb || jsonb_build_object('runId', (
+    `update cloud_machine c set retirement = $2::jsonb || jsonb_build_object('runId', (
         select id from machine_run where "machineId" = $1 and "endedAt" is null limit 1))
-      where id = $1 and xmin::text = $3 and retirement is null
-        and ($4::text is null or $4 = coalesce("providerId", case when state in ('saved', 'deleted') then saved->>'previousProviderId' end))
-      returning ${ROW}`,
+        || case when c.kind = 'bot' then ${botCascade} else '{}'::jsonb end
+      where c.id = $1 and c.xmin::text = $3 and c.retirement is null
+        and ($4::text is null or $4 = ${providerIdOf("c")})
+        and (c.kind <> 'bot' or ${childrenSettled})
+      returning ${ROW_C}`,
     [row.id, claim, row.revision, expected ?? null],
   );
   if (!rows[0]) throw retirementBusy();
@@ -53,9 +70,8 @@ export async function claimRetirement(provider: Provider, row: Row, deletedFor: 
 const claimedRow = `id = $1 and xmin::text = $2 and retirement->>'ticket' = $3
   and state = $4 and "providerId" is not distinct from $5 and saved is not distinct from $6::jsonb`;
 
-/// Replays only the original request, even after the owner machine is gone.
-export async function finishRetirement(provider: Provider, row: Row, claim: RetirementClaim): Promise<boolean> {
-  if (claim.saved && !claim.saved.ready && !claim.saved.attempt) return false;
+async function finishResources(provider: Provider, row: Row, claim: RetirementClaim): Promise<boolean> {
+  if (claim.saved && !claim.saved.ready && !boundSnapshotAttempt(row.id, claim.saved)) return false;
   const args = [row.id, row.revision, claim.ticket, claim.state, claim.providerId, claim.saved];
   const check = () => pool.query(`select 1 from cloud_machine where ${claimedRow}`, args);
   if (!(await check()).rowCount) return false;
@@ -78,7 +94,9 @@ export async function finishRetirement(provider: Provider, row: Row, claim: Reti
   }
   const { rows } = await pool.query<{ marked: boolean }>(
     `with finished as (
-        update cloud_machine set state = 'deleted', "providerId" = null, saved = null, retirement = null, "deletedFor" = $7, "updatedAt" = now()
+        update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $7, "updatedAt" = now(),
+          retirement = case when jsonb_array_length(retirement->'cascade') > 0
+                            then retirement || '{"ownerFinished":true}'::jsonb else null end
           where ${claimedRow} returning id
       ), closed as (
         update machine_run set "endedAt" = greatest("startedAt", now())
@@ -88,6 +106,61 @@ export async function finishRetirement(provider: Provider, row: Row, claim: Reti
     [...args, claim.deletedFor, claim.runId],
   );
   return rows[0].marked;
+}
+
+/// Previously persisted bot claims still need a cascade before their row can be finalized.
+async function prepareCascade(row: Row, claim: RetirementClaim): Promise<Row | undefined> {
+  const { rows } = await pool.query<Row>(
+    `update cloud_machine c set retirement = c.retirement || ${botCascade}
+      where ${claimedRow} and ${childrenSettled} returning ${ROW_C}`,
+    [row.id, row.revision, claim.ticket, claim.state, claim.providerId, claim.saved],
+  );
+  return rows[0];
+}
+
+async function finishChildren(cloud: Cloud, parent: Row, claim: RetirementClaim) {
+  for (const target of claim.cascade ?? []) {
+    try {
+      const { rows: [child] } = await pool.query<Row & { matches: boolean }>(
+        `select ${ROW_C}, (${providerIdOf("c")} is not distinct from $3 and c.saved->>'snapshot' is not distinct from $4) as matches
+           from cloud_machine c where c.id = $1 and c."botId" = $2`,
+        [target.id, parent.id, target.providerId, target.snapshot],
+      );
+      if (child?.matches && (child.state !== "deleted" || child.retirement)) {
+        const provider = await reachable(cloud, child);
+        if (!provider) continue;
+        const claimed = await claimRetirement(provider, child, claim.deletedFor, target.providerId ?? undefined);
+        if (!await finishRetirement(cloud, provider, claimed)) continue;
+      }
+      await pool.query(
+        `update cloud_machine c set retirement = (
+            select case when count(*) = 0 then null else jsonb_set(c.retirement, '{cascade}', jsonb_agg(target))
+                   end from jsonb_array_elements(c.retirement->'cascade') target where target->>'id' <> $3
+          ) where c.id = $1 and c.retirement->>'ticket' = $2 and c.retirement->>'ownerFinished' = 'true'`,
+        [parent.id, claim.ticket, target.id],
+      );
+    } catch (e) {
+      console.error(`cloud ${target.id}: retirement with its bot is still pending:`, e);
+    }
+  }
+}
+
+const finishing = new Set<string>();
+
+/// Replays exact captured resources and retains unfinished children after the owner is gone.
+export async function finishRetirement(cloud: Cloud, provider: Provider | null, row: Row): Promise<boolean> {
+  if (!row.retirement || finishing.has(row.id)) return false;
+  finishing.add(row.id);
+  try {
+    const prepared = row.kind === "bot" && !row.retirement.cascade ? await prepareCascade(row, row.retirement) : row;
+    const claim = prepared?.retirement;
+    if (!prepared || !claim) return false;
+    if (!claim.ownerFinished && (!provider || !await finishResources(provider, prepared, claim))) return false;
+    await finishChildren(cloud, prepared, claim);
+    return true;
+  } finally {
+    finishing.delete(row.id);
+  }
 }
 
 /// An older attempt can reconcile confirmed absence without acquiring a new Delete.
@@ -106,19 +179,18 @@ export async function finishAbsentRetirement(row: Row, runId: string | null): Pr
   return rows[0].marked;
 }
 
-/// The ordinary sweep finishes claimed child Deletes once their bot has gone.
+/// The ordinary sweep resumes persisted Deletes and their bot cascades.
 export async function sweepRetirements(cloud: Cloud, userId?: string) {
   const { rows } = await pool.query<Row>(
     `select ${ROW_C} from cloud_machine c
-      where c.retirement is not null and c."botId" is not null
-        and not exists (select 1 from cloud_machine b where b.id = c."botId" and b.state <> 'deleted')
+      where c.retirement is not null
         ${userId ? `and c."userId" = $1` : ""}`,
     userId ? [userId] : [],
   );
   for (const row of rows) {
     try {
-      const provider = await reachable(cloud, row);
-      if (provider && row.retirement) await finishRetirement(provider, row, row.retirement);
+      const provider = row.retirement?.ownerFinished ? null : await reachable(cloud, row);
+      await finishRetirement(cloud, provider, row);
     } catch (e) {
       console.error(`cloud ${row.id}: retirement is still pending:`, e);
     }

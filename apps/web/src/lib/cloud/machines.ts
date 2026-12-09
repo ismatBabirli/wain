@@ -8,6 +8,7 @@ import {
   BOT_DISK_GB,
   type Cloud,
   diskFullLine,
+  dropSavedSnapshot,
   type Host,
   machineSecret,
   type PausedFor,
@@ -425,11 +426,20 @@ export async function startMachine(cloud: Cloud, userId: string, origin: string,
   const { files, tag, repo } = await filesFor(cloud, { id, slug, kind }, userId, origin, bot ? zoneOf(b.timezone) : null);
   const avatar = b.avatar as { shape?: unknown; hue?: unknown } | null | undefined;
   const face = bot && typeof avatar?.shape === "string" && typeof avatar.hue === "number" ? { shape: avatar.shape.slice(0, 32), hue: avatar.hue } : null;
-  await pool.query(
-    `insert into cloud_machine (id, "organizationId", "userId", kind, slug, "repoId", size, title, avatar, "botId", host, "boatAccountId", state, "resumeTurn", "diskFull", "awakeSince", "createdAt", "updatedAt")
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, 'awake', false, false, case when $11 = 'boat' then now() end, now(), now())`,
-    [id, orgId, userId, kind, slug, repo?.id ?? null, size, title, face === null ? null : JSON.stringify(face), bot ? null : (by?.id ?? null), host, boat?.accountId ?? null],
+  const { rowCount } = await pool.query(
+    `with bot as (
+       update cloud_machine set "updatedAt" = now()
+        where id = $10 and "providerId" = $13 and state = 'awake' and retirement is null returning id
+     )
+     insert into cloud_machine (id, "organizationId", "userId", kind, slug, "repoId", size, title, avatar, "botId", host, "boatAccountId", state, "resumeTurn", "diskFull", "awakeSince", "createdAt", "updatedAt")
+     select $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, 'awake', false, false, case when $11 = 'boat' then now() end, now(), now()
+       where $10::text is null or exists (select id from bot)`,
+    [
+      id, orgId, userId, kind, slug, repo?.id ?? null, size, title, face, bot ? null : (by?.id ?? null),
+      host, boat?.accountId ?? null, by?.providerId ?? null,
+    ],
   );
+  if (!rowCount) throw retirementBusy();
   let run: { id: string; opened: boolean } | null = null;
   let made: Machine | null = null;
   try {
@@ -606,8 +616,12 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     if (m) {
       if (m.state !== "running" && m.state !== "starting") m = await cloud.provider.resume(m);
       if (saved) {
-        await cloud.provider.deleteSnapshot(saved.snapshot).catch((e) => console.error(`cloud ${id}: snapshot not dropped:`, e));
-        saved = null;
+        try {
+          await dropSavedSnapshot(cloud.provider, saved);
+          saved = null;
+        } catch (e) {
+          console.error(`cloud ${id}: snapshot not dropped:`, e);
+        }
       }
     } else {
       // From its snapshot the disk is the task's as it was, conversation and
@@ -810,10 +824,9 @@ async function retirementStatus(cloud: Cloud, row: RetirementRow | null, expecte
   if (!row.retirement && row.state === "deleted" && row.deletedFor !== "left_on_boat" && !row.providerId && !row.saved) return { retirement: "retired" };
   verifyRetirementOwner(row, expected);
   if (row.retirement) {
-    const provider = await reachable(cloud, row);
-    if (!provider) return { retirement: "left_on_boat" };
-    if (!await finishRetirement(provider, row, row.retirement)) return { retirement: "unverified" };
-    if (row.kind === "bot") await dropBotTasks(cloud, row, row.retirement.deletedFor);
+    const provider = row.retirement.ownerFinished ? null : await reachable(cloud, row);
+    if (!provider && !row.retirement.ownerFinished) return { retirement: "left_on_boat" };
+    if (!await finishRetirement(cloud, provider, row)) return { retirement: "unverified" };
     return { retirement: "retired" };
   }
   // A wake can have no new provider ID yet. The saved machine's ID only applies to a stopped row.
@@ -823,7 +836,9 @@ async function retirementStatus(cloud: Cloud, row: RetirementRow | null, expecte
     const result = provider && await provider.lookup(providerId);
     if (result?.kind === "unverified" || (!row.providerId && result?.kind === "managed")) return { retirement: "unverified" };
     if (provider && result?.kind === "absent") {
-      if (row.saved && await provider.snapshotState(row.saved.snapshot) !== null) return { retirement: "unverified" };
+      if (row.saved && (!row.saved.ready || row.saved.obsoleteSnapshotIds?.length || await provider.snapshotState(row.saved.snapshot) !== null)) {
+        return { retirement: "unverified" };
+      }
       return { retirement: await finishAbsentRetirement(row, row.openRunId) ? "retired" : "unverified" };
     }
   }
@@ -870,7 +885,9 @@ export async function dropBotTask(cloud: Cloud, bot: Row, id: unknown, expected?
 /// machine goes whichever client deleted the bot.
 export async function retireMachine(cloud: Cloud, row: Row) {
   if (row.kind !== "bot") throw new Refused(409, "not_a_bot", "Only a bot's machine goes with its bot.");
-  if ((await dropRow(cloud, row, null, row.providerId ?? undefined)).marked) countBot("cloud_bot_deleted", { why: "deleted" });
+  const { rows: [current] } = await pool.query<Row>(`select ${ROW_C} from cloud_machine c where c.id = $1`, [row.id]);
+  if (!current) throw gone();
+  if ((await dropRow(cloud, current, null, row.providerId ?? undefined)).marked) countBot("cloud_bot_deleted", { why: "deleted" });
 }
 
 /// Deletes a machine and its snapshot at the provider, then marks its row
@@ -881,6 +898,10 @@ export async function retireMachine(cloud: Cloud, row: Row) {
 /// count it once. A bot's machine takes the task machines it started with it.
 export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | null = null, expected?: string) {
   verifyRetirementOwner(row, expected);
+  if (row.retirement?.ownerFinished) {
+    await finishRetirement(cloud, null, row);
+    return { marked: false, leftOnBoat: false };
+  }
   const provider = await reachable(cloud, row);
   if (!provider) {
     if (row.retirement || row.state === "deleted") return { marked: false, leftOnBoat: true };
@@ -895,18 +916,8 @@ export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | nul
   }
   if (!row.retirement) await lookupMachine(provider, row.providerId ?? row.saved?.previousProviderId ?? null);
   const claimed = await claimRetirement(provider, row, deletedFor, expected);
-  const claim = claimed.retirement!;
-  if (!await finishRetirement(provider, claimed, claim)) throw retirementBusy();
-  if (row.kind === "bot") await dropBotTasks(cloud, row, claim.deletedFor);
-  return { marked: true, leftOnBoat: false };
-}
-
-/// The task machines a bot's machine started go with it: only that machine
-/// knew them, so nothing else would ever settle or delete them. Each one
-/// left is logged and stays for the sweep and the 30-day clock.
-async function dropBotTasks(cloud: Cloud, bot: Row, deletedFor: "lapsed" | null) {
-  const { rows } = await pool.query<Row>(`select ${ROW_C} from cloud_machine c where c."botId" = $1 and c.state <> 'deleted'`, [bot.id]);
-  for (const task of rows) await dropRow(cloud, task, deletedFor).catch((e) => console.error(`cloud ${task.id}: not deleted with its bot:`, e));
+  if (!await finishRetirement(cloud, provider, claimed)) throw retirementBusy();
+  return { marked: !claimed.retirement?.ownerFinished, leftOnBoat: false };
 }
 
 /// The org's role for `userId`, refused where they aren't a member.

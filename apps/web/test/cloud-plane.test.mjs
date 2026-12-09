@@ -371,13 +371,18 @@ describe("cloud plane", { skip }, () => {
     await beat(first, id, idleFor(600));
     fake.set(first, "stopped");
     await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours' where id = $1`, [id]);
-    const name = cloudMod.snapshotName(id);
-
     // Two sweeps at once (the cron's and a listing's) ask for one snapshot.
-    fake.saving.add(name);
+    cloud.provider = {
+      ...fake.provider,
+      snapshot(machine, name, request) {
+        fake.saving.add(name);
+        return fake.provider.snapshot(machine, name, request);
+      },
+    };
     await Promise.all([cloudMod.sweep(cloud), cloudMod.sweep(cloud)]);
     let r = await row(id);
-    assert.equal(r.saved.snapshot, name);
+    const name = r.saved.snapshot;
+    assert.equal(name, cloudMod.snapshotName(id, r.saved.attempt.request));
     assert.equal(fake.calls.filter((c) => c.op === "snapshot" && c.arg === name).length, 1);
     await cloudMod.sweep(cloud);
     assert.ok(fake.held(first), "kept until the snapshot is ready");
@@ -412,12 +417,13 @@ describe("cloud plane", { skip }, () => {
     await beat(p, id, idleFor(600));
     fake.set(p, "stopped");
     await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours' where id = $1`, [id]);
-    fake.saving.add(cloudMod.snapshotName(id));
     await cloudMod.sweep(cloud);
+    const name = (await row(id)).saved.snapshot;
+    fake.saving.add(name);
     await plane.resumeMachine(cloud, USER, id, SITE);
     const r = await row(id);
     assert.deepEqual([r.providerId, r.saved], [p, null]);
-    assert.equal(fake.images.has(cloudMod.snapshotName(id)), false);
+    assert.equal(fake.images.has(name), false);
   });
 
   test("a disk past 90% grows by half, up to 200 GB", async () => {
@@ -605,37 +611,35 @@ describe("cloud plane", { skip }, () => {
 
   test("Delete waits for the current snapshot attempt even when an older snapshot failed", async () => {
     const { id, p } = await running();
-    const snapshot = cloudMod.snapshotName(id);
+    const older = cloudMod.snapshotName(id, "old-attempt");
     await beat(p, id, idleFor(600));
     fake.set(p, "stopped");
-    await fake.provider.snapshot(await fake.provider.get(p), snapshot, "old-attempt");
-    const [failedId] = await fake.provider.snapshotIds(snapshot);
+    await fake.provider.snapshot(await fake.provider.get(p), older, "old-attempt");
+    const [failedId] = await fake.provider.snapshotIds(older);
     await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours', saved = $2 where id = $1`, [
-      id, { snapshot, attempt: { request: "old-attempt", priorIds: [] } },
+      id, { snapshot: older, attempt: { request: "old-attempt" } },
     ]);
     const submitted = Promise.withResolvers();
     const resumed = Promise.withResolvers();
     const snapshotNow = fake.provider.snapshot;
     const status = fake.provider.snapshotState;
-    let released = false;
     cloud.provider = {
       ...fake.provider,
-      async snapshotState(name, priorIds = []) {
-        if (!released) return priorIds.includes(failedId) ? null : "failed";
-        return status(name, priorIds);
+      async snapshotState(name) {
+        return name === older ? "failed" : status(name);
       },
       async snapshot(machine, name, requestId) {
-        submitted.resolve(requestId);
+        submitted.resolve({ name, requestId });
         await resumed.promise;
-        await snapshotNow(machine, name, requestId);
-        released = true;
-        return "ready";
+        return snapshotNow(machine, name, requestId);
       },
     };
     const sweeping = cloudMod.sweep(cloud, USER);
+    const { name, requestId } = await submitted.promise;
     try {
-      assert.notEqual(await submitted.promise, "old-attempt");
-      assert.deepEqual((await row(id)).saved.attempt.priorIds, [failedId]);
+      assert.notEqual(name, older);
+      assert.equal(name, cloudMod.snapshotName(id, requestId));
+      assert.deepEqual((await row(id)).saved.obsoleteSnapshotIds, [failedId]);
       const before = fake.calls.length;
       await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_pending" });
       assert.ok(!fake.calls.slice(before).some(({ op }) => ["snapshotIds", "delete", "deleteSnapshotById"].includes(op)));
@@ -644,11 +648,29 @@ describe("cloud plane", { skip }, () => {
       resumed.resolve();
       await sweeping;
     }
-    const [newSnapshotId] = await fake.provider.snapshotIds(snapshot);
+    const [newSnapshotId] = await fake.provider.snapshotIds(name);
     assert.notEqual(newSnapshotId, failedId);
     await plane.deleteMachine(cloud, USER, id, undefined, p);
     assert.equal((await row(id)).state, "deleted");
-    assert.ok(fake.calls.some(({ op, arg }) => op === "deleteSnapshotById" && arg === newSnapshotId));
+    assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), [newSnapshotId, failedId]);
+  });
+
+  test("a ready legacy snapshot name cannot prove the persisted attempt completed", async () => {
+    const { id, p } = await running();
+    const snapshot = cloudMod.snapshotName(id);
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    await fake.provider.snapshot(await fake.provider.get(p), snapshot, "older");
+    await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours', saved = $2 where id = $1`, [
+      id, { snapshot, attempt: { request: "uncertain-new-attempt" } },
+    ]);
+    await cloudMod.sweep(cloud, USER);
+    await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_snapshot_unverified" });
+    assert.equal((await row(id)).retirement, null);
+    assert.ok(fake.held(p));
+    assert.ok(fake.images.has(snapshot));
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    assert.equal((await row(id)).providerId, p);
   });
 
   test("control plane retries the original snapshot after Delete loses the owner", async () => {
@@ -677,7 +699,7 @@ describe("cloud plane", { skip }, () => {
     assert.equal(fake.images.has(snapshot), false);
     assert.deepEqual([(await row(id)).state, (await row(id)).retirement], ["deleted", null]);
     assert.notEqual((await runs(id))[0].endedAt, null);
-    assert.deepEqual(attempts, [original]);
+    assert.deepEqual(attempts, [original, original]);
     assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), [original]);
     assert.equal(fake.calls.filter(({ op }) => op === "delete").length, 1);
   });

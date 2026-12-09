@@ -89,7 +89,8 @@ export type Saved = {
   ready?: boolean;
   asked?: number;
   previousProviderId?: string;
-  attempt?: { request: string; priorIds: string[] };
+  attempt?: { request: string };
+  obsoleteSnapshotIds?: string[];
 } | null;
 export type RetirementClaim = {
   ticket: string;
@@ -99,6 +100,8 @@ export type RetirementClaim = {
   snapshotIds: string[];
   runId: string | null;
   deletedFor: "lapsed" | null;
+  cascade?: { id: string; providerId: string | null; snapshot: string | null }[];
+  ownerFinished?: boolean;
 };
 
 export type Host = "cloud" | "boat";
@@ -150,8 +153,20 @@ export async function reachable(cloud: Cloud, row: Pick<Row, "host" | "userId" |
   });
 }
 
-/// The snapshot a task's machine is saved under. One per task: a later one replaces it.
-export const snapshotName = (id: string) => `wain-task-${id}`;
+/// A new save has its own provider name, even when an earlier attempt failed.
+export const snapshotName = (id: string, request?: string) => request ? `wain-task-save-${request}` : `wain-task-${id}`;
+
+/// A legacy name reused across requests cannot establish which attempt completed.
+export function boundSnapshotAttempt(id: string, saved: NonNullable<Saved>) {
+  const request = saved.attempt?.request;
+  return request && saved.snapshot === snapshotName(id, request) ? request : undefined;
+}
+
+/// Drops the task's saved image and exact failed attempts once its live machine is ready.
+export async function dropSavedSnapshot(provider: Provider, saved: NonNullable<Saved>) {
+  for (const id of saved.obsoleteSnapshotIds ?? []) await provider.deleteSnapshotById(id);
+  await provider.deleteSnapshot(saved.snapshot);
+}
 
 /// "31 Jan", as the lines about a deletion name the day.
 export const shortDay = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
@@ -346,7 +361,7 @@ export async function heartbeat(cloud: Cloud, row: Row, body: Record<string, unk
   const m = provider && row.providerId ? await provider.get(row.providerId) : null;
   if (!provider || !m) return new Response(null, { status: 204 });
   if (row.saved?.ready) {
-    await provider.deleteSnapshot(row.saved.snapshot);
+    await dropSavedSnapshot(provider, row.saved);
     await pool.query(`update cloud_machine set saved = null where id = $1 and "providerId" = $2 and retirement is null`, [row.id, row.providerId]);
   }
   const full = await growDisk(cloud, row, m, body.disk);
@@ -475,25 +490,38 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
   // A bot's machine only ever pauses: never saved and deleted for being idle.
   if (row.kind === "bot" || row.resumeTurn || idleFor < SAVE_AFTER) return;
   if (!row.saved?.ready) {
-    const name = snapshotName(row.id);
-    let attempt = row.saved?.attempt;
-    const state = row.saved ? await provider.snapshotState(name, attempt?.priorIds) : null;
+    let saved = row.saved;
+    let request = saved ? boundSnapshotAttempt(row.id, saved) : undefined;
+    if (saved && !request) return;
+    const state = saved ? await provider.snapshotState(saved.snapshot) : null;
     if (state === "saving") return;
     if (state !== "ready") {
       // Persist the attempt before asking the provider. A retry of an unreadable reply uses the same idempotency key.
-      if (!attempt || state === "failed") {
-        attempt = { request: crypto.randomUUID(), priorIds: await provider.snapshotIds(name) };
+      if (!request || state === "failed") {
+        const obsoleteSnapshotIds = saved
+          ? [...new Set([...(saved.obsoleteSnapshotIds ?? []), ...await provider.snapshotIds(saved.snapshot)])]
+          : [];
+        request = crypto.randomUUID();
+        saved = {
+          snapshot: snapshotName(row.id, request), asked: now, attempt: { request },
+          ...(obsoleteSnapshotIds.length ? { obsoleteSnapshotIds } : {}),
+        };
         const { rowCount } = await pool.query(
           `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and saved is not distinct from $3::jsonb
             and "providerId" = $4 and retirement is null`,
-          [row.id, { snapshot: name, asked: now, attempt }, row.saved, row.providerId],
+          [row.id, saved, row.saved, row.providerId],
         );
         if (!rowCount) return;
       }
-      await provider.snapshot(m, name, attempt.request).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
+      const name = saved?.snapshot;
+      if (name) await provider.snapshot(m, name, request).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
       return;
     }
-    const ready = { snapshot: name, ready: true };
+    if (!saved) return;
+    const ready = {
+      snapshot: saved.snapshot, ready: true,
+      ...(saved.obsoleteSnapshotIds?.length ? { obsoleteSnapshotIds: saved.obsoleteSnapshotIds } : {}),
+    };
     const { rowCount } = await pool.query(
       `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and "providerId" = $3
         and saved is not distinct from $4::jsonb and retirement is null`,

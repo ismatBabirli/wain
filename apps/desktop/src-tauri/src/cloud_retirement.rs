@@ -103,7 +103,9 @@ impl From<crate::cloud::Refused> for DropError {
     fn from(error: crate::cloud::Refused) -> Self {
         if error.status == 405 {
             Self::Refused("Update the Cloud control plane before retiring this machine.".into())
-        } else if matches!(error.status, 401 | 403) || error.code == "retirement_owner_changed" {
+        } else if matches!(error.status, 400 | 401 | 403)
+            || matches!(error.code.as_str(), "retirement_owner_changed" | "retirement_snapshot_unverified")
+        {
             Self::Refused(error.message)
         } else {
             Self::Uncertain(error.message)
@@ -163,7 +165,9 @@ const BOAT_PENDING: &str = "The Boat has not confirmed the machine was deleted."
 
 /// Retries the same owner fence after a lost reply without letting an uncertain delete release it.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub(crate) async fn retire<Owner, Reply, Status, Check, Delete, Drop>(key: &str, resume_only: bool, owner: Owner, status: Status, delete: Delete) -> Result<bool>
+pub(crate) async fn retire<Owner, Reply, Status, Check, Delete, Drop, Support, Probe>(
+    key: &str, resume_only: bool, owner: Owner, status: Status, delete: Delete, supports: Support,
+) -> Result<bool>
 where
     Owner: Fn(&'static str, Value) -> Reply,
     Reply: Future<Output = Result<Value>>,
@@ -171,6 +175,8 @@ where
     Check: Future<Output = Result<RetirementState>>,
     Delete: FnOnce(String) -> Drop,
     Drop: Future<Output = std::result::Result<(), DropError>>,
+    Support: FnOnce(String) -> Probe,
+    Probe: Future<Output = Result<()>>,
 {
     let name = attempt_name(key);
     let _guard = crate::store::lock_across_processes(&format!("cloud-retirement-{name}")).await
@@ -193,8 +199,6 @@ where
         let id = owner("cloud_retirement_provider", json!({})).await
             .context("Could not verify the Cloud owner before retirement")?;
         attempt.provider_id = Some(serde_json::from_value::<String>(id)?);
-        attempt.reserving = true;
-        crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
     }
     let provider_id = attempt.provider_id.clone().context("The original Cloud provider identity is unavailable.")?;
     if attempt.issued {
@@ -210,6 +214,11 @@ where
             RetirementState::Unverified => anyhow::bail!("The provider has not confirmed ownership or removal of this machine."),
             RetirementState::Active => {}
         }
+    }
+    supports(provider_id.clone()).await?;
+    if first_reservation {
+        attempt.reserving = true;
+        crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
     }
     let args = json!({ "ticket": attempt.ticket, "providerId": provider_id });
     let result = match owner("reserve_cloud_retirement_for", args).await {
@@ -288,5 +297,7 @@ pub(crate) async fn retire_self() -> Result<bool> {
         }
     }, |_| async { Ok(RetirementState::Active) }, |provider_id| async move {
         crate::wain_cloud::retire(&provider_id).await
+    }, |provider_id| async move {
+        crate::wain_cloud::retirement_supported(None, &provider_id).await
     }).await
 }

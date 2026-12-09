@@ -290,8 +290,8 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       return s.status === "pending" ? "saving" : s.status;
     },
 
-    async snapshotState(name, priorIds = []) {
-      const s = (await snapshots()).filter((s) => s.name === name && !priorIds.includes(s.id)).at(-1);
+    async snapshotState(name) {
+      const s = (await snapshots()).filter((s) => s.name === name).at(-1);
       if (!s) return null;
       return s.status === "ready" ? "ready" : s.status === "failed" ? "failed" : ("saving" satisfies SnapshotState);
     },

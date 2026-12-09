@@ -196,6 +196,28 @@ pub(crate) async fn registered_retirement(id: &str, provider_id: &str) -> anyhow
     Ok(serde_json::from_value(answer["retirement"].clone())?)
 }
 
+/// An older control plane must be detected before the owner accepts a retirement fence.
+pub(crate) async fn retirement_supported(id: Option<&str>, provider_id: &str) -> anyhow::Result<()> {
+    let mut body = json!({ "providerId": provider_id });
+    let answer = match on_bot().await.map_err(anyhow::Error::msg)? {
+        Some(bot) => {
+            let path = if let Some(id) = id {
+                body["id"] = json!(checked(id).map_err(anyhow::Error::msg)?);
+                "machines/retirement"
+            } else {
+                "retire"
+            };
+            bot_json(bot, Method::PATCH, path, body).await.ok()
+        }
+        None => {
+            let id = checked(id.ok_or_else(|| anyhow::anyhow!("Missing Cloud registration."))?).map_err(anyhow::Error::msg)?;
+            cloud::call(Method::PATCH, &format!("/machines/{id}/retirement"), Some(body), cloud::READ).await.ok()
+        }
+    };
+    anyhow::ensure!(answer.is_some_and(|body| body["boundRetirement"] == true), "Wain Cloud could not confirm support for bound retirement.");
+    Ok(())
+}
+
 /// This bot's machine deletes itself: its bot is gone (#258).
 pub(crate) async fn retire(provider_id: &str) -> Result<(), DropError> {
     let bot = on_bot().await.map_err(DropError::Refused)?

@@ -204,6 +204,26 @@ describe("cloud routes", { skip }, () => {
     assert.deepEqual(await listed.json(), { machines: [] });
   });
 
+  test("signed-in bound retirement rejects malformed identity and probes without changing the machine", async () => {
+    const { id, p } = await machine();
+    const path = `/api/app/cloud/machines/${id}/retirement`;
+    const before = h.box.calls.length;
+    for (const method of ["DELETE", "PUT", "PATCH"]) {
+      for (const body of [undefined, {}, { providerId: 42 }, { providerId: "../other" }]) {
+        const refused = await call(method, path, { body });
+        assert.equal(refused.status, 400);
+        assert.equal((await refused.json()).error, "invalid_provider_id");
+      }
+    }
+    const supported = await call("PATCH", path, { body: { providerId: p } });
+    assert.equal(supported.status, 200);
+    assert.deepEqual(await supported.json(), { boundRetirement: true });
+    assert.deepEqual(h.box.calls.slice(before), []);
+    const current = await row(id);
+    assert.deepEqual([current.providerId, current.state, current.retirement], [p, "awake", null]);
+    assert.equal((await call("DELETE", `/api/app/cloud/machines/${id}`)).status, 200);
+  });
+
   test("the picker's state names each org's plan and why Cloud is greyed, and which orgs hold a repo", async () => {
     assert.equal((await call("GET", "/api/app/cloud/state", { token: null })).status, 401);
     const state = await (await call("GET", `/api/app/cloud/state?repo=${REPO}`)).json();

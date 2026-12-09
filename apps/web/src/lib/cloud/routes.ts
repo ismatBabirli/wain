@@ -49,6 +49,7 @@ import {
   wakeFunded,
 } from "./machines.ts";
 import { isSize } from "./meter.ts";
+import { Refused } from "./refused.ts";
 import {
   addProject,
   cancelBuild,
@@ -156,18 +157,27 @@ export const retirementRoute = userRoute<{ id: string }>((_req, cloud, userId, {
 
 const validProviderId = (id: unknown): id is string => typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id);
 
-/// Automatic Delete uses a route that requires the exact reserved provider machine.
-export const retireReservedRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) => {
-  const providerId: unknown = (await body(req))?.providerId;
-  if (!validProviderId(providerId)) return error(400, "invalid_provider_id");
-  return deleteMachine(cloud, userId, id, req.headers, providerId);
+function requiredProviderId(id: unknown): string {
+  if (!validProviderId(id)) throw new Refused(400, "invalid_provider_id", "A valid Cloud provider identity is required.");
+  return id;
+}
+
+const retirementSupport = () => ({ boundRetirement: true });
+
+/// Read-only capability check, deliberately distinct from retiring or checking a claim.
+export const retirementSupportRoute = userRoute<{ id: string }>(async (req) => {
+  requiredProviderId((await body(req))?.providerId);
+  return retirementSupport();
 });
 
-export const reservedRetirementRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) => {
-  const providerId: unknown = (await body(req))?.providerId;
-  if (!validProviderId(providerId)) return error(400, "invalid_provider_id");
-  return machineRetirement(cloud, userId, id, providerId);
-});
+/// Automatic Delete uses a route that requires the exact reserved provider machine.
+export const retireReservedRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) =>
+  deleteMachine(cloud, userId, id, req.headers, requiredProviderId((await body(req))?.providerId)),
+);
+
+export const reservedRetirementRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) =>
+  machineRetirement(cloud, userId, id, requiredProviderId((await body(req))?.providerId)),
+);
 
 /// Settings → Cloud → Bots for one org (#258).
 export const botsRoute = userRoute<{ org: string }>((_req, cloud, userId, { org }) => orgBots(cloud, userId, org));
@@ -216,6 +226,13 @@ export const botRetireReservedRoute = machineRoute(cloudFromEnv, async (cloud, r
 export const botReservedRetirementRoute = machineRoute(cloudFromEnv, async (cloud, row, body) => {
   if (!validProviderId(body.providerId)) return error(400, "invalid_provider_id");
   return Response.json(await botTaskRetirement(cloud, row, body.id, body.providerId));
+});
+
+/// The bot checks the same capability before fencing any owner, including itself.
+export const botRetirementSupportRoute = machineRoute(cloudFromEnv, async (_cloud, bot, body) => {
+  if (bot.kind !== "bot") return error(403, "not_a_bot");
+  requiredProviderId(body.providerId);
+  return Response.json(retirementSupport());
 });
 
 /// A bot's machine whose bot was deleted on it deletes itself (#258).
