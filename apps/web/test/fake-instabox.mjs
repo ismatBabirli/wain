@@ -225,7 +225,7 @@ export async function fakeInstabox({
       // The file writer this provider sends, read back as the shell would run it.
       const [, , script, , rel] = body.argv ?? [];
       const done = { stdout: "", stderr: "", exitCode: 0, timedOut: false, truncated: false };
-      if (!script?.includes('cat > "$p.tmp"') || typeof rel !== "string") {
+      if (!script?.includes('cat > "$tmp"') || typeof rel !== "string") {
         return onExec ? ok(res, 200, { ...done, ...onExec(m, body) }) : fail(res, 400, "bad_request", "unexpected command");
       }
       m.files.set(rel, body.stdin ?? "");

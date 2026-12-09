@@ -31,7 +31,7 @@ export type Spec = { vcpus: number; memMiB: number };
 /// What one create may set apart from the plan: the saved image (a task's
 /// own snapshot, on a restore), a size, and a disk size in GiB, which a
 /// provider whose disks come at one fixed size leaves out.
-export type CreateOptions = { image?: string; spec?: Spec; diskGiB?: number };
+export type CreateOptions = { image?: string; spec?: Spec; diskGiB?: number; restore?: { request: string; providerId?: string } };
 
 export type SnapshotState = "saving" | "ready" | "failed";
 

@@ -582,6 +582,18 @@ pub async fn admit_token(url: &str, token: &str) -> Result<(), String> {
     admit(url, token).await.map(|(ws, _)| drop(ws))
 }
 
+/// Verifies that the published endpoint reaches the exact Cloud provider machine.
+pub(crate) async fn admit_cloud_owner(url: &str, token: &str, provider_id: &str) -> Result<(), String> {
+    let (mut ws, _) = admit(url, token).await?;
+    let result = command_on(&mut ws, "Wain Cloud", "cloud_retirement_provider", json!({})).await;
+    ws.close(None).await.ok();
+    if result.map_err(CallError::message)?.as_str() == Some(provider_id) {
+        Ok(())
+    } else {
+        Err("The Cloud endpoint answered for a different machine.".into())
+    }
+}
+
 /// Saves a Cloud machine this server made, admitted already: a bot's own
 /// (#258), or a task's a bot on Cloud started. Named `name`, numbered where
 /// another machine has it, since `--machine` picks by name.
@@ -689,6 +701,13 @@ async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool, require_v
     if require_verified_settlement && !welcome.verified_settlement {
         return Err(CallError::Unsupported("Update Wain on the task's owner before forwarding settlement.".into()));
     }
+    let result = command_on(&mut ws, &saved.name, cmd, args).await;
+    ws.close(None).await.ok();
+    result
+}
+
+/// Reads the command reply on the socket that admitted this client.
+async fn command_on(ws: &mut Socket, name: &str, cmd: &str, args: Value) -> Result<Value, CallError> {
     ws.send(Message::text(json!({ "id": 1, "cmd": cmd, "args": args }).to_string()))
         .await
         .map_err(|e| CallError::Connection(e.to_string()))?;
@@ -712,13 +731,11 @@ async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool, require_v
                 None => Ok(frame.get("ok").cloned().unwrap_or(Value::Null)),
             };
         }
-        Err(CallError::Connection(format!("{} closed the connection before it answered", saved.name)))
+        Err(CallError::Connection(format!("{name} closed the connection before it answered")))
     };
-    let answered = tokio::time::timeout(CALL, answer)
+    tokio::time::timeout(CALL, answer)
         .await
-        .unwrap_or_else(|_| Err(CallError::Connection(format!("{} did not answer in time", saved.name))));
-    ws.close(None).await.ok();
-    answered
+        .unwrap_or_else(|_| Err(CallError::Connection(format!("{name} did not answer in time"))))
 }
 
 /// By name, or by id where two machines share one. An id wins outright, or a
@@ -996,6 +1013,27 @@ mod tests {
         // A Mac from before `app`, and a `wain-serve` from before transcription.
         assert!(welcome(serde_json::json!({ "dictation": true })).is_mac_app());
         assert!(!welcome(serde_json::json!({ "dictation": false, "release": "0.20.7" })).is_mac_app());
+    }
+
+    #[tokio::test]
+    async fn a_cloud_endpoint_must_answer_for_the_expected_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let hello = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["token"], "fixture-token");
+                ws.send(Message::text(json!({ "v": crate::serve::PROTOCOL }).to_string())).await.unwrap();
+                let call = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&call).unwrap()["cmd"], "cloud_retirement_provider");
+                ws.send(Message::text(json!({ "id": 1, "ok": "fixture-provider" }).to_string())).await.unwrap();
+            }
+        });
+        assert!(admit_cloud_owner(&url, "fixture-token", "fixture-provider").await.is_ok());
+        assert!(admit_cloud_owner(&url, "fixture-token", "another-provider").await.is_err());
+        server.await.unwrap();
     }
 
     /// #204: an older server sends a 22.9MB transcript read as one frame,

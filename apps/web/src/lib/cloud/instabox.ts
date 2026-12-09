@@ -18,7 +18,7 @@ import {
 /// rather than the SDK, which has no ports.
 
 /// A machine as Instabox answers it. Only the fields Wain Cloud reads.
-type Box = { id: string; state?: string; metadata?: Record<string, string> | null };
+type Box = { id: string; state?: string; operationId?: string | null; metadata?: Record<string, string> | null };
 type Operation = { id: string; machineId: string; state: "queued" | "running" | "succeeded" | "failed"; error?: { code?: string; message?: string } | null };
 type Saved = { id: string; name: string; status: string; sizeLocked?: boolean; defaultSpec?: Spec };
 
@@ -145,7 +145,7 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
 
   /// Publishes each file atomically so the boot helper cannot read a partial write.
   async function write(id: string, f: File) {
-    const res = await exec(id, ["sh", "-c", 'p="$HOME/$1"; mkdir -p "$(dirname "$p")" && umask 077 && cat > "$p.tmp" && mv "$p.tmp" "$p"', "sh", f.path], {
+    const res = await exec(id, ["sh", "-c", 'p="$HOME/$1"; tmp="$p.$2"; mkdir -p "$(dirname "$p")" && umask 077 && cat > "$tmp" && mv "$tmp" "$p"', "sh", f.path, randomUUID()], {
       stdin: f.content,
     });
     if (res.exitCode !== 0) throw new Error(`writing ${f.path}: ${res.stderr.trim()}`);
@@ -153,8 +153,10 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
 
   /// Publishes wain-serve's port and records its URL in the metadata, which
   /// replaces the map whole, so `meta` is what the machine should carry.
-  async function publish(id: string, meta: Record<string, string>) {
-    const port = await api<{ url: string }>("POST", `/v1/machines/${id}/ports`, { port: plan.port, access: "public", name: "wain-serve" });
+  const restoreKey = (request: string | undefined, step: string): Record<string, string> => request ? { "Idempotency-Key": `${request}-${step}` } : {};
+
+  async function publish(id: string, meta: Record<string, string>, request?: string) {
+    const port = await api<{ url: string }>("POST", `/v1/machines/${id}/ports`, { port: plan.port, access: "public", name: "wain-serve" }, restoreKey(request, "port"));
     if (!port.url) throw new Error("public ports are not configured on this Instabox");
     await api("PATCH", `/v1/machines/${id}`, { metadata: { ...meta, [URL_KEY]: port.url.replace(/^http/, "ws") } });
   }
@@ -163,30 +165,37 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
   /// it was made stopped, then writes `files` and publishes the port. Instabox
   /// takes no files at create, and a port published before the machine runs
   /// has no guest behind it to check.
-  function finish(op: Operation, meta: Record<string, string>, files: File[], respec: Spec | null) {
+  function finish(id: string, op: Operation | null, meta: Record<string, string>, files: File[], respec: Spec | null, request?: string) {
     background(async () => {
       try {
-        let done = await settled(op);
-        if (done.state === "failed") {
-          console.error(`instabox ${op.machineId}: ${done.error?.code} ${done.error?.message}`);
+        const created = op && await settled(op);
+        if (created?.state === "failed") {
+          console.error(`instabox ${id}: ${created.error?.code} ${created.error?.message}`);
           return;
         }
-        if (respec) {
-          await api("PATCH", `/v1/machines/${op.machineId}`, respec);
-          done = await settled(await api<Operation>("POST", `/v1/machines/${op.machineId}/start`, {}));
+        let stopped = !!respec;
+        if (request) {
+          const box = await api<Box>("GET", `/v1/machines/${id}`);
+          if (box.id !== id || box.metadata?.[CLOUD.key] !== CLOUD.value || box.metadata?.[TAG] !== meta[TAG] || box.metadata?.[URL_KEY]) return;
+          stopped = box.state === "stopped" || box.state === "suspended";
+          if (!stopped && box.state !== "running") return;
+        }
+        if (stopped) {
+          if (respec) await api("PATCH", `/v1/machines/${id}`, respec, restoreKey(request, "resize"));
+          const done = await settled(await api<Operation>("POST", `/v1/machines/${id}/start`, {}, restoreKey(request, "start")));
           if (done.state === "failed") {
-            console.error(`instabox ${op.machineId}: start after resize: ${done.error?.code} ${done.error?.message}`);
+            console.error(`instabox ${id}: start after restore: ${done.error?.code} ${done.error?.message}`);
             return;
           }
         }
         // A base build's machine is handed no files and serves nothing.
         if (!files.length) return;
-        for (const f of files) await write(op.machineId, f);
+        for (const f of files) await write(id, f);
         // The image waits for this mark before using either credential file.
-        await write(op.machineId, { path: CREDENTIAL_OWNER, content: op.machineId });
-        await publish(op.machineId, meta);
+        await write(id, { path: CREDENTIAL_OWNER, content: id });
+        await publish(id, meta, request);
       } catch (e) {
-        console.error(`instabox ${op.machineId}: setup failed`, e);
+        console.error(`instabox ${id}: setup failed`, e);
       }
     });
   }
@@ -233,18 +242,37 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       const { from, locked } = await source(options.image ?? plan.image);
       const spec = options.spec;
       const respec = spec && locked && (spec.vcpus !== locked.vcpus || spec.memMiB !== locked.memMiB) ? spec : null;
+      const restore = options.restore;
+      if (restore) {
+        if (!tag) throw new ProviderError(409, "restore_unverified", "Cloud could not verify the restore.");
+        const matches = (await listCloud([[TAG, tag]])).filter((box) => box.metadata?.[TAG] === tag);
+        if (matches.length > 1 || (matches[0] && !MACHINE_ID.test(matches[0].id)) ||
+            (restore.providerId && matches[0]?.id !== restore.providerId)) {
+          throw new ProviderError(409, "restore_unverified", "Cloud could not verify the restore.");
+        }
+        const existing = matches[0] && machine(matches[0]);
+        if (existing) {
+          if (!existing.url) {
+            const operationId = existing.state === "starting" ? matches[0].operationId : null;
+            const op = operationId ? await api<Operation>("GET", `/v1/operations/${encodeURIComponent(operationId)}`) : null;
+            if (!op || op.machineId === existing.id) finish(existing.id, op, meta, files, respec, restore.request);
+          }
+          return existing;
+        }
+      }
       const sized = respec ? { desiredState: "stopped" } : spec;
       const body = { ...from, ...sized, metadata: meta, failFast: true };
       let op: Operation;
       try {
-        op = await api<Operation>("POST", "/v1/machines", { ...body, autoSuspendAfterSeconds: plan.idleSeconds });
+        op = await api<Operation>("POST", "/v1/machines", { ...body, autoSuspendAfterSeconds: plan.idleSeconds }, restoreKey(restore?.request, "create"));
       } catch (e) {
         // A free plan's idle pause is fixed, and any other value is refused
         // with no machine made: take the plan's own.
         if (!(e instanceof ProviderError && e.code === "spec_not_allowed")) throw e;
-        op = await api<Operation>("POST", "/v1/machines", body);
+        op = await api<Operation>("POST", "/v1/machines", body, restoreKey(restore?.request, "create-default"));
       }
-      finish(op, meta, files, respec);
+      if (!op?.machineId || !MACHINE_ID.test(op.machineId)) throw new ProviderError(502, "machine_unverified", "Cloud could not confirm the new machine.");
+      finish(op.machineId, op, meta, files, respec, restore?.request);
       return { id: op.machineId, state: "starting", url: null };
     },
 

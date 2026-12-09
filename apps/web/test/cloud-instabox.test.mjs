@@ -49,6 +49,26 @@ describe("instabox", () => {
     assert.equal(new Set(keys).size, keys.length);
   });
 
+  test("a restarted restore publishes the endpoint on its recorded machine without creating another", async () => {
+    const interrupted = instaboxProvider({ apiKey: "ibk_test", apiUrl: h.box.url, plan: PLAN, background: () => {} });
+    const request = crypto.randomUUID();
+    const tag = request.replaceAll("-", "").slice(0, 24);
+    const creates = callsTo("POST", "/v1/machines").length;
+    const original = await interrupted.create(FILES, tag, { restore: { request } });
+    assert.equal(callsTo("POST", "/v1/machines").at(-1).headers["idempotency-key"], `${request}-create`);
+    h.setState(original.id, "running");
+    assert.equal((await h.provider.get(original.id)).url, null);
+    await assert.rejects(h.provider.create(FILES, tag, { restore: { request, providerId: made.id } }), { code: "restore_unverified" });
+    const resumed = await h.provider.create(FILES, tag, { restore: { request, providerId: original.id } });
+    assert.equal(resumed.id, original.id);
+    await h.settle();
+    const current = await h.provider.get(original.id);
+    assert.equal(current.url, `wss://7417-${h.box.machines.get(original.id).name}.instabox.test`);
+    assert.equal(h.box.machines.get(original.id).files.get(".wain/cloud-machine"), original.id);
+    assert.equal(callsTo("POST", "/v1/machines").length, creates + 1);
+    assert.equal(callsTo("POST", `/v1/machines/${original.id}/ports`).length, 1);
+  });
+
   test("get never asks about a name or another shape, nor answers a machine made for anything else", async () => {
     const before = h.box.calls.length;
     assert.equal(await h.provider.get(h.box.machines.get(made.id).name), null);
@@ -164,7 +184,7 @@ describe("instabox", () => {
     await h.settle();
     assert.equal(h.box.machines.get(restored.id).state, "running");
     const setup = h.box.calls.filter((c) => c.method === "POST" && c.path.startsWith(`/v1/machines/${restored.id}/`));
-    assert.deepEqual(setup.map((c) => [c.path.split("/").at(-1), c.body.argv?.at(-1), c.body.stdin]), [
+    assert.deepEqual(setup.map((c) => [c.path.split("/").at(-1), c.body.argv?.[4], c.body.stdin]), [
       ...restoredFiles.map((f) => ["exec", f.path, f.content]),
       ["exec", ".wain/cloud-machine", restored.id],
       ["ports", undefined, undefined],

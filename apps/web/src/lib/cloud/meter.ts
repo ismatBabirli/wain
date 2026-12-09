@@ -127,7 +127,8 @@ async function locked<T>(orgId: string, work: (q: PoolClient) => Promise<T>): Pr
 /// runs only on a plan that takes bots; or one build of a project's base
 /// (#259), whose machine is no `cloud_machine`.
 export type RunStart = { userId: string | null; size: MachineId } & (
-  | { machineId: string; from?: "paused" | "saved"; bot?: boolean; replacingProvider?: boolean; wakeProviderId?: string | null }
+  | { machineId: string; from?: "paused" | "saved"; bot?: boolean; replacingProvider?: boolean; wakeProviderId?: string | null;
+      restore?: { id: string; origin: string; image: string } }
   | { buildId: string }
 );
 
@@ -156,13 +157,18 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
     }
     const open = await q.query<{ id: string }>(`select id from machine_run where ${column} = $1 and "endedAt" is null`, [of]);
     if (open.rows[0]) return { id: open.rows[0].id, opened: false };
+    const id = crypto.randomUUID();
     if ("machineId" in run) {
-      // A restore with no new provider ID yet cannot be claimed for retirement.
+      // A restore and its billing run must survive together before any provider call.
       const claimed = await q.query(
-        `update cloud_machine set state = 'awake', "providerId" = case when $3 then null else "providerId" end, "updatedAt" = now()
+        `update cloud_machine set state = 'awake', "providerId" = case when $3 then null else "providerId" end,
+            saved = case when $6::jsonb is not null then saved || $6::jsonb else saved end, "updatedAt" = now()
           where id = $1 and state = $2 and retirement is null
-            and (not $4::boolean or "providerId" is not distinct from $5)`,
-        [run.machineId, run.from ?? "awake", run.replacingProvider === true, run.wakeProviderId !== undefined, run.wakeProviderId ?? null],
+            and (not $4::boolean or "providerId" is not distinct from $5)
+            and ($7::text is null or (saved->>'snapshot' = $7 and saved->'ready' = 'true'::jsonb
+              and saved->'wake'->'confirmed' is distinct from 'true'::jsonb))`,
+        [run.machineId, run.from ?? "awake", run.replacingProvider === true, run.wakeProviderId !== undefined, run.wakeProviderId ?? null,
+          run.restore ? { wake: { id: run.restore.id, runId: id, restoreOrigin: run.restore.origin } } : null, run.restore?.image ?? null],
       );
       if (!claimed.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
     }
@@ -178,7 +184,6 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
       const name = await orgName(q, orgId);
       throw new Refused(429, "machine_cap", `${name} has ${awake} of ${cap} Cloud machines awake. Try again when one pauses.`);
     }
-    const id = crypto.randomUUID();
     await q.query(
       `insert into machine_run (id, "organizationId", "userId", ${column}, size, "startedAt", "lastSeenAt", "perHourCents")
        values ($1, $2, $3, $4, $5, now(), now(), $6)`,

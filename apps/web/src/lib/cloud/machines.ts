@@ -331,9 +331,10 @@ async function filesFor(
   actor: string | null,
   origin: string,
   timezone: string | null = null,
+  nonce?: string,
 ) {
   const bot = row.kind === "bot";
-  const github = actor && !bot ? await bind(actor, row.slug, grantKey(cloud.secret)) : undefined;
+  const github = actor && !bot ? await bind(actor, row.slug, grantKey(cloud.secret), nonce) : undefined;
   const account = actor && bot ? await githubAccount(actor) : null;
   const author = account?.login ? authorFor(account.id, account.login) : null;
   const files: File[] = [
@@ -589,6 +590,58 @@ async function resumeBoat(cloud: Cloud, row: Row) {
   }
 }
 
+/// Continues only the restore recorded with this snapshot and billing run.
+export async function reconcileRestore(cloud: Cloud, row: Row): Promise<Machine | undefined> {
+  const saved = row.saved;
+  const wake = saved?.wake;
+  if (row.state !== "awake" || !saved?.snapshot || !wake?.restoreOrigin || wake.confirmed || row.retirement) return;
+  const args = [row.id, wake.id, wake.runId, saved.snapshot];
+  const active = `id = $1 and state = 'awake' and retirement is null and saved->>'snapshot' = $4
+    and saved->'wake'->>'id' = $2 and saved->'wake'->>'runId' = $3
+    and saved->'wake'->'confirmed' is distinct from 'true'::jsonb
+    and exists (select 1 from machine_run where id = $3 and "machineId" = $1 and "endedAt" is null)`;
+  const { rows: [current] } = await pool.query<{ providerId: string | null }>(
+    `select "providerId" from cloud_machine where ${active}`, args,
+  );
+  if (!current) return;
+  const nonce = wake.id.replaceAll("-", "").slice(0, 24);
+  let files: File[];
+  try {
+    ({ files } = await filesFor(cloud, row, row.userId, wake.restoreOrigin, null, nonce));
+  } catch (e) {
+    await pool.query(
+      `with cancelled as (
+         update cloud_machine set state = 'saved', saved = saved - 'wake', "updatedAt" = now()
+          where ${active} and "providerId" is null and saved->'wake'->'dispatched' is distinct from 'true'::jsonb returning id
+       )
+       delete from machine_run where id = $3 and "machineId" in (select id from cancelled)`, args,
+    );
+    throw e;
+  }
+  const dispatched = await pool.query(
+    `update cloud_machine set saved = jsonb_set(saved, '{wake,dispatched}', 'true'::jsonb)
+        where ${active} and "providerId" is not distinct from $5`,
+    [...args, current.providerId],
+  );
+  if (!dispatched.rowCount) return;
+  const size = isSize(row.size) ? row.size : DEFAULT_MACHINE;
+  const machine = await cloud.provider.create(files, nonce, {
+    image: saved.snapshot, spec: specOf(size),
+    restore: { request: wake.id, providerId: current.providerId ?? undefined },
+  }).catch(sizeRefused(size));
+  if (current.providerId) return current.providerId === machine.id ? machine : undefined;
+  const { rowCount } = await pool.query(
+    `update cloud_machine set "providerId" = $5, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "wakeAt" = null,
+        saved = jsonb_set(saved, '{wake,providerId}', to_jsonb($5::text)) || '{"fallback":true}'::jsonb,
+        "updatedAt" = now()
+      where ${active} and "providerId" is null`,
+    [...args, machine.id],
+  );
+  if (rowCount) return machine;
+  const attached = await pool.query(`select 1 from cloud_machine where ${active} and "providerId" = $5`, [...args, machine.id]);
+  if (attached.rowCount) return machine;
+}
+
 /// [`resumeMachine`] for a row already read. Two wakes at once (the app and a
 /// phone, say) wake it once: `admit` moves the row to awake with its run, and
 /// the second finds the run open and answers the machine as starting. A
@@ -600,7 +653,10 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   let m = await lookupMachine(cloud.provider, row.providerId);
   if (row.state === "awake") {
-    // No provider machine yet: another wake is making it from the snapshot.
+    if (!row.providerId || (m && !m.url)) {
+      const restored = await reconcileRestore(cloud, row);
+      if (restored) return view(restored);
+    }
     if (!row.providerId) return view({ state: "starting", url: null });
     if (m && (m.state === "running" || m.state === "starting")) return view(m);
   }
@@ -615,18 +671,23 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
   const size = isSize(row.size) ? row.size : DEFAULT_MACHINE;
   const from = row.state === "paused" || row.state === "saved" ? row.state : undefined;
   const replacingProvider = !m;
+  const wake = crypto.randomUUID();
   const run = await admit(cloud.billing, row.organizationId, {
     machineId: id, userId: row.userId, size, from, replacingProvider, wakeProviderId: row.providerId, bot: row.kind === "bot",
+    restore: replacingProvider && image ? { id: wake, origin, image } : undefined,
   });
   if ((from || replacingProvider) && !run.opened) return view({ state: "starting", url: m?.url ?? null });
-  const wake = crypto.randomUUID();
-  const args = [id, replacingProvider ? null : row.providerId, run.id, wake];
+  if (!m) {
+    const { rows: [current] } = await pool.query<Row>(`select ${ROW_C} from cloud_machine c where c.id = $1 and c.saved->'wake'->>'id' = $2`, [id, wake]);
+    const restored = current && await reconcileRestore(cloud, current);
+    if (!restored) throw gone();
+    return view(restored);
+  }
+  const args = [id, row.providerId, run.id, wake];
   const ownsRun = `id = $1 and state = 'awake' and retirement is null and "providerId" is not distinct from $2
     and exists (select 1 from machine_run where id = $3 and "machineId" = $1 and "endedAt" is null)`;
   const ownsWake = `(saved->>'snapshot' is null or saved->'wake'->'confirmed' = 'true'::jsonb
     or (saved->'wake'->>'id' = $4 and saved->'wake'->>'providerId' is null))`;
-  let made: Machine | null = null;
-  let publishing = false;
   try {
     // Withhold the challenge until this provider operation has answered successfully.
     const { rowCount } = await pool.query(
@@ -636,15 +697,7 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
       args,
     );
     if (!rowCount) throw gone();
-    if (m) {
-      if (m.state !== "running" && m.state !== "starting") m = await cloud.provider.resume(m);
-    } else {
-      // From its snapshot the disk is the task's as it was, conversation and
-      // all; its fallback stays until the new machine confirms the wake.
-      const { files, tag } = await filesFor(cloud, row, row.userId, origin);
-      m = made = await cloud.provider.create(files, tag, { image: image!, spec: specOf(size) }).catch(sizeRefused(size));
-    }
-    publishing = true;
+    if (m.state !== "running" && m.state !== "starting") m = await cloud.provider.resume(m);
     const { rowCount: woken } = await pool.query(
       `update cloud_machine set "providerId" = $5, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "wakeAt" = null,
               saved = case when saved->'wake'->>'id' = $4
@@ -656,12 +709,11 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
         where ${ownsRun} and ${ownsWake}`,
       [...args, m.id, new Date().toISOString()],
     );
-    publishing = false;
     // Deleted while it woke.
     if (!woken) throw gone();
     return view(m);
   } catch (e) {
-    const { rows: [rollback] } = await pool.query<{ restored: boolean }>(
+    await pool.query(
       `with rolled_back as (
           update cloud_machine set state = case when $7::boolean then $5 else state end,
               "providerId" = case when $7 then $6 else "providerId" end,
@@ -673,9 +725,6 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
         select exists(select 1 from rolled_back) as restored`,
       [...args, from ?? "awake", row.providerId, run.opened],
     );
-    if (made && (!publishing || rollback.restored)) {
-      await cloud.provider.delete(made).catch((err) => console.error(`cloud ${id}: could not delete its failed wake:`, err));
-    }
     throw e;
   }
 }

@@ -57,6 +57,14 @@ export function fakeProvider(plan: Plan) {
     },
 
     async create(files, tag, options = {}) {
+      if (options.restore) {
+        const m = [...held.values()].find((m) => m.tag === tag);
+        if (m && (!options.restore.providerId || options.restore.providerId === m.id)) {
+          enter("restoreReplay", m.id, tag);
+          return view(m);
+        }
+        if (options.restore.providerId) throw new ProviderError(409, "restore_owner_changed", "The restore owner changed.");
+      }
       enter("create", undefined, files);
       if (options.image && !images.has(options.image)) throw new ProviderError(404, "image_not_found", `no image ${options.image}`);
       n++;

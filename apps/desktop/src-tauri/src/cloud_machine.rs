@@ -156,9 +156,16 @@ pub async fn heartbeat(home: PathBuf, sandbox: String, sink: crate::sink::Sink) 
     loop {
         every.tick().await;
         let report = crate::idle::report().await;
-        let said = match beat(&home, &sandbox, &report, snapshot_wake.as_deref()).await {
+        let said = match beat(&home, &sandbox, &report, snapshot_wake.as_ref()).await {
             Ok(Some(reply)) => {
-                snapshot_wake = reply.snapshot_wake;
+                let proof = match reply.snapshot_wake {
+                    Some(wake) if endpoint_reachable(&home, &wake.url, &sandbox).await => Some(wake),
+                    _ => None,
+                };
+                if proof.is_some() && proof != snapshot_wake {
+                    every.reset_immediately();
+                }
+                snapshot_wake = proof;
                 for line in reply.say {
                     tell_bot(line, &sink).await;
                 }
@@ -178,15 +185,18 @@ pub async fn heartbeat(home: PathBuf, sandbox: String, sink: crate::sink::Sink) 
 /// chat; `Ok(None)` where this home has no `cloud.json`. `busy` stays beside
 /// the report for a control plane that reads only it, and `disk` too, which
 /// Cloud grows past 90%.
-async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport, snapshot_wake: Option<&str>) -> Result<Option<HeartbeatReply>> {
+async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport, snapshot_wake: Option<&SnapshotWake>) -> Result<Option<HeartbeatReply>> {
     let Ok(text) = tokio::fs::read_to_string(home.join(CLOUD_FILE)).await else {
         return Ok(None);
     };
     let cloud: CloudFile = serde_json::from_str(&text).context("cloud.json is not {url, secret}")?;
     let mut body = serde_json::json!({
         "sandbox": sandbox, "busy": !report.idle, "idle": report, "disk": report.disk,
-        "snapshotWake": snapshot_wake.unwrap_or("request"),
+        "snapshotWake": snapshot_wake.map_or("request", |wake| wake.id.as_str()),
     });
+    if let Some(wake) = snapshot_wake {
+        body["snapshotWakeUrl"] = serde_json::json!(wake.url);
+    }
     if cloud.bot() {
         let (bot, next) = bot_report().await;
         body["bot"] = bot;
@@ -210,17 +220,34 @@ async fn beat(home: &Path, sandbox: &str, report: &crate::idle::IdleReport, snap
 #[derive(Debug, Default, PartialEq, Eq)]
 struct HeartbeatReply {
     say: Vec<String>,
-    snapshot_wake: Option<String>,
+    snapshot_wake: Option<SnapshotWake>,
 }
 
-/// A wake challenge can only be echoed by a subsequent authenticated beat.
+#[derive(Debug, PartialEq, Eq)]
+struct SnapshotWake {
+    id: String,
+    url: String,
+}
+
+/// Proves the published route admits a real Wain client before echoing readiness.
+async fn endpoint_reachable(home: &Path, url: &str, sandbox: &str) -> bool {
+    let Ok(endpoint) = reqwest::Url::parse(url) else { return false };
+    if endpoint.scheme() != "wss" || !endpoint.username().is_empty() || endpoint.password().is_some() {
+        return false;
+    }
+    let Ok(token) = tokio::fs::read_to_string(home.join("serve-token")).await else { return false };
+    matches!(tokio::time::timeout(Duration::from_secs(8), crate::machines::admit_cloud_owner(url, token.trim(), sandbox)).await, Ok(Ok(())))
+}
+
+/// A wake challenge names the exact endpoint the next heartbeat must prove.
 fn heartbeat_reply(body: &str) -> HeartbeatReply {
     let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let snapshot_wake = body["snapshotWake"].as_str().zip(body["snapshotWakeUrl"].as_str())
+        .filter(|(id, _)| uuid::Uuid::parse_str(id).is_ok())
+        .map(|(id, url)| SnapshotWake { id: id.to_owned(), url: url.to_owned() });
     HeartbeatReply {
         say: body["say"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_string)).collect(),
-        snapshot_wake: body["snapshotWake"].as_str()
-            .filter(|value| uuid::Uuid::parse_str(value).is_ok())
-            .map(str::to_owned),
+        snapshot_wake,
     }
 }
 
@@ -328,6 +355,7 @@ mod tests {
         )
         .unwrap();
         let challenge = "34950861-d387-42de-b7f5-de3c7856843d";
+        let endpoint = "wss://fixture.example.test";
         let received = tokio::spawn(async move {
             // Head, then as much body as it says: the report nests objects,
             // so a chunk ending in `}` is not the end.
@@ -341,7 +369,7 @@ mod tests {
                     .unwrap_or(0);
                 body.len() >= len
             };
-            let body = format!(r#"{{"snapshotWake":"{challenge}"}}"#);
+            let body = format!(r#"{{"snapshotWake":"{challenge}","snapshotWakeUrl":"{endpoint}"}}"#);
             let challenge_reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let mut requests = Vec::new();
             for reply in [challenge_reply.as_str(), "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"] {
@@ -360,8 +388,8 @@ mod tests {
         });
 
         let reply = beat(&home, "bx_23456789", &report(true), None).await.unwrap().unwrap();
-        assert_eq!(reply.snapshot_wake.as_deref(), Some(challenge));
-        assert_eq!(beat(&home, "bx_23456789", &report(true), reply.snapshot_wake.as_deref()).await.unwrap(), Some(HeartbeatReply::default()));
+        assert_eq!(reply.snapshot_wake.as_ref().unwrap().id, challenge);
+        assert_eq!(beat(&home, "bx_23456789", &report(true), reply.snapshot_wake.as_ref()).await.unwrap(), Some(HeartbeatReply::default()));
         let requests = received.await.unwrap();
         let request = &requests[0];
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
@@ -389,6 +417,7 @@ mod tests {
         let (_, echo) = requests[1].split_once("\r\n\r\n").unwrap();
         let echo: serde_json::Value = serde_json::from_str(echo).unwrap();
         assert_eq!(echo["snapshotWake"], challenge);
+        assert_eq!(echo["snapshotWakeUrl"], endpoint);
         std::fs::remove_dir_all(&home).unwrap();
     }
 
