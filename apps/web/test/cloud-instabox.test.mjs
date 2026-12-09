@@ -110,6 +110,15 @@ describe("instabox", () => {
     assert.deepEqual(callsTo("POST", `/v1/machines/${made.id}/start`).map((c) => c.headers["idempotency-key"]), [key, key]);
     assert.equal(await h.provider.startStatus(resumed, resumed.startOperation), "pending");
     assert.equal(h.box.machines.get(made.id).state, "resuming");
+    const operation = await fetch(`${h.box.url}/v1/operations/${resumed.startOperation}?wait=1s`, {
+      headers: { "X-API-Key": "ibk_test" },
+    }).then((response) => response.json());
+    const machine = h.box.machines.get(made.id);
+    machine.state = "suspended";
+    machine.updatedAt = new Date(Date.parse(operation.updatedAt) - 1000).toISOString();
+    assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "succeeded");
+    machine.updatedAt = new Date(Date.parse(operation.updatedAt) + 1000).toISOString();
+    assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "stopped_after_start");
   });
 
   test("a delete names the machine in its confirm header", async () => {

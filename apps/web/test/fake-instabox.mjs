@@ -162,6 +162,7 @@ export async function fakeInstabox({
       // A long poll ends the operation, so a wait finishes.
       if (url.searchParams.has("wait") && op.state !== "succeeded" && op.state !== "failed") {
         op.state = "succeeded";
+        op.updatedAt = now();
         const m = machines.get(op.machineId);
         if (m && op.type === "create") m.state = m.desiredState === "stopped" ? "stopped" : "running";
         if (m && (op.type === "start" || op.type === "resume")) m.state = "running";

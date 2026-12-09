@@ -660,6 +660,72 @@ describe("cloud plane", { skip }, () => {
     }
   });
 
+  test("retry settles the terminal start before billing a fresh provider wake", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const startStatus = fake.provider.startStatus;
+    const keys = [];
+    fake.provider.resume = async (machine, key) => {
+      keys.push(key);
+      if (keys.length === 1) return { ...machine, state: "starting", startOperation: "failed-start" };
+      return resume(machine);
+    };
+    fake.provider.startStatus = async (_machine, operation) => operation === "failed-start" ? "failed" : "pending";
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      const previous = (await runs(id)).find((run) => !run.endedAt);
+      await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes',
+        "lastSeenAt" = now() - interval '18 minutes' where id = $1`, [previous.id]);
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      fake.set(p, "running");
+      await beat(p, id, { busy: true });
+      const all = await runs(id);
+      const active = all.find((run) => !run.endedAt);
+      const ended = all.find((run) => run.id === previous.id);
+      assert.notEqual(active.id, previous.id);
+      assert.deepEqual(ended.endedAt, ended.lastSeenAt);
+      assert.ok(meter.spent([active], 0, Date.now()).seconds < 60);
+      assert.equal(keys.length, 2);
+      assert.notEqual(keys[0], keys[1]);
+    } finally {
+      fake.provider.resume = resume;
+      fake.provider.startStatus = startStatus;
+    }
+  });
+
+  test("an older stopped read keeps the original key and a newer suspension allows a fresh wake", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const startStatus = fake.provider.startStatus;
+    const keys = [];
+    fake.provider.resume = async (machine, key) => {
+      keys.push(key);
+      if (key === keys[0]) return { ...machine, state: "starting", startOperation: "completed-start" };
+      return resume(machine);
+    };
+    fake.provider.startStatus = async () => "succeeded";
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).providerStart.key, keys[0]);
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      assert.equal(keys[0], keys[1]);
+      fake.provider.startStatus = async () => "stopped_after_start";
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      assert.equal(fake.held(p).state, "starting");
+      assert.equal(keys.length, 3);
+      assert.notEqual(keys[0], keys[2]);
+      assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+    } finally {
+      fake.provider.resume = resume;
+      fake.provider.startStatus = startStatus;
+    }
+  });
+
   test("a timed-out manual pause closes at the last beat only after the provider confirms disappearance", async () => {
     const { id, p } = await running();
     const request = { id: randomUUID() };

@@ -19,8 +19,8 @@ import {
 /// rather than the SDK, which has no ports.
 
 /// A machine as Instabox answers it. Only the fields Wain Cloud reads.
-type Box = { id: string; state?: string; operationId?: string | null; metadata?: Record<string, string> | null };
-type Operation = { id: string; machineId: string; state: "queued" | "running" | "succeeded" | "failed"; error?: { code?: string; message?: string } | null };
+type Box = { id: string; state?: string; operationId?: string | null; metadata?: Record<string, string> | null; updatedAt?: string };
+type Operation = { id: string; machineId: string; state: "queued" | "running" | "succeeded" | "failed"; updatedAt?: string; error?: { code?: string; message?: string } | null };
 type Saved = { id: string; name: string; status: string; sizeLocked?: boolean; defaultSpec?: Spec };
 
 const CLOUD = { key: "wain", value: "cloud" };
@@ -100,7 +100,7 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     return json as T;
   }
 
-  const machine = (b: Box): Machine => ({ id: b.id, state: stateOf(b.state), url: b.metadata?.[URL_KEY] ?? null });
+  const machine = (b: Box): Machine => ({ id: b.id, state: stateOf(b.state), url: b.metadata?.[URL_KEY] ?? null, ...(b.updatedAt ? { updatedAt: b.updatedAt } : {}) });
 
   async function listCloud(extra: [string, string][] = []): Promise<Box[]> {
     const out: Box[] = [];
@@ -323,6 +323,9 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       });
       if (!op) return "pending";
       if (op.machineId !== m.id) throw new ProviderError(502, "instabox_start_unconfirmed", "Cloud could not verify the start operation.");
+      if (op.state === "succeeded" && m.state === "stopped" && Date.parse(m.updatedAt ?? "") > Date.parse(op.updatedAt ?? "")) {
+        return "stopped_after_start";
+      }
       return op.state === "failed" || op.state === "succeeded" ? op.state : "pending";
     },
 

@@ -12,7 +12,7 @@ import {
   type Host,
   machineSecret,
   type PausedFor,
-  providerStartFailed,
+  providerStartEnded,
   providerFor,
   ROW_C,
   type Row,
@@ -20,6 +20,7 @@ import {
   reconcileManualPause,
   reconcileMissingMachine,
   serveToken,
+  settleProviderStart,
   shortDay,
   sweep,
   WAKE_LEAD,
@@ -672,7 +673,7 @@ export async function reconcileRestore(cloud: Cloud, row: Row): Promise<Machine 
 /// the second finds the run open and answers the machine as starting. A
 /// bot's wake ends any stretch of skipped routines, which its machine asks
 /// about as it runs them, and clears its next routine until a beat names it.
-async function resumeRow(cloud: Cloud, row: Row, origin: string) {
+async function resumeRow(cloud: Cloud, row: Row, origin: string, reconciled = false): Promise<{ machine: { id: string; state: string; url: string | null; token: string } }> {
   if (row.retirement) throw retirementBusy();
   if (row.state === "awake" && row.pausedFor === "manual_pending") {
     throw new Refused(409, "pause_pending", "The Cloud machine is still pausing.");
@@ -712,7 +713,7 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     return view(restored);
   }
   let providerMachine = m;
-  return withMachineTransition(id, async (client) => {
+  const result = await withMachineTransition(id, async (client) => {
     const args = [id, row.providerId, run.id, wake];
     const ownsRun = `id = $1 and state = 'awake' and retirement is null and "providerId" is not distinct from $2
       and exists (select 1 from machine_run where id = $3 and "machineId" = $1 and "endedAt" is null)`;
@@ -728,35 +729,38 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     let requested = false;
     let accepted = false;
     try {
-      // Withhold the challenge until this provider operation has answered successfully.
-      const { rows: [claimed] } = await client.query<Pick<Row, "providerStart">>(
-        `update cloud_machine set saved = case when saved->>'snapshot' is not null and saved->'wake'->'confirmed' is distinct from 'true'::jsonb
-            then saved || jsonb_build_object('wake', jsonb_build_object('id', $4::text, 'runId', $3::text)) else saved end
-          where ${canWake} returning "providerStart"`,
-        args,
+      const { rows: [claimed] } = await client.query<Row>(
+        `select ${ROW_C} from cloud_machine c where ${canWake}`, args.slice(0, 3),
       );
       if (!claimed) throw await lostWake();
       let providerStart = claimed.providerStart;
       if (providerMachine.state !== "running" && providerMachine.state !== "starting") {
         const current = await lookupMachine(cloud.provider, providerMachine.id);
         if (!current) throw gone();
-        if (current.state === "running" || current.state === "starting") {
-          providerMachine = current;
-          if (current.state === "running") providerStart = null;
-        } else {
-          if (await providerStartFailed(cloud.provider, { providerStart }, current)) providerStart = null;
-          providerStart ??= { key: wake };
-          const { rowCount } = await client.query(
-            `update cloud_machine set "providerStart" = $4::jsonb where ${canWake}`, [...args.slice(0, 3), providerStart],
-          );
-          if (!rowCount) throw await lostWake();
-          requested = true;
-          providerMachine = await cloud.provider.resume(current, providerStart.key);
-          accepted = true;
-          // Acknowledging a start does not make an old stopped read fresh.
-          const visible = await cloud.provider.get(current.id).catch(() => null);
-          providerStart = visible?.state === "running" ? null : { ...providerStart, operation: providerMachine.startOperation };
+        if (await providerStartEnded(cloud.provider, claimed, current)) {
+          if (!await settleProviderStart(claimed, client, run.id)) throw await lostWake();
+          return null;
         }
+        providerMachine = current;
+      }
+      const start = providerMachine.state !== "starting" && providerMachine.state !== "running";
+      if (start) providerStart ??= { key: wake };
+      // Withhold the challenge until this provider operation has answered successfully.
+      const { rowCount } = await client.query(
+        `update cloud_machine set saved = case when saved->>'snapshot' is not null and saved->'wake'->'confirmed' is distinct from 'true'::jsonb
+            then saved || jsonb_build_object('wake', jsonb_build_object('id', $4::text, 'runId', $3::text)) else saved end,
+           "providerStart" = $5::jsonb where ${canWake}`,
+        [...args, providerStart],
+      );
+      if (!rowCount) throw await lostWake();
+      if (start && providerStart) {
+        requested = true;
+        providerMachine = await cloud.provider.resume(providerMachine, providerStart.key);
+        accepted = true;
+        // Acknowledging a start does not make an old stopped read fresh.
+        const visible = await cloud.provider.get(providerMachine.id).catch(() => null);
+        providerStart = visible?.state === "running" ? null :
+          { ...providerStart, operation: providerMachine.startOperation ?? providerStart.operation };
       } else if (providerMachine.state === "running") {
         providerStart = null;
       }
@@ -795,6 +799,11 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
       throw e;
     }
   });
+  if (result) return result;
+  if (reconciled) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+  const { rows: [fresh] } = await pool.query<Row>(`select ${ROW_C} from cloud_machine c where c.id = $1 and c.state <> 'deleted'`, [id]);
+  if (!fresh) throw gone();
+  return resumeRow(cloud, fresh, origin, true);
 }
 
 /// Whether an org standing so can run a machine of this kind right now.

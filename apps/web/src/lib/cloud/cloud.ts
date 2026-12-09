@@ -403,9 +403,9 @@ export async function reconcileManualPause(cloud: Cloud, row: Row, observed: Mac
 async function progressManualPause(provider: Provider, row: Row, machine: Machine | null, client: PoolClient, requested = false) {
   if (!machine) return false;
   if (row.providerStart && machine.state !== "running") {
-    if (!await providerStartFailed(provider, row, machine)) return false;
+    if (!await providerStartEnded(provider, row, machine)) return false;
     if (machine.state !== "stopped") {
-      await pauseSweptRow(row, client, true);
+      await settleProviderStart(row, client);
       return false;
     }
   }
@@ -854,8 +854,8 @@ async function settleSweptAwake(provider: Provider, row: SweptRow, now: number) 
       if (machine.state === "running") {
         await client.query(`update cloud_machine set "providerStart" = null where id = $1 and "providerId" = $2`,
           [current.id, current.providerId]);
-      } else if (await providerStartFailed(provider, current, machine)) {
-        await pauseSweptRow(current, client, true);
+      } else if (await providerStartEnded(provider, current, machine)) {
+        await settleProviderStart(current, client);
       }
       return;
     }
@@ -868,17 +868,22 @@ async function settleSweptAwake(provider: Provider, row: SweptRow, now: number) 
   }, false);
 }
 
-/// Checks for a failed start without treating an older stopped read as proof.
-export async function providerStartFailed(provider: Provider, row: Pick<Row, "providerStart">, machine: Machine) {
-  if (machine.state !== "error" && machine.state !== "stopped") return false;
-  const operation = row.providerStart?.operation;
+/// Checks that the original start failed or its machine stopped after the start completed.
+export async function providerStartEnded(provider: Provider, row: Pick<Row, "providerStart">, machine: Machine) {
+  if (!row.providerStart || (machine.state !== "error" && machine.state !== "stopped")) return false;
+  const operation = row.providerStart.operation;
   if (!operation || !provider.startStatus) return machine.state === "error";
   const result = await provider.startStatus(machine, operation);
-  return result === "failed" || (result === "succeeded" && machine.state === "error");
+  return result === "failed" || result === "stopped_after_start" || (result === "succeeded" && machine.state === "error");
+}
+
+/// Closes the prior provider attempt before admitting another wake.
+export async function settleProviderStart(row: Row, client: PoolClient, runId?: string) {
+  return row.providerStart ? pauseSweptRow(row, client, row.providerStart, runId) : false;
 }
 
 /// An older sweep cannot close a run claimed by retirement or an unconfirmed manual stop.
-async function pauseSweptRow(row: Row, client: PoolClient, failedStart = false) {
+async function pauseSweptRow(row: Row, client: PoolClient, providerStart: Row["providerStart"] = null, runId?: string) {
   const { rowCount } = await client.query(
     `with settled as (
        update cloud_machine set state = 'paused', "providerStart" = null, "updatedAt" = now(),
@@ -887,12 +892,13 @@ async function pauseSweptRow(row: Row, client: PoolClient, failedStart = false) 
          where id = $1 and state = 'awake' and "providerId" = $2 and retirement is null
            and "pausedFor" is not distinct from $3 and "providerStart" is not distinct from $4::jsonb
            and ($4::jsonb is not null or "pausedFor" is null or "pausedFor" not in ('manual_pending', 'manual_failed'))
+           and ($5::text is null or exists (select 1 from machine_run r where r.id = $5 and r."machineId" = $1 and r."endedAt" is null))
          returning id
      ), closed as (
        update machine_run set "endedAt" = greatest("startedAt", coalesce("lastSeenAt", "startedAt")) from settled
-         where "machineId" = settled.id and "endedAt" is null
+         where "machineId" = settled.id and "endedAt" is null and ($5::text is null or machine_run.id = $5)
      ) select id from settled`,
-    [row.id, row.providerId, row.pausedFor, failedStart ? row.providerStart : null],
+    [row.id, row.providerId, row.pausedFor, providerStart, runId ?? null],
   );
   return rowCount === 1;
 }
