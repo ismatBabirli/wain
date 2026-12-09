@@ -1742,11 +1742,12 @@ const PRESERVED_MERGE_IDENTITY: &str = "preservedMergeCheckoutIdentity";
 const HELD_MERGE_WARNINGS: &str = "heldMergeCheckoutWarnings";
 const HELD_DELETES: &str = "heldDeleteRequests";
 const REOPEN_GENERATION: &str = "reopenGeneration";
+const ARCHIVE_REVISION: &str = "archiveRevision";
 
 /// Clears source-machine lifecycle metadata before saving a restored generation.
 pub(crate) fn clear_restored_lifecycle(item: &mut SessionIndexItem) {
     for key in [HELD_ARCHIVES, CURRENT_HELD_ARCHIVE, PRESERVED_MERGE_CHECKOUT, PRESERVED_MERGE_IDENTITY, HELD_MERGE_WARNINGS, HELD_DELETES,
-        REOPEN_GENERATION, PENDING_REPORT_DETACH] {
+        REOPEN_GENERATION, ARCHIVE_REVISION, PENDING_REPORT_DETACH] {
         item.unknown.remove(key);
     }
 }
@@ -2217,7 +2218,42 @@ pub(crate) struct ReopenFence {
 #[derive(Clone, Copy)]
 pub(crate) struct ReopenRequest<'a> {
     pub(crate) created: &'a str,
+    pub(crate) revision: &'a str,
     pub(crate) fences: &'a [ReopenFence],
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReopenVersion {
+    pub(crate) created: String,
+    pub(crate) revision: String,
+}
+
+/// Reads one index snapshot for a later owner-checked reopen.
+pub(crate) async fn reopen_version(session_id: &str) -> Result<Option<ReopenVersion>> {
+    reopen_version_in(&read_index().await?, session_id)
+}
+
+fn reopen_version_in(sessions: &[SessionIndexItem], session_id: &str) -> Result<Option<ReopenVersion>> {
+    use sha2::{Digest, Sha256};
+
+    let Some(root) = sessions.iter().find(|item| item.session_id == session_id) else { return Ok(None) };
+    let children: HashSet<_> = hidden_descendants_in(sessions, session_id).into_iter().collect();
+    let mut rows: Vec<_> = sessions.iter().filter(|item| children.contains(&item.session_id)).collect();
+    rows.sort_unstable_by_key(|item| &item.session_id);
+    let state: Vec<_> = std::iter::once(root).chain(rows).map(|item| {
+        (&item.session_id, &item.created, item.archived, item.unknown.get(ARCHIVE_REVISION), item.unknown.get(REOPEN_GENERATION))
+    }).collect();
+    let revision = Sha256::digest(serde_json::to_vec(&state)?).iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(Some(ReopenVersion { created: root.created.clone(), revision }))
+}
+
+impl ReopenRequest<'_> {
+    /// Rejects a stale decision before it changes the root or its hidden tasks.
+    pub(crate) fn check(&self, current: Option<ReopenVersion>) -> Result<()> {
+        anyhow::ensure!(current.is_some_and(|current| current.created == self.created && current.revision == self.revision),
+            "The session or its hidden tasks changed before reopen. Try again.");
+        Ok(())
+    }
 }
 
 /// Check this before detaching children in preparation for an archive.
@@ -2249,7 +2285,7 @@ pub(crate) async fn write_session_flags(
         return Ok(None);
     };
     if let Some(reopen) = reopen {
-        anyhow::ensure!(sessions[root].created == reopen.created, "The session changed before it could be reopened.");
+        reopen.check(reopen_version_in(&sessions, session_id)?)?;
     }
     let item = &mut sessions[root];
     let capture_checkout = archive_request.is_some_and(|request| request.remove_worktree)
@@ -2353,7 +2389,9 @@ async fn set_archived_in(item: &mut SessionIndexItem, archived: bool) -> Result<
         relocate_to_project(item);
     }
     item.unknown.remove(CURRENT_HELD_ARCHIVE);
-    if item.archived && !archived {
+    if archived {
+        item.unknown.insert(ARCHIVE_REVISION.into(), Value::String(Uuid::new_v4().to_string()));
+    } else if item.archived {
         item.unknown.insert(REOPEN_GENERATION.into(), Value::String(Uuid::new_v4().to_string()));
     }
     item.archived = archived;

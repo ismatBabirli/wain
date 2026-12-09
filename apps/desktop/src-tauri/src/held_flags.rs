@@ -107,6 +107,7 @@ pub(crate) struct Reopened {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum ReopenOwnerOp {
+    Version,
     Fenced,
     Flags,
     Receipt,
@@ -117,6 +118,7 @@ impl ReopenOwnerOp {
     /// The host bridge only carries reopen and receipt operations.
     pub(crate) fn command(self) -> &'static str {
         match self {
+            Self::Version => "session_reopen_version",
             Self::Fenced => "reopen_session_fenced",
             Self::Flags => "set_session_flags",
             Self::Receipt => "superseded_merge_warning",
@@ -141,8 +143,11 @@ pub(crate) struct ReopenOwnerCall {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ReopenOwnerReply {
     NoRoute,
+    Transport(String),
     Answer(Result<serde_json::Value, serde_json::Value>),
 }
+
+pub(crate) const RELAY_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl EndOutcome {
     /// Acknowledges the request after the owner has recorded its effects.
@@ -342,6 +347,7 @@ mod flush {
     /// A stopped sandbox costs a login per try, so a dead one is tried every
     /// few minutes at most. The app's reconnect skips the wait.
     const BACKOFF_CAP: Duration = Duration::from_secs(300);
+    const RELAY_ASIDE_UNSUPPORTED: &str = "Offline Set Aside is unavailable for this relayed host. Reconnect and try again.";
     const UPDATE_ARCHIVE_OWNER: &str = "Update Wain on that host and try again.";
 
     static BACKOFF: LazyLock<Mutex<HashMap<String, (Instant, Duration)>>> = LazyLock::new(Default::default);
@@ -503,6 +509,33 @@ mod flush {
 
     #[cfg(test)]
     #[test]
+    fn relay_only_aside_is_refused_and_a_preexisting_overlay_is_cleared() {
+        const TEST: &str = "held_flags::flush::relay_only_aside_is_refused_and_a_preexisting_overlay_is_cleared";
+        crate::tests::in_disposable_home(TEST, async {
+            let machine = "via-fixture";
+            let created = "2026-12-01T00:00:00Z";
+            let (notices, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let sink = Sink::new(move |name, payload| {
+                if name == "held_flags_changed" {
+                    notices.send(payload).unwrap();
+                }
+            });
+            let refused = hold_and_announce(machine.into(), "new".into(), Some(created.into()), true, None, sink.clone()).await;
+            assert_eq!(refused.unwrap_err(), RELAY_ASIDE_UNSUPPORTED);
+            assert!(list().await.is_empty());
+            assert!(received.try_recv().is_err());
+
+            let archive = hold_settle(machine, "archive", Some(created.into()), true).await.unwrap();
+            hold(machine, "old", Some(created), true, None).await.unwrap();
+            hold(machine, "legacy", None, false, None).await.unwrap();
+            flush(&sink, Some(machine)).await;
+            assert_eq!(received.try_recv().unwrap()["refused"], json!([RELAY_ASIDE_UNSUPPORTED]));
+            assert_eq!(read_queue().await, vec![archive]);
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
     fn a_saved_warning_survives_restart_before_the_held_request_clears() {
         const TEST: &str = "held_flags::flush::a_saved_warning_survives_restart_before_the_held_request_clears";
         const SAVE_ONLY: &str = "WAIN_TEST_SAVE_HELD_WARNING";
@@ -615,6 +648,11 @@ mod flush {
         pinned: Option<bool>,
         sink: Sink,
     ) -> Result<Held, String> {
+        if machine.starts_with("via-") && !machines::try_load().await.map_err(|error| error.to_string())?
+            .iter().any(|saved| saved.id == machine)
+        {
+            return Err(RELAY_ASIDE_UNSUPPORTED.into());
+        }
         let held = hold(&machine, &session_id, created.as_deref(), aside, pinned).await.map_err(|e| format!("{e:#}"))?;
         announce(&sink, Vec::new()).await;
         Ok(held)
@@ -693,14 +731,15 @@ mod flush {
             use machines::CallError;
             let command = op.command();
             if let Some(connection) = self.app_host {
-                if let Some(reply) = call_app_owner(connection, self.machine, op, args.clone()).await? {
+                if let Some(reply) = call_app_owner(connection, self.machine, op, args.clone(), machines::SWEEP).await? {
                     return Ok(reply);
                 }
             }
             let saved = machines::try_load().await.map_err(|error| CallError::Connection(error.to_string()))?
                 .into_iter().find(|saved| saved.id == self.machine && !saved.off)
                 .ok_or_else(|| CallError::Connection("Could not reach the session's server.".into()))?;
-            machines::call_checked(&saved, command, args).await
+            tokio::time::timeout(machines::SWEEP, machines::call_checked(&saved, command, args))
+                .await.unwrap_or_else(|_| Err(CallError::Connection("The session's server did not answer in time.".into())))
         }
     }
 
@@ -709,16 +748,17 @@ mod flush {
     }
 
     async fn call_app_owner(
-        connection: u64, machine: &str, op: ReopenOwnerOp, args: Value,
+        connection: u64, machine: &str, op: ReopenOwnerOp, args: Value, wait: Duration,
     ) -> Result<Option<Value>, machines::CallError> {
         use machines::CallError;
         let request = json!(ReopenOwnerCall { machine: machine.into(), op, args });
-        let Some(reply) = crate::serve::host_call_on(connection, "reopen_owner_call", request).await else {
+        let Some(reply) = crate::serve::host_call_on(connection, "reopen_owner_call", request, wait).await else {
             return Ok(None);
         };
         let reply = reply.map_err(|error| CallError::Connection(wire_error(error)))?;
         match serde_json::from_value(reply).map_err(|error| CallError::Refused(error.to_string()))? {
             ReopenOwnerReply::NoRoute => Ok(None),
+            ReopenOwnerReply::Transport(error) => Err(CallError::Connection(error)),
             ReopenOwnerReply::Answer(answer) => answer.map(Some).map_err(|error| {
                 let message = wire_error(error);
                 if message == format!("unknown command {}", op.command()) {
@@ -746,28 +786,23 @@ mod flush {
         }).collect();
         let owner = ReopenOwner { machine, app_host };
         let flags = json!({ "sessionId": session_id, "archived": false, "pinned": pinned, "hidden": hidden, "aside": aside });
-        let reopened = if fences.is_empty() {
-            None
-        } else {
-            let created = created.ok_or_else(|| anyhow::anyhow!("Could not identify the session before cancelling its queued Archive."))?;
-            let mut args = flags.clone();
-            args["created"] = json!(created);
-            args["fences"] = serde_json::to_value(&fences)?;
-            match owner.call(ReopenOwnerOp::Fenced, args).await {
-                Ok(response) => {
-                    let Some(reopened) = serde_json::from_value::<Option<Reopened>>(response)? else { return Ok(None) };
-                    Some(reopened)
-                }
-                Err(machines::CallError::Unsupported(_)) => anyhow::bail!(UPDATE_ARCHIVE_OWNER),
-                Err(error) => return Err(anyhow::anyhow!("{}", error.message())),
+        let (item, targets) = match owner.call(ReopenOwnerOp::Version, json!({ "sessionId": session_id })).await {
+            Ok(version) => {
+                let Some(version) = serde_json::from_value::<Option<store::ReopenVersion>>(version)? else { return Ok(None) };
+                anyhow::ensure!(created.is_none_or(|created| created == version.created), "The session changed before it could be reopened.");
+                let mut args = flags;
+                args["created"] = json!(version.created);
+                args["revision"] = json!(version.revision);
+                args["fences"] = serde_json::to_value(&fences)?;
+                let response = owner.call(ReopenOwnerOp::Fenced, args).await.map_err(reopen_error)?;
+                let Some(reopened) = serde_json::from_value::<Option<Reopened>>(response)? else { return Ok(None) };
+                (Some(reopened.item), reopened.targets)
             }
-        };
-        let (item, targets) = match reopened {
-            Some(reopened) => (Some(reopened.item), reopened.targets),
-            None => {
+            Err(machines::CallError::Unsupported(_)) if fences.is_empty() => {
                 let response = owner.call(ReopenOwnerOp::Flags, flags).await.map_err(|e| anyhow::anyhow!("{}", e.message()))?;
                 (serde_json::from_value::<Option<store::SessionIndexItem>>(response)?, Vec::new())
             }
+            Err(error) => return Err(reopen_error(error)),
         };
         if item.is_some() {
             match edit(|queue| supersede(queue, |held| {
@@ -782,6 +817,13 @@ mod flush {
             }
         }
         Ok(item)
+    }
+
+    fn reopen_error(error: machines::CallError) -> anyhow::Error {
+        match error {
+            machines::CallError::Unsupported(_) => anyhow::anyhow!(UPDATE_ARCHIVE_OWNER),
+            error => anyhow::Error::msg(error.message()),
+        }
     }
 
     /// The serve command `release_held_flag`.
@@ -864,9 +906,14 @@ mod flush {
             match self {
                 Self::Saved(saved) => machines::call_checked(saved, op.command(), args).await,
                 Self::Relay(machine) => {
-                    for connection in crate::serve::host_connections() {
-                        if let Some(reply) = call_app_owner(connection, machine, op, args.clone()).await? {
-                            return Ok(reply);
+                    let routes = crate::serve::host_connections();
+                    let slots = u32::try_from(routes.len() + 1).unwrap_or(u32::MAX);
+                    let wait = RELAY_RECEIPT_WAIT.min(machines::SWEEP / slots);
+                    for connection in routes {
+                        match call_app_owner(connection, machine, op, args.clone(), wait).await {
+                            Ok(Some(reply)) => return Ok(reply),
+                            Ok(None) | Err(machines::CallError::Connection(_)) => continue,
+                            Err(error) => return Err(error),
                         }
                     }
                     Err(machines::CallError::Connection("The paired host's relay is unavailable.".into()))
@@ -973,11 +1020,16 @@ mod flush {
             let mut done: Vec<Held> = Vec::new();
             let mut host_refusals = Vec::new();
             match saved {
-                // The app can still reach an unsaved relay, but only receipt retries go through it.
                 None if id.starts_with("via-") => {
-                    let batch = flush_receipts(id, ReceiptOwner::Relay(id), mine.into_iter().filter(|held| held.receipt_only).collect()).await;
+                    let (receipts, actions): (Vec<_>, Vec<_>) = mine.into_iter().partition(|held| held.receipt_only);
+                    let batch = flush_receipts(id, ReceiptOwner::Relay(id), receipts).await;
                     done = batch.done;
                     host_refusals = batch.refused;
+                    let aside: Vec<_> = actions.into_iter().filter(|held| held.end.is_none() && held.aside.is_some()).collect();
+                    if !aside.is_empty() {
+                        host_refusals.push(RELAY_ASIDE_UNSUPPORTED.into());
+                        done.extend(aside);
+                    }
                 }
                 // Removed, token and all: nothing will ever reach it again.
                 None => done.extend(mine.into_iter().filter(|held| held.end.is_none())),

@@ -1032,21 +1032,17 @@ pub async fn host_call(cmd: &str, args: Value) -> Option<Result<Value, Value>> {
 }
 
 /// Uses the app that issued a command, so it can reuse its own remote connection.
-pub(crate) async fn host_call_on(connection: u64, cmd: &str, args: Value) -> Option<Result<Value, Value>> {
-    host_call_before(connection, cmd, args, crate::machines::SWEEP).await
-}
-
-/// The connected apps, most recent first, for retrying an owner receipt.
-pub(crate) fn host_connections() -> Vec<u64> {
-    host_list().0.iter().rev().map(|host| host.connection).collect()
-}
-
-async fn host_call_before(connection: u64, cmd: &str, args: Value, wait: std::time::Duration) -> Option<Result<Value, Value>> {
+pub(crate) async fn host_call_on(connection: u64, cmd: &str, args: Value, wait: std::time::Duration) -> Option<Result<Value, Value>> {
     match tokio::time::timeout(wait, call_host(Some(connection), cmd, args)).await {
         Ok(reply) => reply,
         // A call that might have reached the app must not fall back to another route.
         Err(_) => Some(Err(json!("The Wain app did not answer in time."))),
     }
+}
+
+/// The connected apps, most recent first, for retrying an owner receipt.
+pub(crate) fn host_connections() -> Vec<u64> {
+    host_list().0.iter().rev().map(|host| host.connection).collect()
 }
 
 struct HostWaiter {
@@ -2558,8 +2554,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::supersede_held_archive(&session_id, &created, &request).await;
         unhold_session_flags(session_id: String, created: Option<String>, machine: Option<String>) =>
             crate::held_flags::unhold_and_announce(session_id, created, machine, sink).await;
-        reopen_session_fenced(session_id: String, created: String, fences: Vec<crate::store::ReopenFence>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
-            Box::pin(crate::reopen_session_fenced(&session_id, &created, &fences, pinned, hidden, aside, sink)).await;
+        session_reopen_version(session_id: String) =>
+            crate::store::reopen_version(&session_id).await.map_err(crate::Fail::from);
+        reopen_session_fenced(session_id: String, created: String, revision: String, fences: Vec<crate::store::ReopenFence>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::reopen_session_fenced(&session_id, crate::store::ReopenRequest { created: &created, revision: &revision, fences: &fences },
+                pinned, hidden, aside, sink)).await;
         release_held_flag(session_id: String, at: String, created: Option<String>, machine: Option<String>) =>
             crate::held_flags::release_and_announce(session_id, at, created, machine, sink).await;
         flush_held_flags(machine: String) => ok(crate::held_flags::flush_now(machine, sink).await);
@@ -2942,13 +2941,13 @@ mod tests {
         let connection = u64::MAX;
         let (frames, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
         super::host_list().offer(super::Host { connection, browser: false, frames, waiting: Default::default() });
-        let first = tokio::spawn(super::host_call_before(connection, "fixture", Value::Null, Duration::from_millis(20)));
+        let first = tokio::spawn(super::host_call_on(connection, "fixture", Value::Null, Duration::from_millis(20)));
         let frame: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
         let expired = frame["call"].as_u64().unwrap();
         assert_eq!(first.await.unwrap(), Some(Err(json!("The Wain app did not answer in time."))));
         assert!(super::host_list().current().unwrap().waiting.is_empty());
 
-        let next = tokio::spawn(super::host_call_before(connection, "fixture", Value::Null, Duration::from_secs(1)));
+        let next = tokio::spawn(super::host_call_on(connection, "fixture", Value::Null, Duration::from_secs(1)));
         let frame: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
         let pending = frame["call"].as_u64().unwrap();
         super::answered(connection, json!({ "reply": expired, "ok": "late" }));

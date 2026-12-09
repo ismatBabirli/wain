@@ -1030,12 +1030,12 @@ async fn set_session_flags(
 /// Applies a paired reopen with Archive fences for the generations it changes.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn reopen_session_fenced(
-    session_id: &str, created: &str, fences: &[store::ReopenFence], pinned: Option<bool>, hidden: Option<bool>,
+    session_id: &str, reopen: store::ReopenRequest<'_>, pinned: Option<bool>, hidden: Option<bool>,
     aside: Option<bool>, sink: Sink,
 ) -> Result<Option<held_flags::Reopened>, Fail> {
     let locks = (session_processes::CASCADE.lock().await, session_processes::lock(session_id).await);
     Ok(write_session_flags(session_id, Some(false), pinned, hidden, aside, sink, Some(locks), None,
-        Some(store::ReopenRequest { created, fences })).await?.map(|(item, targets)| held_flags::Reopened { item, targets }))
+        Some(reopen)).await?.map(|(item, targets)| held_flags::Reopened { item, targets }))
 }
 
 /// Applies a generation-scoped held flag under the owner lifecycle lock.
@@ -1070,8 +1070,8 @@ async fn write_session_flags(
     let Some(previous) = store::get_session_index_item(session_id).await? else {
         return Ok(None);
     };
-    if reopen.is_some_and(|reopen| previous.created != reopen.created) {
-        return Err(anyhow::anyhow!("The session changed before it could be reopened.").into());
+    if let Some(reopen) = reopen {
+        reopen.check(store::reopen_version(session_id).await?)?;
     }
     store::check_archive_allowed(session_id, archived).await?;
     let cascade = match archived {
@@ -1915,9 +1915,12 @@ mod tests {
                 target: store::ArchiveTarget { id: child.session_id.clone(), created: "earlier".into() },
                 request: uuid::Uuid::new_v4().to_string(),
             });
-            assert!(reopen_session_fenced("root", "earlier", &fences, None, None, None, sink.clone()).await.is_err());
+            let version = store::reopen_version("root").await.unwrap().unwrap();
+            let stale = store::ReopenRequest { created: "earlier", revision: &version.revision, fences: &fences };
+            assert!(reopen_session_fenced("root", stale, None, None, None, sink.clone()).await.is_err());
             assert!(store::get_session_index_item("child").await.unwrap().unwrap().archived);
-            let result = reopen_session_fenced("root", &root.created, &fences, None, None, None, sink).await.unwrap().unwrap();
+            let reopen = store::ReopenRequest { created: &root.created, revision: &version.revision, fences: &fences };
+            let result = reopen_session_fenced("root", reopen, None, None, None, sink).await.unwrap().unwrap();
             let targets: std::collections::HashSet<_> = result.targets.into_iter().collect();
             assert_eq!(targets, [&root, &child, &grandchild].into_iter().map(store::ArchiveTarget::from).collect());
             for (fence, expected) in fences.iter().zip([true, true, false, false]) {
@@ -1925,6 +1928,33 @@ mod tests {
                 assert_eq!(store::recorded_archive(&row, &fence.request).unwrap().is_some(), expected);
                 assert!(!row.archived);
             }
+        });
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn a_new_archive_invalidates_a_reopen_even_when_the_child_was_already_archived() {
+        use super::*;
+        in_disposable_home("tests::a_new_archive_invalidates_a_reopen_even_when_the_child_was_already_archived", async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let dir = home.to_str().unwrap();
+            let root = session_row("root", dir, None);
+            let child = session_row("child", dir, Some("root"));
+            let sink = Sink::new(|_, _| {});
+            store::append_session_index_item(root.clone()).await.unwrap();
+            store::append_session_index_item(child.clone()).await.unwrap();
+            set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
+            let version = store::reopen_version("root").await.unwrap().unwrap();
+            let fences = [store::ReopenFence {
+                target: store::ArchiveTarget::from(&child), request: uuid::Uuid::new_v4().to_string(),
+            }];
+            set_session_flags("child", Some(true), None, None, None, sink.clone()).await.unwrap();
+            let reopen = store::ReopenRequest { created: &root.created, revision: &version.revision, fences: &fences };
+            assert!(reopen_session_fenced("root", reopen, Some(true), None, None, sink).await.is_err());
+            let root = store::get_session_index_item("root").await.unwrap().unwrap();
+            let child = store::get_session_index_item("child").await.unwrap().unwrap();
+            assert!(root.archived && child.archived && !root.pinned);
+            assert!(store::recorded_archive(&child, &fences[0].request).unwrap().is_none());
         });
     }
 

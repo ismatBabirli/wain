@@ -1137,7 +1137,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("wain-archive-{}", uuid::Uuid::now_v7().simple()));
         let (mut item, from) = source(&root, None).await;
         let local_keys = ["heldArchiveRequests", "currentHeldArchiveRequest", "preservedMergeCheckout",
-            "preservedMergeCheckoutIdentity", "heldMergeCheckoutWarnings", "heldDeleteRequests", "reopenGeneration", "pendingReportDetach"];
+            "preservedMergeCheckoutIdentity", "heldMergeCheckoutWarnings", "heldDeleteRequests", "reopenGeneration", "archiveRevision", "pendingReportDetach"];
         for key in local_keys {
             item.unknown.insert(key.into(), serde_json::json!({ "machineLocal": true }));
         }

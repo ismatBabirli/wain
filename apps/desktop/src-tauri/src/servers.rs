@@ -212,7 +212,7 @@ struct Conn {
     live: Option<(String, String)>,
     /// Frames to the socket, while one is admitted.
     outgoing: Option<mpsc::UnboundedSender<String>>,
-    pending: HashMap<u64, oneshot::Sender<Reply>>,
+    pending: HashMap<u64, oneshot::Sender<Result<Reply, String>>>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// Dev-server ports forwarded for the Mac's browser, by remote port. They
     /// last as long as the connection does.
@@ -339,7 +339,7 @@ impl Conn {
             task.abort();
         }
         for (_, call) in self.pending.drain() {
-            let _ = call.send(Err(json!(format!("lost the connection to {}", self.saved.name))));
+            let _ = call.send(Err(format!("lost the connection to {}", self.saved.name)));
         }
         self.outgoing = None;
         self.live = None;
@@ -839,7 +839,7 @@ fn set(id: &str, status: ServerStatus, stage: Option<ssh::Stage>, error: Option<
             conn.forwards.clear();
             // A call in flight on a dropped socket has no answer coming.
             for (_, call) in conn.pending.drain() {
-                let _ = call.send(Err(json!(format!("lost the connection to {}", conn.saved.name))));
+                let _ = call.send(Err(format!("lost the connection to {}", conn.saved.name)));
             }
         }
     }
@@ -1130,7 +1130,7 @@ fn retire_twins(list: &mut [Conn], token: &str) {
             task.abort();
         }
         for (_, call) in conn.pending.drain() {
-            let _ = call.send(Err(json!(format!("lost the connection to {}", conn.saved.name))));
+            let _ = call.send(Err(format!("lost the connection to {}", conn.saved.name)));
         }
         conn.outgoing = None;
         conn.live = None;
@@ -2114,7 +2114,7 @@ async fn serve(id: &str, ws: Socket) {
                 .find(|c| c.saved.id == id)
                 .and_then(|c| c.pending.remove(&call));
             if let Some(waiter) = waiter {
-                let _ = waiter.send(reply);
+                let _ = waiter.send(Ok(reply));
             }
         } else if let (Some(event), Some(sink)) = (frame.get("event").and_then(Value::as_str), SINK.get()) {
             // Heard as any client, since the `reload_servers` call reaches the
@@ -2694,7 +2694,7 @@ pub fn server_cancel(ticket: String) {
         return;
     };
     if let Some(waiter) = conn.pending.remove(&call) {
-        let _ = waiter.send(Err(json!("cancelled")));
+        let _ = waiter.send(Ok(Err(json!("cancelled"))));
         if let Some(outgoing) = &conn.outgoing {
             let _ = outgoing.send(json!({ "cancel": call }).to_string());
         }
@@ -2707,6 +2707,11 @@ pub fn server_cancel(ticket: String) {
 ///
 /// `ticket` names the call for [`server_cancel`].
 pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Option<String>) -> Result<Value, Value> {
+    invoke_checked(server, cmd, args, ticket).await.unwrap_or_else(|error| Err(json!(error)))
+}
+
+/// Separates loss of the connection from the server's response.
+async fn invoke_checked(server: String, cmd: String, args: Value, ticket: Option<String>) -> Result<Reply, String> {
     // This Mac's server is down only while it starts or restarts — seconds —
     // and every screen reads it at launch, so a call waits for it rather
     // than failing into an error the reader sees for nothing.
@@ -2733,21 +2738,21 @@ pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Opt
     let ticket = {
         let mut list = conns();
         let Some(conn) = list.iter_mut().find(|c| c.saved.id == server) else {
-            return Err(json!(format!("no server named {server}")));
+            return Err(format!("no server named {server}"));
         };
         let Some(outgoing) = &conn.outgoing else {
-            return Err(json!(format!("{} is not connected", conn.saved.name)));
+            return Err(format!("{} is not connected", conn.saved.name));
         };
         let ticket = match ticket {
             Some(ticket) => match Ticket::claim(ticket, &server, call) {
                 Some(claimed) => Some(claimed),
-                None => return Err(json!("cancelled")),
+                None => return Ok(Err(json!("cancelled"))),
             },
             None => None,
         };
         let frame = json!({ "id": call, "cmd": cmd, "args": args }).to_string();
         if outgoing.send(frame).is_err() {
-            return Err(json!(format!("{} is not connected", conn.saved.name)));
+            return Err(format!("{} is not connected", conn.saved.name));
         }
         conn.pending.insert(call, reply);
         ticket
@@ -2755,11 +2760,12 @@ pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Opt
     let waiting = PendingCall { server: &server, call };
     let answer = answer
         .await
-        .unwrap_or_else(|_| Err(json!("the connection closed before the server answered")));
+        .unwrap_or_else(|_| Err("the connection closed before the server answered".into()));
     drop(waiting);
     drop(ticket);
     if let Some((cmd, cwd)) = counted {
-        crate::spawn(count_remote(server, cmd, cwd, answer.clone(), created));
+        let reply = answer.clone().unwrap_or_else(|error| Err(json!(error)));
+        crate::spawn(count_remote(server, cmd, cwd, reply, created));
     }
     answer
 }
@@ -2780,9 +2786,12 @@ pub(crate) async fn reopen_owner_call(call: crate::held_flags::ReopenOwnerCall) 
             return ReopenOwnerReply::Answer(Ok(json!(conn.met.as_ref().is_some_and(|met| met.archive_fences))));
         }
     }
-    let answer = tokio::time::timeout(crate::machines::SWEEP, server_invoke(call.machine, call.op.command().into(), call.args, None))
-        .await.unwrap_or_else(|_| Err(json!("The session's server did not answer in time.")));
-    ReopenOwnerReply::Answer(answer)
+    let wait = if call.op.relay_receipt() { crate::held_flags::RELAY_RECEIPT_WAIT } else { crate::machines::SWEEP };
+    match tokio::time::timeout(wait, invoke_checked(call.machine, call.op.command().into(), call.args, None)).await {
+        Ok(Ok(reply)) => ReopenOwnerReply::Answer(reply),
+        Ok(Err(error)) => ReopenOwnerReply::Transport(error),
+        Err(_) => ReopenOwnerReply::Transport("The session's server did not answer in time.".into()),
+    }
 }
 
 /// Counts what a call this app made to an external server did there, since
@@ -3406,7 +3415,7 @@ mod tests {
         conn.outgoing = Some(outgoing);
         conn.status = ServerStatus::Connected;
         conns().push(conn);
-        for op in [ReopenOwnerOp::Flags, ReopenOwnerOp::Fenced] {
+        for op in [ReopenOwnerOp::Flags, ReopenOwnerOp::Version, ReopenOwnerOp::Fenced] {
             let args = json!({ "sessionId": "fixture", "archived": false });
             let reopen = tokio::spawn(reopen_owner_call(ReopenOwnerCall { machine: machine.clone(), op, args: args.clone() }));
             let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
@@ -3414,7 +3423,7 @@ mod tests {
             assert_eq!(frame["args"], args);
             let id = frame["id"].as_u64().unwrap();
             let waiter = conns().iter_mut().find(|conn| conn.saved.id == machine).unwrap().pending.remove(&id).unwrap();
-            waiter.send(Ok(json!("owner answer"))).unwrap();
+            waiter.send(Ok(Ok(json!("owner answer")))).unwrap();
             assert!(matches!(reopen.await.unwrap(), ReopenOwnerReply::Answer(Ok(answer)) if answer == "owner answer"));
         }
         let owner = machine.clone();
@@ -3425,6 +3434,17 @@ mod tests {
         let call = frame["id"].as_u64().unwrap();
         assert!(timed.await.unwrap().is_err());
         assert!(!conns().iter().find(|conn| conn.saved.id == machine).unwrap().pending.contains_key(&call));
+        let receipt = tokio::spawn(reopen_owner_call(ReopenOwnerCall {
+            machine: machine.clone(), op: ReopenOwnerOp::Receipt, args: Value::Null,
+        }));
+        let _ = frames.recv().await.unwrap();
+        {
+            let mut list = conns();
+            let conn = list.iter_mut().find(|conn| conn.saved.id == machine).unwrap();
+            conn.saved.off = true;
+            conn.restart();
+        }
+        assert!(matches!(receipt.await.unwrap(), ReopenOwnerReply::Transport(_)));
         conns().retain(|conn| conn.saved.id != machine);
     }
 
