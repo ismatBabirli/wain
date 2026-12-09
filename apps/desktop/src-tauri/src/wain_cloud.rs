@@ -38,22 +38,37 @@ async fn on_bot() -> Result<Option<OnBot>, String> {
     Ok(Some(OnBot { url: file.url, secret: file.secret, sandbox }))
 }
 
-/// `POST <url>/<path>` as the bot's machine, with its secret.
-async fn as_bot(bot: OnBot, path: &str, mut body: Value) -> Result<Value, String> {
+async fn bot_request(bot: OnBot, path: &str, mut body: Value) -> Result<reqwest::Response, String> {
     body["sandbox"] = json!(bot.sandbox);
-    let answer = crate::http()
+    crate::http()
         .post(format!("{}/{path}", bot.url.trim_end_matches('/')))
         .bearer_auth(bot.secret.trim())
         .json(&body)
         .timeout(ASK)
         .send()
         .await
-        .map_err(|e| format!("Couldn't reach Wain Cloud: {e}"))?;
+        .map_err(|e| format!("Couldn't reach Wain Cloud: {e}"))
+}
+
+/// `POST <url>/<path>` as the bot's machine, with its secret.
+async fn as_bot(bot: OnBot, path: &str, body: Value) -> Result<Value, String> {
+    let answer = bot_request(bot, path, body).await?;
     let status = answer.status().as_u16();
     let body: Value = answer.json().await.unwrap_or(Value::Null);
     match status {
         200..=299 => Ok(body),
         _ => Err(line(cloud::refusal(status, body))),
+    }
+}
+
+const INCOMPLETE_RETIREMENT: &str = "Wain Cloud did not return a complete retirement result.";
+
+async fn retire_as_bot(bot: OnBot, path: &str, body: Value) -> Result<(), String> {
+    let answer = bot_request(bot, path, body).await?;
+    match answer.status().as_u16() {
+        204 => Ok(()),
+        200..=299 => Err(INCOMPLETE_RETIREMENT.into()),
+        status => Err(line(cloud::refusal(status, answer.json().await.unwrap_or(Value::Null)))),
     }
 }
 
@@ -152,15 +167,16 @@ pub(crate) async fn drop_registered(id: &str) -> Result<(), crate::cloud_retirem
     use crate::cloud_retirement::DropError;
     let id = checked(id).map_err(DropError::Refused)?;
     match on_bot().await.map_err(DropError::Refused)? {
-        Some(bot) => as_bot(bot, "machines/drop", json!({ "id": id })).await.map(|_| ())
+        Some(bot) => retire_as_bot(bot, "machines/drop", json!({ "id": id })).await
             .map_err(DropError::Uncertain),
         None => {
             let answer = cloud::call(reqwest::Method::DELETE, &format!("/machines/{id}"), None, cloud::READ)
                 .await.map_err(DropError::from)?;
-            if answer["leftOnBoat"] == true {
-                return Err(DropError::LeftOnBoat);
+            match answer.as_object() {
+                Some(body) if body.get("leftOnBoat") == Some(&Value::Bool(true)) => Err(DropError::LeftOnBoat),
+                Some(body) if body.is_empty() => Ok(()),
+                _ => Err(DropError::Uncertain(INCOMPLETE_RETIREMENT.into())),
             }
-            Ok(())
         }
     }
 }
@@ -179,7 +195,7 @@ pub(crate) async fn registered_retirement(id: &str) -> anyhow::Result<crate::clo
 /// This bot's machine deletes itself: its bot is gone (#258).
 pub async fn retire() -> Result<(), String> {
     let bot = on_bot().await?.ok_or("This isn't a bot's own Cloud machine.")?;
-    as_bot(bot, "retire", json!({})).await.map(|_| ())
+    retire_as_bot(bot, "retire", json!({})).await
 }
 
 /// `machine` once it has an address that admits its token, woken and asked

@@ -1355,9 +1355,27 @@ pub(crate) struct CloudArchiveWork {
     work: WorkStatus,
 }
 
-/// Cloud retirement needs a successful Git read rather than the composer's default status.
-pub(crate) async fn cloud_archive_work(cwd: &str) -> Result<CloudArchiveWork> {
+async fn cloud_checkout(row: &crate::store::SessionIndexItem) -> Result<(PathBuf, PathBuf, Option<serde_json::Value>)> {
+    let root = fs::canonicalize(&row.cwd).await?;
+    let dirs = exec(&row.cwd, &[], &["rev-parse", "--show-toplevel", "--absolute-git-dir"]).await?;
+    let mut paths = dirs.lines();
+    let top = paths.next().context("Git did not report the Cloud checkout root")?;
+    let git_dir = paths.next().context("Git did not report the Cloud checkout's Git directory")?;
+    anyhow::ensure!(paths.next().is_none() && fs::canonicalize(top).await? == root, "The Cloud checkout is not the Git root");
+    let git_dir = fs::canonicalize(git_dir).await?;
+    let linked = if row.worktree_name.is_some() && !row.worktree_removed {
+        Some(crate::store::cloud_linked_checkout(row, &root, &git_dir).await?)
+    } else {
+        None
+    };
+    Ok((root, git_dir, linked))
+}
+
+/// Cloud retirement needs a successful Git read from the exact checkout on the owner.
+pub(crate) async fn cloud_archive_work(row: &crate::store::SessionIndexItem) -> Result<CloudArchiveWork> {
     use sha2::{Digest, Sha256};
+    let cwd = &row.cwd;
+    let checkout = cloud_checkout(row).await.context("Could not check unpushed work on the Cloud checkout")?;
     let (head, raw) = tokio::try_join!(
         exec(cwd, &[], &["rev-parse", "--verify", "HEAD^{commit}"]),
         exec(cwd, &[], &["status", "--porcelain", "--untracked-files=all"]),
@@ -1376,7 +1394,9 @@ pub(crate) async fn cloud_archive_work(cwd: &str) -> Result<CloudArchiveWork> {
         None => head.trim().to_owned(),
     };
     let commits = exec(cwd, &[], &["rev-list", "--count", &range]).await?.trim().parse::<u32>()?;
-    let proof = Sha256::digest(serde_json::to_vec(&(cwd, &range, &raw))?)
+    let current = cloud_checkout(row).await.context("Could not check unpushed work on the Cloud checkout")?;
+    anyhow::ensure!(checkout == current, "The Cloud checkout changed while checking unpushed work");
+    let proof = Sha256::digest(serde_json::to_vec(&(checkout, &range, &raw))?)
         .iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(CloudArchiveWork {
         proof,

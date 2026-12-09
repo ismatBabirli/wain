@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { type Machine, type Plan, type Provider, ProviderError, type Spec, type State } from "./provider.ts";
+import { type Machine, type MachineLookup, type Plan, type Provider, ProviderError, type Spec, type State } from "./provider.ts";
 
 /// Your Boat (#260): a user's own Boat account as a Wain Cloud provider. One
 /// sandbox per task, labelled `wain=cloud` and listed by that label, so nothing
@@ -159,6 +159,19 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused, 
     return { ...m, state: "stopping" };
   }
 
+  async function lookup(id: string): Promise<MachineLookup> {
+    if (!SANDBOX_ID.test(id)) return { kind: "unverified" };
+    try {
+      const result = await boat<{ sandbox?: Sandbox }>("GET", `/sandboxes/${id}`);
+      const s = result?.sandbox;
+      if (s?.id === id && ours(s)) return { kind: "managed", machine: machine(s) };
+      return { kind: "unverified" };
+    } catch (e) {
+      if (e instanceof ProviderError && e.status === 404) return { kind: "absent" };
+      throw e;
+    }
+  }
+
   return {
     name: "boat",
 
@@ -169,16 +182,11 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused, 
     /// By id alone, and only a sandbox carrying Wain's label, so nothing else
     /// on the user's account is touched.
     async get(id) {
-      if (!SANDBOX_ID.test(id)) return null;
-      const s = await boat<{ sandbox: Sandbox }>("GET", `/sandboxes/${id}`).then(
-        (r) => r.sandbox,
-        (e) => {
-          if (e instanceof ProviderError && e.status === 404) return null;
-          throw e;
-        },
-      );
-      return s && ours(s) ? machine(s) : null;
+      const result = await lookup(id);
+      return result.kind === "managed" ? result.machine : null;
     },
+
+    lookup,
 
     async tagged(tag) {
       const [s] = await listOurs([[TAG, tag]]);

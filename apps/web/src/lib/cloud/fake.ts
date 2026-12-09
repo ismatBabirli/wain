@@ -44,9 +44,14 @@ export function fakeProvider(plan: Plan) {
     },
 
     async get(id) {
+      const result = await provider.lookup(id);
+      return result.kind === "managed" ? result.machine : null;
+    },
+
+    async lookup(id) {
       enter("get", undefined, id);
       const m = held.get(id);
-      return m ? view(m) : null;
+      return m ? { kind: "managed", machine: view(m) } : { kind: "absent" };
     },
 
     async create(files, tag, options = {}) {

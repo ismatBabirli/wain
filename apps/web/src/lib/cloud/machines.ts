@@ -25,7 +25,7 @@ import { authorFor, bind, connectLine, type Grant, grantKey, isSlug, unreachedLi
 import { githubAccount } from "./github-owners.ts";
 import { admit, BOTS_NEED_PLAN, botsAllowed, cancelRun, checkOffered, closeRun, isSize, machineSpend, moveRun, sizeNotInPlan, specOf, unavailable } from "./meter.ts";
 import { baseFor, noteProject } from "./projects.ts";
-import { type File, type Machine, ProviderError } from "./provider.ts";
+import { type File, type Machine, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
 /// Wain Cloud as a signed-in user drives it: their machines, a new one for a
@@ -36,6 +36,15 @@ import { Refused } from "./refused.ts";
 /// awake cap, and Boat's own refusal where Boat says no.
 
 const gone = () => new Refused(404, "not_found", "Wain Cloud no longer has that machine.");
+
+async function lookupMachine(provider: Provider, id: string | null) {
+  if (!id) return null;
+  const result = await provider.lookup(id);
+  if (result.kind === "unverified") {
+    throw new Refused(409, "provider_unverified", "The provider has not confirmed ownership or removal of this machine.");
+  }
+  return result.kind === "managed" ? result.machine : null;
+}
 
 /// A bot's face as its machine reported it.
 export type Avatar = { shape: string; hue: number } | null;
@@ -528,7 +537,7 @@ async function resumeBoat(cloud: Cloud, row: Row) {
   const id = row.id;
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, host: row.host, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   const provider = await providerFor(cloud, row);
-  const m = row.providerId ? await provider.get(row.providerId) : null;
+  const m = await lookupMachine(provider, row.providerId);
   if (!m) {
     await lost(id);
     throw gone();
@@ -566,7 +575,7 @@ async function resumeBoat(cloud: Cloud, row: Row) {
 async function resumeRow(cloud: Cloud, row: Row, origin: string) {
   const id = row.id;
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, state: m.state, url: m.url, token: serveToken(cloud, id) } });
-  let m = row.providerId ? await cloud.provider.get(row.providerId) : null;
+  let m = await lookupMachine(cloud.provider, row.providerId);
   if (row.state === "awake") {
     // No provider machine yet: another wake is making it from the snapshot.
     if (!row.providerId) return view({ state: "starting", url: null });
@@ -784,7 +793,9 @@ async function retirementStatus(cloud: Cloud, row: RetirementRow | null) {
   if (row.state === "deleted" && row.deletedFor !== "left_on_boat" && !row.saved) return { retirement: "retired" };
   if (row.providerId && !row.saved) {
     const provider = await reachable(cloud, row);
-    if (provider && !(await provider.get(row.providerId))) {
+    const result = await provider?.lookup(row.providerId);
+    if (result?.kind === "unverified") return { retirement: "unverified" };
+    if (result?.kind === "absent") {
       const { rowCount } = await pool.query(
         `update cloud_machine set state = 'deleted', "providerId" = null, "deletedFor" = null, "updatedAt" = now()
           where id = $1 and "providerId" = $2 and saved is null`,
@@ -850,7 +861,7 @@ export async function retireMachine(cloud: Cloud, row: Row) {
 export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | null = null) {
   const provider = await reachable(cloud, row);
   if (provider) {
-    const m = row.providerId ? await provider.get(row.providerId) : null;
+    const m = await lookupMachine(provider, row.providerId);
     if (m) await provider.delete(m);
     if (row.saved) await provider.deleteSnapshot(row.saved.snapshot);
   }

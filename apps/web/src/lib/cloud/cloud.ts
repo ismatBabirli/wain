@@ -405,16 +405,23 @@ type SweptRow = Row & { lastSeenAt: Date | null; wokeAt: Date | null };
 
 /// [`sweep`] for one row at `provider`, `m` its machine where the list has it.
 async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefined, now: number) {
-  if (!m) {
+  if (!m && row.providerId) {
+    const result = await provider.lookup(row.providerId);
+    if (result.kind === "unverified") return;
+    if (result.kind === "managed") m = result.machine;
+  }
+  if (!m && row.providerId) {
     console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
-    await pool.query(`update cloud_machine set state = $2, "providerId" = null, "updatedAt" = now() where id = $1 and state = $3`, [
+    const { rowCount } = await pool.query(`update cloud_machine set state = $2, "providerId" = null, "updatedAt" = now() where id = $1 and state = $3 and "providerId" = $4`, [
       row.id,
       row.saved?.ready ? "saved" : "deleted",
       row.state,
+      row.providerId,
     ]);
-    await closeRun(row.id, true);
+    if (rowCount) await closeRun(row.id, true);
     return;
   }
+  if (!m) return;
   if (row.state === "awake") {
     // Just woken, the provider's list can still say paused for a moment.
     const waking = !!row.wokeAt && now - row.wokeAt.getTime() < WAKING * 1000;

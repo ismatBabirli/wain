@@ -96,6 +96,7 @@ pub(crate) enum RetirementState {
     Active,
     Retired,
     LeftOnBoat,
+    Unverified,
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -103,10 +104,21 @@ pub(crate) enum RetirementState {
 struct Attempt {
     ticket: String,
     issued: bool,
+    // Older unissued records could already have lost the owner's reply.
+    #[serde(default = "legacy_reservation_pending")]
+    reserving: bool,
     #[serde(default)]
     cancellation: Option<String>,
     #[serde(default)]
     left_on_boat: bool,
+}
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+fn legacy_reservation_pending() -> bool { true }
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+impl Attempt {
+    fn pending(&self) -> bool { self.reserving || self.issued }
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -119,7 +131,7 @@ fn attempt_name(key: &str) -> String {
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub(crate) async fn retirement_pending(key: &str) -> Result<bool> {
     let path = crate::store::app_subdir("cloud-retirements").await?.join(format!("{}.json", attempt_name(key)));
-    Ok(read_state::<Attempt>(&path).await?.is_some_and(|attempt| attempt.issued))
+    Ok(read_state::<Attempt>(&path).await?.is_some_and(|attempt| attempt.pending()))
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -140,14 +152,10 @@ where
         .context("Could not coordinate the Cloud retirement")?;
     let path = crate::store::app_subdir("cloud-retirements").await?.join(format!("{name}.json"));
     let mut attempt = match read_state::<Attempt>(&path).await? {
-        Some(saved) if resume_only && !saved.issued => return Ok(false),
+        Some(saved) if resume_only && !saved.pending() => return Ok(false),
         Some(saved) => saved,
         None if resume_only => return Ok(false),
-        None => {
-            let attempt = Attempt { ticket: uuid::Uuid::new_v4().to_string(), issued: false, cancellation: None, left_on_boat: false };
-            crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
-            attempt
-        }
+        None => Attempt { ticket: uuid::Uuid::new_v4().to_string(), issued: false, reserving: false, cancellation: None, left_on_boat: false },
     };
     let args = json!({ "ticket": attempt.ticket });
     if let Some(message) = &attempt.cancellation {
@@ -165,17 +173,38 @@ where
                 attempt.left_on_boat = true;
                 crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
             }
+            RetirementState::Unverified => anyhow::bail!("The provider has not confirmed ownership or removal of this machine."),
             RetirementState::Active => {}
         }
     }
-    let result = owner("reserve_cloud_retirement", args.clone()).await?;
+    let first_reservation = !attempt.pending();
+    if first_reservation {
+        attempt.reserving = true;
+        crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
+    }
+    let result = match owner("reserve_cloud_retirement", args.clone()).await {
+        Err(error) if first_reservation && error.to_string().trim_matches('"') == "unknown command reserve_cloud_retirement" => {
+            tokio::fs::remove_file(&path).await?;
+            return Err(error);
+        }
+        result => result?,
+    };
     match serde_json::from_value::<Reservation>(result)? {
-        Reservation::Busy if !attempt.issued => return Ok(false),
+        Reservation::Busy if first_reservation => {
+            tokio::fs::remove_file(&path).await?;
+            return Ok(false);
+        }
         Reservation::Busy => anyhow::bail!("Cloud retirement could not be confirmed."),
-        Reservation::Retiring => anyhow::bail!("Cloud retirement is already in progress."),
+        Reservation::Retiring => {
+            if first_reservation {
+                tokio::fs::remove_file(&path).await?;
+            }
+            anyhow::bail!("Cloud retirement is already in progress.");
+        }
         Reservation::Held => {}
     }
     let first = !attempt.issued;
+    attempt.reserving = false;
     attempt.issued = true;
     crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
     match delete.await {

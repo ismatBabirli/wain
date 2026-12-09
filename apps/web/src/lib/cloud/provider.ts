@@ -52,6 +52,11 @@ export class ProviderError extends Error {
   }
 }
 
+export type MachineLookup =
+  | { kind: "managed"; machine: Machine }
+  | { kind: "absent" }
+  | { kind: "unverified" };
+
 /// A machine provider, scoped to Wain Cloud: `list`, `get` and `tagged` never
 /// answer a machine the same account made for anything else, and every call
 /// that acts on a machine takes one they returned.
@@ -60,6 +65,8 @@ export interface Provider {
   list(): Promise<Machine[]>;
   /// The Wain Cloud machine with this id, or null for any other id.
   get(id: string): Promise<Machine | null>;
+  /// Retirement needs proof of absence even when a machine cannot be managed.
+  lookup(id: string): Promise<MachineLookup>;
   /// `tag`, an opaque value, is kept on the machine for `tagged` to find it
   /// by. Files are written in order.
   create(files: File[], tag?: string, options?: CreateOptions): Promise<Machine>;

@@ -882,7 +882,7 @@ async fn cloud_archive_work(session_id: &str, created: &str) -> Result<git::Clou
     let row = store::get_session_index_item(session_id).await?
         .filter(|row| row.created == created)
         .ok_or_else(|| anyhow::anyhow!("The session changed before Archive. Its data was kept."))?;
-    Ok(git::cloud_archive_work(&row.cwd).await?)
+    Ok(git::cloud_archive_work(&row).await?)
 }
 
 /// One session's index entry, settled or not. The frontend holds one side of
@@ -1357,7 +1357,7 @@ async fn finish_session_end(
         }
         None => {
             if let Some(checkout) = checkout {
-                if git::cloud_archive_work(&row.cwd).await?.proof != checkout {
+                if git::cloud_archive_work(&row).await?.proof != checkout {
                     return Ok(EndOutcome::Refused { message: "The Cloud checkout changed before Archive. Check its work and try again.".into() });
                 }
             }

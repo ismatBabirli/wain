@@ -1925,6 +1925,19 @@ struct CheckoutFileIdentity {
     birth: Option<std::time::SystemTime>,
 }
 
+/// The Git check for Cloud retirement must resolve the owner's recorded linked checkout.
+pub(crate) async fn cloud_linked_checkout(item: &SessionIndexItem, root: &Path, git_dir: &Path) -> Result<Value> {
+    let name = item.worktree_name.as_deref().context("The Cloud checkout has no worktree name")?;
+    let expected = fs::canonicalize(worktree_path(&item.project_path, name)).await?;
+    anyhow::ensure!(root == expected, "The Cloud checkout is at a different path");
+    let identity = CheckoutIdentity::capture(item).await.context("The Cloud worktree registration could not be verified")?;
+    anyhow::ensure!(
+        identity.registration.as_ref().is_some_and(|registration| registration.path == git_dir),
+        "Git resolved a different Cloud worktree registration",
+    );
+    Ok(serde_json::to_value(identity)?)
+}
+
 impl CheckoutIdentity {
     async fn capture(item: &SessionIndexItem) -> Option<Self> {
         let path = worktree_path(&item.project_path, item.worktree_name.as_deref()?);

@@ -3,6 +3,7 @@ import {
   type ExecResult,
   type File,
   type Machine,
+  type MachineLookup,
   type Plan,
   type Provider,
   ProviderError,
@@ -190,6 +191,20 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     });
   }
 
+  async function lookup(id: string): Promise<MachineLookup> {
+    if (!MACHINE_ID.test(id)) return { kind: "unverified" };
+    try {
+      const b = await api<Box>("GET", `/v1/machines/${id}`);
+      if (b?.id !== id) return { kind: "unverified" };
+      if (b.state === "deleted") return { kind: "absent" };
+      if (b.metadata?.[CLOUD.key] === CLOUD.value && !gone(b)) return { kind: "managed", machine: machine(b) };
+      return { kind: "unverified" };
+    } catch (e) {
+      if (e instanceof ProviderError && e.status === 404) return { kind: "absent" };
+      throw e;
+    }
+  }
+
   return {
     name: "instabox",
 
@@ -200,13 +215,11 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     /// By id alone, never by name, and only a machine carrying Wain Cloud's
     /// metadata, so nothing this key made for anything else is touched.
     async get(id) {
-      if (!MACHINE_ID.test(id)) return null;
-      const b = await api<Box>("GET", `/v1/machines/${id}`).catch((e) => {
-        if (e instanceof ProviderError && e.status === 404) return null;
-        throw e;
-      });
-      return b && b.metadata?.[CLOUD.key] === CLOUD.value && !gone(b) ? machine(b) : null;
+      const result = await lookup(id);
+      return result.kind === "managed" ? result.machine : null;
     },
+
+    lookup,
 
     async tagged(tag) {
       const [b] = await listCloud([[TAG, tag]]);

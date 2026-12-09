@@ -57,8 +57,14 @@ describe("instabox", () => {
     await h.settle();
     h.box.machines.get(other.id).metadata = { mine: "yes" };
     assert.equal(await h.provider.get(other.id), null);
+    assert.deepEqual(await h.provider.lookup(other.id), { kind: "unverified" });
     assert.ok(!(await h.provider.list()).some((m) => m.id === other.id));
+    h.box.machines.get(other.id).state = "deleting";
+    assert.deepEqual(await h.provider.lookup(other.id), { kind: "unverified" });
+    h.box.machines.get(other.id).state = "deleted";
+    assert.deepEqual(await h.provider.lookup(other.id), { kind: "absent" });
     h.box.machines.delete(other.id);
+    assert.deepEqual(await h.provider.lookup(other.id), { kind: "absent" });
   });
 
   test("keepAwake renews one lease for the idle period", async () => {

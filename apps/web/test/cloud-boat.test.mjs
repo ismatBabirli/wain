@@ -483,6 +483,22 @@ describe("your boat", { skip }, () => {
     await assert.rejects(plane.machineRetirement(cloud, OTHER_USER, id), refused("not_found"));
   });
 
+  test("retirement, sweep and wake keep a present sandbox with missing labels unresolved", async () => {
+    const { id, p } = await running();
+    delete boat.sandboxes.get(p).labels.wain;
+
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "unverified" });
+    await assert.rejects(plane.deleteMachine(cloud, USER, id), refused("provider_unverified"));
+    await cloudMod.sweep(cloud, USER);
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), refused("provider_unverified"));
+    assert.equal((await row(id)).providerId, p);
+    assert.ok(boat.sandboxes.has(p));
+
+    boat.sandboxes.delete(p);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+    assert.deepEqual([(await row(id)).state, (await row(id)).providerId], ["deleted", null]);
+  });
+
   /// Runs Boat's sign-in as a browser would, answering Boat's page the way
   /// the fake is set to, and hands the return to the callback. `onBoat` runs
   /// while the browser is on Boat's page.
