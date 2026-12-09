@@ -6,6 +6,7 @@ import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
 import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, withKept } from "@/lib/serverCache";
 import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
+import { lastTurnStats, liveTurnStats, type LiveUsage, type TurnStats } from "@/lib/turnStats";
 import { keptPrMark, prMarksChanged } from "@/hooks/usePrMarks";
 import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import {
@@ -449,6 +450,9 @@ export function useSessions() {
     // and the thinking deltas that drive it are transient and unpersisted, so
     // this is the only place the state lives.
     const [workingBySession, setWorkingBySession] = useState<Record<string, Working | null>>({});
+    // Live usage accumulations per session (#424), fed by `usage_update`
+    // and cleared when the turn closes. Unpersisted, like the updates.
+    const [liveUsageBySession, setLiveUsageBySession] = useState<Record<string, LiveUsage>>({});
     // The background tasks each live child holds, as the CLI last published
     // them. Live state, not read off the log: a task outlives the turn that
     // spawned it, so `busy` can no longer say whether the log's last set is
@@ -2980,6 +2984,29 @@ useEffect(() => {
             // reset the counter to zero mid-thought.
             if (agentEvent.payload.type === "usage_update") {
               const { reasoningTokens } = agentEvent.payload;
+              // Live turn stats (#424): Codex reports per-call counts, so its
+              // output sums across updates; the rest report turn cumulatives.
+              const lu = agentEvent.payload;
+              if (lu.outputTokens != null || lu.cachedInputTokens != null || lu.inputTokens != null) {
+                setLiveUsageBySession((prev) => {
+                  const cur = prev[agentEvent.sessionId];
+                  const since = cur?.since ?? (Date.parse(agentEvent.ts) || Date.now());
+                  return {
+                    ...prev,
+                    [agentEvent.sessionId]: {
+                      output:
+                        agentEvent.harness === "codex"
+                          ? (cur?.output ?? 0) + (lu.outputTokens ?? 0)
+                          : (lu.outputTokens ?? cur?.output ?? 0),
+                      input: lu.inputTokens ?? cur?.input ?? null,
+                      cached: lu.cachedInputTokens ?? cur?.cached ?? null,
+                      cacheWrite: lu.cacheWriteTokens ?? cur?.cacheWrite ?? null,
+                      apiMs: lu.apiDurationMs ?? cur?.apiMs ?? null,
+                      since,
+                    },
+                  };
+                });
+              }
               if (reasoningTokens !== null) {
                 setWorkingBySession((prev) => {
                   const cur = prev[agentEvent.sessionId];
@@ -2995,6 +3022,7 @@ useEffect(() => {
             // The turn is over whether or not a block ever opened.
             if (agentEvent.payload.type === "turn_completed") {
               setWorkingBySession((prev) => ({ ...prev, [agentEvent.sessionId]: null }));
+              setLiveUsageBySession(({ [agentEvent.sessionId]: _gone, ...rest }) => rest);
             }
 
             // The CLI moved the session to another model for good — a refusal's
@@ -4558,6 +4586,27 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+// Speed/cache caption (#424): live figures while busy, else the last
+// finished turn's, read off the log like the gauge above. The live object
+// travels along so elapsed-time TPS can tick in the toolbar.
+const selectedHarness =
+  (selectedSessionId
+    ? sessionIndexItems.find((i) => i.sessionId === selectedSessionId)?.harness
+    : undefined) ??
+  selectedSession?.harness ??
+  harness;
+const turnLive: LiveUsage | null =
+  busy && selectedSessionId ? (liveUsageBySession[selectedSessionId] ?? null) : null;
+const settledStats: TurnStats | null = selectedSession
+  ? lastTurnStats(selectedSession.events, selectedHarness)
+  : null;
+const turnStatsView =
+  turnLive && liveTurnStats(turnLive, selectedHarness, Date.now())
+    ? { live: turnLive, harness: selectedHarness }
+    : settledStats
+      ? { settled: settledStats }
+      : null;
+
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

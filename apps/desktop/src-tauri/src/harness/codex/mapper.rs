@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use super::parser::{
     CodexEvent, DeltaNotification, ErrorNotification, FileChangeEntry, ItemNotification,
-    ItemStatus, PlanNotification, ThreadItem, TokenUsageNotification, TurnError, TurnNotification,
+    ItemStatus, PlanNotification, ThreadItem, TokenCounts, TokenUsageNotification, TurnError,
+    TurnNotification,
     TurnStatus as CodexTurnStatus, WebSearchResult,
 };
 
@@ -37,6 +38,13 @@ pub struct Mapper {
     /// `TurnCompleted` — the composer's ring reads it back out of the log, and
     /// `thread/tokenUsage/updated` is not persisted.
     occupancy: Option<ContextWindow>,
+    /// The newest `tokenUsage.total` this turn: per-turn sums over every
+    /// model call, reset by the wire each turn. Turn-final counts (#424) —
+    /// `last` is one call, occupancy only.
+    turn_total: Option<TokenCounts>,
+    /// Tool-call durations this turn, subtracted from the wall time at close
+    /// for the API-time figure (#424).
+    turn_tool_ms: u64,
     /// Item ids currently open as a streamed block, so a delta for an item we
     /// never saw start cannot mint a block the transcript has no header for.
     open_blocks: std::collections::HashSet<String>,
@@ -81,6 +89,8 @@ impl Mapper {
             seq,
             turn_id: None,
             occupancy: None,
+            turn_total: None,
+            turn_tool_ms: 0,
             open_blocks: std::collections::HashSet::new(),
             plan_updates: 0,
             subagent_threads: std::collections::HashMap::new(),
@@ -128,6 +138,8 @@ impl Mapper {
 
     fn turn_started(&mut self, turn: TurnNotification) -> Vec<AgentEvent> {
         self.turn_id = Some(turn.turn.id.clone());
+        self.turn_total = None;
+        self.turn_tool_ms = 0;
 
         vec![
             self.event(AgentEventPayload::TurnStarted(SessionInfo::default())),
@@ -140,10 +152,34 @@ impl Mapper {
     }
 
     fn turn_completed(&mut self, turn: TurnNotification) -> Vec<AgentEvent> {
-        let usage = self.occupancy.take().map(|window| Usage {
-            context_window: Some(window),
-            ..Default::default()
-        });
+        // Counts from `tokenUsage.total` (this turn's sums, #424), window from
+        // `last`. Either alone still makes a usage worth persisting.
+        let total = self.turn_total.take();
+        let mut usage = match (total, self.occupancy.take()) {
+            (Some(c), window) => Some(Usage {
+                input_tokens: Some(c.input_tokens),
+                output_tokens: Some(c.output_tokens),
+                cached_input_tokens: Some(c.cached_input_tokens),
+                reasoning_tokens: Some(c.reasoning_output_tokens),
+                total_tokens: Some(c.total_tokens),
+                context_window: window,
+                ..Default::default()
+            }),
+            (None, Some(window)) => Some(Usage {
+                context_window: Some(window),
+                ..Default::default()
+            }),
+            (None, None) => None,
+        };
+        let api_duration_ms = turn
+            .turn
+            .duration_ms
+            .map(|wall| wall.saturating_sub(self.turn_tool_ms))
+            .filter(|ms| *ms > 0);
+        self.turn_tool_ms = 0;
+        if let Some(u) = &mut usage {
+            u.api_duration_ms = api_duration_ms;
+        }
 
         let (status, stop_reason, final_text, auth_failed) = match turn.turn.status {
             // The user's own Stop. Reported as a success carrying a reason
@@ -451,6 +487,15 @@ impl Mapper {
     }
 
     fn item_completed(&mut self, done: ItemNotification) -> Vec<AgentEvent> {
+        if self.current.is_none() {
+            let ms = match &done.item {
+                ThreadItem::CommandExecution { duration_ms, .. }
+                | ThreadItem::DynamicToolCall { duration_ms, .. }
+                | ThreadItem::Sleep { duration_ms, .. } => duration_ms.unwrap_or(0),
+                _ => 0,
+            };
+            self.turn_tool_ms += ms;
+        }
         match done.item {
             ThreadItem::Other => Vec::new(),
 
@@ -903,6 +948,11 @@ impl Mapper {
     }
 
     fn token_usage(&mut self, usage: TokenUsageNotification) -> Vec<AgentEvent> {
+        if self.current.is_none() {
+            if let Some(total) = usage.token_usage.total {
+                self.turn_total = Some(total);
+            }
+        }
         let counts = usage.token_usage.last;
         let window = match (counts, usage.token_usage.model_context_window) {
             // `last`, never `total`: `total` sums every model call in the turn,

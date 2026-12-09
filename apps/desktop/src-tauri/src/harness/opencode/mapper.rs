@@ -89,6 +89,9 @@ pub struct Mapper {
     /// The input of every drawn call still running, for a permission ask
     /// that names none of its own — see [`Mapper::running_input`].
     running: HashMap<String, Value>,
+    /// Active generation time (#424), summed over ModelRequestStarted spans.
+    gen_start: Option<std::time::Instant>,
+    api_ms: u64,
 }
 
 impl Mapper {
@@ -105,6 +108,8 @@ impl Mapper {
             running: HashMap::new(),
             background: HashMap::new(),
             message: None,
+            gen_start: None,
+            api_ms: 0,
         }
     }
 
@@ -124,7 +129,7 @@ impl Mapper {
     }
 
     pub fn map(&mut self, event: OpenCodeEvent) -> Vec<AgentEvent> {
-        match event {
+        let mut out = match event {
             OpenCodeEvent::Update(update) => self.update(update),
             OpenCodeEvent::ChildUpdate { child, update } => {
                 self.child_update(&child, update);
@@ -132,6 +137,37 @@ impl Mapper {
             }
             OpenCodeEvent::PromptDone(response) => self.prompt_done(*response),
             OpenCodeEvent::PromptFailed { message } => self.prompt_failed(message),
+        };
+        self.account_generation(&mut out);
+        out
+    }
+
+    /// Folds just-minted events into the generation-time sum (#424) and
+    /// stamps it onto a closing turn's usage.
+    fn account_generation(&mut self, out: &mut [AgentEvent]) {
+        for ev in out.iter_mut() {
+            match &mut ev.payload {
+                AgentEventPayload::ModelRequestStarted => {
+                    if self.gen_start.is_none() {
+                        self.gen_start = Some(std::time::Instant::now());
+                    }
+                }
+                AgentEventPayload::ToolCallStarted { .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        self.api_ms += start.elapsed().as_millis() as u64;
+                    }
+                }
+                AgentEventPayload::TurnCompleted { usage, .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        self.api_ms += start.elapsed().as_millis() as u64;
+                    }
+                    if let Some(u) = usage {
+                        u.api_duration_ms = (self.api_ms > 0).then_some(self.api_ms);
+                    }
+                    self.api_ms = 0;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -465,6 +501,7 @@ impl Mapper {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cached_read_tokens,
+                cache_write_tokens: usage.cached_write_tokens,
                 reasoning_tokens: usage.thought_tokens,
                 context_window: self.occupancy,
                 ..Default::default()

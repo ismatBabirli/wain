@@ -70,6 +70,14 @@ pub struct Mapper {
     /// `message_update` and is **all zeros on a real provider** for the whole
     /// run. Reading those would draw a ring that never fills.
     usage: Option<Usage>,
+    /// Every committed message's counts summed (#424): `usage` above is the
+    /// newest message alone, which undercounts a multi-call turn.
+    turn_usage: Option<Usage>,
+    /// Active generation time this turn: between message starts, minus tool
+    /// durations. `last_msg_ts` is the newest committed message's start.
+    gen_ms: u64,
+    last_msg_ts: Option<u64>,
+    tool_ms_since: u64,
     /// The running model's context window, the ring's denominator. `0` until
     /// the handshake fills it, and forever on a pi that answered `get_state`
     /// with no window on its model.
@@ -115,6 +123,10 @@ impl Mapper {
             message_id: None,
             outcome: None,
             usage: None,
+            turn_usage: None,
+            gen_ms: 0,
+            last_msg_ts: None,
+            tool_ms_since: 0,
             context_window,
             compacted_since_usage: false,
         }
@@ -191,8 +203,32 @@ impl Mapper {
                 };
 
                 // Read after the verdict, since a failed turn's counts describe
-                // a model call that did not land.
-                let usage = self.usage.take().map(|u| self.with_occupancy(u, status));
+                // a model call that did not land. Final counts are the turn's
+                // summed messages (#424); occupancy still comes from the last.
+                let window = self
+                    .usage
+                    .take()
+                    .map(|u| self.with_occupancy(u, status))
+                    .and_then(|u| u.context_window);
+                let summed = self.turn_usage.take();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if let Some(last) = self.last_msg_ts {
+                    self.gen_ms += now_ms
+                        .saturating_sub(last)
+                        .saturating_sub(self.tool_ms_since);
+                }
+                let api_duration_ms = (self.gen_ms > 0).then_some(self.gen_ms);
+                self.gen_ms = 0;
+                self.last_msg_ts = None;
+                self.tool_ms_since = 0;
+                let usage = summed.map(|mut u| {
+                    u.context_window = window;
+                    u.api_duration_ms = api_duration_ms;
+                    u
+                });
 
                 vec![self.event(AgentEventPayload::TurnCompleted {
                     status,
@@ -274,7 +310,9 @@ impl Mapper {
                 is_error,
                 duration_ms,
                 ..
-            } => vec![self.event(AgentEventPayload::ToolCallCompleted {
+            } => {
+                self.tool_ms_since += duration_ms.unwrap_or(0);
+                vec![self.event(AgentEventPayload::ToolCallCompleted {
                 call_id: tool_call_id,
                 result: ToolResult {
                     text: flatten_content(&result),
@@ -284,7 +322,8 @@ impl Mapper {
                     duration_ms,
                     images: Vec::new(),
                 },
-            })],
+                })]
+            }
 
             // A failed model request being tried again. It drives the retry
             // indicator, which takes the working one's place — the turn is
@@ -387,6 +426,7 @@ impl Mapper {
             stop_reason,
             error_message,
             usage,
+            timestamp,
             ..
         } = message
         else {
@@ -401,6 +441,16 @@ impl Mapper {
             stop_reason,
             error_message,
         });
+        // Generation span of the call that just landed: since the previous
+        // message started, minus the tool time in between (#424).
+        if let Some(t) = timestamp {
+            if let Some(last) = self.last_msg_ts {
+                self.gen_ms += t.saturating_sub(last).saturating_sub(self.tool_ms_since);
+            }
+            self.last_msg_ts = Some(t);
+            self.tool_ms_since = 0;
+        }
+        let mut live: Option<Usage> = None;
         if let Some(u) = usage {
             // This reading is newer than any compaction before it, so the
             // suppression that one armed is spent.
@@ -414,10 +464,28 @@ impl Mapper {
                 total_tokens: Some(u.total_tokens),
                 ..Usage::default()
             });
+            // Sum every committed message this turn (#424); `usage` alone is
+            // the newest call and undercounts multi-call turns.
+            let add = |slot: &mut Option<u64>, v: u64| {
+                *slot = Some(slot.unwrap_or(0) + v);
+            };
+            let acc = self.turn_usage.get_or_insert_with(Usage::default);
+            add(&mut acc.input_tokens, u.input);
+            add(&mut acc.output_tokens, u.output);
+            add(&mut acc.cached_input_tokens, u.cache_read);
+            add(&mut acc.cache_write_tokens, u.cache_write);
+            add(&mut acc.reasoning_tokens, u.reasoning);
+            add(&mut acc.total_tokens, u.total_tokens);
+            let mut snapshot = self.turn_usage.clone().unwrap_or_default();
+            snapshot.api_duration_ms = (self.gen_ms > 0).then_some(self.gen_ms);
+            live = Some(snapshot);
         }
 
         let message_id = self.message_id.clone();
         let mut out = Vec::new();
+        if let Some(u) = live {
+            out.push(self.event(AgentEventPayload::UsageUpdate(u)));
+        }
 
         for (index, block) in content.into_iter().enumerate() {
             let block_ref = message_id.as_ref().map(|id| BlockRef {

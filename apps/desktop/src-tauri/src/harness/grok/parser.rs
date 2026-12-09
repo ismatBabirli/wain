@@ -314,6 +314,20 @@ pub struct PromptMeta {
     pub cached_read_tokens: Option<u64>,
     #[serde(default)]
     pub reasoning_tokens: Option<u64>,
+    /// Session-cumulative totals. Only the two deltas TPS/cache-write read
+    /// (#424) are modelled; the counts stay top-level per-turn sums.
+    #[serde(default)]
+    pub usage: Option<CumUsage>,
+}
+
+/// The nested cumulative `usage` beside the top-level per-turn figures.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CumUsage {
+    #[serde(default)]
+    pub api_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_tokens: Option<u64>,
 }
 
 /// `session/request_permission`'s params. The options are grok's own and go back

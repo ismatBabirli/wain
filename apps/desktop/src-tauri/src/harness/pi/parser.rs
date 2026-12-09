@@ -287,6 +287,10 @@ pub enum PiMessage {
         error_message: Option<String>,
         #[serde(default)]
         usage: Option<Usage>,
+        /// When the call started, epoch ms. Generation spans (#424) are the
+        /// gaps between starts, minus tool time.
+        #[serde(default)]
+        timestamp: Option<u64>,
     },
     ToolResult,
     #[serde(other)]
