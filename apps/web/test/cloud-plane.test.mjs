@@ -456,6 +456,28 @@ describe("cloud plane", { skip }, () => {
     assert.equal(run.endedAt, null);
   });
 
+  test("a wake that read an older awake row cannot resume a provider-confirmed manual stop", async () => {
+    const { id, p } = await running();
+    const request = { id: randomUUID() };
+    const lookup = fake.provider.lookup;
+    fake.provider.lookup = async (providerId) => {
+      fake.provider.lookup = lookup;
+      await cloudMod.manualPause(cloud, await row(id), request);
+      fake.set(p, "stopped");
+      return lookup(providerId);
+    };
+
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "pause_pending" });
+    assert.equal(fake.held(p).state, "stopped");
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    const status = await cloudMod.manualPause(cloud, await row(id), { ...request, status: true });
+    assert.deepEqual(await status.json(), { status: "paused" });
+    assert.ok((await runs(id))[0].endedAt);
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    assert.equal((await runs(id)).length, 2);
+  });
+
   test("a timed-out manual pause closes at the last beat only after the provider confirms disappearance", async () => {
     const { id, p } = await running();
     const request = { id: randomUUID() };
