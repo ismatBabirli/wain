@@ -4,8 +4,7 @@ export const SCHEME_KEY = "wain-scheme";
 
 /// Runs in the head before the body is parsed, so the page paints in the
 /// right scheme: the reader's saved pick, else the system's, which it keeps
-/// following until they pick one. Set on <html> for every page, read by the
-/// homepage alone.
+/// following until they pick one. Pages opt in to the scheme through CSS.
 export const SCHEME_SCRIPT = `(() => {
   const root = document.documentElement;
   const media = matchMedia("(prefers-color-scheme: light)");
