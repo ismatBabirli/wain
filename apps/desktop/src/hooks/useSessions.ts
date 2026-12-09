@@ -47,7 +47,7 @@ import {
 import { hiddenChildren, leftToParent } from "@/lib/crew";
 import { repoChanged } from "@/lib/prSync";
 import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/earlyEvents";
-import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type ArchiveCleanup, type SessionEnd, type SessionFlagWrite } from "@/lib/heldFlags";
+import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type SessionEnd, type SessionFlagWrite } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
 import { setShownChats, viewedElsewhere } from "@/lib/presence";
@@ -1960,19 +1960,6 @@ const cloudMachineOf = (sessionId: string): ServerId | null => {
   return isCloud(server) ? server : null;
 };
 
-/// Whether a live session is on `machine`, leaving out `except` — one being
-/// settled or deleted this moment, which a stopped machine's kept list still
-/// names as live. A task's machine is its own, but a fork or a spawned child
-/// can share it. Asked of the machine where it answers and of its kept list
-/// where it doesn't: the sidebar holds one side of the settled split, so it
-/// cannot say. `null` where neither knows.
-const othersLive = async (except: string | null, machine: ServerId): Promise<boolean | null> => {
-  const live = serverConnected(machine)
-    ? await invoke<SessionIndexItem[]>("list_session_index_items", { archived: false }, machine).catch(() => null)
-    : ((await loadServerCaches())[machine]?.sessions ?? null);
-  return live && live.some((i) => i.sessionId !== except && !i.archived);
-};
-
 /// Machines a delete is out for, so a settle heard twice deletes once.
 const retiring = useRef(new Set<ServerId>());
 
@@ -1999,11 +1986,11 @@ const retireIfDone = async (machine: ServerId) => {
     deferredChecks.current.add(machine);
     return;
   }
-  const live = await othersLive(null, machine);
+  const ready = await invoke<boolean>("cloud_retirement_ready", {}, machine).catch(() => false);
   // Read again after the wait: a write that started meanwhile would lose its
   // reply with the connection.
   if (flagWrites.current.has(machine)) deferredChecks.current.add(machine);
-  else if (live === false) await retireCloudMachine(machine);
+  else if (ready === true) await retireCloudMachine(machine);
 };
 
 /// Flag writes still waiting for the owner reply.
@@ -2076,11 +2063,6 @@ const setSessionFlags = async (
     const lost = unpushedWork(work);
     if (lost && !(await askSettle(lost))) return "failed";
   }
-  // Its machine is deleted with it, so a stopped one is not woken just to
-  // write a flag it is about to lose.
-  if (flags.archived && machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false) {
-    return (await retireCloudMachine(machine)) ? "committed" : "failed";
-  }
   try {
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.
@@ -2142,9 +2124,6 @@ const setSessionFlags = async (
     if (flags.archived !== undefined) {
       await rereadChildren(sessionId);
       await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived })));
-    }
-    if (cleanupVerified && end) {
-      return { archiveCleanup: { created: end.created, request: end.request } };
     }
     return cleanupVerified ? "committed" : "committedCleanupUnverified";
   } catch (e) {
@@ -2329,15 +2308,7 @@ const reportWorktreeFailure = (sessionId: string, title: string, reason: string)
 // and the two things that can only be known later — the relocated row, and a
 // refusal — arrive on their own.
 //
-// `origin` is who asked, and all it decides is whether a failure is reported.
-// `"asked"` means the reader pressed something — a button, a card, or one that
-// skipped its confirm because the tree had already gone — so they are owed the
-// answer, whether that is the close they saw or a card taking it back.
-// `"tidy"` is the app's own pass on settle over a worktree that was not there:
-// nothing was drawn and nothing was promised, and the session was pointing at a
-// missing directory before this ran, so a card would raise a state the reader
-// has never seen and cannot act on.
-const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked", archive?: ArchiveCleanup) => {
+const removeWorktree = (sessionId: string) => {
   // A second press cannot be allowed through, and the window this opened is
   // why. The row keeps its "Delete worktree" button until the write lands, so
   // the same tree can be asked for twice — and the second call, arriving after
@@ -2360,8 +2331,7 @@ const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked", a
   // may have moved, and the title is what says which session the card is about.
   const title = sessionIndexItems.find((i) => i.sessionId === sessionId)?.title ?? "";
 
-  const command = archive ? "remove_archived_session_worktree" : "remove_session_worktree";
-  void invoke<SessionIndexItem>(command, { sessionId, ...archive })
+  void invoke<SessionIndexItem>("remove_session_worktree", { sessionId })
     // Two callbacks rather than `.then(…).catch(…)`, so the failure card can
     // only ever report the backend refusing. Chained, a throw out of the write
     // above would land in the same handler and be described as a cleanup that
@@ -2373,7 +2343,7 @@ const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked", a
         // again, and every other path leaves the entry claimed for good — see
         // above for why that is the right length to hold it.
         removingWorktrees.delete(sessionId);
-        if (origin === "asked") reportWorktreeFailure(sessionId, title, String(e));
+        reportWorktreeFailure(sessionId, title, String(e));
       },
     );
 };
@@ -2440,23 +2410,17 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   const server = serverOfSession(sessionId);
   const end = sessionEnd(server, sessionId, true);
   const machine = cloudMachineOf(sessionId);
-  // A stopped machine with nothing else on it is deleted whole, so it is not
-  // woken to delete one log first.
-  const whole = !!machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false;
   const away = await childrenElsewhere(sessionId);
   try {
-    let held = false;
-    if (!whole) {
-      held = (await holdEndIfOffline(server, end)) === "queued";
-      try {
-        if (!held) {
-          await unholdFlags(sessionId, end?.created);
-          await invoke<boolean>("delete_session", { sessionId });
-        }
-      } catch (e) {
-        held = (await holdEndIfOffline(server, end)) === "queued";
-        if (!held) throw e;
+    let held = (await holdEndIfOffline(server, end)) === "queued";
+    try {
+      if (!held) {
+        await unholdFlags(sessionId, end?.created);
+        await invoke<boolean>("delete_session", { sessionId });
       }
+    } catch (e) {
+      held = (await holdEndIfOffline(server, end)) === "queued";
+      if (!held) throw e;
     }
     if (held) {
       // Keep the underlying row so a refusal can restore it from the overlay.
@@ -2464,7 +2428,7 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
       if (selectedSessionIdRef.current === sessionId) handleNewSession();
       return true;
     }
-    if (machine) void (whole ? retireCloudMachine(machine) : retireIfDone(machine));
+    if (machine) void retireIfDone(machine);
   } catch (e) {
     deletedRef.current.delete(sessionId);
     // A delete can stop the child and then fail, and the status that said so
@@ -4573,6 +4537,6 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

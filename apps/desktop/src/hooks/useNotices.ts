@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 
 import { channel } from "@/lib/channel";
-import type { ArchiveCleanup } from "@/lib/heldFlags";
 
 /// What the notice is about. It picks the action label and how long the card
 /// stays: `completed` is news that will keep, while `asking` is an agent
@@ -114,7 +113,6 @@ export type Notice = {
   /// to deal with; on one line the eye takes the action first and the subject
   /// as the qualifier it is. Only the two worktree cards have one.
   subject?: string;
-  archiveCleanup?: ArchiveCleanup;
 };
 
 /// Notices, oldest first.

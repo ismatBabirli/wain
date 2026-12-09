@@ -923,15 +923,6 @@ async fn remove_session_worktree(
     Ok(manager().remove_worktree(session_id).await?)
 }
 
-/// Removes only the checkouts of the current, verified Archive.
-async fn remove_archived_session_worktree(session_id: &str, created: &str, request: &str, sink: Sink) -> Result<SessionIndexItem, Fail> {
-    let root = store::ArchiveTarget { id: session_id.into(), created: created.into() };
-    let (item, mut changed) = manager().remove_archived_worktrees(&root, request).await?;
-    changed.push(item.session_id.clone());
-    orchestration::announce_change(&changed, &sink).await;
-    Ok(item)
-}
-
 /// Finishes a queued merge at the owner and reports the checkout outcome.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn finish_held_merge(session_id: &str, created: &str, request: &str, sink: Sink) -> Result<held_flags::EndOutcome, Fail> {
@@ -1043,6 +1034,19 @@ async fn set_session_flags(
 /// Cloud retirement follows a verified owner response, even though the index changes first.
 fn announce_archive_verified(session_id: &str, sink: &Sink) {
     sink.emit("session_archive_verified", &serde_json::json!({ "sessionId": session_id })).ok();
+}
+
+/// Only the owner can confirm there are no active sessions or unresolved launches.
+#[cfg(any(feature = "desktop", feature = "serve"))]
+async fn cloud_retirement_ready() -> Result<bool, Fail> {
+    let _cascade = session_processes::CASCADE.lock().await;
+    if bots::has_bots().await? || store::read_index().await?.iter().any(|row| !row.archived) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    return Ok(session_processes::shutdowns_verified().await?);
+    #[cfg(not(unix))]
+    Ok(false)
 }
 
 /// Applies a paired reopen with Archive fences for the generations it changes.

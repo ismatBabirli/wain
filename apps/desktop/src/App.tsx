@@ -283,7 +283,7 @@ import { usePrSearch } from "@/hooks/usePrSearch";
 import { inboxRows, pullsReads, sessionsForPr, type InboxRow, type PrCheckout, type PrMachines, type PrPicks } from "@/lib/prInbox";
 import type { PullsScope } from "@/components/PullsView";
 import type { PeopleFilter } from "@/lib/prInbox";
-import { afterFlagCommit, holdSettle, type ArchiveCleanup } from "@/lib/heldFlags";
+import { afterFlagCommit, holdSettle } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
 import {
@@ -357,6 +357,8 @@ function SettingsReady({ onReady }: { onReady: (ready: boolean) => void }) {
 }
 
 const NO_STALLS: Stall[] = [];
+
+const automaticCheckoutKept = "The worktree was kept because automatic cleanup could not safely remove it.";
 
 function App() {
   const {
@@ -438,6 +440,7 @@ function App() {
     attachSession,
     deleteSession,
     removeWorktree,
+    reportWorktreeFailure,
     ensureLoaded,
     prefetchTranscript,
     setNeighbours,
@@ -1080,10 +1083,7 @@ function App() {
   const [worktreePrompt, setWorktreePrompt] = useState<WorktreePrompt | null>(null);
 
   // Reads what the removal would cost *before* deciding whether to ask, so a
-  // worktree that isn't there any more — deleted by hand, or by a `claude` run
-  // that had an exit prompt of its own — is tidied up without a question.
-  // Asking about a directory the reader can no longer see is a question with
-  // one answer.
+  // worktree that is already gone needs no follow-up from Archive.
   //
   // `ask` is the whole difference between the two routes in. Settling raises a
   // notice that expires into "keep it", because the reader was doing something
@@ -1095,7 +1095,6 @@ function App() {
     worktreeName: string,
     title: string,
     ask: "notice" | "dialog",
-    archiveCleanup?: ArchiveCleanup,
   ) => {
     let disposition: WorktreeDisposition;
     try {
@@ -1108,13 +1107,7 @@ function App() {
     }
 
     if (!disposition.exists) {
-      // Skipping the question is right either way — there is nothing left to
-      // weigh — but *who asked* still decides whether a failure is reported.
-      // The dialog route is a button the reader pressed and watched close, so
-      // a relocation that then fails has to say so, or that press is the click
-      // with nothing to show for it this whole change is about. Settling asked
-      // for nothing and hears nothing.
-      removeWorktree(sessionId, ask === "dialog" ? "asked" : "tidy", archiveCleanup);
+      if (ask === "dialog") removeWorktree(sessionId);
       return;
     }
 
@@ -1142,7 +1135,6 @@ function App() {
       // name: `calm-navy-beacon` names a directory the reader never chose,
       // where the title is the work they just settled.
       subject: title,
-      archiveCleanup,
     });
   };
   const setViewTab = (tab: ViewTab) => {
@@ -3747,13 +3739,15 @@ function App() {
 
     if (flags.archived === true) {
       forgetFilterSelection(sessionId);
-      if (result === "committed" || typeof result === "object") playCelebration();
-      afterFlagCommit(result, (archive) => {
+      afterFlagCommit(result, () => {
+        playCelebration();
+
         // The owner must verify shutdown before we offer or remove the worktree.
         const item = sessionIndexItems.find((i) => i.sessionId === sessionId);
         if (item?.worktreeName) {
-          if (inBotTree(bots, sessionIndexItems, sessionId)) removeWorktree(sessionId, "asked", archive);
-          else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice", archive);
+          if (inBotTree(bots, sessionIndexItems, sessionId)) {
+            reportWorktreeFailure(sessionId, item.title, automaticCheckoutKept);
+          } else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice");
         }
       });
     }
@@ -4378,10 +4372,9 @@ function App() {
       return;
     }
     const result = await setSessionFlags(item.sessionId, { archived: true });
-    // The merge landed the work, so whatever the tree still holds is leftover:
-    // asking here put a "Delete worktree?" notice on every merge with a stray file.
-    // "asked" so a refused delete still says so rather than orphaning the tree.
-    if (removeTree) afterFlagCommit(result, (archive) => removeWorktree(item.sessionId, "asked", archive));
+    if (removeTree) {
+      afterFlagCommit(result, () => reportWorktreeFailure(item.sessionId, item.title, automaticCheckoutKept));
+    }
   };
 
   /// The bot's server merges the PR and reports any settlement failure separately.
@@ -5852,9 +5845,7 @@ function App() {
           showPanel("pr", id);
         })
       }
-      onDeleteWorktree={(id, archive) => {
-        if (archive) removeWorktree(id, "asked", archive);
-      }}
+      onDeleteWorktree={(id) => removeWorktree(id)}
     />
     {whatsNew?.kind === "card" && (
       <WhatsNewCard

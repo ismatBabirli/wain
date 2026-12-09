@@ -107,10 +107,7 @@ it("keeps post-archive cleanup gated when the host reconnects after queueing", a
   afterFlagCommit("committedCleanupUnverified", removeWorktree);
   expect(removeWorktree).not.toHaveBeenCalled();
   afterFlagCommit("committed", removeWorktree);
-  expect(removeWorktree).not.toHaveBeenCalled();
-  const archive = { created: end.created, request: end.request };
-  afterFlagCommit({ archiveCleanup: archive }, removeWorktree);
-  expect(removeWorktree).toHaveBeenCalledExactlyOnceWith(archive);
+  expect(removeWorktree).toHaveBeenCalledOnce();
 });
 
 it("reads warnings on startup and reconnect without acknowledging them", async () => {

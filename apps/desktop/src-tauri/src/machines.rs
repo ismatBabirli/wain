@@ -348,9 +348,9 @@ pub struct Welcome {
     /// The owner can confirm cancellation for a superseded Archive.
     #[serde(default, rename = "archiveFences")]
     pub archive_fences: bool,
-    /// The owner binds automatic worktree removal to the verified Archive.
-    #[serde(default, rename = "boundArchiveWorktrees")]
-    pub bound_archive_worktrees: bool,
+    /// Settlement verifies shutdown and preserves checkouts that cannot be safely removed.
+    #[serde(default, rename = "verifiedSettlement")]
+    pub verified_settlement: bool,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]
@@ -662,7 +662,7 @@ pub(crate) async fn call_checked(saved: &Saved, cmd: &str, args: Value) -> Resul
 }
 
 /// Verifies support on the socket that will carry the settlement.
-pub(crate) async fn call_bound_settlement(saved: &Saved, args: Value) -> Result<Value, String> {
+pub(crate) async fn call_verified_settlement(saved: &Saved, args: Value) -> Result<Value, String> {
     call_on(saved, "orchestrate", args, false, true).await.map_err(CallError::message)
 }
 
@@ -677,7 +677,7 @@ pub(crate) fn private_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool, require_bound_archive: bool) -> Result<Value, CallError> {
+async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool, require_verified_settlement: bool) -> Result<Value, CallError> {
     let (mut ws, welcome) = connect_with_welcome(saved, private).await.map_err(|error| {
         let message = format!("{}: {error}", saved.name);
         if error.starts_with(REFUSED) {
@@ -686,7 +686,7 @@ async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool, require_b
             CallError::Connection(message)
         }
     })?;
-    if require_bound_archive && !welcome.bound_archive_worktrees {
+    if require_verified_settlement && !welcome.verified_settlement {
         return Err(CallError::Unsupported("Update Wain on the task's owner before forwarding settlement.".into()));
     }
     ws.send(Message::text(json!({ "id": 1, "cmd": cmd, "args": args }).to_string()))

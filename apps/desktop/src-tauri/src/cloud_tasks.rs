@@ -284,6 +284,10 @@ async fn reach_here(sandbox: &str) -> Result<String, String> {
 
 /// Deletes a machine nothing came of, through the app where it holds it.
 async fn drop_machine(id: &str, sandbox: &str) {
+    let Ok(saved) = machines::on(id).await else { return };
+    if !crate::orchestration::elsewhere::retirement_ready(&saved).await {
+        return;
+    }
     if crate::serve::host_call("drop_cloud_machine", json!({ "id": id })).await.is_none() {
         let _ = cloud::delete(sandbox).await;
         if let Ok(mut list) = machines::try_load().await {

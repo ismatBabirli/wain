@@ -231,6 +231,19 @@ async fn journal() -> Result<PathBuf> {
         .join("process-scopes"))
 }
 
+/// An unreadable journal or any scope from this boot keeps the machine alive.
+pub(crate) async fn shutdowns_verified() -> Result<bool> {
+    let dir = journal().await?;
+    tokio::task::spawn_blocking(move || {
+        let inventory = scopes(&dir);
+        if let Some(error) = inventory.incomplete {
+            return Err(error);
+        }
+        let boot = boot()?;
+        Ok(!inventory.scopes.iter().any(|scope| scope.boot == boot))
+    }).await?
+}
+
 struct Inventory {
     scopes: Vec<Scope>,
     incomplete: Option<anyhow::Error>,

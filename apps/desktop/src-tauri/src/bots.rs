@@ -166,6 +166,11 @@ async fn read_list() -> Result<Vec<Bot>, Fail> {
     Ok(read_json(&list_path().await?).await?)
 }
 
+/// Reads the owner list without creating a bot on first use.
+pub(crate) async fn has_bots() -> Result<bool, Fail> {
+    Ok(!read_list().await?.is_empty())
+}
+
 /// The default bot's name, face and the welcome its chat opens on.
 pub const WAIN_BOT: &str = "Wain Bot";
 /// Wain Bot's welcome: who it is and what it does, as Grok Bot's opens. Built
@@ -2047,6 +2052,9 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
 fn retire_soon() {
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if !matches!(crate::cloud_retirement_ready().await, Ok(true)) {
+            return;
+        }
         if let Err(e) = crate::wain_cloud::retire().await {
             eprintln!("[wain cloud] this machine outlives its bot: {e}");
         }
