@@ -3814,7 +3814,9 @@ function SessionRow({
             rowFade,
             !checked && (live
               ? "row-reached:[mask-image:linear-gradient(to_left,transparent_48px,black_64px)]"
-              : "row-reached:[mask-image:linear-gradient(to_left,transparent_24px,black_40px)]"),
+              // No timestamp any more: the idle row's title runs to the edge,
+              // so the fade has to cover the whole floating button pair.
+              : "row-reached:[mask-image:linear-gradient(to_left,transparent_54px,black_70px)]"),
           )}
         >
           <span className="min-w-0 truncate">{item.title}</span>
@@ -3885,10 +3887,19 @@ function SessionRow({
                 </Tooltip>
               ) : null}
             </span>
-            {/* Over the slot rather than in it, so the slot keeps its width and
-                the title beside it doesn't re-truncate while the modifier is held.
-                Hidden from the name the row reads off its content (#273). */}
-            {digit && <Kbd aria-hidden className="absolute top-1/2 right-0 -translate-y-1/2">{digit}</Kbd>}
+            {/* Over a live mark the digit replaces it; over an empty slot it
+                takes its own width, or it paints left over the check (#429).
+                The title beside it not re-truncating matters only for the
+                live case. Hidden from the name the row reads off its content
+                (#273). */}
+            {digit && (
+              <Kbd
+                aria-hidden
+                className={live ? "absolute top-1/2 right-0 -translate-y-1/2" : "shrink-0"}
+              >
+                {digit}
+              </Kbd>
+            )}
           </span>
 
           {/* `pointer-events-none` keeps the invisible buttons unclickable. */}
