@@ -186,7 +186,7 @@ pub async fn run(port: u16) -> Result<()> {
     }
     let sink = Sink::new(|event, payload| HUB.publish(event, &payload));
     let home = start_core(sink.clone()).await?;
-    crate::cleanup::spawn_auto(sink.clone());
+    crate::cleanup::start(sink.clone(), &home).await;
     // `wain server stop` with no systemd signals this pid alone, and no cgroup
     // takes the agents down beside it, so the server ends its own tree.
     #[cfg(target_os = "linux")]
@@ -197,17 +197,6 @@ pub async fn run(port: u16) -> Result<()> {
             shut_down(0, CutCause::Restart).await;
         }
     });
-    // A login shell, which a heavy profile makes slow, so not before the bind.
-    // The heartbeat and the keys are the only readers.
-    let beat_home = home.clone();
-    let beat_sink = sink.clone();
-    tokio::spawn(async move {
-        if let Some(sandbox) = crate::cloud_machine::sandbox().await {
-            tokio::spawn(crate::cloud_agents::keep_keys(beat_sink.clone()));
-            crate::cloud_machine::heartbeat(beat_home, sandbox, beat_sink).await;
-        }
-    });
-
     let (token, token_path) = mint_token().await?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr)
@@ -225,6 +214,16 @@ pub async fn run(port: u16) -> Result<()> {
         token_path.display()
     );
 
+    // A Cloud heartbeat can acknowledge wake readiness only after the listener binds.
+    let beat_home = home.clone();
+    let beat_sink = sink.clone();
+    tokio::spawn(async move {
+        if let Some(sandbox) = crate::cloud_machine::sandbox().await {
+            tokio::spawn(crate::cloud_agents::keep_keys(beat_sink.clone()));
+            crate::cloud_machine::heartbeat(beat_home, sandbox, beat_sink).await;
+        }
+    });
+
     listen(listener, HUB.clone(), sink, token.into(), home.join(wain_proto::TUNNEL_URL_FILE).into(), false).await
 }
 
@@ -236,7 +235,7 @@ pub async fn run(port: u16) -> Result<()> {
 pub async fn run_mac() -> Result<()> {
     let sink = Sink::new(|event, payload| HUB.publish(event, &payload));
     let home = start_core(sink.clone()).await?;
-    crate::cleanup::spawn_auto(sink.clone());
+    crate::cleanup::start(sink.clone(), &home).await;
     // launchd appends stdout and stderr here for the life of the login, so
     // past 10MB it starts over. The fd launchd opened is `O_APPEND`, so the
     // next line lands at the start of the emptied file.
@@ -517,6 +516,7 @@ fn restart_now() {
 /// agents went, so their reparented children are still named — and never off
 /// the session map alone, whose locks a stuck send can hold forever.
 async fn shut_down(code: i32, cause: CutCause) -> ! {
+    crate::cleanup::stop_removals().await;
     crate::session::hold_sends();
     // Before the agents go, while their turns and subagents can still be read.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), crate::restart::note_exit(cause)).await;
@@ -709,6 +709,9 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::cloud_held::start().await;
     // Awaited, so a client connecting next is sent the terminals it left.
     crate::terminal::start(sink.clone()).await;
+    #[cfg(unix)]
+    tokio::spawn(crate::session_processes::run());
+    tokio::spawn(crate::session::run_cleanup(sink.clone()));
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
     tokio::spawn(crate::stalls::run(sink.clone()));
@@ -1026,14 +1029,48 @@ pub fn host_browser() -> bool {
 /// Asks the app connected as host. `None` where no app is connected; an app
 /// that leaves mid-call answers an error, since the step may have half run.
 pub async fn host_call(cmd: &str, args: Value) -> Option<Result<Value, Value>> {
-    let answer = {
+    call_host(None, cmd, args).await
+}
+
+/// Uses the app that issued a command, so it can reuse its own remote connection.
+pub(crate) async fn host_call_on(connection: u64, cmd: &str, args: Value, wait: std::time::Duration) -> Option<Result<Value, Value>> {
+    match tokio::time::timeout(wait, call_host(Some(connection), cmd, args)).await {
+        Ok(reply) => reply,
+        // A call that might have reached the app must not fall back to another route.
+        Err(_) => Some(Err(json!("The Wain app did not answer in time."))),
+    }
+}
+
+/// The connected apps, most recent first, for retrying an owner receipt.
+pub(crate) fn host_connections() -> Vec<u64> {
+    host_list().0.iter().rev().map(|host| host.connection).collect()
+}
+
+struct HostWaiter {
+    connection: u64,
+    call: u64,
+}
+
+impl Drop for HostWaiter {
+    fn drop(&mut self) {
+        if let Some(host) = host_list().0.iter_mut().find(|host| host.connection == self.connection) {
+            host.waiting.remove(&self.call);
+        }
+    }
+}
+
+async fn call_host(connection: Option<u64>, cmd: &str, args: Value) -> Option<Result<Value, Value>> {
+    let (answer, _waiter) = {
         let mut hosts = host_list();
-        let host = hosts.current()?;
+        let host = match connection {
+            Some(connection) => hosts.0.iter_mut().find(|host| host.connection == connection)?,
+            None => hosts.current()?,
+        };
         let call = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        host.waiting.insert(call, tx);
         host.frames.send(json!({ "call": call, "cmd": cmd, "args": args }).to_string()).ok()?;
-        rx
+        host.waiting.insert(call, tx);
+        (rx, HostWaiter { connection: host.connection, call })
     };
     Some(answer.await.unwrap_or_else(|_| Err(json!("The Wain app closed before it answered."))))
 }
@@ -1863,6 +1900,8 @@ async fn connection(
         "botSpaces": 1,
         // A bot can be made from a template (`create_template_bot`, #192).
         "botTemplates": 1,
+        "archiveFences": true,
+        "verifiedSettlement": true,
         // Alerts are decided here (#224): turns that only carried messages
         // between sessions and bots end `idle`, an `alert` event says what to
         // raise, and the reader's switches and chats' own settings are read
@@ -1945,6 +1984,7 @@ async fn connection(
     // The local listener alone, like the host offer: the island runs on this Mac.
     let island = hello.as_ref().is_some_and(|h| h.client.as_deref() == Some("island"));
     let offer = hello.and_then(|h| h.host);
+    let app_host = offer.is_some().then_some(connection);
     if let Some(offer) = offer {
         host_list().offer(Host { connection, browser: offer.browser, frames: replies.clone(), waiting: HashMap::new() });
         let _ = sink.emit("host_changed", Value::Null);
@@ -2037,6 +2077,7 @@ async fn connection(
             let answer = match call.cmd.as_str() {
                 "island_links" => island_links(island).await.into_reply(),
                 "viewed_elsewhere" => viewed_elsewhere(connection, args).await,
+                "reopen_paired_session" => dispatch_paired_reopen(args, sink, app_host).await,
                 _ => dispatch(&call.cmd, args, sink).await,
             };
             if island && answer.is_ok() {
@@ -2265,6 +2306,13 @@ async fn viewed_elsewhere(connection: u64, args: Value) -> Answer {
     }
 }
 
+async fn dispatch_paired_reopen(args: Value, sink: Sink, app_host: Option<u64>) -> Answer {
+    table! { "reopen_paired_session", args;
+        reopen_paired_session(machine: String, session_id: String, created: Option<String>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::held_flags::reopen_paired(&machine, &session_id, created.as_deref(), pinned, hidden, aside, sink, app_host)).await.map_err(crate::Fail::from);
+    }
+}
+
 /// What the Mac's server answers beyond the core: the restart an update asks
 /// for.
 #[cfg(feature = "desktop")]
@@ -2349,6 +2397,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Whether anything runs on this machine and since when, which Wain
         // Cloud pauses an idle one by (#256); clients say when their reader types.
         machine_idle() => ok(crate::idle::report().await);
+        reserve_cloud_retirement(ticket: String) => crate::cloud_retirement::reserve(&ticket).await.map_err(crate::Fail::from);
+        cloud_retirement_provider() => crate::cloud_retirement::provider_identity().await.map_err(crate::Fail::from);
+        reserve_cloud_retirement_for(ticket: String, provider_id: String) => crate::cloud_retirement::reserve_for(&ticket, &provider_id).await.map_err(crate::Fail::from);
+        cancel_cloud_retirement(ticket: String) => crate::cloud_retirement::cancel(&ticket).await.map_err(crate::Fail::from);
         // Wain Cloud tasks for every client of this server, the phones
         // included (#256): what the machine picker draws, a task's machine
         // started and its repo cloned, a paused one woken, and the user's
@@ -2474,27 +2526,62 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         read_mark(session_id: String, bot_id: Option<String>) => crate::reads::read_mark(session_id, bot_id).await;
         set_read_mark(session_id: String, seq: u64, ts: String, bot_id: Option<String>) => crate::reads::set_read_mark(session_id, seq, ts, bot_id).await;
         set_session_flags(session_id: String, archived: Option<bool>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
-            crate::bots::reader_did(
+            Box::pin(crate::bots::reader_did(
                 &session_id,
                 (archived == Some(true)).then_some(crate::bots::Act::Settled),
                 &sink.clone(),
                 crate::set_session_flags(&session_id, archived, pinned, hidden, aside, sink),
-            ).await;
+            )).await;
         // Set aside on a row whose own server is down (#1050).
         held_session_flags() => ok(crate::held_flags::list().await);
-        hold_session_flags(machine: String, session_id: String, aside: bool, pinned: Option<bool>) =>
-            crate::held_flags::hold_and_announce(machine, session_id, aside, pinned, sink).await;
+        held_cleanup_warnings() => crate::held_flags::pending_cleanup_warnings().await.map_err(crate::Fail::from);
+        ack_held_cleanup_warnings(ids: Vec<String>) => crate::held_flags::ack_cleanup_warnings(ids).await.map_err(crate::Fail::from);
+        hold_session_flags(machine: String, session_id: String, created: Option<String>, aside: bool, pinned: Option<bool>) =>
+            crate::held_flags::hold_and_announce(machine, session_id, created, aside, pinned, sink).await;
         // A bot task's PR merged from here while its server is down (#1178).
         hold_session_settle(machine: String, session_id: String, remove_worktree: bool) =>
-            crate::held_flags::hold_settle_and_announce(machine, session_id, remove_worktree, sink).await;
-        unhold_session_flags(session_id: String) => crate::held_flags::unhold_and_announce(session_id, sink).await;
-        release_held_flag(session_id: String, at: String) =>
-            crate::held_flags::release_and_announce(session_id, at, sink).await;
+            crate::held_flags::hold_settle_and_announce(machine, session_id, None, remove_worktree, sink).await;
+        hold_session_settle_generation(machine: String, session_id: String, created: String, remove_worktree: bool) =>
+            crate::held_flags::hold_settle_and_announce(machine, session_id, Some(created), remove_worktree, sink).await;
+        hold_session_end(machine: String, session_id: String, created: String, delete: bool, request: Option<String>) =>
+            crate::held_flags::hold_end(machine, session_id, created, delete, request, sink).await;
+        finish_held_session(session_id: String, created: String, delete: bool, request: String, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, report_receipt_pending: Option<bool>, remove_worktree: Option<bool>) =>
+            Box::pin(async {
+                let result = crate::finish_held_session(&session_id, &created, delete, &request, pinned, hidden, aside, remove_worktree.unwrap_or_default(), sink).await;
+                match result {
+                    Err(error) if report_receipt_pending == Some(true) && error.0.is::<crate::store::CommittedDeleteReceiptPending>() =>
+                        Ok(crate::held_flags::EndOutcome::ReceiptPending { message: error.0.to_string() }),
+                    result => result,
+                }
+            }).await;
+        set_held_session_aside(session_id: String, created: String, pinned: Option<bool>, aside: Option<bool>) =>
+            crate::set_held_session_aside(&session_id, &created, pinned, aside, sink).await;
+        finish_held_merge(session_id: String, created: String, request: String) =>
+            Box::pin(crate::finish_held_merge(&session_id, &created, &request, sink)).await;
+        settle_merged_generation(session_id: String, created: String, request: String, head: String) =>
+            Box::pin(crate::orchestration::archive_for_settlement(&session_id, &created, &request, Some(&head), &sink))
+                .await.map_err(crate::Fail::from);
+        superseded_merge_warning(session_id: String, created: String, request: String) =>
+            crate::superseded_merge_warning(&session_id, &created, &request).await;
+        supersede_held_archive(session_id: String, created: String, request: String) =>
+            crate::supersede_held_archive(&session_id, &created, &request).await;
+        unhold_session_flags(session_id: String, created: Option<String>, machine: Option<String>) =>
+            crate::held_flags::unhold_and_announce(session_id, created, machine, sink).await;
+        session_reopen_version(session_id: String) =>
+            crate::store::reopen_version(&session_id).await.map_err(crate::Fail::from);
+        reopen_session_fenced(session_id: String, created: String, revision: String, fences: Vec<crate::store::ReopenFence>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::reopen_session_fenced(&session_id, crate::store::ReopenRequest { created: &created, revision: &revision, fences: &fences },
+                pinned, hidden, aside, sink)).await;
+        release_held_flag(session_id: String, at: String, created: Option<String>, machine: Option<String>) =>
+            crate::held_flags::release_and_announce(session_id, at, created, machine, sink).await;
         flush_held_flags(machine: String) => ok(crate::held_flags::flush_now(machine, sink).await);
         rename_session(session_id: String, title: String) => crate::rename_session(session_id, title, sink).await;
-        delete_session(session_id: String) => crate::bots::reader_did(
+        delete_session(session_id: String) => Box::pin(crate::bots::reader_did(
             &session_id, Some(crate::bots::Act::Deleted), &sink.clone(), crate::delete_session(&session_id, sink),
-        ).await;
+        )).await;
+        delete_session_generation(session_id: String, created: String) => Box::pin(crate::bots::reader_did(
+            &session_id, Some(crate::bots::Act::Deleted), &sink.clone(), crate::delete_session_generation(&session_id, &created, sink),
+        )).await;
         fork_session(session_id: String, fork_id: String, worktree: bool) =>
             crate::fork_session(&session_id, &fork_id, worktree, sink).await;
         session_index_item(session_id: String) => crate::session_index_item(&session_id).await;
@@ -2543,14 +2630,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cleanup_settings() => ok(crate::cleanup::cleanup_settings().await);
         set_cleanup_settings(auto: bool, retention_days: u32) => crate::cleanup::set_cleanup_settings(auto, retention_days).await;
         scan_cleanup() => ok(crate::cleanup::scan_cleanup().await);
-        clean_cleanup(ids: Vec<String>) => ok(crate::cleanup::clean_cleanup(ids).await);
-        // Storage cleanup runs here, on the machine that owns the files,
-        // whoever asked: the desktop or a phone on a connected server.
-        cleanup_settings() => ok(crate::cleanup::cleanup_settings().await);
-        set_cleanup_settings(auto: bool, retention_days: u32) =>
-            crate::cleanup::set_cleanup_settings(auto, retention_days).await;
-        scan_cleanup() => ok(crate::cleanup::scan_cleanup().await);
-        clean_cleanup(ids: Vec<String>) => ok(crate::cleanup::clean_cleanup(ids).await);
+        cleanup_scan_status(refresh: Option<bool>) => ok(crate::cleanup::cleanup_scan_status(refresh).await);
+        clean_cleanup() => Err::<crate::cleanup::CleanupReport, _>(crate::Fail::from(anyhow::anyhow!("Update this Wain app to review cleanup.")));
+        confirm_cleanup(ids: Vec<String>, generation: String) => crate::cleanup::confirm_cleanup(ids, generation).await;
         detach_session(session_id: String) => crate::detach_session(&session_id, sink).await;
         // `null` for a task on another machine, which announces its own row.
         attach_session(session_id: String, bot: String) => crate::orchestration::attach_to_bot(&session_id, &bot, &sink).await.map(|a| match a { crate::orchestration::Attached::Here(item) => Some(item), crate::orchestration::Attached::There(_) => None }).map_err(crate::Fail::from);
@@ -2619,6 +2701,13 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             git::file_change(&cwd, &base, &head, &path, old_path.as_deref()).await;
         head_tree(cwd: String) => ok(crate::head_tree(cwd).await);
         work_status(cwd: String) => ok(crate::work_status(cwd).await);
+        cloud_archive_work(session_id: String, created: String) =>
+            crate::cloud_archive_work(&session_id, &created).await;
+        archive_cloud_session(session_id: String, created: String, request: String, checkout: String,
+            pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::finish_session_end(
+                &session_id, &created, false, &request, pinned, hidden, aside, false, Some(&checkout), sink,
+            )).await;
         log_commits(cwd: String, limit: u32, skip: u32) => git::log_commits(&cwd, limit, skip).await;
         log_branch_commits(cwd: String, limit: u32, skip: u32) => git::log_branch_commits(&cwd, limit, skip).await;
         warm_file_index(cwd: String) => files::warm_file_index(cwd).await;
@@ -2713,7 +2802,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_project_reveal(org: String, id: String, name: String) => crate::cloud_settings::reveal_env(org, id, name).await;
         cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
         cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
-        cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        cloud_repo_projects(repo: String, check_push: Option<bool>) => crate::cloud_settings::repo_projects(repo, check_push).await;
         // Your accounts (#257): the reader's own keys for Cloud's agents.
         cloud_accounts() => crate::cloud_settings::accounts().await;
         cloud_account_save(provider: String, key: String) => crate::cloud_settings::save_account(provider, key).await;
@@ -2862,6 +2951,31 @@ mod tests {
 
     /// Held by each test that offers to host: the host list is the process's.
     static HOSTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_timed_out_host_waiter_is_removed_and_its_reply_is_ignored() {
+        use serde_json::{json, Value};
+        use std::time::Duration;
+
+        let _one = HOSTING.lock().await;
+        let connection = u64::MAX;
+        let (frames, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+        super::host_list().offer(super::Host { connection, browser: false, frames, waiting: Default::default() });
+        let first = tokio::spawn(super::host_call_on(connection, "fixture", Value::Null, Duration::from_millis(20)));
+        let frame: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+        let expired = frame["call"].as_u64().unwrap();
+        assert_eq!(first.await.unwrap(), Some(Err(json!("The Wain app did not answer in time."))));
+        assert!(super::host_list().current().unwrap().waiting.is_empty());
+
+        let next = tokio::spawn(super::host_call_on(connection, "fixture", Value::Null, Duration::from_secs(1)));
+        let frame: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+        let pending = frame["call"].as_u64().unwrap();
+        super::answered(connection, json!({ "reply": expired, "ok": "late" }));
+        assert!(super::host_list().current().unwrap().waiting.contains_key(&pending));
+        super::answered(connection, json!({ "reply": pending, "ok": "current" }));
+        assert_eq!(next.await.unwrap(), Some(Ok(json!("current"))));
+        super::host_list().leave(connection);
+    }
 
     /// A reader's link from another machine opens in the app as the reader's
     /// own tab (#210), never as the agent's `tab new`, which claims the tab.

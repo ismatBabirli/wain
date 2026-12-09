@@ -28,7 +28,11 @@ export default function ProjectSelector({
   value,
   onSelect,
   onAttached,
+  open,
+  onOpenChange,
 }: {
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   projects: Project[];
   value: string | null;
   onSelect: (path: string) => void;
@@ -80,7 +84,7 @@ export default function ProjectSelector({
 
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu open={open} onOpenChange={onOpenChange}>
         <Tooltip>
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>

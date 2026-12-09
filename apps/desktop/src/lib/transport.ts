@@ -232,6 +232,7 @@ export const APP_COMMANDS = new Set([
   "cloud_info",
   "drop_cloud_machine",
   "refresh_cloud_machines",
+  "retire_cloud_machine",
   "save_cloud_transcript",
   "cloud_transcript",
   "paste_attachments",

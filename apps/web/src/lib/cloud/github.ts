@@ -157,9 +157,8 @@ export const authorFor = (githubId: number, login: string) => ({ name: login, em
 /// Checks `userId` may run `slug` on Cloud and makes the machine's grant.
 /// The answer's `nonce` must be put on the machine where `alive` can find it,
 /// and `grant` and `author` into its `cloud.json`.
-export async function bind(userId: string, slug: string, key: string) {
+export async function bind(userId: string, slug: string, key: string, nonce = randomBytes(12).toString("hex")) {
   const { installation, githubId, login, repo } = await repoAccess(userId, slug);
-  const nonce = randomBytes(12).toString("hex");
   const grant: Grant = { v: 1, u: userId, g: githubId, i: installation, r: repo.id, s: repo.fullName, n: nonce };
   // Commits on the machine are the user's; pushes and PRs are the app's.
   return { nonce, grant: signGrant(grant, key), author: authorFor(githubId, login), repo };

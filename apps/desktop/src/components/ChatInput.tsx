@@ -29,7 +29,7 @@ import {
   removeAttachment,
   useAttachments,
 } from "@/hooks/useAttachments";
-import { useDraft } from "@/hooks/useDraft";
+import { readDraft, useDraft } from "@/hooks/useDraft";
 import { noteTyping } from "@/lib/typing";
 import { useFileSearch } from "@/hooks/useFileSearch";
 import { useHotkey } from "@/hooks/useHotkey";
@@ -45,6 +45,7 @@ import { filterPrs, prEmptyNote, prIdentifier } from "@/lib/prMention";
 import { placeSegments } from "@/lib/richText";
 import { chordFromKey, sameChord } from "@/lib/shortcuts";
 import { LOCAL, serverOfPath } from "@/lib/transport";
+import { dismissCleanupWarnings, useCleanupWarnings } from "@/lib/heldFlags";
 import { forget, keepUploading, MAX_UPLOAD_BYTES } from "@/lib/uploads";
 import {
   canSwitchTracker,
@@ -88,6 +89,7 @@ type ChatInputProps = {
   sendingCloud?: boolean;
   stoppableCloudSend?: boolean;
   wakeOnSend?: boolean;
+  beforeSend?: () => Promise<boolean>;
   prewarm?: PrewarmSelection;
   /// What the `/` picker offers. Empty until the backend's probe lands, and
   /// empty forever where the harness publishes none — fx, and Codex with no
@@ -167,8 +169,7 @@ type ChatInputProps = {
   /// Beside the new-task composer's send hint: how to save the text as a
   /// draft, or that the draft on screen saves itself.
   draftHint?: ReactNode;
-  /// Why sending is held, or `null`. Blocks like `notice` but is no failure:
-  /// the agent's CLI is updating, and a session should start on the new one.
+  /// Holds send. An empty reason leaves the explanation to the notice above.
   held?: string | null;
   /// Whether the picked model can be handed an image at all.
   ///
@@ -262,6 +263,7 @@ export default function ChatInput({
   sendingCloud = false,
   stoppableCloudSend = false,
   wakeOnSend = false,
+  beforeSend,
   prewarm,
   commands = [],
   commandsLoading = false,
@@ -296,6 +298,7 @@ export default function ChatInput({
   onRemoveWorktree,
 }: ChatInputProps) {
   const [message, setMessage] = useDraft(sessionId);
+  const cleanupWarnings = useCleanupWarnings();
   const editorRef = useRef<HTMLDivElement | null>(null);
   const controlsRef = useRef<HTMLDivElement | null>(null);
   // Past one line the text takes the card's whole width and the controls drop
@@ -848,7 +851,7 @@ export default function ChatInput({
     </div>
   );
 
-  const submit = () => {
+  const submit = async () => {
     // Enter has its own path into here, so the disabled button is not the
     // guard — without this, the one route that never touches the button still
     // sends.
@@ -860,6 +863,12 @@ export default function ChatInput({
     if (!trimmed && !attachments.length) return;
     // A file the server would refuse can only fail the send; its tile says so.
     if (server !== LOCAL && attachments.some((a) => a.size > MAX_UPLOAD_BYTES)) return;
+
+    // Leave the saved draft intact until the permission check accepts this submission.
+    if (beforeSend) {
+      if (!await beforeSend()) return;
+      if (readDraft(sessionId) !== message || readAttachments(attachKey) !== attachments) return;
+    }
 
     // Recorded on send rather than on pick: choosing a command from the list
     // and then deleting it is not using it. Taken from the text, so a command
@@ -919,6 +928,7 @@ export default function ChatInput({
     );
   }
 
+  const shownError = [error, ...cleanupWarnings.map(({ message }) => message)].filter(Boolean).join("\n");
   return (
     <div className="px-4 pb-4">
       <form
@@ -951,13 +961,18 @@ export default function ChatInput({
             the left, which put it between the reader and the first word of
             every message and needed a `text-indent` on the first line to make
             room. A flex row with the button after the text costs neither. */}
-        {error && (
+        {shownError && (
           <div className="mb-2 flex items-start gap-2 px-1 text-ui text-destructive">
-            <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">{error}</span>
-            {onDismissError && (
+            <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">{shownError}</span>
+            {(onDismissError || cleanupWarnings.length > 0) && (
               <button
                 type="button"
-                onClick={onDismissError}
+                onClick={(event) => {
+                  if (event.currentTarget.getClientRects().length && !document.hidden) {
+                    void dismissCleanupWarnings(cleanupWarnings.map(({ id }) => id));
+                  }
+                  onDismissError?.();
+                }}
                 aria-label="Dismiss error"
                 className="mt-px shrink-0 rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
               >

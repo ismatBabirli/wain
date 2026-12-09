@@ -88,6 +88,19 @@ try {
   assert.equal((await phone.call("cloud_task_pause", { sessionId, action: "after_reply" })).phase, "scheduled");
   const later = args("Arrived from a second client after scheduling", randomUUID());
   assert.equal((await desktop.call("send_msg", later)).queued.id, later.messageId);
+  // A late client can still read its receipt after the owner has persisted a retirement fence.
+  const ticket = randomUUID();
+  const fence = join(machine, "cloud-retirement.json");
+  const refused = args("Must not enter the scheduled queue during retirement", randomUUID());
+  await writeFile(fence, JSON.stringify(ticket));
+  try {
+    await assert.rejects(phone.call("send_msg", refused), /Cloud retirement is in progress/);
+    assert.equal((await desktop.call("send_msg", later)).queued.id, later.messageId);
+    assert.equal(await phone.call("cloud_task_message_status", { sessionId, messageId: refused.messageId }), null);
+  } finally {
+    await phone.call("cancel_cloud_retirement", { ticket });
+  }
+  assert.ok(!(await observed()).includes(refused.prompt));
   const queuedAttachment = { ...args("Retry the queued attachment", randomUUID()), attachmentPaths: [attachment] };
   assert.equal((await phone.call("send_msg", queuedAttachment)).queued.id, queuedAttachment.messageId);
   await writeFile(`${root}/pause-reply-go`, "");
@@ -230,7 +243,7 @@ try {
   } finally {
     reconnected.close();
   }
-  console.log("Pause preceded queued work. Wake kept the session and files. Queued attachment retry, prepared intent recovery, durable receipts and legacy wake passed.");
+  console.log("Pause preceded queued work. Retirement refused a new queued reply and preserved replay. Wake kept the session and files. Queued attachment retry, prepared intent recovery, durable receipts and legacy wake passed.");
 } finally {
   phone.close();
   desktop.close();

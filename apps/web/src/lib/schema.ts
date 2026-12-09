@@ -217,6 +217,8 @@ export const wainTables = {
         // `{snapshot, ready, asked}`: the provider's snapshot of the task's
         // disk, by name, once one has been asked for. Null keeps the machine.
         saved: { type: "json", required: false },
+        // A claimed Delete keeps its original provider resources until they are confirmed gone.
+        retirement: { type: "json", required: false },
         // Since when its idle report says idle: starts the pause and save clocks.
         idleSince: { type: "date", required: false },
         // Why it is paused: `idle`, `silent`, `no_credit`, or `plan` for a

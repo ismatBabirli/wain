@@ -252,9 +252,14 @@ export function unpushedWork(work: WorkStatus | null): string | null {
   const commits = work.upstream ? work.ahead : (work.aheadOfBase ?? 0);
   const parts = [
     commits && `${commits} unpushed ${commits === 1 ? "commit" : "commits"}`,
-    work.dirty && `${work.dirty} changed ${work.dirty === 1 ? "file" : "files"}`,
+    changedFiles(work.dirty),
   ].filter(Boolean);
   return parts.length ? parts.join(" and ") : null;
+}
+
+/// The Cloud confirmation counts files without making a claim about published commits.
+export function changedFiles(count: number): string {
+  return count > 0 ? `${count} changed ${count === 1 ? "file" : "files"}` : "";
 }
 
 /// "2 unpushed commits and 3 changed files on This Mac won't come along.":

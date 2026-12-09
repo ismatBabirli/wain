@@ -214,14 +214,14 @@ fn repo_slug(repo: &str) -> bool {
     plain(parts.next()) && plain(parts.next()) && parts.next().is_none()
 }
 
-/// `cloud_repo_projects {repo}`: what the composer's no-base notice reads,
-/// `{repo, orgs: [{id, name, project: {id, state, hasBase} | null}]}`.
-pub async fn repo_projects(repo: String) -> Result<Value, String> {
+/// Reads the repo's bases and, when requested, its current GitHub push access.
+pub async fn repo_projects(repo: String, check_push: Option<bool>) -> Result<Value, String> {
     if !repo_slug(&repo) {
         return Err("That isn't a GitHub repo.".into());
     }
     let held = crate::wain_account::held().await.ok_or(SIGNED_OUT)?;
-    call(&held, reqwest::Method::GET, &format!("/api/app/cloud/projects?repo={repo}"), None, TIMEOUT).await.map_err(|(_, e)| e)
+    let check = if check_push == Some(true) { "&checkPush=1" } else { "" };
+    call(&held, reqwest::Method::GET, &format!("/api/app/cloud/projects?repo={repo}{check}"), None, TIMEOUT).await.map_err(|(_, e)| e)
 }
 
 /// The path of one provider's account, for the providers Wain Cloud takes

@@ -127,7 +127,8 @@ async function locked<T>(orgId: string, work: (q: PoolClient) => Promise<T>): Pr
 /// runs only on a plan that takes bots; or one build of a project's base
 /// (#259), whose machine is no `cloud_machine`.
 export type RunStart = { userId: string | null; size: MachineId } & (
-  | { machineId: string; from?: "paused" | "saved"; bot?: boolean }
+  | { machineId: string; from?: "paused" | "saved"; bot?: boolean; replacingProvider?: boolean; wakeProviderId?: string | null;
+      restore?: { id: string; origin: string; image: string } }
   | { buildId: string }
 );
 
@@ -150,11 +151,25 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
   const standing = await billing.standing(orgId);
   const [column, of] = "buildId" in run ? ['"buildId"', run.buildId] : ['"machineId"', run.machineId];
   return locked(orgId, async (q) => {
+    if ("machineId" in run) {
+      const row = await q.query(`select id from cloud_machine where id = $1 and state <> 'deleted' and retirement is null for update`, [run.machineId]);
+      if (!row.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+    }
     const open = await q.query<{ id: string }>(`select id from machine_run where ${column} = $1 and "endedAt" is null`, [of]);
     if (open.rows[0]) return { id: open.rows[0].id, opened: false };
-    if ("machineId" in run && run.from) {
-      // Saved or deleted by the sweep or the user since the row was read.
-      const claimed = await q.query(`update cloud_machine set state = 'awake', "updatedAt" = now() where id = $1 and state = $2`, [run.machineId, run.from]);
+    const id = crypto.randomUUID();
+    if ("machineId" in run) {
+      // A restore and its billing run must survive together before any provider call.
+      const claimed = await q.query(
+        `update cloud_machine set state = 'awake', "providerId" = case when $3 then null else "providerId" end,
+            saved = case when $6::jsonb is not null then saved || $6::jsonb else saved end, "updatedAt" = now()
+          where id = $1 and state = $2 and retirement is null
+            and (not $4::boolean or "providerId" is not distinct from $5)
+            and ($7::text is null or (saved->>'snapshot' = $7 and saved->'ready' = 'true'::jsonb
+              and saved->'wake'->'confirmed' is distinct from 'true'::jsonb))`,
+        [run.machineId, run.from ?? "awake", run.replacingProvider === true, run.wakeProviderId !== undefined, run.wakeProviderId ?? null,
+          run.restore ? { wake: { id: run.restore.id, runId: id, restoreOrigin: run.restore.origin } } : null, run.restore?.image ?? null],
+      );
       if (!claimed.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
     }
     if (!standing) throw new Refused(402, "no_plan", `${await orgName(q, orgId)} has no Cloud plan or credit.`);
@@ -169,7 +184,6 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
       const name = await orgName(q, orgId);
       throw new Refused(429, "machine_cap", `${name} has ${awake} of ${cap} Cloud machines awake. Try again when one pauses.`);
     }
-    const id = crypto.randomUUID();
     await q.query(
       `insert into machine_run (id, "organizationId", "userId", ${column}, size, "startedAt", "lastSeenAt", "perHourCents")
        values ($1, $2, $3, $4, $5, now(), now(), $6)`,
@@ -185,6 +199,9 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
 /// where nothing is open: a paused machine's resize is a wake (`admit`).
 export async function moveRun(orgId: string, run: { machineId: string; userId: string | null; size: MachineId }): Promise<void> {
   await locked(orgId, async (q) => {
+    const row = await q.query(`select id from cloud_machine where id = $1 and state <> 'deleted' and retirement is null for update`, [run.machineId]);
+    if (!row.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+    await q.query(`update cloud_machine set "updatedAt" = now() where id = $1`, [run.machineId]);
     const { rows } = await q.query<{ id: string }>(
       `update machine_run set "endedAt" = greatest("startedAt", now()) where "machineId" = $1 and "endedAt" is null returning id`,
       [run.machineId],

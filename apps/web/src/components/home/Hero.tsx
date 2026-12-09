@@ -25,7 +25,7 @@ export function Hero() {
       <HeroBackdrop top="top-9 max-sm:hidden" />
 
       <div className="relative mx-auto w-full max-w-[960px]">
-        <SiteNav />
+        <SiteNav showPricing />
 
         {/* The line's 20px and its 16px gap come off the top padding, so the
             headline stays where it was. */}

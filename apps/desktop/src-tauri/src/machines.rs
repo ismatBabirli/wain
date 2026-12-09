@@ -345,6 +345,12 @@ pub struct Welcome {
     /// (#224). Absent from one older, whose clients judge from status.
     #[serde(default)]
     pub alerts: Option<u32>,
+    /// The owner can confirm cancellation for a superseded Archive.
+    #[serde(default, rename = "archiveFences")]
+    pub archive_fences: bool,
+    /// Settlement verifies shutdown and preserves checkouts that cannot be safely removed.
+    #[serde(default, rename = "verifiedSettlement")]
+    pub verified_settlement: bool,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]
@@ -509,13 +515,17 @@ async fn admit(url: &str, token: &str) -> Result<(Socket, Welcome), String> {
 /// read as holding nothing to a bare id's sweep after a laptop woke. With
 /// `private`, an address that would carry the call in the clear is refused.
 async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
+    connect_with_welcome(saved, private).await.map(|(ws, _)| ws)
+}
+
+async fn connect_with_welcome(saved: &Saved, private: bool) -> Result<(Socket, Welcome), String> {
     let was_kept = saved.ssh.is_some() && kept(&saved.id).is_some();
     let (url, token) = reach(saved).await?;
     // Checked on each address about to be used, not one read earlier: a login
     // that fails between the two falls back to another.
     refuse_plain(private, &url)?;
     match admit(&url, &token).await {
-        Ok((ws, _)) => Ok(ws),
+        Ok(admitted) => Ok(admitted),
         // Paused, as a Cloud machine is after ten idle minutes: woken, then
         // admitted wherever it answers.
         Err(e) if saved.cloud_machine.is_some() => wake_cloud(saved, &token, private).await.map_err(|woke| format!("{e} ({woke})")),
@@ -526,14 +536,14 @@ async fn connect(saved: &Saved, private: bool) -> Result<Socket, String> {
             }
             let (url, token) = reach(saved).await?;
             refuse_plain(private, &url)?;
-            admit(&url, &token).await.map(|(ws, _)| ws).inspect_err(|_| drop_login(&saved.id, &url))
+            admit(&url, &token).await.inspect_err(|_| drop_login(&saved.id, &url))
         }
     }
 }
 
 /// Wakes a Cloud machine this server added through the control plane, and
 /// admits once it answers. An address the wake moved is kept.
-async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<Socket, String> {
+async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<(Socket, Welcome), String> {
     let id = saved.cloud_machine.as_deref().unwrap_or_default();
     let machine = crate::wain_cloud::ready(crate::wain_cloud::wake(id).await?).await?;
     let url = machine.url.unwrap_or_default();
@@ -546,7 +556,13 @@ async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<Socket,
             write(&list).await?;
         }
     }
-    admit(&url, token).await.map(|(ws, _)| ws)
+    admit(&url, token).await
+}
+
+/// Rechecks the handshake after an older owner definitively refused cancellation.
+pub(crate) async fn archive_fence_supported(saved: &Saved) -> Result<bool, String> {
+    let (_, welcome) = connect_with_welcome(saved, false).await?;
+    Ok(welcome.archive_fences)
 }
 
 /// Wakes the Cloud machine this server added as `cloud_machine` (#258), for a
@@ -564,6 +580,18 @@ pub async fn wake_added(cloud_machine: &str) -> Result<(), String> {
 /// Whether `token` admits a client at `url`: a Cloud machine's server is up.
 pub async fn admit_token(url: &str, token: &str) -> Result<(), String> {
     admit(url, token).await.map(|(ws, _)| drop(ws))
+}
+
+/// Verifies that the published endpoint reaches the exact Cloud provider machine.
+pub(crate) async fn admit_cloud_owner(url: &str, token: &str, provider_id: &str) -> Result<(), String> {
+    let (mut ws, _) = admit(url, token).await?;
+    let result = command_on(&mut ws, "Wain Cloud", "cloud_retirement_provider", json!({})).await;
+    ws.close(None).await.ok();
+    if result.map_err(CallError::message)?.as_str() == Some(provider_id) {
+        Ok(())
+    } else {
+        Err("The Cloud endpoint answered for a different machine.".into())
+    }
 }
 
 /// Saves a Cloud machine this server made, admitted already: a bot's own
@@ -615,13 +643,39 @@ fn drop_login(id: &str, url: &str) {
 
 /// Runs serve command `cmd` on `saved`: connect, ask, close.
 pub async fn call(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
-    call_on(saved, cmd, args, false).await
+    call_checked(saved, cmd, args).await.map_err(CallError::message)
 }
 
 /// [`call`], refused where the link would carry `args` in the clear: a
 /// `ws://` address off this host. Loopback covers an SSH login's forward.
 pub async fn call_private(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
-    call_on(saved, cmd, args, true).await
+    call_on(saved, cmd, args, true, false).await.map_err(CallError::message)
+}
+
+/// An answered command can be rejected even when its host is reachable.
+pub(crate) enum CallError {
+    Connection(String),
+    Refused(String),
+    Unsupported(String),
+}
+
+impl CallError {
+    /// The original failure message for callers that only display it.
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Connection(message) | Self::Refused(message) | Self::Unsupported(message) => message,
+        }
+    }
+}
+
+/// Runs a command while preserving the difference between a reply and a disconnect.
+pub(crate) async fn call_checked(saved: &Saved, cmd: &str, args: Value) -> Result<Value, CallError> {
+    call_on(saved, cmd, args, false, false).await
+}
+
+/// Verifies support on the socket that will carry the settlement.
+pub(crate) async fn call_verified_settlement(saved: &Saved, args: Value) -> Result<Value, String> {
+    call_on(saved, "orchestrate", args, false, true).await.map_err(CallError::message)
 }
 
 /// `wss://`, or `ws://` to this host alone.
@@ -635,31 +689,53 @@ pub(crate) fn private_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result<Value, String> {
-    let mut ws = connect(saved, private).await.map_err(|e| format!("{}: {e}", saved.name))?;
+async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool, require_verified_settlement: bool) -> Result<Value, CallError> {
+    let (mut ws, welcome) = connect_with_welcome(saved, private).await.map_err(|error| {
+        let message = format!("{}: {error}", saved.name);
+        if error.starts_with(REFUSED) {
+            CallError::Refused(message)
+        } else {
+            CallError::Connection(message)
+        }
+    })?;
+    if require_verified_settlement && !welcome.verified_settlement {
+        return Err(CallError::Unsupported("Update Wain on the task's owner before forwarding settlement.".into()));
+    }
+    let result = command_on(&mut ws, &saved.name, cmd, args).await;
+    ws.close(None).await.ok();
+    result
+}
+
+/// Reads the command reply on the socket that admitted this client.
+async fn command_on(ws: &mut Socket, name: &str, cmd: &str, args: Value) -> Result<Value, CallError> {
     ws.send(Message::text(json!({ "id": 1, "cmd": cmd, "args": args }).to_string()))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CallError::Connection(e.to_string()))?;
     // Events and the opening `live_state` frame come first and are not ours.
     let answer = async {
         while let Some(message) = ws.next().await {
-            let Some(text) = crate::serve::frame_in(message.map_err(|e| e.to_string())?) else { continue };
+            let Some(text) = crate::serve::frame_in(message.map_err(|e| CallError::Connection(e.to_string()))?) else { continue };
             let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
             if frame.get("id") != Some(&json!(1)) {
                 continue;
             }
             return match frame.get("err") {
-                Some(err) => Err(err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string())),
+                Some(err) => {
+                    let message = err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
+                    if message == format!("unknown command {cmd}") {
+                        Err(CallError::Unsupported(message))
+                    } else {
+                        Err(CallError::Refused(message))
+                    }
+                }
                 None => Ok(frame.get("ok").cloned().unwrap_or(Value::Null)),
             };
         }
-        Err(format!("{} closed the connection before it answered", saved.name))
+        Err(CallError::Connection(format!("{name} closed the connection before it answered")))
     };
-    let answered = tokio::time::timeout(CALL, answer)
+    tokio::time::timeout(CALL, answer)
         .await
-        .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)));
-    ws.close(None).await.ok();
-    answered
+        .unwrap_or_else(|_| Err(CallError::Connection(format!("{name} did not answer in time"))))
 }
 
 /// By name, or by id where two machines share one. An id wins outright, or a
@@ -937,6 +1013,27 @@ mod tests {
         // A Mac from before `app`, and a `wain-serve` from before transcription.
         assert!(welcome(serde_json::json!({ "dictation": true })).is_mac_app());
         assert!(!welcome(serde_json::json!({ "dictation": false, "release": "0.20.7" })).is_mac_app());
+    }
+
+    #[tokio::test]
+    async fn a_cloud_endpoint_must_answer_for_the_expected_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let hello = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["token"], "fixture-token");
+                ws.send(Message::text(json!({ "v": crate::serve::PROTOCOL }).to_string())).await.unwrap();
+                let call = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&call).unwrap()["cmd"], "cloud_retirement_provider");
+                ws.send(Message::text(json!({ "id": 1, "ok": "fixture-provider" }).to_string())).await.unwrap();
+            }
+        });
+        assert!(admit_cloud_owner(&url, "fixture-token", "fixture-provider").await.is_ok());
+        assert!(admit_cloud_owner(&url, "fixture-token", "another-provider").await.is_err());
+        server.await.unwrap();
     }
 
     /// #204: an older server sends a 22.9MB transcript read as one frame,

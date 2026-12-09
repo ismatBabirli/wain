@@ -684,7 +684,8 @@ describe("cloud billing", { skip }, () => {
 
     await lapse.lapse(cloud, on(30.1));
     for (const t of [mine, saved, theirs]) assert.deepEqual([(await machine(t.id)).state, (await machine(t.id)).deletedFor], ["deleted", "lapsed"]);
-    assert.ok(provider.calls.some((c) => c.op === "deleteSnapshot" && c.arg === `wain-task-${saved.id}`));
+    assert.ok(provider.calls.some((c) => c.op === "snapshotIds" && c.arg === `wain-task-${saved.id}`));
+    assert.equal(provider.images.has(`wain-task-${saved.id}`), false);
     assert.ok(provider.calls.some((c) => c.op === "deleteSnapshot" && c.arg === `wain-base-${project}`));
     assert.equal((await db.query(`select count(*)::int as n from cloud_project where id = $1`, [project])).rows[0].n, 0);
     const a = await account(org);

@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { LockKeyhole } from "lucide-react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import Spinner from "@/components/ui/spinner";
@@ -7,7 +8,7 @@ import { useAttachments } from "@/hooks/useAttachments";
 import { useDraft } from "@/hooks/useDraft";
 import { trackFeature } from "@/lib/analytics";
 import { setCloudPick, type CloudPick } from "@/lib/cloud";
-import { baseNotice, baseNoticeSkipped, requestCloudProject, skipBaseNotice, type RepoProjects } from "@/lib/cloudProjects";
+import { BASE_BENEFIT, baseNotice, baseNoticeSkipped, requestCloudProject, skipBaseNotice, type RepoProjects } from "@/lib/cloudProjects";
 import { focusComposer } from "@/lib/composerFocus";
 import { invoke, LOCAL } from "@/lib/transport";
 import { cn } from "@/lib/utils";
@@ -122,148 +123,166 @@ export function BoatUnreachable({ onConnect }: { onConnect: () => void }) {
   );
 }
 
-/// A Cloud task for a repo with no base (#259): it would start on a bare
-/// machine and install as it goes. Asked of wainhq.com once per repo while
-/// Cloud is picked; says nothing where any org that could run the repo has a
-/// base, where Cloud can't run it at all, or once told not to ask.
+const PUSH_TITLE = "Push access required";
+const PUSH_MESSAGE = "You need push access to build a base or start a Cloud task for this project.";
+const BASE_OPTIONAL = "A base is optional. Without one, the task installs dependencies as it runs.";
+export const SETUP_HINT = "Opens Cloud project setup.";
+
+/// Tracks the repo's current decision across the notice and the regular composer send.
+export function useCloudBaseDecision(repo: string | undefined, key: string | null, refreshPaused: boolean) {
+  const active = useRef<{ key: string | null; request?: Promise<RepoProjects | null>; answer?: RepoProjects } | null>(null);
+  const [result, setResult] = useState<{ key: string; answer: RepoProjects } | null>(null);
+  useLayoutEffect(() => {
+    active.current = { key };
+    setResult(null);
+    return () => { active.current = null; };
+  }, [key]);
+
+  const refresh = useCallback(async () => {
+    const scope = active.current;
+    if (scope?.key !== key) return "stale" as const;
+    if (!scope || !repo || !key) return null;
+    const request = scope.request ??= invoke<RepoProjects>("cloud_repo_projects", { repo, checkPush: true }, LOCAL)
+      .catch(() => null);
+    const answer = await request;
+    if (active.current !== scope) return "stale" as const;
+    if (scope.request === request) {
+      scope.request = undefined;
+      if (answer) {
+        scope.answer = { ...answer, canPush: answer.canPush ?? scope.answer?.canPush };
+        setResult({ key, answer: scope.answer });
+      }
+    }
+    return scope.answer ?? null;
+  }, [repo, key]);
+
+  useEffect(() => {
+    if (!key || refreshPaused) return;
+    const read = () => { void refresh(); };
+    read();
+    window.addEventListener("focus", read);
+    return () => window.removeEventListener("focus", read);
+  }, [key, refresh, refreshPaused]);
+
+  return { answer: result?.key === key ? result.answer : null, refresh };
+}
+
+/// The compact decision above the composer, including a refusal from GitHub.
 export function CloudBaseNotice({
-  repo,
-  org,
-  composerKey,
-  trayKey,
-  onStart,
-  onOpenSettings,
+  repo, org, composerKey, trayKey, answer, refresh, onStart, onOpenSettings, onChooseProject,
 }: {
   repo: string;
-  /// The org the Cloud pick bills, which alone is asked about.
   org: string;
   composerKey: string | null;
   trayKey: string | null;
+  answer: RepoProjects | null;
+  refresh: () => Promise<RepoProjects | "stale" | null>;
   onStart: () => "empty" | void;
   onOpenSettings: () => void;
+  onChooseProject: () => void;
 }) {
-  const [due, setDue] = useState<{ repo: string; org: string; project: string | null } | null>(null);
   const [skipped, setSkipped] = useState(() => baseNoticeSkipped(repo));
   const [feedback, setFeedback] = useState<"reading" | "empty" | { error: string } | null>(null);
-  const setup = useRef<Promise<{ project: { id: string } }> | null>(null);
+  const reading = useRef(false);
+  const alive = useRef(false);
+  const headingId = useId();
+  const hintId = useId();
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  const due = answer && !skipped ? baseNotice(answer, org) : null;
+  const denied = answer?.canPush === false;
 
-  // A reply from the previous composer must never open Settings here.
-  useLayoutEffect(() => () => {
-    setup.current = null;
-  }, [repo, org]);
-
-  useEffect(() => {
-    setFeedback(null);
-    setSkipped(baseNoticeSkipped(repo));
-    if (baseNoticeSkipped(repo)) return;
-    let live = true;
-    invoke<RepoProjects>("cloud_repo_projects", { repo }, LOCAL)
-      .then((answer) => {
-        const notice = baseNotice(answer, org);
-        if (live) setDue(notice && { repo, ...notice });
-      })
-      // Saying nothing is right when the site can't be asked: the task still runs.
-      .catch(() => live && setDue(null));
-    return () => {
-      live = false;
-    };
-  }, [repo, org]);
-
-  if (skipped || due?.repo !== repo || due.org !== org) return null;
-  const reading = feedback === "reading";
   const openProject = (id: string) => {
     requestCloudProject(org, id);
     onOpenSettings();
   };
 
   const setUp = async () => {
-    if (setup.current) return;
+    if (!due || reading.current) return;
+    reading.current = true;
     trackFeature("cloud_base_notice_setup");
-    if (due.project) {
-      setFeedback(null);
-      openProject(due.project);
-      return;
-    }
-
     setFeedback("reading");
-    const request = invoke<{ project: { id: string } }>("cloud_project_add", { org, repo }, LOCAL);
-    setup.current = request;
     try {
-      const { project } = await request;
-      if (setup.current !== request) return;
-      setFeedback(null);
-      openProject(project.id);
+      const latest = await refresh();
+      if (!alive.current || latest === "stale" || latest?.canPush === false) return;
+      const target = latest ? baseNotice(latest, org) : due;
+      if (!target) return;
+      const id = target.project ?? (await invoke<{ project: { id: string } }>(
+        "cloud_project_add", { org, repo }, LOCAL,
+      )).project.id;
+      if (alive.current) openProject(id);
     } catch (error) {
-      if (setup.current === request) {
+      const latest = await refresh();
+      if (alive.current && latest !== "stale" && latest?.canPush !== false) {
         setFeedback({ error: error instanceof Error ? error.message : String(error) });
       }
     } finally {
-      if (setup.current === request) setup.current = null;
+      reading.current = false;
+      if (alive.current) setFeedback((value) => value === "reading" ? null : value);
     }
   };
 
   return (
-    <div className="mb-2 flex items-start gap-2 px-1">
-      <BaseGlyph />
-      <div className="flex min-w-0 flex-1 flex-col gap-2">
-        <p className="pt-0.5 text-ui leading-4 text-foreground">
-          <span className="font-medium">{repo} has no base yet.</span>
-          <span className="text-muted-foreground"> Cloud tasks start from a bare machine and install as they go.</span>
-        </p>
-        <div className={BUTTONS}>
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            disabled={reading}
-            onClick={() => {
-              trackFeature("cloud_base_notice_start");
-              if (onStart() === "empty") {
-                setFeedback("empty");
-                focusComposer();
-              }
-            }}
-          >
-            Start anyway
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            disabled={reading}
-            onClick={setUp}
-          >
-            Set up
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            disabled={reading}
-            className="text-muted-foreground"
-            onClick={() => {
-              trackFeature("cloud_base_notice_skip");
-              skipBaseNotice(repo);
-              setSkipped(true);
-            }}
-          >
-            Don't ask for this project
-          </Button>
-        </div>
-        {reading && (
-          <p role="status" className="flex items-center gap-1.5 text-ui leading-4 text-muted-foreground">
-            <Spinner className="size-3.5 shrink-0" />
-            Reading the repo…
-          </p>
-        )}
-        {feedback === "empty" && <CloudStartHint composerKey={composerKey} trayKey={trayKey} />}
-        {typeof feedback === "object" && feedback && (
-          <p role="alert" className="break-words text-ui leading-4 text-destructive">
-            Couldn't set up the project. {feedback.error}
-          </p>
-        )}
+    <>
+      <div className="sr-only" role="status">
+        {denied ? `${PUSH_TITLE}. ${PUSH_MESSAGE}` : ""}
       </div>
-    </div>
+      {(denied || due) && (
+        <section aria-labelledby={headingId} className="mb-2 flex items-start gap-2 rounded-xl border border-hairline bg-(--surface-raised) px-2.5 py-2.5">
+          {denied ? <LockKeyhole aria-hidden className="mt-0.5 size-5 shrink-0 p-0.5 text-muted-foreground" /> : <BaseGlyph />}
+          <div className="flex min-w-0 flex-1 flex-col gap-1 text-ui leading-4 [overflow-wrap:anywhere]">
+            <h2 id={headingId} className="font-semibold">{denied ? PUSH_TITLE : `${repo} has no base yet.`}</h2>
+            {denied ? (
+              <>
+                <p className="text-muted-foreground">{PUSH_MESSAGE}</p>
+                <Button type="button" size="sm" className="mt-2 min-h-11 w-fit whitespace-normal" onClick={onChooseProject}>
+                  Choose another project
+                </Button>
+              </>
+            ) : (
+              <>
+                <p>{BASE_BENEFIT}</p>
+                <p className="text-muted-foreground">{BASE_OPTIONAL}</p>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 [&>button]:h-auto [&>button]:min-h-7 [&>button]:whitespace-normal">
+                  <Button type="button" size="xs" disabled={feedback === "reading"} onClick={() => {
+                    trackFeature("cloud_base_notice_start");
+                    if (onStart() === "empty") {
+                      setFeedback("empty");
+                      focusComposer();
+                    }
+                  }}>
+                    Start without a base
+                  </Button>
+                  <Button type="button" variant="outline" size="xs" aria-describedby={hintId} disabled={feedback === "reading"} onClick={setUp}>
+                    Build base
+                  </Button>
+                  <span id={hintId} hidden>{SETUP_HINT}</span>
+                  <Button type="button" variant="ghost" size="xs" disabled={feedback === "reading"} className="text-muted-foreground" onClick={() => {
+                    trackFeature("cloud_base_notice_skip");
+                    skipBaseNotice(repo);
+                    setSkipped(true);
+                  }}>
+                    Don't ask for this project
+                  </Button>
+                </div>
+                {feedback === "reading" && (
+                  <p role="status" className="flex items-center gap-1.5 text-muted-foreground">
+                    <Spinner className="size-3.5 shrink-0" />
+                    Reading the repo…
+                  </p>
+                )}
+                {feedback === "empty" && <CloudStartHint composerKey={composerKey} trayKey={trayKey} />}
+                {typeof feedback === "object" && feedback && (
+                  <p role="alert" className="text-destructive">Couldn't set up the project. {feedback.error}</p>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+      )}
+    </>
   );
 }
 

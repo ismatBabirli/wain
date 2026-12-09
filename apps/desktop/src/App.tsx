@@ -211,7 +211,7 @@ import { useAgentAvailability, useMissingAgent } from "@/hooks/useAgentAvailabil
 import AgentMissingNotice from "@/components/composer/AgentMissingNotice";
 import ServerOfflineNotice from "@/components/composer/ServerOfflineNotice";
 import BoatNotice from "@/components/composer/BoatNotice";
-import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice } from "@/components/composer/CloudNotice";
+import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice, SETUP_HINT, useCloudBaseDecision } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import { CloudPauseNotice } from "@/components/chat/CloudPauseNotice";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
@@ -285,7 +285,7 @@ import { usePrSearch } from "@/hooks/usePrSearch";
 import { inboxRows, pullsReads, sessionsForPr, type InboxRow, type PrCheckout, type PrMachines, type PrPicks } from "@/lib/prInbox";
 import type { PullsScope } from "@/components/PullsView";
 import type { PeopleFilter } from "@/lib/prInbox";
-import { holdSettle } from "@/lib/heldFlags";
+import { afterFlagCommit, holdSettle } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
 import {
@@ -359,6 +359,8 @@ function SettingsReady({ onReady }: { onReady: (ready: boolean) => void }) {
 }
 
 const NO_STALLS: Stall[] = [];
+
+const automaticCheckoutKept = "The worktree was kept because automatic cleanup could not safely remove it.";
 
 function App() {
   const {
@@ -440,6 +442,7 @@ function App() {
     attachSession,
     deleteSession,
     removeWorktree,
+    reportWorktreeFailure,
     ensureLoaded,
     prefetchTranscript,
     setNeighbours,
@@ -696,18 +699,32 @@ function App() {
   };
 
 
-  /// Sends what the composer holds, as Enter would: the no-base notice's
-  /// Start anyway. Hands over before clearing, as the composer's own submit
-  /// does, so an open draft is closed before the clear could autosave over it.
+  const verifyCloudStart = async () => {
+    const nav = navGen.current;
+    const permission = await cloudDecision.refresh();
+    return nav === navGen.current && permission !== "stale" && permission?.canPush !== false;
+  };
+
+  /// Sends the draft from the notice without clearing it during the access check.
   const sendComposer = (): "empty" | void => {
-    if (sendHeld) return;
+    if (sendHeld !== null) return;
     const trayKey = attachmentKey(composerKey, composerCwd);
-    const text = readDraft(composerKey).trim();
+    const draft = readDraft(composerKey);
+    const text = draft.trim();
     const attachments = readAttachments(trayKey);
     if (!text && !attachments.length) return "empty";
-    void sendFromComposer(text, attachments);
-    writeDraft(composerKey, "");
-    clearAttachments(trayKey);
+    const send = () => {
+      void sendFromComposer(text, attachments);
+      writeDraft(composerKey, "");
+      clearAttachments(trayKey);
+    };
+    if (cloudDecisionKey) {
+      void verifyCloudStart().then((allowed) => {
+        if (allowed && readDraft(composerKey) === draft && readAttachments(trayKey) === attachments) send();
+      });
+    } else {
+      send();
+    }
   };
 
   // ⌘S inside a draft has nothing to do, so the "Changes auto-saved" hint
@@ -784,6 +801,15 @@ function App() {
   // missing from the picked checkout's machine says nothing about it.
   const cloudTask = !selectedSessionId && onCloud(projects, projectPath);
   const cloudPick = useCloudPick(projects.find((p) => p.path === projectPath)?.remote);
+  // Settings covers the composer without changing its draft.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [setupAnnouncement, setSetupAnnouncement] = useState(false);
+  useEffect(() => { if (!settingsOpen) setSetupAnnouncement(false); }, [settingsOpen]);
+  const cloudDecisionKey = cloudTask && cloudPick && cloudPick.host !== "boat"
+    ? JSON.stringify([composerKey, projectPath, cloudPick.repo, cloudPick.org.id])
+    : null;
+  const cloudDecision = useCloudBaseDecision(cloudPick?.repo, cloudDecisionKey, settingsOpen || projectPickerOpen);
   useEffect(restoreHeld, []);
   // A turn or a background task on that server, which auto-extend keeps alive.
   // Read off the live maps, which hold every session whatever the sidebar
@@ -818,7 +844,7 @@ function App() {
   const confirmedPermission = permissionMode === "auto"
     ? codexApproval?.effective ?? (!codexItem && newCodexReview ? hostApproval?.effective : null) ?? permissionMode
     : permissionMode;
-  const sendHeld =
+  const sendHeld = cloudDecision.answer?.canPush === false ? "" :
     agentUpdates.running === harness &&
     activeServer === LOCAL &&
     overwritesInPlace(harness)
@@ -1053,10 +1079,6 @@ function App() {
   // `gh` signed in has issues to read.
   const issuesConnected = integrations.connected.linear || integrations.connected.github;
 
-  // Not persisted: settings are opened to change something and closed again, so
-  // reopening the app into them would be the app remembering the wrong half of
-  // a session.
-  const [settingsOpen, setSettingsOpen] = useState(false);
   // The shell hides only once the lazy page has committed (`SettingsReady`
   // shares its Suspense boundary), or a first open drew a frame of bare window.
   // Mounted closed on idle, it is already resolved when wanted, so the open is
@@ -1176,10 +1198,7 @@ function App() {
   const [worktreePrompt, setWorktreePrompt] = useState<WorktreePrompt | null>(null);
 
   // Reads what the removal would cost *before* deciding whether to ask, so a
-  // worktree that isn't there any more — deleted by hand, or by a `claude` run
-  // that had an exit prompt of its own — is tidied up without a question.
-  // Asking about a directory the reader can no longer see is a question with
-  // one answer.
+  // worktree that is already gone needs no follow-up from Archive.
   //
   // `ask` is the whole difference between the two routes in. Settling raises a
   // notice that expires into "keep it", because the reader was doing something
@@ -1203,13 +1222,7 @@ function App() {
     }
 
     if (!disposition.exists) {
-      // Skipping the question is right either way — there is nothing left to
-      // weigh — but *who asked* still decides whether a failure is reported.
-      // The dialog route is a button the reader pressed and watched close, so
-      // a relocation that then fails has to say so, or that press is the click
-      // with nothing to show for it this whole change is about. Settling asked
-      // for nothing and hears nothing.
-      removeWorktree(sessionId, ask === "dialog" ? "asked" : "tidy");
+      if (ask === "dialog") removeWorktree(sessionId);
       return;
     }
 
@@ -3846,29 +3859,23 @@ function App() {
     sessionId: string,
     flags: { archived?: boolean; pinned?: boolean; aside?: boolean },
   ) => {
-    // Everything below describes a move the index has made. A failed write —
-    // or one naming a session that is no longer there — has moved nothing, so
-    // it gets no celebration, no worktree offer, and no navigation: the row is
-    // still where it was, and `setSessionFlags` has already put the reason on
-    // screen.
-    if (!(await setSessionFlags(sessionId, flags))) return;
+    const result = await setSessionFlags(sessionId, flags);
+    if (result === "failed") return;
 
     if (flags.archived === true) {
       forgetFilterSelection(sessionId);
-      playCelebration();
+      if (result === "retired") playCelebration();
+      afterFlagCommit(result, () => {
+        playCelebration();
 
-      // Settling is the reader saying this work is done, which is the
-      // one moment the worktree behind it is provably spare. Asked
-      // after the flag write lands, so the question is about a task
-      // that is already settled rather than a condition of settling it.
-      // A bot's task is never asked about: its tree is the bot's working copy,
-      // hidden from the reader, and the bot settles its own with
-      // `--delete-worktree` anyway.
-      const item = sessionIndexItems.find((i) => i.sessionId === sessionId);
-      if (item?.worktreeName) {
-        if (inBotTree(bots, sessionIndexItems, sessionId)) removeWorktree(sessionId, "asked");
-        else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice");
-      }
+        // The owner must verify shutdown before we offer or remove the worktree.
+        const item = sessionIndexItems.find((i) => i.sessionId === sessionId);
+        if (item?.worktreeName) {
+          if (inBotTree(bots, sessionIndexItems, sessionId)) {
+            reportWorktreeFailure(sessionId, item.title, automaticCheckoutKept);
+          } else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice");
+        }
+      });
     }
     // Settling the open session leaves nothing to look at but the
     // unsettle bar, so it goes back to the empty composer instead.
@@ -4438,6 +4445,18 @@ function App() {
     return () => void un.then((off) => off());
   }, []);
 
+  useEffect(() => {
+    const un = listen<{ taskId: string; message: string }>("merge_settlement_failed", ({ payload }) => {
+      pushNotice({
+        sessionId: payload.taskId,
+        kind: "failed",
+        label: "PR merged. Task archive could not finish.",
+        detail: payload.message,
+      });
+    });
+    return () => void un.then((off) => off());
+  }, []);
+
   const deleteTask = async (id: string) => {
     if (await deleteSession(id)) {
       setTaskTabs((prev) => closeTaskTab(prev, id));
@@ -4466,18 +4485,25 @@ function App() {
     // Its machine is down, so the settle waits for it there and lands on reconnect.
     const server = serverOfPath(item.cwd);
     if (shownOffline(server)) {
-      await holdSettle(server, item.sessionId, removeTree).catch((e) => console.error("[held settle]", e));
+      try {
+        await holdSettle(server, item.sessionId, item.created, removeTree);
+      } catch (error) {
+        pushNotice({
+          sessionId: item.sessionId,
+          kind: "failed",
+          label: "PR merged. Task archive could not be queued.",
+          detail: String(error),
+        });
+      }
       return;
     }
-    if (!(await setSessionFlags(item.sessionId, { archived: true }))) return;
-    // The merge landed the work, so whatever the tree still holds is leftover:
-    // asking here put a "Delete worktree?" notice on every merge with a stray file.
-    // "asked" so a refused delete still says so rather than orphaning the tree.
-    if (removeTree) removeWorktree(item.sessionId, "asked");
+    const result = await setSessionFlags(item.sessionId, { archived: true });
+    if (removeTree) {
+      afterFlagCommit(result, () => reportWorktreeFailure(item.sessionId, item.title, automaticCheckoutKept));
+    }
   };
 
-  /// A card row for a task this app reaches no machine for: merged by its repo
-  /// through the bot's server, which settles it on the task's own machine.
+  /// The bot's server merges the PR and reports any settlement failure separately.
   const mergeVia = async (via: { server: string; repo: string }, row: CrewRow, pr: PrMark, method: MergeMethod) => {
     await invoke("merge_pr", { cwd: slugKey(via.repo), number: pr.number, method, settle: row.item.sessionId }, via.server);
     noteMergeForStar();
@@ -4756,6 +4782,7 @@ function App() {
     <MergeCardHostContext value={mergeCardHost}>
     <IssueStartContext value={issueStarter}>
     <DiffWorkerPool pair={codeThemePair}>
+    <div role="status" className="sr-only">{setupAnnouncement ? SETUP_HINT : ""}</div>
     {/* Hidden, not unmounted, while settings take the window: transcripts,
         scroll pins and drafts wait here. `display: none` is also what takes
         the browser's native view down, its pane measuring zero. */}
@@ -5483,6 +5510,7 @@ function App() {
           onSend={(message, attachments, lease) =>
             void sendFromComposer(message, attachments, lease?.id).finally(() => lease?.cancel())
           }
+          beforeSend={cloudDecisionKey ? verifyCloudStart : undefined}
           prewarm={
             !shownSession && !selectedSessionId && !welcomeBot && !startShown &&
             projectPath && activeServer === serverOfPath(projectPath) &&
@@ -5600,13 +5628,17 @@ function App() {
             ) : !settingsOpen && cloudTask && cloudPick ? (
               // Recheck the project after Settings, where it may have been removed.
               <CloudBaseNotice
-                key={JSON.stringify([composerKey, projectPath, cloudPick.repo, cloudPick.org.id])}
+                key={cloudDecisionKey}
                 repo={cloudPick.repo}
                 org={cloudPick.org.id}
                 composerKey={composerKey}
                 trayKey={attachmentKey(composerKey, composerCwd)}
+                answer={cloudDecision.answer}
+                refresh={cloudDecision.refresh}
                 onStart={sendComposer}
+                onChooseProject={() => setProjectPickerOpen(true)}
                 onOpenSettings={() => {
+                  setSetupAnnouncement(true);
                   setSettingsTab("cloud");
                   setSettingsOpen(true);
                 }}
@@ -5679,6 +5711,8 @@ function App() {
               onPermissionModeChange={setPermissionMode}
               projects={spaceProjects}
               projectPath={projectPath}
+              projectPickerOpen={projectPickerOpen}
+              onProjectPickerOpenChange={setProjectPickerOpen}
               onSelectProject={handleSelectProject}
               onAttachProject={handleAttachProject}
               branches={branches}

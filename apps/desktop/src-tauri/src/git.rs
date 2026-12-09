@@ -1349,6 +1349,54 @@ pub async fn work_status(cwd: &str) -> WorkStatus {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct CloudArchiveWork {
+    pub(crate) proof: String,
+    work: WorkStatus,
+}
+
+async fn cloud_checkout(row: &crate::store::SessionIndexItem) -> Result<(PathBuf, PathBuf, Option<serde_json::Value>)> {
+    let root = fs::canonicalize(&row.cwd).await?;
+    let dirs = exec(&row.cwd, &[], &["rev-parse", "--show-toplevel", "--absolute-git-dir"]).await?;
+    let mut paths = dirs.lines();
+    let top = paths.next().context("Git did not report the Cloud checkout root")?;
+    let git_dir = paths.next().context("Git did not report the Cloud checkout's Git directory")?;
+    anyhow::ensure!(paths.next().is_none() && fs::canonicalize(top).await? == root, "The Cloud checkout is not the Git root");
+    let git_dir = fs::canonicalize(git_dir).await?;
+    let linked = if row.worktree_name.is_some() && !row.worktree_removed {
+        Some(crate::store::cloud_linked_checkout(row, &root, &git_dir).await?)
+    } else {
+        None
+    };
+    Ok((root, git_dir, linked))
+}
+
+/// Cloud retirement needs a successful Git read from the exact checkout on the owner.
+pub(crate) async fn cloud_archive_work(row: &crate::store::SessionIndexItem) -> Result<CloudArchiveWork> {
+    use sha2::{Digest, Sha256};
+    let cwd = &row.cwd;
+    let checkout = cloud_checkout(row).await.context("Could not check unpushed work on the Cloud checkout")?;
+    let (head, raw) = tokio::try_join!(
+        exec(cwd, &[], &["rev-parse", "--verify", "HEAD^{commit}"]),
+        exec(cwd, &[], &["status", "--porcelain", "--untracked-files=all"]),
+    ).context("Could not check unpushed work on the Cloud checkout")?;
+    // A tracking ref may belong to an old remote URL. Without a live check, warn for all commits.
+    let head = head.trim();
+    let commits = exec(cwd, &[], &["rev-list", "--count", head]).await?.trim().parse::<u32>()?;
+    let current = cloud_checkout(row).await.context("Could not check unpushed work on the Cloud checkout")?;
+    anyhow::ensure!(checkout == current, "The Cloud checkout changed while checking unpushed work");
+    let proof = Sha256::digest(serde_json::to_vec(&(checkout, head, &raw))?)
+        .iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(CloudArchiveWork {
+        proof,
+        work: WorkStatus {
+            dirty: count_changes(&raw),
+            ahead_of_base: Some(commits),
+            ..Default::default()
+        },
+    })
+}
+
 /// What removing this worktree would cost, read once so the dialog and the
 /// removal agree about what is in the way.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
@@ -1438,6 +1486,12 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Finds the shared Git directory that owns a project's worktree registrations.
+pub(crate) async fn worktree_registry(project: &str) -> Option<PathBuf> {
+    let common = git_line(project, &["rev-parse", "--git-common-dir"]).await?;
+    fs::canonicalize(Path::new(project).join(common)).await.ok().map(|dir| dir.join("worktrees"))
+}
+
 /// Whether this path is a worktree **Wain created**, which is the only kind it
 /// is allowed to delete.
 ///
@@ -1446,7 +1500,7 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// a direct child of `<project>/.claude/worktrees/`, so a `..` segment, an
 /// absolute detour, or the project root itself can never resolve into a
 /// removal target.
-fn is_managed_worktree(project_path: &Path, worktree_path: &Path) -> bool {
+pub(crate) fn is_managed_worktree(project_path: &Path, worktree_path: &Path) -> bool {
     if worktree_path.components().any(|c| c.as_os_str() == "..") {
         return false;
     }
@@ -2092,6 +2146,15 @@ pub(crate) async fn remote_for(cwd: &str, repo: &str) -> Option<String> {
 /// rather than as a failure: the directory is what the reader asked to be rid
 /// of, and a branch left behind is tidy-up, not a failed removal.
 pub async fn remove_worktree(project_path: &str, worktree_path: &str, branch: Option<&str>) -> Result<bool> {
+    remove_worktree_with_prune(project_path, worktree_path, branch, true).await
+}
+
+/// Removes the selected checkout and branch without pruning other registrations.
+pub(crate) async fn remove_worktree_targeted(project_path: &str, worktree_path: &str, branch: Option<&str>) -> Result<bool> {
+    remove_worktree_with_prune(project_path, worktree_path, branch, false).await
+}
+
+async fn remove_worktree_with_prune(project_path: &str, worktree_path: &str, branch: Option<&str>, prune: bool) -> Result<bool> {
     let project = PathBuf::from(project_path);
     let tree = PathBuf::from(worktree_path);
 
@@ -2111,20 +2174,23 @@ pub async fn remove_worktree(project_path: &str, worktree_path: &str, branch: Op
     // result is dropped rather than checked.
     let _ = git(project_path, &["worktree", "unlock", worktree_path]).await;
 
-    if Path::new(worktree_path).exists() {
+    if !prune || tree.exists() {
         if let Err(e) = run(project_path, &["worktree", "remove", "--force", worktree_path]).await {
-            // Git no longer recognising the tree is the outcome we wanted, not
-            // a failure: prune the stale registration and carry on. Anything
-            // else is a real refusal and the reader has to see it.
-            if !is_stale_worktree_error(&e.to_string()) {
+            // Targeted cleanup must keep other worktree registrations.
+            let stale = if prune {
+                is_stale_worktree_error(&e.to_string())
+            } else {
+                e.to_string().to_lowercase().contains("is not a working tree")
+            };
+            if !stale {
                 return Err(e);
             }
         }
     }
 
-    // Runs whichever way the removal above went — a directory deleted by hand
-    // leaves a registration behind that nothing else clears.
-    let _ = git(project_path, &["worktree", "prune"]).await;
+    if prune {
+        let _ = git(project_path, &["worktree", "prune"]).await;
+    }
 
     let Some(branch) = branch else {
         return Ok(false);
@@ -3970,6 +4036,27 @@ mod tests {
 
         fs::write(dir.join("new.txt"), "fresh\n").await.unwrap();
         assert_eq!(work_status(at).await.dirty, 1);
+
+        fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[tokio::test]
+    async fn cloud_archive_warns_even_when_a_stale_tracking_ref_contains_head() {
+        let dir = scratch_repo().await;
+        let at = dir.to_str().unwrap();
+        run(at, &["remote", "add", "origin", "https://former.invalid/test.git"]).await.unwrap();
+        run(at, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await.unwrap();
+        run(at, &["branch", "--set-upstream-to=refs/remotes/origin/main"]).await.unwrap();
+        run(at, &["remote", "set-url", "origin", "https://current.invalid/test.git"]).await.unwrap();
+        let row = crate::store::SessionIndexItem::new(
+            "publication", crate::session::Harness::ClaudeCode, at, at, None, None,
+            "Cloud archive fixture", crate::models::ModelId::new("opus"), None,
+            crate::events::ApprovalPolicy::Auto, false, None,
+        );
+        let work = cloud_archive_work(&row).await.unwrap().work;
+        assert!(work.upstream.is_none());
+        assert_eq!(work.ahead_of_base, Some(1));
+        assert_eq!(work.dirty, 0);
 
         fs::remove_dir_all(&dir).await.ok();
     }

@@ -1,5 +1,5 @@
 import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
-import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
+import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, qualifyRecord, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
 import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, botSpaceNames, botSpacesOf, isBotPath, keepBots, refreshBots, refreshBotSpaces, useBots } from "@/lib/bots";
 import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
@@ -11,6 +11,7 @@ import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import {
   askSignIn,
   beginStart,
+  changedFiles,
   cloudPickFor,
   endStart,
   askSettle,
@@ -24,7 +25,6 @@ import {
   recheckSignIns,
   signInEnded,
   startOf,
-  unpushedWork,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
 import { discardCloudReplies, type CloudMessageStatus, type CloudReplyPhase } from "@/lib/cloudPause";
@@ -49,7 +49,7 @@ import {
 import { hiddenChildren, leftToParent } from "@/lib/crew";
 import { repoChanged } from "@/lib/prSync";
 import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/earlyEvents";
-import { flushHeld, heldFlagFor, holdFlags, noteFlagWrite, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags } from "@/lib/heldFlags";
+import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type SessionEnd, type SessionFlagWrite } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
 import { setShownChats, viewedElsewhere } from "@/lib/presence";
@@ -1051,14 +1051,15 @@ const handleSendMsg = async (
   // The unsent pick this send carries. A later edit made while it is out
   // replaces the map entry, and must survive this send landing.
   const sentPick = sessionId ? unsentPicks.current.get(sessionId) : undefined;
+  const heldCreated = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
   // Kept until the send lands: one that fails before reaching the server —
   // a sandbox that will not resume — leaves the reader's pick standing.
-  let heldAtSend = sessionId ? heldFlagFor(sessionId) : undefined;
+  let heldAtSend = sessionId ? heldFlagFor(sessionId, heldCreated) : undefined;
   // A settle held behind a merge goes before the message, never after it:
   // landing later, it would stop the turn the message starts. Not put back on
   // a failed send, since a lost reply can hide a message that arrived.
   if (sessionId && heldAtSend?.archived) {
-    await unholdFlags(sessionId).catch((e) => console.error("could not drop a held settle", e));
+    await unholdFlags(sessionId, heldCreated).catch((e) => console.error("could not drop a held settle", e));
     heldAtSend = undefined;
   }
   const sentAt = Date.now();
@@ -1935,8 +1936,6 @@ const applyIndexItem = (updated: SessionIndexItem) => {
   // The row's own server sent it, so it says where the session lives, over
   // any note a card drawing it from elsewhere left.
   noteSession(sessionId, serverOfPath(updated.cwd));
-  // Settled from anywhere, the CLI included: its machine may be done with.
-  if (updated.archived) void retireIfDone(serverOfPath(updated.cwd));
   indexWrites.set(sessionId, (indexWrites.get(sessionId) ?? 0) + 1);
   setSessionIndexItems((prev) => {
     // The ref, not the closure: this runs after the write, and the reader can
@@ -1995,62 +1994,35 @@ const cloudMachineOf = (sessionId: string): ServerId | null => {
   return isCloud(server) ? server : null;
 };
 
-/// Whether a live session is on `machine`, leaving out `except` — one being
-/// settled or deleted this moment, which a stopped machine's kept list still
-/// names as live. A task's machine is its own, but a fork or a spawned child
-/// can share it. Asked of the machine where it answers and of its kept list
-/// where it doesn't: the sidebar holds one side of the settled split, so it
-/// cannot say. `null` where neither knows.
-const othersLive = async (except: string | null, machine: ServerId): Promise<boolean | null> => {
-  const live = serverConnected(machine)
-    ? await invoke<SessionIndexItem[]>("list_session_index_items", { archived: false }, machine).catch(() => null)
-    : ((await loadServerCaches())[machine]?.sessions ?? null);
-  return live && live.some((i) => i.sessionId !== except && !i.archived);
-};
-
-/// Machines a delete is out for, so a settle heard twice deletes once.
-const retiring = useRef(new Set<ServerId>());
-
-/// Deletes a settled task's machine. A failure says so, since the machine
-/// would otherwise sit there unseen.
-const retireCloudMachine = async (machine: ServerId): Promise<boolean> => {
-  if (retiring.current.has(machine)) return true;
-  retiring.current.add(machine);
-  try {
-    await invoke("drop_cloud_machine", { id: machine }, LOCAL);
-    return true;
-  } catch (e) {
-    setError(`Couldn't delete its cloud machine: ${e}`);
-    return false;
-  } finally {
-    retiring.current.delete(machine);
-  }
-};
-
-/// Deletes `machine` once nothing live is left on it. Run on every settled row
-/// the app hears of, so a settle from `wain session settle` counts too. Names
-/// no session to leave out: by the time this runs one may have been taken back.
-const retireIfDone = async (machine: ServerId) => {
-  if (!isCloud(machine) || retiring.current.has(machine)) return;
-  if (flagWrites.current.has(machine)) {
-    deferredChecks.current.add(machine);
-    return;
-  }
-  const live = await othersLive(null, machine);
-  // Read again after the wait: a write that started meanwhile would lose its
-  // reply with the connection.
-  if (flagWrites.current.has(machine)) deferredChecks.current.add(machine);
-  else if (live === false) await retireCloudMachine(machine);
-};
-
-/// Flag writes still waiting on each cloud machine's reply. The machine says
-/// `session_changed` before it answers, and deleting it then would turn a
-/// settle that landed into an error; the reply's own row checks again.
+type Retirement = "retired" | "kept" | "unconfirmed";
+const retirements = useRef(new Map<ServerId, Promise<Retirement>>());
 const flagWrites = useRef(new Map<ServerId, number>());
-/// A check put off for a pending write, run once the machine's last one
-/// finishes — failed ones too, since a reply lost with the connection can
-/// still have settled the session.
-const deferredChecks = useRef(new Set<ServerId>());
+const flagWritesDone = useRef(new Map<ServerId, () => void>());
+
+/// Waits for local lifecycle replies before asking the owner to fence retirement.
+const retireIfDone = (machine: ServerId, sessionId: string): Promise<Retirement> => {
+  const existing = retirements.current.get(machine);
+  if (existing) return existing;
+  if (!isCloud(machine)) return Promise.resolve("kept");
+  const attempt = (async (): Promise<Retirement> => {
+    while (flagWrites.current.has(machine)) {
+      await new Promise<void>((resolve) => flagWritesDone.current.set(machine, resolve));
+    }
+    try {
+      const retired = await invoke<boolean>("retire_cloud_machine", { id: machine }, LOCAL);
+      return retired === true ? "retired" : "kept";
+    } catch (error) {
+      pushNotice({ sessionId, kind: "failed", label: "Couldn't confirm Cloud retirement", detail: String(error) });
+      return "unconfirmed";
+    }
+  })();
+  retirements.current.set(machine, attempt);
+  void attempt.then((result) => {
+    if (result !== "retired") retirements.current.delete(machine);
+  });
+  return attempt;
+};
+
 const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
   if (!machine) return;
   const n = (flagWrites.current.get(machine) ?? 0) + by;
@@ -2059,83 +2031,133 @@ const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
     return;
   }
   flagWrites.current.delete(machine);
-  if (deferredChecks.current.delete(machine)) void retireIfDone(machine);
+  const resume = flagWritesDone.current.get(machine);
+  flagWritesDone.current.delete(machine);
+  resume?.();
 };
 
-/// Writes a session's flags — settled, pinned, hidden, set aside — and answers
-/// whether it landed.
-///
-/// One call for all of them, so a click writes only the one it owns. The row is
-/// replaced from what the store returned rather than from the value sent — the
-/// index is authoritative, and a failed write must not leave the sidebar
-/// showing a state the disk doesn't have.
-///
-/// The answer is what callers navigate on. A failed write leaves the row where
-/// it was, so acting anyway — following it to the other view, celebrating a
-/// settle that did not happen — describes a move the index never made.
+/// Captures the generation before Archive, or before a paired Delete can be queued.
+const sessionEnd = (server: ServerId, sessionId: string, remove: boolean): SessionEnd | undefined => {
+  if (remove && (server === LOCAL || isCloud(server))) return;
+  const item = sessionIndexItems.find((row) => row.sessionId === sessionId);
+  if (item) return { sessionId, created: item.created, delete: remove, request: crypto.randomUUID() };
+};
+
+const holdEndIfOffline = async (server: ServerId, end: SessionEnd | undefined): Promise<"queued" | undefined> => {
+  if (!end || wokenBySend(server) || serverConnected(server)) return;
+  return holdSessionEnd(server, end);
+};
+
+/// Writes a session's flags or queues the action for its offline owner.
 const setSessionFlags = async (
   sessionId: string,
   flags: { archived?: boolean; pinned?: boolean; hidden?: boolean; aside?: boolean },
-): Promise<boolean> => {
+): Promise<SessionFlagWrite> => {
   const fail = failUnlessLeft();
   const server = serverOfSession(sessionId);
+  const created = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
+  let end = flags.archived ? sessionEnd(server, sessionId, false) : undefined;
   noteFlagWrite(sessionId);
-  // Set aside or brought back while the session's server is down: held on
-  // this Mac and written there once it answers (#1050). Settle is never held,
-  // since it stops a child only that server can reach.
+  // A paired host applies the held action once it answers.
   const holdable = flags.aside !== undefined && flags.archived === undefined && flags.hidden === undefined;
   const hold = async () => {
-    await holdFlags(server, sessionId, { aside: flags.aside!, pinned: flags.pinned });
-    return true;
+    await holdFlags(server, sessionId, created, { aside: flags.aside!, pinned: flags.pinned });
+    return "queued" as const;
   };
   if (holdable && server !== LOCAL && !serverConnected(server)) {
     try {
       return await hold();
     } catch (e) {
       fail(e);
-      return false;
+      return "failed";
     }
   }
-  // Only its own server can stop the child, so a stopped one leaves the task
-  // stuck; removing that machine is what clears it from here (#1114).
-  if (flags.archived && server !== LOCAL && !serverConnected(server) && !isCloud(server)) {
-    const name = serverName(server);
-    fail(`${name} isn't connected, so this task can't be settled there. To clear its tasks from here, remove ${name} in Settings → Servers.`);
-    return false;
+  if (flags.archived) {
+    try {
+      const queued = await holdEndIfOffline(server, end);
+      if (queued) return queued;
+    } catch (e) {
+      fail(e);
+      return "failed";
+    }
   }
-  const machine = cloudMachineOf(sessionId);
-  // Settling deletes a Cloud task's machine and anything on it GitHub lacks,
-  // so the reader is asked first where there is any. A paused machine is not
-  // woken to find out.
-  if (flags.archived && machine && serverConnected(machine)) {
-    const cwd = sessionIndexItems.find((i) => i.sessionId === sessionId)?.cwd;
-    const work = cwd ? await invoke<WorkStatus>("work_status", { cwd }, machine).catch(() => null) : null;
-    const lost = unpushedWork(work);
-    if (lost && !(await askSettle(lost))) return false;
-  }
-  // Its machine is deleted with it, so a stopped one is not woken just to
-  // write a flag it is about to lose.
-  if (flags.archived && machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false) {
-    return retireCloudMachine(machine);
-  }
+  const machine = isCloud(server) ? server : null;
+  const cloudArchive = flags.archived === true && wokenBySend(server);
   try {
+    if (cloudArchive && !end) throw new Error("Couldn't verify the session to archive.");
+    if (cloudArchive && !serverConnected(server)) await resumeBoat(server);
+    let checkout: string | undefined;
+    if (flags.archived && machine && end) {
+      const check = await invoke<{ proof: string; work: WorkStatus }>("cloud_archive_work", {
+        sessionId, created: end.created,
+      }, machine).catch((error) => {
+        if (String(error) === "unknown command cloud_archive_work") {
+          throw new Error("Update Wain on its Cloud machine before archiving.");
+        }
+        throw error;
+      });
+      if (!check?.proof || !check.work || !Number.isInteger(check.work.dirty)
+        || !Number.isInteger(check.work.ahead) || !Number.isInteger(check.work.aheadOfBase)) {
+        throw new Error("Couldn't check the work on its Cloud machine.");
+      }
+      checkout = check.proof;
+      if (!(await askSettle(changedFiles(check.work.dirty)))) return "failed";
+    }
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.
-    if (flags.aside !== undefined) await unholdFlags(sessionId);
+    const pairedReopen = flags.archived === false && server !== LOCAL && !isCloud(server);
+    if (!pairedReopen && (flags.aside !== undefined || flags.archived !== undefined)) {
+      await unholdFlags(sessionId, created);
+    }
     // Before the write, while the parent's server can still say what it keeps.
     const away = flags.archived !== undefined ? await childrenElsewhere(sessionId) : [];
+    let cleanupVerified = flags.archived !== true;
     countFlagWrite(machine, 1);
-    const updated = await invoke<SessionIndexItem | null>("set_session_flags", {
-      sessionId,
-      archived: flags.archived ?? null,
-      pinned: flags.pinned ?? null,
-      hidden: flags.hidden ?? null,
-      aside: flags.aside ?? null,
-    }).finally(() => countFlagWrite(machine, -1));
+    const write = async () => {
+      if (pairedReopen) {
+        const item = await invoke<SessionIndexItem | null>("reopen_paired_session", {
+          machine: server, sessionId, created, pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside,
+        }, LOCAL);
+        return item && qualifyRecord(item, server) as SessionIndexItem;
+      }
+      if (end) {
+        const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside }, checkout);
+        if (outcome?.status === "applied") {
+          cleanupVerified = outcome.cleanupWarning == null;
+          if (outcome.cleanupWarning) {
+            pushNotice({
+              sessionId,
+              kind: "failed",
+              label: "Archive cleanup incomplete",
+              detail: outcome.cleanupWarning,
+            });
+          }
+          return outcome.item;
+        }
+        if (outcome?.status === "refused") throw new Error(outcome.message);
+        if (cloudArchive) throw new Error("Update Wain on its Cloud machine before archiving.");
+        // This host cannot remember the archive if its reply is lost.
+        end = undefined;
+      }
+      return invoke<SessionIndexItem | null>("set_session_flags", {
+        sessionId,
+        archived: flags.archived ?? null,
+        pinned: flags.pinned ?? null,
+        hidden: flags.hidden ?? null,
+        aside: flags.aside ?? null,
+      });
+    };
+    const updated = await write().finally(() => countFlagWrite(machine, -1));
     // Null is the backend finding no such session, which is a write that did
     // not happen like any other.
-    if (!updated) return false;
+    if (!updated) return "failed";
     applyIndexItem(updated);
+    if (flags.archived !== undefined &&
+        (updated.archived !== flags.archived || (created !== undefined && updated.created !== created))) {
+      return "failed";
+    }
+    const retirement = updated.archived && flags.archived && cleanupVerified && machine
+      ? retireIfDone(machine, sessionId) : undefined;
     // A hidden child is drawn in this session's crew alone, so it goes where
     // the parent goes — or stays, a bot's task's sub-task being adopted. The
     // server walked the whole tree and decided; this list holds one side of
@@ -2145,7 +2167,10 @@ const setSessionFlags = async (
       await rereadChildren(sessionId);
       await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived })));
     }
-    return true;
+    const retired = await retirement;
+    if (retired === "retired") return "retired";
+    if (retired === "unconfirmed") return "committedCleanupUnverified";
+    return cleanupVerified ? "committed" : "committedCleanupUnverified";
   } catch (e) {
     // Dropped between the check above and the call.
     if (holdable && server !== LOCAL && !serverConnected(server)) {
@@ -2153,8 +2178,16 @@ const setSessionFlags = async (
         return await hold();
       } catch {}
     }
+    if (flags.archived) {
+      try {
+        const queued = await holdEndIfOffline(server, end);
+        if (queued) return queued;
+      } catch (err) {
+        e = err;
+      }
+    }
     fail(e);
-    return false;
+    return "failed";
   }
 };
 
@@ -2320,15 +2353,7 @@ const reportWorktreeFailure = (sessionId: string, title: string, reason: string)
 // and the two things that can only be known later — the relocated row, and a
 // refusal — arrive on their own.
 //
-// `origin` is who asked, and all it decides is whether a failure is reported.
-// `"asked"` means the reader pressed something — a button, a card, or one that
-// skipped its confirm because the tree had already gone — so they are owed the
-// answer, whether that is the close they saw or a card taking it back.
-// `"tidy"` is the app's own pass on settle over a worktree that was not there:
-// nothing was drawn and nothing was promised, and the session was pointing at a
-// missing directory before this ran, so a card would raise a state the reader
-// has never seen and cannot act on.
-const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked") => {
+const removeWorktree = (sessionId: string) => {
   // A second press cannot be allowed through, and the window this opened is
   // why. The row keeps its "Delete worktree" button until the write lands, so
   // the same tree can be asked for twice — and the second call, arriving after
@@ -2363,7 +2388,7 @@ const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked") =
         // again, and every other path leaves the entry claimed for good — see
         // above for why that is the right length to hold it.
         removingWorktrees.delete(sessionId);
-        if (origin === "asked") reportWorktreeFailure(sessionId, title, String(e));
+        reportWorktreeFailure(sessionId, title, String(e));
       },
     );
 };
@@ -2427,14 +2452,36 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   // awaiting its answer — where it announced "Done" for a session on its way
   // out and left its status behind for good.
   deletedRef.current.add(sessionId);
+  const server = serverOfSession(sessionId);
+  const end = sessionEnd(server, sessionId, true);
   const machine = cloudMachineOf(sessionId);
-  // A stopped machine with nothing else on it is deleted whole, so it is not
-  // woken to delete one log first.
-  const whole = !!machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false;
-  const away = await childrenElsewhere(sessionId);
+  let away: SessionIndexItem[] = [];
   try {
-    if (!whole) await invoke<boolean>("delete_session", { sessionId });
-    if (machine) void (whole ? retireCloudMachine(machine) : retireIfDone(machine));
+    if (wokenBySend(server) && !serverConnected(server)) await resumeBoat(server);
+    away = await childrenElsewhere(sessionId);
+    let held = (await holdEndIfOffline(server, end)) === "queued";
+    try {
+      if (!held) {
+        const created = end?.created ?? sessionIndexItems.find((item) => item.sessionId === sessionId)?.created;
+        await unholdFlags(sessionId, created);
+        if (wokenBySend(server)) {
+          if (!created) throw new Error("Couldn't verify the session to delete.");
+          await invoke<boolean>("delete_session_generation", { sessionId, created }, server);
+        } else {
+          await invoke<boolean>("delete_session", { sessionId });
+        }
+      }
+    } catch (e) {
+      held = (await holdEndIfOffline(server, end)) === "queued";
+      if (!held) throw e;
+    }
+    if (held) {
+      // Keep the underlying row so a refusal can restore it from the overlay.
+      deletedRef.current.delete(sessionId);
+      if (selectedSessionIdRef.current === sessionId) handleNewSession();
+      return true;
+    }
+    if (machine) void retireIfDone(machine, sessionId);
   } catch (e) {
     deletedRef.current.delete(sessionId);
     // A delete can stop the child and then fail, and the status that said so
@@ -2461,7 +2508,9 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
         () => undefined,
       );
       if (kept) applyIndexItem(kept);
-      else if (kept === null) await deleteSession(c.sessionId);
+      else if (kept === null && sessionIndexItems.some((item) => item.sessionId === c.sessionId && item.created === c.created)) {
+        forgetDeleted(c.sessionId);
+      }
     }),
   );
   await Promise.all(away.map((c) => deleteSession(c.sessionId)));
@@ -2512,7 +2561,9 @@ const childrenElsewhere = async (parentId: string): Promise<SessionIndexItem[]> 
   const home = homeOf(parentId);
   const away = hiddenChildren(sessionIndexItems, parentId).filter((c) => homeOf(c.sessionId) !== home);
   if (away.length === 0) return [];
-  const keeps = await invoke<boolean>("session_keeps_children", { sessionId: parentId }).catch(() => false);
+  const keeps = await invoke<boolean>("session_keeps_children", { sessionId: parentId }).catch(
+    (error) => !String(error).includes("unknown command"),
+  );
   return keeps ? [] : away;
 };
 
@@ -4287,6 +4338,9 @@ useEffect(() => {
     applyIndexItemRef.current(event.payload);
     followReadMarkRef.current(event.payload);
   });
+  const verifiedArchive = listen<{ sessionId: string }>("session_archive_verified", ({ server, payload }) => {
+    void retireIfDone(server, payload.sessionId);
+  });
   // A held flag written once its server came back: the row as that server
   // answered, in case its own `session_changed` is still on the way.
   // A held settle's worktree removal that failed says so as the app's own does.
@@ -4294,10 +4348,13 @@ useEffect(() => {
     applyIndexItemRef.current(item);
     if (worktreeError) reportWorktreeFailureRef.current(item.sessionId, item.title, worktreeError);
   });
+  const unrefused = onHeldEndRefused(setError);
 
   return () => {
     unlanded();
+    unrefused();
     listenerPromise.then((unlisten) => unlisten());
+    verifiedArchive.then((unlisten) => unlisten());
   };
 }, []);
 
@@ -4536,6 +4593,6 @@ const contextUsage: { used: number; max: number } | null = (() => {
   return used !== null && max !== null ? { used, max } : null;
 })();
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

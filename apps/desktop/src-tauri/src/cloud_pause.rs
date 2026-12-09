@@ -523,6 +523,7 @@ async fn run(id: Uuid, sink: &Sink) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    let _admission = crate::cloud_retirement::admit().await?;
     {
         let mut state = PAUSE.write().await;
         let Some(request) = state.as_mut().filter(|r| r.id == id) else {

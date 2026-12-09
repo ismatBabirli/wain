@@ -19,7 +19,7 @@ use crate::{
     models::{find_model, resolve_effort, runs_on, Effort, Model, ModelId},
     store::{
         append_session_event, append_session_index_item, clear_fork_from, copy_session_log,
-        delete_session, get_session_index_item, link_session_issue, list_session_events, next_seq_by_session_id,
+        delete_session_log, get_session_index_item, link_session_issue, list_session_events, next_seq_by_session_id,
         relocate_session_to_project, resolve_unclaimed_worktree_name, set_session_status,
         touch_session_index_item, worktree_path, SessionIndexItem, SessionSnapshot, SessionStatus,
     },
@@ -936,16 +936,17 @@ async fn detached_push_line(project_path: &str, branch: &str) -> String {
 /// never get wrong is which directory to delete.
 /// Answers whether a tree was actually **there** to remove.
 ///
-/// Not the same question as whether this succeeded, which is why it is reported
-/// separately: [`git::remove_worktree`] skips the removal outright for a path
-/// that does not exist and treats a stale registration as the outcome it wanted,
-/// so its `Ok` means "the tree is gone" and not "a tree was deleted". The
-/// difference is the whole of it for anything counting the action — tidying up
-/// after a tree somebody already removed by hand is not somebody deleting one.
-async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
+/// Removing an absent checkout's registration does not count as deleting a tree.
+async fn remove_session_worktree(item: &SessionIndexItem, prune: bool) -> Result<bool> {
     let Some(name) = item.worktree_name.as_deref() else {
         return Ok(false);
     };
+    if crate::store::merge_checkout_preserved(item) {
+        bail!("The checkout was kept because queued cleanup could not safely remove it.");
+    }
+    if crate::store::held_merge_checkout_needs_relocation(item).await? {
+        return Ok(false);
+    }
 
     let path = worktree_path(&item.project_path, name);
     // Claude Code's own naming, minted at creation and never written to the
@@ -954,7 +955,11 @@ async fn remove_session_worktree(item: &SessionIndexItem) -> Result<bool> {
 
     let existed = std::path::Path::new(&path).exists();
 
-    git::remove_worktree(&item.project_path, &path, Some(&branch)).await?;
+    if prune {
+        git::remove_worktree(&item.project_path, &path, Some(&branch)).await?;
+    } else {
+        git::remove_worktree_targeted(&item.project_path, &path, Some(&branch)).await?;
+    }
 
     Ok(existed)
 }
@@ -1722,6 +1727,7 @@ impl SessionManager {
         codex_auto_review: Option<bool>,
         app: &Sink,
     ) -> Result<SendOutcome> {
+        let _admission = crate::cloud_retirement::admit().await?;
         #[cfg(any(feature = "serve", feature = "desktop"))]
         let cloud = crate::cloud_pause::before_send((origin.is_some() || crate::cloud_pause::is_client_send()) && !is_new_session).await?;
         #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -1798,6 +1804,13 @@ impl SessionManager {
         // No child has ever run for it, so a send would resume nothing.
         if !is_new_session && crate::cloud_held::holds(session_id) {
             bail!("This task hasn't started: it waits for the user to sign its agent in on its Cloud machine, or add an API key.");
+        }
+        let _lifecycle = crate::session_processes::lock(session_id).await;
+        if !is_new_session {
+            let item = get_session_index_item(session_id).await?.context("Session not found")?;
+            if item.archived {
+                bail!("This session is settled. Unsettle it to send a message.");
+            }
         }
         if is_new_session {
             // Refused before anything is written, and that ordering is the
@@ -1966,29 +1979,8 @@ impl SessionManager {
                 item.title_locked = true;
             }
 
-            // The one failure that has to undo the tree, and the row that just
-            // failed to be written is exactly why: removal is offered from a
-            // session's own row, so an orphan here is one nothing in the app can
-            // ever reach and `git worktree remove` by hand is the only recovery.
-            // The spawn below is deliberately *not* covered — by then the row
-            // exists, and deleting the session already takes the tree with it.
-            //
-            // Only a tree Wain made. A `-w` one does not exist yet, and the
-            // failed create above left nothing to undo.
-            if let Err(e) = append_session_index_item(item.clone()).await {
-                if owned_worktree {
-                    // Logged, not propagated: the caller has to see what
-                    // actually failed, not how the tidy-up went.
-                    // `worktree-<name>`, as settling names it, never the
-                    // record: a tree on a PR's head leaves that branch to
-                    // the reader either way, since it may be theirs.
-                    let made = worktree_name.as_deref().map(git::worktree_branch);
-                    if let Err(undo) = git::remove_worktree(cwd, &session_cwd, made.as_deref()).await {
-                        eprintln!("could not roll back {session_cwd}: {undo}");
-                    }
-                }
-                return Err(e);
-            }
+            // Preserve the checkout if the index write cannot establish its session.
+            append_session_index_item(item.clone()).await?;
 
             // Reported here rather than at the top of this block, where the
             // harness is already known: everything between the two can still
@@ -2658,6 +2650,11 @@ impl SessionManager {
         fork_id: &str,
         worktree: bool,
     ) -> Result<SessionSnapshot> {
+        let _admission = crate::cloud_retirement::admit().await?;
+        let _lifecycle = crate::session_processes::lock(fork_id).await;
+        if get_session_index_item(fork_id).await?.is_some() {
+            bail!("this machine already has session {fork_id}");
+        }
         let parent = get_session_index_item(session_id)
             .await?
             .with_context(|| format!("unknown session {session_id}"))?;
@@ -3014,9 +3011,7 @@ impl SessionManager {
         if let Some(session) = self.take(session_id).await {
             session.kill().await?;
         }
-
-        let existed = remove_session_worktree(&item).await?;
-
+        let existed = remove_session_worktree(&item, true).await?;
         let relocated = relocate_session_to_project(session_id)
             .await?
             .with_context(|| format!("no session {session_id}"))?;
@@ -3121,19 +3116,72 @@ impl SessionManager {
     /// and a child left running behind a settled row was a dev server and a
     /// page nobody could see.
     pub async fn settle(&self, session_id: &str) -> Result<()> {
+        let _lifecycle = crate::session_processes::lock(session_id).await;
+        self.settle_locked(session_id, false).await
+    }
+
+    /// An Archive acknowledgement can authorize checkout cleanup, so it requires verification.
+    pub(crate) async fn settle_locked(&self, session_id: &str, verify_cleanup: bool) -> Result<()> {
+        let stopped = self.stop_processes_locked(session_id, verify_cleanup).await;
+        self.finish_end_locked(session_id).await;
+        stopped
+    }
+
+    /// Verify shutdown before a lifecycle action can remove session data.
+    pub(crate) async fn verify_shutdown_locked(&self, session_id: &str) -> Result<()> {
+        self.stop_processes_locked(session_id, true).await
+    }
+
+    async fn stop_processes_locked(&self, session_id: &str, verify_cleanup: bool) -> Result<()> {
+        #[cfg(unix)]
+        if let Err(e) = crate::session_processes::mark_pending(session_id).await {
+            eprintln!("[session processes] could not persist cleanup for {session_id}: {e:#}");
+        }
+        let running = self.take(session_id).await;
+        #[cfg(unix)]
+        let killed = {
+            let agent = running.as_ref().and_then(|s| s.child.id());
+            let (killed, cleaned) = tokio::join!(
+                async {
+                    match running {
+                        Some(session) => session.stop_for_settle().await,
+                        None => Ok(()),
+                    }
+                },
+                crate::session_processes::clean_pending(session_id, agent),
+            );
+            match cleaned {
+                Ok(true) => killed,
+                Ok(false) if verify_cleanup => bail!("Cleanup for session {session_id} is still pending. Its data was kept."),
+                Ok(false) => {
+                    eprintln!("[session processes] cleanup remains pending for {session_id}");
+                    killed
+                }
+                Err(e) if e.is::<crate::session_processes::ScopedSignalsUnavailable>() => Err(e),
+                Err(e) if verify_cleanup => Err(e).context("Could not verify session cleanup. Its data was kept."),
+                Err(e) => {
+                    eprintln!("[session processes] cleanup remains pending for {session_id}: {e:#}");
+                    killed
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let killed = {
+            let _ = verify_cleanup;
+            match running {
+                Some(session) => session.kill_tree().await,
+                None => Ok(()),
+            }
+        };
+        killed
+    }
+
+    async fn finish_end_locked(&self, session_id: &str) {
         crate::secrets::forget(session_id).await;
         crate::browser_ask::forget(session_id).await;
         crate::cloud_held::forget(session_id).await;
-        // Before the worktree goes: a shell in it would hold the folder.
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::terminal::end_session(session_id).await;
-        let running = self.take(session_id).await;
-        // The tabs close whatever the kill answered: the session is already
-        // out of the map, so nothing would come back to close them.
-        let killed = match running {
-            Some(session) => session.kill_tree().await,
-            None => Ok(()),
-        };
         #[cfg(feature = "cef")]
         if !crate::is_server() {
             crate::cef::close_session(session_id);
@@ -3153,99 +3201,107 @@ impl SessionManager {
         crate::cef::automation::delete_profile(session_id);
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::headless::automation::delete_profile(session_id);
-        killed
     }
 
-    /// Deletes a session: kills its child if one is running, then drops the
-    /// index entry and the log. Returns whether the index held it.
-    ///
-    /// The child goes first and its lock is released before the disk work, so a
-    /// dying process can't append one last event to a file we just removed.
-    ///
-    /// Every client hears [`SESSION_DELETED`](crate::orchestration::SESSION_DELETED)
-    /// once the entry is gone, and the worktree and files go after the answer:
-    /// `git worktree remove` on a tree holding `node_modules` and `target/`
-    /// took long enough that a phone's delete looked stuck (#1521).
-    ///
-    /// `with_children` false leaves its hidden children be: a bot's task's
-    /// sub-tasks outlive it ([`crate::bots::keeps_children`]).
-    pub async fn delete(&self, session_id: &str, with_children: bool, sink: &Sink) -> Result<bool> {
-        // A hidden child is listed nowhere on screen, so it goes with
-        // it. Here rather than in the frontend, which holds one side of the
-        // settled split and can miss a child sitting on the other.
-        let children = match with_children {
-            true => crate::store::hidden_children(session_id).await?,
-            false => Vec::new(),
-        };
-        for child in children {
-            Box::pin(self.delete(&child.session_id, true, sink)).await?;
+    /// Updates clients and removes the transcript when the delete commits.
+    pub(crate) async fn finish_delete_locked(&self, session_id: &str, sink: &Sink) {
+        self.finish_delete_state(session_id, sink).await;
+        if let Err(error) = delete_session_log(session_id).await {
+            eprintln!("could not remove the transcript for {session_id}: {error:#}");
         }
-
-        self.settle(session_id).await?;
-
-        let item = get_session_index_item(session_id).await?;
-        let existed = delete_session(session_id).await?;
         let event = crate::orchestration::SessionDeletedEvent { session_id: session_id.to_string() };
         if let Err(e) = sink.emit(crate::orchestration::SESSION_DELETED, &event) {
             eprintln!("[delete emit err] {e}");
         }
-        let id = session_id.to_string();
-        tokio::spawn(async move { sweep_deleted(&id, item).await });
-        Ok(existed)
+    }
+
+    async fn finish_delete_state(&self, session_id: &str, sink: &Sink) {
+        self.finish_end_locked(session_id).await;
+        forget_queue(session_id);
+        crate::notify::forget_chat(session_id, sink).await;
     }
 }
 
-/// One deleted session's leftovers at a time: two `git worktree remove`s in one
-/// repo race on its worktree list, and a parent's delete sweeps its children's.
+/// Serializes deferred artifact cleanup across requests and background retries.
 static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// What a delete leaves on disk once its entry is gone: worktree, attachments,
-/// recordings, pi's own transcript. Each best-effort, since the session they
-/// served no longer exists to fail.
-async fn sweep_deleted(session_id: &str, item: Option<SessionIndexItem>) {
+/// Runs the confirmed delete's existing Git removal once, outside the recovery ledger.
+pub(crate) fn remove_worktrees_after_live_delete(
+    rows: Vec<SessionIndexItem>,
+    guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+) {
+    static WORKTREE_SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    tokio::spawn(async move {
+        let _one_at_a_time = WORKTREE_SWEEPS.lock().await;
+        for item in rows.iter().filter(|item| !item.worktree_removed) {
+            if let Err(error) = remove_session_worktree(item, false).await {
+                eprintln!("could not remove worktree for {}: {error:#}", item.session_id);
+            }
+        }
+        drop(guards);
+    });
+}
+
+/// Recovers committed artifact and reporting cleanup after startup.
+pub(crate) async fn run_cleanup(sink: Sink) {
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        match crate::store::pending_report_detachments().await {
+            Ok(targets) => for target in targets {
+                if let Err(error) = crate::store::finish_report_detachment(&target).await {
+                    eprintln!("[session archive] reporting detachment for {} is pending: {error:#}", target.id);
+                }
+            },
+            Err(error) => eprintln!("[session archive] could not read pending detachments: {error:#}"),
+        }
+        run_delete_cleanup_round(None, &sink).await;
+    }
+}
+
+/// Schedules artifact cleanup for one deleted generation after the index commits.
+pub(crate) fn resume_delete_cleanup(root: crate::store::ArchiveTarget, sink: Sink) {
+    tokio::spawn(async move { run_delete_cleanup_round(Some(&root), &sink).await });
+}
+
+async fn run_delete_cleanup_round(root: Option<&crate::store::ArchiveTarget>, sink: &Sink) {
     let _one_at_a_time = SWEEPS.lock().await;
-    // Best-effort for the same reason the attachments below are, and with
-    // one cost worth naming: a removal that fails here orphans the tree
-    // with no UI left to retry from, since the row it hung off has gone.
-    // `git worktree remove` by hand is the recovery. Failing the
-    // delete instead would be worse — the session the user asked to be rid
-    // of would still be there.
-    //
-    // Deliberately *not* covered by the card the frontend raises when
-    // [`remove_worktree`] above is refused. That card corrects a "Deleted"
-    // the reader was shown and sends them back to the session to try again;
-    // here they were shown nothing to correct, and the session it would be
-    // keyed to is the one being deleted — so it would be a card about a row
-    // that is gone, whose button leads nowhere. Saying this properly means
-    // naming the orphaned path with no session behind it, which is a
-    // channel of its own and not this one.
-    if let Some(item) = item {
-        if let Err(e) = remove_session_worktree(&item).await {
-            eprintln!("could not remove worktree for {session_id}: {e}");
+    let jobs = match crate::store::delete_cleanups().await {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            eprintln!("[session delete] could not read cleanup records: {error:#}");
+            return;
+        }
+    };
+    for job in jobs.iter().filter(|job| root.is_none_or(|root| job.root == *root)) {
+        if let Err(error) = sweep_deleted(job, sink).await {
+            eprintln!("[session delete] cleanup for {} is pending: {error:#}", job.target.id);
         }
     }
+}
 
-    // Best-effort: the images are a convenience for the transcript that is
-    // about to stop existing, so failing to remove them must not fail the
-    // delete the user asked for.
-    if let Err(e) = attachments::delete_session_attachments(session_id).await {
-        eprintln!("could not delete attachments for {session_id}: {e}");
-    }
-    // Files on this disk whichever browser made them, so both are swept
-    // whether or not the app that filmed one is open.
-    #[cfg(feature = "cef")]
-    crate::cef::automation::delete_recordings(session_id);
+async fn sweep_deleted(job: &crate::store::DeleteCleanup, sink: &Sink) -> Result<()> {
+    let id = &job.target.id;
+    let _lifecycle = crate::session_processes::lock(id).await;
+    let Some(unclaimed) = job.artifacts_unclaimed().await? else { return Ok(()) };
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    crate::headless::automation::delete_recordings(session_id);
-
-    // pi keeps its own transcript beside Wain's, because the *file* is its
-    // resume handle. Left behind it is a whole conversation on disk that
-    // nothing can ever reach again, the index entry naming it having just
-    // gone. Best-effort and unconditional: a non-pi session has no such
-    // file, and a missing one reads as done.
-    if let Err(e) = crate::store::delete_pi_session_file(session_id).await {
-        eprintln!("could not delete pi's session file for {session_id}: {e}");
+    let reports_complete = crate::remote_reports::adopt_deleted_locked(&job.target).await;
+    if unclaimed {
+        manager().finish_delete_state(id, sink).await;
+        delete_session_log(id).await?;
+        attachments::delete_session_attachments(id).await?;
+        #[cfg(feature = "cef")]
+        crate::cef::automation::delete_recordings(id).context("could not remove browser recordings")?;
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        crate::headless::automation::delete_recordings(id).context("could not remove headless browser recordings")?;
+        crate::store::delete_pi_session_file(id).await?;
     }
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    if !reports_complete? {
+        return Ok(());
+    }
+    crate::store::complete_delete_cleanup(&job.target).await
 }
 
 impl SessionManager {
@@ -3443,6 +3499,20 @@ pub struct Session {
 }
 
 impl Session {
+    /// Closes the harness protocol before a session ends. The owning scopes
+    /// handle descendants separately, including children of older launches.
+    #[cfg(unix)]
+    async fn stop_for_settle(self) -> Result<()> {
+        match &self.stdin {
+            Transport::Rpc(thread) => thread.client.close(),
+            Transport::Grok(session) => session.client.close(),
+            Transport::OpenCode(session) => session.client.close(),
+            _ => return self.kill().await,
+        }
+        crate::harness::wind_down::wind_down(self.child, crate::harness::wind_down::EXIT_GRACE).await;
+        Ok(())
+    }
+
     /// Spawns the child process for the given harness.
     ///
     /// `model` is optional because pi's is: it is multi-provider, so Wain names
@@ -5772,18 +5842,20 @@ pub async fn flush_queued(
     previous_finished: Option<bool>,
     app: &Sink,
 ) {
+    let admission = crate::cloud_retirement::admit().await;
     #[cfg(any(feature = "serve", feature = "desktop"))]
-    let _pause = match crate::cloud_pause::queue_guard() {
-        Some(guard) => guard,
-        None => {
-            if transport.one_prompt_per_turn() {
-                if let Some(next) = status.lock().await.release_reserved_turn() {
-                    publish_status_moving(session_id, next, None, previous_finished, app).await;
-                }
+    let pause = admission.as_ref().ok().and_then(|_| crate::cloud_pause::queue_guard());
+    let allowed = admission.is_ok();
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    let allowed = allowed && pause.is_some();
+    if !allowed {
+        if transport.one_prompt_per_turn() {
+            if let Some(next) = status.lock().await.release_reserved_turn() {
+                publish_status_moving(session_id, next, None, previous_finished, app).await;
             }
-            return;
         }
-    };
+        return;
+    }
     flush_queued_admitted(session_id, harness, queued, seq, transport, status, baseline, previous_finished, app).await;
 }
 
@@ -6536,7 +6608,7 @@ mod tests {
         assert_eq!(crate::store::completed_turn(&events.last().unwrap().payload), Some(true));
         assert_eq!(updates.try_recv().unwrap()["finished"], true);
         assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6592,7 +6664,7 @@ mod tests {
         let recovered = get_session_index_item(&item.session_id).await.unwrap().unwrap();
         assert_eq!(recovered.status, SessionStatus::Idle);
         assert_eq!(recovered.finished, Some(true));
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6643,7 +6715,7 @@ mod tests {
         let transcript = crate::store::list_session_events(session).await.unwrap();
         assert_eq!(transcript.iter().filter(|event| event.id == retry_id.to_string()).count(), 1);
         assert!(!transcript.iter().any(|event| event.id == uncertain_id.to_string()));
-        crate::store::delete_session(session).await.unwrap();
+        crate::store::remove_session_fixture(session).await.unwrap();
     }
 
     #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
@@ -6691,7 +6763,7 @@ mod tests {
         let receipt = crate::cloud_pause::receipt(&session, id).await.unwrap().unwrap();
         assert_eq!(serde_json::to_value(receipt).unwrap()["uncertain"], true);
         assert!(crate::cloud_pause::deliver(&session, id, async { panic!("an uncertain message cannot be written again") }).await.is_err());
-        crate::store::delete_session(&session).await.unwrap();
+        crate::store::remove_session_fixture(&session).await.unwrap();
     }
 
     #[cfg(all(unix, any(feature = "desktop", feature = "serve")))]
@@ -6746,7 +6818,7 @@ mod tests {
             assert!(crate::cloud_pause::receipt(session, plain_id).await.unwrap().is_some());
             tokio::fs::remove_file(image).await.unwrap();
             tokio::fs::remove_file(text).await.unwrap();
-            crate::store::delete_session(session).await.unwrap();
+            crate::store::remove_session_fixture(session).await.unwrap();
         }
     }
 
@@ -6787,7 +6859,7 @@ mod tests {
         set_session_status(&item.session_id, SessionStatus::InProgress).await.unwrap();
         assert!(crate::store::reset_in_progress_sessions().await.unwrap().is_empty());
         assert_eq!(get_session_index_item(&item.session_id).await.unwrap().unwrap().finished, Some(true));
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6847,7 +6919,7 @@ mod tests {
         assert!(prompt.contains("<message>\nFirst follow-up\n</message>\n\n<message>\nSecond follow-up\n</message>"), "{prompt}");
         assert!(!prompt.contains("Previous batch"), "{prompt}");
         assert_eq!(prompt.matches("<message>").count(), 2, "{prompt}");
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6931,7 +7003,7 @@ mod tests {
             let persisted = get_session_index_item(&item.session_id).await.unwrap().unwrap();
             assert_ne!(persisted.status, SessionStatus::InProgress, "{harness:?}");
             assert_eq!(persisted.finished, Some(!complete), "{harness:?}");
-            crate::store::delete_session(&item.session_id).await.unwrap();
+            crate::store::remove_session_fixture(&item.session_id).await.unwrap();
         }
     }
 
@@ -7050,7 +7122,7 @@ mod tests {
         assert_eq!(persisted.finished, Some(true));
         let resume = crate::restart::prompt(&persisted, &cut).await;
         assert!(!resume.contains("dropped message"), "{resume}");
-        crate::store::delete_session(&item.session_id).await.unwrap();
+        crate::store::remove_session_fixture(&item.session_id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -7089,7 +7161,7 @@ mod tests {
             assert!(!prompt.contains("Canceled batch"), "{harness:?}: {prompt}");
             assert!(!prompt.contains("Later request"), "{harness:?}: {prompt}");
             assert_eq!(prompt.contains("Original request"), harness == Harness::Fx && !previous_closed, "{prompt}");
-            crate::store::delete_session(&item.session_id).await.unwrap();
+            crate::store::remove_session_fixture(&item.session_id).await.unwrap();
         }
     }
 

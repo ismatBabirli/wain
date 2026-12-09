@@ -457,6 +457,71 @@ describe("your boat", { skip }, () => {
     assert.equal(await connection(), undefined);
   });
 
+  test("pending retirement keeps the original Boat identity until the provider confirms removal", async () => {
+    const { id, p } = await running();
+    await account.removeBoat(cloud, USER, { machines: "keep" });
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), { leftOnBoat: true });
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), { leftOnBoat: true });
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "left_on_boat" });
+    assert.equal((await row(id)).providerId, p);
+
+    await account.saveBoatKey(cloud, USER, { key: OTHER_KEY });
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "left_on_boat" });
+    await account.saveBoatKey(cloud, USER, { key: KEY });
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "left_on_boat" });
+    assert.ok(boat.sandboxes.has(p));
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), {});
+    assert.equal(boat.sandboxes.has(p), false);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+  });
+
+  test("retirement reconciles a vanished provider machine without needing its owner", async () => {
+    const { id, p } = await running();
+    boat.sandboxes.delete(p);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+    assert.deepEqual([(await row(id)).state, (await row(id)).providerId], ["deleted", null]);
+    await assert.rejects(plane.machineRetirement(cloud, OTHER_USER, id), refused("not_found"));
+  });
+
+  test("retirement, sweep and wake keep a present sandbox with missing labels unresolved", async () => {
+    const { id, p } = await running();
+    delete boat.sandboxes.get(p).labels.wain;
+
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "unverified" });
+    await assert.rejects(plane.deleteMachine(cloud, USER, id), refused("provider_unverified"));
+    await cloudMod.sweep(cloud, USER);
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), refused("provider_unverified"));
+    assert.equal((await row(id)).providerId, p);
+    assert.ok(boat.sandboxes.has(p));
+
+    boat.sandboxes.delete(p);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+    assert.deepEqual([(await row(id)).state, (await row(id)).providerId], ["deleted", null]);
+  });
+
+  test("Boat disconnect with Delete retains an unverified sandbox and its connection", async () => {
+    const { id, p } = await running();
+    delete boat.sandboxes.get(p).labels.wain;
+
+    await assert.rejects(account.removeBoat(cloud, USER, { machines: "delete" }), refused("boat_unreachable"));
+    assert.equal((await row(id)).providerId, p);
+    assert.ok(await connection());
+
+    await account.removeBoat(cloud, USER, { machines: "keep" });
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), { leftOnBoat: true });
+    await account.saveBoatKey(cloud, USER, { key: KEY });
+    await assert.rejects(account.removeBoat(cloud, USER, {}), refused("has_tasks"));
+    await assert.rejects(account.removeBoat(cloud, USER, { machines: "delete" }), refused("boat_unreachable"));
+    assert.deepEqual([(await row(id)).deletedFor, (await row(id)).providerId], ["left_on_boat", p]);
+    assert.ok(await connection());
+    assert.ok(!boat.calls.some((call) => call.method === "DELETE" && call.path.endsWith(`/${p}`)));
+
+    boat.sandboxes.delete(p);
+    assert.deepEqual(await account.removeBoat(cloud, USER, { machines: "delete" }), { boat: null });
+    assert.deepEqual([(await row(id)).deletedFor, (await row(id)).providerId], [null, null]);
+    assert.equal(await connection(), undefined);
+  });
+
   /// Runs Boat's sign-in as a browser would, answering Boat's page the way
   /// the fake is set to, and hands the return to the callback. `onBoat` runs
   /// while the browser is on Boat's page.

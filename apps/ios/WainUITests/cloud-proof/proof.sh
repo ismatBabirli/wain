@@ -65,15 +65,15 @@ case $1 in
     LOG="$R/logs/ios-$(echo "$test" | tr / -)-$2${3:-}.log"
     # A fresh app: no org, skipped notice or pairing left from a pass before.
     xcrun simctl uninstall "$SIM" com.plorigo.wain.ios 2>/dev/null
+    status=0
     env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:$((47301 + offset)) TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       TEST_RUNNER_PROOF="$R" \
       ${SIGN_IN:+TEST_RUNNER_SIGN_IN_GO="$R/sign-in-go"} ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
       ${WAIN_PROOF_DERIVED:+-derivedDataPath "$WAIN_PROOF_DERIVED"} \
-      -only-testing:WainUITests/$test > "$LOG" 2>&1
-    status=$?
-    grep -E "error:|Test Case .*(passed|failed)" "$LOG"
+      -only-testing:WainUITests/$test > "$LOG" 2>&1 || status=$?
+    grep -E "error:|Test Case .*(passed|failed)" "$LOG" || true
     exit "$status" ;;
   android)
     case ${TEST:-} in

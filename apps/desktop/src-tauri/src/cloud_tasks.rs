@@ -192,13 +192,13 @@ async fn place_once(sink: &Sink, p: Place) -> Result<Placed, String> {
     let projects = match cloned.await {
         Ok(projects) => projects,
         Err(e) => {
-            drop_machine(&id, &machine.id).await;
+            drop_machine(&id).await;
             return Err(failed(sink, &p, "clone", "clone", format!("Couldn't clone {}: {e}", p.repo)));
         }
     };
     let name = p.repo.split('/').nth(1).unwrap_or_default();
     let Some(path) = projects.iter().find(|q| q.path.ends_with(&format!("/{name}"))).map(|q| q.path.clone()) else {
-        drop_machine(&id, &machine.id).await;
+        drop_machine(&id).await;
         return Err(failed(sink, &p, "clone", "clone", format!("Couldn't clone {}: the machine didn't list it afterwards.", p.repo)));
     };
     step(sink, &p, "clone", "done", None);
@@ -283,13 +283,9 @@ async fn reach_here(sandbox: &str) -> Result<String, String> {
 }
 
 /// Deletes a machine nothing came of, through the app where it holds it.
-async fn drop_machine(id: &str, sandbox: &str) {
-    if crate::serve::host_call("drop_cloud_machine", json!({ "id": id })).await.is_none() {
-        let _ = cloud::delete(sandbox).await;
-        if let Ok(mut list) = machines::try_load().await {
-            list.retain(|s| s.id != id);
-            let _ = machines::save(&list).await;
-        }
+async fn drop_machine(id: &str) {
+    if let Err(error) = crate::orchestration::elsewhere::drop_spent(id).await {
+        eprintln!("[wain cloud] could not retire {id}: {error:#}");
     }
 }
 

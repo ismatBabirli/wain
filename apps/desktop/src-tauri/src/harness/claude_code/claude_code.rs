@@ -191,7 +191,7 @@ pub async fn init(
         command.env(no_reply::SILENT_TURN_REMINDER_ENV, "0");
     }
 
-    let mut child = command
+    command
         .args(args)
         .current_dir(cwd)
         // How the CLI knows which session is calling it, which is what links a
@@ -200,8 +200,9 @@ pub async fn init(
         .env("PATH", crate::harness::agent_path(&bin))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = crate::session_processes::spawn_agent(session_id, &mut command)
+        .await
         .context("couldn't start claude")?;
 
     let stdin = Arc::new(Mutex::new(Some(child.stdin.take().context("failed to take stdin")?)));

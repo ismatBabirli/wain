@@ -790,13 +790,16 @@ final class CloudModel {
         let args: [String: JSON] = repo.map { ["repo": .string($0)] } ?? [:]
         let order = ([server].compactMap { $0 } + store.direct.map(\.id)).reduce(into: [UUID]()) { if !$0.contains($1) { $0.append($1) } }
         for id in order {
-            if let read: CloudState = try? await store.call(id, "cloud_state", args, timeout: .seconds(30)), read.signedIn {
+            let read: CloudState? = try? await store.call(id, "cloud_state", args, timeout: .seconds(30))
+            guard !Task.isCancelled else { return }
+            if let read, read.signedIn {
                 server = id
                 state = read
                 await loadBoat(store)
                 return
             }
         }
+        guard !Task.isCancelled else { return }
         server = nil
         state = nil
         boat = nil

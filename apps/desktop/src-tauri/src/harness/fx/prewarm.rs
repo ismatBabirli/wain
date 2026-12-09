@@ -161,7 +161,7 @@ async fn prepare(id: &str, cwd: String, model: &ModelId) -> Result<Prepared> {
         id,
         model.as_deref(),
         false,
-    )?));
+    ).await?));
     let hello = handshake(process.0.as_mut().expect("process is still parked")).await?;
     ensure!(LaunchInputs::read(&bin, &cwd).await? == inputs);
     Ok(Prepared {

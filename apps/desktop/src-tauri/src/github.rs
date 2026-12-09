@@ -1598,9 +1598,15 @@ pub async fn merge_pr(
     let Some(task) = settle else { return Ok(false) };
     // Off the reply: a task on another machine can take a while to settle.
     tokio::spawn(async move {
-        let Some(head) = pr_head(&cwd, number).await else { return };
-        if let Err(e) = crate::orchestration::settle_merged(&task, &head, &sink).await {
-            eprintln!("[merge] could not settle {task}: {e:#}");
+        let result = match pr_head_read(&cwd, number).await {
+            Ok(Some(head)) => crate::orchestration::settle_merged(&task, &head, &sink).await.map_err(|error| format!("{error:#}")),
+            Ok(None) => Err("Could not verify the pull request's head branch.".into()),
+            Err(error) => Err(error),
+        };
+        if let Err(message) = result {
+            eprintln!("[merge] could not settle {task}: {message}");
+            // The bot reports the failure, but only the task's owner can publish its session row.
+            sink.emit("merge_settlement_failed", &serde_json::json!({ "taskId": task, "message": message })).ok();
         }
     });
     Ok(true)
