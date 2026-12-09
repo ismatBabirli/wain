@@ -34,6 +34,8 @@ import com.wainhq.wain.wire.get
 import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.wire.sentFrom
 import com.wainhq.wain.wire.str
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -198,11 +200,13 @@ suspend fun Store.refreshCloud(repo: String?) {
     val order = (listOfNotNull(cloud.server) + direct.map { it.id }).distinct()
     for (id in order) {
         val read = runCatching { decodeOrNull<CloudState>(call(id, "cloud_state", jsonOf("repo" to repo), 30_000)) }.getOrNull()
+        currentCoroutineContext().ensureActive()
         if (read?.signedIn == true) {
             cloud.found(id, read)
             return loadBoat()
         }
     }
+    currentCoroutineContext().ensureActive()
     cloud.found(null, null)
 }
 

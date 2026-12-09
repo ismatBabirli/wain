@@ -2702,7 +2702,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_project_reveal(org: String, id: String, name: String) => crate::cloud_settings::reveal_env(org, id, name).await;
         cloud_project_build(org: String, id: String) => crate::cloud_settings::build_project(org, id).await;
         cloud_project_cancel(org: String, id: String) => crate::cloud_settings::cancel_build(org, id).await;
-        cloud_repo_projects(repo: String) => crate::cloud_settings::repo_projects(repo).await;
+        cloud_repo_projects(repo: String, check_push: Option<bool>) => crate::cloud_settings::repo_projects(repo, check_push).await;
         // Your accounts (#257): the reader's own keys for Cloud's agents.
         cloud_accounts() => crate::cloud_settings::accounts().await;
         cloud_account_save(provider: String, key: String) => crate::cloud_settings::save_account(provider, key).await;

@@ -62,6 +62,7 @@ final class CloudProjectsTests: XCTestCase {
         wain.tap()
         XCTAssertTrue(text(app, "Only someone who can push to plorigo/wain can change its setup, build its base or see its values.")
             .waitForExistence(timeout: 20), "no read-only line")
+        XCTAssertTrue(text(app, "Ask a repository maintainer for push access.").exists)
         XCTAssertFalse(app.buttons["baseBuild"].exists, "a reader who can't push can build")
         XCTAssertFalse(app.buttons["Show value of STRIPE_SECRET_KEY"].exists, "a reader who can't push can reveal")
         snap(app, "read-only")
@@ -69,6 +70,7 @@ final class CloudProjectsTests: XCTestCase {
     }
 
     func testNoBaseNotice() throws {
+        continueAfterFailure = false
         let app = try paired()
         scenario(["noBase": true])
         app.buttons["newTask"].firstMatch.tap()
@@ -76,7 +78,9 @@ final class CloudProjectsTests: XCTestCase {
         let field = app.composer
         XCTAssertTrue(field.waitForExistence(timeout: 20))
         field.tap()
-        field.typeText("Fix the login redirect loop and open a PR.")
+        dismissKeyboardTip(app)
+        let draft = "Fix the login redirect loop and open a PR."
+        field.typeText(draft)
         app.buttons["row.Machine"].tap()
         let cloud = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Cloud'")).matching(NSPredicate(format: "elementType IN %@",
             [XCUIElement.ElementType.button, .switch].map(\.rawValue))).firstMatch
@@ -87,24 +91,97 @@ final class CloudProjectsTests: XCTestCase {
         XCTAssertTrue(wain.waitForExistence(timeout: 30), "no repos by organization")
         wain.tap()
         XCTAssertTrue(app.buttons["baseSetUp"].waitForExistence(timeout: 20), "no notice for a repo with no base")
-        XCTAssertEqual(app.buttons["startTask"].label, "Start anyway")
+        XCTAssertEqual(app.buttons["baseSetUp"].label, "Build base")
+        XCTAssertEqual(app.buttons["baseSkip"].label, "Don't ask for this project")
+        XCTAssertEqual(app.buttons["startTask"].label, "Start without a base")
         if env["TEXT"] == "large" {
-            // At this size the notice sits below the picks.
-            app.swipeUp(velocity: .slow)
+            let build = app.buttons["baseSetUp"]
+            let skip = app.buttons["baseSkip"]
+            let start = app.buttons["startTask"]
+            reveal(app, build)
+            XCTAssertTrue(build.isHittable)
+            for action in [build, skip, start] { XCTAssertGreaterThanOrEqual(action.frame.height, 44) }
             snap(app, "notice")
             return
         }
+        reveal(app, app.buttons["baseSetUp"])
         snap(app, "notice")
 
-        // Set up opens the repo's project in the sheet, and back again the notice is asked afresh.
+        XCTAssertTrue(text(app, "Set up once so future Cloud sessions start with dependencies installed.").exists)
+        XCTAssertTrue(text(app, "A base is optional. Without one, the task installs dependencies as it runs.").exists)
+        reveal(app, app.buttons["baseSetUp"])
         app.buttons["baseSetUp"].tap()
-        XCTAssertTrue(app.buttons["baseBuild"].waitForExistence(timeout: 20), "Set up opened no project")
+        XCTAssertTrue(app.buttons["baseBuild"].waitForExistence(timeout: 20), "Build base opened no project")
         XCTAssertEqual(app.buttons["baseBuild"].label, "Build base")
+        XCTAssertTrue(text(app, "Not built").exists, "New task's button started a build")
+        snap(app, "notice-setup")
+
+        scenario(["noBase": true, "readOnly": true])
+        app.buttons["baseBuild"].tap()
+        XCTAssertTrue(text(app, "Ask a repository maintainer for push access.").waitForExistence(timeout: 20))
+        XCTAssertFalse(app.buttons["baseBuild"].exists)
+        snap(app, "notice-read-only")
         back(app)
+        XCTAssertTrue(app.buttons["Choose another project"].waitForExistence(timeout: 15))
+        XCTAssertTrue(text(app, "Push access required").exists)
+        XCTAssertFalse(app.buttons["startTask"].exists)
+        XCTAssertEqual(field.value as? String, draft)
+        snap(app, "notice-denied")
+
+        scenario(["noBase": true])
+        reveal(app, app.buttons["Choose another project"])
+        app.buttons["Choose another project"].tap()
+        XCTAssertTrue(wain.waitForExistence(timeout: 10), "Choose another project did not open the existing picker")
+        wain.tap()
+        XCTAssertTrue(app.buttons["baseSetUp"].waitForExistence(timeout: 15), "Permission recovery did not restore the notice")
+        XCTAssertEqual(field.value as? String, draft)
+        reveal(app, app.buttons["baseSetUp"])
+        app.buttons["baseSetUp"].tap()
+        XCTAssertTrue(app.buttons["baseBuild"].waitForExistence(timeout: 15))
+        app.buttons["baseBuild"].tap()
+        XCTAssertTrue(app.buttons["baseCancel"].waitForExistence(timeout: 15), "Project page's Build base did not start the fixture build")
+        snap(app, "notice-building")
+        back(app)
+        XCTAssertTrue(app.buttons["baseSkip"].waitForExistence(timeout: 15))
+
+        reveal(app, app.buttons["baseSkip"])
         app.buttons["baseSkip"].tap()
-        XCTAssertTrue(app.buttons["baseSetUp"].waitForNonExistence(timeout: 5), "Don't ask left the notice up")
+        XCTAssertTrue(app.buttons["baseSetUp"].waitForNonExistence(timeout: 5))
         XCTAssertEqual(app.buttons["startTask"].label, "Start task")
-        scenario([:])
+        app.buttons["row.Project"].tap()
+        app.buttons["cloudRepo.plorigo/site"].tap()
+        XCTAssertTrue(text(app, "plorigo/site has no base yet.").waitForExistence(timeout: 15))
+        app.buttons["row.Project"].tap()
+        wain.tap()
+        XCTAssertTrue(app.buttons["startTask"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.buttons["startTask"].label, "Start task")
+        XCTAssertFalse(app.buttons["baseSetUp"].exists, "Returning to the opted-out repo showed the notice")
+
+        app.buttons["row.Project"].tap()
+        app.buttons["cloudRepo.plorigo/site"].tap()
+        XCTAssertTrue(app.buttons["baseSetUp"].waitForExistence(timeout: 15))
+        scenario(["noBase": true, "readOnly": true])
+        app.buttons["startTask"].tap()
+        XCTAssertTrue(app.buttons["Choose another project"].waitForExistence(timeout: 15))
+        XCTAssertEqual(field.value as? String, draft)
+
+        scenario(["noBase": true, "recordStart": true, "place": "busy", "holds": ["plorigo/site": ["o1", "o2"]]])
+        reveal(app, app.buttons["Choose another project"])
+        app.buttons["Choose another project"].tap()
+        wain.tap()
+        app.buttons["row.Project"].tap()
+        app.buttons["cloudRepo.plorigo/site"].tap()
+        XCTAssertTrue(app.buttons["baseSetUp"].waitForExistence(timeout: 15))
+        app.buttons["startTask"].tap()
+        let chatale = app.buttons["payer.Chatale AI"]
+        XCTAssertTrue(chatale.waitForExistence(timeout: 15), "The new repo did not offer its own payer")
+        chatale.tap()
+        XCTAssertTrue(app.buttons["Retry"].waitForExistence(timeout: 20), "Start did not reach the disposable fixture")
+        if let proof = env["PROOF"] {
+            let data = try Data(contentsOf: URL(fileURLWithPath: proof).appendingPathComponent("start-request.json"))
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: data) as? [String: String],
+                           ["repo": "plorigo/site", "org": "org_chatale4", "task": draft])
+        }
     }
 
     // MARK: Steps
@@ -156,6 +233,23 @@ final class CloudProjectsTests: XCTestCase {
 
     private func back(_ app: XCUIApplication) {
         app.navigationBars.buttons.element(boundBy: 0).tap()
+    }
+
+    private func dismissKeyboardTip(_ app: XCUIApplication) {
+        let tip = app.buttons["Continue"].firstMatch
+        if tip.exists { tip.tap() }
+    }
+
+    private func reveal(_ app: XCUIApplication, _ action: XCUIElement) {
+        let keyboard = app.keyboards.firstMatch
+        for _ in 0..<3 {
+            dismissKeyboardTip(app)
+            if action.isHittable && (!keyboard.exists || action.frame.maxY < keyboard.frame.minY) { break }
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.53))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.24))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+        dismissKeyboardTip(app)
     }
 
     private func text(_ app: XCUIApplication, _ label: String) -> XCUIElement {

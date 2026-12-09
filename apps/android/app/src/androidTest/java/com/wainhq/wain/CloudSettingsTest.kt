@@ -5,6 +5,12 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -13,6 +19,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.net.ConnState
+import com.wainhq.wain.ui.BaseNoticeCard
 import com.wainhq.wain.ui.LocalStore
 import com.wainhq.wain.ui.SettingsScreen
 import com.wainhq.wain.ui.TranscriptScreen
@@ -44,6 +51,26 @@ class CloudSettingsTest {
 
     private val args = InstrumentationRegistry.getArguments()
     private val main = InstrumentationRegistry.getInstrumentation()
+
+    @Test fun baseNoticeNamesAndSetupHint() {
+        var denied by mutableStateOf(false)
+        rule.setContent {
+            WainTheme {
+                BaseNoticeCard("plorigo/wain", denied, true, { denied = true }, {}, {})
+            }
+        }
+        rule.onNode(hasText("plorigo/wain has no base yet.")).assert(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+        )
+        val build = rule.onNode(hasText("Build base") and hasClickAction())
+        build.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        assertEquals("Opens Cloud project setup.", build.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        rule.onNode(hasText("Don't ask for this project") and hasClickAction()).assertExists()
+        build.performClick()
+        rule.onNode(hasText("Push access required")).assertExists()
+        rule.onNode(hasText("Choose another project") and hasClickAction()).assertExists()
+        build.assertDoesNotExist()
+    }
 
     @Test fun cloudScreens() {
         val token = args.getString("wainToken")

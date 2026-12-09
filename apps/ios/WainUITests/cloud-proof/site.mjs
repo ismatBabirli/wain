@@ -9,6 +9,7 @@ import { execFile } from "node:child_process";
 
 const PORT = 47310;
 const DIR = (process.env.WAIN_PROOF ?? "/tmp/wain-cloud-proof") + "/";
+const noPush = [409, { error: "github", reason: "no_push", message: "The fixture reader can’t push to this repository." }];
 const scenario = () => {
   try { return JSON.parse(fs.readFileSync(DIR + "scenario.json", "utf8")); } catch { return {}; }
 };
@@ -271,7 +272,7 @@ const PROJECTS = {
   ]), state: "failed" },
 };
 // `noBase` in the scenario takes plorigo/wain's base away, for New task's notice.
-const stateOf = (p, s) => (s.noBase && p.id === "p_wain" ? "not_built" : p.state);
+const stateOf = (p, s) => (s.noBase && p.id === "p_wain" && ["ready", "out_of_date"].includes(p.state) ? "not_built" : p.state);
 function build(p) {
   const started = new Date(Date.now() - 190_000).toISOString();
   if (p.state === "building") return { id: "b_site", status: "building", saving: false, at: 2, reason: null, commit: null, startedBy: null,
@@ -308,6 +309,7 @@ function projectRoute(req, s, org, rest, body) {
   const mine = Object.values(PROJECTS).filter((p) => ID[p.org] === org);
   if (rest === "" && req.method === "GET") return [200, { projects: mine.map((p) => row({ ...p, state: stateOf(p, s) })) }];
   if (rest === "" && req.method === "POST") {
+    if (s.readOnly) return noPush;
     const repo = JSON.parse(body || "{}").repo;
     const id = "p_" + repo.split("/")[1].replace(/\W/g, "");
     PROJECTS[id] ??= { id, org: SHORT[org], ...setup(repo, [{ name: "web", path: ".", build: "pnpm build", test: "pnpm test", enabled: true }]), state: "not_built" };
@@ -319,7 +321,7 @@ function projectRoute(req, s, org, rest, body) {
   const tail = m[2] ?? "";
   const edit = !(s.readOnly ?? false);
   if (tail === "" && req.method === "GET") return [200, { project: view(p, s) }];
-  if (!edit) return [403, { error: "Only someone who can push to the repo can change its setup." }];
+  if (!edit) return noPush;
   if (tail === "" && req.method === "PATCH") {
     const changes = JSON.parse(body || "{}");
     if (changes.env) { p.env = changes.env.map(({ name }) => ({ name })); for (const e of changes.env) if (e.value !== undefined) VALUES[e.name] = e.value; }
@@ -405,7 +407,8 @@ function answer(req, body) {
   if (path === "/api/app/cloud/projects") {
     const repo = (url.searchParams.get("repo") ?? "").toLowerCase();
     const held = repoState(s, repo)?.orgIds ?? [];
-    return [200, { repo, orgs: held.map((id) => {
+    const canPush = url.searchParams.get("checkPush") === "1" && !s.pushLookupUnavailable ? !s.readOnly : undefined;
+    return [200, { repo, canPush, orgs: held.map((id) => {
       const p = Object.values(PROJECTS).find((x) => ID[x.org] === id && x.repo === repo);
       const state = p && stateOf(p, s);
       return { id, name: { [ID.o1]: "Plorigo", [ID.o2]: "Chatale AI", [ID.o3]: "Side Projects" }[id],
@@ -442,6 +445,11 @@ function answer(req, body) {
   if (m && req.method === "GET") return SHORT[m[1]] === "o1" ? [200, orgBots(s)] : [200, { defaultSize: "4cpu-8gb", manage: true, bots: [] }];
   if (m && req.method === "PUT") { botSize = JSON.parse(body || "{}").defaultSize ?? botSize; return [200, {}]; }
   if (path === "/api/app/cloud/machines" && req.method === "POST") {
+    if (s.readOnly) return noPush;
+    if (s.recordStart) {
+      const { repo, org, task } = JSON.parse(body || "{}");
+      fs.writeFileSync(DIR + "start-request.json", JSON.stringify({ repo, org, task }));
+    }
     if (s.place === "busy") return [503, {}];
     placed = true;
     return [200, { machine: { id: "c3", state: "starting", url: null } }];
