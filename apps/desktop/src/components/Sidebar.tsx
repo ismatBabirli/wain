@@ -3336,7 +3336,7 @@ function AttachBotName({ target: { bot, where } }: { target: AttachTarget }) {
 }
 
 /// Connector geometry, in px from the row's left edge. `RAIL_X` sits just
-/// inside the unread rail's own 8px slot, `STEP` is one level of nesting, and
+/// inside the asking rail's own 8px slot, `STEP` is one level of nesting, and
 /// `ELBOW` is how far the horizontal reaches before the title starts.
 const RAIL_X = 12;
 const STEP = 12;
@@ -3677,7 +3677,7 @@ function SessionRow({
           // moment these controls landed. `min-h` keeps the height when they're
           // the only thing not rendered — an empty row still matches a populated
           // one.
-          // No left padding and no `gap`: the unread rail's own 8px slot is the
+          // No left padding and no `gap`: the asking rail's own 8px slot is the
           // indent that padding used to provide, so the title sits exactly where
           // it always did and the rail can still touch the row's edge. The one
           // gap that remains — title to hover controls — is `pl-2` on that slot.
@@ -3693,10 +3693,11 @@ function SessionRow({
             : "text-sidebar-foreground hover:bg-sidebar-accent/50 data-[state=open]:bg-sidebar-accent/50",
         )}
       >
-        {/* Both marks share a slot so they can change without moving the title. */}
+        {/* The asking mark's slot, held for every row so the title never moves
+            when it comes and goes. Unread used to sit here too; it lives on the
+            trailing check now, green while unread (#426). */}
         <span aria-hidden className="flex w-2 shrink-0 flex-col items-center justify-center gap-0.5 self-stretch">
           {asking && <span className="h-2.5 w-0.5 rounded-[1px] bg-accent-command" />}
-          {unread && <span className="size-1.5 rounded-full bg-accent-add" />}
         </span>
 
         {/* The lineage, drawn as rails: this row elbows onto its parent's, and
@@ -3827,7 +3828,13 @@ function SessionRow({
             and the title's tail. Sharing a cell sized it to the buttons on
             every row, cutting each title for controls only one row shows. */}
         <div className="flex shrink-0 items-center gap-1 self-stretch pl-2 text-ui">
-          {finished && <CircleCheck aria-hidden className="size-4 text-muted-foreground" strokeWidth={1.8} />}
+          {(finished || unread) && (
+            <CircleCheck
+              aria-hidden
+              className={cn("size-4", unread ? "text-accent-add" : "text-muted-foreground")}
+              strokeWidth={1.8}
+            />
+          )}
           <span
             className={cn(
               "pointer-events-none relative flex items-center whitespace-nowrap text-ui text-muted-foreground transition-opacity duration-150",
