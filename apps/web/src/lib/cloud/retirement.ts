@@ -36,22 +36,17 @@ export async function claimRetirement(provider: Provider, row: Row, deletedFor: 
   if (row.state === "awake" && !row.providerId) throw retirementBusy();
   const saved = row.saved;
   const pendingSnapshot = saved?.snapshot && !saved.ready && !saved.cleanupSnapshotIds ? saved.snapshot : null;
-  if (saved && pendingSnapshot) {
-    if (!boundSnapshotAttempt(row.id, saved)) {
-      throw new Refused(409, "retirement_snapshot_unverified", "The original Cloud snapshot attempt could not be verified.");
-    }
-    const state = await provider.snapshotState(pendingSnapshot);
-    if (state !== "ready" && state !== "failed") throw retirementBusy();
+  if (saved && pendingSnapshot && !boundSnapshotAttempt(row.id, saved)) {
+    throw new Refused(409, "retirement_snapshot_unverified", "The original Cloud snapshot attempt could not be verified.");
   }
-  const currentIds = saved?.cleanupSnapshotIds ?? saved?.snapshotIds ?? (saved?.snapshot ? await provider.snapshotIds(saved.snapshot) : []);
-  if (pendingSnapshot && !currentIds.length) throw retirementBusy();
-  const snapshotIds = [...new Set([...currentIds, ...(saved?.obsoleteSnapshotIds ?? [])])];
+  const currentIds = pendingSnapshot ? null : saved?.cleanupSnapshotIds ?? saved?.snapshotIds ??
+    (saved?.snapshot ? await provider.snapshotIds(saved.snapshot) : []);
   const claim = {
     ticket: crypto.randomUUID(),
     providerId: row.providerId,
     saved: row.saved,
     state: row.state,
-    snapshotIds,
+    snapshotIds: currentIds && [...new Set([...currentIds, ...(saved?.obsoleteSnapshotIds ?? [])])],
     deletedFor,
   };
   const { rows } = await pool.query<Row>(
@@ -71,9 +66,41 @@ export async function claimRetirement(provider: Provider, row: Row, deletedFor: 
 const claimedRow = `id = $1 and xmin::text = $2 and retirement->>'ticket' = $3
   and state = $4 and "providerId" is not distinct from $5 and saved is not distinct from $6::jsonb`;
 
+const claimArgs = (row: Row, claim: RetirementClaim) =>
+  [row.id, row.revision, claim.ticket, claim.state, claim.providerId, claim.saved];
+
+async function bindPendingSnapshot(provider: Provider, row: Row, claim: RetirementClaim, retryMissing: boolean) {
+  const saved = claim.saved;
+  const request = saved && boundSnapshotAttempt(row.id, saved);
+  if (!request || !saved?.snapshot) return;
+  const args = claimArgs(row, claim);
+  const stillClaimed = async () => (await pool.query(`select 1 from cloud_machine where ${claimedRow}`, args)).rowCount;
+  if (!await stillClaimed()) return;
+
+  const state = await provider.snapshotState(saved.snapshot);
+  if (state !== "ready" && state !== "failed") {
+    const id = claim.providerId ?? saved.previousProviderId;
+    if (retryMissing && state === null && id) {
+      const owner = await provider.lookup(id);
+      if (owner.kind === "managed" && await stillClaimed()) await provider.snapshot(owner.machine, saved.snapshot, request);
+    }
+    return;
+  }
+  const currentIds = await provider.snapshotIds(saved.snapshot);
+  if (!currentIds.length) return;
+  const ids = [...new Set([...currentIds, ...(saved.obsoleteSnapshotIds ?? [])])];
+  const { rows: [bound] } = await pool.query<Row>(
+    `update cloud_machine c set retirement = jsonb_set(retirement, '{snapshotIds}', to_jsonb($7::text[]))
+       where ${claimedRow} returning ${ROW_C}`,
+    [...args, ids],
+  );
+  return bound;
+}
+
 async function finishResources(provider: Provider, row: Row, claim: RetirementClaim): Promise<boolean> {
+  if (!claim.snapshotIds) return false;
   if (claim.saved?.snapshot && !claim.saved.ready && !boundSnapshotAttempt(row.id, claim.saved)) return false;
-  const args = [row.id, row.revision, claim.ticket, claim.state, claim.providerId, claim.saved];
+  const args = claimArgs(row, claim);
   const check = () => pool.query(`select 1 from cloud_machine where ${claimedRow}`, args);
   if (!(await check()).rowCount) return false;
 
@@ -153,13 +180,18 @@ async function finishChildren(cloud: Cloud, parent: Row, claim: RetirementClaim)
 const finishing = new Set<string>();
 
 /// Replays exact captured resources and retains unfinished children after the owner is gone.
-export async function finishRetirement(cloud: Cloud, provider: Provider | null, row: Row): Promise<boolean> {
+export async function finishRetirement(cloud: Cloud, provider: Provider | null, row: Row, retryMissing = false): Promise<boolean> {
   if (!row.retirement || finishing.has(row.id)) return false;
   finishing.add(row.id);
   try {
-    const prepared = row.kind === "bot" && !row.retirement.cascade ? await prepareCascade(row, row.retirement) : row;
-    const claim = prepared?.retirement;
+    let prepared = row.kind === "bot" && !row.retirement.cascade ? await prepareCascade(row, row.retirement) : row;
+    let claim = prepared?.retirement;
     if (!prepared || !claim) return false;
+    if (provider && claim.snapshotIds === null) {
+      prepared = await bindPendingSnapshot(provider, prepared, claim, retryMissing);
+      claim = prepared?.retirement;
+      if (!prepared || !claim) return false;
+    }
     if (!claim.ownerFinished && (!provider || !await finishResources(provider, prepared, claim))) return false;
     await finishChildren(cloud, prepared, claim);
     return true;
@@ -195,7 +227,7 @@ export async function sweepRetirements(cloud: Cloud, userId?: string) {
   for (const row of rows) {
     try {
       const provider = row.retirement?.ownerFinished ? null : await reachable(cloud, row);
-      await finishRetirement(cloud, provider, row);
+      await finishRetirement(cloud, provider, row, true);
     } catch (e) {
       console.error(`cloud ${row.id}: retirement is still pending:`, e);
     }

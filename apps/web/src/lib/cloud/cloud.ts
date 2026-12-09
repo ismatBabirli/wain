@@ -101,7 +101,7 @@ export type RetirementClaim = {
   providerId: string | null;
   saved: Saved;
   state: Row["state"];
-  snapshotIds: string[];
+  snapshotIds: string[] | null;
   runId: string | null;
   deletedFor: "lapsed" | null;
   cascade?: { id: string; providerId: string | null; snapshot: string | null }[];
@@ -205,6 +205,35 @@ export async function reconcileWokenSnapshot(provider: Provider, row: Row, machi
   }
   for (const id of ids) await provider.deleteSnapshotById(id);
   await updateSaved(row, retainedLegacySave(saved));
+}
+
+/// A missing machine still has a recoverable disk if its exact save finishes.
+export async function reconcileMissingMachine(provider: Provider, row: Row) {
+  let saved = row.saved;
+  if (saved?.snapshot && !saved.ready && !saved.discard && boundSnapshotAttempt(row.id, saved)) {
+    const state = await provider.snapshotState(saved.snapshot);
+    if (state !== "ready" && state !== "failed") return;
+    if (state === "ready") {
+      const snapshotIds = await provider.snapshotIds(saved.snapshot);
+      if (!snapshotIds.length) return;
+      saved = { ...saved, ready: true, snapshotIds };
+    }
+  }
+  if (saved && row.providerId) saved = { ...saved, previousProviderId: row.providerId };
+  const state = saved?.ready && !saved.discard ? "saved" : "deleted";
+  const { rows: [current] } = await pool.query<Row>(
+    `with missing as (
+        update cloud_machine c set state = $2, "providerId" = null, saved = $5, "updatedAt" = now()
+          where id = $1 and state = $3 and "providerId" is not distinct from $4
+            and saved is not distinct from $6::jsonb and retirement is null returning ${ROW_C}
+      ), closed as (
+        update machine_run set "endedAt" = greatest("startedAt", coalesce("lastSeenAt", "startedAt"))
+          where "machineId" in (select id from missing) and "endedAt" is null
+      )
+      select * from missing`,
+    [row.id, state, row.state, row.providerId, saved, row.saved],
+  );
+  return current;
 }
 
 /// "31 Jan", as the lines about a deletion name the day.
@@ -488,20 +517,14 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     if (result.kind === "managed") m = result.machine;
   }
   if (!m && row.providerId) {
-    console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
-    const saved = row.saved && { ...row.saved, previousProviderId: row.providerId };
-    const { rowCount } = await pool.query(
-      `update cloud_machine set state = $2, "providerId" = null, saved = $5, "updatedAt" = now()
-        where id = $1 and state = $3 and "providerId" = $4 and saved is not distinct from $6::jsonb and retirement is null`,
-      [row.id, row.saved?.ready && !row.saved.discard ? "saved" : "deleted", row.state, row.providerId, saved, row.saved],
-    );
-    if (rowCount) await closeRun(row.id, true);
+    const current = await reconcileMissingMachine(provider, row);
+    if (current) console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
     return;
   }
   if (!m) return;
   const idleFor = row.idleSince ? (now - row.idleSince.getTime()) / 1000 : 0;
   const idleSave = row.host === "cloud" && row.kind === "task" && !row.resumeTurn && idleFor >= SAVE_AFTER;
-  if (row.saved?.discard || (row.state === "awake" && row.saved?.snapshot && !row.saved.ready && m.state === "running")) {
+  if (row.saved?.discard) {
     const retryMissing = m.state === "running" || (row.state === "paused" && idleSave);
     await reconcileWokenSnapshot(provider, row, m, retryMissing).catch((e) => console.error(`cloud ${row.id}: snapshot cleanup still pending:`, e));
     if (row.state === "paused") return;

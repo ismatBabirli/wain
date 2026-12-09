@@ -127,7 +127,7 @@ async function locked<T>(orgId: string, work: (q: PoolClient) => Promise<T>): Pr
 /// runs only on a plan that takes bots; or one build of a project's base
 /// (#259), whose machine is no `cloud_machine`.
 export type RunStart = { userId: string | null; size: MachineId } & (
-  | { machineId: string; from?: "paused" | "saved"; bot?: boolean; replacingProvider?: boolean; wakeProviderId?: string }
+  | { machineId: string; from?: "paused" | "saved"; bot?: boolean; replacingProvider?: boolean; wakeProviderId?: string | null }
   | { buildId: string }
 );
 
@@ -159,11 +159,10 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
     if ("machineId" in run) {
       // A restore with no new provider ID yet cannot be claimed for retirement.
       const claimed = await q.query(
-        `update cloud_machine set state = 'awake', "providerId" = case when $3 then null else "providerId" end,
-            saved = case when $4::text is not null and saved->>'snapshot' is not null and saved->'ready' is distinct from 'true'::jsonb
-                         then saved || '{"discard":true}'::jsonb else saved end, "updatedAt" = now()
-          where id = $1 and state = $2 and retirement is null and ($4::text is null or "providerId" = $4)`,
-        [run.machineId, run.from ?? "awake", run.replacingProvider === true, run.wakeProviderId ?? null],
+        `update cloud_machine set state = 'awake', "providerId" = case when $3 then null else "providerId" end, "updatedAt" = now()
+          where id = $1 and state = $2 and retirement is null
+            and (not $4::boolean or "providerId" is not distinct from $5)`,
+        [run.machineId, run.from ?? "awake", run.replacingProvider === true, run.wakeProviderId !== undefined, run.wakeProviderId ?? null],
       );
       if (!claimed.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
     }

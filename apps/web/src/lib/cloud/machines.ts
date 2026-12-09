@@ -15,6 +15,7 @@ import {
   ROW_C,
   type Row,
   reachable,
+  reconcileMissingMachine,
   reconcileWokenSnapshot,
   serveToken,
   shortDay,
@@ -604,16 +605,19 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     if (!row.providerId) return view({ state: "starting", url: null });
     if (m && (m.state === "running" || m.state === "starting")) return view(m);
   }
-  const image = row.saved?.ready && !row.saved.discard ? row.saved.snapshot : null;
+  let image = row.saved?.ready && !row.saved.discard ? row.saved.snapshot : null;
   if (!m && !image) {
-    await lost(row);
-    throw gone();
+    const current = await reconcileMissingMachine(cloud.provider, row);
+    if (!current) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+    if (current.state !== "saved" || !current.saved?.snapshot) throw gone();
+    row = current;
+    image = current.saved.snapshot;
   }
   const size = isSize(row.size) ? row.size : DEFAULT_MACHINE;
   const from = row.state === "paused" || row.state === "saved" ? row.state : undefined;
   const replacingProvider = !m;
   const run = await admit(cloud.billing, row.organizationId, {
-    machineId: id, userId: row.userId, size, from, replacingProvider, wakeProviderId: m?.id, bot: row.kind === "bot",
+    machineId: id, userId: row.userId, size, from, replacingProvider, wakeProviderId: row.providerId, bot: row.kind === "bot",
   });
   if ((from || replacingProvider) && !run.opened) return view({ state: "starting", url: m?.url ?? null });
   let made: Machine | null = null;
@@ -628,13 +632,14 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     }
     const { rows: [woken] } = await pool.query<Row>(
       `update cloud_machine c set "providerId" = $2, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "wakeAt" = null,
+              saved = case when not $5::boolean and saved->>'snapshot' is not null then saved || '{"discard":true}'::jsonb else saved end,
               routines = nullif(case when routines ? 'skipped' and not (routines -> 'skipped' ? 'until')
                                      then jsonb_set(routines - 'waiting', '{skipped,until}', to_jsonb($3::text))
                                      else routines - 'waiting' end, '{}'::jsonb),
               "updatedAt" = now()
         where id = $1 and state = 'awake' and retirement is null and "providerId" is not distinct from $4
         returning ${ROW_C}`,
-      [id, m.id, new Date().toISOString(), replacingProvider ? null : m.id],
+      [id, m.id, new Date().toISOString(), replacingProvider ? null : m.id, replacingProvider],
     );
     // Deleted while it woke.
     if (!woken) throw gone();

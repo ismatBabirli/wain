@@ -58,3 +58,4 @@ The repo is public, so these hold on purpose (set 26 Nov 2026):
 ## The site
 
 - wainhq.com runs on Ismat's Coolify, node 2: project `wainhq.com`, `wain-web` and `wain-postgres`. The runbook is `~/projects/infra/services/wain/README.md`, the scripts `deploy-wain.sh` and `dns-wain.sh`. That repo's `AGENTS.md` rules apply there: ask before anything that changes production.
+- The Cloud snapshot and retirement change in #394 requires a non-overlapping web cutover. Old web code can replace the saved snapshot record and start provider deletion without checking the new retirement claim. Drain old Cloud API requests, cron sweeps and listing-triggered background work, including their outstanding provider calls, before the new web revision uses the shared database. Keep older revisions from serving Cloud after cutover, including during rollback.

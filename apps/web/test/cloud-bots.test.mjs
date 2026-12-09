@@ -576,23 +576,19 @@ describe("cloud bots", { skip }, () => {
       child.id, { snapshot: older, attempt: { request: "older-child-attempt" } },
     ]);
     await db.query(`update cloud_machine set saved = $2 where id = $1`, [other.id, { snapshot: otherSnapshot, ready: true }]);
-    let checked = false;
     cloud.provider = {
       ...fake.provider,
       async snapshotState(name) {
-        if (name !== older) return fake.provider.snapshotState(name);
-        if (checked) return "failed";
-        checked = true;
-        return "saving";
+        return name === older ? "failed" : fake.provider.snapshotState(name);
       },
-      async snapshotIds(name) {
-        if (name === otherSnapshot) throw new Error("fixture interrupts the other child before its claim");
-        return fake.provider.snapshotIds(name);
+      async delete(machine) {
+        if (machine.id === bot.p) throw new Error("fixture interrupts the parent before deletion");
+        return fake.provider.delete(machine);
       },
     };
-    await plane.retireMachine(cloud, await row(bot.id));
+    await assert.rejects(plane.retireMachine(cloud, await row(bot.id)), /interrupts the parent/);
     const parent = (await row(bot.id)).retirement;
-    assert.equal(parent.ownerFinished, true);
+    assert.equal(parent.ownerFinished, undefined);
     assert.deepEqual(parent.cascade, [
       { id: child.id, providerId: original, snapshot: older },
       { id: other.id, providerId: otherOriginal, snapshot: otherSnapshot },
@@ -602,7 +598,6 @@ describe("cloud bots", { skip }, () => {
 
     // Another captured child has a newer provider generation when the parent retries.
     await db.query(`update cloud_machine set state = 'awake', "providerId" = null where id = $1`, [other.id]);
-    checked = false;
     await cloudMod.sweep(cloud, USER);
     const resumed = (await row(child.id)).saved;
     assert.notEqual(resumed.snapshot, older);
