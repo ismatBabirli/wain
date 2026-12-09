@@ -127,7 +127,7 @@ async function locked<T>(orgId: string, work: (q: PoolClient) => Promise<T>): Pr
 /// runs only on a plan that takes bots; or one build of a project's base
 /// (#259), whose machine is no `cloud_machine`.
 export type RunStart = { userId: string | null; size: MachineId } & (
-  | { machineId: string; from?: "paused" | "saved"; bot?: boolean }
+  | { machineId: string; from?: "paused" | "saved"; bot?: boolean; replacingProvider?: boolean }
   | { buildId: string }
 );
 
@@ -150,11 +150,19 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
   const standing = await billing.standing(orgId);
   const [column, of] = "buildId" in run ? ['"buildId"', run.buildId] : ['"machineId"', run.machineId];
   return locked(orgId, async (q) => {
+    if ("machineId" in run) {
+      const row = await q.query(`select id from cloud_machine where id = $1 and state <> 'deleted' and retirement is null for update`, [run.machineId]);
+      if (!row.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+    }
     const open = await q.query<{ id: string }>(`select id from machine_run where ${column} = $1 and "endedAt" is null`, [of]);
     if (open.rows[0]) return { id: open.rows[0].id, opened: false };
-    if ("machineId" in run && run.from) {
-      // Saved or deleted by the sweep or the user since the row was read.
-      const claimed = await q.query(`update cloud_machine set state = 'awake', "updatedAt" = now() where id = $1 and state = $2`, [run.machineId, run.from]);
+    if ("machineId" in run) {
+      // A restore with no new provider ID yet cannot be claimed for retirement.
+      const claimed = await q.query(
+        `update cloud_machine set state = 'awake', "providerId" = case when $3 then null else "providerId" end, "updatedAt" = now()
+          where id = $1 and state = $2 and retirement is null`,
+        [run.machineId, run.from ?? "awake", run.replacingProvider === true],
+      );
       if (!claimed.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
     }
     if (!standing) throw new Refused(402, "no_plan", `${await orgName(q, orgId)} has no Cloud plan or credit.`);
@@ -185,6 +193,9 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
 /// where nothing is open: a paused machine's resize is a wake (`admit`).
 export async function moveRun(orgId: string, run: { machineId: string; userId: string | null; size: MachineId }): Promise<void> {
   await locked(orgId, async (q) => {
+    const row = await q.query(`select id from cloud_machine where id = $1 and state <> 'deleted' and retirement is null for update`, [run.machineId]);
+    if (!row.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+    await q.query(`update cloud_machine set "updatedAt" = now() where id = $1`, [run.machineId]);
     const { rows } = await q.query<{ id: string }>(
       `update machine_run set "endedAt" = greatest("startedAt", now()) where "machineId" = $1 and "endedAt" is null returning id`,
       [run.machineId],

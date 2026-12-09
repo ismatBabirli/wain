@@ -301,6 +301,17 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       }
     },
 
+    async snapshotIds(name) {
+      return (await snapshots()).filter((s) => s.name === name).map((s) => s.id);
+    },
+
+    async deleteSnapshotById(id) {
+      if (!/^(sn|im)_[a-z2-7]+$/.test(id)) throw new ProviderError(409, "invalid_snapshot", "The recorded snapshot could not be verified.");
+      await api("DELETE", `/v1/snapshots/${id}`, undefined, { "X-Confirm-Delete": id }).catch((e) => {
+        if (!(e instanceof ProviderError && e.status === 404)) throw e;
+      });
+    },
+
     async resizeDisk(m, gib) {
       await api("PATCH", `/v1/machines/${m.id}`, { persistentDiskGiB: gib });
     },

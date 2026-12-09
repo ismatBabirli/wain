@@ -250,6 +250,8 @@ export function boatProvider({ apiUrl, credential, plan, background, onRefused, 
       return null;
     },
     async deleteSnapshot() {},
+    async snapshotIds() { return []; },
+    async deleteSnapshotById() { throw new ProviderError(409, "not_saved", NO_SAVE); },
 
     /// Only a base build runs commands on a machine, and bases build on Wain's own.
     async exec() {

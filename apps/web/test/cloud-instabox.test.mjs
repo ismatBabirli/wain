@@ -185,6 +185,17 @@ describe("instabox", () => {
     assert.equal(await h.provider.snapshotState("wain-task-y"), "saving", "saved live");
   });
 
+  test("replaying an exact snapshot delete leaves another snapshot with the same name", async () => {
+    const name = "wain-task-retirement-fixture";
+    const original = h.box.addSnapshot(name);
+    assert.deepEqual(await h.provider.snapshotIds(name), [original.id]);
+    const replacement = h.box.addSnapshot(name);
+    await h.provider.deleteSnapshotById(original.id);
+    await h.provider.deleteSnapshotById(original.id);
+    assert.deepEqual(await h.provider.snapshotIds(name), [replacement.id]);
+    assert.ok(callsTo("DELETE", `/v1/snapshots/${original.id}`).every((call) => call.headers["x-confirm-delete"] === original.id));
+  });
+
   test("exec runs argv with its stdin, out of history, and answers the exit code and output", async () => {
     h.box.onExec((_m, body) => ({ exitCode: 3, stdout: `got ${body.stdin}`, stderr: body.argv.join(" ") }));
     const res = await h.provider.exec(await h.provider.get(made.id), ["sh", "-c", "exit 3"], { stdin: "in", timeoutSeconds: 30 });

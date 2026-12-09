@@ -27,6 +27,7 @@ import { admit, BOTS_NEED_PLAN, botsAllowed, cancelRun, checkOffered, closeRun, 
 import { baseFor, noteProject } from "./projects.ts";
 import { type File, type Machine, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
+import { claimRetirement, finishAbsentRetirement, finishRetirement, retirementBusy } from "./retirement.ts";
 
 /// Wain Cloud as a signed-in user drives it: their machines, a new one for a
 /// task or a bot, waking one, resizing a bot's, deleting one. Every call acts
@@ -500,11 +501,14 @@ async function starterRow(userId: string, id: string): Promise<Row | null> {
 
 /// A machine `userId` may delete: one they started, or any in an org they own
 /// or administer, so a removed member's machines can still be stopped.
-type RetirementRow = Row & { deletedFor: string | null; revision: string };
+type RetirementRow = Row & { deletedFor: string | null; openRunId: string | null };
+const RETIREMENT_ROW = `${ROW_C}, c."deletedFor", (
+  select r.id from machine_run r where r."machineId" = c.id and r."endedAt" is null limit 1
+) as "openRunId"`;
 
 async function deletableRow(userId: string, id: string): Promise<RetirementRow | null> {
   const { rows } = await pool.query<RetirementRow>(
-    `select ${ROW_C}, c."deletedFor", c.xmin::text as revision from cloud_machine c
+    `select ${RETIREMENT_ROW} from cloud_machine c
       where c.id = $1 and (c."userId" = $2 or exists (
         select 1 from member m where m."organizationId" = c."organizationId" and m."userId" = $2 and m.role in ('owner', 'admin')))`,
     [id, userId],
@@ -523,9 +527,13 @@ export async function resumeMachine(cloud: Cloud, userId: string, id: string, or
 }
 
 /// Marks a row's task deleted where its machine is gone, ending any run.
-async function lost(id: string) {
-  await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, "updatedAt" = now() where id = $1`, [id]);
-  await closeRun(id, true);
+async function lost(row: Row) {
+  const { rowCount } = await pool.query(
+    `update cloud_machine set state = 'deleted', "providerId" = null, "updatedAt" = now()
+      where id = $1 and "providerId" is not distinct from $2 and retirement is null`,
+    [row.id, row.providerId],
+  );
+  if (rowCount) await closeRun(row.id, true);
 }
 
 /// [`resumeMachine`] on the user's Boat: the stopped machine started again,
@@ -534,12 +542,13 @@ async function lost(id: string) {
 /// once: each claims the row over the state it read, and a second resume
 /// Boat refuses is answered with the machine the first started.
 async function resumeBoat(cloud: Cloud, row: Row) {
+  if (row.retirement) throw retirementBusy();
   const id = row.id;
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, host: row.host, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   const provider = await providerFor(cloud, row);
   const m = await lookupMachine(provider, row.providerId);
   if (!m) {
-    await lost(id);
+    await lost(row);
     throw gone();
   }
   const up = (x: Machine | null) => x?.state === "running" || x?.state === "starting";
@@ -547,7 +556,7 @@ async function resumeBoat(cloud: Cloud, row: Row) {
   if (from) {
     const { rowCount } = await pool.query(
       `update cloud_machine set state = 'awake', "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "awakeSince" = now(), "updatedAt" = now()
-        where id = $1 and state = $2`,
+        where id = $1 and state = $2 and retirement is null`,
       [id, from],
     );
     if (!rowCount) return view({ state: "starting", url: m.url });
@@ -557,12 +566,12 @@ async function resumeBoat(cloud: Cloud, row: Row) {
     return view(await provider.resume(m));
   } catch (e) {
     if (e instanceof ProviderError && e.code === "snapshot_data_expired") {
-      await lost(id);
+      await lost(row);
       throw new Refused(404, "not_found", "Boat no longer keeps that machine's disk.");
     }
     const now = await provider.get(m.id).catch(() => null);
     if (up(now)) return view(now!);
-    if (from) await pool.query(`update cloud_machine set state = $2, "updatedAt" = now() where id = $1 and state = 'awake'`, [id, from]);
+    if (from) await pool.query(`update cloud_machine set state = $2, "updatedAt" = now() where id = $1 and state = 'awake' and retirement is null`, [id, from]);
     throw e;
   }
 }
@@ -573,6 +582,7 @@ async function resumeBoat(cloud: Cloud, row: Row) {
 /// bot's wake ends any stretch of skipped routines, which its machine asks
 /// about as it runs them, and clears its next routine until a beat names it.
 async function resumeRow(cloud: Cloud, row: Row, origin: string) {
+  if (row.retirement) throw retirementBusy();
   const id = row.id;
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   let m = await lookupMachine(cloud.provider, row.providerId);
@@ -582,13 +592,14 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     if (m && (m.state === "running" || m.state === "starting")) return view(m);
   }
   if (!m && !row.saved?.ready) {
-    await lost(id);
+    await lost(row);
     throw gone();
   }
   const size = isSize(row.size) ? row.size : DEFAULT_MACHINE;
   const from = row.state === "paused" || row.state === "saved" ? row.state : undefined;
-  const run = await admit(cloud.billing, row.organizationId, { machineId: id, userId: row.userId, size, from, bot: row.kind === "bot" });
-  if (from && !run.opened) return view({ state: "starting", url: m?.url ?? null });
+  const replacingProvider = !m;
+  const run = await admit(cloud.billing, row.organizationId, { machineId: id, userId: row.userId, size, from, replacingProvider, bot: row.kind === "bot" });
+  if ((from || replacingProvider) && !run.opened) return view({ state: "starting", url: m?.url ?? null });
   let made: Machine | null = null;
   try {
     let saved = row.saved;
@@ -610,7 +621,7 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
                                      then jsonb_set(routines - 'waiting', '{skipped,until}', to_jsonb($4::text))
                                      else routines - 'waiting' end, '{}'::jsonb),
               "updatedAt" = now()
-        where id = $1 and state = 'awake'`,
+        where id = $1 and state = 'awake' and retirement is null`,
       [id, m.id, saved === null ? null : JSON.stringify(saved), new Date().toISOString()],
     );
     // Deleted while it woke.
@@ -623,7 +634,13 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     }
     if (run.opened) {
       await cancelRun(run.id);
-      if (from) await pool.query(`update cloud_machine set state = $2, "updatedAt" = now() where id = $1 and state = 'awake'`, [id, from]);
+      if (from || replacingProvider) {
+        await pool.query(
+          `update cloud_machine set state = $2, "providerId" = $3, "updatedAt" = now()
+            where id = $1 and state = 'awake' and retirement is null and ("providerId" is null or "providerId" = $3)`,
+          [id, from ?? "awake", row.providerId],
+        );
+      }
     }
     throw e;
   }
@@ -727,6 +744,7 @@ export async function resizeMachine(cloud: Cloud, userId: string, id: string, bo
   const size = b.size;
   const row = await deletableRow(userId, id);
   if (!row || row.state === "deleted") throw gone();
+  if (row.retirement) throw retirementBusy();
   if (row.kind !== "bot") throw new Refused(409, "not_a_bot", "Only a bot's machine changes size.");
   const view = (m: { state: string; url: string | null }) => ({ machine: { id, size, state: m.state, url: m.url, token: serveToken(cloud, id) } });
   if (row.size === size) return view({ state: row.state === "awake" ? "running" : "stopped", url: null });
@@ -773,16 +791,12 @@ export async function resizeMachine(cloud: Cloud, userId: string, id: string, bo
 /// Boat couldn't be reached as its account.
 export async function deleteMachine(cloud: Cloud, userId: string, id: string, headers?: Headers) {
   const row = await deletableRow(userId, id);
-  if (row?.deletedFor === "left_on_boat") {
-    // Older deletions may already have discarded the provider identity.
-    if (!row.providerId && !row.saved) return { leftOnBoat: true };
-    const dropped = await dropRow(cloud, row);
-    return dropped.leftOnBoat ? { leftOnBoat: true } : {};
+  if (!row) return {};
+  if (!row.retirement && row.state === "deleted" && !row.providerId && !row.saved) {
+    if (row.deletedFor === "left_on_boat") return { leftOnBoat: true };
+    await pool.query(`update cloud_machine set "deletedFor" = null where id = $1 and xmin::text = $2`, [id, row.revision]);
+    return {};
   }
-  // One deleted for its org's lapse is listed until it is settled or its bot
-  // deleted: this.
-  if (row?.state === "deleted") await pool.query(`update cloud_machine set "deletedFor" = null where id = $1`, [id]);
-  if (!row || row.state === "deleted") return {};
   const dropped = await dropRow(cloud, row);
   if (dropped.marked && row.kind === "bot") countBot("cloud_bot_deleted", { why: "deleted" }, headers);
   return dropped.leftOnBoat ? { leftOnBoat: true } : {};
@@ -790,6 +804,13 @@ export async function deleteMachine(cloud: Cloud, userId: string, id: string, he
 
 async function retirementStatus(cloud: Cloud, row: RetirementRow | null) {
   if (!row) throw gone();
+  if (row.retirement) {
+    const provider = await reachable(cloud, row);
+    if (!provider) return { retirement: "left_on_boat" };
+    if (!await finishRetirement(provider, row, row.retirement)) return { retirement: "unverified" };
+    if (row.kind === "bot") await dropBotTasks(cloud, row, row.retirement.deletedFor);
+    return { retirement: "retired" };
+  }
   if (row.state === "deleted" && row.deletedFor !== "left_on_boat" && !row.providerId && !row.saved) return { retirement: "retired" };
   // A wake can have no new provider ID yet. The saved machine's ID only applies to a stopped row.
   const providerId = row.providerId ?? (row.state === "saved" || row.state === "deleted" ? row.saved?.previousProviderId : null);
@@ -799,16 +820,7 @@ async function retirementStatus(cloud: Cloud, row: RetirementRow | null) {
     if (result?.kind === "unverified" || (!row.providerId && result?.kind === "managed")) return { retirement: "unverified" };
     if (provider && result?.kind === "absent") {
       if (row.saved && await provider.snapshotState(row.saved.snapshot) !== null) return { retirement: "unverified" };
-      const { rowCount } = await pool.query(
-        `update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = null, "updatedAt" = now()
-          where id = $1 and xmin::text = $2`,
-        [row.id, row.revision],
-      );
-      if (rowCount) {
-        await closeRun(row.id, true);
-        return { retirement: "retired" };
-      }
-      return { retirement: "unverified" };
+      return { retirement: await finishAbsentRetirement(row, row.openRunId) ? "retired" : "unverified" };
     }
   }
   return { retirement: row.deletedFor === "left_on_boat" ? "left_on_boat" : "active" };
@@ -825,7 +837,7 @@ async function botTask(bot: Row, id: unknown, includeDeleted = false): Promise<R
   if (bot.kind !== "bot") throw new Refused(403, "not_a_bot", "Only a bot's machine starts tasks of its own.");
   if (typeof id !== "string") throw new Refused(400, "invalid_id", "Name the task's machine.");
   const { rows } = await pool.query<RetirementRow>(
-    `select ${ROW_C}, c."deletedFor", c.xmin::text as revision from cloud_machine c where c.id = $1 and c."botId" = $2 and c.kind = 'task' and c.host = 'cloud' and ($3 or c.state <> 'deleted') and ${memberOf(`c."userId"`)}`,
+    `select ${RETIREMENT_ROW} from cloud_machine c where c.id = $1 and c."botId" = $2 and c.kind = 'task' and c.host = 'cloud' and ($3 or c.state <> 'deleted') and ${memberOf(`c."userId"`)}`,
     [id, bot.id, includeDeleted],
   );
   return rows[0] ?? null;
@@ -864,23 +876,22 @@ export async function retireMachine(cloud: Cloud, row: Row) {
 /// count it once. A bot's machine takes the task machines it started with it.
 export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | null = null) {
   const provider = await reachable(cloud, row);
-  if (provider) {
-    const m = await lookupMachine(provider, row.providerId);
-    if (m) await provider.delete(m);
-    if (row.saved) await provider.deleteSnapshot(row.saved.snapshot);
+  if (!provider) {
+    if (row.retirement || row.state === "deleted") return { marked: false, leftOnBoat: true };
+    const { rowCount } = await pool.query(
+      `update cloud_machine set state = 'deleted', "deletedFor" = 'left_on_boat', "updatedAt" = now()
+        where id = $1 and xmin::text = $2 and retirement is null`,
+      [row.id, row.revision],
+    );
+    if (!rowCount) throw retirementBusy();
+    return { marked: true, leftOnBoat: true };
   }
-  const { rowCount } = provider ? await pool.query(
-    `update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $2, "updatedAt" = now()
-      where id = $1 and (state <> 'deleted' or "deletedFor" = 'left_on_boat')`,
-    [row.id, deletedFor],
-  ) : await pool.query(
-    `update cloud_machine set state = 'deleted', "deletedFor" = 'left_on_boat', "updatedAt" = now()
-      where id = $1 and state <> 'deleted'`,
-    [row.id],
-  );
-  await closeRun(row.id);
-  if (row.kind === "bot") await dropBotTasks(cloud, row, deletedFor);
-  return { marked: !!rowCount, leftOnBoat: !provider };
+  if (!row.retirement) await lookupMachine(provider, row.providerId ?? row.saved?.previousProviderId ?? null);
+  const claimed = await claimRetirement(provider, row, deletedFor);
+  const claim = claimed.retirement!;
+  if (!await finishRetirement(provider, claimed, claim)) throw retirementBusy();
+  if (row.kind === "bot") await dropBotTasks(cloud, row, claim.deletedFor);
+  return { marked: true, leftOnBoat: false };
 }
 
 /// The task machines a bot's machine started go with it: only that machine

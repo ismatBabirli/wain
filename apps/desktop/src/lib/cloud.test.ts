@@ -225,6 +225,14 @@ describe("a task's start", () => {
     cloud.answerSettle(true);
     await expect(second).resolves.toBe(true);
   });
+
+  it("uses the exact file count and permits a neutral confirmation with no changed files", async () => {
+    expect(cloud.changedFiles(1)).toBe("1 changed file");
+    expect(cloud.changedFiles(3)).toBe("3 changed files");
+    const answer = cloud.askSettle(cloud.changedFiles(0));
+    cloud.answerSettle(false);
+    await expect(answer).resolves.toBe(false);
+  });
 });
 
 describe("githubSlug", () => {

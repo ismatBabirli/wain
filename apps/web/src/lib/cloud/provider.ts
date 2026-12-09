@@ -89,6 +89,10 @@ export interface Provider {
   snapshotState(name: string): Promise<SnapshotState | null>;
   /// Deletes every snapshot saved under `name`. None there answers the same.
   deleteSnapshot(name: string): Promise<void>;
+  /// Retirement records provider IDs before removing any resources.
+  snapshotIds(name: string): Promise<string[]>;
+  /// Deletes only the captured snapshot, including on replay.
+  deleteSnapshotById(id: string): Promise<void>;
   /// Grows the machine's disk to `gib`, while it runs.
   resizeDisk(m: Machine, gib: number): Promise<void>;
   /// Restarts the machine at another size, from running, paused or stopped

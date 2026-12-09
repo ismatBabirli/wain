@@ -16,6 +16,7 @@ export function fakeProvider(plan: Plan) {
   const calls: Call[] = [];
   let n = 0;
   let failure: ProviderError | null = null;
+  const snapshotByName = new Map<string, string>();
   let offered: Spec[] | null = null;
   let onExec: ExecHandler = () => ({ exitCode: 0, stdout: "", stderr: "" });
 
@@ -109,6 +110,7 @@ export function fakeProvider(plan: Plan) {
 
     async snapshot(m, name) {
       enter("snapshot", m.id, name);
+      if (!images.has(name)) snapshotByName.set(name, crypto.randomUUID());
       images.add(name);
       return saving.has(name) ? "saving" : "ready";
     },
@@ -121,6 +123,25 @@ export function fakeProvider(plan: Plan) {
     async deleteSnapshot(name) {
       enter("deleteSnapshot", undefined, name);
       images.delete(name);
+      snapshotByName.delete(name);
+    },
+
+    async snapshotIds(name) {
+      enter("snapshotIds", undefined, name);
+      if (!images.has(name)) return [];
+      const id = snapshotByName.get(name) ?? crypto.randomUUID();
+      snapshotByName.set(name, id);
+      return [id];
+    },
+
+    async deleteSnapshotById(id) {
+      enter("deleteSnapshotById", undefined, id);
+      for (const [name, snapshot] of snapshotByName) {
+        if (snapshot === id) {
+          images.delete(name);
+          snapshotByName.delete(name);
+        }
+      }
     },
 
     async resizeDisk(m, gib) {

@@ -11,6 +11,7 @@ import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import {
   askSignIn,
   beginStart,
+  changedFiles,
   cloudPickFor,
   endStart,
   askSettle,
@@ -23,7 +24,6 @@ import {
   recheckSignIns,
   signInEnded,
   startOf,
-  unpushedWork,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
@@ -2067,8 +2067,7 @@ const setSessionFlags = async (
         throw new Error("Couldn't check the work on its Cloud machine.");
       }
       checkout = check.proof;
-      const lost = unpushedWork(check.work);
-      if (lost && !(await askSettle(lost))) return "failed";
+      if (!(await askSettle(changedFiles(check.work.dirty)))) return "failed";
     }
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.

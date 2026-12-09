@@ -526,6 +526,121 @@ describe("cloud plane", { skip }, () => {
     assert.deepEqual([(await row(saved.id)).state, (await row(saved.id)).saved], ["deleted", null]);
   });
 
+  test("Delete durably claims the original row before removing resources and never closes a replacement run", async () => {
+    const { id, p } = await running();
+    const [originalRun] = await runs(id);
+    const original = await fake.provider.get(p);
+    const replacement = await fake.provider.create([]);
+    const replacementRun = crypto.randomUUID();
+    const remove = fake.provider.delete;
+    cloud.provider = {
+      ...fake.provider,
+      async delete(machine) {
+        const claimed = await row(id);
+        assert.equal(claimed.retirement.providerId, p);
+        assert.equal(claimed.retirement.runId, originalRun.id);
+        await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "retirement_pending" });
+        await cloudMod.sweep(cloud, USER);
+        assert.deepEqual((await row(id)).retirement, claimed.retirement);
+        await remove(machine);
+        await db.query(`update cloud_machine set "providerId" = $2 where id = $1`, [id, replacement.id]);
+        await db.query(`update machine_run set "endedAt" = now() where id = $1`, [originalRun.id]);
+        await db.query(
+          `insert into machine_run (id, "organizationId", "userId", "machineId", size, "startedAt", "lastSeenAt", "perHourCents")
+            values ($1, $2, $3, $4, '2cpu-4gb', now(), now(), 5)`, [replacementRun, ORG, USER, id],
+        );
+      },
+    };
+
+    await assert.rejects(plane.deleteMachine(cloud, USER, id), { code: "retirement_pending" });
+    assert.equal((await row(id)).providerId, replacement.id);
+    assert.equal((await runs(id)).find((r) => r.id === replacementRun).endedAt, null);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "unverified" });
+    assert.ok(!fake.held(original.id));
+    assert.ok(fake.held(replacement.id));
+    assert.equal(fake.calls.filter(({ op }) => op === "delete").length, 1);
+  });
+
+  test("Delete rejects a replacement installed while it reads the original snapshot IDs", async () => {
+    const { id, p } = await running();
+    const current = await fake.provider.get(p);
+    const replacement = await fake.provider.create([]);
+    const snapshot = cloudMod.snapshotName(id);
+    await fake.provider.snapshot(current, snapshot);
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, ready: true }]);
+    const readIds = fake.provider.snapshotIds;
+    cloud.provider = {
+      ...fake.provider,
+      async snapshotIds(name) {
+        const ids = await readIds(name);
+        await db.query(`update cloud_machine set "providerId" = $2 where id = $1`, [id, replacement.id]);
+        return ids;
+      },
+    };
+    await assert.rejects(plane.deleteMachine(cloud, USER, id), { code: "retirement_pending" });
+    assert.equal((await row(id)).retirement, null);
+    assert.ok(fake.held(p) && fake.held(replacement.id) && fake.images.has(snapshot));
+    assert.ok(!fake.calls.some(({ op }) => op === "delete" || op === "deleteSnapshotById"));
+  });
+
+  test("control plane retries the original snapshot after Delete loses the owner", async () => {
+    const { id, p } = await running();
+    const snapshot = cloudMod.snapshotName(id);
+    await fake.provider.snapshot(await fake.provider.get(p), snapshot);
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, ready: true }]);
+    const [original] = await fake.provider.snapshotIds(snapshot);
+    const attempts = [];
+    cloud.provider = {
+      ...fake.provider,
+      async deleteSnapshotById(snapshotId) {
+        attempts.push(snapshotId);
+        throw new ProviderError(502, "fixture_snapshot_unavailable", "Retry the snapshot.");
+      },
+    };
+    await assert.rejects(plane.deleteMachine(cloud, USER, id), { code: "fixture_snapshot_unavailable" });
+    assert.equal(fake.held(p), undefined);
+    assert.ok(fake.images.has(snapshot));
+    assert.deepEqual((await row(id)).retirement.snapshotIds, [original]);
+
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await row(id)).providerId, p);
+    cloud = { ...cloud, provider: fake.provider };
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+    assert.equal(fake.images.has(snapshot), false);
+    assert.deepEqual([(await row(id)).state, (await row(id)).retirement], ["deleted", null]);
+    assert.notEqual((await runs(id))[0].endedAt, null);
+    assert.deepEqual(attempts, [original]);
+    assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), [original]);
+    assert.equal(fake.calls.filter(({ op }) => op === "delete").length, 1);
+  });
+
+  test("Delete waits while a wake restores a new provider machine from the snapshot", async () => {
+    const { id, p } = await running();
+    const snapshot = cloudMod.snapshotName(id);
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, ready: true }]);
+    await fake.provider.snapshot(await fake.provider.get(p), snapshot);
+    await fake.provider.delete(await fake.provider.get(p));
+    const create = fake.provider.create;
+    cloud.provider = {
+      ...fake.provider,
+      async create(...args) {
+        assert.equal((await row(id)).providerId, null);
+        await assert.rejects(plane.deleteMachine(cloud, USER, id), { code: "retirement_pending" });
+        assert.equal((await row(id)).retirement, null);
+        assert.ok(fake.images.has(snapshot));
+        return create(...args);
+      },
+    };
+
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    const current = await row(id);
+    assert.equal(current.state, "awake");
+    assert.ok(fake.held(current.providerId));
+    assert.equal((await runs(id)).at(-1).endedAt, null);
+  });
+
   test("retirement reconciles a restored machine only after both resources are confirmed absent", async () => {
     const { id, p } = await running();
     const snapshot = cloudMod.snapshotName(id);

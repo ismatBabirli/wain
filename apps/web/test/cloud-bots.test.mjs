@@ -140,7 +140,7 @@ describe("cloud bots", { skip }, () => {
     for (const t of ["machine_run", "cloud_machine", "cloud_settings"]) await db.query(`delete from ${t} where "organizationId" in ($1, $2)`, [ORG, ORG2]);
   });
 
-  const row = async (id) => (await db.query(`select * from cloud_machine where id = $1`, [id])).rows[0];
+  const row = async (id) => (await db.query(`select *, xmin::text as revision from cloud_machine where id = $1`, [id])).rows[0];
   const runs = async (id) => (await db.query(`select * from machine_run where "machineId" = $1 order by "startedAt"`, [id])).rows;
   const machineCall = (handler, providerId, id, body) =>
     cloudMod.machineRoute(() => cloud, handler)(
