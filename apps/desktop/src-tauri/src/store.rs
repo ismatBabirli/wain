@@ -1788,9 +1788,9 @@ async fn remember_merge_path(item: &mut SessionIndexItem) -> Result<()> {
         item.unknown.remove(PRESERVED_MERGE_IDENTITY);
     }
     let candidate = Path::new(&path);
-    let checkout = match observe_preserved_checkout(candidate).await.ok().flatten() {
-        None if !item.unknown.contains_key(PRESERVED_MERGE_IDENTITY) => archive_checkout_identity(item, candidate)?,
-        observed => observed,
+    let checkout = match captured_preserved_checkout(item, candidate)? {
+        Some(captured) => Some(captured),
+        None => observe_preserved_checkout(candidate).await.ok().flatten(),
     };
     if let Some(checkout) = checkout {
         item.unknown.insert(PRESERVED_MERGE_IDENTITY.into(), serde_json::to_value(checkout)?);
@@ -2030,9 +2030,12 @@ async fn observe_preserved_checkout(path: &Path) -> Result<Option<PreservedCheck
     Ok(CheckoutIdentity::read_path(path).await?.map(|identity| PreservedCheckout { path: crate::git::resolved(path), identity }))
 }
 
-fn archive_checkout_identity(item: &SessionIndexItem, candidate: &Path) -> Result<Option<PreservedCheckout>> {
-    let Some(identity) = held_checkout_origin(item)? else { return Ok(None) };
-    Ok(Some(PreservedCheckout { path: resolved_checkout_path(candidate), identity }))
+fn captured_preserved_checkout(item: &SessionIndexItem, candidate: &Path) -> Result<Option<PreservedCheckout>> {
+    // The path can hold a different checkout by the time Delete publishes protection.
+    if let Some(identity) = held_checkout_origin(item)? {
+        return Ok(Some(PreservedCheckout { path: resolved_checkout_path(candidate), identity }));
+    }
+    Ok(item.unknown.get(PRESERVED_MERGE_IDENTITY).cloned().map(serde_json::from_value).transpose()?)
 }
 
 fn resolved_checkout_path(path: &Path) -> PathBuf {
@@ -2077,12 +2080,9 @@ async fn retain_preserved_merges(rows: &[SessionIndexItem]) -> Result<()> {
         }
         if let Some(candidate) = preserved_merge_path(row).filter(|_| merge_checkout_preserved(row)) {
             let candidate = Path::new(&candidate);
-            let checkout = match observe_preserved_checkout(candidate).await? {
-                Some(observed) => Some(observed),
-                None => match row.unknown.get(PRESERVED_MERGE_IDENTITY) {
-                    Some(saved) => Some(serde_json::from_value(saved.clone())?),
-                    None => archive_checkout_identity(row, candidate)?,
-                },
+            let checkout = match captured_preserved_checkout(row, candidate)? {
+                Some(captured) => Some(captured),
+                None => observe_preserved_checkout(candidate).await?,
             };
             if let Some(checkout) = checkout {
                 if !records.checkouts.contains(&checkout) {

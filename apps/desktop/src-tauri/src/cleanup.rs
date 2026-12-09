@@ -1540,11 +1540,19 @@ mod tests {
             let sink = crate::Sink::new(|_, _| {});
             crate::finish_held_session("held-merge", &created, false, &request, None, None, None, true, sink.clone())
                 .await.unwrap();
-            run(&["worktree", "remove", "--force", &tree]);
-            run(&["worktree", "add", "-q", &tree, "worktree-preserved"]);
+            let original = home.join("original-checkout");
+            let replacement = home.join("replacement-checkout");
+            std::fs::rename(&tree, &original).unwrap();
+            run(&["clone", "-q", "--local", ".", &tree]);
+            std::fs::write(Path::new(&tree).join("replacement"), "different checkout").unwrap();
             assert!(crate::delete_session("held-merge", sink.clone()).await.unwrap());
             drop(crate::session_processes::lock("held-merge").await);
             assert!(store::get_session_index_item("held-merge").await.unwrap().is_none());
+            assert_eq!(std::fs::read_to_string(Path::new(&tree).join("replacement")).unwrap(), "different checkout");
+            assert!(!store::checkout_preserved_for_retention(Path::new(&tree)).await.unwrap());
+            std::fs::rename(&tree, &replacement).unwrap();
+            std::fs::rename(&original, &tree).unwrap();
+            assert!(store::checkout_preserved_for_retention(Path::new(&tree)).await.unwrap());
 
             let mut row = crate::tests::session_row("returning-merge", project_path, None);
             row.cwd = returning.clone();
@@ -1597,13 +1605,14 @@ mod tests {
 
             assert!(auto_pass().await.is_none());
             let preview = SCANS.state.borrow().preview.clone().unwrap();
-            let protected = preview.items.iter().find(|item| item.path == returning).unwrap();
-            assert!(!protected.removable);
-            let reading = read_tree(&project, Path::new(&returning)).await;
-            let error = remove_checked_worktree(&project, protected, &reading).await.unwrap_err();
-            assert_eq!(error.to_string(), "Queued merge cleanup preserved this checkout");
-            assert!(Path::new(&tree).join(".git").exists());
-            assert!(Path::new(&returning).join(".git").exists());
+            for path in [&tree, &returning] {
+                let protected = preview.items.iter().find(|item| &item.path == path).unwrap();
+                assert!(!protected.removable);
+                let reading = read_tree(&project, Path::new(path)).await;
+                let error = remove_checked_worktree(&project, protected, &reading).await.unwrap_err();
+                assert_eq!(error.to_string(), "Queued merge cleanup preserved this checkout");
+                assert!(Path::new(path).join(".git").exists());
+            }
 
             run(&["worktree", "remove", "--force", &tree]);
             run(&["worktree", "add", "-q", &tree, "worktree-preserved"]);
