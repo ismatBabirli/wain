@@ -92,6 +92,10 @@ export type Saved = {
   attempt?: { request: string };
   snapshotIds?: string[];
   obsoleteSnapshotIds?: string[];
+  wake?: { id: string; runId: string; providerId?: string; confirmed?: true };
+  /// Once a wake is accepted, this image cannot replace the live disk during idle saving.
+  fallback?: true;
+  /// Older rows could mark discard before readiness and still need their fallback.
   discard?: boolean;
   cleanupSnapshotIds?: string[];
   legacySave?: { snapshot: string; providerId: string; asked?: number; attempt?: { request: string } };
@@ -178,10 +182,10 @@ const updateSaved = (row: Row, saved: Saved) =>
     [row.id, saved, row.state, row.providerId, row.saved],
   );
 
-/// Wake cleanup must keep the exact attempt and its deletion IDs until both steps finish.
-export async function reconcileWokenSnapshot(provider: Provider, row: Row, machine: Machine, retryMissing = false) {
+/// Replays cleanup only after the exact wake's readiness proof was committed.
+async function reconcileWokenSnapshot(provider: Provider, row: Row, machine: Machine, retryMissing = false) {
   const saved = row.saved;
-  if (!saved?.snapshot || (!saved.discard && row.state !== "awake")) return;
+  if (!saved?.snapshot || !saved.wake?.confirmed || saved.wake.providerId !== machine.id) return;
   const request = boundSnapshotAttempt(row.id, saved);
   if (!saved.ready && !request) {
     const legacySave = saved.legacySave ?? { snapshot: saved.snapshot, providerId: machine.id, asked: saved.asked, attempt: saved.attempt };
@@ -199,7 +203,7 @@ export async function reconcileWokenSnapshot(provider: Provider, row: Row, machi
     const current = saved.snapshotIds ?? await provider.snapshotIds(saved.snapshot);
     if (!saved.ready && !current.length) return;
     ids = [...new Set([...current, ...(saved.obsoleteSnapshotIds ?? [])])];
-    const cleanup = { ...saved, discard: true, cleanupSnapshotIds: ids };
+    const cleanup = { ...saved, cleanupSnapshotIds: ids };
     if (!(await updateSaved(row, cleanup)).rowCount) return;
     row = { ...row, saved: cleanup };
   }
@@ -210,7 +214,7 @@ export async function reconcileWokenSnapshot(provider: Provider, row: Row, machi
 /// A missing machine still has a recoverable disk if its exact save finishes.
 export async function reconcileMissingMachine(provider: Provider, row: Row) {
   let saved = row.saved;
-  if (saved?.snapshot && !saved.ready && !saved.discard && boundSnapshotAttempt(row.id, saved)) {
+  if (saved?.snapshot && !saved.ready && !saved.wake?.confirmed && boundSnapshotAttempt(row.id, saved)) {
     const state = await provider.snapshotState(saved.snapshot);
     if (state !== "ready" && state !== "failed") return;
     if (state === "ready") {
@@ -220,7 +224,7 @@ export async function reconcileMissingMachine(provider: Provider, row: Row) {
     }
   }
   if (saved && row.providerId) saved = { ...saved, previousProviderId: row.providerId };
-  const state = saved?.ready && !saved.discard ? "saved" : "deleted";
+  const state = saved?.ready && !saved.wake?.confirmed ? "saved" : "deleted";
   const { rows: [current] } = await pool.query<Row>(
     `with missing as (
         update cloud_machine c set state = $2, "providerId" = null, saved = $5, "updatedAt" = now()
@@ -375,10 +379,32 @@ async function keepBot(row: Row, bot: unknown) {
 }
 
 /// A beat's answer: lines for a bot's chat, where there are any.
-const answered = (say: (string | null)[]) => {
+const answered = (say: (string | null)[], snapshotWake?: string) => {
   const lines = say.filter((l): l is string => !!l);
+  if (snapshotWake) return Response.json({ say: lines, snapshotWake });
   return lines.length ? Response.json({ say: lines }) : new Response(null, { status: 204 });
 };
+
+async function confirmSnapshotWake(provider: Provider, row: Row, machine: Machine, echo: unknown) {
+  const saved = row.saved;
+  const wake = saved?.wake;
+  if (!saved?.snapshot || wake?.providerId !== machine.id) return;
+  if (!wake.confirmed) {
+    if (machine.state !== "running" || typeof echo !== "string") return;
+    const args = [row.id, row.providerId, saved, wake.runId];
+    const current = `id = $1 and "providerId" = $2 and state = 'awake' and saved = $3::jsonb and retirement is null
+      and exists (select 1 from machine_run where id = $4 and "machineId" = $1 and "endedAt" is null)`;
+    if (echo !== wake.id) {
+      if ((await pool.query(`select 1 from cloud_machine where ${current}`, args)).rowCount) return wake.id;
+      return;
+    }
+    const confirmed: Saved = { ...saved, wake: { ...wake, confirmed: true } };
+    const { rowCount } = await pool.query(`update cloud_machine set saved = $5 where ${current}`, [...args, confirmed]);
+    if (!rowCount) return;
+    row = { ...row, saved: confirmed };
+  }
+  await reconcileWokenSnapshot(provider, row, machine);
+}
 
 /// Every minute from a machine: `{sandbox, busy, idle, disk?}`, `idle` being
 /// its own idle report, and from a bot's `bot` (its name and face) and
@@ -386,8 +412,8 @@ const answered = (say: (string | null)[]) => {
 /// `WAKE_LEAD` away keeps it awake; past that it is paused. An org with
 /// nothing left to spend has it paused whatever it is doing, as has a bot's
 /// org off Plus or Pro, and a busy one is woken again by itself once the org
-/// can. A disk past 90% is grown. The first beat from a machine made from a
-/// task's snapshot deletes the snapshot. A machine on the user's Boat is
+/// can. A disk past 90% is grown. A running owner must echo the challenge
+/// for its acknowledged wake before Cloud drops its snapshot. A user's Boat is
 /// never paused for credit, and while its Boat can't be reached nothing is
 /// kept awake, so Boat stops it at its own idle limit. Answers `{say}`, lines
 /// for a bot's chat, where there are any.
@@ -428,13 +454,16 @@ export async function heartbeat(cloud: Cloud, row: Row, body: Record<string, unk
   const provider = await reachable(cloud, row);
   const m = provider && row.providerId ? await provider.get(row.providerId) : null;
   if (!provider || !m) return new Response(null, { status: 204 });
-  await reconcileWokenSnapshot(provider, row, m).catch((e) => console.error(`cloud ${row.id}: snapshot cleanup still pending:`, e));
+  const snapshotWake = await confirmSnapshotWake(provider, row, m, body.snapshotWake).catch((e) => {
+    console.error(`cloud ${row.id}: snapshot cleanup still pending:`, e);
+    return undefined;
+  });
   const full = await growDisk(cloud, row, m, body.disk);
   // A time already past keeps nothing awake, or a stale report would hold the machine up for good.
   const routineSoon = !!wakeAt && Math.abs(wakeAt.getTime() - Date.now()) < WAKE_LEAD * 1000;
-  if (body.busy || idleSeconds < PAUSE_AFTER || routineSoon) {
+  if (snapshotWake || body.busy || idleSeconds < PAUSE_AFTER || routineSoon) {
     if (m.state === "running" || m.state === "starting") await provider.keepAwake(m);
-    return answered([full]);
+    return answered([full], snapshotWake);
   }
   await pauseRow(cloud, row, "idle");
   return answered([full]);
@@ -524,7 +553,7 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
   if (!m) return;
   const idleFor = row.idleSince ? (now - row.idleSince.getTime()) / 1000 : 0;
   const idleSave = row.host === "cloud" && row.kind === "task" && !row.resumeTurn && idleFor >= SAVE_AFTER;
-  if (row.saved?.discard) {
+  if (row.saved?.wake?.confirmed) {
     const retryMissing = m.state === "running" || (row.state === "paused" && idleSave);
     await reconcileWokenSnapshot(provider, row, m, retryMissing).catch((e) => console.error(`cloud ${row.id}: snapshot cleanup still pending:`, e));
     if (row.state === "paused") return;
@@ -550,7 +579,7 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     }
     return;
   }
-  if (!idleSave) return;
+  if (!idleSave || row.saved?.wake || row.saved?.fallback || row.saved?.discard) return;
   if (!row.saved?.ready) {
     let saved = row.saved;
     let request = saved ? boundSnapshotAttempt(row.id, saved) : undefined;

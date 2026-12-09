@@ -197,17 +197,6 @@ pub async fn run(port: u16) -> Result<()> {
             shut_down(0, CutCause::Restart).await;
         }
     });
-    // A login shell, which a heavy profile makes slow, so not before the bind.
-    // The heartbeat and the keys are the only readers.
-    let beat_home = home.clone();
-    let beat_sink = sink.clone();
-    tokio::spawn(async move {
-        if let Some(sandbox) = crate::cloud_machine::sandbox().await {
-            tokio::spawn(crate::cloud_agents::keep_keys(beat_sink.clone()));
-            crate::cloud_machine::heartbeat(beat_home, sandbox, beat_sink).await;
-        }
-    });
-
     let (token, token_path) = mint_token().await?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr)
@@ -224,6 +213,16 @@ pub async fn run(port: u16) -> Result<()> {
         listener.local_addr()?,
         token_path.display()
     );
+
+    // A Cloud heartbeat can acknowledge wake readiness only after the listener binds.
+    let beat_home = home.clone();
+    let beat_sink = sink.clone();
+    tokio::spawn(async move {
+        if let Some(sandbox) = crate::cloud_machine::sandbox().await {
+            tokio::spawn(crate::cloud_agents::keep_keys(beat_sink.clone()));
+            crate::cloud_machine::heartbeat(beat_home, sandbox, beat_sink).await;
+        }
+    });
 
     listen(listener, HUB.clone(), sink, token.into(), home.join(wain_proto::TUNNEL_URL_FILE).into(), false).await
 }

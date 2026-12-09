@@ -140,6 +140,17 @@ describe("cloud plane", { skip }, () => {
         body: JSON.stringify({ sandbox: providerId, ...body }),
       }),
     );
+  async function snapshotChallenge(providerId, id, echo = "request") {
+    const response = await beat(providerId, id, { busy: true, snapshotWake: echo });
+    assert.equal(response.status, 200);
+    const { snapshotWake } = await response.json();
+    assert.equal(typeof snapshotWake, "string");
+    return snapshotWake;
+  }
+  async function confirmSnapshotWake(providerId, id) {
+    const snapshotWake = await snapshotChallenge(providerId, id);
+    assert.equal((await beat(providerId, id, { busy: true, snapshotWake })).status, 204);
+  }
   const idleFor = (seconds) => ({ busy: false, idle: { idle: true, idleSeconds: seconds } });
   const start = (body = {}, user = USER) => plane.startMachine(cloud, user, SITE, { repo: REPO, ...body });
   const fileOf = (providerId, path) => fake.held(providerId).files.find((f) => f.path === path)?.content;
@@ -406,7 +417,7 @@ describe("cloud plane", { skip }, () => {
     assert.ok(fake.images.has(name), "kept until the new machine is up");
 
     fake.set(r.providerId, "running");
-    await beat(r.providerId, id, { busy: true });
+    await confirmSnapshotWake(r.providerId, id);
     assert.equal(fake.images.has(name), false);
     assert.equal((await row(id)).saved, null);
     assert.equal((await runs(id)).length, 2);
@@ -422,11 +433,11 @@ describe("cloud plane", { skip }, () => {
     fake.saving.add(name);
     await plane.resumeMachine(cloud, USER, id, SITE);
     const r = await row(id);
-    assert.deepEqual([r.providerId, r.saved.snapshot, r.saved.discard], [p, name, true]);
+    assert.deepEqual([r.providerId, r.saved.snapshot, r.saved.wake.providerId, r.saved.wake.confirmed], [p, name, p, undefined]);
     assert.ok(fake.images.has(name));
     fake.saving.delete(name);
     fake.set(p, "running");
-    await beat(p, id, { busy: true });
+    await confirmSnapshotWake(p, id);
     assert.equal((await row(id)).saved, null);
     assert.equal(fake.images.has(name), false);
   });
@@ -466,7 +477,7 @@ describe("cloud plane", { skip }, () => {
       await wake;
       const woke = await row(id);
       assert.deepEqual([woke.state, woke.providerId], ["awake", p]);
-      assert.deepEqual([woke.saved.snapshot, woke.saved.discard, woke.saved.attempt.request], [name, true, request]);
+      assert.deepEqual([woke.saved.snapshot, woke.saved.wake.confirmed, woke.saved.attempt.request], [name, undefined, request]);
       assert.equal((await row(id)).retirement, null);
       assert.ok(fake.held(p));
     } finally {
@@ -488,7 +499,7 @@ describe("cloud plane", { skip }, () => {
       },
     } };
     fake.set(p, "running");
-    await beat(p, id, { busy: true });
+    await confirmSnapshotWake(p, id);
     assert.deepEqual(attempts, [snapshotId]);
     assert.deepEqual(await fake.provider.snapshotIds(name), []);
     assert.deepEqual((await row(id)).saved.cleanupSnapshotIds, [snapshotId]);
@@ -500,7 +511,49 @@ describe("cloud plane", { skip }, () => {
     assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), [snapshotId, snapshotId]);
   });
 
-  test("a failed wake keeps a ready snapshot available when the original machine goes away", async () => {
+  test("starting and premature confirmation preserve the fallback across restart and owner loss", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const snapshot = cloudMod.snapshotName(id, "starting-wake-fixture");
+    const original = await fake.provider.get(p);
+    await fake.provider.snapshot(original, snapshot, "starting-wake-fixture");
+    const ids = await fake.provider.snapshotIds(snapshot);
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, ready: true, snapshotIds: ids }]);
+
+    assert.equal((await plane.resumeMachine(cloud, USER, id, SITE)).machine.state, "starting");
+    cloud = { ...cloud, provider: { ...fake.provider } };
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await beat(p, id, { busy: true, snapshotWake: "request" })).status, 204);
+    assert.ok(fake.images.has(snapshot));
+    assert.deepEqual((await row(id)).saved.snapshotIds, ids);
+
+    fake.set(p, "running");
+    assert.equal((await beat(p, id, { busy: true })).status, 204);
+    assert.ok(fake.images.has(snapshot));
+    const early = await snapshotChallenge(p, id);
+    fake.set(p, "starting");
+    assert.equal((await beat(p, id, { busy: true, snapshotWake: early })).status, 204);
+    assert.ok(fake.images.has(snapshot));
+    assert.equal((await row(id)).saved.wake.confirmed, undefined);
+
+    await fake.provider.delete(original);
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await row(id)).state, "saved");
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    const restored = (await row(id)).providerId;
+    assert.notEqual(restored, p);
+    assert.equal(fake.held(restored).image, snapshot);
+    fake.set(restored, "running");
+    const challenge = await snapshotChallenge(restored, id, early);
+    assert.notEqual(challenge, early);
+    assert.ok(fake.images.has(snapshot));
+    assert.equal((await beat(restored, id, { busy: true, snapshotWake: challenge })).status, 204);
+    assert.equal((await row(id)).saved, null);
+    assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), ids);
+  });
+
+  test("an old beat during a resume that later fails cannot release the fallback", async () => {
     const { id, p } = await running();
     await beat(p, id, idleFor(600));
     fake.set(p, "stopped");
@@ -509,15 +562,45 @@ describe("cloud plane", { skip }, () => {
     await fake.provider.snapshot(original, snapshot, "ready-wake-fixture");
     const saved = { snapshot, ready: true, snapshotIds: await fake.provider.snapshotIds(snapshot) };
     await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, saved]);
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    fake.set(p, "running");
+    const stale = await snapshotChallenge(p, id);
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+
+    const entered = Promise.withResolvers();
+    const fail = Promise.withResolvers();
     cloud.provider = {
       ...fake.provider,
       async resume() {
+        entered.resolve();
+        await fail.promise;
         throw new Error("fixture cannot resume the original machine");
       },
     };
-    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), /cannot resume/);
+    const waking = assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), /cannot resume/);
+    try {
+      await entered.promise;
+      const pending = (await row(id)).saved.wake;
+      assert.notEqual(pending.id, stale);
+      assert.equal(pending.providerId, undefined);
+      cloud = { ...cloud, provider: { ...cloud.provider } };
+      fake.set(p, "running");
+      assert.equal((await beat(p, id, { busy: true, snapshotWake: stale })).status, 204);
+      assert.equal((await beat(p, id, { busy: true, snapshotWake: "request" })).status, 204);
+      await cloudMod.sweep(cloud, USER);
+      assert.ok(fake.images.has(snapshot));
+    } finally {
+      fail.resolve();
+      await waking;
+    }
     const paused = await row(id);
-    assert.deepEqual([paused.state, paused.providerId, paused.saved], ["paused", p, saved]);
+    assert.deepEqual([paused.state, paused.providerId, paused.saved], ["paused", p, { ...saved, fallback: true }]);
+    fake.set(p, "stopped");
+    await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours' where id = $1`, [id]);
+    await cloudMod.sweep(cloud, USER);
+    assert.ok(fake.held(p));
+    assert.ok(fake.images.has(snapshot));
 
     await fake.provider.delete(original);
     cloud = { ...cloud, provider: fake.provider };
@@ -525,6 +608,46 @@ describe("cloud plane", { skip }, () => {
     const restored = await row(id);
     assert.notEqual(restored.providerId, p);
     assert.equal(fake.held(restored.providerId).image, snapshot);
+    fake.set(restored.providerId, "running");
+    await confirmSnapshotWake(restored.providerId, id);
+    assert.equal(fake.images.has(snapshot), false);
+  });
+
+  test("an unreadable wake commit reply keeps the attached replacement and its fallback", async () => {
+    const { id, p } = await running();
+    const snapshot = cloudMod.snapshotName(id, "uncertain-wake-commit");
+    const original = await fake.provider.get(p);
+    await fake.provider.snapshot(original, snapshot, "uncertain-wake-commit");
+    const snapshotIds = await fake.provider.snapshotIds(snapshot);
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, ready: true, snapshotIds }]);
+    await fake.provider.delete(original);
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await row(id)).state, "saved");
+
+    const { pool } = await import("../src/lib/db.ts");
+    const query = pool.query;
+    pool.query = async function (sql, ...args) {
+      const result = await query.call(this, sql, ...args);
+      if (typeof sql === "string" && sql.includes('set "providerId" = $5, "idleSince" = null') && args[0]?.[0] === id) {
+        throw new Error("fixture lost the committed wake reply");
+      }
+      return result;
+    };
+    try {
+      await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), /lost the committed wake reply/);
+    } finally {
+      pool.query = query;
+    }
+
+    const restored = await row(id);
+    assert.equal(restored.state, "awake");
+    assert.notEqual(restored.providerId, p);
+    assert.equal(fake.held(restored.providerId).image, snapshot);
+    assert.ok(fake.images.has(snapshot));
+    fake.set(restored.providerId, "running");
+    await confirmSnapshotWake(restored.providerId, id);
+    assert.equal((await row(id)).saved, null);
+    assert.equal(fake.images.has(snapshot), false);
   });
 
   test("a failed wake leaves the exact pending save recoverable after the original machine disappears", async () => {
@@ -539,10 +662,12 @@ describe("cloud plane", { skip }, () => {
     cloud.provider = {
       ...fake.provider,
       async resume() {
-        assert.deepEqual((await row(id)).saved, saved);
+        const pending = (await row(id)).saved;
+        assert.equal(pending.snapshot, saved.snapshot);
+        assert.equal(pending.wake.providerId, undefined);
         fake.set(p, "running");
         await cloudMod.sweep(cloud, USER);
-        assert.deepEqual((await row(id)).saved, saved);
+        assert.deepEqual((await row(id)).saved, pending);
         assert.deepEqual(await fake.provider.snapshotIds(snapshot), []);
         fake.set(p, "stopped");
         throw new Error("fixture refuses to wake");
@@ -870,7 +995,7 @@ describe("cloud plane", { skip }, () => {
     assert.notEqual(replacement, p);
     assert.equal(fake.held(replacement).image, retry.snapshot);
     fake.set(replacement, "running");
-    await beat(replacement, id, { busy: true });
+    await confirmSnapshotWake(replacement, id);
     assert.deepEqual((await row(id)).saved, { snapshot: null, legacySave: retry.legacySave });
     assert.ok(fake.images.has(snapshot));
     assert.equal(fake.images.has(retry.snapshot), false);

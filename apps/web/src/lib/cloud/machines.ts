@@ -16,7 +16,6 @@ import {
   type Row,
   reachable,
   reconcileMissingMachine,
-  reconcileWokenSnapshot,
   serveToken,
   shortDay,
   sweep,
@@ -541,7 +540,7 @@ export async function resumeMachine(cloud: Cloud, userId: string, id: string, or
 async function lost(row: Row) {
   const { rowCount } = await pool.query(
     `update cloud_machine set "providerId" = null, "updatedAt" = now(),
-        state = case when saved->'ready' = 'true'::jsonb and saved->'discard' is distinct from 'true'::jsonb then 'saved' else 'deleted' end,
+        state = case when saved->'ready' = 'true'::jsonb and saved->'wake'->'confirmed' is distinct from 'true'::jsonb then 'saved' else 'deleted' end,
         saved = case when saved is not null and "providerId" is not null
                      then saved || jsonb_build_object('previousProviderId', "providerId") else saved end
       where id = $1 and "providerId" is not distinct from $2 and retirement is null`,
@@ -605,7 +604,7 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     if (!row.providerId) return view({ state: "starting", url: null });
     if (m && (m.state === "running" || m.state === "starting")) return view(m);
   }
-  let image = row.saved?.ready && !row.saved.discard ? row.saved.snapshot : null;
+  let image = row.saved?.ready && !row.saved.wake?.confirmed ? row.saved.snapshot : null;
   if (!m && !image) {
     const current = await reconcileMissingMachine(cloud.provider, row);
     if (!current) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
@@ -620,47 +619,62 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string) {
     machineId: id, userId: row.userId, size, from, replacingProvider, wakeProviderId: row.providerId, bot: row.kind === "bot",
   });
   if ((from || replacingProvider) && !run.opened) return view({ state: "starting", url: m?.url ?? null });
+  const wake = crypto.randomUUID();
+  const args = [id, replacingProvider ? null : row.providerId, run.id, wake];
+  const ownsRun = `id = $1 and state = 'awake' and retirement is null and "providerId" is not distinct from $2
+    and exists (select 1 from machine_run where id = $3 and "machineId" = $1 and "endedAt" is null)`;
+  const ownsWake = `(saved->>'snapshot' is null or saved->'wake'->'confirmed' = 'true'::jsonb
+    or (saved->'wake'->>'id' = $4 and saved->'wake'->>'providerId' is null))`;
   let made: Machine | null = null;
+  let publishing = false;
   try {
+    // Withhold the challenge until this provider operation has answered successfully.
+    const { rowCount } = await pool.query(
+      `update cloud_machine set saved = case when saved->>'snapshot' is not null and saved->'wake'->'confirmed' is distinct from 'true'::jsonb
+          then saved || jsonb_build_object('wake', jsonb_build_object('id', $4::text, 'runId', $3::text)) else saved end
+        where ${ownsRun}`,
+      args,
+    );
+    if (!rowCount) throw gone();
     if (m) {
       if (m.state !== "running" && m.state !== "starting") m = await cloud.provider.resume(m);
     } else {
       // From its snapshot the disk is the task's as it was, conversation and
-      // all; the snapshot goes once the new machine beats.
+      // all; its fallback stays until the new machine confirms the wake.
       const { files, tag } = await filesFor(cloud, row, row.userId, origin);
       m = made = await cloud.provider.create(files, tag, { image: image!, spec: specOf(size) }).catch(sizeRefused(size));
     }
-    const { rows: [woken] } = await pool.query<Row>(
-      `update cloud_machine c set "providerId" = $2, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "wakeAt" = null,
-              saved = case when not $5::boolean and saved->>'snapshot' is not null then saved || '{"discard":true}'::jsonb else saved end,
+    publishing = true;
+    const { rowCount: woken } = await pool.query(
+      `update cloud_machine set "providerId" = $5, "idleSince" = null, "pausedFor" = null, "resumeTurn" = false, "wakeAt" = null,
+              saved = case when saved->'wake'->>'id' = $4
+                           then jsonb_set(saved, '{wake,providerId}', to_jsonb($5::text)) || '{"fallback":true}'::jsonb else saved end,
               routines = nullif(case when routines ? 'skipped' and not (routines -> 'skipped' ? 'until')
-                                     then jsonb_set(routines - 'waiting', '{skipped,until}', to_jsonb($3::text))
+                                     then jsonb_set(routines - 'waiting', '{skipped,until}', to_jsonb($6::text))
                                      else routines - 'waiting' end, '{}'::jsonb),
               "updatedAt" = now()
-        where id = $1 and state = 'awake' and retirement is null and "providerId" is not distinct from $4
-        returning ${ROW_C}`,
-      [id, m.id, new Date().toISOString(), replacingProvider ? null : m.id, replacingProvider],
+        where ${ownsRun} and ${ownsWake}`,
+      [...args, m.id, new Date().toISOString()],
     );
+    publishing = false;
     // Deleted while it woke.
     if (!woken) throw gone();
-    if (!replacingProvider) {
-      await reconcileWokenSnapshot(cloud.provider, woken, m).catch((e) => console.error(`cloud ${id}: snapshot cleanup still pending:`, e));
-    }
     return view(m);
   } catch (e) {
-    if (made) {
-      const left = made;
-      await cloud.provider.delete(left).catch((err) => console.error(`cloud ${id}: could not delete ${left.id} after a failed wake`, err));
-    }
-    if (run.opened) {
-      await cancelRun(run.id);
-      if (from || replacingProvider) {
-        await pool.query(
-          `update cloud_machine set state = $2, "providerId" = $3, "updatedAt" = now()
-            where id = $1 and state = 'awake' and retirement is null and ("providerId" is null or "providerId" = $3)`,
-          [id, from ?? "awake", row.providerId],
-        );
-      }
+    const { rows: [rollback] } = await pool.query<{ restored: boolean }>(
+      `with rolled_back as (
+          update cloud_machine set state = case when $7::boolean then $5 else state end,
+              "providerId" = case when $7 then $6 else "providerId" end,
+              saved = case when saved->'wake'->>'id' = $4 then saved - 'wake' else saved end, "updatedAt" = now()
+            where ${ownsRun} and ${ownsWake} returning id
+        ), cancelled as (
+          delete from machine_run where $7 and id = $3 and "machineId" in (select id from rolled_back)
+        )
+        select exists(select 1 from rolled_back) as restored`,
+      [...args, from ?? "awake", row.providerId, run.opened],
+    );
+    if (made && (!publishing || rollback.restored)) {
+      await cloud.provider.delete(made).catch((err) => console.error(`cloud ${id}: could not delete its failed wake:`, err));
     }
     throw e;
   }
