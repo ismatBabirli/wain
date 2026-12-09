@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { PoolClient } from "pg";
 import { pool } from "../db.ts";
 import type { Billing } from "./billing.ts";
 import { type BoatSetup, boatConnection } from "./boat-account.ts";
@@ -333,10 +334,23 @@ export async function pauseRow(cloud: Cloud, row: Row, why: PausedFor, resumeTur
   if (rowCount) await closeRun(row.id);
 }
 
+/// Holds the same machine lock through a provider transition and its accounting.
+export async function withMachineTransition<T>(id: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  const key = `wain-provider-transition:${id}`;
+  try {
+    await client.query("select pg_advisory_lock(hashtextextended($1, 0))", [key]);
+    return await work(client);
+  } finally {
+    const unlocked = await client.query<{ ok: boolean }>("select pg_advisory_unlock(hashtextextended($1, 0)) as ok", [key]).catch(() => null);
+    client.release(unlocked?.rows[0]?.ok !== true);
+  }
+}
+
 /// Confirms suspension and closes the same run in one statement, before a wake can claim the row.
-export async function confirmManualPause(row: Row, machine: Machine | undefined | null): Promise<boolean> {
+async function confirmManualPause(row: Row, machine: Machine | undefined | null, client: Pick<PoolClient, "query">): Promise<boolean> {
   if (machine?.state !== "stopped" || (row.pausedFor !== "manual_pending" && row.pausedFor !== "manual_failed")) return false;
-  const { rowCount } = await pool.query(
+  const { rowCount } = await client.query(
     `with paused as (
        update cloud_machine set state = 'paused', "pausedFor" = 'manual', "resumeTurn" = false, "idleSince" = now(), "updatedAt" = now()
         where id = $1 and state = 'awake' and "providerId" = $2 and "manualPauseId" = $3
@@ -351,10 +365,27 @@ export async function confirmManualPause(row: Row, machine: Machine | undefined 
   return rowCount === 1;
 }
 
+/// Rechecks a listed stop under the provider lock before settling the pause.
+export async function reconcileManualPause(cloud: Cloud, row: Row, observed: Machine | undefined | null) {
+  if (observed?.state !== "stopped" || !row.providerId || row.retirement ||
+      (row.pausedFor !== "manual_pending" && row.pausedFor !== "manual_failed")) return false;
+  return withMachineTransition(row.id, async (client) => {
+    const current = await transitionRow(client, row);
+    return current?.providerId && !current.retirement && current.manualPauseId === row.manualPauseId
+      ? confirmManualPause(current, await cloud.provider.get(current.providerId), client) : false;
+  });
+}
+
+async function transitionRow(client: PoolClient, expected: Row) {
+  const { rows: [row] } = await client.query<Row>(`select ${ROW_C} from cloud_machine c
+    where c.id = $1 and c."providerId" = $2`, [expected.id, expected.providerId]);
+  return row;
+}
+
 /// A provider that never confirms a stop leaves the live run open and the pause retryable.
-export async function expireManualPause(row: Row) {
+export async function expireManualPause(row: Row, client: Pick<PoolClient, "query"> = pool) {
   if (row.pausedFor !== "manual_pending") return false;
-  const { rowCount } = await pool.query(
+  const { rowCount } = await client.query(
     `update cloud_machine set "pausedFor" = 'manual_failed' where id = $1 and state = 'awake'
       and retirement is null and "manualPauseId" = $2 and "pausedFor" = 'manual_pending'
       and "updatedAt" < now() - make_interval(secs => $3)`,
@@ -368,10 +399,18 @@ export async function manualPause(cloud: Cloud, row: Row, body: Record<string, u
   if (row.kind !== "task" || row.host !== "cloud" || !row.providerId) return error(404, "unsupported_machine");
   const id = body.id;
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) return error(400, "invalid_body");
-  if (body.status === true) {
+  return withMachineTransition(row.id, async (client) => {
+    const current = await transitionRow(client, row);
+    if (!current?.providerId) return error(404, "unsupported_machine");
+    return pauseTask(cloud, current, current.providerId, id, body.status === true, client);
+  });
+}
+
+async function pauseTask(cloud: Cloud, row: Row, providerId: string, id: string, statusOnly: boolean, client: PoolClient) {
+  if (statusOnly) {
     if (row.manualPauseId === id && row.pausedFor === "manual_pending") {
-      if (await confirmManualPause(row, await cloud.provider.get(row.providerId))) return Response.json({ status: "paused" });
-      if (await expireManualPause(row)) return Response.json({ status: "failed" });
+      if (await confirmManualPause(row, await cloud.provider.get(providerId), client)) return Response.json({ status: "paused" });
+      if (await expireManualPause(row, client)) return Response.json({ status: "failed" });
     }
     const status = row.manualPauseId !== id ? "unknown"
       : row.pausedFor === "manual_pending" ? "pausing"
@@ -383,7 +422,7 @@ export async function manualPause(cloud: Cloud, row: Row, body: Record<string, u
   if (row.manualPauseId === id && row.pausedFor !== "manual_pending" && row.pausedFor !== "manual_failed") {
     return Response.json({ status: row.state === "paused" ? "paused" : "resumed" });
   }
-  const { rowCount } = await pool.query(
+  const { rowCount } = await client.query(
     `update cloud_machine set "manualPauseId" = $2, "pausedFor" = 'manual_pending', "updatedAt" = now()
       where id = $1 and state = 'awake' and retirement is null and "pausedFor" is distinct from 'manual_pending'
         and ("manualPauseId" is distinct from $2 or "pausedFor" = 'manual_failed')`,
@@ -391,7 +430,7 @@ export async function manualPause(cloud: Cloud, row: Row, body: Record<string, u
   );
   if (!rowCount) {
     // Idle pause can win between the task fencing its queue and this request reaching Cloud.
-    const paused = await pool.query(
+    const paused = await client.query(
       `update cloud_machine set "manualPauseId" = $2 where id = $1 and state = 'paused' and retirement is null
         and "manualPauseId" is distinct from $2`,
       [row.id, id],
@@ -400,14 +439,14 @@ export async function manualPause(cloud: Cloud, row: Row, body: Record<string, u
   }
   const pending: Row = { ...row, manualPauseId: id, pausedFor: "manual_pending" };
   try {
-    let machine = await cloud.provider.get(row.providerId);
+    let machine = await cloud.provider.get(providerId);
     if (!machine) throw new Refused(404, "machine_gone", "Cloud no longer has this machine.");
     if (machine.state !== "stopped" && machine.state !== "stopping") machine = await cloud.provider.pause(machine);
-    if (await confirmManualPause(pending, machine)) return Response.json({ status: "paused" });
+    if (await confirmManualPause(pending, machine, client)) return Response.json({ status: "paused" });
     // The list and the sweep can confirm the stop while this machine's connection is suspended.
     return Response.json({ status: "pausing" });
   } catch (e) {
-    await pool.query(
+    await client.query(
       `update cloud_machine set "pausedFor" = 'manual_failed'
         where id = $1 and state = 'awake' and retirement is null and "manualPauseId" = $2 and "pausedFor" = 'manual_pending'`,
       [row.id, id],
@@ -684,7 +723,7 @@ async function sweepRow(cloud: Cloud, provider: Provider, row: SweptRow, m: Mach
     if (row.state === "paused") return;
   }
   if (row.state === "awake") {
-    if (await confirmManualPause(row, m)) return;
+    if (await reconcileManualPause(cloud, row, m)) return;
     if (row.pausedFor === "manual_pending") {
       await expireManualPause(row);
       return;

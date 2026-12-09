@@ -446,7 +446,7 @@ describe("cloud plane", { skip }, () => {
     const claimed = await claimRetirement(fake.provider, pending, null);
     fake.set(p, "stopped");
 
-    assert.equal(await cloudMod.confirmManualPause(pending, await fake.provider.get(p)), false);
+    assert.equal(await cloudMod.reconcileManualPause(cloud, pending, await fake.provider.get(p)), false);
     await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "retirement_pending" });
     const current = await row(id);
     const [run] = await runs(id);
@@ -476,6 +476,46 @@ describe("cloud plane", { skip }, () => {
     assert.ok((await runs(id))[0].endedAt);
     await plane.resumeMachine(cloud, USER, id, SITE);
     assert.equal((await runs(id)).length, 2);
+  });
+
+  test("manual pause waits for the provider wake before it can confirm suspension", async () => {
+    const { id, p } = await running();
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    fake.provider.resume = async (machine) => {
+      entered.resolve();
+      await release.promise;
+      return resume(machine);
+    };
+    const wake = plane.resumeMachine(cloud, USER, id, SITE);
+    const request = { id: randomUUID() };
+    let pause;
+    try {
+      await entered.promise;
+      pause = cloudMod.manualPause(cloud, await row(id), request);
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const { rows: [{ waiting }] } = await db.query(`select exists(select 1 from pg_locks
+          where locktype = 'advisory' and not granted) as waiting`);
+        if (waiting) break;
+        if (attempt === 49) assert.fail("manual pause did not wait for the provider transition");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(fake.held(p).state, "stopped");
+      assert.equal((await runs(id))[0].endedAt, null);
+    } finally {
+      fake.provider.resume = resume;
+      release.resolve();
+      await wake;
+    }
+    assert.deepEqual(await (await pause).json(), { status: "pausing" });
+    assert.equal(fake.held(p).state, "stopping");
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "stopped");
+    assert.deepEqual(await (await cloudMod.manualPause(cloud, await row(id), { ...request, status: true })).json(), { status: "paused" });
+    assert.ok((await runs(id))[0].endedAt);
   });
 
   test("a timed-out manual pause closes at the last beat only after the provider confirms disappearance", async () => {
