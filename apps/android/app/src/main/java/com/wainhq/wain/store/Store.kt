@@ -146,6 +146,7 @@ class Store(private val context: Context) {
     /** Each session's unsent reply, kept across leaving the screen. */
     val drafts = mutableStateMapOf<SessionKey, String>()
     private val cloudReplyFailures = mutableStateMapOf<SessionKey, List<CloudReply>>()
+    private val cloudReplyConfirmations = mutableStateMapOf<SessionKey, CloudReply>()
 
     private fun replyKey(key: SessionKey) = "cloud.reply.${key.server}.${key.id}"
 
@@ -154,15 +155,30 @@ class Store(private val context: Context) {
         if (key !in cloudReplyFailures) cloudReplyFailures[key] = cloudReplyList(key, "failed")
         if (cloud.replies[key] != null) return
         val reply = savedCloudReply(key) ?: return
-        val phase = if (reply.phase == CloudReplyPhase.Waking || reply.phase == CloudReplyPhase.WakeFailed) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
+        val phase = when {
+            reply.phase == CloudReplyPhase.Waking || reply.phase == CloudReplyPhase.WakeFailed -> CloudReplyPhase.WakeFailed
+            reply.attempted == false -> CloudReplyPhase.SendFailed
+            else -> CloudReplyPhase.Unconfirmed
+        }
         if (queuedCloudReplies(key).any { it.id == reply.id } ||
             recordCloudReplyFailure(key, reply.copy(phase = phase))) saveCloudReply(key, null)
     }
 
-    fun cloudRecoveryReply(key: SessionKey): CloudReply? {
-        val queued = queuedCloudReplies(key)
-        return cloudReplyFailures[key]?.firstOrNull { reply -> queued.none { it.id == reply.id } }
+    fun cloudRecoveryReply(key: SessionKey): CloudReply? = cloudRecoveryReplies(key).singleOrNull()
+        ?.takeIf { !it.detached && it.phase != CloudReplyPhase.Unconfirmed }
+
+    fun cloudRecoveryReplies(key: SessionKey): List<CloudReply> {
+        val queued = queuedCloudReplies(key).associateBy { it.id }
+        return cloudReplyFailures[key].orEmpty().mapNotNull { reply ->
+            val held = queued[reply.id] ?: return@mapNotNull reply
+            if (held.detached) reply.copy(phase = CloudReplyPhase.Unconfirmed, detached = true) else null
+        }.sortedWith { a, b ->
+            val time = (a.createdAt ?: Long.MIN_VALUE).compareTo(b.createdAt ?: Long.MIN_VALUE)
+            if (time == 0 && a.createdAt != null && b.createdAt != null) a.id.compareTo(b.id) else time
+        }
     }
+
+    fun cloudReplyConfirmation(key: SessionKey) = cloudReplyConfirmations[key]
 
     private fun savedCloudReply(key: SessionKey): CloudReply? {
         val saved = prefs.getString(replyKey(key), null) ?: return null
@@ -172,7 +188,8 @@ class Store(private val context: Context) {
     private fun clearInterruptedCloudReply(key: SessionKey, id: String): Boolean {
         val active = cloud.replies[key]
         val stale = if (active != null) {
-            active.id == id && (active.phase == CloudReplyPhase.WakeFailed || active.phase == CloudReplyPhase.SendFailed)
+            active.id == id && (active.phase == CloudReplyPhase.WakeFailed ||
+                active.phase == CloudReplyPhase.SendFailed || active.phase == CloudReplyPhase.Unconfirmed)
         } else {
             savedCloudReply(key)?.id == id
         }
@@ -211,10 +228,12 @@ class Store(private val context: Context) {
 
     fun recordCloudReplyFailure(key: SessionKey, reply: CloudReply): Boolean {
         val failures = (cloudReplyFailures[key] ?: cloudReplyList(key, "failed")).toMutableList()
+        if (failures.isEmpty()) cloudReplyConfirmations.remove(key)
         val position = failures.indexOfFirst { it.id == reply.id }
         if (position == -1) failures.add(reply) else failures[position] = reply
-        if (!saveCloudReplyList(key, "failed", failures)) return false
-        cloudReplyFailures[key] = failures
+        val detached = failures.map { if (failures.size > 1 || it.phase == CloudReplyPhase.Unconfirmed) it.copy(detached = true) else it }
+        if (!saveCloudReplyList(key, "failed", detached)) return false
+        cloudReplyFailures[key] = detached
         return true
     }
 
@@ -223,6 +242,38 @@ class Store(private val context: Context) {
         if (!saveCloudReplyList(key, "failed", failures)) return false
         cloudReplyFailures[key] = failures
         return true
+    }
+
+    fun confirmCloudReplyFailure(key: SessionKey, id: String, fallback: CloudReply? = null): Boolean {
+        val saved = (cloudReplyFailures[key] ?: cloudReplyList(key, "failed")).find { it.id == id } ?: fallback
+        if (!resolveCloudReplyFailure(key, id) || !clearInterruptedCloudReply(key, id)) return false
+        if (saved != null) cloudReplyConfirmations[key] = saved
+        return true
+    }
+
+    private suspend fun cloudRecoveryStatus(key: SessionKey, id: String): CloudRecoveryStatus {
+        return when (call(key.server, "cloud_task_recovery_status", jsonOf("sessionId" to key.id, "messageId" to id), timeoutMs = 8_000)) {
+            JsonPrimitive("sent") -> CloudRecoveryStatus.Sent
+            JsonPrimitive("queued") -> CloudRecoveryStatus.Queued
+            JsonPrimitive("retryable") -> CloudRecoveryStatus.Retryable
+            JsonPrimitive("unconfirmed") -> CloudRecoveryStatus.Unconfirmed
+            else -> throw WainError("Couldn’t check delivery. Try again.")
+        }
+    }
+
+    /** Checks one original ID without admitting a send or waking the machine. */
+    suspend fun checkCloudReply(key: SessionKey, id: String): CloudRecoveryStatus {
+        val status = cloudRecoveryStatus(key, id)
+        val reply = cloudRecoveryReplies(key).find { it.id == id } ?: return status
+        if (status == CloudRecoveryStatus.Sent) {
+            check(confirmCloudReplyFailure(key, id)) { "Couldn’t check delivery. Try again." }
+            if (queuedCloudReplies(key).any { it.id == id }) updateQueuedCloudReply(key, id)
+        } else if (status == CloudRecoveryStatus.Retryable && reply.phase == CloudReplyPhase.Unconfirmed) {
+            check(recordCloudReplyFailure(key, reply.copy(phase = CloudReplyPhase.SendFailed, attempted = true))) {
+                "Couldn’t check delivery. Try again."
+            }
+        }
+        return status
     }
 
     /** An emptied queue can mean a failed handoff. Retire each draft only on its own receipt. */
@@ -235,10 +286,17 @@ class Store(private val context: Context) {
                 continue
             }
             if (receipt["queued"] is kotlinx.serialization.json.JsonObject || queuedCloudReplies(key).none { it.id == reply.id }) continue
-            val delivered = receipt != JsonNull && receipt["uncertain"] != JsonPrimitive(true)
+            val proof = if (receipt == JsonNull || receipt["uncertain"] == JsonPrimitive(true)) {
+                try { cloudRecoveryStatus(key, reply.id) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { CloudRecoveryStatus.Unconfirmed }
+            } else CloudRecoveryStatus.Sent
+            if (proof == CloudRecoveryStatus.Queued || queuedCloudReplies(key).none { it.id == reply.id }) continue
+            val delivered = proof == CloudRecoveryStatus.Sent
             if (!delivered) {
-                if (!recordCloudReplyFailure(key, reply.copy(phase = CloudReplyPhase.SendFailed))) continue
-            } else if (!resolveCloudReplyFailure(key, reply.id)) {
+                val phase = if (proof == CloudRecoveryStatus.Retryable) CloudReplyPhase.SendFailed else CloudReplyPhase.Unconfirmed
+                if (!recordCloudReplyFailure(key, reply.copy(phase = phase, attempted = true))) continue
+            } else if (!confirmCloudReplyFailure(key, reply.id, reply.takeIf { it.detached })) {
                 continue
             }
             if (!clearInterruptedCloudReply(key, reply.id)) continue
@@ -1133,7 +1191,7 @@ class Store(private val context: Context) {
     suspend fun send(
         key: SessionKey, text: String, model: String? = null, effort: String? = null,
         stance: String? = null, fast: Boolean? = null, effortMoved: Boolean = false, harness: String? = null,
-        messageId: String? = null,
+        messageId: String? = null, needsRetryProof: Boolean = false, attachments: List<String> = emptyList(),
     ): Boolean {
         return try {
             if (messageId != null && cloudNeedsWake(key.server)) {
@@ -1155,6 +1213,9 @@ class Store(private val context: Context) {
                 } catch (error: WainError) {
                     if (error.message?.contains("unknown command") != true) throw error
                 }
+                if (needsRetryProof && cloudRecoveryStatus(key, messageId) != CloudRecoveryStatus.Retryable) {
+                    throw WainError("Delivery unconfirmed")
+                }
             }
             var item = decodeOrNull<SessionItem>(c.call("get_session_by_id", jsonOf("sessionId" to key.id, "turns" to 0)).ok)
                 ?: throw WainError("Session not found")
@@ -1170,15 +1231,18 @@ class Store(private val context: Context) {
                 permissionMode = Picks.taskStance(item.harness, stance ?: item.permissionMode),
                 fast = fast ?: item.fast ?: false,
             )
-            if (messageId != null && sent.harness == "opencode") {
-                cloud.replies[key]?.let { saveCloudReply(key, it.copy(phase = CloudReplyPhase.Dispatching)) }
+            if (messageId != null) {
+                cloud.replies[key]?.let {
+                    val phase = if (sent.harness == "opencode") CloudReplyPhase.Dispatching else CloudReplyPhase.Sending
+                    check(saveCloudReply(key, it.copy(phase = phase, attempted = true))) { "Couldn’t save your draft." }
+                }
             }
             val reply = c.call(
                 "send_msg",
                 jsonOf(
                     "sessionId" to key.id,
                     "prompt" to text,
-                    "attachmentPaths" to emptyList<String>(),
+                    "attachmentPaths" to attachments,
                     "harness" to sent.harness,
                     "model" to sent.model,
                     "effort" to sent.effort,
@@ -1211,8 +1275,21 @@ class Store(private val context: Context) {
             sends[key] = (sends[key] ?: 0) + 1
             true
         } catch (e: Exception) {
-            if (messageId != null) cloud.replies[key]?.let {
-                val phase = if (it.phase == CloudReplyPhase.Waking) CloudReplyPhase.WakeFailed else CloudReplyPhase.SendFailed
+            if (messageId != null) cloud.replies[key]?.takeIf { it.id == messageId }?.let {
+                val proof = if (it.attempted == true && e !is kotlinx.coroutines.CancellationException) {
+                    try { cloudRecoveryStatus(key, messageId) }
+                    catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                    catch (_: Exception) { CloudRecoveryStatus.Unconfirmed }
+                } else null
+                if (proof == CloudRecoveryStatus.Sent) return true
+                if (proof == CloudRecoveryStatus.Queued &&
+                    updateQueuedCloudReply(key, messageId, it)) return true
+                val phase = when {
+                    proof == CloudRecoveryStatus.Retryable -> CloudReplyPhase.SendFailed
+                    it.attempted == true -> CloudReplyPhase.Unconfirmed
+                    it.phase == CloudReplyPhase.Waking -> CloudReplyPhase.WakeFailed
+                    else -> CloudReplyPhase.SendFailed
+                }
                 val failure = it.copy(phase = phase)
                 if (recordCloudReplyFailure(key, failure)) saveCloudReply(key, null)
                 else saveCloudReply(key, failure)

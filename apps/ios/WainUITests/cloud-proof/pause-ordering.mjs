@@ -85,6 +85,7 @@ try {
   await until(async () => (await observed()).includes("Hold the current reply"));
   const queued = args("Run this queued follow-up", randomUUID());
   assert.equal((await desktop.call("send_msg", queued)).queued.id, queued.messageId);
+  assert.equal(await desktop.call("cloud_task_recovery_status", { sessionId, messageId: queued.messageId }), "queued");
   assert.equal((await phone.call("cloud_task_pause", { sessionId, action: "after_reply" })).phase, "scheduled");
   const later = args("Arrived from a second client after scheduling", randomUUID());
   assert.equal((await desktop.call("send_msg", later)).queued.id, later.messageId);
@@ -208,8 +209,15 @@ try {
         assert.ok(await restoredClient.call("cloud_task_message_status", { sessionId, messageId: lost.messageId }));
         await restoredClient.call("send_msg", lost);
         assert.equal(await restoredClient.call("cloud_task_message_status", { sessionId, messageId: intentOnly.messageId }), null);
+        const recovery = (messageId) => restoredClient.call("cloud_task_recovery_status", { sessionId, messageId });
+        assert.equal(await recovery(intentOnly.messageId), "retryable");
+        assert.equal(await recovery(uncertain.messageId), "unconfirmed");
+        assert.equal(await recovery(randomUUID()), "unconfirmed");
+        const beforeCheck = await restoredClient.call("get_session_by_id", { sessionId, turns: 20 });
+        assert.equal(beforeCheck.events.some((event) => event.id === intentOnly.messageId), false);
         await restoredClient.call("send_msg", intentOnly);
         await restoredClient.call("send_msg", intentOnly);
+        assert.equal(await recovery(intentOnly.messageId), "sent");
         assert.equal((await restoredClient.call("cloud_task_message_status", { sessionId, messageId: uncertain.messageId })).uncertain, true);
         await assert.rejects(restoredClient.call("send_msg", uncertain), /could not confirm/);
         const edit = args("An edited reply is a separate send", randomUUID());

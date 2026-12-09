@@ -2414,6 +2414,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_task_pause_status() => ok(crate::cloud_pause::status().await);
         cloud_task_message_status(session_id: String, message_id: uuid::Uuid) =>
             crate::cloud_pause::receipt(&session_id, message_id).await.map_err(|e| e.to_string());
+        cloud_task_recovery_status(session_id: String, message_id: uuid::Uuid) =>
+            crate::cloud_pause::recovery_status(&session_id, message_id).await.map_err(|e| e.to_string());
         cloud_machines() => crate::cloud_tasks::list().await;
         // A bot's own Cloud machine (#258): made and saved here for New bot,
         // which then makes the bot on it; deleted with its row once its bot

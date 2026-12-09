@@ -24,12 +24,14 @@ final class CloudTaskTests: XCTestCase {
         initial.updateQueuedReply(key, id: first.id, reply: active)
 
         let restarted = CloudModel()
-        XCTAssertEqual(restarted.restoreReply(key)?.id, later.id)
+        _ = restarted.restoreReply(key)
+        XCTAssertEqual(restarted.recoveryReplies(key).map(\.id), [later.id])
         restarted.reconcileQueuedReply(key, active, delivered: true)
 
         let subsequentLaunch = CloudModel()
         XCTAssertTrue(subsequentLaunch.queuedReplies(key).isEmpty)
-        XCTAssertEqual(subsequentLaunch.restoreReply(key)?.id, later.id)
+        _ = subsequentLaunch.restoreReply(key)
+        XCTAssertEqual(subsequentLaunch.recoveryReplies(key).map(\.id), [later.id])
         subsequentLaunch.resolveFailure(key, id: later.id)
         XCTAssertNil(subsequentLaunch.restoreReply(key))
     }

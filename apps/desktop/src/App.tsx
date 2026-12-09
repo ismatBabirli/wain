@@ -218,7 +218,7 @@ import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { bindCloudReplyAttachments, bindCloudReplyDelivery, failedCloudReplies, finishCloudReplyAttachments, isCloudReplyInFlight, matchesCloudReply, readCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, watchCloudReplyQueues, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
+import { bindCloudReplyAttachments, bindCloudReplyDelivery, checkCloudReply, cloudReplyConfirmation, confirmCloudReply, failedCloudReplies, finishCloudReplyAttachments, isCloudReplyInFlight, matchesCloudReply, ordinaryCloudFailure, readCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, watchCloudReplyQueues, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -563,23 +563,39 @@ function App() {
       if (attachments.length) restoreAttachments(attachmentKey(composerKey, composerCwd), attachments);
       return;
     }
-    if (selectedSessionId && (taskMachine?.host === "cloud" || cloudReply)) {
+    if (selectedSessionId && (taskMachine?.host === "cloud" || cloudReply || cloudFailures.length)) {
       const session = selectedSessionId;
       const tray = attachmentKey(session, composerCwd);
       const pending = readCloudReply(activeServer, session);
       if (isCloudReplyInFlight(pending?.phase)) return;
-      const oldest = failedCloudReplies(activeServer, session)[0];
-      const original = retry ?? (oldest && matchesCloudReply(oldest, message, attachments) ? oldest : undefined);
-      let reply: PendingCloudReply = original ?? { id: crypto.randomUUID(), text: message, attachments, phase: "sending" };
+      const failures = failedCloudReplies(activeServer, session);
+      const ordinary = ordinaryCloudFailure(failures);
+      const original = retry ? failures.find((entry) => entry.id === retry.id && entry.phase !== "unconfirmed")
+        : ordinary && matchesCloudReply(ordinary, message, attachments) ? ordinary : undefined;
+      if (retry && !original) return;
+      const composerSubmission = !retry || retry.id === ordinary?.id;
+      let reply: PendingCloudReply = {
+        ...(original ?? { id: crypto.randomUUID(), text: message, attachments, phase: "sending",
+          createdAt: Date.now(), attempted: false }),
+        composerSubmission,
+      };
       const scope = { server: activeServer, session, replyId: reply.id };
       const ownsActive = () => readCloudReply(activeServer, session)?.id === reply.id;
       let staged = false;
       let wentToWake = original?.phase === "wake_failed";
-      const stage = (phase: CloudReplyPhase) => {
+      const clearSubmittedDraft = () => {
+        if (!composerSubmission ||
+          !matchesCloudReply(reply, readDraft(session).trim(), readAttachments(tray))) return;
+        writeDraft(session, "");
+        for (const file of reply.attachments) removeAttachment(tray, file.path);
+      };
+      const stage = (phase: CloudReplyPhase, attempted?: boolean) => {
         if (staged && !ownsActive()) return;
+        if (attempted !== undefined) reply = { ...reply, attempted };
         if (phase === "waking") wentToWake = true;
-        if (phase === "wake_failed" || phase === "send_failed") {
+        if (phase === "wake_failed" || phase === "send_failed" || phase === "unconfirmed") {
           updateFailedCloudReply(activeServer, session, reply.id, { ...reply, phase });
+          if (phase === "unconfirmed") clearSubmittedDraft();
           writeCloudReply(activeServer, session);
         } else {
           writeCloudReply(activeServer, session, { ...reply, phase });
@@ -589,7 +605,7 @@ function App() {
       };
       try {
         // Keep a draft from an interrupted launch when a new message replaces it in the composer.
-        if (pending?.phase === "wake_failed" || pending?.phase === "send_failed") {
+        if (pending && pending.phase !== "sent" && !isCloudReplyInFlight(pending.phase)) {
           updateFailedCloudReply(activeServer, session, pending.id, pending);
         }
         stage("sending");
@@ -609,7 +625,8 @@ function App() {
       let held = false;
       const queued = () => {
         if (!ownsActive()) return;
-        updateQueuedCloudReply(activeServer, session, reply.id, { ...reply, phase: wentToWake ? "wake_failed" : "send_failed" });
+        updateQueuedCloudReply(activeServer, session, reply.id, { ...reply, detached: original ? true : reply.detached,
+          phase: wentToWake ? "wake_failed" : "send_failed" });
         held = true;
       };
       const payload = async (server: ServerId) => {
@@ -632,13 +649,11 @@ function App() {
         return deliveryAttachments;
       };
       if (!ownsActive()) return;
-      if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage, queued, payload, pinDelivery })) {
+      if (await handleSendMsg(reply.text, reply.attachments, null, null, warmId, { id: reply.id, stage, queued, payload, pinDelivery,
+        needsRetryProof: original?.attempted === true })) {
         if (!held && !ownsActive()) return;
-        if (matchesCloudReply(reply, readDraft(session).trim(), readAttachments(tray))) {
-          writeDraft(session, "");
-          for (const file of reply.attachments) removeAttachment(tray, file.path);
-        }
-        updateFailedCloudReply(activeServer, session, reply.id);
+        clearSubmittedDraft();
+        if (!held) confirmCloudReply(activeServer, session, reply.id);
         if (wentToWake && !held) stage("sent");
         else {
           writeCloudReply(activeServer, session);
@@ -792,8 +807,9 @@ function App() {
     allServers.some((server) => server.id === activeServer && server.status === "connected"));
   const cloudActiveReply = selectedSessionId ? readCloudReply(activeServer, selectedSessionId) : undefined;
   const cloudDispatching = cloudActiveReply?.phase === "dispatching";
-  const cloudFailure = selectedSessionId ? failedCloudReplies(activeServer, selectedSessionId)[0] : undefined;
-  const cloudReply = cloudActiveReply?.phase === "waking" ? cloudActiveReply : cloudFailure ?? cloudActiveReply;
+  const cloudFailures = selectedSessionId ? failedCloudReplies(activeServer, selectedSessionId) : [];
+  const cloudConfirmation = selectedSessionId ? cloudReplyConfirmation(activeServer, selectedSessionId) : undefined;
+  const cloudReply = cloudActiveReply;
   // A task whose machine sits on a Boat Wain can't use now (#260).
   const boatGone = !!selectedSessionId && !!machineOf(activeServer)?.unreachable;
   useCloudBillingAlerts(useCloud().on);
@@ -2764,10 +2780,20 @@ function App() {
   const composerCwd = selectedSession?.cwd ?? projectPath;
   useEffect(() => {
     if (!selectedSessionId) return;
-    const pending = failedCloudReplies(activeServer, selectedSessionId)[0];
+    const active = readCloudReply(activeServer, selectedSessionId);
+    const pending = ordinaryCloudFailure(failedCloudReplies(activeServer, selectedSessionId));
     const tray = attachmentKey(selectedSessionId, composerCwd);
+    if (active?.phase === "unconfirmed" && active.composerSubmission !== false &&
+        matchesCloudReply(active, readDraft(selectedSessionId).trim(), readAttachments(tray))) {
+      updateFailedCloudReply(activeServer, selectedSessionId, active.id, active);
+      writeDraft(selectedSessionId, "");
+      for (const file of active.attachments) removeAttachment(tray, file.path);
+      writeCloudReply(activeServer, selectedSessionId);
+      cloudReplyChanged((n) => n + 1);
+      return;
+    }
     if (pending && !readDraft(selectedSessionId) && !readAttachments(tray).length &&
-        !isCloudReplyInFlight(readCloudReply(activeServer, selectedSessionId)?.phase)) {
+        !isCloudReplyInFlight(active?.phase)) {
       writeDraft(selectedSessionId, pending.text);
       restoreAttachments(tray, pending.attachments);
     }
@@ -5499,8 +5525,16 @@ function App() {
         ) : (
         <>
         {taskMachine?.host === "cloud" && selectedSessionId && (
-          <CloudPauseNotice machine={taskMachine} server={activeServer} session={selectedSessionId} pause={pause} reply={cloudReply}
-            retry={() => { if (cloudFailure) void sendFromComposer(cloudFailure.text, cloudFailure.attachments, undefined, cloudFailure); }} />
+          <CloudPauseNotice key={JSON.stringify([activeServer, selectedSessionId])} machine={taskMachine} server={activeServer}
+            session={selectedSessionId} pause={pause} reply={cloudReply} saved={cloudFailures} confirmation={cloudConfirmation}
+            sending={isCloudReplyInFlight(cloudActiveReply?.phase)}
+            retry={(entry) => sendFromComposer(entry.text, entry.attachments, undefined, entry)}
+            check={async (id) => {
+              const outcome = await checkCloudReply(activeServer, selectedSessionId, id);
+              cloudReplyChanged((n) => n + 1);
+              return outcome;
+            }}
+            focusComposer={() => document.querySelector<HTMLElement>('[data-chat-composer]')?.focus()} />
         )}
         <ChatInput
           retainDraft={taskMachine?.host === "cloud"}
@@ -5532,6 +5566,7 @@ function App() {
             const cancelled = await handleCancelQueued();
             if (cancelled && selectedSessionId && taskMachine?.host === "cloud") {
               updateQueuedCloudReply(activeServer, selectedSessionId, cancelled.id);
+              updateFailedCloudReply(activeServer, selectedSessionId, cancelled.id);
             }
             return cancelled;
           }}

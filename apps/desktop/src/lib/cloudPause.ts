@@ -6,18 +6,24 @@ import { invoke, LOCAL, qualify, splitPath, type ServerId } from "@/lib/transpor
 
 export type PausePhase = "scheduled" | "pausing" | "failed" | null;
 export type PauseAction = "now" | "after_reply" | "stop" | "cancel" | "retry";
-export type CloudReplyPhase = "waking" | "sending" | "dispatching" | "wake_failed" | "send_failed" | "sent";
+export type CloudReplyPhase = "waking" | "sending" | "dispatching" | "wake_failed" | "send_failed" | "unconfirmed" | "sent";
 export type PendingCloudReply = {
   id: string;
   text: string;
   attachments: Attachment[];
   attachmentPayload?: (string | null)[];
   deliveryAttachments?: string[];
+  createdAt?: number;
+  attempted?: boolean;
+  detached?: boolean;
+  composerSubmission?: boolean;
   phase: CloudReplyPhase;
 };
 export type CloudMessageStatus = SendOutcome & { uncertain?: boolean };
+export type CloudRecoveryStatus = "queued" | "sent" | "retryable" | "unconfirmed";
 
 const cloudReplies = new Map<string, PendingCloudReply>();
+const confirmations = new Map<string, PendingCloudReply>();
 const queueChanged = channel<void>();
 const replyPrefix = "wain.cloudReply.";
 const queueSuffix = ".queued";
@@ -91,6 +97,7 @@ async function reclaimCloudAttachments(onlyOwner?: ServerId) {
 export function discardCloudReplies(server: ServerId, session: string) {
   const key = replyKey(server, session);
   cloudReplies.delete(key);
+  confirmations.delete(key);
   localStorage.removeItem(key);
   localStorage.removeItem(key + queueSuffix);
   localStorage.removeItem(`${key}.failed`);
@@ -112,7 +119,8 @@ function storedCloudReply(server: ServerId, session: string): PendingCloudReply 
     const stored = localStorage.getItem(key);
     if (!stored) return;
     const reply = JSON.parse(stored) as PendingCloudReply;
-    const phase = reply.phase === "waking" || reply.phase === "wake_failed" ? "wake_failed" : "send_failed";
+    const phase = reply.phase === "waking" || reply.phase === "wake_failed" ? "wake_failed"
+      : reply.phase === "unconfirmed" || reply.phase === "dispatching" || reply.attempted !== false ? "unconfirmed" : "send_failed";
     return { ...reply, phase };
   } catch {
     return undefined;
@@ -150,15 +158,20 @@ export function updateQueuedCloudReply(server: ServerId, session: string, id: st
 }
 
 export function failedCloudReplies(server: ServerId, session: string): PendingCloudReply[] {
-  const queued = queuedCloudReplies(server, session);
-  return storedCloudFailures(server, session).filter((reply) => !queued.some((item) => item.id === reply.id));
+  const queued = new Map(queuedCloudReplies(server, session).map((item) => [item.id, item]));
+  return storedCloudFailures(server, session).flatMap((reply) => {
+    const held = queued.get(reply.id);
+    if (!held) return [reply];
+    return held.detached ? [{ ...reply, phase: "unconfirmed" as const, detached: true }] : [];
+  }).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) ||
+    (a.createdAt !== undefined && b.createdAt !== undefined ? a.id.localeCompare(b.id) : 0));
 }
 
 function storedCloudFailures(server: ServerId, session: string): PendingCloudReply[] {
   const stored = localStorage.getItem(`${replyKey(server, session)}.failed`);
   const failed: PendingCloudReply[] = stored ? JSON.parse(stored) : [];
   const interrupted = readCloudReply(server, session);
-  if (interrupted && (interrupted.phase === "wake_failed" || interrupted.phase === "send_failed") &&
+  if (interrupted && !isCloudReplyInFlight(interrupted.phase) && interrupted.phase !== "sent" &&
       !failed.some((reply) => reply.id === interrupted.id)) return [...failed, interrupted];
   return failed;
 }
@@ -168,16 +181,55 @@ export function updateFailedCloudReply(server: ServerId, session: string, id: st
   const failed = storedCloudFailures(server, session);
   const existing = failed.findIndex((item) => item.id === id);
   if (reply) {
-    const safe = { ...reply, attachments: reply.attachments.map((file) => ({ ...file, preview: null })) };
+    if (!failed.length) confirmations.delete(replyKey(server, session));
+    const safe = { ...reply, detached: reply.detached || reply.phase === "unconfirmed" || failed[existing]?.detached,
+      attachments: reply.attachments.map((file) => ({ ...file, preview: null })) };
     if (existing === -1) failed.push(safe);
     else failed[existing] = safe;
   } else if (existing !== -1) {
     failed.splice(existing, 1);
   }
   const key = `${replyKey(server, session)}.failed`;
-  if (failed.length) localStorage.setItem(key, JSON.stringify(failed));
+  if (failed.length) localStorage.setItem(key, JSON.stringify(failed.length > 1 ? failed.map((item) => ({ ...item, detached: true })) : failed));
   else localStorage.removeItem(key);
   scheduleCloudAttachmentReclaim();
+}
+
+export function ordinaryCloudFailure(replies: PendingCloudReply[]) {
+  const [reply] = replies;
+  return replies.length === 1 && !reply.detached && reply.phase !== "unconfirmed" ? reply : undefined;
+}
+
+export function cloudReplyConfirmation(server: ServerId, session: string) {
+  return confirmations.get(replyKey(server, session));
+}
+
+export function confirmCloudReply(server: ServerId, session: string, id: string, queued?: PendingCloudReply) {
+  const saved = storedCloudFailures(server, session).find((item) => item.id === id) ?? queued;
+  if (saved) confirmations.set(replyKey(server, session), saved);
+  updateFailedCloudReply(server, session, id);
+}
+
+export const readCloudRecoveryStatus = (server: ServerId, session: string, id: string, signal?: AbortSignal) =>
+  invoke<CloudRecoveryStatus>("cloud_task_recovery_status", { sessionId: session, messageId: id }, server, signal);
+
+export async function checkCloudReply(server: ServerId, session: string, id: string) {
+  const status = await readCloudRecoveryStatus(server, session, id);
+  const reply = failedCloudReplies(server, session).find((item) => item.id === id);
+  if (!reply) return status;
+  if (status === "sent") {
+    const queued = queuedCloudReplies(server, session).find((item) => item.id === id);
+    if (queued) {
+      reconcileQueuedCloudReply(server, session, queued, { snapshot: null, queued: null, issues: [] });
+      return status;
+    }
+    const active = readCloudReply(server, session);
+    if (active?.id === id && !isCloudReplyInFlight(active.phase)) writeCloudReply(server, session);
+    confirmCloudReply(server, session, id, reply);
+  } else if (status === "retryable" && reply.phase === "unconfirmed") {
+    updateFailedCloudReply(server, session, id, { ...reply, phase: "send_failed", attempted: true, detached: true });
+  }
+  return status;
 }
 
 export function matchesCloudReply(reply: PendingCloudReply, text: string, attachments: Attachment[]) {
@@ -224,15 +276,16 @@ export async function bindCloudReplyDelivery(scope: CloudReplyScope, server: Ser
 }
 
 /// Keeps an uncertain or failed handoff on the existing retry surface under its original ID.
-export function reconcileQueuedCloudReply(server: ServerId, session: string, reply: PendingCloudReply, status: CloudMessageStatus | null) {
+export function reconcileQueuedCloudReply(server: ServerId, session: string, reply: PendingCloudReply, status: CloudMessageStatus | null, retryable = false) {
   // Cancel can remove the local record while the status read is out.
   if (status?.queued || !queuedCloudReplies(server, session).some((item) => item.id === reply.id)) return false;
   const active = storedCloudReply(server, session);
   // A live send still has to clear its active draft after it saves queue admission.
   if (active?.id === reply.id && isCloudReplyInFlight(active.phase)) return false;
   const delivered = status !== null && !status.uncertain;
-  if (!delivered) updateFailedCloudReply(server, session, reply.id, { ...reply, phase: "send_failed" });
-  else updateFailedCloudReply(server, session, reply.id);
+  if (!delivered) updateFailedCloudReply(server, session, reply.id, { ...reply, attempted: true, detached: true,
+    phase: retryable ? "send_failed" : "unconfirmed" });
+  else confirmCloudReply(server, session, reply.id, reply.detached ? reply : undefined);
   if (active?.id === reply.id) writeCloudReply(server, session);
   if (delivered && !storedCloudReply(server, session) && reply.phase === "wake_failed") {
     writeCloudReply(server, session, { ...reply, phase: "sent" });
@@ -264,7 +317,11 @@ export function watchCloudReplyQueues(connected: ReadonlySet<ServerId>, changed:
       const status = await invoke<CloudMessageStatus | null>("cloud_task_message_status", {
         sessionId: session, messageId: reply.id,
       }, server, signal).catch(() => undefined);
-      if (!signal.aborted && status !== undefined && reconcileQueuedCloudReply(server, session, reply, status)) changed();
+      const recovery = status === null || status?.uncertain
+        ? await readCloudRecoveryStatus(server, session, reply.id, signal).catch(() => "unconfirmed") : undefined;
+      if (signal.aborted || status === undefined || recovery === "queued") continue;
+      const outcome = recovery === "sent" ? { snapshot: null, queued: null, issues: [] } : status;
+      if (reconcileQueuedCloudReply(server, session, reply, outcome, recovery === "retryable")) changed();
     }
   };
   const poll = () => {

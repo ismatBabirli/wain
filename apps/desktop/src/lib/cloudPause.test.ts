@@ -48,7 +48,7 @@ test("a relaunched composer retries the original Cloud message in its own task",
   })).toBe(true);
   const oldest = afterAcknowledgement.failedCloudReplies("server-a", "session-a")[0];
   expect(oldest).toMatchObject({
-    id: followup.id, text: followup.text, phase: "send_failed",
+    id: followup.id, text: followup.text, phase: "unconfirmed",
   });
   expect(afterAcknowledgement.matchesCloudReply(oldest, "The edited prompt", oldest.attachments)).toBe(false);
   expect(afterAcknowledgement.matchesCloudReply(oldest, oldest.text, [])).toBe(false);
@@ -95,7 +95,7 @@ test("a confirmed queue admission clears the duplicate recovery left by a restar
 
   vi.resetModules();
   const cold = await import("./cloudPause");
-  expect(cold.failedCloudReplies("server-a", "session-a")).toEqual([later]);
+  expect(cold.failedCloudReplies("server-a", "session-a")).toEqual([{ ...later, detached: true }]);
   expect(cold.reconcileQueuedCloudReply("server-a", "session-a", reply, {
     snapshot: null, queued: null, issues: [],
   })).toBe(true);
@@ -104,7 +104,7 @@ test("a confirmed queue admission clears the duplicate recovery left by a restar
   const restored = await import("./cloudPause");
   expect(restored.readCloudReply("server-a", "session-a")).toBeUndefined();
   expect(restored.queuedCloudReplies("server-a", "session-a")).toEqual([]);
-  expect(restored.failedCloudReplies("server-a", "session-a")).toEqual([later]);
+  expect(restored.failedCloudReplies("server-a", "session-a")).toEqual([{ ...later, detached: true }]);
 });
 
 test("release follows durable draft and queue references on both attachment owners", async () => {
@@ -198,7 +198,9 @@ test("a cold background poll reconciles connected queues in order and releases o
     expect(cold.queuedCloudReplies("machine", "background-task").map((reply) => reply.id)).toEqual(["first", "second"]);
     confirmFirst(delivered);
     await vi.waitFor(() => {
-      expect(cold.failedCloudReplies("machine", "background-task")).toEqual([{ ...uncertain, phase: "send_failed" }]);
+      expect(cold.failedCloudReplies("machine", "background-task")).toEqual([
+        { ...uncertain, phase: "unconfirmed", attempted: true, detached: true },
+      ]);
       expect(rpc.mock.calls.filter(([cmd]) => cmd === "release_cloud_attachments")).toEqual([
         ["release_cloud_attachments", { snapshotIds: [localId] }, "local"],
         ["release_cloud_attachments", { snapshotIds: [remoteId] }, "machine"],
@@ -223,7 +225,44 @@ test("queue status waits for the live send to clear its active draft", async () 
 
   cloud.writeCloudReply("machine", "task");
   expect(cloud.reconcileQueuedCloudReply("machine", "task", reply, null)).toBe(true);
-  expect(cloud.failedCloudReplies("machine", "task")).toEqual([{ ...reply, phase: "send_failed" }]);
+  expect(cloud.failedCloudReplies("machine", "task")).toEqual([
+    { ...reply, phase: "unconfirmed", attempted: true, detached: true },
+  ]);
+});
+
+test("status checks preserve ordered payloads and confirm only the matching saved reply", async () => {
+  const cloud = await import("./cloudPause");
+  const transport = await import("./transport");
+  const rpc = vi.spyOn(transport, "invoke");
+  rpc.mockResolvedValueOnce("unconfirmed" as never).mockResolvedValueOnce("retryable" as never).mockResolvedValueOnce("sent" as never);
+  const reply = { id: "first", createdAt: 1, text: "Original words", attachments: [], phase: "unconfirmed" as const };
+  const later = { ...reply, id: "second", createdAt: 2, text: "Keep this reply" };
+  cloud.updateFailedCloudReply("machine", "task", later.id, later);
+  cloud.updateFailedCloudReply("machine", "task", reply.id, reply);
+  expect(cloud.failedCloudReplies("machine", "task").map(({ id }) => id)).toEqual([reply.id, later.id]);
+  expect(await cloud.checkCloudReply("machine", "task", reply.id)).toBe("unconfirmed");
+  expect(cloud.failedCloudReplies("machine", "task")[0]).toMatchObject(reply);
+  expect(await cloud.checkCloudReply("machine", "task", reply.id)).toBe("retryable");
+  expect(cloud.failedCloudReplies("machine", "task")[0]).toMatchObject({ ...reply, phase: "send_failed", attempted: true });
+  expect(await cloud.checkCloudReply("machine", "task", reply.id)).toBe("sent");
+  expect(cloud.failedCloudReplies("machine", "task")).toEqual([{ ...later, detached: true }]);
+  expect(cloud.cloudReplyConfirmation("machine", "task")?.id).toBe(reply.id);
+  expect(rpc.mock.calls).toEqual(Array.from({ length: 3 }, () => [
+    "cloud_task_recovery_status", { sessionId: "task", messageId: reply.id }, "machine", undefined,
+  ]));
+});
+
+test("retry queue admission preserves the saved item until matching confirmation", async () => {
+  const cloud = await import("./cloudPause");
+  const reply = { id: "original", text: "Keep until handoff", attachments: [], phase: "send_failed" as const };
+  cloud.updateFailedCloudReply("machine", "task", reply.id, reply);
+  cloud.updateQueuedCloudReply("machine", "task", reply.id, { ...reply, detached: true });
+  expect(cloud.failedCloudReplies("machine", "task")).toEqual([{ ...reply, phase: "unconfirmed", detached: true }]);
+  const transport = await import("./transport");
+  vi.spyOn(transport, "invoke").mockResolvedValue("sent" as never);
+  await cloud.checkCloudReply("machine", "task", reply.id);
+  expect(cloud.failedCloudReplies("machine", "task")).toEqual([]);
+  expect(cloud.queuedCloudReplies("machine", "task")).toEqual([]);
 });
 
 test("a stalled status read cannot block later polls for another connected task", async () => {

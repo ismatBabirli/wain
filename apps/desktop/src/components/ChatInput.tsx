@@ -1149,6 +1149,7 @@ export default function ChatInput({
                   // back from `App`, which has no route to this element.
                   innerRef={(el) => {
                     editorRef.current = el;
+                    el?.setAttribute("data-chat-composer", "");
                     registerComposer(el);
                   }}
                   value={message}

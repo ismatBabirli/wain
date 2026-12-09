@@ -421,6 +421,20 @@ pub(crate) async fn receipt(session: &str, id: Uuid) -> Result<Option<MessageSta
     }
 }
 
+/// Answers what can be proven about a saved reply without admitting work.
+pub(crate) async fn recovery_status(session: &str, id: Uuid) -> Result<&'static str> {
+    let recent = DELIVERY.lock().await;
+    let path = receipt_path(session, id).await?;
+    match lookup(&recent, session, id, &path).await {
+        Ok(Some(outcome)) if outcome.queued.is_some() => Ok("queued"),
+        Ok(Some(_)) => Ok("sent"),
+        Ok(None) if read_delivery_file(&path.with_extension("intent")).await?.as_deref() == Some(PREPARED) => Ok("retryable"),
+        Ok(None) => Ok("unconfirmed"),
+        Err(error) if error.is::<Unconfirmed>() => Ok("unconfirmed"),
+        Err(error) => Err(error),
+    }
+}
+
 async fn lookup(
     recent: &BTreeMap<(String, Uuid), serde_json::Value>,
     session: &str,
@@ -552,6 +566,7 @@ pub(crate) async fn deliver(
     if let Some(outcome) = lookup(&recent, session, id, &path).await? {
         return Ok(outcome);
     }
+    tokio::fs::create_dir_all(path.parent().context("No Cloud delivery directory")?).await?;
     let intent = path.with_extension("intent");
     write_intent(&intent, PREPARED).await?;
     let message = Delivery {
@@ -592,7 +607,6 @@ async fn receipt_path(session: &str, id: Uuid) -> Result<std::path::PathBuf> {
         .await?
         .join("cloud-delivery")
         .join(session.to_string());
-    tokio::fs::create_dir_all(&dir).await?;
     Ok(dir.join(id.to_string()))
 }
 

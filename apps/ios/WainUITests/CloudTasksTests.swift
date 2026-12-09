@@ -86,25 +86,72 @@ final class CloudTasksTests: XCTestCase, CloudProof {
         let secondIntent = home.appendingPathComponent("cloud-delivery/\(session)/\(try XCTUnwrap(ids[later])).intent")
         for intent in [firstIntent, secondIntent] { try Data("writing\n".utf8).write(to: intent, options: .atomic) }
         try Data().write(to: proof.appendingPathComponent("pause-reply-go"))
-        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].waitForExistence(timeout: 20))
-        XCTAssertEqual(app.composer.value as? String, uncertain)
-        app.buttons["Retry sending message"].tap()
-        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].waitForExistence(timeout: 15))
-        XCTAssertEqual(app.composer.value as? String, uncertain)
+        let check = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Check delivery status for message from'")).firstMatch
+        let retry = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry message from'")).firstMatch
+        let next = app.buttons["Newer saved message"]
+        let previous = app.buttons["Older saved message"]
+        XCTAssertTrue(app.staticTexts["Saved message 1 of 2"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.staticTexts[uncertain].exists)
+        XCTAssertNotEqual(app.composer.value as? String, uncertain)
+        previous.tap()
+        XCTAssertTrue(app.staticTexts["Saved message 1 of 2"].exists)
+        check.tap()
+        XCTAssertTrue(app.staticTexts["Delivery still unconfirmed. Your message is saved."].waitForExistence(timeout: 10))
+        XCTAssertFalse(retry.exists)
+        snap(app, "saved-message-unconfirmed")
+        let standardArguments = app.launchArguments
+        app.terminate()
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"]
+        app.launch()
+        if !check.waitForExistence(timeout: 5) {
+            app.tab("Tasks")
+            task.tap()
+        }
+        XCTAssertTrue(check.waitForExistence(timeout: 15))
+        XCTAssertTrue(next.isHittable)
+        XCTAssertTrue(app.composer.isHittable)
+        snap(app, "saved-message-large")
+        app.terminate()
+        app.launchArguments = standardArguments
+        app.launch()
+        if !check.waitForExistence(timeout: 5) {
+            app.tab("Tasks")
+            task.tap()
+        }
+        XCTAssertTrue(check.waitForExistence(timeout: 15))
+        next.tap()
+        XCTAssertTrue(app.staticTexts["Saved message 2 of 2"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts[later].exists)
+        next.tap()
+        XCTAssertTrue(app.staticTexts["Saved message 2 of 2"].exists)
+        previous.tap()
+        XCTAssertTrue(app.staticTexts[uncertain].exists)
         let edited = "Send a separate edited reply"
         type(app, edited)
         app.buttons["Send"].tap()
         XCTAssertTrue(app.staticTexts[edited].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].exists)
-        XCTAssertTrue(waitFor(app.composer, value: uncertain))
+        XCTAssertTrue(app.staticTexts["Delivery unconfirmed"].exists)
+        XCTAssertNotEqual(app.composer.value as? String, uncertain)
         // The fake writer now supplies durable evidence for the first card only.
         try Data("accepted\n".utf8).write(to: firstIntent, options: .atomic)
-        app.buttons["Retry sending message"].tap()
-        XCTAssertTrue(waitFor(app.composer, value: later))
-        XCTAssertTrue(app.staticTexts["Couldn’t send your message"].exists)
+        check.tap()
+        XCTAssertTrue(app.staticTexts[later].waitForExistence(timeout: 15))
+        XCTAssertFalse(next.exists)
+        XCTAssertNotEqual(app.composer.value as? String, later)
+        try Data("pending\n".utf8).write(to: secondIntent, options: .atomic)
+        check.tap()
+        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        let draft = "Leave this in the composer"
+        type(app, draft)
+        XCTAssertEqual(app.composer.value as? String, draft)
+        snap(app, "saved-message-retry")
+        retry.tap()
+        XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 25))
+        XCTAssertEqual(app.composer.value as? String, draft)
         let prompts = try String(contentsOf: proof.appendingPathComponent("pause-prompts.txt"), encoding: .utf8)
         XCTAssertFalse(prompts.contains(uncertain))
-        XCTAssertFalse(prompts.contains(later))
+        XCTAssertEqual(prompts.split(separator: "\n").filter { $0 == later }.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondIntent.deletingPathExtension().path))
         XCTAssertTrue(prompts.contains(edited))
     }
 

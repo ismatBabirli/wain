@@ -182,9 +182,20 @@ class CloudModel {
 }
 
 @Serializable
-enum class CloudReplyPhase { Sending, Waking, Dispatching, WakeFailed, SendFailed, Sent }
+enum class CloudReplyPhase { Sending, Waking, Dispatching, WakeFailed, SendFailed, Unconfirmed, Sent }
 @Serializable
-data class CloudReply(val id: String, val text: String, val phase: CloudReplyPhase, val didWake: Boolean = false)
+data class CloudReply(
+    val id: String,
+    val text: String,
+    val phase: CloudReplyPhase,
+    val didWake: Boolean = false,
+    val createdAt: Long? = null,
+    val attempted: Boolean? = null,
+    val detached: Boolean = false,
+    val attachments: List<String> = emptyList(),
+)
+
+enum class CloudRecoveryStatus { Queued, Sent, Retryable, Unconfirmed }
 
 /** Paired servers up now: one of them holds the Wain sign-in Cloud runs on. */
 val Store.direct: List<Server> get() = live.filter { it.via == null && serverState[it.id] == ConnState.Connected }

@@ -27,7 +27,7 @@ import {
   startOf,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
-import { discardCloudReplies, type CloudMessageStatus, type CloudReplyPhase } from "@/lib/cloudPause";
+import { discardCloudReplies, readCloudRecoveryStatus, type CloudMessageStatus, type CloudReplyPhase } from "@/lib/cloudPause";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
@@ -1016,7 +1016,8 @@ const handleSendMsg = async (
   warmId?: string,
   cloudReply?: {
     id: string;
-    stage: (phase: CloudReplyPhase) => void;
+    stage: (phase: CloudReplyPhase, attempted?: boolean) => void;
+    needsRetryProof: boolean;
     queued: () => void;
     payload: (server: ServerId) => Promise<string[]>;
     pinDelivery: (server: ServerId, paths: string[], sources: string[]) => Promise<string[]>;
@@ -1285,6 +1286,8 @@ const handleSendMsg = async (
   }
 
   let waking = asleep;
+  let attempted = false;
+  let ambiguous = false;
   try {
     // An attachment is a path on this Mac, which a remote server cannot read,
     // so the send names the copy uploaded when it was pinned — its bubble
@@ -1305,7 +1308,11 @@ const handleSendMsg = async (
         throw error;
       })
       : null;
-    if (receipt?.uncertain) throw new Error("Couldn’t send your message");
+    if (receipt?.uncertain || (!receipt && cloudReply?.needsRetryProof &&
+      await readCloudRecoveryStatus(server, sessionId, cloudReply.id).catch(() => "unconfirmed") !== "retryable")) {
+      ambiguous = true;
+      throw new Error("Couldn’t send your message");
+    }
     const payloadPaths = !receipt && cloudReply ? await cloudReply.payload(server) : attachmentPaths;
     sentPaths = payloadPaths;
     if (!receipt && (remote || ahead || (asleep && !cloudReply))) {
@@ -1349,7 +1356,10 @@ const handleSendMsg = async (
       );
     }
     const approval = codexOptionsAtSend.current;
-    if (!receipt && harness === "opencode") cloudReply?.stage("dispatching");
+    if (!receipt && cloudReply) {
+      cloudReply.stage(harness === "opencode" ? "dispatching" : "sending", true);
+      attempted = true;
+    }
     const outcome = receipt ?? await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,
@@ -1502,7 +1512,17 @@ const handleSendMsg = async (
       // the composer still holds the text and the error says why.
       dropProvisional(sessionId, provisional);
     }
-    if (cloudReply) cloudReply.stage(waking ? "wake_failed" : "send_failed");
+    if (cloudReply) {
+      if (attempted) {
+        const status = await readCloudRecoveryStatus(serverOfPath(cwd), sessionId, cloudReply.id).catch(() => "unconfirmed");
+        if (status === "sent" || status === "queued") {
+          if (status === "queued") cloudReply.queued();
+          return true;
+        }
+        ambiguous = status !== "retryable";
+      }
+      cloudReply.stage(ambiguous ? "unconfirmed" : waking ? "wake_failed" : "send_failed");
+    }
     else fail(e);
     return false;
   } finally {

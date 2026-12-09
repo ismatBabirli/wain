@@ -36,14 +36,13 @@ tap("Retry sending message")
 check("Sent", "retry was not acknowledged")
 check("Check the expired token case", "reply didn't reach the transcript")
 
-def compose(words, replace=False):
+def compose(words, send=True):
     field = next(n for n in nodes() if n.get("class") == "android.widget.EditText")
     adb("shell", "input", "tap", *map(str, center(field)))
-    if replace:
-        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * len(field.get("text", ""))))
     type_text(words)
     back()
-    tap("Send", exact=True)
+    if send:
+        tap("Send", exact=True)
 
 
 hold = "Hold the current reply"
@@ -70,22 +69,39 @@ if uncertain not in messages or later not in messages:
     fail("both pending replies must enter the queue")
     sys.exit(1)
 first_intent = home / "cloud-delivery" / session / f"{messages[uncertain]}.intent"
-for intent in [first_intent, home / "cloud-delivery" / session / f"{messages[later]}.intent"]:
+second_intent = home / "cloud-delivery" / session / f"{messages[later]}.intent"
+for intent in [first_intent, second_intent]:
     intent.write_text("writing\n")
 (proof / "pause-reply-go").touch()
-check("Couldn’t send your message", "the uncertain draft didn't surface for recovery")
+check("Saved message 1 of 2", "the two unresolved replies didn't surface")
 check(uncertain, "the uncertain text disappeared")
-tap("Retry sending message")
-check("Couldn’t send your message", "retry hid the unresolved status")
-check(uncertain, "retry cleared the uncertain draft")
+tap("Check delivery status for message from")
+check("Delivery still unconfirmed. Your message is saved.", "read-only status check did not preserve uncertainty")
+shot("saved-message-unconfirmed")
+scale = adb("shell", "settings", "get", "system", "font_scale").strip()
+try:
+    adb("shell", "settings", "put", "system", "font_scale", "1.5")
+    check("Older saved message", "Older was unavailable at large text")
+    check("Newer saved message", "Newer was unavailable at large text")
+    check("Check delivery status for message from", "Check status was unavailable at large text")
+    if not any(n.get("class") == "android.widget.EditText" for n in nodes()):
+        fail("the composer was unavailable at large text")
+    shot("saved-message-large")
+finally:
+    adb("shell", "settings", "put", "system", "font_scale", scale if scale != "null" else "1.0")
+tap("Newer saved message")
+check("Saved message 2 of 2", "Newer did not browse to the later reply")
+check(later, "the later saved reply disappeared")
+tap("Older saved message")
+check("Saved message 1 of 2", "Older did not browse to the original reply")
 edited = "Send a separate edited reply"
-compose(edited, replace=True)
+compose(edited)
 check(edited, "the edited reply could not send independently")
 check(uncertain, "the oldest failure disappeared after sending the edit")
 first_intent.write_text("accepted\n")
-tap("Retry sending message")
+tap("Check delivery status for message from")
 check(later, "the next failure stayed hidden after the first resolved")
-check("Couldn’t send your message", "the next failure has no recovery card")
+check("Delivery unconfirmed", "the next failure has no recovery card")
 prompts = (proof / "pause-prompts.txt").read_text().splitlines()
 if uncertain in prompts or later in prompts or edited not in prompts:
     fail("only the edited reply should have reached the agent")
@@ -107,14 +123,24 @@ subprocess.run(
     input=ET.tostring(preferences, encoding="utf-8", xml_declaration=True), check=True, timeout=20,
 )
 adb("shell", "am", "start", "-n", "com.plorigo.wain/com.wainhq.wain.MainActivity")
-if not find("Retry sending message", timeout=8):
+if not find("Check delivery status for message from", timeout=8):
     tab("Tasks")
     tap("Fix the login redirect loop")
 check(later, "the confirmed reply's duplicate recovery hid the later draft")
-(home / "cloud-delivery" / session / f"{messages[later]}.intent").write_text("accepted\n")
-tap("Retry sending message")
-if not find("Retry sending message", gone=True):
-    fail("the confirmed reply reappeared after clearing the later failure")
+second_intent.write_text("pending\n")
+tap("Check delivery status for message from")
+check("Retry message from", "a confirmed failure still had the status-only action")
+draft = "Leave this in the composer"
+compose(draft, send=False)
+check(draft, "composing while recovering a saved reply failed")
+shot("saved-message-retry")
+tap("Retry message from")
+check("Sent", "retrying the original did not acknowledge it")
+field = next(n for n in nodes() if n.get("class") == "android.widget.EditText")
+if field.get("text") != draft:
+    fail("retry changed the independent composer")
+if (proof / "pause-prompts.txt").read_text().splitlines().count(later) != 1 or not second_intent.with_suffix("").is_file():
+    fail("Retry did not deliver the original saved ID exactly once")
 
 print("FAILS", len(fails))
 sys.exit(1 if fails else 0)
