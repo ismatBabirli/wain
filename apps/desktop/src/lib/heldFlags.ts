@@ -171,8 +171,16 @@ export async function holdSettle(server: ServerId, sessionId: string, created: s
 }
 
 /// Keeps the end request on This Mac until the paired host can check its row.
-export async function holdSessionEnd(server: ServerId, end: SessionEnd): Promise<void> {
+export async function holdSessionEnd(server: ServerId, end: SessionEnd): Promise<"queued"> {
   await invoke("hold_session_end", { machine: server, ...end }, LOCAL);
+  return "queued";
+}
+
+export type SessionFlagWrite = "committed" | "queued" | "failed";
+
+/// A queued overlay can survive reconnect while the owner still has a live checkout.
+export function afterFlagCommit(result: SessionFlagWrite, followUp: () => void): void {
+  if (result === "committed") followUp();
 }
 
 export type SessionEnd = { sessionId: string; created: string; delete: boolean; request: string };

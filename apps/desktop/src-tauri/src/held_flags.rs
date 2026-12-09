@@ -348,6 +348,7 @@ mod flush {
     /// few minutes at most. The app's reconnect skips the wait.
     const BACKOFF_CAP: Duration = Duration::from_secs(300);
     const RELAY_ASIDE_UNSUPPORTED: &str = "Offline Set Aside is unavailable for this relayed host. Reconnect and try again.";
+    const RELAY_SETTLE_UNSUPPORTED: &str = "Reconnect to the relayed host to archive the merged task.";
     const UPDATE_ARCHIVE_OWNER: &str = "Update Wain on that host and try again.";
 
     static BACKOFF: LazyLock<Mutex<HashMap<String, (Instant, Duration)>>> = LazyLock::new(Default::default);
@@ -536,6 +537,28 @@ mod flush {
 
     #[cfg(test)]
     #[test]
+    fn refusing_relay_only_merge_settle_preserves_older_archives() {
+        const TEST: &str = "held_flags::flush::refusing_relay_only_merge_settle_preserves_older_archives";
+        crate::tests::in_disposable_home(TEST, async {
+            let machine = "via-fixture";
+            let created = "2026-12-01T00:00:00Z";
+            let sink = Sink::new(|name, _| assert_ne!(name, "held_flags_changed"));
+            let refused = hold_settle_and_announce(machine.into(), "new".into(), Some(created.into()), true, sink.clone()).await;
+            assert_eq!(refused.unwrap_err(), RELAY_SETTLE_UNSUPPORTED);
+            assert!(list().await.is_empty());
+
+            let older = hold_settle(machine, "old", Some(created.into()), true).await.unwrap();
+            let refused = hold_settle_and_announce(machine.into(), "old".into(), Some(created.into()), false, sink.clone()).await;
+            assert_eq!(refused.unwrap_err(), RELAY_SETTLE_UNSUPPORTED);
+            let refused = hold_settle_and_announce(machine.into(), "new".into(), None, true, sink.clone()).await;
+            assert_eq!(refused.unwrap_err(), RELAY_SETTLE_UNSUPPORTED);
+            flush(&sink, Some(machine)).await;
+            assert_eq!(read_queue().await, vec![older]);
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
     fn a_saved_warning_survives_restart_before_the_held_request_clears() {
         const TEST: &str = "held_flags::flush::a_saved_warning_survives_restart_before_the_held_request_clears";
         const SAVE_ONLY: &str = "WAIN_TEST_SAVE_HELD_WARNING";
@@ -638,6 +661,10 @@ mod flush {
         }
     }
 
+    async fn unsaved_relay(machine: &str) -> anyhow::Result<bool> {
+        Ok(machine.starts_with("via-") && !machines::try_load().await?.iter().any(|saved| saved.id == machine))
+    }
+
     /// The serve command `hold_session_flags`: the app's Set aside on a row
     /// whose server is not connected.
     pub async fn hold_and_announce(
@@ -648,9 +675,7 @@ mod flush {
         pinned: Option<bool>,
         sink: Sink,
     ) -> Result<Held, String> {
-        if machine.starts_with("via-") && !machines::try_load().await.map_err(|error| error.to_string())?
-            .iter().any(|saved| saved.id == machine)
-        {
+        if unsaved_relay(&machine).await.map_err(|error| error.to_string())? {
             return Err(RELAY_ASIDE_UNSUPPORTED.into());
         }
         let held = hold(&machine, &session_id, created.as_deref(), aside, pinned).await.map_err(|e| format!("{e:#}"))?;
@@ -667,6 +692,9 @@ mod flush {
         remove_worktree: bool,
         sink: Sink,
     ) -> Result<Held, String> {
+        if unsaved_relay(&machine).await.map_err(|error| error.to_string())? {
+            return Err(RELAY_SETTLE_UNSUPPORTED.into());
+        }
         let held = hold_settle(&machine, &session_id, created, remove_worktree).await.map_err(|e| format!("{e:#}"))?;
         announce(&sink, Vec::new()).await;
         Ok(held)

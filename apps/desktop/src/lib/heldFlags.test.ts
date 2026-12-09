@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { dismissCleanupWarnings, finishSessionEnd, holdSessionEnd, onHeldEndRefused, overlayHeld, type HeldFlag, type SessionEnd } from "@/lib/heldFlags";
+import { afterFlagCommit, dismissCleanupWarnings, finishSessionEnd, holdSessionEnd, onHeldEndRefused, overlayHeld, type HeldFlag, type SessionEnd } from "@/lib/heldFlags";
 import { invoke, listen, type ServerEventCallback } from "@/lib/transport";
 import type { SessionIndexItem } from "@/types/events";
 
@@ -78,10 +78,34 @@ it("queues the original archive receipt after a lost connected reply", async () 
   vi.mocked(invoke).mockRejectedValueOnce("connection lost after archive").mockResolvedValueOnce(null);
 
   await expect(finishSessionEnd("paired", end, {})).rejects.toBe("connection lost after archive");
-  await holdSessionEnd("paired", end);
+  await expect(holdSessionEnd("paired", end)).resolves.toBe("queued");
 
   expect(invoke).toHaveBeenNthCalledWith(1, "finish_held_session", end, "paired");
   expect(invoke).toHaveBeenNthCalledWith(2, "hold_session_end", { machine: "paired", ...end }, "local");
+});
+
+it("keeps post-archive cleanup gated when the host reconnects after queueing", async () => {
+  const end: SessionEnd = {
+    sessionId: "paired-task",
+    created: "2026-11-10T00:00:00Z",
+    delete: false,
+    request: "12345678-1234-4321-8765-123456789abc",
+  };
+  let connected = false;
+  vi.mocked(invoke).mockImplementationOnce(async (command) => {
+    expect(command).toBe("hold_session_end");
+    expect(connected).toBe(false);
+    connected = true;
+    return null as never;
+  });
+
+  const outcome = await holdSessionEnd("paired", end);
+  expect(connected).toBe(true);
+  const removeWorktree = vi.fn();
+  afterFlagCommit(outcome, removeWorktree);
+  expect(removeWorktree).not.toHaveBeenCalled();
+  afterFlagCommit("committed", removeWorktree);
+  expect(removeWorktree).toHaveBeenCalledOnce();
 });
 
 it("reads warnings on startup and reconnect without acknowledging them", async () => {

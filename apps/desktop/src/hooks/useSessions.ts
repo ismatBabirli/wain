@@ -47,7 +47,7 @@ import {
 import { hiddenChildren, leftToParent } from "@/lib/crew";
 import { repoChanged } from "@/lib/prSync";
 import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/earlyEvents";
-import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type SessionEnd } from "@/lib/heldFlags";
+import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type SessionEnd, type SessionFlagWrite } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
 import { setShownChats, viewedElsewhere } from "@/lib/presence";
@@ -2036,27 +2036,16 @@ const pairedEnd = (server: ServerId, sessionId: string, remove: boolean): Sessio
   if (item) return { sessionId, created: item.created, delete: remove, request: crypto.randomUUID() };
 };
 
-const holdEndIfOffline = async (server: ServerId, end: SessionEnd | undefined): Promise<boolean> => {
-  if (!end || serverConnected(server)) return false;
-  await holdSessionEnd(server, end);
-  return true;
+const holdEndIfOffline = async (server: ServerId, end: SessionEnd | undefined): Promise<"queued" | undefined> => {
+  if (!end || serverConnected(server)) return;
+  return holdSessionEnd(server, end);
 };
 
-/// Writes a session's flags — settled, pinned, hidden, set aside — and answers
-/// whether it landed.
-///
-/// One call for all of them, so a click writes only the one it owns. The row is
-/// replaced from what the store returned rather than from the value sent — the
-/// index is authoritative, and a failed write must not leave the sidebar
-/// showing a state the disk doesn't have.
-///
-/// The answer is what callers navigate on. A failed write leaves the row where
-/// it was, so acting anyway — following it to the other view, celebrating a
-/// settle that did not happen — describes a move the index never made.
+/// Writes a session's flags or queues the action for its offline owner.
 const setSessionFlags = async (
   sessionId: string,
   flags: { archived?: boolean; pinned?: boolean; hidden?: boolean; aside?: boolean },
-): Promise<boolean> => {
+): Promise<SessionFlagWrite> => {
   const fail = failUnlessLeft();
   const server = serverOfSession(sessionId);
   const created = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
@@ -2066,22 +2055,23 @@ const setSessionFlags = async (
   const holdable = flags.aside !== undefined && flags.archived === undefined && flags.hidden === undefined;
   const hold = async () => {
     await holdFlags(server, sessionId, created, { aside: flags.aside!, pinned: flags.pinned });
-    return true;
+    return "queued" as const;
   };
   if (holdable && server !== LOCAL && !serverConnected(server)) {
     try {
       return await hold();
     } catch (e) {
       fail(e);
-      return false;
+      return "failed";
     }
   }
   if (flags.archived) {
     try {
-      if (await holdEndIfOffline(server, end)) return true;
+      const queued = await holdEndIfOffline(server, end);
+      if (queued) return queued;
     } catch (e) {
       fail(e);
-      return false;
+      return "failed";
     }
   }
   const machine = cloudMachineOf(sessionId);
@@ -2092,12 +2082,12 @@ const setSessionFlags = async (
     const cwd = sessionIndexItems.find((i) => i.sessionId === sessionId)?.cwd;
     const work = cwd ? await invoke<WorkStatus>("work_status", { cwd }, machine).catch(() => null) : null;
     const lost = unpushedWork(work);
-    if (lost && !(await askSettle(lost))) return false;
+    if (lost && !(await askSettle(lost))) return "failed";
   }
   // Its machine is deleted with it, so a stopped one is not woken just to
   // write a flag it is about to lose.
   if (flags.archived && machine && !serverConnected(machine) && (await othersLive(sessionId, machine)) === false) {
-    return retireCloudMachine(machine);
+    return (await retireCloudMachine(machine)) ? "committed" : "failed";
   }
   try {
     // An older held flag is superseded, and must not land after this write.
@@ -2137,8 +2127,12 @@ const setSessionFlags = async (
     const updated = await write().finally(() => countFlagWrite(machine, -1));
     // Null is the backend finding no such session, which is a write that did
     // not happen like any other.
-    if (!updated) return false;
+    if (!updated) return "failed";
     applyIndexItem(updated);
+    if (flags.archived !== undefined &&
+        (updated.archived !== flags.archived || (created !== undefined && updated.created !== created))) {
+      return "failed";
+    }
     // A hidden child is drawn in this session's crew alone, so it goes where
     // the parent goes — or stays, a bot's task's sub-task being adopted. The
     // server walked the whole tree and decided; this list holds one side of
@@ -2148,7 +2142,7 @@ const setSessionFlags = async (
       await rereadChildren(sessionId);
       await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived })));
     }
-    return true;
+    return "committed";
   } catch (e) {
     // Dropped between the check above and the call.
     if (holdable && server !== LOCAL && !serverConnected(server)) {
@@ -2158,13 +2152,14 @@ const setSessionFlags = async (
     }
     if (flags.archived) {
       try {
-        if (await holdEndIfOffline(server, end)) return true;
+        const queued = await holdEndIfOffline(server, end);
+        if (queued) return queued;
       } catch (err) {
         e = err;
       }
     }
     fail(e);
-    return false;
+    return "failed";
   }
 };
 
@@ -2447,14 +2442,14 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   try {
     let held = false;
     if (!whole) {
-      held = await holdEndIfOffline(server, end);
+      held = (await holdEndIfOffline(server, end)) === "queued";
       try {
         if (!held) {
           await unholdFlags(sessionId, end?.created);
           await invoke<boolean>("delete_session", { sessionId });
         }
       } catch (e) {
-        held = await holdEndIfOffline(server, end);
+        held = (await holdEndIfOffline(server, end)) === "queued";
         if (!held) throw e;
       }
     }

@@ -283,7 +283,7 @@ import { usePrSearch } from "@/hooks/usePrSearch";
 import { inboxRows, pullsReads, sessionsForPr, type InboxRow, type PrCheckout, type PrMachines, type PrPicks } from "@/lib/prInbox";
 import type { PullsScope } from "@/components/PullsView";
 import type { PeopleFilter } from "@/lib/prInbox";
-import { holdSettle } from "@/lib/heldFlags";
+import { afterFlagCommit, holdSettle } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
 import {
@@ -3740,29 +3740,21 @@ function App() {
     sessionId: string,
     flags: { archived?: boolean; pinned?: boolean; aside?: boolean },
   ) => {
-    // Everything below describes a move the index has made. A failed write —
-    // or one naming a session that is no longer there — has moved nothing, so
-    // it gets no celebration, no worktree offer, and no navigation: the row is
-    // still where it was, and `setSessionFlags` has already put the reason on
-    // screen.
-    if (!(await setSessionFlags(sessionId, flags))) return;
+    const result = await setSessionFlags(sessionId, flags);
+    if (result === "failed") return;
 
     if (flags.archived === true) {
       forgetFilterSelection(sessionId);
-      playCelebration();
+      afterFlagCommit(result, () => {
+        playCelebration();
 
-      // Settling is the reader saying this work is done, which is the
-      // one moment the worktree behind it is provably spare. Asked
-      // after the flag write lands, so the question is about a task
-      // that is already settled rather than a condition of settling it.
-      // A bot's task is never asked about: its tree is the bot's working copy,
-      // hidden from the reader, and the bot settles its own with
-      // `--delete-worktree` anyway.
-      const item = sessionIndexItems.find((i) => i.sessionId === sessionId);
-      if (item?.worktreeName) {
-        if (inBotTree(bots, sessionIndexItems, sessionId)) removeWorktree(sessionId, "asked");
-        else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice");
-      }
+        // The owner must have settled the task before we offer or remove its worktree.
+        const item = sessionIndexItems.find((i) => i.sessionId === sessionId);
+        if (item?.worktreeName) {
+          if (inBotTree(bots, sessionIndexItems, sessionId)) removeWorktree(sessionId, "asked");
+          else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice");
+        }
+      });
     }
     // Settling the open session leaves nothing to look at but the
     // unsettle bar, so it goes back to the empty composer instead.
@@ -4360,14 +4352,23 @@ function App() {
     // Its machine is down, so the settle waits for it there and lands on reconnect.
     const server = serverOfPath(item.cwd);
     if (shownOffline(server)) {
-      await holdSettle(server, item.sessionId, item.created, removeTree).catch((e) => console.error("[held settle]", e));
+      try {
+        await holdSettle(server, item.sessionId, item.created, removeTree);
+      } catch (error) {
+        pushNotice({
+          sessionId: item.sessionId,
+          kind: "failed",
+          label: "PR merged. Task archive could not be queued.",
+          detail: String(error),
+        });
+      }
       return;
     }
-    if (!(await setSessionFlags(item.sessionId, { archived: true }))) return;
+    const result = await setSessionFlags(item.sessionId, { archived: true });
     // The merge landed the work, so whatever the tree still holds is leftover:
     // asking here put a "Delete worktree?" notice on every merge with a stray file.
     // "asked" so a refused delete still says so rather than orphaning the tree.
-    if (removeTree) removeWorktree(item.sessionId, "asked");
+    if (removeTree) afterFlagCommit(result, () => removeWorktree(item.sessionId, "asked"));
   };
 
   /// A card row for a task this app reaches no machine for: merged by its repo
