@@ -3829,9 +3829,9 @@ function SessionRow({
           <ChatNotifyMark server={serverOfSession(item.sessionId)} sessionId={item.sessionId} />
         </span>
 
-        {/* The slot is the timestamp's alone; the hover buttons float over it
-            and the title's tail. Sharing a cell sized it to the buttons on
-            every row, cutting each title for controls only one row shows. */}
+        {/* The span beside the check holds only in-flight marks — offline,
+            running checks, the orb. An idle row draws nothing there (#428):
+            no relative time on session rows any more. */}
         <div className="flex shrink-0 items-center gap-1 self-stretch pl-2 text-ui">
           {checked && (
             <CircleCheck
@@ -3843,30 +3843,21 @@ function SessionRow({
           <span
             className={cn(
               "pointer-events-none relative flex items-center whitespace-nowrap text-ui text-muted-foreground transition-opacity duration-150",
-              // Only the timestamp gives way to the buttons. Something in
+              // Only this slot gives way to the buttons. Something in
               // flight is still in flight under the cursor.
               !live && !digit && (checked ? "row-reached:hidden" : "row-reached:opacity-0"),
             )}
           >
-            {/* The orb takes the timestamp's place rather than a slot of its
-                own: a row that's working right now is the one row whose "last
-                activity" reads as stale, and one indicator per row is what keeps
-                the right edge quiet. */}
-            {/* Three things want this one slot, and the order is the whole of
-                the rule. Checks win: the orb says the agent is working, which
-                the reader already knows because they set it going and the
-                transcript is one click away — where CI reports on a machine
-                elsewhere, on its own schedule, and this row is the only place
-                that lands. The orb comes next, for the same reason it beats the
-                timestamp: "last activity" is the least useful thing to say
-                about a row with anything in flight.
-
-                Same dashed spinner and same command yellow the PR panel's own
-                pending check row uses, at the same 3s turn: one glyph for one
-                fact, so a reader who has seen it in the pane knows it here. It
-                is deliberately not a *verdict* — a check that passed or failed
-                is settled, and the row goes back to its timestamp rather than
-                growing a second colour to decode.
+            {/* Checks win over the orb: the orb says the agent is working,
+                which the reader already knows because they set it going and
+                the transcript is one click away — where CI reports on a
+                machine elsewhere, on its own schedule, and this row is the
+                only place that lands. Same dashed spinner and same command
+                yellow the PR panel's own pending check row uses, at the same
+                3s turn: one glyph for one fact, so a reader who has seen it in
+                the pane knows it here. It is deliberately not a *verdict* — a
+                check that passed or failed draws nothing here rather than a
+                second colour to decode.
 
                 `mr-[3px]` sits it on the orb's centre line: the glyph is 14px
                 against the orb's 20px box, and both are flush right, so without
@@ -3892,9 +3883,7 @@ function SessionRow({
                   </TooltipTrigger>
                   <TooltipContent>Resumes after a restart</TooltipContent>
                 </Tooltip>
-              ) : (
-                relativeTime(item.modified)
-              )}
+              ) : null}
             </span>
             {/* Over the slot rather than in it, so the slot keeps its width and
                 the title beside it doesn't re-truncate while the modifier is held.

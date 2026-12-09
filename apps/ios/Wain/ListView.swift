@@ -468,7 +468,7 @@ struct SessionRow: View {
 
     var body: some View {
         let pr = store.prMark(key, item)
-        RowLine(title: item.title.isEmpty ? "Untitled" : item.title, time: parseDate(item.modified),
+        RowLine(title: item.title.isEmpty ? "Untitled" : item.title, time: parseDate(item.modified), showsTime: false,
                 asking: store.isAsking(key), unread: item.status == "completed",
                 finished: item.finished == true && !item.busy,
                 lines: lines, pr: pr, bell: store.chatSetting(key.server, key.id),
@@ -484,6 +484,8 @@ struct RowLine: View {
     @Environment(\.dynamicTypeSize) private var dynamicType
     let title: String
     let time: Date?
+    /// Session rows draw no relative time (#428); drafts still do.
+    var showsTime = true
     var draft = false
     var asking = false
     var unread = false
@@ -510,7 +512,6 @@ struct RowLine: View {
         HStack(alignment: expanded ? .top : .center, spacing: 0) {
             VStack(spacing: 2) {
                 if asking { Capsule().fill(Theme.accent).frame(width: 2.5, height: 12) }
-                if unread { Circle().fill(Theme.add).frame(width: 6, height: 6) }
             }
             .frame(width: 14, height: 24)
             .padding(.top, expanded ? 12 : 0)
@@ -533,7 +534,7 @@ struct RowLine: View {
                 }
                 .opacity(contentOpacity)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                details.frame(minWidth: expanded ? nil : 36, alignment: .trailing)
+                details.frame(minWidth: showsTime && !expanded ? 36 : nil, alignment: .trailing)
             }
             .padding(.vertical, expanded ? Theme.Space.s : 0)
         }
@@ -561,10 +562,10 @@ struct RowLine: View {
 
     private var details: some View {
         HStack(spacing: 6) {
-            if finished {
+            if finished || unread {
                 Image(systemName: "checkmark.circle")
                     .font(.system(size: 17))
-                    .foregroundStyle(Theme.secondary)
+                    .foregroundStyle(unread ? Theme.add : Theme.secondary)
                     .accessibilityHidden(true)
             }
             Group {
@@ -576,7 +577,7 @@ struct RowLine: View {
                     ChecksSpinner().frame(width: 15, height: 15)
                 } else if working && !asking {
                     Orb(.working, label: "Running").accessibilityHidden(true)
-                } else if let time {
+                } else if showsTime, let time {
                     Text(shortAge(time))
                         .monospacedDigit()
                         .foregroundStyle(Theme.secondary)
