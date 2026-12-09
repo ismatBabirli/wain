@@ -1,5 +1,5 @@
 import { pool } from "../db.ts";
-import { boundSnapshotAttempt, type Cloud, reachable, type RetirementClaim, type Row, ROW, ROW_C } from "./cloud.ts";
+import { boundSnapshotAttempt, type Cloud, reachable, retainedLegacySave, type RetirementClaim, type Row, ROW, ROW_C } from "./cloud.ts";
 import { type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
 
@@ -34,17 +34,18 @@ export async function claimRetirement(provider: Provider, row: Row, deletedFor: 
   verifyRetirementOwner(row, expected);
   if (row.retirement) return row;
   if (row.state === "awake" && !row.providerId) throw retirementBusy();
-  const pendingSnapshot = row.saved && !row.saved.ready ? row.saved : null;
-  if (pendingSnapshot) {
-    if (!boundSnapshotAttempt(row.id, pendingSnapshot)) {
+  const saved = row.saved;
+  const pendingSnapshot = saved?.snapshot && !saved.ready && !saved.cleanupSnapshotIds ? saved.snapshot : null;
+  if (saved && pendingSnapshot) {
+    if (!boundSnapshotAttempt(row.id, saved)) {
       throw new Refused(409, "retirement_snapshot_unverified", "The original Cloud snapshot attempt could not be verified.");
     }
-    const state = await provider.snapshotState(pendingSnapshot.snapshot);
+    const state = await provider.snapshotState(pendingSnapshot);
     if (state !== "ready" && state !== "failed") throw retirementBusy();
   }
-  const currentIds = row.saved ? await provider.snapshotIds(row.saved.snapshot) : [];
+  const currentIds = saved?.cleanupSnapshotIds ?? saved?.snapshotIds ?? (saved?.snapshot ? await provider.snapshotIds(saved.snapshot) : []);
   if (pendingSnapshot && !currentIds.length) throw retirementBusy();
-  const snapshotIds = [...new Set([...currentIds, ...(row.saved?.obsoleteSnapshotIds ?? [])])];
+  const snapshotIds = [...new Set([...currentIds, ...(saved?.obsoleteSnapshotIds ?? [])])];
   const claim = {
     ticket: crypto.randomUUID(),
     providerId: row.providerId,
@@ -71,7 +72,7 @@ const claimedRow = `id = $1 and xmin::text = $2 and retirement->>'ticket' = $3
   and state = $4 and "providerId" is not distinct from $5 and saved is not distinct from $6::jsonb`;
 
 async function finishResources(provider: Provider, row: Row, claim: RetirementClaim): Promise<boolean> {
-  if (claim.saved && !claim.saved.ready && !boundSnapshotAttempt(row.id, claim.saved)) return false;
+  if (claim.saved?.snapshot && !claim.saved.ready && !boundSnapshotAttempt(row.id, claim.saved)) return false;
   const args = [row.id, row.revision, claim.ticket, claim.state, claim.providerId, claim.saved];
   const check = () => pool.query(`select 1 from cloud_machine where ${claimedRow}`, args);
   if (!(await check()).rowCount) return false;
@@ -94,7 +95,7 @@ async function finishResources(provider: Provider, row: Row, claim: RetirementCl
   }
   const { rows } = await pool.query<{ marked: boolean }>(
     `with finished as (
-        update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $7, "updatedAt" = now(),
+        update cloud_machine set state = 'deleted', "providerId" = null, saved = $9, "deletedFor" = $7, "updatedAt" = now(),
           retirement = case when jsonb_array_length(retirement->'cascade') > 0
                             then retirement || '{"ownerFinished":true}'::jsonb else null end
           where ${claimedRow} returning id
@@ -103,7 +104,7 @@ async function finishResources(provider: Provider, row: Row, claim: RetirementCl
           where id = $8 and "machineId" in (select id from finished) and "endedAt" is null
       )
       select exists(select 1 from finished) as marked`,
-    [...args, claim.deletedFor, claim.runId],
+    [...args, claim.deletedFor, claim.runId, retainedLegacySave(claim.saved)],
   );
   return rows[0].marked;
 }
@@ -121,12 +122,16 @@ async function prepareCascade(row: Row, claim: RetirementClaim): Promise<Row | u
 async function finishChildren(cloud: Cloud, parent: Row, claim: RetirementClaim) {
   for (const target of claim.cascade ?? []) {
     try {
-      const { rows: [child] } = await pool.query<Row & { matches: boolean }>(
-        `select ${ROW_C}, (${providerIdOf("c")} is not distinct from $3 and c.saved->>'snapshot' is not distinct from $4) as matches
-           from cloud_machine c where c.id = $1 and c."botId" = $2`,
-        [target.id, parent.id, target.providerId, target.snapshot],
+      const { rows: [child] } = await pool.query<Row>(
+        `select ${ROW_C} from cloud_machine c where c.id = $1 and c."botId" = $2`,
+        [target.id, parent.id],
       );
-      if (child?.matches && (child.state !== "deleted" || child.retirement)) {
+      if (child?.state === "awake" && !child.providerId) continue;
+      const owner = child && retirementProviderId(child);
+      const matches = target.providerId
+        ? owner === target.providerId
+        : !owner && !!target.snapshot && child?.saved?.snapshot === target.snapshot;
+      if (matches && child && (child.state !== "deleted" || child.retirement || child.providerId || child.saved?.snapshot)) {
         const provider = await reachable(cloud, child);
         if (!provider) continue;
         const claimed = await claimRetirement(provider, child, claim.deletedFor, target.providerId ?? undefined);
@@ -167,14 +172,14 @@ export async function finishRetirement(cloud: Cloud, provider: Provider | null, 
 export async function finishAbsentRetirement(row: Row, runId: string | null): Promise<boolean> {
   const { rows } = await pool.query<{ marked: boolean }>(
     `with finished as (
-        update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = null, "updatedAt" = now()
+        update cloud_machine set state = 'deleted', "providerId" = null, saved = $4, "deletedFor" = null, "updatedAt" = now()
           where id = $1 and xmin::text = $2 and retirement is null returning id
       ), closed as (
         update machine_run set "endedAt" = greatest("startedAt", coalesce("lastSeenAt", "startedAt"))
           where id = $3 and "machineId" in (select id from finished) and "endedAt" is null
       )
       select exists(select 1 from finished) as marked`,
-    [row.id, row.revision, runId],
+    [row.id, row.revision, runId, retainedLegacySave(row.saved)],
   );
   return rows[0].marked;
 }

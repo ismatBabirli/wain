@@ -391,7 +391,7 @@ describe("cloud plane", { skip }, () => {
     await cloudMod.sweep(cloud);
     r = await row(id);
     assert.deepEqual([r.state, r.providerId], ["saved", null]);
-    assert.deepEqual(r.saved, { snapshot: name, ready: true, previousProviderId: first });
+    assert.deepEqual(r.saved, { snapshot: name, ready: true, previousProviderId: first, snapshotIds: await fake.provider.snapshotIds(name) });
     assert.equal(fake.held(first), undefined);
     const [listed] = (await plane.listMachines(cloud, USER)).machines;
     assert.deepEqual([listed.state, listed.phase], ["stopped", "saved"]);
@@ -422,8 +422,110 @@ describe("cloud plane", { skip }, () => {
     fake.saving.add(name);
     await plane.resumeMachine(cloud, USER, id, SITE);
     const r = await row(id);
-    assert.deepEqual([r.providerId, r.saved], [p, null]);
+    assert.deepEqual([r.providerId, r.saved.snapshot, r.saved.discard], [p, name, true]);
+    assert.ok(fake.images.has(name));
+    fake.saving.delete(name);
+    fake.set(p, "running");
+    await beat(p, id, { busy: true });
+    assert.equal((await row(id)).saved, null);
     assert.equal(fake.images.has(name), false);
+  });
+
+  test("wake and Delete retain an invisible save through a late result and lost cleanup reply", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours' where id = $1`, [id]);
+
+    const submitted = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const wakeRead = Promise.withResolvers();
+    const wakeReleased = Promise.withResolvers();
+    cloud.provider = {
+      ...fake.provider,
+      async lookup(machine) {
+        if (machine === p) {
+          wakeRead.resolve();
+          await wakeReleased.promise;
+        }
+        return fake.provider.lookup(machine);
+      },
+      async snapshot(machine, name, request) {
+        submitted.resolve({ name, request });
+        await released.promise;
+        return fake.provider.snapshot(machine, name, request);
+      },
+    };
+    const wake = plane.resumeMachine(cloud, USER, id, SITE);
+    await wakeRead.promise;
+    const sweep = cloudMod.sweep(cloud, USER);
+    const { name, request } = await submitted.promise;
+    try {
+      assert.deepEqual(await fake.provider.snapshotIds(name), []);
+      wakeReleased.resolve();
+      await wake;
+      const woke = await row(id);
+      assert.deepEqual([woke.state, woke.providerId], ["awake", p]);
+      assert.deepEqual([woke.saved.snapshot, woke.saved.discard, woke.saved.attempt.request], [name, true, request]);
+      await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_pending" });
+      assert.equal((await row(id)).retirement, null);
+      assert.ok(fake.held(p));
+    } finally {
+      wakeReleased.resolve();
+      released.resolve();
+      await sweep;
+    }
+
+    const [snapshotId] = await fake.provider.snapshotIds(name);
+    const unrelated = cloudMod.snapshotName(id, "unrelated-fixture");
+    await fake.provider.snapshot(await fake.provider.get(p), unrelated, "unrelated-fixture");
+    const attempts = [];
+    cloud = { ...cloud, provider: {
+      ...fake.provider,
+      async deleteSnapshotById(id) {
+        attempts.push(id);
+        await fake.provider.deleteSnapshotById(id);
+        throw new Error("fixture loses the cleanup acknowledgement");
+      },
+    } };
+    fake.set(p, "running");
+    await beat(p, id, { busy: true });
+    assert.deepEqual(attempts, [snapshotId]);
+    assert.deepEqual(await fake.provider.snapshotIds(name), []);
+    assert.deepEqual((await row(id)).saved.cleanupSnapshotIds, [snapshotId]);
+
+    cloud = { ...cloud, provider: fake.provider };
+    await cloudMod.sweep(cloud, USER);
+    assert.deepEqual([(await row(id)).saved, (await row(id)).providerId], [null, p]);
+    assert.ok(fake.images.has(unrelated));
+    assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), [snapshotId, snapshotId]);
+  });
+
+  test("a failed wake keeps a ready snapshot available when the original machine goes away", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const snapshot = cloudMod.snapshotName(id, "ready-wake-fixture");
+    const original = await fake.provider.get(p);
+    await fake.provider.snapshot(original, snapshot, "ready-wake-fixture");
+    const saved = { snapshot, ready: true, snapshotIds: await fake.provider.snapshotIds(snapshot) };
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, saved]);
+    cloud.provider = {
+      ...fake.provider,
+      async resume() {
+        throw new Error("fixture cannot resume the original machine");
+      },
+    };
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), /cannot resume/);
+    const paused = await row(id);
+    assert.deepEqual([paused.state, paused.providerId, paused.saved], ["paused", p, saved]);
+
+    await fake.provider.delete(original);
+    cloud = { ...cloud, provider: fake.provider };
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    const restored = await row(id);
+    assert.notEqual(restored.providerId, p);
+    assert.equal(fake.held(restored.providerId).image, snapshot);
   });
 
   test("a disk past 90% grows by half, up to 200 GB", async () => {
@@ -640,6 +742,7 @@ describe("cloud plane", { skip }, () => {
       assert.notEqual(name, older);
       assert.equal(name, cloudMod.snapshotName(id, requestId));
       assert.deepEqual((await row(id)).saved.obsoleteSnapshotIds, [failedId]);
+      assert.equal((await row(id)).saved.legacySave, undefined);
       const before = fake.calls.length;
       await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_pending" });
       assert.ok(!fake.calls.slice(before).some(({ op }) => ["snapshotIds", "delete", "deleteSnapshotById"].includes(op)));
@@ -655,7 +758,7 @@ describe("cloud plane", { skip }, () => {
     assert.deepEqual(fake.calls.filter(({ op }) => op === "deleteSnapshotById").map(({ arg }) => arg), [newSnapshotId, failedId]);
   });
 
-  test("a ready legacy snapshot name cannot prove the persisted attempt completed", async () => {
+  test("legacy saves with a reused name or no attempt ID migrate without trusting a ready legacy image", async () => {
     const { id, p } = await running();
     const snapshot = cloudMod.snapshotName(id);
     await beat(p, id, idleFor(600));
@@ -664,13 +767,34 @@ describe("cloud plane", { skip }, () => {
     await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours', saved = $2 where id = $1`, [
       id, { snapshot, attempt: { request: "uncertain-new-attempt" } },
     ]);
-    await cloudMod.sweep(cloud, USER);
     await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_snapshot_unverified" });
     assert.equal((await row(id)).retirement, null);
+    const asked = Date.now();
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, asked }]);
+
+    await cloudMod.sweep(cloud, USER);
+    const retry = (await row(id)).saved;
+    assert.notEqual(retry.snapshot, snapshot);
+    assert.equal(retry.snapshot, cloudMod.snapshotName(id, retry.attempt.request));
+    assert.deepEqual(retry.legacySave, { snapshot, providerId: p, asked });
+    assert.equal(retry.ready, undefined);
     assert.ok(fake.held(p));
     assert.ok(fake.images.has(snapshot));
+    await cloudMod.sweep(cloud, USER);
+    assert.deepEqual([(await row(id)).state, (await row(id)).saved.snapshot], ["saved", retry.snapshot]);
     await plane.resumeMachine(cloud, USER, id, SITE);
-    assert.equal((await row(id)).providerId, p);
+    const replacement = (await row(id)).providerId;
+    assert.notEqual(replacement, p);
+    assert.equal(fake.held(replacement).image, retry.snapshot);
+    fake.set(replacement, "running");
+    await beat(replacement, id, { busy: true });
+    assert.deepEqual((await row(id)).saved, { snapshot: null, legacySave: retry.legacySave });
+    assert.ok(fake.images.has(snapshot));
+    assert.equal(fake.images.has(retry.snapshot), false);
+    await plane.deleteMachine(cloud, USER, id, undefined, replacement);
+    assert.equal((await row(id)).state, "deleted");
+    assert.deepEqual((await row(id)).saved, { snapshot: null, legacySave: retry.legacySave });
+    assert.ok(fake.images.has(snapshot));
   });
 
   test("control plane retries the original snapshot after Delete loses the owner", async () => {

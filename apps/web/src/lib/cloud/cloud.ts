@@ -85,12 +85,16 @@ export type Routines = { waiting?: string; skipped?: { from: string; until?: str
 /// A task's disk in the provider's snapshot, by name: asked for at `asked`,
 /// `ready` once a machine can be made from it. Sweep records the machine it clears for retirement reconciliation.
 export type Saved = {
-  snapshot: string;
+  snapshot: string | null;
   ready?: boolean;
   asked?: number;
   previousProviderId?: string;
   attempt?: { request: string };
+  snapshotIds?: string[];
   obsoleteSnapshotIds?: string[];
+  discard?: boolean;
+  cleanupSnapshotIds?: string[];
+  legacySave?: { snapshot: string; providerId: string; asked?: number; attempt?: { request: string } };
 } | null;
 export type RetirementClaim = {
   ticket: string;
@@ -162,10 +166,45 @@ export function boundSnapshotAttempt(id: string, saved: NonNullable<Saved>) {
   return request && saved.snapshot === snapshotName(id, request) ? request : undefined;
 }
 
-/// Drops the task's saved image and exact failed attempts once its live machine is ready.
-export async function dropSavedSnapshot(provider: Provider, saved: NonNullable<Saved>) {
-  for (const id of saved.obsoleteSnapshotIds ?? []) await provider.deleteSnapshotById(id);
-  await provider.deleteSnapshot(saved.snapshot);
+/// An unbound legacy attempt cannot supply an image or authorize cleanup.
+export function retainedLegacySave(saved: Saved): Saved {
+  return saved?.legacySave ? { snapshot: null, legacySave: saved.legacySave } : null;
+}
+
+const updateSaved = (row: Row, saved: Saved) =>
+  pool.query(
+    `update cloud_machine set saved = $2 where id = $1 and state = $3 and "providerId" = $4
+      and saved is not distinct from $5::jsonb and retirement is null`,
+    [row.id, saved, row.state, row.providerId, row.saved],
+  );
+
+/// Wake cleanup must keep the exact attempt and its deletion IDs until both steps finish.
+export async function reconcileWokenSnapshot(provider: Provider, row: Row, machine: Machine, retryMissing = false) {
+  const saved = row.saved;
+  if (!saved?.snapshot || (!saved.discard && row.state !== "awake")) return;
+  const request = boundSnapshotAttempt(row.id, saved);
+  if (!saved.ready && !request) {
+    const legacySave = saved.legacySave ?? { snapshot: saved.snapshot, providerId: machine.id, asked: saved.asked, attempt: saved.attempt };
+    const { obsoleteSnapshotIds } = saved;
+    await updateSaved(row, { snapshot: null, legacySave, obsoleteSnapshotIds });
+    return;
+  }
+  let ids = saved.cleanupSnapshotIds;
+  if (!ids) {
+    if (!saved.ready) {
+      const state = await provider.snapshotState(saved.snapshot);
+      if (state === null && request && retryMissing) await provider.snapshot(machine, saved.snapshot, request);
+      if (state !== "ready" && state !== "failed") return;
+    }
+    const current = saved.snapshotIds ?? await provider.snapshotIds(saved.snapshot);
+    if (!saved.ready && !current.length) return;
+    ids = [...new Set([...current, ...(saved.obsoleteSnapshotIds ?? [])])];
+    const cleanup = { ...saved, discard: true, cleanupSnapshotIds: ids };
+    if (!(await updateSaved(row, cleanup)).rowCount) return;
+    row = { ...row, saved: cleanup };
+  }
+  for (const id of ids) await provider.deleteSnapshotById(id);
+  await updateSaved(row, retainedLegacySave(saved));
 }
 
 /// "31 Jan", as the lines about a deletion name the day.
@@ -360,10 +399,7 @@ export async function heartbeat(cloud: Cloud, row: Row, body: Record<string, unk
   const provider = await reachable(cloud, row);
   const m = provider && row.providerId ? await provider.get(row.providerId) : null;
   if (!provider || !m) return new Response(null, { status: 204 });
-  if (row.saved?.ready) {
-    await dropSavedSnapshot(provider, row.saved);
-    await pool.query(`update cloud_machine set saved = null where id = $1 and "providerId" = $2 and retirement is null`, [row.id, row.providerId]);
-  }
+  await reconcileWokenSnapshot(provider, row, m).catch((e) => console.error(`cloud ${row.id}: snapshot cleanup still pending:`, e));
   const full = await growDisk(cloud, row, m, body.disk);
   // A time already past keeps nothing awake, or a stale report would hold the machine up for good.
   const routineSoon = !!wakeAt && Math.abs(wakeAt.getTime() - Date.now()) < WAKE_LEAD * 1000;
@@ -457,12 +493,19 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     const { rowCount } = await pool.query(
       `update cloud_machine set state = $2, "providerId" = null, saved = $5, "updatedAt" = now()
         where id = $1 and state = $3 and "providerId" = $4 and saved is not distinct from $6::jsonb and retirement is null`,
-      [row.id, row.saved?.ready ? "saved" : "deleted", row.state, row.providerId, saved, row.saved],
+      [row.id, row.saved?.ready && !row.saved.discard ? "saved" : "deleted", row.state, row.providerId, saved, row.saved],
     );
     if (rowCount) await closeRun(row.id, true);
     return;
   }
   if (!m) return;
+  const idleFor = row.idleSince ? (now - row.idleSince.getTime()) / 1000 : 0;
+  const idleSave = row.host === "cloud" && row.kind === "task" && !row.resumeTurn && idleFor >= SAVE_AFTER;
+  if (row.saved?.discard || (row.state === "awake" && row.saved?.snapshot && !row.saved.ready && m.state === "running")) {
+    const retryMissing = m.state === "running" || (row.state === "paused" && idleSave);
+    await reconcileWokenSnapshot(provider, row, m, retryMissing).catch((e) => console.error(`cloud ${row.id}: snapshot cleanup still pending:`, e));
+    if (row.state === "paused") return;
+  }
   if (row.state === "awake") {
     // Just woken, the provider's list can still say paused for a moment.
     const waking = !!row.wokeAt && now - row.wokeAt.getTime() < WAKING * 1000;
@@ -484,49 +527,43 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     }
     return;
   }
-  // Boat keeps a stopped machine's disk itself, so nothing is saved.
-  if (row.host === "boat") return;
-  const idleFor = row.idleSince ? (now - row.idleSince.getTime()) / 1000 : 0;
-  // A bot's machine only ever pauses: never saved and deleted for being idle.
-  if (row.kind === "bot" || row.resumeTurn || idleFor < SAVE_AFTER) return;
+  if (!idleSave) return;
   if (!row.saved?.ready) {
     let saved = row.saved;
     let request = saved ? boundSnapshotAttempt(row.id, saved) : undefined;
-    if (saved && !request) return;
-    const state = saved ? await provider.snapshotState(saved.snapshot) : null;
+    const state = saved?.snapshot && request ? await provider.snapshotState(saved.snapshot) : null;
     if (state === "saving") return;
     if (state !== "ready") {
       // Persist the attempt before asking the provider. A retry of an unreadable reply uses the same idempotency key.
       if (!request || state === "failed") {
-        const obsoleteSnapshotIds = saved
-          ? [...new Set([...(saved.obsoleteSnapshotIds ?? []), ...await provider.snapshotIds(saved.snapshot)])]
-          : [];
+        const failedIds = state === "failed" && saved?.snapshot ? await provider.snapshotIds(saved.snapshot) : [];
+        if (state === "failed" && !failedIds.length) return;
+        const obsoleteSnapshotIds = [...new Set([...(saved?.obsoleteSnapshotIds ?? []), ...failedIds])];
+        const legacySave = saved?.legacySave ?? (!request && saved?.snapshot ? {
+          snapshot: saved.snapshot, providerId: m.id, asked: saved.asked, attempt: saved.attempt,
+        } : undefined);
         request = crypto.randomUUID();
         saved = {
           snapshot: snapshotName(row.id, request), asked: now, attempt: { request },
           ...(obsoleteSnapshotIds.length ? { obsoleteSnapshotIds } : {}),
+          ...(legacySave ? { legacySave } : {}),
         };
-        const { rowCount } = await pool.query(
-          `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and saved is not distinct from $3::jsonb
-            and "providerId" = $4 and retirement is null`,
-          [row.id, saved, row.saved, row.providerId],
-        );
+        const { rowCount } = await updateSaved(row, saved);
         if (!rowCount) return;
       }
       const name = saved?.snapshot;
       if (name) await provider.snapshot(m, name, request).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
       return;
     }
-    if (!saved) return;
+    if (!saved?.snapshot) return;
+    const snapshotIds = await provider.snapshotIds(saved.snapshot);
+    if (!snapshotIds.length) return;
     const ready = {
-      snapshot: saved.snapshot, ready: true,
+      snapshot: saved.snapshot, ready: true, snapshotIds,
       ...(saved.obsoleteSnapshotIds?.length ? { obsoleteSnapshotIds: saved.obsoleteSnapshotIds } : {}),
+      ...(saved.legacySave ? { legacySave: saved.legacySave } : {}),
     };
-    const { rowCount } = await pool.query(
-      `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and "providerId" = $3
-        and saved is not distinct from $4::jsonb and retirement is null`,
-      [row.id, ready, row.providerId, row.saved],
-    );
+    const { rowCount } = await updateSaved(row, ready);
     if (!rowCount) return;
     row.saved = ready;
   }
