@@ -2915,6 +2915,38 @@ impl SessionManager {
         Ok(relocated)
     }
 
+    /// The automatic path uses the verified Archive's checkout list under the owner lifecycle locks.
+    pub(crate) async fn remove_archived_worktrees(
+        &self, root: &crate::store::ArchiveTarget, request: &str,
+    ) -> Result<(SessionIndexItem, Vec<String>)> {
+        let _cascade = crate::session_processes::CASCADE.lock().await;
+        let plan = crate::store::verified_archive_worktrees(root, request).await?;
+        let ids: Vec<_> = plan.ids().map(str::to_owned).collect();
+        let mut locks = Vec::new();
+        for id in &ids {
+            locks.push(crate::session_processes::lock(id).await);
+        }
+        let plan = crate::store::verified_archive_worktrees(root, request).await?;
+        anyhow::ensure!(plan.ids().eq(ids.iter().map(String::as_str)), "The Archive targets changed. The worktrees were kept.");
+        plan.checked_rows(root).await?;
+        for id in plan.ids() {
+            self.verify_shutdown_locked(id).await?;
+        }
+        let rows = plan.checked_rows(root).await?;
+        let mut updated = Vec::new();
+        let mut existed = false;
+        for row in rows {
+            let (relocated, removed) = Self::remove_one_tree(&row, false).await?;
+            existed |= removed;
+            updated.push(relocated);
+        }
+        if existed {
+            crate::analytics::feature_used("worktree_deleted");
+        }
+        let root = updated.pop().context("The Archive did not record a worktree")?;
+        Ok((root, updated.into_iter().map(|row| row.session_id).collect()))
+    }
+
     /// [`Self::remove_worktree`]'s work, answering whether the tree was still
     /// there.
     async fn remove_tree(&self, session_id: &str, with_children: bool) -> Result<(SessionIndexItem, bool)> {
@@ -2945,12 +2977,14 @@ impl SessionManager {
         if let Some(session) = self.take(session_id).await {
             session.kill().await?;
         }
+        Self::remove_one_tree(&item, true).await
+    }
 
-        let existed = remove_session_worktree(&item, true).await?;
-
-        let relocated = relocate_session_to_project(session_id)
+    async fn remove_one_tree(item: &SessionIndexItem, prune: bool) -> Result<(SessionIndexItem, bool)> {
+        let existed = remove_session_worktree(item, prune).await?;
+        let relocated = relocate_session_to_project(&item.session_id)
             .await?
-            .with_context(|| format!("no session {session_id}"))?;
+            .with_context(|| format!("no session {}", item.session_id))?;
 
         Ok((relocated, existed))
     }

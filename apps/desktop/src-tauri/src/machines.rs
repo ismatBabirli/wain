@@ -348,9 +348,9 @@ pub struct Welcome {
     /// The owner can confirm cancellation for a superseded Archive.
     #[serde(default, rename = "archiveFences")]
     pub archive_fences: bool,
-    /// A successful Archive reply confirms that session shutdown was verified.
-    #[serde(default, rename = "verifiedArchiveShutdown")]
-    pub verified_archive_shutdown: bool,
+    /// The owner binds automatic worktree removal to the verified Archive.
+    #[serde(default, rename = "boundArchiveWorktrees")]
+    pub bound_archive_worktrees: bool,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]
@@ -565,12 +565,6 @@ pub(crate) async fn archive_fence_supported(saved: &Saved) -> Result<bool, Strin
     Ok(welcome.archive_fences)
 }
 
-/// Only owners that confirm shutdown may receive automatic merge checkout removal.
-pub(crate) async fn verified_archive_supported(saved: &Saved) -> Result<bool, String> {
-    let (_, welcome) = connect_with_welcome(saved, false).await?;
-    Ok(welcome.verified_archive_shutdown)
-}
-
 /// Wakes the Cloud machine this server added as `cloud_machine` (#258), for a
 /// phone's send to a paused bot, once it admits.
 pub async fn wake_added(cloud_machine: &str) -> Result<(), String> {
@@ -643,7 +637,7 @@ pub async fn call(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String
 /// [`call`], refused where the link would carry `args` in the clear: a
 /// `ws://` address off this host. Loopback covers an SSH login's forward.
 pub async fn call_private(saved: &Saved, cmd: &str, args: Value) -> Result<Value, String> {
-    call_on(saved, cmd, args, true).await.map_err(CallError::message)
+    call_on(saved, cmd, args, true, false).await.map_err(CallError::message)
 }
 
 /// An answered command can be rejected even when its host is reachable.
@@ -664,7 +658,12 @@ impl CallError {
 
 /// Runs a command while preserving the difference between a reply and a disconnect.
 pub(crate) async fn call_checked(saved: &Saved, cmd: &str, args: Value) -> Result<Value, CallError> {
-    call_on(saved, cmd, args, false).await
+    call_on(saved, cmd, args, false, false).await
+}
+
+/// Verifies support on the socket that will carry the settlement.
+pub(crate) async fn call_bound_settlement(saved: &Saved, args: Value) -> Result<Value, String> {
+    call_on(saved, "orchestrate", args, false, true).await.map_err(CallError::message)
 }
 
 /// `wss://`, or `ws://` to this host alone.
@@ -678,8 +677,8 @@ pub(crate) fn private_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result<Value, CallError> {
-    let mut ws = connect(saved, private).await.map_err(|error| {
+async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool, require_bound_archive: bool) -> Result<Value, CallError> {
+    let (mut ws, welcome) = connect_with_welcome(saved, private).await.map_err(|error| {
         let message = format!("{}: {error}", saved.name);
         if error.starts_with(REFUSED) {
             CallError::Refused(message)
@@ -687,6 +686,9 @@ async fn call_on(saved: &Saved, cmd: &str, args: Value, private: bool) -> Result
             CallError::Connection(message)
         }
     })?;
+    if require_bound_archive && !welcome.bound_archive_worktrees {
+        return Err(CallError::Unsupported("Update Wain on the task's owner before forwarding settlement.".into()));
+    }
     ws.send(Message::text(json!({ "id": 1, "cmd": cmd, "args": args }).to_string()))
         .await
         .map_err(|e| CallError::Connection(e.to_string()))?;

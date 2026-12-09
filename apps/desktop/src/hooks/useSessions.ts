@@ -47,7 +47,7 @@ import {
 import { hiddenChildren, leftToParent } from "@/lib/crew";
 import { repoChanged } from "@/lib/prSync";
 import { dropHeld, dropHeldAsks, heldFor, holdEarlyEvent, isAsk } from "@/lib/earlyEvents";
-import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type SessionEnd, type SessionFlagWrite } from "@/lib/heldFlags";
+import { finishSessionEnd, flushHeld, heldFlagFor, holdFlags, holdSessionEnd, noteFlagWrite, onHeldEndRefused, onLanded, overlayHeld, settleAfterSend, unholdFlags, useHeldFlags, type ArchiveCleanup, type SessionEnd, type SessionFlagWrite } from "@/lib/heldFlags";
 import { fastFor, fastNotice } from "@/lib/fastMode";
 import { isWindowFocused, onFocusChange } from "@/lib/focus";
 import { setShownChats, viewedElsewhere } from "@/lib/presence";
@@ -1902,8 +1902,6 @@ const applyIndexItem = (updated: SessionIndexItem) => {
   // The row's own server sent it, so it says where the session lives, over
   // any note a card drawing it from elsewhere left.
   noteSession(sessionId, serverOfPath(updated.cwd));
-  // Settled from anywhere, the CLI included: its machine may be done with.
-  if (updated.archived) void retireIfDone(serverOfPath(updated.cwd));
   indexWrites.set(sessionId, (indexWrites.get(sessionId) ?? 0) + 1);
   setSessionIndexItems((prev) => {
     // The ref, not the closure: this runs after the write, and the reader can
@@ -1994,9 +1992,7 @@ const retireCloudMachine = async (machine: ServerId): Promise<boolean> => {
   }
 };
 
-/// Deletes `machine` once nothing live is left on it. Run on every settled row
-/// the app hears of, so a settle from `wain session settle` counts too. Names
-/// no session to leave out: by the time this runs one may have been taken back.
+/// Retires an empty Cloud machine after the owner confirms Archive or Delete.
 const retireIfDone = async (machine: ServerId) => {
   if (!isCloud(machine) || retiring.current.has(machine)) return;
   if (flagWrites.current.has(machine)) {
@@ -2010,13 +2006,9 @@ const retireIfDone = async (machine: ServerId) => {
   else if (live === false) await retireCloudMachine(machine);
 };
 
-/// Flag writes still waiting on each cloud machine's reply. The machine says
-/// `session_changed` before it answers, and deleting it then would turn a
-/// settle that landed into an error; the reply's own row checks again.
+/// Flag writes still waiting for the owner reply.
 const flagWrites = useRef(new Map<ServerId, number>());
-/// A check put off for a pending write, run once the machine's last one
-/// finishes — failed ones too, since a reply lost with the connection can
-/// still have settled the session.
+/// A verified retirement check waiting for the outstanding replies.
 const deferredChecks = useRef(new Set<ServerId>());
 const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
   if (!machine) return;
@@ -2031,13 +2023,13 @@ const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
 
 /// Captures the generation before Archive, or before a paired Delete can be queued.
 const sessionEnd = (server: ServerId, sessionId: string, remove: boolean): SessionEnd | undefined => {
-  if ((remove && server === LOCAL) || isCloud(server)) return;
+  if (remove && (server === LOCAL || isCloud(server))) return;
   const item = sessionIndexItems.find((row) => row.sessionId === sessionId);
   if (item) return { sessionId, created: item.created, delete: remove, request: crypto.randomUUID() };
 };
 
 const holdEndIfOffline = async (server: ServerId, end: SessionEnd | undefined): Promise<"queued" | undefined> => {
-  if (!end || serverConnected(server)) return;
+  if (!end || isCloud(server) || serverConnected(server)) return;
   return holdSessionEnd(server, end);
 };
 
@@ -2150,6 +2142,9 @@ const setSessionFlags = async (
     if (flags.archived !== undefined) {
       await rereadChildren(sessionId);
       await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived })));
+    }
+    if (cleanupVerified && end) {
+      return { archiveCleanup: { created: end.created, request: end.request } };
     }
     return cleanupVerified ? "committed" : "committedCleanupUnverified";
   } catch (e) {
@@ -2342,7 +2337,7 @@ const reportWorktreeFailure = (sessionId: string, title: string, reason: string)
 // nothing was drawn and nothing was promised, and the session was pointing at a
 // missing directory before this ran, so a card would raise a state the reader
 // has never seen and cannot act on.
-const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked") => {
+const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked", archive?: ArchiveCleanup) => {
   // A second press cannot be allowed through, and the window this opened is
   // why. The row keeps its "Delete worktree" button until the write lands, so
   // the same tree can be asked for twice — and the second call, arriving after
@@ -2365,7 +2360,8 @@ const removeWorktree = (sessionId: string, origin: "asked" | "tidy" = "asked") =
   // may have moved, and the title is what says which session the card is about.
   const title = sessionIndexItems.find((i) => i.sessionId === sessionId)?.title ?? "";
 
-  void invoke<SessionIndexItem>("remove_session_worktree", { sessionId })
+  const command = archive ? "remove_archived_session_worktree" : "remove_session_worktree";
+  void invoke<SessionIndexItem>(command, { sessionId, ...archive })
     // Two callbacks rather than `.then(…).catch(…)`, so the failure card can
     // only ever report the backend refusing. Chained, a throw out of the write
     // above would land in the same handler and be described as a cleanup that
@@ -4324,6 +4320,7 @@ useEffect(() => {
     applyIndexItemRef.current(event.payload);
     followReadMarkRef.current(event.payload);
   });
+  const verifiedArchive = listen("session_archive_verified", ({ server }) => void retireIfDone(server));
   // A held flag written once its server came back: the row as that server
   // answered, in case its own `session_changed` is still on the way.
   // A held settle's worktree removal that failed says so as the app's own does.
@@ -4337,6 +4334,7 @@ useEffect(() => {
     unlanded();
     unrefused();
     listenerPromise.then((unlisten) => unlisten());
+    verifiedArchive.then((unlisten) => unlisten());
   };
 }, []);
 

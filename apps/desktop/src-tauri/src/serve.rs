@@ -1900,7 +1900,7 @@ async fn connection(
         // A bot can be made from a template (`create_template_bot`, #192).
         "botTemplates": 1,
         "archiveFences": true,
-        "verifiedArchiveShutdown": true,
+        "boundArchiveWorktrees": true,
         // Alerts are decided here (#224): turns that only carried messages
         // between sessions and bots end `idle`, an `alert` event says what to
         // raise, and the reader's switches and chats' own settings are read
@@ -2549,6 +2549,11 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::set_held_session_aside(&session_id, &created, pinned, aside, sink).await;
         finish_held_merge(session_id: String, created: String, request: String) =>
             Box::pin(crate::finish_held_merge(&session_id, &created, &request, sink)).await;
+        remove_archived_session_worktree(session_id: String, created: String, request: String) =>
+            Box::pin(crate::remove_archived_session_worktree(&session_id, &created, &request, sink)).await;
+        settle_merged_generation(session_id: String, created: String, request: String, head: String) =>
+            Box::pin(crate::orchestration::archive_and_remove_exact(&session_id, &created, &request, Some(&head), &sink))
+                .await.map_err(crate::Fail::from);
         superseded_merge_warning(session_id: String, created: String, request: String) =>
             crate::superseded_merge_warning(&session_id, &created, &request).await;
         supersede_held_archive(session_id: String, created: String, request: String) =>

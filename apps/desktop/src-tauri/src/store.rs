@@ -1995,6 +1995,95 @@ impl CheckoutIdentity {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ArchiveWorktreePlan {
+    targets: Vec<ArchiveTarget>,
+    revision: String,
+    checkouts: Vec<ArchiveCheckout>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveCheckout {
+    session_id: String,
+    path: String,
+    identity: CheckoutIdentity,
+}
+
+impl ArchiveWorktreePlan {
+    async fn capture(sessions: &[SessionIndexItem], root: usize, targets: &[ArchiveTarget], cascade: bool) -> Option<Self> {
+        let root = &sessions[root];
+        if root.worktree_name.is_none() || root.worktree_removed {
+            return None;
+        }
+        let mut rows = vec![root];
+        let mut seen = HashSet::from([root.session_id.as_str()]);
+        let mut next = 0;
+        while cascade && next < rows.len() {
+            let parent = rows[next];
+            for child in sessions.iter().filter(|child| child.hidden && child.worktree_name.is_some() &&
+                !child.worktree_removed && tree_parent_in(sessions, child).is_some_and(|row| row.session_id == parent.session_id))
+            {
+                if seen.insert(child.session_id.as_str()) {
+                    rows.push(child);
+                }
+            }
+            next += 1;
+        }
+        let mut checkouts = Vec::new();
+        for row in rows.into_iter().rev() {
+            if !targets.contains(&ArchiveTarget::from(row)) {
+                return None;
+            }
+            checkouts.push(ArchiveCheckout {
+                session_id: row.session_id.clone(),
+                path: session_worktree_path(row)?,
+                identity: CheckoutIdentity::capture(row).await?,
+            });
+        }
+        let revision = reopen_version_in(sessions, &root.session_id).ok()??.revision;
+        Some(Self { targets: targets.to_vec(), revision, checkouts })
+    }
+
+    /// Locks every generation whose shutdown the Archive covered, including children without checkouts.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.targets.iter().map(|row| row.id.as_str())
+    }
+
+    /// Revalidates the committed revision and checkout identities before any Git removal.
+    pub(crate) async fn checked_rows(&self, root: &ArchiveTarget) -> Result<Vec<SessionIndexItem>> {
+        let sessions = read_index().await?;
+        let rows: HashMap<_, _> = sessions.iter().map(|row| (row.session_id.as_str(), row)).collect();
+        let version = reopen_version_in(&sessions, &root.id)?;
+        anyhow::ensure!(
+            version.is_some_and(|version| version.created == root.created && version.revision == self.revision)
+                && self.targets.iter().all(|target| rows.get(target.id.as_str())
+                    .is_some_and(|row| row.archived && row.created == target.created)),
+            "The session or its hidden tasks changed after Archive. The worktrees were kept."
+        );
+        let mut checkouts = Vec::new();
+        for checkout in &self.checkouts {
+            let row = rows.get(checkout.session_id.as_str()).context("The archived session is missing")?;
+            anyhow::ensure!(session_worktree_path(row).as_deref() == Some(checkout.path.as_str())
+                && !row.worktree_removed && !merge_checkout_preserved(row) && checkout.identity.matches_current(row).await?,
+                "A checkout changed after Archive. The worktrees were kept.");
+            checkouts.push((**row).clone());
+        }
+        Ok(checkouts)
+    }
+}
+
+/// A completed Archive authorizes cleanup only while its receipt is current.
+pub(crate) async fn verified_archive_worktrees(root: &ArchiveTarget, request: &str) -> Result<ArchiveWorktreePlan> {
+    let item = get_session_index_item(&root.id).await?.filter(|item| item.archived && item.created == root.created)
+        .context("The session changed after Archive. Its worktree was kept.")?;
+    let current = item.unknown.get(CURRENT_HELD_ARCHIVE)
+        .filter(|state| state["request"].as_str() == Some(request))
+        .context("The Archive request is no longer current. Its worktree was kept.")?;
+    anyhow::ensure!(matches!(recorded_archive(&item, request)?, Some(ArchiveReceipt::Complete(_))),
+        "Archive cleanup is still pending. The worktree was kept.");
+    Ok(serde_json::from_value(current.get("worktrees").context("The worktree could not be verified at Archive. It was kept.")?.clone())?)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct PreservedMerges {
     warnings: Vec<PreservedMergeWarning>,
@@ -2288,8 +2377,10 @@ pub(crate) async fn write_session_flags(
         reopen.check(reopen_version_in(&sessions, session_id)?)?;
     }
     let item = &mut sessions[root];
+    let was_archived = item.archived;
     let capture_checkout = archive_request.is_some_and(|request| request.remove_worktree)
         && archived == Some(true) && !item.archived && !item.worktree_removed;
+    let cascade_worktrees = matches!(cascade, FlagCascade::Hidden(_));
     // Report actual flag changes only after the write has landed.
     let mut actions = Vec::new();
 
@@ -2363,6 +2454,11 @@ pub(crate) async fn write_session_flags(
                 if let Ok(original) = serde_json::to_value(original) {
                     state["original"] = original;
                 }
+            }
+        }
+        if !request.remove_worktree && !was_archived {
+            if let Some(plan) = ArchiveWorktreePlan::capture(&sessions, root, &targets, cascade_worktrees).await {
+                state["worktrees"] = serde_json::to_value(plan)?;
             }
         }
         sessions[root].unknown.insert(CURRENT_HELD_ARCHIVE.into(), state);

@@ -689,7 +689,11 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         bail!("--size and --org take --machine cloud or --machine boat");
     }
     // Machines this server made on Wain Cloud go with what they were for.
-    let ends = matches!(request, Request::RemoveBot(_) | Request::SettleSession(_));
+    let settles = match &request {
+        Request::SettleSession(settle) if settle.settled => Some(settle.session_id.clone()),
+        _ => None,
+    };
+    let removes_bot = matches!(request, Request::RemoveBot(_));
     let asks_bot = match &request {
         Request::SendToBot(send) if send.ask => Some(send.bot.clone()),
         _ => None,
@@ -717,6 +721,7 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
             ).await?;
             (Ok(response), held)
         }
+        None if settles.is_some() => (elsewhere::forward_settlement(machine, &forward).await, None),
         None => (elsewhere::forward(machine, &forward).await, None),
     };
     // Its machine is the task's alone, so one that never got the task goes.
@@ -732,7 +737,9 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         }
     }
     let response = response?;
-    if ends {
+    if matches!((&response, settles.as_deref()), (Response::Session { session }, Some(id)) if session.session_id == id && !session.held)
+        || (removes_bot && matches!(response, Response::Bot { .. }))
+    {
         elsewhere::drop_spent(machine).await;
     }
     // The task's server keeps its reports, and this server holds the link to
@@ -1254,6 +1261,13 @@ pub(crate) mod elsewhere {
         forward_to(&machines::on(machine).await.map_err(anyhow::Error::msg)?, forward).await
     }
 
+    pub(super) async fn forward_settlement(machine: &str, forward: &Forward) -> Result<Response> {
+        let saved = machines::on(machine).await.map_err(anyhow::Error::msg)?;
+        let answer = machines::call_bound_settlement(&saved, serde_json::to_value(forward)?)
+            .await.map_err(anyhow::Error::msg)?;
+        forward_reply(&saved, answer)
+    }
+
     pub(super) async fn forward_to(saved: &machines::Saved, forward: &Forward) -> Result<Response> {
         let answer = machines::call(&saved, "orchestrate", serde_json::to_value(forward)?).await.map_err(|e| {
             match e.starts_with("unknown command") {
@@ -1261,6 +1275,10 @@ pub(crate) mod elsewhere {
                 false => anyhow!(e),
             }
         })?;
+        forward_reply(saved, answer)
+    }
+
+    fn forward_reply(saved: &machines::Saved, answer: serde_json::Value) -> Result<Response> {
         let mut response: Response = serde_json::from_value(answer)?;
         let rows: Vec<&mut SessionSummary> = match &mut response {
             Response::Created { session, .. } | Response::Session { session } | Response::Model { session, .. } => {
@@ -2107,17 +2125,18 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
     if settle.settled && settle.delete_worktree && item.worktree_name.is_none() {
         bail!("session {id} has no worktree of its own to delete");
     }
-    let updated = crate::set_session_flags(id, Some(settle.settled), None, None, None, app.clone()).await?;
     if settle.settled && settle.delete_worktree {
-        anyhow::ensure!(updated.is_some_and(|row| row.archived && row.created == item.created),
-            "Could not confirm the Archive before worktree cleanup.");
-        let removed = manager().remove_worktree(id).await;
-        // Removal moves `cwd` out of each tree, hidden children's first, so even
-        // a refusal partway has entries past what the settle announced.
-        let mut moved = vec![id.to_string()];
-        moved.extend(store::hidden_descendants(id).await?);
-        announce_change(&moved, app).await;
-        removed.context("settled, but the worktree was not deleted")?;
+        archive_and_remove_exact(id, &item.created, &uuid::Uuid::new_v4().to_string(), None, app).await?;
+    } else if settle.settled {
+        let locks = (crate::session_processes::CASCADE.lock().await, crate::session_processes::lock(id).await);
+        anyhow::ensure!(store::get_session_index_item(id).await?.is_some_and(|row| row.created == item.created),
+            "The session changed before it could be archived.");
+        let (archived, _) = crate::write_session_flags(id, Some(true), None, None, None, app.clone(), Some(locks), None, None)
+            .await?.context("Could not confirm the Archive.")?;
+        crate::announce_archive_verified(id, app);
+        return Ok(Response::Session { session: summarize(archived) });
+    } else {
+        crate::set_session_flags(id, Some(false), None, None, None, app.clone()).await?;
     }
     answer_session(id).await
 }
@@ -2310,53 +2329,60 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         None => bail!("Could not reach the task's owner to archive it."),
     };
-    // The tree's own HEAD over the branch saved at creation: an agent may
-    // check out a branch it named, or move on to new work after the PR.
-    let observed = match (&machine, row.worktree_removed) {
-        (_, true) => None,
-        (None, false) => crate::git::current_branch(&row.cwd).await,
-        #[cfg(any(feature = "serve", feature = "desktop"))]
-        (Some(machine), false) => elsewhere::branch_at(machine, &row.cwd).await,
-        #[cfg(not(any(feature = "serve", feature = "desktop")))]
-        (Some(_), false) => None,
-    };
-    // A tree whose HEAD could not be read (detached, or a machine that did not
-    // answer) may hold work the merge did not land: leave it be.
-    if !row.worktree_removed && observed.is_none() {
-        bail!("Could not verify the task's checkout after merge.");
-    }
-    let branch = store::session_branch(&row, observed.as_deref());
-    if row.archived || branch.as_deref() != Some(head) {
-        return Ok(());
-    }
-    let settle = wain_proto::SettleSession {
-        session_id: id.to_string(),
-        settled: true,
-        delete_worktree: row.worktree_name.is_some() && !row.worktree_removed,
-        from_session_id: None,
-    };
-    let response = match machine {
-        None => settle_session(settle, Vec::new(), app).await?,
+    let request = uuid::Uuid::new_v4().to_string();
+    let settled = match machine {
+        None => archive_and_remove_exact(id, &row.created, &request, Some(head), app).await?,
         #[cfg(any(feature = "serve", feature = "desktop"))]
         Some(machine) => {
-            if settle.delete_worktree {
-                let saved = crate::machines::on(&machine).await.map_err(anyhow::Error::msg)?;
-                let supported = tokio::time::timeout(crate::machines::SWEEP, crate::machines::verified_archive_supported(&saved))
-                    .await?.map_err(anyhow::Error::msg)?;
-                anyhow::ensure!(supported, "Update Wain on the task's owner before automatic worktree cleanup.");
+            let saved = crate::machines::on(&machine).await.map_err(anyhow::Error::msg)?;
+            let result = crate::machines::call_checked(&saved, "settle_merged_generation", serde_json::json!({
+                "sessionId": id, "created": row.created, "request": request, "head": head,
+            })).await.map_err(|error| match error {
+                crate::machines::CallError::Unsupported(_) => anyhow::anyhow!("Update Wain on the task's owner before settling the merge."),
+                error => anyhow::Error::msg(error.message()),
+            })?;
+            let settled = serde_json::from_value::<bool>(result)?;
+            if settled {
+                elsewhere::drop_spent(&machine).await;
             }
-            on_machine(&machine, None, Request::SettleSession(settle), app).await?
+            settled
         }
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         Some(_) => unreachable!(),
     };
-    // Another machine's refusal comes back as an answer, not an error.
-    if let Response::Error { message } = response {
-        bail!(message);
+    if settled {
+        crate::bots::note_since(&row, "the user settled it".into(), None, app).await;
     }
-    // The reader's merge settled it, so the bot hears of the settle as theirs.
-    crate::bots::note_since(&row, "the user settled it".into(), None, app).await;
     Ok(())
+}
+
+/// Checks the owner's generation and branch before committing the Archive receipt.
+pub(crate) async fn archive_and_remove_exact(id: &str, created: &str, request: &str, head: Option<&str>, app: &Sink) -> Result<bool> {
+    uuid::Uuid::parse_str(request).context("Invalid Archive request")?;
+    let locks = (crate::session_processes::CASCADE.lock().await, crate::session_processes::lock(id).await);
+    let row = store::get_session_index_item(id).await?
+        .filter(|row| row.created == created).context("The session changed before it could be archived.")?;
+    if head.is_some() && row.archived {
+        return Ok(false);
+    }
+    anyhow::ensure!(store::recorded_archive(&row, request)?.is_none(), "This Archive request was already recorded.");
+    if let Some(head) = head {
+        let observed = if row.worktree_removed { None } else { crate::git::current_branch(&row.cwd).await };
+        anyhow::ensure!(row.worktree_removed || observed.is_some(), "Could not verify the task's checkout after merge.");
+        if store::session_branch(&row, observed.as_deref()).as_deref() != Some(head) {
+            return Ok(false);
+        }
+    }
+    anyhow::ensure!(!manager().turn_in_flight(id).await, "The task is mid-turn. Settle it once the turn finishes.");
+    let written = crate::write_session_flags(id, Some(true), None, None, None, app.clone(), Some(locks),
+        Some(store::ArchiveRequest { id: request, remove_worktree: false }), None).await?;
+    anyhow::ensure!(written.is_some(), "Could not confirm the Archive.");
+    if row.worktree_name.is_some() && !row.worktree_removed {
+        crate::remove_archived_session_worktree(id, created, request, app.clone()).await
+            .map_err(anyhow::Error::from).context("settled, but worktree cleanup did not finish")?;
+    }
+    crate::announce_archive_verified(id, app);
+    Ok(true)
 }
 
 /// Index entries changed from here, re-read and handed to the sidebar, which

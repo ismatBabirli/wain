@@ -923,6 +923,15 @@ async fn remove_session_worktree(
     Ok(manager().remove_worktree(session_id).await?)
 }
 
+/// Removes only the checkouts of the current, verified Archive.
+async fn remove_archived_session_worktree(session_id: &str, created: &str, request: &str, sink: Sink) -> Result<SessionIndexItem, Fail> {
+    let root = store::ArchiveTarget { id: session_id.into(), created: created.into() };
+    let (item, mut changed) = manager().remove_archived_worktrees(&root, request).await?;
+    changed.push(item.session_id.clone());
+    orchestration::announce_change(&changed, &sink).await;
+    Ok(item)
+}
+
 /// Finishes a queued merge at the owner and reports the checkout outcome.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn finish_held_merge(session_id: &str, created: &str, request: &str, sink: Sink) -> Result<held_flags::EndOutcome, Fail> {
@@ -1023,8 +1032,17 @@ async fn set_session_flags(
         Some(_) => Some((session_processes::CASCADE.lock().await, session_processes::lock(session_id).await)),
         None => None,
     };
-    Ok(write_session_flags(session_id, archived, pinned, hidden, aside, sink, locks, None, None).await?
-        .map(|(item, _)| item))
+    let item = write_session_flags(session_id, archived, pinned, hidden, aside, sink.clone(), locks, None, None).await?
+        .map(|(item, _)| item);
+    if archived == Some(true) && item.is_some() {
+        announce_archive_verified(session_id, &sink);
+    }
+    Ok(item)
+}
+
+/// Cloud retirement follows a verified owner response, even though the index changes first.
+fn announce_archive_verified(session_id: &str, sink: &Sink) {
+    sink.emit("session_archive_verified", &serde_json::json!({ "sessionId": session_id })).ok();
 }
 
 /// Applies a paired reopen with Archive fences for the generations it changes.
@@ -1310,7 +1328,12 @@ async fn finish_held_session(
         ).await.map(|result| result.map(|(item, _)| item)),
     };
     match result {
-        Ok(item) => Ok(EndOutcome::applied(item)),
+        Ok(item) => {
+            if item.is_some() && !remove_worktree {
+                announce_archive_verified(session_id, &sink);
+            }
+            Ok(EndOutcome::applied(item))
+        }
         Err(error) if error.0.is::<store::BotChatArchiveRefused>() => {
             Ok(EndOutcome::Refused { message: error.0.to_string() })
         }

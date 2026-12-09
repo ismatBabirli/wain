@@ -283,7 +283,7 @@ import { usePrSearch } from "@/hooks/usePrSearch";
 import { inboxRows, pullsReads, sessionsForPr, type InboxRow, type PrCheckout, type PrMachines, type PrPicks } from "@/lib/prInbox";
 import type { PullsScope } from "@/components/PullsView";
 import type { PeopleFilter } from "@/lib/prInbox";
-import { afterFlagCommit, holdSettle } from "@/lib/heldFlags";
+import { afterFlagCommit, holdSettle, type ArchiveCleanup } from "@/lib/heldFlags";
 import { confirmMerge, mergeBlock, readLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { keptRepo } from "@/lib/serverCache";
 import {
@@ -1095,6 +1095,7 @@ function App() {
     worktreeName: string,
     title: string,
     ask: "notice" | "dialog",
+    archiveCleanup?: ArchiveCleanup,
   ) => {
     let disposition: WorktreeDisposition;
     try {
@@ -1113,7 +1114,7 @@ function App() {
       // a relocation that then fails has to say so, or that press is the click
       // with nothing to show for it this whole change is about. Settling asked
       // for nothing and hears nothing.
-      removeWorktree(sessionId, ask === "dialog" ? "asked" : "tidy");
+      removeWorktree(sessionId, ask === "dialog" ? "asked" : "tidy", archiveCleanup);
       return;
     }
 
@@ -1141,6 +1142,7 @@ function App() {
       // name: `calm-navy-beacon` names a directory the reader never chose,
       // where the title is the work they just settled.
       subject: title,
+      archiveCleanup,
     });
   };
   const setViewTab = (tab: ViewTab) => {
@@ -3745,14 +3747,13 @@ function App() {
 
     if (flags.archived === true) {
       forgetFilterSelection(sessionId);
-      afterFlagCommit(result, () => {
-        playCelebration();
-
+      if (result === "committed" || typeof result === "object") playCelebration();
+      afterFlagCommit(result, (archive) => {
         // The owner must verify shutdown before we offer or remove the worktree.
         const item = sessionIndexItems.find((i) => i.sessionId === sessionId);
         if (item?.worktreeName) {
-          if (inBotTree(bots, sessionIndexItems, sessionId)) removeWorktree(sessionId, "asked");
-          else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice");
+          if (inBotTree(bots, sessionIndexItems, sessionId)) removeWorktree(sessionId, "asked", archive);
+          else void askAboutWorktree(sessionId, item.worktreeName, item.title, "notice", archive);
         }
       });
     }
@@ -4380,7 +4381,7 @@ function App() {
     // The merge landed the work, so whatever the tree still holds is leftover:
     // asking here put a "Delete worktree?" notice on every merge with a stray file.
     // "asked" so a refused delete still says so rather than orphaning the tree.
-    if (removeTree) afterFlagCommit(result, () => removeWorktree(item.sessionId, "asked"));
+    if (removeTree) afterFlagCommit(result, (archive) => removeWorktree(item.sessionId, "asked", archive));
   };
 
   /// The bot's server merges the PR and reports any settlement failure separately.
@@ -5851,7 +5852,9 @@ function App() {
           showPanel("pr", id);
         })
       }
-      onDeleteWorktree={(id) => removeWorktree(id)}
+      onDeleteWorktree={(id, archive) => {
+        if (archive) removeWorktree(id, "asked", archive);
+      }}
     />
     {whatsNew?.kind === "card" && (
       <WhatsNewCard

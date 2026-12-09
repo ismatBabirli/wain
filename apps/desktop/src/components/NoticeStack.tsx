@@ -36,7 +36,7 @@ type NoticeStackProps = {
   onOpenCloud: (orgId: string) => void;
   /// Starts the removal, which answers nothing: git finishes in the background
   /// and a refusal comes back as a card of its own.
-  onDeleteWorktree: (sessionId: string) => void;
+  onDeleteWorktree: (sessionId: string, archive: Notice["archiveCleanup"]) => void;
 };
 
 /// What the button promises. Named for what the reader will do there rather
@@ -389,7 +389,7 @@ export default function NoticeStack({
   // comes back on a `worktree-failed` card, which exists to take this word
   // back.
   const remove = (notice: Notice) => {
-    onDeleteWorktree(notice.sessionId);
+    onDeleteWorktree(notice.sessionId, notice.archiveCleanup);
     markActed(noticeKey(notice));
   };
 
