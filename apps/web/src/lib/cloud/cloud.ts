@@ -868,13 +868,14 @@ async function settleSweptAwake(provider: Provider, row: SweptRow, now: number) 
   }, false);
 }
 
-/// Checks that the original start failed or its machine stopped after the start completed.
+/// Checks that the original start failed or its machine later became inactive.
 export async function providerStartEnded(provider: Provider, row: Pick<Row, "providerStart">, machine: Machine) {
   if (!row.providerStart || (machine.state !== "error" && machine.state !== "stopped")) return false;
   const operation = row.providerStart.operation;
-  if (!operation || !provider.startStatus) return machine.state === "error";
+  if (!provider.startStatus) return machine.state === "error";
+  if (!operation) return false;
   const result = await provider.startStatus(machine, operation);
-  return result === "failed" || result === "stopped_after_start" || (result === "succeeded" && machine.state === "error");
+  return result === "failed" || result === "inactive_after_start";
 }
 
 /// Closes the prior provider attempt before admitting another wake.

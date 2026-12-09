@@ -31,7 +31,7 @@ import { authorFor, bind, connectLine, type Grant, grantKey, isSlug, unreachedLi
 import { githubAccount } from "./github-owners.ts";
 import { admit, BOTS_NEED_PLAN, botsAllowed, cancelRun, checkOffered, closeRun, isSize, machineSpend, moveRun, sizeNotInPlan, specOf, unavailable } from "./meter.ts";
 import { baseFor, noteProject } from "./projects.ts";
-import { CreateRejected, type File, type Machine, type Provider, ProviderError } from "./provider.ts";
+import { CreateRejected, type File, type Machine, type Provider, ProviderError, StartRejected } from "./provider.ts";
 import { Refused } from "./refused.ts";
 import { claimRetirement, finishAbsentRetirement, finishRetirement, retirementBusy, retirementProviderId, verifyRetirementOwner } from "./retirement.ts";
 
@@ -718,27 +718,22 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string, reconciled = fa
     const ownsRun = `id = $1 and state = 'awake' and retirement is null and "providerId" is not distinct from $2
       and exists (select 1 from machine_run where id = $3 and "machineId" = $1 and "endedAt" is null)`;
     const canWake = `${ownsRun} and "pausedFor" is distinct from 'manual_pending'`;
-    const lostWake = async () => {
-      const { rows: [current] } = await client.query<{ pausedFor: string | null }>(`select "pausedFor" from cloud_machine where id = $1`, [id]);
-      return current?.pausedFor === "manual_pending"
-        ? new Refused(409, "pause_pending", "The Cloud machine is still pausing.")
-        : gone();
-    };
     const ownsWake = `(saved->>'snapshot' is null or saved->'wake'->'confirmed' = 'true'::jsonb
       or (saved->'wake'->>'id' = $4 and saved->'wake'->>'providerId' is null))`;
     let requested = false;
     let accepted = false;
+    let replaying: Row | undefined;
     try {
       const { rows: [claimed] } = await client.query<Row>(
         `select ${ROW_C} from cloud_machine c where ${canWake}`, args.slice(0, 3),
       );
-      if (!claimed) throw await lostWake();
+      if (!claimed) return null;
       let providerStart = claimed.providerStart;
       if (providerMachine.state !== "running" && providerMachine.state !== "starting") {
         const current = await lookupMachine(cloud.provider, providerMachine.id);
-        if (!current) throw gone();
+        if (!current) return null;
         if (await providerStartEnded(cloud.provider, claimed, current)) {
-          if (!await settleProviderStart(claimed, client, run.id)) throw await lostWake();
+          await settleProviderStart(claimed, client, run.id);
           return null;
         }
         providerMachine = current;
@@ -752,9 +747,10 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string, reconciled = fa
            "providerStart" = $5::jsonb where ${canWake}`,
         [...args, providerStart],
       );
-      if (!rowCount) throw await lostWake();
+      if (!rowCount) return null;
       if (start && providerStart) {
         requested = true;
+        if (claimed.providerStart) replaying = claimed;
         providerMachine = await cloud.provider.resume(providerMachine, providerStart.key);
         accepted = true;
         // Acknowledging a start does not make an old stopped read fresh.
@@ -776,10 +772,12 @@ async function resumeRow(cloud: Cloud, row: Row, origin: string, reconciled = fa
           where ${canWake} and ${ownsWake}`,
         [...args, providerMachine.id, new Date().toISOString(), providerStart],
       );
-      // Deleted while it woke.
-      if (!woken) throw await lostWake();
-      return view(providerMachine);
+      return woken ? view(providerMachine) : null;
     } catch (e) {
+      if (replaying && (e instanceof StartRejected || (e instanceof ProviderError && e.code === "start_failed"))) {
+        await settleProviderStart(replaying, client, run.id);
+        return null;
+      }
       // The provider can apply a start whose response was lost; keep its request and run.
       if (accepted || (requested && e instanceof ProviderError &&
           (e.code === "instabox_unreachable" || e.code === "instabox_start_unconfirmed"))) throw e;

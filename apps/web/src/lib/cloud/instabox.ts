@@ -10,6 +10,7 @@ import {
   ProviderError,
   type SnapshotState,
   type Spec,
+  StartRejected,
   type State,
 } from "./provider.ts";
 
@@ -312,7 +313,7 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       if (op?.machineId !== m.id || !op.id) {
         throw new ProviderError(502, "instabox_start_unconfirmed", "Cloud could not confirm the start operation.");
       }
-      if (op.state === "failed") throw new ProviderError(502, op.error?.code ?? "start_failed", op.error?.message ?? "The provider could not start the machine.");
+      if (op.state === "failed") throw new StartRejected(502, op.error?.code ?? "start_failed", op.error?.message ?? "The provider could not start the machine.");
       return { ...m, state: "starting", startOperation: op.id };
     },
 
@@ -323,8 +324,9 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       });
       if (!op) return "pending";
       if (op.machineId !== m.id) throw new ProviderError(502, "instabox_start_unconfirmed", "Cloud could not verify the start operation.");
-      if (op.state === "succeeded" && m.state === "stopped" && Date.parse(m.updatedAt ?? "") > Date.parse(op.updatedAt ?? "")) {
-        return "stopped_after_start";
+      if (op.state === "succeeded" && (m.state === "stopped" || m.state === "error") &&
+          Date.parse(m.updatedAt ?? "") > Date.parse(op.updatedAt ?? "")) {
+        return "inactive_after_start";
       }
       return op.state === "failed" || op.state === "succeeded" ? op.state : "pending";
     },

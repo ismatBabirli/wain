@@ -114,11 +114,13 @@ describe("instabox", () => {
       headers: { "X-API-Key": "ibk_test" },
     }).then((response) => response.json());
     const machine = h.box.machines.get(made.id);
-    machine.state = "suspended";
-    machine.updatedAt = new Date(Date.parse(operation.updatedAt) - 1000).toISOString();
-    assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "succeeded");
-    machine.updatedAt = new Date(Date.parse(operation.updatedAt) + 1000).toISOString();
-    assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "stopped_after_start");
+    for (const state of ["suspended", "error"]) {
+      machine.state = state;
+      machine.updatedAt = new Date(Date.parse(operation.updatedAt) - 1000).toISOString();
+      assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "succeeded");
+      machine.updatedAt = new Date(Date.parse(operation.updatedAt) + 1000).toISOString();
+      assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "inactive_after_start");
+    }
   });
 
   test("a delete names the machine in its confirm header", async () => {

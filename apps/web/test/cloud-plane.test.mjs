@@ -714,13 +714,89 @@ describe("cloud plane", { skip }, () => {
       assert.equal((await row(id)).providerStart.key, keys[0]);
       await plane.resumeMachine(cloud, USER, id, SITE);
       assert.equal(keys[0], keys[1]);
-      fake.provider.startStatus = async () => "stopped_after_start";
+      fake.provider.startStatus = async () => "inactive_after_start";
       await plane.resumeMachine(cloud, USER, id, SITE);
       assert.equal(fake.held(p).state, "starting");
       assert.equal(keys.length, 3);
       assert.notEqual(keys[0], keys[2]);
       assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
     } finally {
+      fake.provider.resume = resume;
+      fake.provider.startStatus = startStatus;
+    }
+  });
+
+  test("terminal evidence from replay closes the run reserved before the acknowledgement was lost", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const keys = [];
+    fake.provider.resume = async (machine, key) => {
+      keys.push(key);
+      if (keys.length === 1) throw new ProviderError(502, "instabox_unreachable", "The response was lost");
+      if (keys.length === 2) throw new ProviderError(502, "start_failed", "The original operation failed");
+      return resume(machine);
+    };
+    try {
+      await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "instabox_unreachable" });
+      const failed = (await runs(id)).find((run) => !run.endedAt);
+      await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes',
+        "lastSeenAt" = now() - interval '18 minutes' where id = $1`, [failed.id]);
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      assert.equal(keys.length, 3);
+      assert.equal(keys[0], keys[1]);
+      assert.notEqual(keys[0], keys[2]);
+      fake.set(p, "running");
+      await beat(p, id, { busy: true });
+      const active = (await runs(id)).find((run) => !run.endedAt);
+      assert.notEqual(failed.id, active.id);
+      assert.ok(meter.spent([active], 0, Date.now()).seconds < 60);
+    } finally {
+      fake.provider.resume = resume;
+    }
+  });
+
+  test("a concurrent wake rechecks the task when the prior start's run closes", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const startStatus = fake.provider.startStatus;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let starts = 0;
+    fake.provider.resume = async (machine) => {
+      starts++;
+      if (starts === 1) return { ...machine, state: "starting", startOperation: "failed-start" };
+      return resume(machine);
+    };
+    fake.provider.startStatus = async () => {
+      entered.resolve();
+      await release.promise;
+      return "failed";
+    };
+    let first, second;
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      const wake = () => plane.resumeMachine(cloud, USER, id, SITE).then((value) => value.machine.state, (error) => error.code);
+      first = wake();
+      await Promise.race([entered.promise, first.then((value) => assert.fail(`unexpected wake result ${value}`))]);
+      second = wake();
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const { rows: [{ waiting }] } = await db.query(`select exists(select 1 from pg_locks
+          where locktype = 'advisory' and not granted) as waiting`);
+        if (waiting) break;
+        if (attempt === 49) assert.fail("second wake did not wait behind the provider transition");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      release.resolve();
+      assert.deepEqual(await Promise.all([first, second]), ["starting", "starting"]);
+      assert.equal(starts, 2);
+      assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+    } finally {
+      release.resolve();
+      await Promise.all([first, second]);
       fake.provider.resume = resume;
       fake.provider.startStatus = startStatus;
     }

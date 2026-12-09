@@ -54,6 +54,8 @@ export class ProviderError extends Error {
 
 /// The provider confirmed that this create attempt made no machine.
 export class CreateRejected extends ProviderError {}
+/// The provider confirms that this start operation failed.
+export class StartRejected extends ProviderError {}
 
 export type MachineLookup =
   | { kind: "managed"; machine: Machine }
@@ -83,7 +85,7 @@ export interface Provider {
   /// Starts the same machine, replaying the request when a previous response was lost.
   resume(m: Machine, requestId?: string): Promise<Machine>;
   /// Reads the outcome of the start operation without moving the machine.
-  startStatus?(m: Machine, operation: string): Promise<"pending" | "failed" | "succeeded" | "stopped_after_start">;
+  startStatus?(m: Machine, operation: string): Promise<"pending" | "failed" | "succeeded" | "inactive_after_start">;
   /// Deletes the machine and its disk for good.
   delete(m: Machine): Promise<void>;
   /// Restarts the provider's idle clock, so a busy machine is not paused under a turn.
