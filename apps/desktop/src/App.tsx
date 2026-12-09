@@ -2862,8 +2862,13 @@ function App() {
   // checks spinner while they run, and its number. Read off the sidebar's mark,
   // which its own poll keeps current, so this costs no `gh` call; the panel's
   // read polls only while its tab is open. Several live PRs keep the count.
+  // A PR this session put away keeps its repo-wide mark, so the fallback
+  // below would draw its pill forever over the panel's empty, filtered
+  // answer (#430). The dismissal check usePrReady makes, against the mark.
   const prFace =
-    markHere && !prBadgeCount(pullRequests.prs)
+    markHere &&
+    !selectedSession?.dismissedPrs?.some((d) => d.url === markHere.url) &&
+    !prBadgeCount(pullRequests.prs)
       ? {
           icon:
             markHere.state === "OPEN" && markHere.checksState === "RUNNING" ? (
