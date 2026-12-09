@@ -104,6 +104,8 @@ it("keeps post-archive cleanup gated when the host reconnects after queueing", a
   const removeWorktree = vi.fn();
   afterFlagCommit(outcome, removeWorktree);
   expect(removeWorktree).not.toHaveBeenCalled();
+  afterFlagCommit("committedCleanupUnverified", removeWorktree);
+  expect(removeWorktree).not.toHaveBeenCalled();
   afterFlagCommit("committed", removeWorktree);
   expect(removeWorktree).toHaveBeenCalledOnce();
 });

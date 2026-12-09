@@ -176,9 +176,9 @@ export async function holdSessionEnd(server: ServerId, end: SessionEnd): Promise
   return "queued";
 }
 
-export type SessionFlagWrite = "committed" | "queued" | "failed";
+export type SessionFlagWrite = "committed" | "committedCleanupUnverified" | "queued" | "failed";
 
-/// A queued overlay can survive reconnect while the owner still has a live checkout.
+/// Worktree follow-up requires both a committed Archive and verified shutdown.
 export function afterFlagCommit(result: SessionFlagWrite, followUp: () => void): void {
   if (result === "committed") followUp();
 }

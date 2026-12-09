@@ -3053,12 +3053,12 @@ impl SessionManager {
     /// page nobody could see.
     pub async fn settle(&self, session_id: &str) -> Result<()> {
         let _lifecycle = crate::session_processes::lock(session_id).await;
-        self.settle_locked(session_id).await
+        self.settle_locked(session_id, false).await
     }
 
-    /// Ends work under the lifecycle lock shared by sends and terminal opens.
-    pub(crate) async fn settle_locked(&self, session_id: &str) -> Result<()> {
-        let stopped = self.stop_processes_locked(session_id, false).await;
+    /// An Archive acknowledgement can authorize checkout cleanup, so it requires verification.
+    pub(crate) async fn settle_locked(&self, session_id: &str, verify_cleanup: bool) -> Result<()> {
+        let stopped = self.stop_processes_locked(session_id, verify_cleanup).await;
         self.finish_end_locked(session_id).await;
         stopped
     }

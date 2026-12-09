@@ -1134,26 +1134,25 @@ async fn settle_archived(targets: &[store::ArchiveTarget], sink: &Sink) -> Resul
             return Ok(());
         }
         notify::forget_chat(&target.id, sink).await;
-        manager().settle_locked(&target.id).await
+        manager().settle_locked(&target.id, true).await
+            .map_err(|error| anyhow::Error::from(ArchiveCleanupPending(error)))
     })).await;
-    #[cfg(unix)]
-    let mut unavailable = None;
     for result in results {
-        #[cfg(unix)]
-        if let Err(error) = &result {
-            if error.is::<session_processes::ScopedSignalsUnavailable>() {
-                unavailable = Some(session_processes::ScopedSignalsUnavailable);
-                continue;
-            }
-        }
         result?;
-    }
-    #[cfg(unix)]
-    if let Some(error) = unavailable {
-        return Err(anyhow::Error::from(error).into());
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct ArchiveCleanupPending(anyhow::Error);
+
+impl std::fmt::Display for ArchiveCleanupPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for ArchiveCleanupPending {}
 
 /// Identifies descendants whose unlanded work or bot chat should stay open.
 async fn unlanded_work(parent: &str) -> Result<Vec<store::ArchiveTarget>, Fail> {
@@ -1315,8 +1314,7 @@ async fn finish_held_session(
         Err(error) if error.0.is::<store::BotChatArchiveRefused>() => {
             Ok(EndOutcome::Refused { message: error.0.to_string() })
         }
-        #[cfg(unix)]
-        Err(error) if error.0.is::<session_processes::ScopedSignalsUnavailable>() => {
+        Err(error) if error.0.is::<ArchiveCleanupPending>() => {
             let item = store::get_session_index_item(session_id).await?
                 .filter(|item| item.created == created && item.archived);
             Ok(EndOutcome::Applied { item: item.map(Box::new), cleanup_warning: Some(error.0.to_string()) })

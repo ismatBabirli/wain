@@ -1900,6 +1900,7 @@ async fn connection(
         // A bot can be made from a template (`create_template_bot`, #192).
         "botTemplates": 1,
         "archiveFences": true,
+        "verifiedArchiveShutdown": true,
         // Alerts are decided here (#224): turns that only carried messages
         // between sessions and bots end `idle`, an `alert` event says what to
         // raise, and the reader's switches and chats' own settings are read

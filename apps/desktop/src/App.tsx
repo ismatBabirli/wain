@@ -3748,7 +3748,7 @@ function App() {
       afterFlagCommit(result, () => {
         playCelebration();
 
-        // The owner must have settled the task before we offer or remove its worktree.
+        // The owner must verify shutdown before we offer or remove the worktree.
         const item = sessionIndexItems.find((i) => i.sessionId === sessionId);
         if (item?.worktreeName) {
           if (inBotTree(bots, sessionIndexItems, sessionId)) removeWorktree(sessionId, "asked");
@@ -4324,6 +4324,18 @@ function App() {
     return () => void un.then((off) => off());
   }, []);
 
+  useEffect(() => {
+    const un = listen<{ taskId: string; message: string }>("merge_settlement_failed", ({ payload }) => {
+      pushNotice({
+        sessionId: payload.taskId,
+        kind: "failed",
+        label: "PR merged. Task archive could not finish.",
+        detail: payload.message,
+      });
+    });
+    return () => void un.then((off) => off());
+  }, []);
+
   const deleteTask = async (id: string) => {
     if (await deleteSession(id)) {
       setTaskTabs((prev) => closeTaskTab(prev, id));
@@ -4371,8 +4383,7 @@ function App() {
     if (removeTree) afterFlagCommit(result, () => removeWorktree(item.sessionId, "asked"));
   };
 
-  /// A card row for a task this app reaches no machine for: merged by its repo
-  /// through the bot's server, which settles it on the task's own machine.
+  /// The bot's server merges the PR and reports any settlement failure separately.
   const mergeVia = async (via: { server: string; repo: string }, row: CrewRow, pr: PrMark, method: MergeMethod) => {
     await invoke("merge_pr", { cwd: slugKey(via.repo), number: pr.number, method, settle: row.item.sessionId }, via.server);
     noteMergeForStar();

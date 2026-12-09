@@ -2107,8 +2107,10 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
     if settle.settled && settle.delete_worktree && item.worktree_name.is_none() {
         bail!("session {id} has no worktree of its own to delete");
     }
-    crate::set_session_flags(id, Some(settle.settled), None, None, None, app.clone()).await?;
+    let updated = crate::set_session_flags(id, Some(settle.settled), None, None, None, app.clone()).await?;
     if settle.settled && settle.delete_worktree {
+        anyhow::ensure!(updated.is_some_and(|row| row.archived && row.created == item.created),
+            "Could not confirm the Archive before worktree cleanup.");
         let removed = manager().remove_worktree(id).await;
         // Removal moves `cwd` out of each tree, hidden children's first, so even
         // a refusal partway has entries past what the settle announced.
@@ -2296,19 +2298,17 @@ async fn attach_brief(item: &SessionIndexItem, working: bool) -> Result<String> 
 /// machine holding it, and deletes its worktree: the merge landed the work, so
 /// what the tree still holds is leftover. A task moved off `head` holds work
 /// the merge did not land and is left be; a task mid-turn is refused by the
-/// settle itself. A task whose machine does not answer is left for the bot,
-/// since its branch cannot be read.
+/// settle itself. An unreachable owner leaves the merged task for the reader.
 pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
     let (row, machine) = match store::get_session_index_item(id).await? {
         Some(row) => (row, None),
         #[cfg(any(feature = "serve", feature = "desktop"))]
         None => match elsewhere::session_row(id).await {
             Some(((machine, _), row)) => (row, Some(machine)),
-            // The merge card's task ID and branch cannot establish the offline generation.
-            None => return Ok(()),
+            None => bail!("Could not reach the task's owner to archive it."),
         },
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
-        None => return Ok(()),
+        None => bail!("Could not reach the task's owner to archive it."),
     };
     // The tree's own HEAD over the branch saved at creation: an agent may
     // check out a branch it named, or move on to new work after the PR.
@@ -2323,7 +2323,7 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
     // A tree whose HEAD could not be read (detached, or a machine that did not
     // answer) may hold work the merge did not land: leave it be.
     if !row.worktree_removed && observed.is_none() {
-        return Ok(());
+        bail!("Could not verify the task's checkout after merge.");
     }
     let branch = store::session_branch(&row, observed.as_deref());
     if row.archived || branch.as_deref() != Some(head) {
@@ -2338,7 +2338,15 @@ pub async fn settle_merged(id: &str, head: &str, app: &Sink) -> Result<()> {
     let response = match machine {
         None => settle_session(settle, Vec::new(), app).await?,
         #[cfg(any(feature = "serve", feature = "desktop"))]
-        Some(machine) => on_machine(&machine, None, Request::SettleSession(settle), app).await?,
+        Some(machine) => {
+            if settle.delete_worktree {
+                let saved = crate::machines::on(&machine).await.map_err(anyhow::Error::msg)?;
+                let supported = tokio::time::timeout(crate::machines::SWEEP, crate::machines::verified_archive_supported(&saved))
+                    .await?.map_err(anyhow::Error::msg)?;
+                anyhow::ensure!(supported, "Update Wain on the task's owner before automatic worktree cleanup.");
+            }
+            on_machine(&machine, None, Request::SettleSession(settle), app).await?
+        }
         #[cfg(not(any(feature = "serve", feature = "desktop")))]
         Some(_) => unreachable!(),
     };

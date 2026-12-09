@@ -348,6 +348,9 @@ pub struct Welcome {
     /// The owner can confirm cancellation for a superseded Archive.
     #[serde(default, rename = "archiveFences")]
     pub archive_fences: bool,
+    /// A successful Archive reply confirms that session shutdown was verified.
+    #[serde(default, rename = "verifiedArchiveShutdown")]
+    pub verified_archive_shutdown: bool,
     /// [`crate::serve::server_id`] of the token that admitted it, the same
     /// through a relay as reached directly.
     #[serde(default)]
@@ -560,6 +563,12 @@ async fn wake_cloud(saved: &Saved, token: &str, private: bool) -> Result<(Socket
 pub(crate) async fn archive_fence_supported(saved: &Saved) -> Result<bool, String> {
     let (_, welcome) = connect_with_welcome(saved, false).await?;
     Ok(welcome.archive_fences)
+}
+
+/// Only owners that confirm shutdown may receive automatic merge checkout removal.
+pub(crate) async fn verified_archive_supported(saved: &Saved) -> Result<bool, String> {
+    let (_, welcome) = connect_with_welcome(saved, false).await?;
+    Ok(welcome.verified_archive_shutdown)
 }
 
 /// Wakes the Cloud machine this server added as `cloud_machine` (#258), for a

@@ -2029,9 +2029,9 @@ const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
   if (deferredChecks.current.delete(machine)) void retireIfDone(machine);
 };
 
-/// Captures the paired row and request before the first write.
-const pairedEnd = (server: ServerId, sessionId: string, remove: boolean): SessionEnd | undefined => {
-  if (server === LOCAL || isCloud(server)) return;
+/// Captures the generation before Archive, or before a paired Delete can be queued.
+const sessionEnd = (server: ServerId, sessionId: string, remove: boolean): SessionEnd | undefined => {
+  if ((remove && server === LOCAL) || isCloud(server)) return;
   const item = sessionIndexItems.find((row) => row.sessionId === sessionId);
   if (item) return { sessionId, created: item.created, delete: remove, request: crypto.randomUUID() };
 };
@@ -2049,7 +2049,7 @@ const setSessionFlags = async (
   const fail = failUnlessLeft();
   const server = serverOfSession(sessionId);
   const created = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
-  let end = flags.archived ? pairedEnd(server, sessionId, false) : undefined;
+  let end = flags.archived ? sessionEnd(server, sessionId, false) : undefined;
   noteFlagWrite(sessionId);
   // A paired host applies the held action once it answers.
   const holdable = flags.aside !== undefined && flags.archived === undefined && flags.hidden === undefined;
@@ -2098,6 +2098,7 @@ const setSessionFlags = async (
     }
     // Before the write, while the parent's server can still say what it keeps.
     const away = flags.archived !== undefined ? await childrenElsewhere(sessionId) : [];
+    let cleanupVerified = flags.archived !== true;
     countFlagWrite(machine, 1);
     const write = async () => {
       if (pairedReopen) {
@@ -2109,7 +2110,15 @@ const setSessionFlags = async (
       if (end) {
         const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside });
         if (outcome?.status === "applied") {
-          if (outcome.cleanupWarning) fail(new Error(outcome.cleanupWarning));
+          cleanupVerified = outcome.cleanupWarning == null;
+          if (outcome.cleanupWarning) {
+            pushNotice({
+              sessionId,
+              kind: "failed",
+              label: "Archive cleanup incomplete",
+              detail: outcome.cleanupWarning,
+            });
+          }
           return outcome.item;
         }
         // This host cannot remember the archive if its reply is lost.
@@ -2142,7 +2151,7 @@ const setSessionFlags = async (
       await rereadChildren(sessionId);
       await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived })));
     }
-    return "committed";
+    return cleanupVerified ? "committed" : "committedCleanupUnverified";
   } catch (e) {
     // Dropped between the check above and the call.
     if (holdable && server !== LOCAL && !serverConnected(server)) {
@@ -2433,7 +2442,7 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   // out and left its status behind for good.
   deletedRef.current.add(sessionId);
   const server = serverOfSession(sessionId);
-  const end = pairedEnd(server, sessionId, true);
+  const end = sessionEnd(server, sessionId, true);
   const machine = cloudMachineOf(sessionId);
   // A stopped machine with nothing else on it is deleted whole, so it is not
   // woken to delete one log first.
