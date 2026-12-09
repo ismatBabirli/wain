@@ -1,11 +1,11 @@
 @import "tailwindcss";
 
 /* The homepage's light look. <html> carries the reader's pick or the system's
-   on every page, but only the homepage, marked `data-home`, reads it. A band
+   on every page. The homepage and pricing read it. A band
    that stays dark either way, like the blue footer, opts out with
    `data-scheme="dark"`. */
 @custom-variant light {
-  &:where(:root[data-scheme="light"] [data-home], :root[data-scheme="light"] [data-home] *):not(:where([data-scheme="dark"], [data-scheme="dark"] *)) {
+  &:where(:root[data-scheme="light"] :is([data-home], [data-pricing]), :root[data-scheme="light"] :is([data-home], [data-pricing]) *):not(:where([data-scheme="dark"], [data-scheme="dark"] *)) {
     @slot;
   }
 }
@@ -516,7 +516,7 @@ body {
   }
 }
 
-/* Native scrollbars and form controls follow the homepage's scheme. */
-:root[data-scheme="light"]:has([data-home]) {
+/* Native scrollbars and form controls follow the page's scheme. */
+:root[data-scheme="light"]:has([data-home], [data-pricing]) {
   color-scheme: light;
 }
