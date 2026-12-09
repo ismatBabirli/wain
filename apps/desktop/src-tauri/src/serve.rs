@@ -2396,7 +2396,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Whether anything runs on this machine and since when, which Wain
         // Cloud pauses an idle one by (#256); clients say when their reader types.
         machine_idle() => ok(crate::idle::report().await);
-        cloud_retirement_ready() => crate::cloud_retirement_ready().await;
+        reserve_cloud_retirement(ticket: String) => crate::cloud_retirement::reserve(&ticket).await.map_err(crate::Fail::from);
+        cancel_cloud_retirement(ticket: String) => crate::cloud_retirement::cancel(&ticket).await.map_err(crate::Fail::from);
         // Wain Cloud tasks for every client of this server, the phones
         // included (#256): what the machine picker draws, a task's machine
         // started and its repo cloned, a paused one woken, and the user's
@@ -2570,6 +2571,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         rename_session(session_id: String, title: String) => crate::rename_session(session_id, title, sink).await;
         delete_session(session_id: String) => Box::pin(crate::bots::reader_did(
             &session_id, Some(crate::bots::Act::Deleted), &sink.clone(), crate::delete_session(&session_id, sink),
+        )).await;
+        delete_session_generation(session_id: String, created: String) => Box::pin(crate::bots::reader_did(
+            &session_id, Some(crate::bots::Act::Deleted), &sink.clone(), crate::delete_session_generation(&session_id, &created, sink),
         )).await;
         fork_session(session_id: String, fork_id: String, worktree: bool) =>
             crate::fork_session(&session_id, &fork_id, worktree, sink).await;

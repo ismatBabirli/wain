@@ -207,6 +207,7 @@ pub async fn archive_to(session_id: &str, out: impl Write + Send + 'static) -> R
 /// Restores a session from `input`, adding it to the index. Refused where this
 /// machine already has a session by that id.
 pub async fn restore_from(input: impl Read + Send + 'static, project_path: Option<String>) -> Result<SessionIndexItem> {
+    let _admission = crate::cloud_retirement::admit().await?;
     let staging = Staging::new("restore")?;
     let dir = staging.0.clone();
     tokio::task::spawn_blocking(move || unpack(input, &dir)).await.context("the archive reader stopped")??;

@@ -176,7 +176,7 @@ export async function holdSessionEnd(server: ServerId, end: SessionEnd): Promise
   return "queued";
 }
 
-export type SessionFlagWrite = "committed" | "committedCleanupUnverified" | "queued" | "failed";
+export type SessionFlagWrite = "committed" | "retired" | "committedCleanupUnverified" | "queued" | "failed";
 
 /// Worktree follow-up requires both a committed Archive and verified shutdown.
 export function afterFlagCommit(result: SessionFlagWrite, followUp: () => void): void {

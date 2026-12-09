@@ -3739,6 +3739,7 @@ function App() {
 
     if (flags.archived === true) {
       forgetFilterSelection(sessionId);
+      if (result === "retired") playCelebration();
       afterFlagCommit(result, () => {
         playCelebration();
 

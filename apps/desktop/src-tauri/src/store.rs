@@ -3337,6 +3337,11 @@ async fn write_session_index(sessions: Vec<SessionIndexItem>) -> Result<()> {
 }
 
 async fn write_index_with_cleanup(sessions: Vec<SessionIndexItem>, cleanup: Option<Vec<DeleteCleanup>>) -> Result<()> {
+    let _admission = if sessions.iter().any(|row| !row.archived) {
+        Some(crate::cloud_retirement::admit().await?)
+    } else {
+        None
+    };
     let path = get_sessions_dir().await?.join("index.json");
     publish_delete_cleanup(&path).await?;
     let encoded: Vec<SessionIndexItem> = sessions.iter().map(encode_effort).collect();

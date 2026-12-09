@@ -31,6 +31,7 @@ pub(crate) async fn spawn_agent(
     id: &str,
     cmd: &mut tokio::process::Command,
 ) -> Result<tokio::process::Child> {
+    let _admission = crate::cloud_retirement::admit().await?;
     #[cfg(unix)]
     let launch = {
         let launch = Launch::new(id, false).await?;

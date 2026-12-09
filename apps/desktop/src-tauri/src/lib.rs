@@ -66,6 +66,7 @@ pub mod recording;
 pub mod ffmpeg;
 mod local_servers;
 mod session_processes;
+mod cloud_retirement;
 pub mod platform;
 pub mod docs;
 pub mod download;
@@ -1036,19 +1037,6 @@ fn announce_archive_verified(session_id: &str, sink: &Sink) {
     sink.emit("session_archive_verified", &serde_json::json!({ "sessionId": session_id })).ok();
 }
 
-/// Only the owner can confirm there are no active sessions or unresolved launches.
-#[cfg(any(feature = "desktop", feature = "serve"))]
-async fn cloud_retirement_ready() -> Result<bool, Fail> {
-    let _cascade = session_processes::CASCADE.lock().await;
-    if bots::has_bots().await? || store::read_index().await?.iter().any(|row| !row.archived) {
-        return Ok(false);
-    }
-    #[cfg(unix)]
-    return Ok(session_processes::shutdowns_verified().await?);
-    #[cfg(not(unix))]
-    Ok(false)
-}
-
 /// Applies a paired reopen with Archive fences for the generations it changes.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn reopen_session_fenced(
@@ -1218,6 +1206,19 @@ async fn delete_session(
 ) -> Result<bool, Fail> {
     let cascade = session_processes::CASCADE.lock().await;
     let lifecycle = session_processes::lock(session_id).await;
+    let (deleted, _) = delete_session_locked(session_id, None, cascade, lifecycle, sink).await?;
+    Ok(deleted)
+}
+
+/// Waking a Cloud owner may reveal a newer session at the cached ID.
+#[cfg(any(feature = "desktop", feature = "serve"))]
+async fn delete_session_generation(session_id: &str, created: &str, sink: Sink) -> Result<bool, Fail> {
+    let cascade = session_processes::CASCADE.lock().await;
+    let lifecycle = session_processes::lock(session_id).await;
+    let row = store::get_session_index_item(session_id).await?;
+    if row.as_ref().is_some_and(|row| row.created != created) {
+        return Err(anyhow::anyhow!("The session changed before Delete. Its data was kept.").into());
+    }
     let (deleted, _) = delete_session_locked(session_id, None, cascade, lifecycle, sink).await?;
     Ok(deleted)
 }
@@ -1731,6 +1732,7 @@ pub fn run() {
             servers::extend_boat,
             servers::cloud_info,
             servers::drop_cloud_machine,
+            servers::retire_cloud_machine,
             servers::save_cloud_transcript,
             servers::cloud_transcript,
             attachments::paste_attachments,

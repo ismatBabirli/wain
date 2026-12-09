@@ -147,6 +147,24 @@ pub async fn drop(id: &str) {
     }
 }
 
+/// Retires a registered machine, keeping ambiguous provider outcomes distinct.
+pub(crate) async fn drop_registered(id: &str) -> Result<(), crate::cloud_retirement::DropError> {
+    use crate::cloud_retirement::DropError;
+    let id = checked(id).map_err(|message| DropError { message, refused: true })?;
+    match on_bot().await.map_err(|message| DropError { message, refused: true })? {
+        Some(bot) => as_bot(bot, "machines/drop", json!({ "id": id })).await.map(|_| ())
+            .map_err(|message| DropError { message, refused: false }),
+        None => {
+            let answer = cloud::call(reqwest::Method::DELETE, &format!("/machines/{id}"), None, cloud::READ)
+                .await.map_err(DropError::from)?;
+            if answer["leftOnBoat"] == true {
+                return Err(DropError { message: "The Boat has not confirmed the machine was deleted.".into(), refused: false });
+            }
+            Ok(())
+        }
+    }
+}
+
 /// This bot's machine deletes itself: its bot is gone (#258).
 pub async fn retire() -> Result<(), String> {
     let bot = on_bot().await?.ok_or("This isn't a bot's own Cloud machine.")?;

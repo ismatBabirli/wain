@@ -1938,6 +1938,7 @@ async fn make_bot(
     template: Option<FromTemplate>,
 ) -> Result<Bot, Fail> {
     let name = name.trim().to_string();
+    let _admission = crate::cloud_retirement::admit().await?;
     if name.is_empty() {
         return Err(anyhow::anyhow!("a bot needs a name").into());
     }
@@ -2005,8 +2006,13 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
     let _guard = BOTS_LOCK.lock().await;
     let mut bots = read_list().await?;
     let Some(at) = bots.iter().position(|b| b.id == id) else {
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        if bots.is_empty() && crate::cloud_machine::bot_file().await.is_some() {
+            retire_soon();
+        }
         return Ok(());
     };
+    let _admission = crate::cloud_retirement::admit().await?;
     // Every session still open in its folder is settled, here rather than by
     // the caller: the frontend holds one side of the index and, with the
     // settled list up, cannot see the open chat. Settling stops it and its
@@ -2052,10 +2058,7 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
 fn retire_soon() {
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        if !matches!(crate::cloud_retirement_ready().await, Ok(true)) {
-            return;
-        }
-        if let Err(e) = crate::wain_cloud::retire().await {
+        if let Err(e) = crate::cloud_retirement::retire_self().await {
             eprintln!("[wain cloud] this machine outlives its bot: {e}");
         }
     });

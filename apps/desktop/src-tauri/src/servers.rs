@@ -1896,6 +1896,26 @@ pub async fn drop_cloud_machine(id: String) -> Result<(), String> {
     forget_cloud_machine(Some(id), sandbox).await
 }
 
+/// Retires a Cloud task machine only under its owner's durable fence.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn retire_cloud_machine(id: String) -> Result<bool, String> {
+    let sandbox = conns().iter().find(|c| c.saved.id == id)
+        .and_then(|c| c.saved.cloud.clone()).ok_or("That is not a Wain Cloud machine.")?;
+    let retired = crate::cloud_retirement::retire(&format!("{id}:{sandbox}"), |cmd, args| {
+        let id = id.clone();
+        async move {
+            server_invoke(id, cmd.into(), args, None).await.map_err(|error| anyhow::anyhow!(error.to_string()))
+        }
+    }, crate::wain_cloud::drop_registered(&sandbox)).await.map_err(|e| e.to_string())?;
+    if retired {
+        crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_dropped" }));
+        if let Err(e) = forget_cloud_machine(Some(id), sandbox).await {
+            eprintln!("[wain cloud] could not forget the retired machine: {e}");
+        }
+    }
+    Ok(retired)
+}
+
 /// Forgets a deleted machine, and keeps a listing that still names it from
 /// bringing its row back.
 async fn forget_cloud_machine(id: Option<String>, sandbox: String) -> Result<(), String> {

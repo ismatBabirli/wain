@@ -1960,43 +1960,35 @@ const cloudMachineOf = (sessionId: string): ServerId | null => {
   return isCloud(server) ? server : null;
 };
 
-/// Machines a delete is out for, so a settle heard twice deletes once.
-const retiring = useRef(new Set<ServerId>());
-
-/// Deletes a settled task's machine. A failure says so, since the machine
-/// would otherwise sit there unseen.
-const retireCloudMachine = async (machine: ServerId): Promise<boolean> => {
-  if (retiring.current.has(machine)) return true;
-  retiring.current.add(machine);
-  try {
-    await invoke("drop_cloud_machine", { id: machine }, LOCAL);
-    return true;
-  } catch (e) {
-    setError(`Couldn't delete its cloud machine: ${e}`);
-    return false;
-  } finally {
-    retiring.current.delete(machine);
-  }
-};
-
-/// Retires an empty Cloud machine after the owner confirms Archive or Delete.
-const retireIfDone = async (machine: ServerId) => {
-  if (!isCloud(machine) || retiring.current.has(machine)) return;
-  if (flagWrites.current.has(machine)) {
-    deferredChecks.current.add(machine);
-    return;
-  }
-  const ready = await invoke<boolean>("cloud_retirement_ready", {}, machine).catch(() => false);
-  // Read again after the wait: a write that started meanwhile would lose its
-  // reply with the connection.
-  if (flagWrites.current.has(machine)) deferredChecks.current.add(machine);
-  else if (ready === true) await retireCloudMachine(machine);
-};
-
-/// Flag writes still waiting for the owner reply.
+type Retirement = "retired" | "kept" | "unconfirmed";
+const retirements = useRef(new Map<ServerId, Promise<Retirement>>());
 const flagWrites = useRef(new Map<ServerId, number>());
-/// A verified retirement check waiting for the outstanding replies.
-const deferredChecks = useRef(new Set<ServerId>());
+const flagWritesDone = useRef(new Map<ServerId, () => void>());
+
+/// Waits for local lifecycle replies before asking the owner to fence retirement.
+const retireIfDone = (machine: ServerId, sessionId: string): Promise<Retirement> => {
+  const existing = retirements.current.get(machine);
+  if (existing) return existing;
+  if (!isCloud(machine)) return Promise.resolve("kept");
+  const attempt = (async (): Promise<Retirement> => {
+    while (flagWrites.current.has(machine)) {
+      await new Promise<void>((resolve) => flagWritesDone.current.set(machine, resolve));
+    }
+    try {
+      const retired = await invoke<boolean>("retire_cloud_machine", { id: machine }, LOCAL);
+      return retired === true ? "retired" : "kept";
+    } catch (error) {
+      pushNotice({ sessionId, kind: "failed", label: "Couldn't confirm Cloud retirement", detail: String(error) });
+      return "unconfirmed";
+    }
+  })();
+  retirements.current.set(machine, attempt);
+  void attempt.then((result) => {
+    if (result !== "retired") retirements.current.delete(machine);
+  });
+  return attempt;
+};
+
 const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
   if (!machine) return;
   const n = (flagWrites.current.get(machine) ?? 0) + by;
@@ -2005,7 +1997,9 @@ const countFlagWrite = (machine: ServerId | null, by: 1 | -1) => {
     return;
   }
   flagWrites.current.delete(machine);
-  if (deferredChecks.current.delete(machine)) void retireIfDone(machine);
+  const resume = flagWritesDone.current.get(machine);
+  flagWritesDone.current.delete(machine);
+  resume?.();
 };
 
 /// Captures the generation before Archive, or before a paired Delete can be queued.
@@ -2016,7 +2010,7 @@ const sessionEnd = (server: ServerId, sessionId: string, remove: boolean): Sessi
 };
 
 const holdEndIfOffline = async (server: ServerId, end: SessionEnd | undefined): Promise<"queued" | undefined> => {
-  if (!end || isCloud(server) || serverConnected(server)) return;
+  if (!end || wokenBySend(server) || serverConnected(server)) return;
   return holdSessionEnd(server, end);
 };
 
@@ -2054,16 +2048,14 @@ const setSessionFlags = async (
     }
   }
   const machine = cloudMachineOf(sessionId);
-  // Settling deletes a Cloud task's machine and anything on it GitHub lacks,
-  // so the reader is asked first where there is any. A paused machine is not
-  // woken to find out.
-  if (flags.archived && machine && serverConnected(machine)) {
-    const cwd = sessionIndexItems.find((i) => i.sessionId === sessionId)?.cwd;
-    const work = cwd ? await invoke<WorkStatus>("work_status", { cwd }, machine).catch(() => null) : null;
-    const lost = unpushedWork(work);
-    if (lost && !(await askSettle(lost))) return "failed";
-  }
   try {
+    if (flags.archived && wokenBySend(server) && !serverConnected(server)) await resumeBoat(server);
+    if (flags.archived && machine) {
+      const cwd = sessionIndexItems.find((i) => i.sessionId === sessionId)?.cwd;
+      if (!cwd) throw new Error("Couldn't check the work on its Cloud machine.");
+      const lost = unpushedWork(await invoke<WorkStatus>("work_status", { cwd }, machine));
+      if (lost && !(await askSettle(lost))) return "failed";
+    }
     // An older held flag is superseded, and must not land after this write.
     // Ahead of the count, which only the write's own `finally` takes back.
     const pairedReopen = flags.archived === false && server !== LOCAL && !isCloud(server);
@@ -2108,6 +2100,8 @@ const setSessionFlags = async (
       });
     };
     const updated = await write().finally(() => countFlagWrite(machine, -1));
+    const retirement = updated?.archived && flags.archived && cleanupVerified && machine
+      ? retireIfDone(machine, sessionId) : undefined;
     // Null is the backend finding no such session, which is a write that did
     // not happen like any other.
     if (!updated) return "failed";
@@ -2125,6 +2119,9 @@ const setSessionFlags = async (
       await rereadChildren(sessionId);
       await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived })));
     }
+    const retired = await retirement;
+    if (retired === "retired") return "retired";
+    if (retired === "unconfirmed") return "committedCleanupUnverified";
     return cleanupVerified ? "committed" : "committedCleanupUnverified";
   } catch (e) {
     // Dropped between the check above and the call.
@@ -2410,13 +2407,21 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
   const server = serverOfSession(sessionId);
   const end = sessionEnd(server, sessionId, true);
   const machine = cloudMachineOf(sessionId);
-  const away = await childrenElsewhere(sessionId);
+  let away: SessionIndexItem[] = [];
   try {
+    if (wokenBySend(server) && !serverConnected(server)) await resumeBoat(server);
+    away = await childrenElsewhere(sessionId);
     let held = (await holdEndIfOffline(server, end)) === "queued";
     try {
       if (!held) {
-        await unholdFlags(sessionId, end?.created);
-        await invoke<boolean>("delete_session", { sessionId });
+        const created = end?.created ?? sessionIndexItems.find((item) => item.sessionId === sessionId)?.created;
+        await unholdFlags(sessionId, created);
+        if (wokenBySend(server)) {
+          if (!created) throw new Error("Couldn't verify the session to delete.");
+          await invoke<boolean>("delete_session_generation", { sessionId, created }, server);
+        } else {
+          await invoke<boolean>("delete_session", { sessionId });
+        }
       }
     } catch (e) {
       held = (await holdEndIfOffline(server, end)) === "queued";
@@ -2428,7 +2433,7 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
       if (selectedSessionIdRef.current === sessionId) handleNewSession();
       return true;
     }
-    if (machine) void retireIfDone(machine);
+    if (machine) void retireIfDone(machine, sessionId);
   } catch (e) {
     deletedRef.current.delete(sessionId);
     // A delete can stop the child and then fail, and the status that said so
@@ -4284,7 +4289,9 @@ useEffect(() => {
     applyIndexItemRef.current(event.payload);
     followReadMarkRef.current(event.payload);
   });
-  const verifiedArchive = listen("session_archive_verified", ({ server }) => void retireIfDone(server));
+  const verifiedArchive = listen<{ sessionId: string }>("session_archive_verified", ({ server, payload }) => {
+    void retireIfDone(server, payload.sessionId);
+  });
   // A held flag written once its server came back: the row as that server
   // answered, in case its own `session_changed` is still on the way.
   // A held settle's worktree removal that failed says so as the app's own does.

@@ -1706,6 +1706,7 @@ impl SessionManager {
         codex_auto_review: Option<bool>,
         app: &Sink,
     ) -> Result<SendOutcome> {
+        let _admission = crate::cloud_retirement::admit().await?;
         let _counted = Sending::enter().await;
         // A task moves agent only through `switch_agent`, ahead of the send
         // that picked it. A caller that read the index before a move (a relay,
@@ -2539,7 +2540,7 @@ impl SessionManager {
             }
             // A fresh turn on a new child, so its first prompt takes the send's baseline.
             let (queued, seq, stdin, status) = (&session.queued, &session.seq, &session.stdin, &session.status);
-            flush_queued(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
+            flush_queued_admitted(session_id, harness, queued, seq, stdin, status, baseline, None, app).await;
             Ok(())
         } else {
             session.send_msg(prompt, attachment_paths, issues, baseline, from, origin, app).await
@@ -2592,6 +2593,7 @@ impl SessionManager {
         fork_id: &str,
         worktree: bool,
     ) -> Result<SessionSnapshot> {
+        let _admission = crate::cloud_retirement::admit().await?;
         let _lifecycle = crate::session_processes::lock(fork_id).await;
         if get_session_index_item(fork_id).await?.is_some() {
             bail!("this machine already has session {fork_id}");
@@ -3884,7 +3886,7 @@ impl Session {
         app: &Sink,
     ) {
         self.queue_msg(prompt, attachment_paths, issues, from, origin, app).await;
-        flush_queued(
+        flush_queued_admitted(
             &self.id,
             self.harness,
             &self.queued,
@@ -5678,6 +5680,21 @@ async fn apply_deferred(
 /// turn has one: a send behind a restored queue (#165). At a boundary it is
 /// `None`, for [`deliver_batch`]'s reason.
 pub async fn flush_queued(
+    session_id: &str,
+    harness: Harness,
+    queued: &QueuedMessages,
+    seq: &Arc<AtomicU64>,
+    transport: &Transport,
+    status: &Arc<Mutex<StatusTracker>>,
+    baseline: Option<String>,
+    previous_finished: Option<bool>,
+    app: &Sink,
+) {
+    let Ok(_admission) = crate::cloud_retirement::admit().await else { return };
+    flush_queued_admitted(session_id, harness, queued, seq, transport, status, baseline, previous_finished, app).await;
+}
+
+async fn flush_queued_admitted(
     session_id: &str,
     harness: Harness,
     queued: &QueuedMessages,
