@@ -2652,6 +2652,19 @@ impl Drop for Ticket {
     }
 }
 
+struct PendingCall<'a> {
+    server: &'a str,
+    call: u64,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = conns().iter_mut().find(|conn| conn.saved.id == self.server) {
+            conn.pending.remove(&self.call);
+        }
+    }
+}
+
 /// Drops a `server_invoke` still out: its caller is answered `cancelled` now,
 /// and the server is told to stop, which it does for eligible calls (`CANCELLABLE`
 /// in serve.rs). A hover's prefetch is the caller — a transcript the reader
@@ -2739,9 +2752,11 @@ pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Opt
         conn.pending.insert(call, reply);
         ticket
     };
+    let waiting = PendingCall { server: &server, call };
     let answer = answer
         .await
         .unwrap_or_else(|_| Err(json!("the connection closed before the server answered")));
+    drop(waiting);
     drop(ticket);
     if let Some((cmd, cwd)) = counted {
         crate::spawn(count_remote(server, cmd, cwd, answer.clone(), created));
@@ -2752,11 +2767,22 @@ pub async fn server_invoke(server: String, cmd: String, args: Value, ticket: Opt
 /// Sends a reopen step over the app's existing connection, including a relay.
 #[cfg(any(feature = "desktop", test))]
 pub(crate) async fn reopen_owner_call(call: crate::held_flags::ReopenOwnerCall) -> crate::held_flags::ReopenOwnerReply {
-    use crate::held_flags::ReopenOwnerReply;
-    if call.machine == LOCAL || !conns().iter().any(|c| c.saved.id == call.machine && c.outgoing.is_some()) {
-        return ReopenOwnerReply::NoRoute;
+    use crate::held_flags::{ReopenOwnerOp, ReopenOwnerReply};
+    {
+        let list = conns();
+        let Some(conn) = list.iter().find(|c| {
+            c.saved.id == call.machine && c.saved.id != LOCAL && c.outgoing.is_some()
+                && (!call.op.relay_receipt() || c.via.is_some())
+        }) else {
+            return ReopenOwnerReply::NoRoute;
+        };
+        if matches!(call.op, ReopenOwnerOp::ReceiptSupport) {
+            return ReopenOwnerReply::Answer(Ok(json!(conn.met.as_ref().is_some_and(|met| met.archive_fences))));
+        }
     }
-    ReopenOwnerReply::Answer(server_invoke(call.machine, call.op.command().into(), call.args, None).await)
+    let answer = tokio::time::timeout(crate::machines::SWEEP, server_invoke(call.machine, call.op.command().into(), call.args, None))
+        .await.unwrap_or_else(|_| Err(json!("The session's server did not answer in time.")));
+    ReopenOwnerReply::Answer(answer)
 }
 
 /// Counts what a call this app made to an external server did there, since
@@ -3391,6 +3417,14 @@ mod tests {
             waiter.send(Ok(json!("owner answer"))).unwrap();
             assert!(matches!(reopen.await.unwrap(), ReopenOwnerReply::Answer(Ok(answer)) if answer == "owner answer"));
         }
+        let owner = machine.clone();
+        let timed = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(20), server_invoke(owner, "reopen_session_fenced".into(), Value::Null, None)).await
+        });
+        let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+        let call = frame["id"].as_u64().unwrap();
+        assert!(timed.await.unwrap().is_err());
+        assert!(!conns().iter().find(|conn| conn.saved.id == machine).unwrap().pending.contains_key(&call));
         conns().retain(|conn| conn.saved.id != machine);
     }
 

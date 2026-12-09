@@ -1033,11 +1033,37 @@ pub async fn host_call(cmd: &str, args: Value) -> Option<Result<Value, Value>> {
 
 /// Uses the app that issued a command, so it can reuse its own remote connection.
 pub(crate) async fn host_call_on(connection: u64, cmd: &str, args: Value) -> Option<Result<Value, Value>> {
-    call_host(Some(connection), cmd, args).await
+    host_call_before(connection, cmd, args, crate::machines::SWEEP).await
+}
+
+/// The connected apps, most recent first, for retrying an owner receipt.
+pub(crate) fn host_connections() -> Vec<u64> {
+    host_list().0.iter().rev().map(|host| host.connection).collect()
+}
+
+async fn host_call_before(connection: u64, cmd: &str, args: Value, wait: std::time::Duration) -> Option<Result<Value, Value>> {
+    match tokio::time::timeout(wait, call_host(Some(connection), cmd, args)).await {
+        Ok(reply) => reply,
+        // A call that might have reached the app must not fall back to another route.
+        Err(_) => Some(Err(json!("The Wain app did not answer in time."))),
+    }
+}
+
+struct HostWaiter {
+    connection: u64,
+    call: u64,
+}
+
+impl Drop for HostWaiter {
+    fn drop(&mut self) {
+        if let Some(host) = host_list().0.iter_mut().find(|host| host.connection == self.connection) {
+            host.waiting.remove(&self.call);
+        }
+    }
 }
 
 async fn call_host(connection: Option<u64>, cmd: &str, args: Value) -> Option<Result<Value, Value>> {
-    let answer = {
+    let (answer, _waiter) = {
         let mut hosts = host_list();
         let host = match connection {
             Some(connection) => hosts.0.iter_mut().find(|host| host.connection == connection)?,
@@ -1045,9 +1071,9 @@ async fn call_host(connection: Option<u64>, cmd: &str, args: Value) -> Option<Re
         };
         let call = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        host.waiting.insert(call, tx);
         host.frames.send(json!({ "call": call, "cmd": cmd, "args": args }).to_string()).ok()?;
-        rx
+        host.waiting.insert(call, tx);
+        (rx, HostWaiter { connection: host.connection, call })
     };
     Some(answer.await.unwrap_or_else(|_| Err(json!("The Wain app closed before it answered."))))
 }
@@ -2906,6 +2932,31 @@ mod tests {
 
     /// Held by each test that offers to host: the host list is the process's.
     static HOSTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_timed_out_host_waiter_is_removed_and_its_reply_is_ignored() {
+        use serde_json::{json, Value};
+        use std::time::Duration;
+
+        let _one = HOSTING.lock().await;
+        let connection = u64::MAX;
+        let (frames, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+        super::host_list().offer(super::Host { connection, browser: false, frames, waiting: Default::default() });
+        let first = tokio::spawn(super::host_call_before(connection, "fixture", Value::Null, Duration::from_millis(20)));
+        let frame: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+        let expired = frame["call"].as_u64().unwrap();
+        assert_eq!(first.await.unwrap(), Some(Err(json!("The Wain app did not answer in time."))));
+        assert!(super::host_list().current().unwrap().waiting.is_empty());
+
+        let next = tokio::spawn(super::host_call_before(connection, "fixture", Value::Null, Duration::from_secs(1)));
+        let frame: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+        let pending = frame["call"].as_u64().unwrap();
+        super::answered(connection, json!({ "reply": expired, "ok": "late" }));
+        assert!(super::host_list().current().unwrap().waiting.contains_key(&pending));
+        super::answered(connection, json!({ "reply": pending, "ok": "current" }));
+        assert_eq!(next.await.unwrap(), Some(Ok(json!("current"))));
+        super::host_list().leave(connection);
+    }
 
     /// A reader's link from another machine opens in the app as the reader's
     /// own tab (#210), never as the agent's `tab new`, which claims the tab.

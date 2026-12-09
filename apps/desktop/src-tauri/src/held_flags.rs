@@ -109,19 +109,25 @@ pub(crate) struct Reopened {
 pub(crate) enum ReopenOwnerOp {
     Fenced,
     Flags,
-    Item,
-    KeepsChildren,
+    Receipt,
+    ReceiptSupport,
 }
 
 impl ReopenOwnerOp {
-    /// The host bridge only carries reads and writes used by reopen.
+    /// The host bridge only carries reopen and receipt operations.
     pub(crate) fn command(self) -> &'static str {
         match self {
             Self::Fenced => "reopen_session_fenced",
             Self::Flags => "set_session_flags",
-            Self::Item => "session_index_item",
-            Self::KeepsChildren => "session_keeps_children",
+            Self::Receipt => "superseded_merge_warning",
+            Self::ReceiptSupport => "archive_fence_supported",
         }
+    }
+
+    /// An ambient receipt retry can use a relay but cannot dispatch an Archive.
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn relay_receipt(self) -> bool {
+        matches!(self, Self::Receipt | Self::ReceiptSupport)
     }
 }
 
@@ -476,6 +482,27 @@ mod flush {
 
     #[cfg(test)]
     #[test]
+    fn a_waiting_owner_does_not_block_another_hosts_flush() {
+        const TEST: &str = "held_flags::flush::a_waiting_owner_does_not_block_another_hosts_flush";
+        crate::tests::in_disposable_home(TEST, async {
+            let waiting = hold("a-waiting-host", "first", None, true, None).await.unwrap();
+            hold("b-other-host", "second", None, true, None).await.unwrap();
+            let lock = machine_lock(&waiting.machine);
+            let guard = lock.lock().await;
+            let flushing = tokio::spawn(async { flush(&Sink::new(|_, _| {}), None).await });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while list().await.len() > 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(list().await, vec![waiting]);
+            drop(guard);
+            flushing.await.unwrap();
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
     fn a_saved_warning_survives_restart_before_the_held_request_clears() {
         const TEST: &str = "held_flags::flush::a_saved_warning_survives_restart_before_the_held_request_clears";
         const SAVE_ONLY: &str = "WAIN_TEST_SAVE_HELD_WARNING";
@@ -666,20 +693,8 @@ mod flush {
             use machines::CallError;
             let command = op.command();
             if let Some(connection) = self.app_host {
-                let request = json!(ReopenOwnerCall { machine: self.machine.into(), op, args: args.clone() });
-                if let Some(reply) = crate::serve::host_call_on(connection, "reopen_owner_call", request).await {
-                    let reply = reply.map_err(|error| CallError::Connection(wire_error(error)))?;
-                    match serde_json::from_value(reply).map_err(|error| CallError::Refused(error.to_string()))? {
-                        ReopenOwnerReply::NoRoute => {}
-                        ReopenOwnerReply::Answer(answer) => return answer.map_err(|error| {
-                            let message = wire_error(error);
-                            if message == format!("unknown command {command}") {
-                                CallError::Unsupported(message)
-                            } else {
-                                CallError::Refused(message)
-                            }
-                        }),
-                    }
+                if let Some(reply) = call_app_owner(connection, self.machine, op, args.clone()).await? {
+                    return Ok(reply);
                 }
             }
             let saved = machines::try_load().await.map_err(|error| CallError::Connection(error.to_string()))?
@@ -693,61 +708,26 @@ mod flush {
         error.as_str().map(str::to_owned).unwrap_or_else(|| error.to_string())
     }
 
-    async fn owner_row(
-        owner: &ReopenOwner<'_>, seen: &mut HashMap<String, Option<store::SessionIndexItem>>, id: &str,
-    ) -> anyhow::Result<Option<store::SessionIndexItem>> {
-        if let Some(row) = seen.get(id) {
-            return Ok(row.clone());
-        }
-        let response = owner.call(ReopenOwnerOp::Item, json!({ "sessionId": id })).await.map_err(|e| anyhow::anyhow!("{}", e.message()))?;
-        let row: Option<store::SessionIndexItem> = serde_json::from_value(response)?;
-        anyhow::ensure!(row.as_ref().is_none_or(|row| row.session_id == id), "The owner returned a different session.");
-        seen.insert(id.to_owned(), row.clone());
-        Ok(row)
-    }
-
-    async fn hidden_below(
-        owner: &ReopenOwner<'_>, seen: &mut HashMap<String, Option<store::SessionIndexItem>>,
-        mut row: store::SessionIndexItem, root: &str,
-    ) -> anyhow::Result<bool> {
-        let mut visited = HashSet::new();
-        while row.session_id != root && row.hidden {
-            anyhow::ensure!(visited.insert(row.session_id.clone()), "The session's ancestry could not be verified.");
-            let mut parent = None;
-            // The owner uses the adopted parent only when the original parent is absent.
-            for id in [row.parent_session_id.as_deref(), row.adopted_by.as_deref()].into_iter().flatten() {
-                if id != row.session_id {
-                    if let Some(next) = owner_row(owner, seen, id).await? {
-                        parent = Some(next);
-                        break;
-                    }
+    async fn call_app_owner(
+        connection: u64, machine: &str, op: ReopenOwnerOp, args: Value,
+    ) -> Result<Option<Value>, machines::CallError> {
+        use machines::CallError;
+        let request = json!(ReopenOwnerCall { machine: machine.into(), op, args });
+        let Some(reply) = crate::serve::host_call_on(connection, "reopen_owner_call", request).await else {
+            return Ok(None);
+        };
+        let reply = reply.map_err(|error| CallError::Connection(wire_error(error)))?;
+        match serde_json::from_value(reply).map_err(|error| CallError::Refused(error.to_string()))? {
+            ReopenOwnerReply::NoRoute => Ok(None),
+            ReopenOwnerReply::Answer(answer) => answer.map(Some).map_err(|error| {
+                let message = wire_error(error);
+                if message == format!("unknown command {}", op.command()) {
+                    CallError::Unsupported(message)
+                } else {
+                    CallError::Refused(message)
                 }
-            }
-            let Some(parent) = parent else { return Ok(false) };
-            row = parent;
+            }),
         }
-        Ok(row.session_id == root)
-    }
-
-    /// A legacy owner is safe to use only when the queued Archives miss its reopen cascade.
-    async fn legacy_reopen_clear(
-        owner: &ReopenOwner<'_>, root: &str, created: &str, fences: &[store::ReopenFence],
-    ) -> anyhow::Result<bool> {
-        let mut seen = HashMap::new();
-        let Some(row) = owner_row(owner, &mut seen, root).await? else { return Ok(false) };
-        anyhow::ensure!(row.created == created, "The session changed before it could be reopened.");
-        if fences.iter().any(|fence| fence.target.id == root && fence.target.created == created) {
-            return Ok(false);
-        }
-        for fence in fences.iter().filter(|fence| fence.target.id != root) {
-            let Some(row) = owner_row(owner, &mut seen, &fence.target.id).await? else { continue };
-            if row.created == fence.target.created && hidden_below(owner, &mut seen, row, root).await? {
-                let keeps = owner.call(ReopenOwnerOp::KeepsChildren, json!({ "sessionId": root })).await
-                    .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
-                return Ok(serde_json::from_value(keeps)?);
-            }
-        }
-        Ok(true)
     }
 
     /// Lets the owner fence queued Archives in the index write that reopens their rows.
@@ -778,11 +758,7 @@ mod flush {
                     let Some(reopened) = serde_json::from_value::<Option<Reopened>>(response)? else { return Ok(None) };
                     Some(reopened)
                 }
-                Err(machines::CallError::Unsupported(_)) => {
-                    let clear = tokio::time::timeout(machines::SWEEP, legacy_reopen_clear(&owner, session_id, created, &fences)).await;
-                    anyhow::ensure!(matches!(clear, Ok(Ok(true))), UPDATE_ARCHIVE_OWNER);
-                    None
-                }
+                Err(machines::CallError::Unsupported(_)) => anyhow::bail!(UPDATE_ARCHIVE_OWNER),
                 Err(error) => return Err(anyhow::anyhow!("{}", error.message())),
             }
         };
@@ -871,9 +847,44 @@ mod flush {
         UpdateRequired,
     }
 
-    async fn settle_superseded_archive(held: &Held, saved: &machines::Saved) -> anyhow::Result<ReceiptStatus> {
+    enum ReceiptOwner<'a> {
+        Saved(&'a machines::Saved),
+        Relay(&'a str),
+    }
+
+    impl ReceiptOwner<'_> {
+        fn name(&self) -> &str {
+            match self {
+                Self::Saved(saved) => &saved.name,
+                Self::Relay(_) => "Paired host",
+            }
+        }
+
+        async fn call(&self, op: ReopenOwnerOp, args: Value) -> Result<Value, machines::CallError> {
+            match self {
+                Self::Saved(saved) => machines::call_checked(saved, op.command(), args).await,
+                Self::Relay(machine) => {
+                    for connection in crate::serve::host_connections() {
+                        if let Some(reply) = call_app_owner(connection, machine, op, args.clone()).await? {
+                            return Ok(reply);
+                        }
+                    }
+                    Err(machines::CallError::Connection("The paired host's relay is unavailable.".into()))
+                }
+            }
+        }
+
+        async fn supports_fence(&self) -> bool {
+            match self {
+                Self::Saved(saved) => matches!(machines::archive_fence_supported(saved).await, Ok(true)),
+                Self::Relay(_) => self.call(ReopenOwnerOp::ReceiptSupport, Value::Null).await.ok().and_then(|value| value.as_bool()) == Some(true),
+            }
+        }
+    }
+
+    async fn settle_superseded_archive(held: &Held, owner: &ReceiptOwner<'_>) -> anyhow::Result<ReceiptStatus> {
         let end = held.end.as_ref().ok_or_else(|| anyhow::anyhow!("Superseded Archive has no request"))?;
-        let response = tokio::time::timeout(machines::SWEEP, machines::call_checked(saved, "superseded_merge_warning", json!({
+        let response = tokio::time::timeout(machines::SWEEP, owner.call(ReopenOwnerOp::Receipt, json!({
             "sessionId": held.session_id, "created": end.created, "request": end.request,
         }))).await?;
         let response = match response {
@@ -882,12 +893,50 @@ mod flush {
             Err(error) => return Err(anyhow::anyhow!("{}", error.message())),
         };
         if let Some(message) = serde_json::from_value::<Option<String>>(response)? {
-            if let Err(error) = save_cleanup_warning(held, end, format!("{}: {message}", saved.name)).await {
-                eprintln!("[held flags err] {}: {error:#}", saved.name);
+            if let Err(error) = save_cleanup_warning(held, end, format!("{}: {message}", owner.name())).await {
+                eprintln!("[held flags err] {}: {error:#}", owner.name());
                 return Ok(ReceiptStatus::WarningPending);
             }
         }
         Ok(ReceiptStatus::Saved)
+    }
+
+    #[derive(Default)]
+    struct ReceiptBatch {
+        done: Vec<Held>,
+        confirmed: Vec<Held>,
+        refused: Vec<String>,
+    }
+
+    async fn flush_receipts(id: &str, owner: ReceiptOwner<'_>, receipts: Vec<Held>) -> ReceiptBatch {
+        let mut batch = ReceiptBatch::default();
+        if receipts.iter().any(|held| held.archive_update_required)
+            && !matches!(tokio::time::timeout(machines::SWEEP, owner.supports_fence()).await, Ok(true))
+        {
+            return batch;
+        }
+        for held in receipts {
+            match settle_superseded_archive(&held, &owner).await {
+                Ok(ReceiptStatus::Saved) => batch.done.push(held),
+                // The owner confirmed the fence even if saving its warning must retry.
+                Ok(ReceiptStatus::WarningPending) => batch.confirmed.push(held),
+                Ok(ReceiptStatus::UpdateRequired) => {
+                    match edit(|queue| {
+                        for receipt in queue.iter_mut().filter(|h| {
+                            h.receipt_only && h.machine == id && !batch.done.contains(h) && !batch.confirmed.contains(h)
+                        }) {
+                            receipt.archive_update_required = true;
+                        }
+                    }).await {
+                        Ok(_) => batch.refused.push(format!("Could not confirm the earlier Archive on {}. {UPDATE_ARCHIVE_OWNER}", owner.name())),
+                        Err(error) => eprintln!("[held flags err] {error:#}"),
+                    }
+                    break;
+                }
+                Err(error) => eprintln!("[held flags err] {}: {error:#}", owner.name()),
+            }
+        }
+        batch
     }
 
     // Check the snapshot entry under the same guard that a newer hold must acquire.
@@ -909,54 +958,40 @@ mod flush {
             return;
         }
         let machines = machines::load().await;
-        let mut landed = Vec::new();
-        let mut refused = Vec::new();
-        let mut moved = false;
-        for id in ids {
-            let lock = machine_lock(&id);
+        futures_util::future::join_all(ids.iter().map(|id| {
+            let saved = machines.iter().find(|machine| machine.id == *id);
+            flush_machine(sink, id, saved)
+        })).await;
+    }
+
+    async fn flush_machine(sink: &Sink, id: &str, saved: Option<&machines::Saved>) {
+        let (landed, refused, moved) = {
+            let mut landed = Vec::new();
+            let lock = machine_lock(id);
             let _writing = lock.lock().await;
             let mine: Vec<Held> = read_queue().await.into_iter().filter(|h| h.machine == id).collect();
             let mut done: Vec<Held> = Vec::new();
             let mut host_refusals = Vec::new();
-            match machines.iter().find(|m| m.id == id) {
+            match saved {
+                // The app can still reach an unsaved relay, but only receipt retries go through it.
+                None if id.starts_with("via-") => {
+                    let batch = flush_receipts(id, ReceiptOwner::Relay(id), mine.into_iter().filter(|held| held.receipt_only).collect()).await;
+                    done = batch.done;
+                    host_refusals = batch.refused;
+                }
                 // Removed, token and all: nothing will ever reach it again.
                 None => done.extend(mine.into_iter().filter(|held| held.end.is_none())),
                 Some(saved) => {
                     let now = Instant::now();
-                    let waiting = BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|(at, _)| now < *at);
+                    let waiting = BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|(at, _)| now < *at);
                     if saved.off || waiting {
-                        continue;
+                        return;
                     }
                     let mut retrying = HashSet::new();
-                    let mut confirmed = Vec::new();
-                    let (mut receipts, actions): (Vec<_>, Vec<_>) = mine.into_iter().partition(|held| held.receipt_only);
-                    if receipts.iter().any(|held| held.archive_update_required)
-                        && !matches!(tokio::time::timeout(machines::SWEEP, machines::archive_fence_supported(saved)).await, Ok(Ok(true)))
-                    {
-                        // Keep the barriers until the owner's handshake advertises cancellation.
-                        receipts.clear();
-                    }
-                    for held in receipts {
-                        match settle_superseded_archive(&held, saved).await {
-                            Ok(ReceiptStatus::Saved) => done.push(held),
-                            // Continuing is safe after the owner confirmed the fence.
-                            Ok(ReceiptStatus::WarningPending) => confirmed.push(held),
-                            Ok(ReceiptStatus::UpdateRequired) => {
-                                match edit(|queue| {
-                                    for receipt in queue.iter_mut().filter(|h| {
-                                        h.receipt_only && h.machine == id && !done.contains(h) && !confirmed.contains(h)
-                                    }) {
-                                        receipt.archive_update_required = true;
-                                    }
-                                }).await {
-                                    Ok(_) => host_refusals.push(format!("Could not confirm the earlier Archive on {}. {UPDATE_ARCHIVE_OWNER}", saved.name)),
-                                    Err(error) => eprintln!("[held flags err] {error:#}"),
-                                }
-                                break;
-                            }
-                            Err(error) => eprintln!("[held flags err] {}: {error:#}", saved.name),
-                        }
-                    }
+                    let (receipts, actions): (Vec<_>, Vec<_>) = mine.into_iter().partition(|held| held.receipt_only);
+                    let ReceiptBatch { done: received, confirmed, refused } = flush_receipts(id, ReceiptOwner::Saved(saved), receipts).await;
+                    done = received;
+                    host_refusals = refused;
                     for held in actions {
                         let Some((_dispatch, queued)) = lock_current_action(&held).await else {
                             continue;
@@ -995,8 +1030,8 @@ mod flush {
                                 // sleeping machine is not asked every poll.
                                 None => {
                                     let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-                                    let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
-                                    backoff.insert(id.clone(), (now + wait, wait));
+                                    let wait = backoff.get(id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
+                                    backoff.insert(id.to_owned(), (now + wait, wait));
                                     break;
                                 }
                             }
@@ -1050,8 +1085,8 @@ mod flush {
                                             host_refusals.push(format!("{}: {warning}", saved.name));
                                             if held.remove_worktree {
                                                 let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-                                                let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
-                                                backoff.insert(id.clone(), (now + wait, wait));
+                                                let wait = backoff.get(id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
+                                                backoff.insert(id.to_owned(), (now + wait, wait));
                                                 break;
                                             }
                                             Ok((json!(item), None))
@@ -1092,11 +1127,11 @@ mod flush {
                         };
                         match result {
                             Ok((item, worktree_error)) => {
-                                BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                                BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
                                 // Null is a session that server no longer has:
                                 // nothing left to write it to.
                                 if !item.is_null() {
-                                    landed.push(Landed { server: id.clone(), item, worktree_error });
+                                    landed.push(Landed { server: id.to_owned(), item, worktree_error });
                                 }
                                 note_landed(&held);
                                 done.push(held);
@@ -1106,8 +1141,8 @@ mod flush {
                                 eprintln!("[held flags err] {}: {}", saved.name, e.message());
                                 if disconnected {
                                     let mut backoff = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-                                    let wait = backoff.get(&id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
-                                    backoff.insert(id.clone(), (now + wait, wait));
+                                    let wait = backoff.get(id).map_or(POLL, |(_, w)| (*w * 2).min(BACKOFF_CAP));
+                                    backoff.insert(id.to_owned(), (now + wait, wait));
                                 }
                                 break;
                             }
@@ -1115,20 +1150,16 @@ mod flush {
                     }
                 }
             }
-            if done.is_empty() {
-                refused.extend(host_refusals);
-                continue;
-            }
             // Only the flag as it was sent: one pressed again meanwhile is
             // newer than what landed, and goes on the next flush.
-            match edit(|list| list.retain(|h| !done.contains(h))).await {
-                Ok(_) => {
-                    moved = true;
-                    refused.extend(host_refusals);
+            if !done.is_empty() {
+                if let Err(e) = edit(|list| list.retain(|h| !done.contains(h))).await {
+                    eprintln!("[held flags err] {e:#}");
+                    return;
                 }
-                Err(e) => eprintln!("[held flags err] {e:#}"),
             }
-        }
+            (landed, host_refusals, !done.is_empty())
+        };
         if moved || !refused.is_empty() {
             announce_results(sink, landed, refused).await;
         }
