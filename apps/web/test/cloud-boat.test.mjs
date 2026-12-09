@@ -499,6 +499,29 @@ describe("your boat", { skip }, () => {
     assert.deepEqual([(await row(id)).state, (await row(id)).providerId], ["deleted", null]);
   });
 
+  test("Boat disconnect with Delete retains an unverified sandbox and its connection", async () => {
+    const { id, p } = await running();
+    delete boat.sandboxes.get(p).labels.wain;
+
+    await assert.rejects(account.removeBoat(cloud, USER, { machines: "delete" }), refused("boat_unreachable"));
+    assert.equal((await row(id)).providerId, p);
+    assert.ok(await connection());
+
+    await account.removeBoat(cloud, USER, { machines: "keep" });
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), { leftOnBoat: true });
+    await account.saveBoatKey(cloud, USER, { key: KEY });
+    await assert.rejects(account.removeBoat(cloud, USER, {}), refused("has_tasks"));
+    await assert.rejects(account.removeBoat(cloud, USER, { machines: "delete" }), refused("boat_unreachable"));
+    assert.deepEqual([(await row(id)).deletedFor, (await row(id)).providerId], ["left_on_boat", p]);
+    assert.ok(await connection());
+    assert.ok(!boat.calls.some((call) => call.method === "DELETE" && call.path.endsWith(`/${p}`)));
+
+    boat.sandboxes.delete(p);
+    assert.deepEqual(await account.removeBoat(cloud, USER, { machines: "delete" }), { boat: null });
+    assert.deepEqual([(await row(id)).deletedFor, (await row(id)).providerId], [null, null]);
+    assert.equal(await connection(), undefined);
+  });
+
   /// Runs Boat's sign-in as a browser would, answering Boat's page the way
   /// the fake is set to, and hands the return to the callback. `onBoat` runs
   /// while the browser is on Boat's page.

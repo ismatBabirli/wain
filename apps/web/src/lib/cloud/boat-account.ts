@@ -354,11 +354,13 @@ export function countBoatRefused(e: unknown, headers?: Headers) {
   if (e instanceof Refused && e.code === "boat_refused") count("cloud_boat_refused", { reason: String(e.details.reason) }, headers);
 }
 
-/// The user's tasks with a machine on their Boat, as Remove lists them, each
-/// `awake` or `paused`.
+const BOAT_TASKS_WITH_MACHINES = `"userId" = $1 and host = 'boat'
+  and (state <> 'deleted' or ("deletedFor" = 'left_on_boat' and "providerId" is not null))`;
+
+/// Includes unsettled provider deletions when Remove asks what to do with the machines.
 async function boatTasks(userId: string) {
   const { rows } = await pool.query<{ id: string; repo: string; title: string | null; state: string }>(
-    `select id, slug as repo, title, state from cloud_machine where "userId" = $1 and host = 'boat' and state <> 'deleted' order by "createdAt"`,
+    `select id, slug as repo, title, state from cloud_machine where ${BOAT_TASKS_WITH_MACHINES} order by "createdAt"`,
     [userId],
   );
   return rows;
@@ -502,18 +504,27 @@ export async function removeBoat(cloud: Cloud, userId: string, body: unknown, he
 /// left as it is, its task unreachable.
 async function dropBoatMachines(cloud: Cloud, userId: string) {
   const conn = await boatConnection(cloud, userId);
-  const { rows } = await pool.query<{ id: string; repo: string; title: string | null; providerId: string | null; boatAccountId: string | null }>(
-    `select id, slug as repo, title, "providerId", "boatAccountId" from cloud_machine
-      where "userId" = $1 and host = 'boat' and state <> 'deleted' order by "createdAt"`,
+  const { rows } = await pool.query<{ id: string; repo: string; title: string | null; providerId: string | null; boatAccountId: string | null; revision: string }>(
+    `select id, slug as repo, title, "providerId", "boatAccountId", xmin::text as revision from cloud_machine
+      where ${BOAT_TASKS_WITH_MACHINES} order by "createdAt"`,
     [userId],
   );
   const left: { id: string; repo: string; title: string | null }[] = [];
   for (const r of rows) {
     if (r.boatAccountId && r.boatAccountId !== conn.accountId) continue;
     try {
-      const m = r.providerId ? await conn.provider.get(r.providerId) : null;
-      if (m) await conn.provider.delete(m);
-      await pool.query(`update cloud_machine set state = 'deleted', "providerId" = null, "updatedAt" = now() where id = $1`, [r.id]);
+      const result = r.providerId && await conn.provider.lookup(r.providerId);
+      if (!result || result.kind === "unverified") {
+        left.push({ id: r.id, repo: r.repo, title: r.title });
+        continue;
+      }
+      if (result.kind === "managed") await conn.provider.delete(result.machine);
+      const { rowCount } = await pool.query(
+        `update cloud_machine set state = 'deleted', "providerId" = null, "deletedFor" = null, "updatedAt" = now()
+          where id = $1 and xmin::text = $2`,
+        [r.id, r.revision],
+      );
+      if (!rowCount) left.push({ id: r.id, repo: r.repo, title: r.title });
     } catch (e) {
       console.error(`cloud ${r.id}: not deleted on Boat:`, e);
       left.push({ id: r.id, repo: r.repo, title: r.title });
