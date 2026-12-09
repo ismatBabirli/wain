@@ -1349,6 +1349,47 @@ pub async fn work_status(cwd: &str) -> WorkStatus {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct CloudArchiveWork {
+    pub(crate) proof: String,
+    work: WorkStatus,
+}
+
+/// Cloud retirement needs a successful Git read rather than the composer's default status.
+pub(crate) async fn cloud_archive_work(cwd: &str) -> Result<CloudArchiveWork> {
+    use sha2::{Digest, Sha256};
+    let (head, raw) = tokio::try_join!(
+        exec(cwd, &[], &["rev-parse", "--verify", "HEAD^{commit}"]),
+        exec(cwd, &[], &["status", "--porcelain", "--untracked-files=all"]),
+    ).context("Could not check unpushed work on the Cloud checkout")?;
+    let upstream = upstream_branch(cwd).await;
+    let base = match &upstream {
+        Some(upstream) => Some(upstream.clone()),
+        None => default_base(cwd).await,
+    };
+    let range = match &base {
+        Some(base) => {
+            let base = exec(cwd, &[], &["rev-parse", "--verify", &format!("{base}^{{commit}}")]).await?;
+            format!("{}..{}", base.trim(), head.trim())
+        }
+        // Without a published base, all commits may be local work.
+        None => head.trim().to_owned(),
+    };
+    let commits = exec(cwd, &[], &["rev-list", "--count", &range]).await?.trim().parse::<u32>()?;
+    let proof = Sha256::digest(serde_json::to_vec(&(cwd, &range, &raw))?)
+        .iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(CloudArchiveWork {
+        proof,
+        work: WorkStatus {
+            dirty: count_changes(&raw),
+            ahead: if upstream.is_some() { commits } else { 0 },
+            ahead_of_base: Some(commits),
+            upstream,
+            ..Default::default()
+        },
+    })
+}
+
 /// What removing this worktree would cost, read once so the dialog and the
 /// removal agree about what is in the way.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]

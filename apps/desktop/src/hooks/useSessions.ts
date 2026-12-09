@@ -2047,13 +2047,27 @@ const setSessionFlags = async (
       return "failed";
     }
   }
-  const machine = cloudMachineOf(sessionId);
+  const machine = isCloud(server) ? server : null;
+  const cloudArchive = flags.archived === true && wokenBySend(server);
   try {
-    if (flags.archived && wokenBySend(server) && !serverConnected(server)) await resumeBoat(server);
-    if (flags.archived && machine) {
-      const cwd = sessionIndexItems.find((i) => i.sessionId === sessionId)?.cwd;
-      if (!cwd) throw new Error("Couldn't check the work on its Cloud machine.");
-      const lost = unpushedWork(await invoke<WorkStatus>("work_status", { cwd }, machine));
+    if (cloudArchive && !end) throw new Error("Couldn't verify the session to archive.");
+    if (cloudArchive && !serverConnected(server)) await resumeBoat(server);
+    let checkout: string | undefined;
+    if (flags.archived && machine && end) {
+      const check = await invoke<{ proof: string; work: WorkStatus }>("cloud_archive_work", {
+        sessionId, created: end.created,
+      }, machine).catch((error) => {
+        if (String(error) === "unknown command cloud_archive_work") {
+          throw new Error("Update Wain on its Cloud machine before archiving.");
+        }
+        throw error;
+      });
+      if (!check?.proof || !check.work || !Number.isInteger(check.work.dirty)
+        || !Number.isInteger(check.work.ahead) || !Number.isInteger(check.work.aheadOfBase)) {
+        throw new Error("Couldn't check the work on its Cloud machine.");
+      }
+      checkout = check.proof;
+      const lost = unpushedWork(check.work);
       if (lost && !(await askSettle(lost))) return "failed";
     }
     // An older held flag is superseded, and must not land after this write.
@@ -2074,7 +2088,7 @@ const setSessionFlags = async (
         return item && qualifyRecord(item, server) as SessionIndexItem;
       }
       if (end) {
-        const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside });
+        const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside }, checkout);
         if (outcome?.status === "applied") {
           cleanupVerified = outcome.cleanupWarning == null;
           if (outcome.cleanupWarning) {
@@ -2087,9 +2101,10 @@ const setSessionFlags = async (
           }
           return outcome.item;
         }
+        if (outcome?.status === "refused") throw new Error(outcome.message);
+        if (cloudArchive) throw new Error("Update Wain on its Cloud machine before archiving.");
         // This host cannot remember the archive if its reply is lost.
         end = undefined;
-        if (outcome?.status === "refused") throw new Error(outcome.message);
       }
       return invoke<SessionIndexItem | null>("set_session_flags", {
         sessionId,
@@ -2100,8 +2115,6 @@ const setSessionFlags = async (
       });
     };
     const updated = await write().finally(() => countFlagWrite(machine, -1));
-    const retirement = updated?.archived && flags.archived && cleanupVerified && machine
-      ? retireIfDone(machine, sessionId) : undefined;
     // Null is the backend finding no such session, which is a write that did
     // not happen like any other.
     if (!updated) return "failed";
@@ -2110,6 +2123,8 @@ const setSessionFlags = async (
         (updated.archived !== flags.archived || (created !== undefined && updated.created !== created))) {
       return "failed";
     }
+    const retirement = updated.archived && flags.archived && cleanupVerified && machine
+      ? retireIfDone(machine, sessionId) : undefined;
     // A hidden child is drawn in this session's crew alone, so it goes where
     // the parent goes — or stays, a bot's task's sub-task being adopted. The
     // server walked the whole tree and decided; this list holds one side of

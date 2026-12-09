@@ -150,19 +150,30 @@ pub async fn drop(id: &str) {
 /// Retires a registered machine, keeping ambiguous provider outcomes distinct.
 pub(crate) async fn drop_registered(id: &str) -> Result<(), crate::cloud_retirement::DropError> {
     use crate::cloud_retirement::DropError;
-    let id = checked(id).map_err(|message| DropError { message, refused: true })?;
-    match on_bot().await.map_err(|message| DropError { message, refused: true })? {
+    let id = checked(id).map_err(DropError::Refused)?;
+    match on_bot().await.map_err(DropError::Refused)? {
         Some(bot) => as_bot(bot, "machines/drop", json!({ "id": id })).await.map(|_| ())
-            .map_err(|message| DropError { message, refused: false }),
+            .map_err(DropError::Uncertain),
         None => {
             let answer = cloud::call(reqwest::Method::DELETE, &format!("/machines/{id}"), None, cloud::READ)
                 .await.map_err(DropError::from)?;
             if answer["leftOnBoat"] == true {
-                return Err(DropError { message: "The Boat has not confirmed the machine was deleted.".into(), refused: false });
+                return Err(DropError::LeftOnBoat);
             }
             Ok(())
         }
     }
+}
+
+/// Verifies the remote provider outcome even when the owner server has gone.
+pub(crate) async fn registered_retirement(id: &str) -> anyhow::Result<crate::cloud_retirement::RetirementState> {
+    let id = checked(id).map_err(anyhow::Error::msg)?;
+    let answer = match on_bot().await.map_err(anyhow::Error::msg)? {
+        Some(bot) => as_bot(bot, "machines/retirement", json!({ "id": id })).await.map_err(anyhow::Error::msg)?,
+        None => cloud::call(reqwest::Method::POST, &format!("/machines/{id}/retirement"), None, cloud::READ)
+            .await.map_err(|error| anyhow::anyhow!(error.message))?,
+    };
+    Ok(serde_json::from_value(answer["retirement"].clone())?)
 }
 
 /// This bot's machine deletes itself: its bot is gone (#258).

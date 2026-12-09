@@ -76,16 +76,26 @@ pub(crate) async fn cancel(ticket: &str) -> Result<()> {
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub(crate) struct DropError {
-    pub(crate) message: String,
-    pub(crate) refused: bool,
+pub(crate) enum DropError {
+    Refused(String),
+    Uncertain(String),
+    LeftOnBoat,
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
 impl From<crate::cloud::Refused> for DropError {
     fn from(error: crate::cloud::Refused) -> Self {
-        Self { refused: matches!(error.status, 401 | 403), message: error.message }
+        if matches!(error.status, 401 | 403) { Self::Refused(error.message) } else { Self::Uncertain(error.message) }
     }
+}
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetirementState {
+    Active,
+    Retired,
+    LeftOnBoat,
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -93,30 +103,71 @@ impl From<crate::cloud::Refused> for DropError {
 struct Attempt {
     ticket: String,
     issued: bool,
+    #[serde(default)]
+    cancellation: Option<String>,
+    #[serde(default)]
+    left_on_boat: bool,
 }
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+fn attempt_name(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(key).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Keeps the registered route while a provider reply or fence cancellation is owed.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) async fn retirement_pending(key: &str) -> Result<bool> {
+    let path = crate::store::app_subdir("cloud-retirements").await?.join(format!("{}.json", attempt_name(key)));
+    Ok(read_state::<Attempt>(&path).await?.is_some_and(|attempt| attempt.issued))
+}
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+const BOAT_PENDING: &str = "The Boat has not confirmed the machine was deleted.";
 
 /// Retries the same owner fence after a lost reply without letting an uncertain delete release it.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub(crate) async fn retire<Owner, Reply, Delete>(key: &str, owner: Owner, delete: Delete) -> Result<bool>
+pub(crate) async fn retire<Owner, Reply, Status, Check, Delete>(key: &str, resume_only: bool, owner: Owner, status: Status, delete: Delete) -> Result<bool>
 where
     Owner: Fn(&'static str, Value) -> Reply,
     Reply: Future<Output = Result<Value>>,
+    Status: Fn() -> Check,
+    Check: Future<Output = Result<RetirementState>>,
     Delete: Future<Output = std::result::Result<(), DropError>>,
 {
-    use sha2::{Digest, Sha256};
-    let name: String = Sha256::digest(key).iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = attempt_name(key);
     let _guard = crate::store::lock_across_processes(&format!("cloud-retirement-{name}")).await
         .context("Could not coordinate the Cloud retirement")?;
     let path = crate::store::app_subdir("cloud-retirements").await?.join(format!("{name}.json"));
     let mut attempt = match read_state::<Attempt>(&path).await? {
+        Some(saved) if resume_only && !saved.issued => return Ok(false),
         Some(saved) => saved,
+        None if resume_only => return Ok(false),
         None => {
-            let attempt = Attempt { ticket: uuid::Uuid::new_v4().to_string(), issued: false };
+            let attempt = Attempt { ticket: uuid::Uuid::new_v4().to_string(), issued: false, cancellation: None, left_on_boat: false };
             crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
             attempt
         }
     };
     let args = json!({ "ticket": attempt.ticket });
+    if let Some(message) = &attempt.cancellation {
+        owner("cancel_cloud_retirement", args).await.context(message.clone())?;
+        tokio::fs::remove_file(&path).await?;
+        anyhow::bail!(message.clone());
+    }
+    if attempt.issued {
+        match status().await.context("Cloud retirement could not be confirmed")? {
+            RetirementState::Retired => {
+                tokio::fs::remove_file(&path).await.ok();
+                return Ok(true);
+            }
+            RetirementState::LeftOnBoat => {
+                attempt.left_on_boat = true;
+                crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
+            }
+            RetirementState::Active => {}
+        }
+    }
     let result = owner("reserve_cloud_retirement", args.clone()).await?;
     match serde_json::from_value::<Reservation>(result)? {
         Reservation::Busy if !attempt.issued => return Ok(false),
@@ -129,22 +180,34 @@ where
     crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
     match delete.await {
         Ok(()) => {
+            if attempt.left_on_boat && status().await? != RetirementState::Retired {
+                anyhow::bail!(BOAT_PENDING);
+            }
             tokio::fs::remove_file(&path).await.ok();
             Ok(true)
         }
-        Err(error) if error.refused && first => {
-            owner("cancel_cloud_retirement", args).await.context(error.message.clone())?;
-            tokio::fs::remove_file(&path).await.ok();
-            anyhow::bail!(error.message)
+        Err(DropError::Refused(message)) if first => {
+            attempt.cancellation = Some(message.clone());
+            crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
+            owner("cancel_cloud_retirement", args).await.context(message.clone())?;
+            tokio::fs::remove_file(&path).await?;
+            anyhow::bail!(message)
         }
-        Err(error) => anyhow::bail!("Cloud retirement could not be confirmed: {}", error.message),
+        Err(DropError::LeftOnBoat) => {
+            attempt.left_on_boat = true;
+            crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
+            anyhow::bail!(BOAT_PENDING)
+        }
+        Err(DropError::Refused(message) | DropError::Uncertain(message)) => {
+            anyhow::bail!("Cloud retirement could not be confirmed: {message}")
+        }
     }
 }
 
 /// A bot deleting itself uses the same fence as a remotely retired task.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub(crate) async fn retire_self() -> Result<bool> {
-    retire("this-cloud-bot", |cmd, args| async move {
+    retire("this-cloud-bot", false, |cmd, args| async move {
         let ticket = args["ticket"].as_str().context("Missing Cloud retirement ticket")?;
         if cmd == "reserve_cloud_retirement" {
             Ok(serde_json::to_value(reserve(ticket).await?)?)
@@ -152,7 +215,7 @@ pub(crate) async fn retire_self() -> Result<bool> {
             cancel(ticket).await?;
             Ok(Value::Null)
         }
-    }, async {
-        crate::wain_cloud::retire().await.map_err(|message| DropError { message, refused: false })
+    }, || async { Ok(RetirementState::Active) }, async {
+        crate::wain_cloud::retire().await.map_err(DropError::Uncertain)
     }).await
 }

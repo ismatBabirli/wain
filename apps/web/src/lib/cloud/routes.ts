@@ -32,10 +32,12 @@ import { instaboxProvider } from "./instabox.ts";
 import { lapse } from "./lapse.ts";
 import { ledgerBilling, settleEnded } from "./ledger.ts";
 import {
+  botTaskRetirement,
   deleteMachine,
   dropBotTask,
   listMachines,
   machineAlive,
+  machineRetirement,
   orgBots,
   resizeMachine,
   resumeMachine,
@@ -150,6 +152,7 @@ export const resizeRoute = userRoute<{ id: string }>(async (req, cloud, userId, 
 );
 
 export const deleteRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) => deleteMachine(cloud, userId, id, req.headers));
+export const retirementRoute = userRoute<{ id: string }>((_req, cloud, userId, { id }) => machineRetirement(cloud, userId, id));
 
 /// Settings → Cloud → Bots for one org (#258).
 export const botsRoute = userRoute<{ org: string }>((_req, cloud, userId, { org }) => orgBots(cloud, userId, org));
@@ -183,6 +186,10 @@ export const botDropRoute = machineRoute(cloudFromEnv, async (cloud, row, body) 
   await dropBotTask(cloud, row, body.id);
   return new Response(null, { status: 204 });
 });
+
+export const botTaskRetirementRoute = machineRoute(cloudFromEnv, async (cloud, row, body) =>
+  Response.json(await botTaskRetirement(cloud, row, body.id)),
+);
 
 /// A bot's machine whose bot was deleted on it deletes itself (#258).
 export const retireRoute = machineRoute(cloudFromEnv, async (cloud, row) => {

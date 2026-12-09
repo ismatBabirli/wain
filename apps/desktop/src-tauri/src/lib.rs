@@ -875,6 +875,16 @@ async fn work_status(cwd: String) -> git::WorkStatus {
     git::work_status(&cwd).await
 }
 
+/// Reads the checkout of the requested generation from the owner's current index.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn cloud_archive_work(session_id: &str, created: &str) -> Result<git::CloudArchiveWork, Fail> {
+    let _lifecycle = session_processes::lock(session_id).await;
+    let row = store::get_session_index_item(session_id).await?
+        .filter(|row| row.created == created)
+        .ok_or_else(|| anyhow::anyhow!("The session changed before Archive. Its data was kept."))?;
+    Ok(git::cloud_archive_work(&row.cwd).await?)
+}
+
 /// One session's index entry, settled or not. The frontend holds one side of
 /// the settled split, so a notice about a session on the other side asks here.
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -1283,6 +1293,22 @@ async fn finish_held_session(
     remove_worktree: bool,
     sink: Sink,
 ) -> Result<held_flags::EndOutcome, Fail> {
+    finish_session_end(session_id, created, delete, request, pinned, hidden, aside, remove_worktree, None, sink).await
+}
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn finish_session_end(
+    session_id: &str,
+    created: &str,
+    delete: bool,
+    request: &str,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    aside: Option<bool>,
+    remove_worktree: bool,
+    checkout: Option<&str>,
+    sink: Sink,
+) -> Result<held_flags::EndOutcome, Fail> {
     use held_flags::EndOutcome;
     if uuid::Uuid::parse_str(request).is_err() {
         return Ok(EndOutcome::Refused { message: "Invalid held action identifier".into() });
@@ -1290,6 +1316,9 @@ async fn finish_held_session(
     let cascade = session_processes::CASCADE.lock().await;
     let lifecycle = session_processes::lock(session_id).await;
     let Some(row) = store::get_session_index_item(session_id).await?.filter(|row| row.created == created) else {
+        if checkout.is_some() {
+            return Ok(EndOutcome::Refused { message: "The session changed before Archive. Its data was kept.".into() });
+        }
         if delete {
             let target = store::ArchiveTarget { id: session_id.into(), created: created.into() };
             let cleanup_warning = store::recorded_delete_warning(&target, request).await?;
@@ -1326,11 +1355,18 @@ async fn finish_held_session(
                 Ok(None)
             }.await
         }
-        None => bots::reader_did(
-            session_id, Some(bots::Act::Settled), &sink.clone(),
-            write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(),
-                Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree }), None),
-        ).await.map(|result| result.map(|(item, _)| item)),
+        None => {
+            if let Some(checkout) = checkout {
+                if git::cloud_archive_work(&row.cwd).await?.proof != checkout {
+                    return Ok(EndOutcome::Refused { message: "The Cloud checkout changed before Archive. Check its work and try again.".into() });
+                }
+            }
+            bots::reader_did(
+                session_id, Some(bots::Act::Settled), &sink.clone(),
+                write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(),
+                    Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree }), None),
+            ).await.map(|result| result.map(|(item, _)| item))
+        }
     };
     match result {
         Ok(item) => {

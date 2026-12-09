@@ -491,9 +491,11 @@ async function starterRow(userId: string, id: string): Promise<Row | null> {
 
 /// A machine `userId` may delete: one they started, or any in an org they own
 /// or administer, so a removed member's machines can still be stopped.
-async function deletableRow(userId: string, id: string): Promise<Row | null> {
-  const { rows } = await pool.query<Row>(
-    `select ${ROW_C} from cloud_machine c
+type RetirementRow = Row & { deletedFor: string | null };
+
+async function deletableRow(userId: string, id: string): Promise<RetirementRow | null> {
+  const { rows } = await pool.query<RetirementRow>(
+    `select ${ROW_C}, c."deletedFor" from cloud_machine c
       where c.id = $1 and (c."userId" = $2 or exists (
         select 1 from member m where m."organizationId" = c."organizationId" and m."userId" = $2 and m.role in ('owner', 'admin')))`,
     [id, userId],
@@ -762,6 +764,12 @@ export async function resizeMachine(cloud: Cloud, userId: string, id: string, bo
 /// Boat couldn't be reached as its account.
 export async function deleteMachine(cloud: Cloud, userId: string, id: string, headers?: Headers) {
   const row = await deletableRow(userId, id);
+  if (row?.deletedFor === "left_on_boat") {
+    // Older deletions may already have discarded the provider identity.
+    if (!row.providerId && !row.saved) return { leftOnBoat: true };
+    const dropped = await dropRow(cloud, row);
+    return dropped.leftOnBoat ? { leftOnBoat: true } : {};
+  }
   // One deleted for its org's lapse is listed until it is settled or its bot
   // deleted: this.
   if (row?.state === "deleted") await pool.query(`update cloud_machine set "deletedFor" = null where id = $1`, [id]);
@@ -771,16 +779,46 @@ export async function deleteMachine(cloud: Cloud, userId: string, id: string, he
   return dropped.leftOnBoat ? { leftOnBoat: true } : {};
 }
 
+async function retirementStatus(cloud: Cloud, row: RetirementRow | null) {
+  if (!row) throw gone();
+  if (row.state === "deleted" && row.deletedFor !== "left_on_boat" && !row.saved) return { retirement: "retired" };
+  if (row.providerId && !row.saved) {
+    const provider = await reachable(cloud, row);
+    if (provider && !(await provider.get(row.providerId))) {
+      const { rowCount } = await pool.query(
+        `update cloud_machine set state = 'deleted', "providerId" = null, "deletedFor" = null, "updatedAt" = now()
+          where id = $1 and "providerId" = $2 and saved is null`,
+        [row.id, row.providerId],
+      );
+      if (rowCount) {
+        await closeRun(row.id, true);
+        return { retirement: "retired" };
+      }
+    }
+  }
+  return { retirement: row.deletedFor === "left_on_boat" ? "left_on_boat" : "active" };
+}
+
+/// Confirms retirement from the control plane without requiring the owner server.
+export async function machineRetirement(cloud: Cloud, userId: string, id: string) {
+  return retirementStatus(cloud, await deletableRow(userId, id));
+}
+
 /// A task's machine the bot on `bot` started (#258), while its starter still
 /// belongs to the org: all a bot's machine may wake or delete.
-async function botTask(bot: Row, id: unknown): Promise<Row | null> {
+async function botTask(bot: Row, id: unknown, includeDeleted = false): Promise<RetirementRow | null> {
   if (bot.kind !== "bot") throw new Refused(403, "not_a_bot", "Only a bot's machine starts tasks of its own.");
   if (typeof id !== "string") throw new Refused(400, "invalid_id", "Name the task's machine.");
-  const { rows } = await pool.query<Row>(
-    `select ${ROW_C} from cloud_machine c where c.id = $1 and c."botId" = $2 and c.kind = 'task' and c.host = 'cloud' and c.state <> 'deleted' and ${memberOf(`c."userId"`)}`,
-    [id, bot.id],
+  const { rows } = await pool.query<RetirementRow>(
+    `select ${ROW_C}, c."deletedFor" from cloud_machine c where c.id = $1 and c."botId" = $2 and c.kind = 'task' and c.host = 'cloud' and ($3 or c.state <> 'deleted') and ${memberOf(`c."userId"`)}`,
+    [id, bot.id, includeDeleted],
   );
   return rows[0] ?? null;
+}
+
+/// Checks a task machine the authenticated bot was authorized to retire.
+export async function botTaskRetirement(cloud: Cloud, bot: Row, id: unknown) {
+  return retirementStatus(cloud, await botTask(bot, id, true));
 }
 
 /// Wakes a task's machine the bot on `bot` started, as its starter would.
@@ -816,10 +854,14 @@ export async function dropRow(cloud: Cloud, row: Row, deletedFor: "lapsed" | nul
     if (m) await provider.delete(m);
     if (row.saved) await provider.deleteSnapshot(row.saved.snapshot);
   }
-  const { rowCount } = await pool.query(
+  const { rowCount } = provider ? await pool.query(
     `update cloud_machine set state = 'deleted', "providerId" = null, saved = null, "deletedFor" = $2, "updatedAt" = now()
+      where id = $1 and (state <> 'deleted' or "deletedFor" = 'left_on_boat')`,
+    [row.id, deletedFor],
+  ) : await pool.query(
+    `update cloud_machine set state = 'deleted', "deletedFor" = 'left_on_boat', "updatedAt" = now()
       where id = $1 and state <> 'deleted'`,
-    [row.id, provider ? deletedFor : "left_on_boat"],
+    [row.id],
   );
   await closeRun(row.id);
   if (row.kind === "bot") await dropBotTasks(cloud, row, deletedFor);

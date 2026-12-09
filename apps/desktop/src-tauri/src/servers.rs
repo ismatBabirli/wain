@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, LazyLock, Mutex, OnceLock,
@@ -1682,6 +1682,17 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
     let read_at = now_ms();
     let known: HashMap<String, String> =
         conns().iter().filter_map(|c| Some((c.saved.cloud.clone()?, c.saved.id.clone()))).collect();
+    let mut pending = HashSet::new();
+    for (sandbox, id) in &known {
+        match crate::cloud_retirement::retirement_pending(&format!("{id}:{sandbox}")).await {
+            Ok(true) => { pending.insert(id.clone()); }
+            Ok(false) => {}
+            Err(e) => {
+                pending.insert(id.clone());
+                eprintln!("[wain cloud] could not read retirement for {id}: {e:#}");
+            }
+        }
+    }
     let dropped = CLOUD_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (bots, listing): (Vec<_>, Vec<_>) = listing.into_iter().partition(|m| m.view.bot.is_some());
     let machines: Vec<(cloud::Listed, String)> = listing
@@ -1708,7 +1719,7 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
         let mut gone = Vec::new();
         let mut saved = false;
         list.retain_mut(|conn| {
-            let listed = conn.saved.cloud.as_ref().is_none_or(|s| listed.contains(s));
+            let listed = conn.saved.cloud.as_ref().is_none_or(|s| listed.contains(s)) || pending.contains(&conn.saved.id);
             if !listed {
                 if let Some(task) = conn.task.take() {
                     task.abort();
@@ -1793,6 +1804,24 @@ async fn apply_listing(listing: Vec<cloud::Listed>) {
         let _ = save().await;
     }
     announce();
+    for id in pending {
+        reconcile_cloud_retirement(id);
+    }
+}
+
+/// A listing may lose the owner before an already-issued delete can be reconciled.
+fn reconcile_cloud_retirement(id: String) {
+    static RECOVERING: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if !RECOVERING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        if let Err(error) = retire_cloud_machine(id.clone(), Some(true)).await {
+            eprintln!("[wain cloud] retirement for {id} is pending: {error}");
+        }
+        RECOVERING.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    });
 }
 
 /// A bot's own machine on a listing (#258): its row is the Mac's server's,
@@ -1898,15 +1927,15 @@ pub async fn drop_cloud_machine(id: String) -> Result<(), String> {
 
 /// Retires a Cloud task machine only under its owner's durable fence.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn retire_cloud_machine(id: String) -> Result<bool, String> {
+pub async fn retire_cloud_machine(id: String, resume_only: Option<bool>) -> Result<bool, String> {
     let sandbox = conns().iter().find(|c| c.saved.id == id)
         .and_then(|c| c.saved.cloud.clone()).ok_or("That is not a Wain Cloud machine.")?;
-    let retired = crate::cloud_retirement::retire(&format!("{id}:{sandbox}"), |cmd, args| {
+    let retired = crate::cloud_retirement::retire(&format!("{id}:{sandbox}"), resume_only.unwrap_or(false), |cmd, args| {
         let id = id.clone();
         async move {
             server_invoke(id, cmd.into(), args, None).await.map_err(|error| anyhow::anyhow!(error.to_string()))
         }
-    }, crate::wain_cloud::drop_registered(&sandbox)).await.map_err(|e| e.to_string())?;
+    }, || crate::wain_cloud::registered_retirement(&sandbox), crate::wain_cloud::drop_registered(&sandbox)).await.map_err(|e| e.to_string())?;
     if retired {
         crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_dropped" }));
         if let Err(e) = forget_cloud_machine(Some(id), sandbox).await {

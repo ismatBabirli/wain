@@ -2699,6 +2699,13 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             git::file_change(&cwd, &base, &head, &path, old_path.as_deref()).await;
         head_tree(cwd: String) => ok(crate::head_tree(cwd).await);
         work_status(cwd: String) => ok(crate::work_status(cwd).await);
+        cloud_archive_work(session_id: String, created: String) =>
+            crate::cloud_archive_work(&session_id, &created).await;
+        archive_cloud_session(session_id: String, created: String, request: String, checkout: String,
+            pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            Box::pin(crate::finish_session_end(
+                &session_id, &created, false, &request, pinned, hidden, aside, false, Some(&checkout), sink,
+            )).await;
         log_commits(cwd: String, limit: u32, skip: u32) => git::log_commits(&cwd, limit, skip).await;
         log_branch_commits(cwd: String, limit: u32, skip: u32) => git::log_branch_commits(&cwd, limit, skip).await;
         warm_file_index(cwd: String) => files::warm_file_index(cwd).await;

@@ -713,6 +713,9 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         false => None,
     };
     let machine = placed.as_deref().unwrap_or(machine);
+    if settles.is_some() && elsewhere::resume_retirement(machine).await? {
+        bail!("This Cloud machine has already retired.");
+    }
     let (response, held_at_send) = match send_to {
         Some(session_id) => {
             let saved = crate::machines::on(machine).await.map_err(anyhow::Error::msg)?;
@@ -1107,21 +1110,33 @@ pub(crate) mod elsewhere {
     /// this server made goes once nothing it was for is left. A bot's own
     /// machine also deletes itself, which covers a bot deleted elsewhere.
     pub(crate) async fn drop_spent(machine: &str) -> Result<bool> {
+        retire_machine(machine, false).await
+    }
+
+    pub(super) async fn resume_retirement(machine: &str) -> Result<bool> {
+        retire_machine(machine, true).await
+    }
+
+    async fn retire_machine(machine: &str, resume_only: bool) -> Result<bool> {
         let Ok(saved) = machines::on(machine).await else { return Ok(false) };
         let Some(sandbox) = saved.cloud_machine.as_ref().or(saved.cloud.as_ref()) else { return Ok(false) };
+        let key = format!("{}:{sandbox}", saved.id);
+        if resume_only && !crate::cloud_retirement::retirement_pending(&key).await? {
+            return Ok(false);
+        }
         if saved.cloud_machine.is_none() {
             if let Some(connection) = crate::serve::host_connections().last() {
                 if let Some(answer) = crate::serve::host_call_on(
-                    *connection, "retire_cloud_machine", json!({ "id": saved.id }), crate::cloud::READ + machines::SWEEP,
+                    *connection, "retire_cloud_machine", json!({ "id": saved.id, "resumeOnly": resume_only }), crate::cloud::READ * 2 + machines::SWEEP,
                 ).await {
                     return Ok(serde_json::from_value(answer.map_err(|e| anyhow!(e.to_string()))?)?);
                 }
             }
         }
-        let retired = crate::cloud_retirement::retire(&format!("{}:{sandbox}", saved.id), |cmd, args| {
+        let retired = crate::cloud_retirement::retire(&key, resume_only, |cmd, args| {
             let saved = &saved;
             async move { machines::call(saved, cmd, args).await.map_err(anyhow::Error::msg) }
-        }, crate::wain_cloud::drop_registered(sandbox)).await?;
+        }, || crate::wain_cloud::registered_retirement(sandbox), crate::wain_cloud::drop_registered(sandbox)).await?;
         if retired {
             if let Err(e) = machines::remove(&saved.id).await {
                 eprintln!("[wain cloud] {}'s row stays: {e}", saved.name);
@@ -1839,7 +1854,7 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
         }
         "retire_cloud_machine" => {
             let id = args["id"].as_str().ok_or("retire_cloud_machine wants an id")?.to_string();
-            crate::servers::retire_cloud_machine(id).await.map(serde_json::Value::Bool)
+            crate::servers::retire_cloud_machine(id, args["resumeOnly"].as_bool()).await.map(serde_json::Value::Bool)
         }
         // The island's Extend, on a timer only the app is reading.
         "extend_boat" => {

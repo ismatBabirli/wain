@@ -457,6 +457,32 @@ describe("your boat", { skip }, () => {
     assert.equal(await connection(), undefined);
   });
 
+  test("pending retirement keeps the original Boat identity until the provider confirms removal", async () => {
+    const { id, p } = await running();
+    await account.removeBoat(cloud, USER, { machines: "keep" });
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), { leftOnBoat: true });
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), { leftOnBoat: true });
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "left_on_boat" });
+    assert.equal((await row(id)).providerId, p);
+
+    await account.saveBoatKey(cloud, USER, { key: OTHER_KEY });
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "left_on_boat" });
+    await account.saveBoatKey(cloud, USER, { key: KEY });
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "left_on_boat" });
+    assert.ok(boat.sandboxes.has(p));
+    assert.deepEqual(await plane.deleteMachine(cloud, USER, id), {});
+    assert.equal(boat.sandboxes.has(p), false);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+  });
+
+  test("retirement reconciles a vanished provider machine without needing its owner", async () => {
+    const { id, p } = await running();
+    boat.sandboxes.delete(p);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+    assert.deepEqual([(await row(id)).state, (await row(id)).providerId], ["deleted", null]);
+    await assert.rejects(plane.machineRetirement(cloud, OTHER_USER, id), refused("not_found"));
+  });
+
   /// Runs Boat's sign-in as a browser would, answering Boat's page the way
   /// the fake is set to, and hands the return to the callback. `onBoat` runs
   /// while the browser is on Boat's page.
