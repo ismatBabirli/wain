@@ -40,6 +40,22 @@ pub(crate) enum Reservation {
     Held,
     Busy,
     Retiring,
+    Moved,
+}
+
+/// Reads the machine generation before the coordinator can reserve it.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) async fn provider_identity() -> Result<String> {
+    crate::cloud_machine::sandbox().await.context("Could not verify the Cloud owner's provider identity.")
+}
+
+/// A reconnected server can reserve only the originally selected provider machine.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) async fn reserve_for(ticket: &str, provider_id: &str) -> Result<Reservation> {
+    if provider_identity().await? != provider_id {
+        return Ok(Reservation::Moved);
+    }
+    reserve(ticket).await
 }
 
 /// Reserves an idle owner before the coordinator can issue the provider delete.
@@ -85,7 +101,13 @@ pub(crate) enum DropError {
 #[cfg(any(feature = "serve", feature = "desktop"))]
 impl From<crate::cloud::Refused> for DropError {
     fn from(error: crate::cloud::Refused) -> Self {
-        if matches!(error.status, 401 | 403) { Self::Refused(error.message) } else { Self::Uncertain(error.message) }
+        if error.status == 405 {
+            Self::Refused("Update the Cloud control plane before retiring this machine.".into())
+        } else if matches!(error.status, 401 | 403) || error.code == "retirement_owner_changed" {
+            Self::Refused(error.message)
+        } else {
+            Self::Uncertain(error.message)
+        }
     }
 }
 
@@ -103,6 +125,8 @@ pub(crate) enum RetirementState {
 #[derive(Serialize, Deserialize)]
 struct Attempt {
     ticket: String,
+    #[serde(default)]
+    provider_id: Option<String>,
     issued: bool,
     // Older unissued records could already have lost the owner's reply.
     #[serde(default = "legacy_reservation_pending")]
@@ -139,13 +163,14 @@ const BOAT_PENDING: &str = "The Boat has not confirmed the machine was deleted."
 
 /// Retries the same owner fence after a lost reply without letting an uncertain delete release it.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-pub(crate) async fn retire<Owner, Reply, Status, Check, Delete>(key: &str, resume_only: bool, owner: Owner, status: Status, delete: Delete) -> Result<bool>
+pub(crate) async fn retire<Owner, Reply, Status, Check, Delete, Drop>(key: &str, resume_only: bool, owner: Owner, status: Status, delete: Delete) -> Result<bool>
 where
     Owner: Fn(&'static str, Value) -> Reply,
     Reply: Future<Output = Result<Value>>,
-    Status: Fn() -> Check,
+    Status: Fn(String) -> Check,
     Check: Future<Output = Result<RetirementState>>,
-    Delete: Future<Output = std::result::Result<(), DropError>>,
+    Delete: FnOnce(String) -> Drop,
+    Drop: Future<Output = std::result::Result<(), DropError>>,
 {
     let name = attempt_name(key);
     let _guard = crate::store::lock_across_processes(&format!("cloud-retirement-{name}")).await
@@ -155,16 +180,25 @@ where
         Some(saved) if resume_only && !saved.pending() => return Ok(false),
         Some(saved) => saved,
         None if resume_only => return Ok(false),
-        None => Attempt { ticket: uuid::Uuid::new_v4().to_string(), issued: false, reserving: false, cancellation: None, left_on_boat: false },
+        None => Attempt { ticket: uuid::Uuid::new_v4().to_string(), provider_id: None, issued: false, reserving: false, cancellation: None, left_on_boat: false },
     };
-    let args = json!({ "ticket": attempt.ticket });
+    let cancel_args = json!({ "ticket": attempt.ticket });
     if let Some(message) = &attempt.cancellation {
-        owner("cancel_cloud_retirement", args).await.context(message.clone())?;
+        owner("cancel_cloud_retirement", cancel_args).await.context(message.clone())?;
         tokio::fs::remove_file(&path).await?;
         anyhow::bail!(message.clone());
     }
+    let first_reservation = !attempt.pending();
+    if first_reservation {
+        let id = owner("cloud_retirement_provider", json!({})).await
+            .context("Could not verify the Cloud owner before retirement")?;
+        attempt.provider_id = Some(serde_json::from_value::<String>(id)?);
+        attempt.reserving = true;
+        crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
+    }
+    let provider_id = attempt.provider_id.clone().context("The original Cloud provider identity is unavailable.")?;
     if attempt.issued {
-        match status().await.context("Cloud retirement could not be confirmed")? {
+        match status(provider_id.clone()).await.context("Cloud retirement could not be confirmed")? {
             RetirementState::Retired => {
                 tokio::fs::remove_file(&path).await.ok();
                 return Ok(true);
@@ -177,13 +211,9 @@ where
             RetirementState::Active => {}
         }
     }
-    let first_reservation = !attempt.pending();
-    if first_reservation {
-        attempt.reserving = true;
-        crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
-    }
-    let result = match owner("reserve_cloud_retirement", args.clone()).await {
-        Err(error) if first_reservation && error.to_string().trim_matches('"') == "unknown command reserve_cloud_retirement" => {
+    let args = json!({ "ticket": attempt.ticket, "providerId": provider_id });
+    let result = match owner("reserve_cloud_retirement_for", args).await {
+        Err(error) if first_reservation && error.to_string().trim_matches('"') == "unknown command reserve_cloud_retirement_for" => {
             tokio::fs::remove_file(&path).await?;
             return Err(error);
         }
@@ -201,15 +231,21 @@ where
             }
             anyhow::bail!("Cloud retirement is already in progress.");
         }
+        Reservation::Moved => {
+            if first_reservation {
+                tokio::fs::remove_file(&path).await?;
+            }
+            anyhow::bail!("The Cloud owner changed before retirement.");
+        }
         Reservation::Held => {}
     }
     let first = !attempt.issued;
     attempt.reserving = false;
     attempt.issued = true;
     crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
-    match delete.await {
+    match delete(provider_id.clone()).await {
         Ok(()) => {
-            if attempt.left_on_boat && status().await? != RetirementState::Retired {
+            if attempt.left_on_boat && status(provider_id).await? != RetirementState::Retired {
                 anyhow::bail!(BOAT_PENDING);
             }
             tokio::fs::remove_file(&path).await.ok();
@@ -218,7 +254,7 @@ where
         Err(DropError::Refused(message)) if first => {
             attempt.cancellation = Some(message.clone());
             crate::store::write_private_atomic(&path, &serde_json::to_vec(&attempt)?)?;
-            owner("cancel_cloud_retirement", args).await.context(message.clone())?;
+            owner("cancel_cloud_retirement", cancel_args).await.context(message.clone())?;
             tokio::fs::remove_file(&path).await?;
             anyhow::bail!(message)
         }
@@ -237,14 +273,20 @@ where
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub(crate) async fn retire_self() -> Result<bool> {
     retire("this-cloud-bot", false, |cmd, args| async move {
-        let ticket = args["ticket"].as_str().context("Missing Cloud retirement ticket")?;
-        if cmd == "reserve_cloud_retirement" {
-            Ok(serde_json::to_value(reserve(ticket).await?)?)
-        } else {
-            cancel(ticket).await?;
-            Ok(Value::Null)
+        match cmd {
+            "cloud_retirement_provider" => Ok(json!(provider_identity().await?)),
+            "reserve_cloud_retirement_for" => {
+                let ticket = args["ticket"].as_str().context("Missing Cloud retirement ticket")?;
+                let provider_id = args["providerId"].as_str().context("Missing Cloud provider identity")?;
+                Ok(serde_json::to_value(reserve_for(ticket, provider_id).await?)?)
+            }
+            _ => {
+                let ticket = args["ticket"].as_str().context("Missing Cloud retirement ticket")?;
+                cancel(ticket).await?;
+                Ok(Value::Null)
+            }
         }
-    }, || async { Ok(RetirementState::Active) }, async {
-        crate::wain_cloud::retire().await.map_err(DropError::Uncertain)
+    }, |_| async { Ok(RetirementState::Active) }, |provider_id| async move {
+        crate::wain_cloud::retire(&provider_id).await
     }).await
 }

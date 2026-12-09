@@ -577,10 +577,78 @@ describe("cloud plane", { skip }, () => {
         return ids;
       },
     };
-    await assert.rejects(plane.deleteMachine(cloud, USER, id), { code: "retirement_pending" });
+    await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_pending" });
     assert.equal((await row(id)).retirement, null);
     assert.ok(fake.held(p) && fake.held(replacement.id) && fake.images.has(snapshot));
     assert.ok(!fake.calls.some(({ op }) => op === "delete" || op === "deleteSnapshotById"));
+  });
+
+  test("a delayed reserved Delete cannot claim the owner that replaced it", async () => {
+    const { id, p } = await running();
+    const replacement = await fake.provider.create([]);
+    const newSnapshot = cloudMod.snapshotName(id);
+    await fake.provider.snapshot(replacement, newSnapshot);
+    await db.query(`update cloud_machine set "providerId" = $2, saved = $3 where id = $1`, [
+      id, replacement.id, { snapshot: newSnapshot, ready: true },
+    ]);
+    const before = fake.calls.length;
+
+    await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_owner_changed" });
+    await assert.rejects(plane.machineRetirement(cloud, USER, id, p), { code: "retirement_owner_changed" });
+    assert.equal(fake.calls.length, before);
+    const current = await row(id);
+    assert.deepEqual([current.providerId, current.retirement, current.saved.snapshot], [replacement.id, null, newSnapshot]);
+    assert.ok(fake.held(replacement.id) && fake.images.has(newSnapshot));
+    assert.equal((await runs(id)).at(-1).endedAt, null);
+    await assert.rejects(plane.deleteMachine(cloud, OTHER_USER, id, undefined, p), { code: "not_found" });
+  });
+
+  test("Delete waits for the current snapshot attempt even when an older snapshot failed", async () => {
+    const { id, p } = await running();
+    const snapshot = cloudMod.snapshotName(id);
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    await fake.provider.snapshot(await fake.provider.get(p), snapshot, "old-attempt");
+    const [failedId] = await fake.provider.snapshotIds(snapshot);
+    await db.query(`update cloud_machine set "idleSince" = now() - interval '25 hours', saved = $2 where id = $1`, [
+      id, { snapshot, attempt: { request: "old-attempt", priorIds: [] } },
+    ]);
+    const submitted = Promise.withResolvers();
+    const resumed = Promise.withResolvers();
+    const snapshotNow = fake.provider.snapshot;
+    const status = fake.provider.snapshotState;
+    let released = false;
+    cloud.provider = {
+      ...fake.provider,
+      async snapshotState(name, priorIds = []) {
+        if (!released) return priorIds.includes(failedId) ? null : "failed";
+        return status(name, priorIds);
+      },
+      async snapshot(machine, name, requestId) {
+        submitted.resolve(requestId);
+        await resumed.promise;
+        await snapshotNow(machine, name, requestId);
+        released = true;
+        return "ready";
+      },
+    };
+    const sweeping = cloudMod.sweep(cloud, USER);
+    try {
+      assert.notEqual(await submitted.promise, "old-attempt");
+      assert.deepEqual((await row(id)).saved.attempt.priorIds, [failedId]);
+      const before = fake.calls.length;
+      await assert.rejects(plane.deleteMachine(cloud, USER, id, undefined, p), { code: "retirement_pending" });
+      assert.ok(!fake.calls.slice(before).some(({ op }) => ["snapshotIds", "delete", "deleteSnapshotById"].includes(op)));
+      assert.equal((await row(id)).retirement, null);
+    } finally {
+      resumed.resolve();
+      await sweeping;
+    }
+    const [newSnapshotId] = await fake.provider.snapshotIds(snapshot);
+    assert.notEqual(newSnapshotId, failedId);
+    await plane.deleteMachine(cloud, USER, id, undefined, p);
+    assert.equal((await row(id)).state, "deleted");
+    assert.ok(fake.calls.some(({ op, arg }) => op === "deleteSnapshotById" && arg === newSnapshotId));
   });
 
   test("control plane retries the original snapshot after Delete loses the owner", async () => {

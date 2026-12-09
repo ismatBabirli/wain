@@ -17,6 +17,7 @@ export function fakeProvider(plan: Plan) {
   let n = 0;
   let failure: ProviderError | null = null;
   const snapshotByName = new Map<string, string>();
+  const snapshotRequests = new Map<string, string>();
   let offered: Spec[] | null = null;
   let onExec: ExecHandler = () => ({ exitCode: 0, stdout: "", stderr: "" });
 
@@ -108,15 +109,26 @@ export function fakeProvider(plan: Plan) {
       enter("keepAwake", m.id)!.awake++;
     },
 
-    async snapshot(m, name) {
+    async snapshot(m, name, requestId) {
       enter("snapshot", m.id, name);
+      if (requestId) {
+        if (!snapshotRequests.has(requestId)) {
+          const id = crypto.randomUUID();
+          snapshotRequests.set(requestId, id);
+          snapshotByName.set(name, id);
+          images.add(name);
+        }
+        return saving.has(name) ? "saving" : "ready";
+      }
       if (!images.has(name)) snapshotByName.set(name, crypto.randomUUID());
       images.add(name);
       return saving.has(name) ? "saving" : "ready";
     },
 
-    async snapshotState(name) {
+    async snapshotState(name, priorIds = []) {
       enter("snapshotState", undefined, name);
+      const id = snapshotByName.get(name);
+      if (id && priorIds.includes(id)) return null;
       return saving.has(name) ? "saving" : images.has(name) ? "ready" : null;
     },
 

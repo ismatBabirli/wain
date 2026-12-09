@@ -279,18 +279,19 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
       await api("PUT", `/v1/machines/${m.id}/activity-leases/${LEASE}`, { ttlSeconds });
     },
 
-    async snapshot(m, name) {
+    async snapshot(m, name, requestId) {
       // A suspended machine can't be saved (409): it is woken, and saved live
       // when asked again, which the sweep does while no snapshot exists.
       const now = (await api<{ state: string }>("GET", `/v1/machines/${m.id}`)).state;
       if (now === "suspended") await api("POST", `/v1/machines/${m.id}/start`, {});
       if (now !== "running" && now !== "stopped") return "saving";
-      const s = await api<{ status: "pending" | "ready" | "failed" }>("POST", `/v1/machines/${m.id}/snapshots`, { name });
+      const headers = requestId ? { "Idempotency-Key": requestId } : undefined;
+      const s = await api<{ status: "pending" | "ready" | "failed" }>("POST", `/v1/machines/${m.id}/snapshots`, { name }, headers);
       return s.status === "pending" ? "saving" : s.status;
     },
 
-    async snapshotState(name) {
-      const s = (await snapshots()).filter((s) => s.name === name).at(-1);
+    async snapshotState(name, priorIds = []) {
+      const s = (await snapshots()).filter((s) => s.name === name && !priorIds.includes(s.id)).at(-1);
       if (!s) return null;
       return s.status === "ready" ? "ready" : s.status === "failed" ? "failed" : ("saving" satisfies SnapshotState);
     },

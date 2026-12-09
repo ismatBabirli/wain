@@ -6,6 +6,7 @@ import { refusalResponse } from "./github.ts";
 import { botsAllowed, closeRun, seen } from "./meter.ts";
 import { type Machine, type Plan, type Provider, ProviderError } from "./provider.ts";
 import { Refused } from "./refused.ts";
+import { sweepRetirements } from "./retirement.ts";
 import type { Vault } from "./vault.ts";
 
 /// Wain Cloud's control plane, the machine's side: heartbeats, pauses, disks,
@@ -83,7 +84,13 @@ export type Routines = { waiting?: string; skipped?: { from: string; until?: str
 
 /// A task's disk in the provider's snapshot, by name: asked for at `asked`,
 /// `ready` once a machine can be made from it. Sweep records the machine it clears for retirement reconciliation.
-export type Saved = { snapshot: string; ready?: boolean; asked?: number; previousProviderId?: string } | null;
+export type Saved = {
+  snapshot: string;
+  ready?: boolean;
+  asked?: number;
+  previousProviderId?: string;
+  attempt?: { request: string; priorIds: string[] };
+} | null;
 export type RetirementClaim = {
   ticket: string;
   providerId: string | null;
@@ -384,6 +391,7 @@ export async function routineDue(_cloud: Cloud, row: Row, body: Record<string, u
 /// credit is kept as it is, to wake and finish. Machines on users' own Boats
 /// are read per user, and a user whose Boat can't be reached is skipped.
 export async function sweep(cloud: Cloud, userId?: string) {
+  await sweepRetirements(cloud, userId);
   // A Boat row has no run; its last write stands in for the wake, which a
   // wake and every heartbeat move.
   const { rows } = await pool.query<SweptRow>(
@@ -468,26 +476,31 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
   if (row.kind === "bot" || row.resumeTurn || idleFor < SAVE_AFTER) return;
   if (!row.saved?.ready) {
     const name = snapshotName(row.id);
-    const state = row.saved ? await provider.snapshotState(name) : null;
+    let attempt = row.saved?.attempt;
+    const state = row.saved ? await provider.snapshotState(name, attempt?.priorIds) : null;
     if (state === "saving") return;
     if (state !== "ready") {
-      // None yet, or the last failed: save one, and look again next sweep.
-      // Claimed over what this sweep read, so two sweeps at once save one.
-      const { rowCount } = await pool.query(
-        `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and saved is not distinct from $3::jsonb
-          and "providerId" = $4 and retirement is null`,
-        [row.id, { snapshot: name, asked: now }, row.saved, row.providerId],
-      );
-      if (!rowCount) return;
-      if (state === "failed") console.error(`cloud ${row.id}: snapshot ${name} failed; saving again`);
-      await provider.snapshot(m, name).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
+      // Persist the attempt before asking the provider. A retry of an unreadable reply uses the same idempotency key.
+      if (!attempt || state === "failed") {
+        attempt = { request: crypto.randomUUID(), priorIds: await provider.snapshotIds(name) };
+        const { rowCount } = await pool.query(
+          `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and saved is not distinct from $3::jsonb
+            and "providerId" = $4 and retirement is null`,
+          [row.id, { snapshot: name, asked: now, attempt }, row.saved, row.providerId],
+        );
+        if (!rowCount) return;
+      }
+      await provider.snapshot(m, name, attempt.request).catch((e) => console.error(`cloud ${row.id}: snapshot ${name} not saved:`, e));
       return;
     }
-    row.saved = { snapshot: name, ready: true };
-    await pool.query(
-      `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and "providerId" = $3 and retirement is null`,
-      [row.id, row.saved, row.providerId],
+    const ready = { snapshot: name, ready: true };
+    const { rowCount } = await pool.query(
+      `update cloud_machine set saved = $2 where id = $1 and state = 'paused' and "providerId" = $3
+        and saved is not distinct from $4::jsonb and retirement is null`,
+      [row.id, ready, row.providerId, row.saved],
     );
+    if (!rowCount) return;
+    row.saved = ready;
   }
   const saved = { ...row.saved, previousProviderId: m.id };
   const { rowCount } = await pool.query(

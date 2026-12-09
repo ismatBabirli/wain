@@ -2397,6 +2397,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Cloud pauses an idle one by (#256); clients say when their reader types.
         machine_idle() => ok(crate::idle::report().await);
         reserve_cloud_retirement(ticket: String) => crate::cloud_retirement::reserve(&ticket).await.map_err(crate::Fail::from);
+        cloud_retirement_provider() => crate::cloud_retirement::provider_identity().await.map_err(crate::Fail::from);
+        reserve_cloud_retirement_for(ticket: String, provider_id: String) => crate::cloud_retirement::reserve_for(&ticket, &provider_id).await.map_err(crate::Fail::from);
         cancel_cloud_retirement(ticket: String) => crate::cloud_retirement::cancel(&ticket).await.map_err(crate::Fail::from);
         // Wain Cloud tasks for every client of this server, the phones
         // included (#256): what the machine picker draws, a task's machine

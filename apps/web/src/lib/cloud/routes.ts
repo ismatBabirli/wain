@@ -154,6 +154,21 @@ export const resizeRoute = userRoute<{ id: string }>(async (req, cloud, userId, 
 export const deleteRoute = userRoute<{ id: string }>((req, cloud, userId, { id }) => deleteMachine(cloud, userId, id, req.headers));
 export const retirementRoute = userRoute<{ id: string }>((_req, cloud, userId, { id }) => machineRetirement(cloud, userId, id));
 
+const validProviderId = (id: unknown): id is string => typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id);
+
+/// Automatic Delete uses a route that requires the exact reserved provider machine.
+export const retireReservedRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) => {
+  const providerId: unknown = (await body(req))?.providerId;
+  if (!validProviderId(providerId)) return error(400, "invalid_provider_id");
+  return deleteMachine(cloud, userId, id, req.headers, providerId);
+});
+
+export const reservedRetirementRoute = userRoute<{ id: string }>(async (req, cloud, userId, { id }) => {
+  const providerId: unknown = (await body(req))?.providerId;
+  if (!validProviderId(providerId)) return error(400, "invalid_provider_id");
+  return machineRetirement(cloud, userId, id, providerId);
+});
+
 /// Settings → Cloud → Bots for one org (#258).
 export const botsRoute = userRoute<{ org: string }>((_req, cloud, userId, { org }) => orgBots(cloud, userId, org));
 
@@ -190,6 +205,18 @@ export const botDropRoute = machineRoute(cloudFromEnv, async (cloud, row, body) 
 export const botTaskRetirementRoute = machineRoute(cloudFromEnv, async (cloud, row, body) =>
   Response.json(await botTaskRetirement(cloud, row, body.id)),
 );
+
+/// The bot authenticates itself, and the provider ID selects its reserved task machine.
+export const botRetireReservedRoute = machineRoute(cloudFromEnv, async (cloud, row, body) => {
+  if (!validProviderId(body.providerId)) return error(400, "invalid_provider_id");
+  await dropBotTask(cloud, row, body.id, body.providerId);
+  return new Response(null, { status: 204 });
+});
+
+export const botReservedRetirementRoute = machineRoute(cloudFromEnv, async (cloud, row, body) => {
+  if (!validProviderId(body.providerId)) return error(400, "invalid_provider_id");
+  return Response.json(await botTaskRetirement(cloud, row, body.id, body.providerId));
+});
 
 /// A bot's machine whose bot was deleted on it deletes itself (#258).
 export const retireRoute = machineRoute(cloudFromEnv, async (cloud, row) => {

@@ -84,9 +84,9 @@ export interface Provider {
   keepAwake(m: Machine): Promise<void>;
   /// Saves the machine's disk under `name`, which a later create's `image`
   /// can name. May answer `saving` and need asking again.
-  snapshot(m: Machine, name: string): Promise<SnapshotState>;
+  snapshot(m: Machine, name: string, requestId?: string): Promise<SnapshotState>;
   /// Where the newest snapshot saved under `name` stands, null where none is.
-  snapshotState(name: string): Promise<SnapshotState | null>;
+  snapshotState(name: string, priorIds?: readonly string[]): Promise<SnapshotState | null>;
   /// Deletes every snapshot saved under `name`. None there answers the same.
   deleteSnapshot(name: string): Promise<void>;
   /// Retirement records provider IDs before removing any resources.

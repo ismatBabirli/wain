@@ -1935,7 +1935,13 @@ pub async fn retire_cloud_machine(id: String, resume_only: Option<bool>) -> Resu
         async move {
             server_invoke(id, cmd.into(), args, None).await.map_err(|error| anyhow::anyhow!(error.to_string()))
         }
-    }, || crate::wain_cloud::registered_retirement(&sandbox), crate::wain_cloud::drop_registered(&sandbox)).await.map_err(|e| e.to_string())?;
+    }, |provider_id| {
+        let sandbox = &sandbox;
+        async move { crate::wain_cloud::registered_retirement(sandbox, &provider_id).await }
+    }, |provider_id| {
+        let sandbox = &sandbox;
+        async move { crate::wain_cloud::drop_registered(sandbox, &provider_id).await }
+    }).await.map_err(|e| e.to_string())?;
     if retired {
         crate::analytics::track("feature_used", json!({ "feature": "cloud_machine_dropped" }));
         if let Err(e) = forget_cloud_machine(Some(id), sandbox).await {

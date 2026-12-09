@@ -1136,7 +1136,11 @@ pub(crate) mod elsewhere {
         let retired = crate::cloud_retirement::retire(&key, resume_only, |cmd, args| {
             let saved = &saved;
             async move { machines::call(saved, cmd, args).await.map_err(anyhow::Error::msg) }
-        }, || crate::wain_cloud::registered_retirement(sandbox), crate::wain_cloud::drop_registered(sandbox)).await?;
+        }, |provider_id| async move {
+            crate::wain_cloud::registered_retirement(sandbox, &provider_id).await
+        }, |provider_id| async move {
+            crate::wain_cloud::drop_registered(sandbox, &provider_id).await
+        }).await?;
         if retired {
             if let Err(e) = machines::remove(&saved.id).await {
                 eprintln!("[wain cloud] {}'s row stays: {e}", saved.name);
