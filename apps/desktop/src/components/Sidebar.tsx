@@ -3615,6 +3615,11 @@ function SessionRow({
   const working = status === "in_progress" && !asking;
   const finished = !!item.finished && status !== "in_progress" && !resuming;
   const unread = status === "completed";
+  // A check-bearing row reserves its hover controls in flow, where a finished
+  // row's always has: the timestamp gives way on hover instead of the buttons
+  // floating over the check (#427). Unread joins finished here, since a
+  // hand-marked unread row draws the check without the finished flag.
+  const checked = finished || unread;
   const live =
     !!offline || (marksLive && pr?.checksState === "RUNNING") || working || resuming;
   // Fade the row's ordinary content and keep its status marks readable.
@@ -3807,7 +3812,7 @@ function SessionRow({
           className={cn(
             "flex min-w-0 flex-1 items-center gap-1 text-session-title",
             rowFade,
-            !finished && (live
+            !checked && (live
               ? "row-reached:[mask-image:linear-gradient(to_left,transparent_48px,black_64px)]"
               : "row-reached:[mask-image:linear-gradient(to_left,transparent_24px,black_40px)]"),
           )}
@@ -3828,7 +3833,7 @@ function SessionRow({
             and the title's tail. Sharing a cell sized it to the buttons on
             every row, cutting each title for controls only one row shows. */}
         <div className="flex shrink-0 items-center gap-1 self-stretch pl-2 text-ui">
-          {(finished || unread) && (
+          {checked && (
             <CircleCheck
               aria-hidden
               className={cn("size-4", unread ? "text-accent-add" : "text-muted-foreground")}
@@ -3840,7 +3845,7 @@ function SessionRow({
               "pointer-events-none relative flex items-center whitespace-nowrap text-ui text-muted-foreground transition-opacity duration-150",
               // Only the timestamp gives way to the buttons. Something in
               // flight is still in flight under the cursor.
-              !live && !digit && (finished ? "row-reached:hidden" : "row-reached:opacity-0"),
+              !live && !digit && (checked ? "row-reached:hidden" : "row-reached:opacity-0"),
             )}
           >
             {/* The orb takes the timestamp's place rather than a slot of its
@@ -3901,10 +3906,10 @@ function SessionRow({
           <div
             className={cn(
               "items-center gap-0.5",
-              finished
+              checked
                 ? "hidden row-reached:flex"
                 : "pointer-events-none absolute inset-y-0 flex opacity-0 transition-opacity duration-150 row-reached:pointer-events-auto row-reached:opacity-100",
-              !finished && (live ? "right-6.5" : "right-0.5"),
+              !checked && (live ? "right-6.5" : "right-0.5"),
             )}
           >
             {/* Opens the right-click menu under the button: a synthetic
