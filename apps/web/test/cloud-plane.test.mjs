@@ -386,7 +386,7 @@ describe("cloud plane", { skip }, () => {
     await cloudMod.sweep(cloud);
     r = await row(id);
     assert.deepEqual([r.state, r.providerId], ["saved", null]);
-    assert.deepEqual(r.saved, { snapshot: name, ready: true });
+    assert.deepEqual(r.saved, { snapshot: name, ready: true, previousProviderId: first });
     assert.equal(fake.held(first), undefined);
     const [listed] = (await plane.listMachines(cloud, USER)).machines;
     assert.deepEqual([listed.state, listed.phase], ["stopped", "saved"]);
@@ -549,27 +549,73 @@ describe("cloud plane", { skip }, () => {
     assert.ok(!fake.calls.some(({ op }) => op === "deleteSnapshot"));
   });
 
-  test("an absence check cannot retire a row updated while looking up its snapshot", async () => {
+  test("retirement follows the recorded machine after sweep leaves a snapshot-only row", async () => {
+    const { id, p } = await running();
+    const snapshot = cloudMod.snapshotName(id);
+    await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, ready: true }]);
+    fake.images.add(snapshot);
+    await fake.provider.delete(await fake.provider.get(p));
+    await cloudMod.sweep(cloud, USER);
+
+    const saved = await row(id);
+    assert.deepEqual([saved.state, saved.providerId, saved.saved], ["saved", null, { snapshot, ready: true, previousProviderId: p }]);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "unverified" });
+    fake.images.delete(snapshot);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+    const complete = await row(id);
+    assert.deepEqual([complete.state, complete.providerId, complete.saved], ["deleted", null, null]);
+    assert.equal(fake.calls.filter(({ op }) => op === "delete").length, 1);
+    assert.ok(!fake.calls.some(({ op }) => op === "deleteSnapshot"));
+  });
+
+  test("retirement waits for the former machine while an idle save deletes it", async () => {
+    const { id, p } = await running();
+    const snapshot = cloudMod.snapshotName(id);
+    await db.query(`update cloud_machine set state = 'paused', "idleSince" = now() - interval '25 hours', saved = $2 where id = $1`, [
+      id, { snapshot, ready: true },
+    ]);
+    const remove = fake.provider.delete;
+    cloud.provider = {
+      ...fake.provider,
+      async delete(machine) {
+        const current = await row(id);
+        assert.deepEqual([current.providerId, current.saved.previousProviderId], [null, p]);
+        assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "unverified" });
+        assert.equal((await row(id)).state, "saved");
+        await remove(machine);
+      },
+    };
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p), undefined);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "retired" });
+  });
+
+  test("an absence check cannot retire a snapshot-only row that wakes during lookup", async () => {
     const { id, p } = await running();
     const snapshot = cloudMod.snapshotName(id);
     await db.query(`update cloud_machine set saved = $2 where id = $1`, [id, { snapshot, ready: true }]);
     await fake.provider.delete(await fake.provider.get(p));
-    const replacement = await fake.provider.create([]);
+    await cloudMod.sweep(cloud, USER);
     const readSnapshot = fake.provider.snapshotState;
+    let replacement;
+    // A restored machine wakes and gets a new provider ID after retirement reads the old row.
     cloud.provider = {
       ...fake.provider,
       async snapshotState(name) {
         const result = await readSnapshot(name);
-        await db.query(`update cloud_machine set "providerId" = $2 where id = $1`, [id, replacement.id]);
+        fake.images.add(snapshot);
+        await plane.resumeMachine(cloud, USER, id, SITE);
+        replacement = (await row(id)).providerId;
         return result;
       },
     };
 
     assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "unverified" });
     const current = await row(id);
-    assert.deepEqual([current.state, current.providerId, current.saved.snapshot], ["awake", replacement.id, snapshot]);
-    assert.ok(fake.held(replacement.id));
-    assert.equal((await runs(id))[0].endedAt, null);
+    assert.deepEqual([current.state, current.providerId, current.saved.snapshot], ["awake", replacement, snapshot]);
+    assert.ok(fake.held(replacement));
+    assert.equal((await runs(id)).at(-1).endedAt, null);
+    assert.deepEqual(await plane.machineRetirement(cloud, USER, id), { retirement: "active" });
   });
 
   test("an org out of credit has a busy machine paused at its next beat, kept, and woken by itself once it can pay", async () => {

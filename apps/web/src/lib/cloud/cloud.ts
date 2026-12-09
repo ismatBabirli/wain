@@ -82,8 +82,8 @@ export type PausedFor = "idle" | "silent" | "no_credit" | "plan";
 export type Routines = { waiting?: string; skipped?: { from: string; until?: string; line: string } } | null;
 
 /// A task's disk in the provider's snapshot, by name: asked for at `asked`,
-/// `ready` once a machine can be made from it.
-export type Saved = { snapshot: string; ready?: boolean; asked?: number } | null;
+/// `ready` once a machine can be made from it. Sweep records the machine it clears for retirement reconciliation.
+export type Saved = { snapshot: string; ready?: boolean; asked?: number; previousProviderId?: string } | null;
 
 export type Host = "cloud" | "boat";
 
@@ -412,12 +412,12 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
   }
   if (!m && row.providerId) {
     console.error(`cloud ${row.id}: ${row.providerId} is gone from ${provider.name}`);
-    const { rowCount } = await pool.query(`update cloud_machine set state = $2, "providerId" = null, "updatedAt" = now() where id = $1 and state = $3 and "providerId" = $4`, [
-      row.id,
-      row.saved?.ready ? "saved" : "deleted",
-      row.state,
-      row.providerId,
-    ]);
+    const saved = row.saved && { ...row.saved, previousProviderId: row.providerId };
+    const { rowCount } = await pool.query(
+      `update cloud_machine set state = $2, "providerId" = null, saved = $5, "updatedAt" = now()
+        where id = $1 and state = $3 and "providerId" = $4 and saved is not distinct from $6::jsonb`,
+      [row.id, row.saved?.ready ? "saved" : "deleted", row.state, row.providerId, saved, row.saved],
+    );
     if (rowCount) await closeRun(row.id, true);
     return;
   }
@@ -467,9 +467,11 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
     row.saved = { snapshot: name, ready: true };
     await pool.query(`update cloud_machine set saved = $2 where id = $1 and state = 'paused'`, [row.id, JSON.stringify(row.saved)]);
   }
+  const saved = { ...row.saved, previousProviderId: m.id };
   const { rowCount } = await pool.query(
-    `update cloud_machine set state = 'saved', "providerId" = null, "updatedAt" = now() where id = $1 and state = 'paused' and "providerId" = $2`,
-    [row.id, row.providerId],
+    `update cloud_machine set state = 'saved', "providerId" = null, saved = $3, "updatedAt" = now()
+      where id = $1 and state = 'paused' and "providerId" = $2 and saved is not distinct from $4::jsonb`,
+    [row.id, m.id, saved, row.saved],
   );
   if (!rowCount) return;
   // Claimed first, so a wake landing now finds it saved and restores rather
@@ -477,6 +479,10 @@ async function sweepRow(provider: Provider, row: SweptRow, m: Machine | undefine
   // the next sweep to try again.
   await provider.delete(m).catch(async (e) => {
     console.error(`cloud ${row.id}: ${row.providerId} not deleted after its save:`, e);
-    await pool.query(`update cloud_machine set state = 'paused', "providerId" = $2 where id = $1 and state = 'saved'`, [row.id, row.providerId]);
+    await pool.query(
+      `update cloud_machine set state = 'paused', "providerId" = $2, saved = $3
+        where id = $1 and state = 'saved' and "providerId" is null and saved = $4::jsonb`,
+      [row.id, m.id, row.saved, saved],
+    );
   });
 }

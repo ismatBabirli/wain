@@ -1371,49 +1371,6 @@ async fn cloud_checkout(row: &crate::store::SessionIndexItem) -> Result<(PathBuf
     Ok((root, git_dir, linked))
 }
 
-/// Only a configured remote's exact tracking ref can account for published commits.
-async fn cloud_tracking_commit(cwd: &str, remote: &str, reference: &str) -> Option<String> {
-    if !reference.starts_with(&format!("refs/remotes/{remote}/")) {
-        return None;
-    }
-    let url = git_line(cwd, &["remote", "get-url", "--", remote]).await?;
-    if !is_network_url(&url) {
-        return None;
-    }
-    let entry = git_line(cwd, &[
-        "for-each-ref", "--count=1", "--format=%(symref)%00%(refname)%00%(objecttype)%00%(objectname)", reference,
-    ]).await?;
-    let mut fields = entry.split('\0');
-    match (fields.next(), fields.next(), fields.next(), fields.next()) {
-        (Some(""), Some(name), Some("commit"), Some(commit)) if name == reference => Some(commit.to_owned()),
-        _ => None,
-    }
-}
-
-/// Local tracking branches and symbolic aliases carry no publication evidence.
-async fn cloud_published_upstream(cwd: &str) -> Option<(String, String)> {
-    let branch = git_line(cwd, &["symbolic-ref", "--quiet", "HEAD"]).await?;
-    let tracking = git_line(cwd, &["for-each-ref", "--format=%(upstream)%09%(upstream:remotename)", &branch]).await?;
-    let (reference, remote) = tracking.split_once('\t')?;
-    let commit = cloud_tracking_commit(cwd, remote, reference).await?;
-    Some((reference.strip_prefix("refs/remotes/")?.to_owned(), commit))
-}
-
-/// Resolve the default remote base without Git's short-name branch lookup.
-async fn cloud_published_base(cwd: &str) -> Option<String> {
-    if let Some(reference) = git_line(cwd, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).await {
-        if let Some(commit) = cloud_tracking_commit(cwd, "origin", &reference).await {
-            return Some(commit);
-        }
-    }
-    for reference in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
-        if let Some(commit) = cloud_tracking_commit(cwd, "origin", reference).await {
-            return Some(commit);
-        }
-    }
-    None
-}
-
 /// Cloud retirement needs a successful Git read from the exact checkout on the owner.
 pub(crate) async fn cloud_archive_work(row: &crate::store::SessionIndexItem) -> Result<CloudArchiveWork> {
     use sha2::{Digest, Sha256};
@@ -1423,27 +1380,18 @@ pub(crate) async fn cloud_archive_work(row: &crate::store::SessionIndexItem) -> 
         exec(cwd, &[], &["rev-parse", "--verify", "HEAD^{commit}"]),
         exec(cwd, &[], &["status", "--porcelain", "--untracked-files=all"]),
     ).context("Could not check unpushed work on the Cloud checkout")?;
-    let (upstream, base) = match cloud_published_upstream(cwd).await {
-        Some((upstream, commit)) => (Some(upstream), Some(commit)),
-        None => (None, cloud_published_base(cwd).await),
-    };
-    let range = match &base {
-        Some(base) => format!("{base}..{}", head.trim()),
-        // Without a published base, all commits may be local work.
-        None => head.trim().to_owned(),
-    };
-    let commits = exec(cwd, &[], &["rev-list", "--count", &range]).await?.trim().parse::<u32>()?;
+    // A tracking ref may belong to an old remote URL. Without a live check, warn for all commits.
+    let head = head.trim();
+    let commits = exec(cwd, &[], &["rev-list", "--count", head]).await?.trim().parse::<u32>()?;
     let current = cloud_checkout(row).await.context("Could not check unpushed work on the Cloud checkout")?;
     anyhow::ensure!(checkout == current, "The Cloud checkout changed while checking unpushed work");
-    let proof = Sha256::digest(serde_json::to_vec(&(checkout, &range, &raw))?)
+    let proof = Sha256::digest(serde_json::to_vec(&(checkout, head, &raw))?)
         .iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(CloudArchiveWork {
         proof,
         work: WorkStatus {
             dirty: count_changes(&raw),
-            ahead: if upstream.is_some() { commits } else { 0 },
             ahead_of_base: Some(commits),
-            upstream,
             ..Default::default()
         },
     })
@@ -4093,26 +4041,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_publication_requires_an_exact_network_remote_tracking_commit() {
+    async fn cloud_archive_warns_even_when_a_stale_tracking_ref_contains_head() {
         let dir = scratch_repo().await;
         let at = dir.to_str().unwrap();
-        run(at, &["branch", "local-copy"]).await.unwrap();
-        run(at, &["branch", "--set-upstream-to=local-copy"]).await.unwrap();
-        assert!(cloud_published_upstream(at).await.is_none());
-
-        run(at, &["remote", "add", "origin", at]).await.unwrap();
+        run(at, &["remote", "add", "origin", "https://former.invalid/test.git"]).await.unwrap();
         run(at, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await.unwrap();
-        assert!(cloud_published_base(at).await.is_none());
-
-        run(at, &["remote", "set-url", "origin", "https://fixture.invalid/test.git"]).await.unwrap();
         run(at, &["branch", "--set-upstream-to=refs/remotes/origin/main"]).await.unwrap();
-        let head = git_line(at, &["rev-parse", "HEAD"]).await.unwrap();
-        assert_eq!(cloud_published_upstream(at).await, Some(("origin/main".into(), head.clone())));
-        assert_eq!(cloud_published_base(at).await, Some(head));
-
-        run(at, &["symbolic-ref", "refs/remotes/origin/main", "refs/heads/local-copy"]).await.unwrap();
-        assert!(cloud_published_upstream(at).await.is_none());
-        assert!(cloud_published_base(at).await.is_none());
+        run(at, &["remote", "set-url", "origin", "https://current.invalid/test.git"]).await.unwrap();
+        let row = crate::store::SessionIndexItem::new(
+            "publication", crate::session::Harness::ClaudeCode, at, at, None, None,
+            "Cloud archive fixture", crate::models::ModelId::new("opus"), None,
+            crate::events::ApprovalPolicy::Auto, false, None,
+        );
+        let work = cloud_archive_work(&row).await.unwrap().work;
+        assert!(work.upstream.is_none());
+        assert_eq!(work.ahead_of_base, Some(1));
+        assert_eq!(work.dirty, 0);
 
         fs::remove_dir_all(&dir).await.ok();
     }

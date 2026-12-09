@@ -791,10 +791,12 @@ export async function deleteMachine(cloud: Cloud, userId: string, id: string, he
 async function retirementStatus(cloud: Cloud, row: RetirementRow | null) {
   if (!row) throw gone();
   if (row.state === "deleted" && row.deletedFor !== "left_on_boat" && !row.providerId && !row.saved) return { retirement: "retired" };
-  if (row.providerId) {
+  // A wake can have no new provider ID yet. The saved machine's ID only applies to a stopped row.
+  const providerId = row.providerId ?? (row.state === "saved" || row.state === "deleted" ? row.saved?.previousProviderId : null);
+  if (providerId) {
     const provider = await reachable(cloud, row);
-    const result = provider && await provider.lookup(row.providerId);
-    if (result?.kind === "unverified") return { retirement: "unverified" };
+    const result = provider && await provider.lookup(providerId);
+    if (result?.kind === "unverified" || (!row.providerId && result?.kind === "managed")) return { retirement: "unverified" };
     if (provider && result?.kind === "absent") {
       if (row.saved && await provider.snapshotState(row.saved.snapshot) !== null) return { retirement: "unverified" };
       const { rowCount } = await pool.query(
