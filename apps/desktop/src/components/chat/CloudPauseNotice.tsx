@@ -3,7 +3,7 @@ import { Check, ChevronLeft, ChevronRight, CircleAlert, Clock, Pause, RotateCw }
 
 import { Button } from "@/components/ui/button";
 import Spinner from "@/components/ui/spinner";
-import { changeCloudPause, ordinaryCloudFailure, type CloudRecoveryStatus, type PausePhase, type PendingCloudReply } from "@/lib/cloudPause";
+import { changeCloudPause, hasCloudReplyPayload, ordinaryCloudFailure, type CloudRecoveryStatus, type PausePhase, type PendingCloudReply } from "@/lib/cloudPause";
 import type { ServerId } from "@/lib/transport";
 import type { CloudMachine } from "@/types/events";
 
@@ -41,7 +41,8 @@ export function CloudPauseNotice({ machine, server, session, pause, reply, saved
     if (item?.id !== selected) setSelected(item?.id);
     previous.current = { id: item?.id, index: position, count: saved.length };
     const lostNavigation = focused.current === "navigation" && last.count > 1 && saved.length <= 1;
-    if (!focused.current || (!removed && !lostNavigation)) return;
+    const lostDetail = focused.current === "detail" && removed;
+    if (!focused.current || (item && !lostDetail && !lostNavigation)) return;
     if (item) heading.current?.focus();
     else {
       focused.current = null;
@@ -51,6 +52,7 @@ export function CloudPauseNotice({ machine, server, session, pause, reply, saved
   if (extended) {
     const time = timeLabel(item);
     const uncertain = item.phase === "unconfirmed";
+    const canAct = uncertain || hasCloudReplyPayload(item);
     const busy = uncertain ? checking === item.id : retrying === item.id;
     const action = uncertain ? busy ? "Checking status…" : "Check status" : busy ? "Retrying…" : "Retry";
     const title = uncertain ? "Delivery unconfirmed" : failureTitle(item);
@@ -59,7 +61,7 @@ export function CloudPauseNotice({ machine, server, session, pause, reply, saved
       setSelected(saved[next].id);
     };
     const act = async () => {
-      if (busy || (!uncertain && sending) || checking || retrying) return;
+      if (!canAct || busy || (!uncertain && sending) || checking || retrying) return;
       setFeedback(undefined);
       if (!uncertain) {
         setRetrying(item.id);
@@ -116,11 +118,11 @@ export function CloudPauseNotice({ machine, server, session, pause, reply, saved
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-muted-foreground">{uncertain ? "We couldn’t confirm whether this message was sent." : "Your message is saved."}</span>
-          <Button size="sm" variant="outline" className="h-[34px]"
+          {canAct && <Button size="sm" variant="outline" className="h-[34px]"
             aria-label={uncertain ? `Check delivery status for ${time.toLowerCase()}` : `Retry ${time.toLowerCase()}`}
             aria-disabled={!!(checking || retrying || (!uncertain && sending))} onClick={() => void act()}>
             {!uncertain && <RotateCw aria-hidden />} {action}
-          </Button>
+          </Button>}
         </div>
         <div role="status" className="sr-only">
           {saved.length > 1 && `Saved message ${position + 1} of ${saved.length}. `}
@@ -140,7 +142,9 @@ export function CloudPauseNotice({ machine, server, session, pause, reply, saved
     line = failureTitle(ordinary);
     detail = "Your draft is still here.";
     icon = <CircleAlert aria-hidden className="size-4" />;
-    action = <Button size="sm" disabled={sending} onClick={() => void retry(ordinary)} aria-label="Retry sending message">{sending ? "Retrying…" : "Retry"}</Button>;
+    if (hasCloudReplyPayload(ordinary)) {
+      action = <Button size="sm" disabled={sending} onClick={() => void retry(ordinary)} aria-label="Retry sending message">{sending ? "Retrying…" : "Retry"}</Button>;
+    }
   } else if (reply?.phase === "waking") {
     line = machine.phase === "saved" ? "Restoring Cloud machine…" : "Waking Cloud machine…";
     detail = "Your message will send when the machine is ready.";

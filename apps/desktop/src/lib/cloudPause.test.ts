@@ -78,6 +78,9 @@ test("an attachment reply uses its stored snapshot even with an empty upload cac
   const cold = await import("./cloudPause");
   const saved = cold.readCloudReply("server-a", "session-a")!;
   expect(saved.id).toBe(reply.id);
+  expect(cold.hasCloudReplyPayload(saved)).toBe(true);
+  expect(cold.hasCloudReplyPayload({ ...saved, attachmentPayload: undefined })).toBeFalsy();
+  expect(cold.hasCloudReplyPayload({ ...saved, attachmentPayload: [null] })).toBe(false);
   expect(await cold.finishCloudReplyAttachments(saved, "server-a")).toEqual(reply.attachmentPayload);
   await expect(cold.finishCloudReplyAttachments({ ...saved, attachmentPayload: undefined }, "server-a")).rejects.toThrow("Couldn’t send your message");
   await expect(cold.finishCloudReplyAttachments({ ...saved, attachmentPayload: [null] }, "server-a")).rejects.toThrow("Couldn’t send your message");

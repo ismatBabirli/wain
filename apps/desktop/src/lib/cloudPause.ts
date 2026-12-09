@@ -200,6 +200,12 @@ export function ordinaryCloudFailure(replies: PendingCloudReply[]) {
   return replies.length === 1 && !reply.detached && reply.phase !== "unconfirmed" ? reply : undefined;
 }
 
+export function hasCloudReplyPayload(reply: PendingCloudReply) {
+  if (!reply.attachments.length) return true;
+  const paths = reply.deliveryAttachments ?? reply.attachmentPayload;
+  return !!paths && paths.length === reply.attachments.length && paths.every((path) => !!path);
+}
+
 export function cloudReplyConfirmation(server: ServerId, session: string) {
   return confirmations.get(replyKey(server, session));
 }

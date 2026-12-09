@@ -2,11 +2,17 @@ package com.wainhq.wain
 
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
 import androidx.test.core.app.ApplicationProvider
 import com.wainhq.wain.model.CloudMachine
 import com.wainhq.wain.model.SessionKey
@@ -58,6 +64,40 @@ class CloudPauseTest {
             rule.runOnIdle {
                 store.saveCloudReply(key, null)
                 store.cloud.machines.remove(machine.id)
+                store.setItem(key, null)
+            }
+        }
+    }
+
+    @Test fun keyboardBrowsingKeepsFocusWhenTheSelectedReplyConfirms() {
+        val store = ApplicationProvider.getApplicationContext<WainApplication>().store
+        val key = SessionKey("pause-proof", UUID.randomUUID().toString())
+        val replies = List(3) { index ->
+            CloudReply(UUID.randomUUID().toString(), "Saved proof reply $index", CloudReplyPhase.Unconfirmed,
+                createdAt = 1_765_000_000_000L + index * 60_000)
+        }
+        rule.setContent { WainTheme { CompositionLocalProvider(LocalStore provides store) { ReplyDock(key) } } }
+        try {
+            rule.runOnIdle {
+                store.setItem(key, SessionItem(key.id, harness = "claude", status = "idle"))
+                store.drafts[key] = "Unrelated composer draft"
+                replies.forEach { store.recordCloudReplyFailure(key, it) }
+            }
+            val newer = rule.onNode(hasContentDescription("Newer saved message"))
+            newer.performSemanticsAction(SemanticsActions.RequestFocus)
+            newer.assertIsFocused()
+            newer.performKeyInput { pressKey(Key.Enter) }
+            rule.onNode(hasText("Saved message 2 of 3")).assertExists()
+            rule.onNode(hasText(replies[1].text)).assertExists()
+            rule.runOnIdle { store.confirmCloudReplyFailure(key, replies[1].id) }
+            rule.onNode(hasText("Saved message 2 of 2")).assertExists()
+            rule.onNode(hasText(replies[2].text)).assertExists()
+            newer.assertIsFocused()
+            rule.runOnIdle { check(store.drafts[key] == "Unrelated composer draft") }
+        } finally {
+            rule.runOnIdle {
+                replies.forEach { store.resolveCloudReplyFailure(key, it.id) }
+                store.drafts.remove(key)
                 store.setItem(key, null)
             }
         }

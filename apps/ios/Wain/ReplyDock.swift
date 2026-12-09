@@ -537,11 +537,11 @@ private struct CloudSavedReplyCard: View {
             }
             guard let selected, !new.contains(selected) else {
                 if selected == nil { selected = new.first }
-                if old.count > 1, new.count == 1 { focusHeading(fromNavigation: true) }
+                if old.count > 1, new.count == 1 { focusHeading(navigationRemoved: true, selectionRemoved: false) }
                 return
             }
             self.selected = new[min(old.firstIndex(of: selected) ?? 0, new.count - 1)]
-            focusHeading()
+            focusHeading(navigationRemoved: old.count > 1 && new.count == 1, selectionRemoved: true)
         }
         .onChange(of: confirmation?.id) {
             guard let confirmation, !replies.isEmpty else { return }
@@ -551,8 +551,6 @@ private struct CloudSavedReplyCard: View {
 
     private func contents(_ reply: CloudReply, _ position: Int) -> some View {
         let uncertain = reply.phase == .unconfirmed
-        let title = uncertain ? "Delivery unconfirmed" :
-            reply.phase == .wakeFailed ? "Couldn’t wake the Cloud machine" : "Couldn’t send your message"
         return VStack(alignment: .leading, spacing: 8) {
             if replies.count > 1 {
                 ViewThatFits(in: .horizontal) {
@@ -561,7 +559,7 @@ private struct CloudSavedReplyCard: View {
                 }
             }
             Label {
-                Text(title)
+                Text(title(reply))
             } icon: {
                 Image(systemName: uncertain ? "clock" : "exclamationmark.circle")
                     .foregroundStyle(uncertain ? Theme.accent : Theme.destructive).accessibilityHidden(true)
@@ -584,9 +582,21 @@ private struct CloudSavedReplyCard: View {
         .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Theme.border))
     }
 
-    private func focusHeading(fromNavigation: Bool = false) {
-        if let keyboardFocus, !fromNavigation || keyboardFocus == .older || keyboardFocus == .newer { self.keyboardFocus = .heading }
-        if let voiceFocus, !fromNavigation || voiceFocus == .older || voiceFocus == .newer { self.voiceFocus = .heading }
+    private func focusHeading(navigationRemoved: Bool, selectionRemoved: Bool) {
+        func needsFocus(_ control: Control?) -> Bool {
+            switch control {
+            case .older, .newer: return navigationRemoved
+            case .action, .heading: return selectionRemoved
+            case nil: return false
+            }
+        }
+        if needsFocus(keyboardFocus) { keyboardFocus = .heading }
+        if needsFocus(voiceFocus) { voiceFocus = .heading }
+    }
+
+    private func title(_ reply: CloudReply) -> String {
+        if reply.phase == .unconfirmed { return "Delivery unconfirmed" }
+        return reply.phase == .wakeFailed ? "Couldn’t wake the Cloud machine" : "Couldn’t send your message"
     }
 
     private func count(_ position: Int) -> some View {
@@ -605,7 +615,8 @@ private struct CloudSavedReplyCard: View {
         return Button {
             guard available else { return }
             selected = replies[next].id
-            AccessibilityNotification.Announcement("Saved message \(next + 1) of \(replies.count). \(replies[next].timeLabel)").post()
+            let reply = replies[next]
+            AccessibilityNotification.Announcement("Saved message \(next + 1) of \(replies.count). \(title(reply)). \(reply.timeLabel)").post()
         } label: {
             controlLabel {
                 HStack(spacing: 5) {

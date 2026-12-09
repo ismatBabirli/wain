@@ -218,7 +218,7 @@ import CloudSettleDialog from "@/components/CloudSettleDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { bindCloudReplyAttachments, bindCloudReplyDelivery, checkCloudReply, cloudReplyConfirmation, confirmCloudReply, failedCloudReplies, finishCloudReplyAttachments, isCloudReplyInFlight, matchesCloudReply, ordinaryCloudFailure, readCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, watchCloudReplyQueues, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
+import { bindCloudReplyAttachments, bindCloudReplyDelivery, checkCloudReply, cloudReplyConfirmation, confirmCloudReply, failedCloudReplies, finishCloudReplyAttachments, hasCloudReplyPayload, isCloudReplyInFlight, matchesCloudReply, ordinaryCloudFailure, readCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, watchCloudReplyQueues, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -570,8 +570,9 @@ function App() {
       if (isCloudReplyInFlight(pending?.phase)) return;
       const failures = failedCloudReplies(activeServer, session);
       const ordinary = ordinaryCloudFailure(failures);
-      const original = retry ? failures.find((entry) => entry.id === retry.id && entry.phase !== "unconfirmed")
+      const candidate = retry ? failures.find((entry) => entry.id === retry.id && entry.phase !== "unconfirmed")
         : ordinary && matchesCloudReply(ordinary, message, attachments) ? ordinary : undefined;
+      const original = candidate && hasCloudReplyPayload(candidate) ? candidate : undefined;
       if (retry && !original) return;
       const composerSubmission = !retry || retry.id === ordinary?.id;
       let reply: PendingCloudReply = {
@@ -605,7 +606,9 @@ function App() {
       };
       try {
         // Keep a draft from an interrupted launch when a new message replaces it in the composer.
-        if (pending && pending.phase !== "sent" && !isCloudReplyInFlight(pending.phase)) {
+        const resubmittingUncapturedDraft = pending?.phase === "send_failed" && pending.attempted === false &&
+          !hasCloudReplyPayload(pending) && matchesCloudReply(pending, message, attachments);
+        if (pending && pending.phase !== "sent" && !isCloudReplyInFlight(pending.phase) && !resubmittingUncapturedDraft) {
           updateFailedCloudReply(activeServer, session, pending.id, pending);
         }
         stage("sending");
@@ -618,7 +621,11 @@ function App() {
           reply = { ...reply, attachmentPayload: await bindCloudReplyAttachments(scope, attachments) };
           stage("sending");
         } catch {
-          stage("send_failed");
+          if (ownsActive()) {
+            // The composer still owns the draft because no immutable payload was captured.
+            writeCloudReply(activeServer, session, { ...reply, phase: "send_failed" });
+            cloudReplyChanged((n) => n + 1);
+          }
           return;
         }
       }

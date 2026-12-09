@@ -397,7 +397,7 @@ private fun CloudSavedReplyCard(
         } else {
             val removed = selected != null && selected !in ids
             val navigationRemoved = previous.size > 1 && ids.size == 1 && (focused == "Older" || focused == "Newer")
-            if (navigationRemoved || (removed && focused != null)) headingFocus.requestFocus()
+            if (navigationRemoved || (removed && (focused == "action" || focused == "heading"))) headingFocus.requestFocus()
         }
         selected = reply?.id
         previous = ids
