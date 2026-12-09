@@ -3,6 +3,7 @@ package com.wainhq.wain.ui
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,13 +34,16 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -408,6 +413,13 @@ private fun CloudSavedReplyCard(
     val trackFocus: (String, Boolean) -> Unit = { control, hasFocus ->
         if (hasFocus) focused = control else if (focused == control) focused = null
     }
+    if (confirmation != null) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Check, null, Modifier.size(16.dp), tint = Wain.add)
+            Text("${cloudReplyTime(confirmation)} sent.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+        }
+    }
     Column(Modifier.padding(horizontal = 12.dp).fillMaxWidth()
         .clip(RoundedCornerShape(13.dp)).background(Wain.card).border(1.dp, Wain.border, RoundedCornerShape(13.dp)).padding(11.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -415,18 +427,19 @@ private fun CloudSavedReplyCard(
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                 itemVerticalAlignment = Alignment.CenterVertically) {
                 Text("Saved message ${position + 1} of ${replies.size}",
-                    Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Wain.Font.footnote)
-                Row {
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = Wain.Font.footnote.copy(fontWeight = FontWeight.SemiBold))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("Older" to (position - 1), "Newer" to (position + 1)).forEach { (label, next) ->
                         val available = next in replies.indices
-                        TextButton(onClick = { if (available) selected = replies[next].id },
+                        SavedReplyButton(onClick = { if (available) selected = replies[next].id },
                             modifier = Modifier.heightIn(min = 48.dp).onFocusChanged { trackFocus(label, it.hasFocus) }
                                 .alpha(if (available) 1f else 0.5f).semantics {
                                     contentDescription = "$label saved message"
                                     if (!available) disabled()
                                 }) {
                             if (label == "Older") Icon(Icons.Filled.ChevronLeft, null, Modifier.size(16.dp))
-                            Text(label)
+                            Text(label, style = Wain.Font.footnote.copy(fontWeight = FontWeight.SemiBold))
                             if (label == "Newer") Icon(Icons.Filled.ChevronRight, null, Modifier.size(16.dp))
                         }
                     }
@@ -434,31 +447,32 @@ private fun CloudSavedReplyCard(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(if (uncertain) Icons.Filled.Schedule else Icons.Filled.ErrorOutline, null, Modifier.size(18.dp), tint = Wain.secondary)
+            Icon(if (uncertain) Icons.Filled.Schedule else Icons.Filled.ErrorOutline, null, Modifier.size(18.dp),
+                tint = if (uncertain) Wain.mark else Wain.destructive)
             Text(title, Modifier.focusRequester(headingFocus).onFocusChanged { trackFocus("heading", it.hasFocus) }
                 .focusable().semantics { heading(); liveRegion = LiveRegionMode.Polite },
                 style = Wain.Font.body.copy(fontWeight = FontWeight.SemiBold))
         }
         Text(time, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Wain.Font.footnote.copy(color = Wain.secondary))
+        Text(if (uncertain) "We couldn’t confirm whether this message was sent." else "Your message is saved.",
+            style = Wain.Font.footnote.copy(color = Wain.secondary))
         SelectionContainer {
             Column(Modifier.fillMaxWidth().heightIn(max = 108.dp)
-                .border(1.dp, Wain.border, RoundedCornerShape(8.dp)).verticalScroll(rememberScrollState()).padding(8.dp),
+                .background(Wain.well, RoundedCornerShape(8.dp)).border(1.dp, Wain.border, RoundedCornerShape(8.dp))
+                .verticalScroll(rememberScrollState()).padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(reply.text, style = Wain.Font.body)
                 reply.attachments.forEach { path -> Text(path.substringAfterLast('/'), style = Wain.Font.footnote) }
             }
         }
-        val caption = if (uncertain) "We couldn’t confirm whether this message was sent." else "Your message is saved."
         val label = if (uncertain) {
             if (checking == reply.id) "Checking status…" else "Check status"
         } else {
             if (sending && sendingId == reply.id) "Retrying…" else "Retry"
         }
         val unavailable = checking != null || (!uncertain && sending)
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
-            Text(caption, style = Wain.Font.footnote.copy(color = Wain.secondary))
-            TextButton(onClick = {
-                if (unavailable) return@TextButton
+        SavedReplyButton(onClick = {
+                if (unavailable) return@SavedReplyButton
                 if (!uncertain) {
                     retry(reply)
                 } else {
@@ -478,15 +492,21 @@ private fun CloudSavedReplyCard(
             }, modifier = Modifier.heightIn(min = 48.dp).onFocusChanged { trackFocus("action", it.hasFocus) }.semantics {
                 contentDescription = (if (uncertain) "Check delivery status for " else "Retry ") + time.lowercase()
                 if (unavailable) disabled()
-            }) { Text(label) }
+            }) {
+            if (!uncertain) Icon(Icons.Filled.Refresh, null, Modifier.size(16.dp).padding(end = 2.dp))
+            Text(label, style = Wain.Font.footnote.copy(fontWeight = FontWeight.SemiBold))
         }
         feedback?.takeIf { it.first == reply.id }?.let {
             Text(it.second, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Wain.Font.footnote)
         }
-        if (confirmation != null) {
-            Text("${cloudReplyTime(confirmation)} sent.", Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Wain.Font.footnote)
-        }
     }
+}
+
+@Composable
+private fun SavedReplyButton(onClick: () -> Unit, modifier: Modifier, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
+    OutlinedButton(onClick = onClick, modifier = modifier, shape = RoundedCornerShape(8.dp),
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = Wain.raised, contentColor = Wain.text),
+        border = BorderStroke(1.dp, Wain.border), contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp), content = content)
 }
 
 private fun cloudReplyTime(reply: CloudReply): String = reply.createdAt?.let {

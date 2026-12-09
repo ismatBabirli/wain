@@ -516,7 +516,17 @@ private struct CloudSavedReplyCard: View {
         let position = ids.firstIndex(of: selected ?? "") ?? 0
         Group {
             if let reply = replies.first(where: { $0.id == selected }) ?? replies.first {
-                contents(reply, position)
+                VStack(alignment: .leading, spacing: 8) {
+                    if let confirmation {
+                        Label {
+                            Text("\(confirmation.timeLabel) sent.").foregroundStyle(Theme.secondary)
+                        } icon: {
+                            Image(systemName: "checkmark").foregroundStyle(Theme.add).accessibilityHidden(true)
+                        }
+                        .font(Theme.Font.footnote)
+                    }
+                    contents(reply, position)
+                }
             }
         }
         .onChange(of: ids, initial: true) { old, new in
@@ -550,23 +560,23 @@ private struct CloudSavedReplyCard: View {
                     VStack(alignment: .leading, spacing: 0) { count(position); navigation(position) }
                 }
             }
-            Label(title, systemImage: uncertain ? "clock" : "exclamationmark.circle")
-                .font(Theme.Font.headline).accessibilityAddTraits(.isHeader)
-                .focusable().focused($keyboardFocus, equals: .heading).accessibilityFocused($voiceFocus, equals: .heading)
+            Label {
+                Text(title)
+            } icon: {
+                Image(systemName: uncertain ? "clock" : "exclamationmark.circle")
+                    .foregroundStyle(uncertain ? Theme.accent : Theme.destructive).accessibilityHidden(true)
+            }
+            .font(Theme.Font.headline).accessibilityAddTraits(.isHeader)
+            .focusable().focused($keyboardFocus, equals: .heading).accessibilityFocused($voiceFocus, equals: .heading)
             Text(reply.timeLabel).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+            status(uncertain)
             ViewThatFits(in: .vertical) {
                 detail(reply).fixedSize(horizontal: false, vertical: true)
                 ScrollView { detail(reply) }.frame(maxHeight: 112)
             }.frame(maxHeight: 112)
-            ViewThatFits(in: .horizontal) {
-                HStack { status(uncertain); Spacer(minLength: 8); action(reply, uncertain) }
-                VStack(alignment: .leading, spacing: 0) { status(uncertain); action(reply, uncertain) }
-            }
+            action(reply, uncertain)
             if let feedback, feedback.id == reply.id {
                 Text(feedback.message).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
-            }
-            if let confirmation {
-                Text("\(confirmation.timeLabel) sent.").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
             }
         }
         .padding(11).frame(maxWidth: .infinity, alignment: .leading)
@@ -580,7 +590,7 @@ private struct CloudSavedReplyCard: View {
     }
 
     private func count(_ position: Int) -> some View {
-        Text("Saved message \(position + 1) of \(replies.count)").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+        Text("Saved message \(position + 1) of \(replies.count)").font(Theme.Font.footnote).fontWeight(.semibold)
     }
 
     private func navigation(_ position: Int) -> some View {
@@ -597,9 +607,15 @@ private struct CloudSavedReplyCard: View {
             selected = replies[next].id
             AccessibilityNotification.Announcement("Saved message \(next + 1) of \(replies.count). \(replies[next].timeLabel)").post()
         } label: {
-            Label(label, systemImage: icon).font(Theme.Font.footnote).frame(minWidth: 44, minHeight: 44)
+            controlLabel {
+                HStack(spacing: 5) {
+                    if control == .older { Image(systemName: icon).accessibilityHidden(true) }
+                    Text(label)
+                    if control == .newer { Image(systemName: icon).accessibilityHidden(true) }
+                }
+            }
         }
-        .buttonStyle(.borderless).opacity(available ? 1 : 0.5)
+        .buttonStyle(.plain).opacity(available ? 1 : 0.5)
         .accessibilityLabel("\(label) saved message").accessibilityValue(available ? "" : "Unavailable")
         .focused($keyboardFocus, equals: control).accessibilityFocused($voiceFocus, equals: control)
     }
@@ -612,7 +628,8 @@ private struct CloudSavedReplyCard: View {
             }
         }
         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8).background(Theme.border.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+        .padding(8).background(Theme.well, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border))
     }
 
     private func status(_ uncertain: Bool) -> some View {
@@ -645,12 +662,22 @@ private struct CloudSavedReplyCard: View {
                 if selected == reply.id { AccessibilityNotification.Announcement(line).post() }
             }
         } label: {
-            Text(label).frame(minWidth: 44, minHeight: 44)
+            controlLabel {
+                if uncertain { Text(label) }
+                else { Label(label, systemImage: "arrow.clockwise") }
+            }
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
         .accessibilityLabel((uncertain ? "Check delivery status for " : "Retry ") + reply.timeLabel.lowercased())
         .accessibilityValue(checking == reply.id || (sending && sendingId == reply.id) ? label : "")
         .focused($keyboardFocus, equals: .action).accessibilityFocused($voiceFocus, equals: .action)
+    }
+
+    private func controlLabel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content().font(Theme.Font.footnote).fontWeight(.semibold).foregroundStyle(Theme.text)
+            .padding(.horizontal, 11).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).strokeBorder(Theme.border))
     }
 }
 

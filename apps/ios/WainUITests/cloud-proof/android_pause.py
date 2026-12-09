@@ -78,6 +78,15 @@ check(uncertain, "the uncertain text disappeared")
 tap("Check delivery status for message from")
 check("Delivery still unconfirmed. Your message is saved.", "read-only status check did not preserve uncertainty")
 shot("saved-message-unconfirmed")
+for _ in range(14):
+    adb("shell", "input", "keyevent", "KEYCODE_TAB")
+    if any(n.get("focused") == "true" and "Newer saved message" in label(n) for n in nodes()):
+        adb("shell", "input", "keyevent", "KEYCODE_ENTER")
+        check("Saved message 2 of 2", "the focused Newer control did not respond to Enter")
+        tap("Older saved message")
+        break
+else:
+    fail("the keyboard did not reach Newer saved message")
 scale = adb("shell", "settings", "get", "system", "font_scale").strip()
 try:
     adb("shell", "settings", "put", "system", "font_scale", "1.5")
