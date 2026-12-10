@@ -156,6 +156,27 @@ describe("inheritGroupPrefs", () => {
     }
   });
 
+  it("breaks label ties by UTF-8 bytes, not UTF-16 code units", () => {
+    const at = "2026-02-01T00:00:00.000Z";
+    const flask = checkout("/code/wain", { remote: REMOTE, displayName: "🧪", labelAt: at });
+    const fullwidth = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, displayName: "Ｚ", labelAt: at });
+    for (const sibs of [[flask, fullwidth], [fullwidth, flask]]) {
+      expect(inheritGroupPrefs(sibs)[0].displayName).toBe("🧪");
+    }
+  });
+
+  it("ranks stamps by instant and ignores malformed ones", () => {
+    const malformed = checkout("/code/wain", { remote: REMOTE, displayName: "Stale", labelAt: "garbage", collapsed: true, collapsedAt: "garbage" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, displayName: "Fresh", labelAt: "2026-01-01T00:00:00Z", collapsedAt: "2026-01-01T01:00:00Z" });
+    const [first] = inheritGroupPrefs([malformed, valid]);
+    expect(first.displayName).toBe("Fresh");
+    expect(first.collapsed).toBeUndefined();
+    // Older offset-formatted collapse loses to a newer UTC expansion.
+    const offset = checkout("/code/wain", { remote: REMOTE, collapsed: true, collapsedAt: "2026-01-01T05:30:00+05:00" });
+    const expanded = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, collapsedAt: "2026-01-01T01:00:00Z" });
+    expect(inheritGroupPrefs([offset, expanded])[0].collapsed).toBeUndefined();
+  });
+
   it("leaves an unrenamed, expanded project as it was", () => {
     expect(inheritGroupPrefs([here])[0]).toBe(here);
     expect(displayNameOf(here)).toBe("wain");

@@ -1954,6 +1954,12 @@ export default function Sidebar({
               group.kind === "drafts"
                 ? 0
                 : group.rows.filter((r) => askingSessions.has(r.item.sessionId)).length;
+            const unread =
+              group.kind === "drafts"
+                ? 0
+                : group.rows.filter(
+                    (r) => (statusBySession[r.item.sessionId] ?? r.item.status) === "completed",
+                  ).length;
             const total = group.kind === "drafts" ? group.drafts.length : group.rows.length;
 
             const heading =
@@ -2003,6 +2009,7 @@ export default function Sidebar({
                     groupKey={gkey ?? undefined}
                     collapsed={folded || undefined}
                     waiting={waiting}
+                    unread={unread}
                     total={total}
                     onToggleCollapse={
                       underProject && gkey
@@ -2838,6 +2845,7 @@ function HeadingRow({
   groupKey,
   collapsed = false,
   waiting = 0,
+  unread = 0,
   total = 0,
   onToggleCollapse,
   onRename,
@@ -2862,6 +2870,9 @@ function HeadingRow({
   /// Rows in the group held behind a question, said on a collapsed header so
   /// work needing the reader stays findable while its group is shut.
   waiting?: number;
+  /// Rows finished unread inside a collapsed group, said on its header for
+  /// the same reason `waiting` is.
+  unread?: number;
   total?: number;
   onToggleCollapse?: () => void;
   onRename?: (name: string | null) => void;
@@ -2987,7 +2998,13 @@ function HeadingRow({
               {waiting} waiting
             </span>
           )}
-          {collapsed && waiting === 0 && total > 0 && (
+          {collapsed && unread > 0 && (
+            <span className="ml-2 flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span aria-hidden className="size-2 rounded-full bg-accent-add" />
+              {unread} unread
+            </span>
+          )}
+          {collapsed && waiting === 0 && unread === 0 && total > 0 && (
             <span className="ml-2 shrink-0 text-[11px] text-muted-foreground/70">
               {total} {total === 1 ? "task" : "tasks"}
             </span>

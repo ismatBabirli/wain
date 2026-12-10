@@ -262,13 +262,14 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                     if (left <= 0 && !folded) return@forEachIndexed
                     if (r > 0) item("gap-$r") { Spacer(Modifier.height(16.dp)) }
                     val waiting = run.rows.count { store.isAsking(it.key) }
+                    val unread = run.rows.count { it.item.status == "completed" }
                     if (dragTarget == run.key && dragKey != null && !dragAfter) item("insert-before-${run.key}") {
                         Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp).height(2.dp).background(Wain.accent))
                     }
                     if (run.key == "pinned") item("pinned") {
                         Text("Pinned", Modifier.padding(start = 22.dp, bottom = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
                     } else item("head-${run.key}") {
-                        ProjectHeader(run, folded, waiting,
+                        ProjectHeader(run, folded, waiting, unread = unread,
                             dragging = dragKey == run.key, dragDy = dragDy,
                             onToggle = { scope.launch { store.setProjectCollapsed(run.key, !run.collapsed) } },
                             onRename = { renameText = run.label; renaming = run },
@@ -368,6 +369,7 @@ private fun ProjectHeader(
     run: ProjectRun,
     folded: Boolean,
     waiting: Int,
+    unread: Int = 0,
     dragging: Boolean,
     dragDy: Float,
     onToggle: () -> Unit,
@@ -406,7 +408,11 @@ private fun ProjectHeader(
             if (folded && waiting > 0) {
                 Box(Modifier.size(8.dp).clip(CircleShape).background(Wain.accent))
                 Text("$waiting waiting", style = Wain.Font.footnote.copy(color = Wain.tertiary))
-            } else if (folded && run.rows.isNotEmpty()) {
+            }
+            if (folded && unread > 0) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(Wain.add))
+                Text("$unread unread", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+            } else if (folded && waiting == 0 && run.rows.isNotEmpty()) {
                 Text(if (run.rows.size == 1) "1 task" else "${run.rows.size} tasks", style = Wain.Font.footnote.copy(color = Wain.tertiary))
             }
             Spacer(Modifier.weight(1f))

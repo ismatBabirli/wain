@@ -112,6 +112,18 @@ export function soleServer(checkouts: Project[]): ServerId | null {
 /// one was made, else the folder name it attached under.
 export const displayNameOf = (project: Project): string => project.displayName ?? project.name;
 
+/// UTF-8 byte order, the server's tie-break (#453 review): JS string order
+/// is UTF-16 code units, which disagrees on astral characters.
+export function byteCompare(a: string, b: string): number {
+  const ea = new TextEncoder().encode(a);
+  const eb = new TextEncoder().encode(b);
+  const n = Math.min(ea.length, eb.length);
+  for (let i = 0; i < n; i++) {
+    if (ea[i] !== eb[i]) return ea[i] - eb[i];
+  }
+  return ea.length - eb.length;
+}
+
 /// One revision for a whole group action (#453 review): now, advanced past
 /// every stamp this group already carries, so all checkouts the write fans
 /// out to stamp the same revision and no host's clock can let an older
@@ -147,14 +159,20 @@ export function inheritGroupPrefs(projects: Project[]): Project[] {
   }
   // Newest stamp wins; equal stamps break on the payload, as the server's
   // tie-break does, so checkout order cannot flip the displayed value.
+  // Stamps rank by instant, not string: an offset-formatted or malformed
+  // stamp from an older build must not outrank a valid UTC one.
   const newest = <T,>(sibs: Project[], atOf: (p: Project) => string | undefined, payloadOf: (p: Project) => T, payloadGt: (a: T, b: T) => boolean) => {
     let best: Project | undefined;
+    let bestMs = NaN;
     for (const s of sibs) {
       const at = atOf(s);
       if (!at) continue;
-      if (!best) { best = s; continue; }
-      const bestAt = atOf(best)!;
-      if (at > bestAt || (at === bestAt && payloadGt(payloadOf(s), payloadOf(best)))) best = s;
+      const ms = Date.parse(at);
+      if (Number.isNaN(ms)) continue;
+      if (!best || ms > bestMs || (ms === bestMs && payloadGt(payloadOf(s), payloadOf(best)))) {
+        best = s;
+        bestMs = ms;
+      }
     }
     return best;
   };
@@ -162,7 +180,7 @@ export function inheritGroupPrefs(projects: Project[]): Project[] {
   for (const [key, sibs] of byKey) {
     const reachable = sibs.filter((s) => serverConnected(serverOfPath(s.path)));
     const pool = reachable.length ? reachable : sibs;
-    const labelWinner = newest(sibs, (s) => s.labelAt, (s) => s.displayName ?? "", (a, b) => a > b);
+    const labelWinner = newest(sibs, (s) => s.labelAt, (s) => s.displayName ?? "", (a, b) => byteCompare(a, b) > 0);
     const collapsedWinner = newest(sibs, (s) => s.collapsedAt, (s) => (s.collapsed === undefined ? 0 : s.collapsed ? 2 : 1), (a, b) => a > b);
     settled.set(key, {
       displayName: labelWinner

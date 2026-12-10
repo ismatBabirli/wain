@@ -174,7 +174,19 @@ fn with_remotes(projects: Vec<Project>) -> Vec<Project> {
     let remotes = REMOTES.lock().unwrap_or_else(|e| e.into_inner());
     projects
         .into_iter()
-        .map(|project| Project { remote: remotes.get(&project.path).cloned().flatten(), ..project })
+        .map(|project| {
+            // Replies carry canonical UTC stamps or none (#453 review): a
+            // malformed or offset-formatted stamp saved by an older build
+            // must not outrank a valid one in a client's raw ranking.
+            let label_at = project.label_at.as_deref().and_then(canonical_stamp);
+            let collapsed_at = project.collapsed_at.as_deref().and_then(canonical_stamp);
+            Project {
+                remote: remotes.get(&project.path).cloned().flatten(),
+                label_at,
+                collapsed_at,
+                ..project
+            }
+        })
         .collect()
 }
 
@@ -738,6 +750,16 @@ mod tests {
         let list = with_remotes(vec![filed("/remotes-a", None), filed("/remotes-b", None)]);
         assert_eq!(list[0].remote.as_deref(), Some("github.com/x/y"));
         assert_eq!(list[1].remote, None);
+    }
+
+    #[test]
+    fn a_list_canonicalizes_saved_stamps_and_drops_malformed_ones() {
+        let mut offset = filed("/remotes-a", None);
+        offset.label_at = Some("2026-12-01T05:00:00+05:00".into());
+        offset.collapsed_at = Some("garbage".into());
+        let list = with_remotes(vec![offset]);
+        assert_eq!(list[0].label_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
+        assert_eq!(list[0].collapsed_at, None);
     }
 
     #[test]

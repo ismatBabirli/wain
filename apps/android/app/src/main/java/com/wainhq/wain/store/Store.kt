@@ -916,6 +916,18 @@ class Store(private val context: Context) {
         projects.entries.filter { servers == null || it.key in servers }
             .flatMap { (s, list) -> list.map { s to it } }.filter { (s, p) -> keyOf(p, s) == key }
 
+    /** UTF-8 byte order, the server's tie-break (#453 review): JVM string
+     * order is UTF-16 code units, which disagrees on astral characters. */
+    private fun byteCompare(a: String?, b: String?): Int {
+        val ea = (a ?: "").toByteArray(Charsets.UTF_8)
+        val eb = (b ?: "").toByteArray(Charsets.UTF_8)
+        for (i in 0 until minOf(ea.size, eb.size)) {
+            val d = (ea[i].toInt() and 0xFF) - (eb[i].toInt() and 0xFF)
+            if (d != 0) return d
+        }
+        return ea.size - eb.size
+    }
+
     /** The group a session belongs to, label and collapsed state inherited across checkouts. */
     private fun groupOf(e: Entry): GroupInfo {
         val path = e.item.projectPath
@@ -930,10 +942,15 @@ class Store(private val context: Context) {
         val pool = sibs.filter { serverState[it.first] == ConnState.Connected }
         val authority = pool.ifEmpty { sibs }
         // Each field's newest write wins, clear included (#453 review).
-        val labelWinner = sibs.map { it.second }.filter { it.labelAt != null }
-            .maxWithOrNull(compareBy({ it.labelAt ?: "" }, { it.displayName ?: "" }))
-        val collapsedWinner = sibs.map { it.second }.filter { it.collapsedAt != null }
-            .maxWithOrNull(compareBy({ it.collapsedAt ?: "" }, { it.collapsed }))
+        // Ranked by instant with bytewise payload ties (#453 review): a
+        // malformed or offset stamp must not outrank a valid UTC one.
+        fun stamped(at: (Project) -> String?): List<Pair<Project, Instant>> =
+            sibs.map { it.second }.mapNotNull { p -> at(p)?.let { s -> runCatching { Instant.parse(s) }.getOrNull()?.let { p to it } } }
+        val labelWinner = stamped({ it.labelAt }).maxWithOrNull { a, b ->
+            val c = a.second.compareTo(b.second)
+            if (c != 0) c else byteCompare(a.first.displayName, b.first.displayName)
+        }?.first
+        val collapsedWinner = stamped({ it.collapsedAt }).maxWithOrNull(compareBy<Pair<Project, Instant>>({ it.second }, { it.first.collapsed }))?.first
         val own = if (serverState[e.key.server] == ConnState.Connected) p.displayName else null
         val label = labelWinner?.let { it.displayName ?: it.name }
             ?: own ?: authority.firstNotNullOfOrNull { it.second.displayName }

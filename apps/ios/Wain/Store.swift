@@ -1248,11 +1248,25 @@ final class Store {
         let authority = (pool.isEmpty ? sibs : pool)
         // Each field's newest write wins, clear included (#453 review); the
         // connected-first rule only breaks writes predating the stamps.
-        let labelWinner = sibs.map(\.project).filter { $0.labelAt != nil }.max(by: { ($0.labelAt ?? "", $0.displayName ?? "") < ($1.labelAt ?? "", $1.displayName ?? "") })
-        let collapsedWinner = sibs.map(\.project).filter { $0.collapsedAt != nil }.max(by: { a, b in
-            let (ta, tb) = (a.collapsedAt ?? "", b.collapsedAt ?? "")
-            return ta != tb ? ta < tb : !(a.collapsed ?? false) && (b.collapsed ?? false)
-        })
+        // Ranked by instant with bytewise payload ties (#453 review): a
+        // malformed or offset-formatted stamp must not outrank a valid UTC
+        // one, and equal stamps resolve as the server resolves them.
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func labelLess(_ a: String?, _ b: String?) -> Bool {
+            let ea = [UInt8]((a ?? "").utf8), eb = [UInt8]((b ?? "").utf8)
+            for i in 0..<min(ea.count, eb.count) where ea[i] != eb[i] { return ea[i] < eb[i] }
+            return ea.count < eb.count
+        }
+        func stamped(_ at: (Project) -> String?) -> [(project: Project, date: Date)] {
+            sibs.map(\.project).compactMap { p in at(p).flatMap { fmt.date(from: $0) }.map { (p, $0) } }
+        }
+        let labelWinner = stamped(\.labelAt).max(by: { a, b in
+            a.date != b.date ? a.date < b.date : labelLess(a.project.displayName, b.project.displayName)
+        })?.project
+        let collapsedWinner = stamped(\.collapsedAt).max(by: { a, b in
+            a.date != b.date ? a.date < b.date : !(a.project.collapsed ?? false) && (b.project.collapsed ?? false)
+        })?.project
         let connected = serverState[e.key.server] == .connected
         let label = labelWinner.map { $0.displayName ?? $0.name }
             ?? (connected ? p.displayName : nil)
