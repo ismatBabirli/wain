@@ -276,6 +276,12 @@ impl Mapper {
                 self.gen_ms = 0;
                 self.last_msg_ts = None;
                 self.tool_starts.clear();
+                // Unconditional: a run with no timestamped message never
+                // drains spans above, and leftovers would subtract from the
+                // next run's first span.
+                self.tool_spans.clear();
+                self.retry_spans.clear();
+                self.retry_from = None;
                 let usage = summed.map(|mut u| {
                     u.context_window = window;
                     u.api_duration_ms = api_duration_ms;
@@ -404,8 +410,23 @@ impl Mapper {
                 attempt,
                 max_attempts,
                 error_message,
+                delay_ms,
             } => {
-                self.retry_from.get_or_insert_with(std::time::Instant::now);
+                // Pi reports the backoff itself (`delayMs`): window it exactly
+                // rather than closing at `auto_retry_end`, which arrives only
+                // when the recovered message finishes and would swallow the
+                // recovery call into the wait.
+                match delay_ms {
+                    Some(ms) => {
+                        let at = std::time::Instant::now();
+                        if let Some(end) = at.checked_add(std::time::Duration::from_millis(ms)) {
+                            self.retry_spans.push((at, end));
+                        }
+                    }
+                    None => {
+                        self.retry_from.get_or_insert_with(std::time::Instant::now);
+                    }
+                }
                 vec![self.event(AgentEventPayload::ApiRetry {
                 // Defaulted rather than dropped: the indicator's whole message
                 // is "attempt N of M", so a retry that arrives without them
@@ -526,6 +547,8 @@ impl Mapper {
             self.close_retry();
             if let Some(last) = self.last_msg_ts {
                 self.gen_ms += t.saturating_sub(last).saturating_sub(self.excluded_ms());
+            } else {
+                self.excluded_ms();
             }
             self.last_msg_ts = Some(t);
         }

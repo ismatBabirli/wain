@@ -59,7 +59,8 @@ impl CodexEvent {
             Self::Delta(d) => d.thread_id.as_deref(),
             Self::TokenUsage(u) => u.thread_id.as_deref(),
             Self::PlanUpdated(p) => p.thread_id.as_deref(),
-            Self::Error(_) | Self::Ignored | Self::Unknown => None,
+            Self::Error(e) => e.thread_id.as_deref(),
+            Self::Ignored | Self::Unknown => None,
         }
     }
 }
@@ -443,6 +444,12 @@ pub struct ErrorNotification {
     /// this a retry notice rather than a failure.
     #[serde(default)]
     pub will_retry: bool,
+    /// Whose retry this is. Without it a child's backoff opens the measured
+    /// thread's window.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
 /// The model's own plan for the turn, rewritten each time it changes.

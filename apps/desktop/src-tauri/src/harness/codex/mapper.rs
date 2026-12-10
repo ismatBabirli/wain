@@ -283,10 +283,12 @@ impl Mapper {
                     .insert(id.to_string(), std::time::Instant::now());
             }
         }
-        if matches!(
-            &started.item,
-            ThreadItem::AgentMessage { .. } | ThreadItem::Reasoning { .. }
-        ) {
+        if self.current.is_none()
+            && matches!(
+                &started.item,
+                ThreadItem::AgentMessage { .. } | ThreadItem::Reasoning { .. }
+            )
+        {
             self.close_retry();
         }
         match started.item {
@@ -1014,7 +1016,9 @@ impl Mapper {
     }
 
     fn delta(&mut self, delta: DeltaNotification) -> Vec<AgentEvent> {
-        self.close_retry();
+        if self.current.is_none() {
+            self.close_retry();
+        }
         // A delta for an item that never opened would mint a block with no
         // header. Dropped rather than guessed at: deltas are a preview, and the
         // committed item still draws the whole text.
@@ -1029,7 +1033,9 @@ impl Mapper {
     }
 
     fn token_usage(&mut self, usage: TokenUsageNotification) -> Vec<AgentEvent> {
-        self.close_retry();
+        if self.current.is_none() {
+            self.close_retry();
+        }
         let counts = usage.token_usage.last;
         let mut advance = true;
         if self.current.is_none() {
@@ -1092,7 +1098,9 @@ impl Mapper {
 
     fn error(&mut self, err: ErrorNotification) -> Vec<AgentEvent> {
         if err.will_retry {
-            self.retry_from.get_or_insert_with(std::time::Instant::now);
+            if self.current.is_none() {
+                self.retry_from.get_or_insert_with(std::time::Instant::now);
+            }
             return vec![self.event(AgentEventPayload::ApiRetry {
                 // Codex reports neither an attempt number nor a ceiling, where
                 // Claude carries both. Zero is the existing "unknown" for the

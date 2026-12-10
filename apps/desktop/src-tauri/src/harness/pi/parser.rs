@@ -171,6 +171,11 @@ pub enum PiEvent {
         /// not, so this is the cause the indicator gets to show.
         #[serde(default)]
         error_message: Option<String>,
+        /// Backoff before the retry attempt, in ms: the wait itself, which
+        /// `auto_retry_end` does not delimit (it fires when the recovered
+        /// message finishes).
+        #[serde(default)]
+        delay_ms: Option<u64>,
     },
     AutoRetryEnd,
 
