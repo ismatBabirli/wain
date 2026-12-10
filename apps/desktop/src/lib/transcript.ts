@@ -921,8 +921,8 @@ function build(
       const p = event.payload;
       resultByCallId.set(p.commandId, {
         text: "",
-        isError: !!p.exitCode,
-        structured: { stopped: !!p.stopped, stoppedBy: p.stoppedBy ?? null },
+        isError: !!p.exitCode || !!p.failed,
+        structured: { stopped: !!p.stopped, stoppedBy: p.stoppedBy ?? null, failed: p.failed ?? null },
         exitCode: p.exitCode,
         durationMs: null,
         images: [],

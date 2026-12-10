@@ -24,7 +24,7 @@ export default function TerminalCommandRow({
 }) {
   const live = useTerminal(terminalId);
   const running = !ended && !!live?.command && live.command.text === command && !live.ended;
-  const stopped = ended?.structured as { stopped?: boolean; stoppedBy?: string } | null | undefined;
+  const stopped = ended?.structured as { stopped?: boolean; stoppedBy?: string; failed?: string } | null | undefined;
   const code = ended?.exitCode;
   return (
     <div className="flex w-full min-w-0 items-center gap-1.5 text-chat">
@@ -37,6 +37,8 @@ export default function TerminalCommandRow({
         <span className="shrink-0 text-muted-foreground">
           · Stopped{stopped.stoppedBy ? ` by ${stopped.stoppedBy}` : ""}
         </span>
+      ) : stopped?.failed ? (
+        <span className="shrink-0 text-destructive">· never ran: {stopped.failed}</span>
       ) : (
         code != null && code !== 0 && <span className="shrink-0 text-destructive">· exit code {code}</span>
       )}

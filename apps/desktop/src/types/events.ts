@@ -532,7 +532,12 @@ exitCode: number | null,
 /**
  * Stopped from Wain or with Ctrl-C.
  */
-stopped?: boolean, stoppedBy?: string, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number,
+stopped?: boolean, stoppedBy?: string,
+/**
+ * The command never started (its write was discarded, or the
+ * shell skipped the line): why, so its row does not read "Ran".
+ */
+failed?: string, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number,
 /**
  * HTTP status, where the harness knew one. 529 (overloaded) and 500
  * are the only two observed.

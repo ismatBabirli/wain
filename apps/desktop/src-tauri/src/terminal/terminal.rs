@@ -462,7 +462,14 @@ struct Inner {
     writer_closed: bool,
     /// Pending's own stamp was dropped (write failure) with none left
     /// carrying its id: the poll settles it instead of pinning forever.
-    pending_orphaned: bool,
+    /// Keyed by that pending's id — a bare flag would settle whichever
+    /// pending a later Run installed before the poll next ran.
+    pending_orphaned: Option<String>,
+    /// A start the shell emitted while pending was already delivered went
+    /// to someone else (an earlier reader line ahead of it in the shell):
+    /// pending is queued behind that command, not skipped, and the
+    /// idle-prompt settle must not fail it.
+    pending_missed_start: bool,
     /// When the shell last became ready to consume a line — its next prompt
     /// drawn, not merely the previous command's exit (precmd hooks run
     /// between the two): a delivered line's freshness window runs from
@@ -730,13 +737,24 @@ impl Inner {
                         .any(|entry| entry.agent_id.as_deref() == Some(&p.id))
                 })
             {
-                self.pending_orphaned = true;
+                self.pending_orphaned = self.pending.as_ref().map(|p| p.id.clone());
             }
         }
     }
 
     fn user_busy(&self) -> bool {
         self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE) || self.user_line_dirty()
+    }
+
+    /// Reader activity for the agent's own typing gate: recent reader keys,
+    /// or a reader subscription holding an unfinished line. Never the
+    /// screen — the agent's typed echo sits after the prompt exactly like
+    /// reader typing does, and checking it mid-type would abort the agent
+    /// for its own echo. Subscriptions are the reader alone: agent writes
+    /// never touch them.
+    fn reader_line_busy(&self) -> bool {
+        self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE)
+            || self.subs.values().any(|sub| !sub.line.is_empty())
     }
 
     fn start_command(&mut self, text: Option<String>, fx: &mut Effects) {
@@ -803,7 +821,22 @@ impl Inner {
                         .min_by_key(|(_, entry)| entry.write_order.unwrap_or(u64::MAX))
                         .map(|(i, _)| i)
                 };
-                earliest(true).or_else(|| earliest(false))
+                earliest(true).or_else(|| earliest(false)).or_else(|| {
+                    // No textual match: the shell consumed a line whose
+                    // reported text is not the typed one — Bash history
+                    // expansion rewrites it wholesale, so equality (and the
+                    // prefix rule) cannot recognize it, yet it ran. Lines
+                    // reach the shell in write order, so this start is the
+                    // earliest write-ordered line not yet retired; a
+                    // reader's recalled line ahead of the agent's is
+                    // retired first and leaves pending attached.
+                    self.submitted
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.write_order.is_some() && !(entry.text.is_empty() && !entry.unknown))
+                        .min_by_key(|(_, entry)| entry.write_order.unwrap_or(u64::MAX))
+                        .map(|(i, _)| i)
+                })
             })
         } else {
             // Write order, skipping known-empty lines: a blank Enter starts
@@ -879,6 +912,19 @@ impl Inner {
                 }
             }
         }
+        // This start went to someone else while pending's line was already
+        // with the shell: pending sits behind this command in the shell's
+        // own queue, so the idle-prompt settle must not fail it at the
+        // prompt this command exits into.
+        if !from_pending
+            && self.pending.as_ref().is_some_and(|p| {
+                self.submitted
+                    .iter()
+                    .any(|entry| entry.agent_id.as_deref() == Some(&p.id) && entry.write_order.is_some())
+            })
+        {
+            self.pending_missed_start = true;
+        }
         self.ready_at = None;
         if by == Who::Agent {
             self.agent = Some(AgentActivity { state: AgentState::Running, command: Some(text.clone()) });
@@ -932,6 +978,7 @@ impl Inner {
                     exit_code: code,
                     stopped: stopped.is_some(),
                     stopped_by: stopper.as_ref().and_then(Stopper::name),
+                    failed: None,
                 });
             }
             // Nothing waited on it: the agent hears how it ended, unless it
@@ -978,7 +1025,8 @@ impl Inner {
     /// id is told the command never ran, never handed a fabricated exit.
     fn fail_pending(&mut self, id: &str, reason: &str, fx: &mut Effects) {
         let Some(pending) = self.pending.take() else { return };
-        self.pending_orphaned = false;
+        self.pending_orphaned = None;
+        self.pending_missed_start = false;
         self.submitted.retain(|entry| entry.agent_id.as_deref() != Some(&pending.id));
         self.agent = None;
         fx.logs.push(AgentEventPayload::TerminalCommandEnded {
@@ -987,6 +1035,7 @@ impl Inner {
             exit_code: None,
             stopped: false,
             stopped_by: None,
+            failed: Some(reason.to_string()),
         });
         if self.waits == 0 {
             fx.report = Some(format!(
@@ -1567,7 +1616,8 @@ impl Term {
                 submitted_seq: 0,
                 write_seq: 0,
                 writer_closed: false,
-                pending_orphaned: false,
+                pending_orphaned: None,
+                pending_missed_start: false,
                 ready_at: None,
                 no_prompt_end: false,
                 prompt_cycle_open: false,
@@ -1927,7 +1977,9 @@ async fn poll() {
                 // Pending whose stamp was dropped (a failed write) with
                 // none left carrying its id: settle it with the failure
                 // carried to its waiter, or it pins sleep forever.
-                if inner.pending_orphaned && inner.pending.is_some() && inner.command.is_none() {
+                let orphaned = inner.pending_orphaned.is_some()
+                    && inner.pending_orphaned.as_deref() == inner.pending.as_ref().map(|p| p.id.as_str());
+                if orphaned && inner.pending.is_some() && inner.command.is_none() {
                     inner.fail_pending(&id, "its Enter was discarded before the shell saw it", &mut fx);
                 }
                 // Integrated twin: the line was delivered, then the shell
@@ -1936,7 +1988,17 @@ async fn poll() {
                 // by a prompt-ready moment with nothing running settles it
                 // the same way, instead of pinning sleep behind a wait
                 // that already timed out.
-                if inner.integrated && inner.pending.is_some() && inner.command.is_none() && inner.at_prompt {
+                // Fish never sets at_prompt (PromptStart only, no
+                // PromptEnd): there the start-only readiness mark is the
+                // idle signal. A missed start (someone else's command ran
+                // ahead of pending in the shell) means pending is queued,
+                // not skipped — never settle it from this prompt.
+                if inner.integrated
+                    && inner.pending.is_some()
+                    && inner.command.is_none()
+                    && !inner.pending_missed_start
+                    && (inner.at_prompt || inner.no_prompt_end)
+                {
                     let settled = inner.pending.as_ref().is_some_and(|p| {
                         let delivered_at = inner
                             .submitted
@@ -2857,7 +2919,9 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             // Rechecked under the lifecycle lock: the gate ran before this
             // wait, and a reader frame queued ahead of us has since run —
             // their unfinished line is not ours to type over or submit.
-            if inner.user_busy() {
+            // Reader-marker only, never the screen: our own coming echo
+            // would read as reader typing there.
+            if inner.reader_line_busy() {
                 bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", inner.name());
             }
             let id = term.id.clone();
@@ -2879,7 +2943,7 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             // the grace clock starts when the PTY actually receives it.
             let seq = {
                 let mut inner = lock(&term.inner);
-                if inner.user_busy() {
+                if inner.reader_line_busy() {
                     bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", inner.name());
                 }
                 let agent_id = inner.pending.as_ref().map(|pending| pending.id.clone());
@@ -3121,10 +3185,18 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             let (from, name, number) = {
                 let mut inner = lock(&term.inner);
                 inner.pending = Some(Pending { text: command.clone(), id: id.clone(), at: Instant::now() });
+                inner.pending_missed_start = false;
                 (inner.end, inner.name(), inner.meta.number)
             };
             if let Err(e) = type_in(&term, &command, true).await {
-                lock(&term.inner).pending = None;
+                {
+                    let mut inner = lock(&term.inner);
+                    inner.pending = None;
+                    if inner.pending_orphaned.as_deref() == Some(id.as_str()) {
+                        inner.pending_orphaned = None;
+                    }
+                    inner.pending_missed_start = false;
+                }
                 term.set_agent(None);
                 return Err(e);
             }

@@ -733,6 +733,11 @@ pub enum AgentEventPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         stopped_by: Option<String>,
+        /// The command never started (its write was discarded, or the
+        /// shell skipped the line): why, so its row does not read "Ran".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        failed: Option<String>,
     },
 
     /// The agent moved the checkout's git state or a pull request mid-turn —
