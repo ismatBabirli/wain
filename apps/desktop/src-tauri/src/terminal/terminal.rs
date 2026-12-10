@@ -622,15 +622,20 @@ impl Inner {
                 if self.command.is_some() || at.elapsed() < SUBMITTED_FRESH {
                     return true;
                 }
-                // Past the delivery-age window: an integrated shell's next
-                // prompt (or its absence since delivery) is what keeps the
-                // line visible — precmd hooks run between exit and prompt.
-                // An unintegrated shell has no such hooks and its ready_at
-                // advances only on an observed finish, so a blank prompt or
-                // a between-polls command would pin the entry forever: there
-                // the delivery-age bound alone decides.
-                self.integrated
-                    && self.ready_at.is_none_or(|ready| ready < at || ready.elapsed() < SUBMITTED_FRESH)
+                // Past the delivery-age window: a prompt-ready moment since
+                // delivery grants a fresh window on either shell kind — an
+                // unintegrated shell's observed exit sets ready_at, and the
+                // line behind that command is consumable only from then.
+                // Integrated shells additionally stay visible while no prompt
+                // has been ready since delivery at all: precmd hooks run
+                // between exit and prompt, and that gap is still
+                // unable-to-consume time. An unintegrated shell gets no such
+                // clause: its ready_at may never advance on a blank prompt
+                // or a between-polls command, which would pin it forever —
+                // there the delivery-age bound above decides, and a fresh
+                // observed exit (ready_at >= delivery) is the only extension.
+                self.ready_at.is_some_and(|ready| ready >= at && ready.elapsed() < SUBMITTED_FRESH)
+                    || (self.integrated && self.ready_at.is_none_or(|ready| ready < at))
             }
         }
     }
@@ -665,7 +670,8 @@ impl Inner {
             return;
         }
         let pending = self.pending.take();
-        let by = if pending.is_some() { Who::Agent } else { Who::User };
+        let from_pending = pending.is_some();
+        let by = if from_pending { Who::Agent } else { Who::User };
         // The agent's own words first: without integration `text` is only a
         // process name.
         let text = pending
@@ -681,11 +687,19 @@ impl Inner {
         // (shell editing it never modelled) are never matched by guess: they
         // leave by expiry. See the no-match arm below for when FIFO order is
         // all an unintegrated shell offers.
-        let matched = self.submitted.iter().position(|entry| {
-            entry.delivered.is_some()
-                && !entry.unknown
-                && (entry.text == text || (entry.text.len() >= 128 && text.starts_with(&entry.text)))
-        });
+        // Text matching only where the shell supplied the line: an integrated
+        // shell's CommandStart, or the agent's own pending text. A poll
+        // foreground name ("tool") would match a later "tool" submission
+        // ahead of the "tool --flag" actually starting — there, FIFO below.
+        let matched = (self.integrated || from_pending)
+            .then(|| {
+                self.submitted.iter().position(|entry| {
+                    entry.delivered.is_some()
+                        && !entry.unknown
+                        && (entry.text == text || (entry.text.len() >= 128 && text.starts_with(&entry.text)))
+                })
+            })
+            .flatten();
         match matched {
             Some(pos) => {
                 self.submitted.remove(pos);
@@ -1745,6 +1759,44 @@ struct InputFrame {
 static INPUT_WORKERS: std::sync::LazyLock<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<InputFrame>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// How many lines in `data` would stamp a submission, given whether the
+/// subscription is already inside a bracketed paste. The admission count
+/// and the stamp scan are the same question, answered twice.
+fn count_submissions(data: &[u8], mut paste: bool) -> usize {
+    let mut lines = 0;
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == 0x1b && data.get(i + 1) == Some(&b'[') {
+            if data.get(i + 2..i + 5) == Some(b"200") && data.get(i + 5) == Some(&b'~') {
+                paste = true;
+                i += 6;
+                continue;
+            }
+            if data.get(i + 2..i + 5) == Some(b"201") && data.get(i + 5) == Some(&b'~') {
+                paste = false;
+                i += 6;
+                continue;
+            }
+        }
+        match data[i] {
+            b'\n' => {
+                if !paste {
+                    lines += 1;
+                }
+                i += 1;
+            }
+            b'\r' => {
+                if !paste {
+                    lines += 1;
+                }
+                i += if data.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+            }
+            _ => i += 1,
+        }
+    }
+    lines
+}
+
 fn queue_input(
     conn: u64,
     term: Arc<Term>,
@@ -1792,7 +1844,10 @@ fn queue_input(
         const MAX_FRAME: usize = 64 * 1024;
         const MAX_QUEUED_BYTES: usize = 1024 * 1024;
         const MAX_QUEUED_LINES: usize = 128;
-        let frame_lines = data.iter().filter(|&&b| b == b'\n' || b == b'\r').count();
+        // Counted with the paste-aware scan the stamp below uses: raw
+        // CR/LF bytes would refuse a bracketed paste whose newlines submit
+        // nothing at all.
+        let frame_lines = count_submissions(&data, inner.subs.get(&conn).is_some_and(|sub| sub.paste));
         let queued_lines = inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count();
         if data.len() > MAX_FRAME
             || queued_lines + frame_lines > MAX_QUEUED_LINES
