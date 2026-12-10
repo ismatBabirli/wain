@@ -776,8 +776,10 @@ class Store(private val context: Context) {
 
     fun prMark(key: SessionKey, item: SessionItem): PrMark? =
         // The sidebar's guess: no observed HEAD, which would cost a spawn per row.
+        // A PR this session put away marks none of its rows or cards (#451).
         sessionBranch(item.branch, item.worktreeName, item.worktreeRemoved ?: false, null)
             ?.let { marks[ProjectKey(key.server, item.projectPath)]?.get(it) }
+            ?.takeUnless { m -> item.dismissedPrs.any { it.url == m.url } }
 
     private suspend fun loadIndex(server: String) {
         try {

@@ -1109,8 +1109,10 @@ final class Store {
 
     func prMark(_ key: SessionKey, _ item: SessionItem) -> PrMark? {
         // The sidebar's guess: no observed HEAD, which would cost a spawn per row.
-        sessionBranch(branch: item.branch, worktreeName: item.worktreeName, worktreeRemoved: item.worktreeRemoved ?? false, observed: nil)
+        let mark = sessionBranch(branch: item.branch, worktreeName: item.worktreeName, worktreeRemoved: item.worktreeRemoved ?? false, observed: nil)
             .flatMap { marks[ProjectKey(server: key.server, path: item.projectPath)]?[$0] }
+        // A PR this session put away marks none of its rows or cards (#451).
+        return mark.flatMap { m in (item.dismissedPrs ?? []).contains { $0.url == m.url } ? nil : m }
     }
 
     private func loadIndex(_ server: UUID) async {

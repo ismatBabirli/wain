@@ -505,11 +505,13 @@ function sessionState(
 ): SessionState {
   if (!live) return "idle";
   if (live.asking.has(item.sessionId)) return "asking";
+  // A PR this session put away stages it like any other session (#451).
   const mark = live.prFor?.(item.projectPath, sessionBranch(item));
-  const open = mark?.state === "OPEN" ? mark : undefined;
+  const shown = mark && !item.dismissedPrs?.some((d) => d.url === mark.url) ? mark : undefined;
+  const open = shown?.state === "OPEN" ? shown : undefined;
   // A merged PR holds its session whatever the turn says: an unread answer or
   // follow-up work there is minor work on something already landed.
-  if (!open && mark?.state === "MERGED") return "merged";
+  if (!open && shown?.state === "MERGED") return "merged";
   const status = live.statusBySession[item.sessionId] ?? item.status;
   if (status === "completed") return open ? "unreadPr" : "completed";
   if (!open) return "idle";
